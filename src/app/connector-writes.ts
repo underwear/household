@@ -208,11 +208,17 @@ export function connectorWriteResult(write: ConnectorWriteView, at: Date, timezo
   return { text: `${card.body}\n\n${html(line)}`, line };
 }
 
-/** How a card ended, with where it was decided when that was not on the card («Changed ✓ 13:48 · decided in the admin»). */
+/**
+ * How a card ended, with what the owner should know of a change made («Sent ✓ 13:48; its copy in Sent is not
+ * confirmed») and where it was decided when that was not on the card («Changed ✓ 13:48 · decided in the admin»).
+ */
 function endLine(card: ReturnType<typeof cardOf>, write: ConnectorWriteView, at: Date, timezone?: string): string {
   const result = writeResult(write, at);
   const outcome = card.outcome(result, at, timezone, write.detail);
-  return decidedAt(result === "done" && write.note !== undefined ? `${outcome}; ${write.note}` : outcome, write.decidedIn);
+  // Made, with what the owner should know of it after its outcome: its own note (an email's copy in Sent), else what
+  // its connector said of it (sent from this device): one of them, never both.
+  const after = result === "done" ? write.note ?? write.detail : undefined;
+  return decidedAt(after !== undefined ? `${outcome}; ${oneLine(after)}` : outcome, write.decidedIn);
 }
 
 /** A card's line with where it was decided, when that was not on the card («… · decided in the admin»). */
@@ -530,6 +536,13 @@ export class ConnectorWrites {
     // Plain data, as stored: what is parsed back from the basis before it runs.
     const content = JSON.parse(JSON.stringify(prepared.content ?? null)) as unknown;
     if (Buffer.byteLength(JSON.stringify(content)) > 128 * 1024) throw new HouseholdError("This change is too large to review in a chat. Split it into smaller changes.");
+    // What would be carried out must read back as its operation's content before the owner is asked: one that can't
+    // (a name too long to keep, say) is refused now, saying which part, rather than cancelled once approved.
+    const checked = durable.descriptor.content.safeParse(content);
+    if (!checked.success) {
+      const parts = [...new Set(checked.error.issues.map((issue) => issue.path.map(String).join(".") || "its content"))].join(", ");
+      throw new HouseholdError(`Household can't put this change to the owner as it is (${parts} can't be kept as given), so it wasn't asked. Nothing was done.`);
+    }
     w.params = structuredClone(prepared.review);
     this.service.prepared(w.id, { params: w.params });
     const blobs = prepared.blobs.map(({ name, type, size, sha256 }) => ({ ...(name !== undefined ? { name } : {}), type, size, sha256 }));

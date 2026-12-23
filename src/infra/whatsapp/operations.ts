@@ -56,17 +56,32 @@ export function whatsappApprovalPreview(operation: string, reviewed: unknown): A
   return undefined;
 }
 
+/** `text` cut to at most `max` UTF-16 units, never through a character (a surrogate pair stays whole or goes). */
+export function boundedText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  let out = "";
+  for (const character of text) { if (out.length + character.length > max) break; out += character; }
+  return out;
+}
+/** How much of a quoted message a reply carries: what its card shows in full, and what goes with it. */
+export const QUOTE_MAX = 1024;
+/** How long a chat's name may be on a card; a longer one is cut to it. */
+export const NAME_MAX = 1000;
+
 /** Every approval of WhatsApp's: its provider as stored. */
 export const WHATSAPP_PROVIDER = "connector:whatsapp";
 /**
  * Who a change goes to as the owner was shown it: the chat's name as Household knows it (`name`: a saved name, or one
  * the other side chose) and its number or JID (`address`).
  */
-const shownAs = { name: z.string().min(1).max(1000), address: z.string().min(1).max(1000) };
+const shownAs = { name: z.string().min(1).max(NAME_MAX), address: z.string().min(1).max(NAME_MAX) };
 /** A message pointed at (one quoted, or reacted to), as it was when the change was asked: what WhatsApp needs of it. */
 const pointedAt = { fromMe: z.boolean(), sender: z.string().min(1).max(200).optional() };
-/** A message sent, as approved: to whom, its text, and the message it quotes (with that message's text as it was). */
-const sendContent = z.strictObject({ to: chat, text: z.string().min(1).max(4000), replyTo: z.strictObject({ id: messageId, ...pointedAt, text: z.string().max(200_000) }).optional(), ...shownAs });
+/**
+ * A message sent, as approved: to whom, its text, and the message it quotes, with that message's text as it was (at
+ * most `QUOTE_MAX`): what its card shows is what goes with it.
+ */
+const sendContent = z.strictObject({ to: chat, text: z.string().min(1).max(4000), replyTo: z.strictObject({ id: messageId, ...pointedAt, text: z.string().max(QUOTE_MAX) }).optional(), ...shownAs });
 /** A file sent, as approved: to whom, from where, its caption; its bytes (and name and type) are the approval's blob. */
 const fileContent = z.strictObject({ to: chat, path: z.string().min(1).max(1024), caption: z.string().max(1024).optional(), ...shownAs });
 /** A reaction, as approved: the message (`target`: none when Household never saw it), and how it was shown (`message`). */
@@ -100,7 +115,7 @@ export const WHATSAPP_APPROVAL_OPERATIONS: readonly ApprovalOperationDescriptor[
     provider: WHATSAPP_PROVIDER, id: "messages.send", version: (WHATSAPP_OPERATIONS["messages.send"] as Operation).version ?? 1, keys: "writes", content: sendContent,
     preview: (content) => {
       const c = content as WhatsAppSendContent;
-      return whatsappApprovalPreview("messages.send", { to: c.name, address: c.address, text: c.text, ...(c.replyTo ? { replyTo: c.replyTo.text.slice(0, 200) } : {}) });
+      return whatsappApprovalPreview("messages.send", { to: c.name, address: c.address, text: c.text, ...(c.replyTo ? { replyTo: c.replyTo.text } : {}) });
     },
     request: (content): WhatsAppWire => {
       const c = content as WhatsAppSendContent;

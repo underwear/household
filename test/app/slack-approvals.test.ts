@@ -2,14 +2,15 @@
 // an upload's file its blob), whatever run decides it; nothing of the call that asked is used.
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { ApprovalService, NOT_WHAT_WAS_SHOWN } from "../../src/app/approvals";
-import { ConnectorWrites, type ApprovalCardHooks, type ConnectorWriteApproval, type ConnectorWriteView } from "../../src/app/connector-writes";
+import { ConnectorWrites, oldCardClosing, type ApprovalCardHooks, type ConnectorWriteApproval, type ConnectorWriteView } from "../../src/app/connector-writes";
 import { SlackConnectors } from "../../src/app/slack-connectors";
 import { SLACK_READ_SCOPES, SLACK_WRITE_SCOPES } from "../../src/core/slack-connectors";
 import type { House } from "../../src/core/household";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
-import { basisBlobs, runLineageFile } from "../../src/infra/approval-store";
+import { basisBlobs, EXPORTED_DETAIL, runLineageFile, scrubExportedApprovals } from "../../src/infra/approval-store";
 import type { SlackFetch } from "../../src/infra/slack/client";
 import { SLACK_APPROVAL_OPERATIONS } from "../../src/infra/slack/operations";
 import type { SlackUploadWire } from "../../src/infra/slack/files";
@@ -242,6 +243,25 @@ test("an approved Slack change stopped after its token is fetched and before its
   s.close();
 });
 
+test("an approved Slack change whose connection is signed in to another account while its token is refreshed sends nothing: failed", async () => {
+  const s = run(tempDir());
+  const id = await s.connect();
+  void s.slack.request(caller, id, "chat.postMessage", { channel: "C123", text: "Hi" }, undefined, "swap").catch(() => {});
+  const asked = await s.pending();
+  s.edit((c) => Object.assign(c, { expiresAt: 1, refreshToken: "private-refresh", clientId: "client" }));
+  s.answer((method) => {
+    if (method !== "oauth.v2.access") return ok(method);
+    // Meanwhile the connection was made again, as another user of the workspace.
+    s.edit((c) => Object.assign(c, { userId: "U999" }));
+    return Response.json({ ok: true, token_type: "user", access_token: "xoxp-rotated", refresh_token: "private-refresh-2", expires_in: 3600 });
+  });
+  expect(await s.decide(asked.id)).toEqual({ taken: "approved" });
+  await waitFor(() => s.store.approvals.get(asked.id)!.state !== "executing");
+  expect(s.store.approvals.get(asked.id)).toMatchObject({ state: "failed", detail: "This Slack connection is signed in to another account now. Nothing was done." });
+  expect(s.calls.map((each) => each.method)).toEqual(["oauth.v2.access"]);
+  s.close();
+});
+
 test("the secret scan: no Slack token, refresh token or signed upload URL is kept in any row, key or blob of a Slack change, waiting or ended", async () => {
   const s = run(tempDir());
   const id = await s.connect();
@@ -276,4 +296,33 @@ test("the secret scan: no Slack token, refresh token or signed upload URL is kep
   await Promise.allSettled(calls);
   for (const secret of [...secrets, "private-signed"]) expect(raw().text).not.toContain(secret);
   s.close();
+});
+
+test("after a restore, a Slack upload's old card closes from its record alone: exported while it waited (its basis scrubbed), its headline and why; restored from elsewhere, what it asked and why", async () => {
+  for (const how of ["exported", "restored"] as const) {
+    const dir = tempDir();
+    const first = run(dir);
+    first.claim();
+    const id = await first.connect();
+    void first.slack.request(caller, id, "files.upload", { path: "clips/demo.mp4", channel_id: "C123" }, undefined, "x-1").catch(() => {});
+    const asked = await first.pending();
+    first.stop(); first.store.close(); first.blobs.close();
+    if (how === "exported") scrubExportedApprovals(join(dir, "household.db"), Date.now());
+    // Restored from another install: the run it was asked in is not the one before.
+    else rmSync(join(dir, "approvals.run"));
+    const after = run(dir);
+    after.claim();
+    const ended = after.store.approvals.get(asked.id)!;
+    expect([how, ended.state]).toEqual([how, "cancelled"]);
+    const closing = oldCardClosing(ended, { headline: "Share a file on Slack?", format: "html" }, [(each) => after.writes.closing(each, "UTC")], after.service.run, Date.now(), "UTC");
+    if (how === "exported") {
+      // Nothing of what it showed is left: its headline and its reason only; nor a preview on the admin's Approvals.
+      expect(closing).toEqual({ text: `<b>Share a file on Slack?</b>\n\n${EXPORTED_DETAIL}`, line: EXPORTED_DETAIL });
+      expect(after.writes.previewOf(ended)).toBeUndefined();
+    } else {
+      expect(closing.line).toBe("Not sent: Restored from a backup or another install; nothing was done.");
+      expect(closing.text).toContain("demo.mp4");
+    }
+    after.close();
+  }
 });

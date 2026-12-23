@@ -2,13 +2,14 @@
 // basis, a file's bytes its blob), whatever run decides it; nothing of the call that asked is used.
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { ApprovalService, NOT_WHAT_WAS_SHOWN } from "../../src/app/approvals";
-import { ConnectorWrites, type ApprovalCardHooks, type ConnectorWriteApproval, type ConnectorWriteView } from "../../src/app/connector-writes";
-import { WhatsAppConnectors } from "../../src/app/whatsapp-connectors";
+import { ConnectorWrites, oldCardClosing, connectorWriteResult, type ApprovalCardHooks, type ConnectorWriteApproval, type ConnectorWriteView } from "../../src/app/connector-writes";
+import { SENT_FROM_DEVICE, WhatsAppConnectors } from "../../src/app/whatsapp-connectors";
 import type { House } from "../../src/core/household";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
-import { basisBlobs, runLineageFile } from "../../src/infra/approval-store";
+import { basisBlobs, EXPORTED_DETAIL, runLineageFile, scrubExportedApprovals } from "../../src/infra/approval-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { WhatsAppNotConnected, type WhatsAppClient, type WhatsAppClientOptions } from "../../src/infra/whatsapp/client";
 import { WHATSAPP_APPROVAL_OPERATIONS, type WhatsAppWire } from "../../src/infra/whatsapp/operations";
@@ -122,7 +123,9 @@ test("restart: a WhatsApp reply waiting stays waiting; decided while Household s
   expect(fresh[0]!.write.preview).toMatchObject({ kind: "message", to: "Мама", address: "+34611222333", text: "Куплю", facts: [{ label: "In reply to", value: "Купи молоко", quote: true }] });
   expect(await fresh[0]!.hooks.decide("approved", { channel: "telegram:x", person: "42" })).toEqual({ taken: "approved" });
   const record = await second.settled(asked.id);
-  expect(record).toMatchObject({ state: "done", result: { data: { sent: true, chat: MUM } } });
+  expect(record).toMatchObject({ state: "done", result: { data: { sent: true, chat: MUM } }, detail: SENT_FROM_DEVICE });
+  // Its card's end says it went from this device, WhatsApp's delivery not confirmed.
+  expect(connectorWriteResult(second.writes.status(caller, () => true)[0]!, new Date("2026-12-20T08:41:00Z"), "UTC").line).toBe(`Sent ✓ 08:41; ${SENT_FROM_DEVICE}`);
   const wire = WHATSAPP_APPROVAL_OPERATIONS[0]!.request(WHATSAPP_APPROVAL_OPERATIONS[0]!.content.parse(JSON.parse(record.basis!).content), asked.id, []) as Extract<WhatsAppWire, { call: "sendText" }>;
   expect(second.sent).toEqual([{ call: "sendText", chat: MUM, text: wire.text, quoted: { chat: MUM, ...wire.quoted } }]);
   expect(second.lookups).toEqual(["34611222333"]);
@@ -133,7 +136,7 @@ test("restart: a WhatsApp reply waiting stays waiting; decided while Household s
   second.close();
 }, 15_000);
 
-test("restart: approved while its linked device is still connecting, a WhatsApp send sends nothing (failed); a number WhatsApp can't look up fails the same way", async () => {
+test("restart: approved while its linked device is still connecting, a WhatsApp send is refused for now (not connected) and keeps waiting; once online, approved, it is sent once. A number WhatsApp can't look up sends nothing (failed)", async () => {
   for (const scene of ["connecting", "lookup"] as const) {
     const dir = tempDir();
     const first = run(dir);
@@ -146,13 +149,64 @@ test("restart: approved while its linked device is still connecting, a WhatsApp 
     if (scene === "lookup") { second.online(); second.lookup(async () => { throw new Error("usync timeout"); }); }
     second.claim();
     second.service.adopt(() => undefined);
+    if (scene === "connecting") {
+      expect(await second.decide(asked.id)).toEqual({ refused: "unavailable", words: "WhatsApp is not connected right now: try again in a minute. Nothing was done.", closed: false });
+      expect([second.store.approvals.get(asked.id)!.state, second.sent]).toEqual(["pending", []]);
+      second.online();
+    }
     expect(await second.decide(asked.id)).toEqual({ taken: "approved" });
     const record = await second.settled(asked.id);
-    expect({ scene, state: record.state, detail: record.detail }).toEqual({ scene, state: "failed", detail: scene === "connecting" ? "WhatsApp is not connected right now; retry in a minute. Nothing was sent." : "Could not check this number with WhatsApp; retry shortly. Nothing was sent." });
-    expect(second.sent).toEqual([]);
+    if (scene === "connecting") {
+      expect(record).toMatchObject({ state: "done", detail: SENT_FROM_DEVICE });
+      expect(second.sent).toEqual([{ call: "sendText", chat: MUM, text: "Hi" }]);
+    } else {
+      expect(record).toMatchObject({ state: "failed", detail: "Could not check this number with WhatsApp; retry shortly. Nothing was sent." });
+      expect(second.sent).toEqual([]);
+    }
     second.close();
   }
 }, 15_000);
+
+test("approved, a WhatsApp send whose number is still being looked up when its bot loses the connection, its work is stopped, or Household stops, sends nothing (failed)", async () => {
+  for (const scene of ["unbound", "access saved", "stopped"] as const) {
+    const s = run(tempDir());
+    const id = await s.connect();
+    void s.whatsapp.request(caller, id, "messages.send", { to: "+34 611 222 333", text: "Hi" }, undefined, "slow").catch(() => {});
+    const asked = await s.pending();
+    const { promise: answered, resolve: answer } = Promise.withResolvers<void>();
+    let looking!: () => void;
+    const lookingUp = new Promise<void>((resolve) => { looking = resolve; });
+    s.lookup(async (phone) => { looking(); await answered; return `${phone}@s.whatsapp.net`; });
+    expect(await s.decide(asked.id)).toEqual({ taken: "approved" });
+    await lookingUp;
+    // Unbound behind its back (no abort of its work), or every WhatsApp link and its work stopped.
+    if (scene === "unbound") s.edit((c) => Object.assign(c, { pets: [] }));
+    // The owner saves its access as it was: work under way through it stops, its link stays online.
+    else if (scene === "access saved") s.whatsapp.setAccess("home", id, { pets: ["alice"], writePolicy: "approval" });
+    else s.whatsapp.stop();
+    answer();
+    const record = await s.settled(asked.id);
+    expect({ scene, state: record.state, detail: record.detail }).toEqual({ scene, state: "failed", detail: { unbound: "WhatsApp connection unavailable to this bot. Nothing was sent.", "access saved": "Its bot lost its access, or the change was stopped. Nothing was sent.", stopped: "WhatsApp is not connected right now; retry in a minute. Nothing was sent." }[scene] });
+    expect(s.sent).toEqual([]);
+    s.close();
+  }
+});
+
+test("a chat's name the owner is shown is its number when WhatsApp gives none (or a blank one), and cut to 1000 characters when longer; a quote goes as its card shows it, cut to 1024 characters", async () => {
+  for (const scene of ["blank", "long"] as const) {
+    let shown: ConnectorWriteView | undefined;
+    const s = run(tempDir(), { ask: async (_caller, write) => { shown = write; return "approved"; } });
+    const id = await s.connect();
+    s.store.whatsapp.upsertContact(id, { jid: MUM, name: scene === "blank" ? "   " : `${"Я".repeat(999)}🙂🙂` });
+    s.store.whatsapp.addMessages(id, [{ chat: MUM, id: "m1", fromMe: false, sender: MUM, at: 100, kind: "text", text: `${"a".repeat(1023)}🙂 and more` }]);
+    const result = await within(s.whatsapp.request(caller, id, "messages.send", { to: MUM, text: "Hi", replyTo: "m1" }, undefined, `n-${scene.length}`));
+    expect(result).toMatchObject({ data: { sent: true } });
+    const name = scene === "blank" ? "+34611222333" : "Я".repeat(999);
+    expect(shown!.preview).toMatchObject({ to: name, facts: [{ label: "In reply to", value: "a".repeat(1023) }] });
+    expect(s.sent).toEqual([{ call: "sendText", chat: MUM, text: "Hi", quoted: { chat: MUM, id: "m1", fromMe: false, sender: MUM, text: "a".repeat(1023) } }]);
+    s.close();
+  }
+});
 
 test("approved WhatsApp changes end as they did: the device refusing to send because it is not connected failed; a send WhatsApp does not confirm, or one cut off by a stop, may have been sent (unknown); none is sent again", async () => {
   const scenes: { scene: string; behavior: Behavior; state: "failed" | "unknown" }[] = [
@@ -171,7 +225,7 @@ test("approved WhatsApp changes end as they did: the device refusing to send bec
     if (scene === "stopped while sending") { await waitFor(() => s.sent.length === 1); s.whatsapp.stop(); }
     const record = await s.settled(asked.id);
     expect({ scene, state: record.state }).toEqual({ scene, state });
-    expect(record.detail).toBe(state === "failed" ? "WhatsApp is not connected right now, so nothing was sent. Nothing was done." : "WhatsApp did not confirm it, so it may have been sent: read the chat before sending again. It will not be sent again.");
+    expect(record.detail).toBe(state === "failed" ? "WhatsApp is not connected right now. Nothing was sent." : "WhatsApp did not confirm it, so it may have been sent: read the chat before sending again. It will not be sent again.");
     expect(s.sent).toEqual([{ call: "sendFile", chat: "123-456@g.us", file: { name: "plan.pdf", mimetype: "application/pdf", bytes: [1, 2, 3] }, caption: "План" }]);
     expect(await s.decide(asked.id)).toMatchObject({ refused: "not-waiting" });
     s.close();
@@ -251,4 +305,33 @@ test("the secret scan: no WhatsApp session key is kept in any row, key or blob o
   await Promise.allSettled(calls);
   for (const secret of [...secrets, auth]) expect(raw().text).not.toContain(secret);
   s.close();
+});
+
+test("after a restore, a WhatsApp file's old card closes from its record alone: exported while it waited (its basis scrubbed), its headline and why; restored from elsewhere, what it asked and why", async () => {
+  for (const how of ["exported", "restored"] as const) {
+    const dir = tempDir();
+    const first = run(dir);
+    first.claim();
+    const id = await first.connect();
+    void first.whatsapp.request(caller, id, "files.send", { to: "123-456@g.us", path: "outbox/plan.pdf" }, undefined, "x-1").catch(() => {});
+    const asked = await first.pending();
+    first.stop(); first.store.close(); first.blobs.close();
+    if (how === "exported") scrubExportedApprovals(join(dir, "household.db"), Date.now());
+    // Restored from another install: the run it was asked in is not the one before.
+    else rmSync(join(dir, "approvals.run"));
+    const after = run(dir);
+    after.claim();
+    const ended = after.store.approvals.get(asked.id)!;
+    expect([how, ended.state]).toEqual([how, "cancelled"]);
+    const closing = oldCardClosing(ended, { headline: "Send a file on WhatsApp?", format: "html" }, [(each) => after.writes.closing(each, "UTC")], after.service.run, Date.now(), "UTC");
+    if (how === "exported") {
+      // Nothing of what it showed is left: its headline and its reason only; nor a preview on the admin's Approvals.
+      expect(closing).toEqual({ text: `<b>Send a file on WhatsApp?</b>\n\n${EXPORTED_DETAIL}`, line: EXPORTED_DETAIL });
+      expect(after.writes.previewOf(ended)).toBeUndefined();
+    } else {
+      expect(closing.line).toBe("Not sent: Restored from a backup or another install; nothing was done.");
+      expect(closing.text).toContain("plan.pdf");
+    }
+    after.close();
+  }
 });

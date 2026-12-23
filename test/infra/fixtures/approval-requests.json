@@ -460,7 +460,35 @@
     },
     "complete": {
       "title": "demo.mp4"
-    }
+    },
+    "sent": [
+      {
+        "url": "https://slack.com/api/files.getUploadURLExternal",
+        "method": "POST",
+        "headers": {
+          "authorization": "Bearer sample-token",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "filename=demo.mp4&length=18"
+      },
+      {
+        "url": "https://files.slack.com/upload/v1/sample",
+        "method": "POST",
+        "headers": {
+          "content-type": "application/octet-stream"
+        },
+        "body": "not really a video"
+      },
+      {
+        "url": "https://slack.com/api/files.completeUploadExternal",
+        "method": "POST",
+        "headers": {
+          "authorization": "Bearer sample-token",
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": "{\"files\":[{\"id\":\"F123\",\"title\":\"demo.mp4\"}]}"
+      }
+    ]
   },
   "connector:slack/files.upload@1#1": {
     "start": {
@@ -476,7 +504,35 @@
       "channel_id": "C123",
       "thread_ts": "1700000000.000100",
       "initial_comment": "See attached"
-    }
+    },
+    "sent": [
+      {
+        "url": "https://slack.com/api/files.getUploadURLExternal",
+        "method": "POST",
+        "headers": {
+          "authorization": "Bearer sample-token",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "filename=%D0%9E%D1%82%D1%87%D1%91%D1%82.pdf&length=8&alt_txt=A+chart"
+      },
+      {
+        "url": "https://files.slack.com/upload/v1/sample",
+        "method": "POST",
+        "headers": {
+          "content-type": "application/octet-stream"
+        },
+        "body": "%PDF-1.7"
+      },
+      {
+        "url": "https://slack.com/api/files.completeUploadExternal",
+        "method": "POST",
+        "headers": {
+          "authorization": "Bearer sample-token",
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": "{\"files\":[{\"id\":\"F123\",\"title\":\"Report\"}],\"channel_id\":\"C123\",\"thread_ts\":\"1700000000.000100\",\"initial_comment\":\"See attached\"}"
+      }
+    ]
   },
   "connector:slack/reactions.add@1#0": {
     "method": "POST",
