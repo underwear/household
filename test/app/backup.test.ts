@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
-import { parseManifest, sideworkerBackupStamp, stamp, type BackupDeps } from "../../src/app/backup";
+import { parseManifest, stamp, type BackupDeps } from "../../src/app/backup";
 import { backupRuntime } from "../../src/app/backup-runtime";
 import { exportHousehold } from "../../src/app/export";
 import { importHousehold } from "../../src/app/import";
@@ -680,18 +680,6 @@ test("an export no longer refuses open sideworkers: each VM that writes a home (
   expect(lines).toContain(`bot work/sibling: home ${HOME} (paused while saved, with ${worker})`);
   expect(runtime.containers.get(worker)!.state).toBe("running");
 });
-test("the backup's sideworker check reads a database from before the agents' records too (an archive's, not migrated yet)", () => {
-  const path = join(tempDir(), "household.db");
-  const legacy = new Database(path);
-  legacy.run("CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-  legacy.run("INSERT INTO state VALUES ('sideworkers.v1', ?), ('sideworkers.v1.used-names', '[\"work/sw-review\"]')", [JSON.stringify([{ house: "work", name: "sw-review", parent: "sibling" }])]);
-  legacy.close();
-  expect(() => sideworkerBackupStamp(path)).toThrow("Close all sideworkers before backup or restore");
-  const closed = new Database(path);
-  closed.run("UPDATE state SET value = '[]' WHERE key = 'sideworkers.v1'");
-  closed.close();
-  expect(sideworkerBackupStamp(path)).toBe('["work/sw-review"]');
-});
 
 test("a copy is discarded when a VM began writing it meanwhile: one started, or one frozen and resumed by someone else", async () => {
   for (const change of ["started", "resumed"] as const) {
@@ -711,17 +699,6 @@ test("a copy is discarded when a VM began writing it meanwhile: one started, or 
   }
 });
 
-test("import refuses current workers even when configured pets are stopped", async () => {
-  const { file } = await exported();
-  const target = await household();
-  target.runtime.containers.clear();
-  const store = new SqliteStore(target.paths.database);
-  setWorkers(store.agentRecords, [{ house: "work", name: "sw-review", parent: "sibling" }]);
-  await expect(importHousehold(target.deps, file, { force: true })).rejects.toThrow("Close all sideworkers before backup or restore");
-  expect(storedWorkers(store.agentRecords).map(({ name }) => name)).toEqual(["sw-review"]);
-  expect(target.runtime.calls).toEqual([]);
-  store.close();
-});
 
 test("a skills export that fails resumes the bots and throws its own failure; a resume that fails too stays recorded, for the next export", async () => {
   for (const resumeFails of [false, true]) {
@@ -1399,3 +1376,86 @@ test("a restore never sets aside over an earlier one of the same second: it take
   expect(readFileSync(`${dest.paths.configFile}${BAK}`, "utf8")).toBe("an earlier restore's aside");
   expect(readFileSync(`${dest.paths.configFile}${BAK}-2`, "utf8")).toBe(mine);
 });
+
+
+// F5.4: every home Household keeps goes into a backup and back, named by the restored database.
+
+/** House work with an open sideworker sw-one (starting, its home with a session), a closed one's kept home sw-old, and a dormant bot's home. */
+async function withRecordedHomes() {
+  const setup = await household();
+  const store = new SqliteStore(setup.paths.database);
+  const own = (name: string, role: "bot" | "sideworker", parent?: string) => store.incarnations.claim("work", name, store.incarnations.ensure("work", name, role, parent)!.id);
+  const sibling = store.incarnations.ensure("work", "sibling", "bot")!;
+  store.incarnations.claim("work", "sibling", sibling.id);
+  own("sw-one", "sideworker", sibling.id);
+  own("sw-old", "sideworker", sibling.id);
+  own("gone-bot", "bot");
+  setWorkers(store.agentRecords, [{ house: "work", name: "sw-one", parent: "sibling", starting: { task: "review it" } }]);
+  store.close();
+  for (const name of ["sw-one", "sw-old", "gone-bot"]) setup.runtime.volumes.set(`household.work.${name}.home`, { "session.jsonl": `${name}'s session` });
+  return setup;
+}
+
+test("an export carries every home Household keeps: its bots', an open sideworker's (its session), a closed one's kept home, a dormant bot's", async () => {
+  const setup = await withRecordedHomes();
+  const file = join(tempDir(), "homes.tar.gz");
+  await exportHousehold(setup.deps, file);
+  const listing = (await runCommand(["tar", "-tzf", file])).stdout;
+  for (const name of ["sibling", "sw-one", "sw-old", "gone-bot"]) expect(listing).toContain(`./volumes/household.work.${name}.home.tar`);
+  expect(setup.lines).toContain("home of work/sw-one: home household.work.sw-one.home (bot not running)");
+  // Restored: each home named by the restored database; the starting worker marked, said in the notes.
+  const dest = blank();
+  await importHousehold(dest.deps, file);
+  for (const name of ["sibling", "sw-one", "sw-old", "gone-bot"]) expect(dest.runtime.volumes.has(`household.work.${name}.home`)).toBe(true);
+  expect(dest.runtime.volumes.get("household.work.sw-one.home")).toEqual({ "session.jsonl": "sw-one's session" });
+  expect(dest.lines).toContain("sideworker work/sw-one was starting when the backup was made: its task is sent again once Household starts (its bot's place says so)");
+  const store = new SqliteStore(dest.paths.database);
+  expect(storedWorkers(store.agentRecords)[0]).toMatchObject({ name: "sw-one", starting: { task: "review it", restored: true } });
+  store.close();
+  expect(existsSync(join(dest.paths.stateDir, "parked"))).toBe(false);
+});
+
+test("a restore refuses a database whose homes are not its workspaces' own, or a sideworker of a bot its workspace lacks; homes of a workspace not restored are parked", async () => {
+  const setup = await withRecordedHomes();
+  const file = join(tempDir(), "homes.tar.gz");
+  await exportHousehold(setup.deps, file);
+  const refuse = async (change: (db: Database) => void, says: string) => {
+    const dest = blank();
+    expect(await fails(importHousehold(dest.deps, await altered(file, (dir) => { const db = new Database(join(dir, "household.db")); change(db); db.close(); })))).toStartWith(says);
+    expect(existsSync(dest.paths.configFile)).toBe(false);
+  };
+  await refuse((db) => db.run("UPDATE incarnations SET house = 'other' WHERE name = 'sw-old'"), "not a Household backup: its database records the home of work/sw-old as another workspace's bot's");
+  await refuse((db) => db.run("UPDATE agents SET parent = 'nobody' WHERE name = 'sw-one'"), "not a Household backup: its database records sideworker work/sw-one working for a bot its workspace does not have");
+  await refuse((db) => db.run("UPDATE home_owners SET name = 'a/../b' WHERE name = 'sw-old'"), "not a Household backup: its database records a home under a name Household does not take");
+  // A home its database records in a workspace the restored config does not have: parked, never restored.
+  const dest = blank();
+  await importHousehold(dest.deps, await altered(file, (dir) => {
+    const db = new Database(join(dir, "household.db"));
+    db.run("UPDATE home_owners SET house = 'gone' WHERE name = 'gone-bot'");
+    db.run("UPDATE incarnations SET house = 'gone' WHERE name = 'gone-bot'");
+    db.close();
+    renameSync(join(dir, "volumes", "household.work.gone-bot.home.tar"), join(dir, "volumes", "household.gone.gone-bot.home.tar"));
+  }));
+  expect(dest.runtime.volumes.has("household.gone.gone-bot.home")).toBe(false);
+  expect(parkedIn(dest.paths.stateDir).index.entries).toEqual([{ name: "volumes", label: "bot homes no restored bot has", reason: "unclaimed", files: ["household.gone.gone-bot.home.tar"] }]);
+});
+
+test("a restore no longer refuses because the current Household has sideworkers: only a VM alive does", async () => {
+  const { file } = await exported();
+  const target = await household();
+  target.runtime.containers.clear();
+  const store = new SqliteStore(target.paths.database);
+  setWorkers(store.agentRecords, [{ house: "work", name: "sw-review", parent: "sibling" }]);
+  store.close();
+  await importHousehold(target.deps, file, { force: true });
+  expect(target.lines.at(-1)).toBe(NEXT);
+});
+
+test("an export bigger than a restore takes is refused before anything is written", async () => {
+  const setup = await renamedParked("20261103T221507Z-huge");
+  const tar = join(setup.paths.stateDir, "parked", "20261103T221507Z-huge", "volumes", "household.work.ghost.home.tar");
+  expect((await runCommand(["truncate", "-s", "21G", tar])).ok).toBe(true);
+  const file = join(tempDir(), "huge.tar.gz");
+  expect(await fails(exportHousehold(setup.deps, file))).toMatch(/^this backup would be 2[12] GiB, more than a restore takes \(20 GiB\): nothing was written$/);
+  expect(existsSync(file)).toBe(false);
+}, 120_000);

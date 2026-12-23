@@ -29,4 +29,4 @@ Say you ask your bot: "The site's tests fail since the framework upgrade. Get a 
 - It does not get its bot's instructions. Those live in the bot's working folder `~/work`, and a worker never starts there: keep projects you hand to workers elsewhere in the bot's home, such as `~/projects`.
 - Each worker holds its full VM size from the workspace's [resources](../resources/) until closed.
 - When a worker shares the bot's live folder, never let both bind-mount one directory into containers: two databases on one data directory corrupt it.
-- A backup pauses a worker for a moment while its bot's files are copied. A restore still needs every worker closed. See [Back up and move](../backup/).
+- A backup pauses a worker for a moment while its bot's files are copied, and carries its session. See [Back up and move](../backup/).

@@ -1,6 +1,3 @@
-import { Database } from "bun:sqlite";
-import { SIDEWORKER_STATE_KEY } from "./sideworkers";
-import { LEGACY_AGENT_KEYS } from "../infra/sqlite-schema";
 import { basename } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { tlsFiles } from "../infra/certificates";
@@ -149,17 +146,3 @@ export interface BackupDeps {
   contributors?: readonly DataContributor[];
 }
 
-/** Workers can write their parent's home and their private sessions are not part of portable backups yet. */
-export function sideworkerBackupStamp(path: string): string {
-  const db = new Database(path, { readonly: true });
-  try {
-    const value = (key: string) => db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?").get(key)?.value;
-    // The sideworkers' records: in the agents' records from B15 on (a closed one's is removed), under the old key in a
-    // database from before (an archive's, before it is migrated).
-    const agents = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get();
-    const running = agents ? db.query<{ n: number }, []>("SELECT count(*) AS n FROM agents WHERE role = 'sideworker'").get()!.n : JSON.parse(value(LEGACY_AGENT_KEYS.sideworkers) ?? "[]").length;
-    if (running) throw new HouseholdError("Close all sideworkers before backup or restore: they share bot files and their sessions are not included in backups yet.");
-    // Used names persist after close, so a worker created and closed during export also invalidates it.
-    return value(`${SIDEWORKER_STATE_KEY}.used-names`) ?? "[]";
-  } finally { db.close(); }
-}

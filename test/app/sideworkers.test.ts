@@ -1027,3 +1027,16 @@ test("no sideworker spawns while a backup copies its bot's home or its workspace
   await spawned(f, parent, task);
   expect(f.workers.list("home")).toHaveLength(1);
 });
+
+
+test("a worker restored from a backup while it was starting: its bot's place hears that its task goes again, once; then it starts as ever", async () => {
+  const announced: string[] = [];
+  const f = fixture({ announce: async (_worker, text) => { announced.push(text); return undefined; }, placed: () => true });
+  setWorkers(f.store.agentRecords, [{ house: "home", name: "sw-review", parent: "parent", cwd: task.cwd, createdAt: 1, cpus: 1, memoryMiB: 512, starting: { task: task.task, restored: true } }]);
+  const restored = new Sideworkers(f.deps);
+  restored.resumeStarts();
+  await restored.started("home", "sw-review");
+  expect(announced.filter((text) => text.includes("was restored from a backup"))).toHaveLength(1);
+  expect(f.sent).toContainEqual({ house: "home", pet: "sw-review", text: task.task });
+  expect(storedWorkers(f.store.agentRecords)[0]!.starting).toBeUndefined();
+});

@@ -58,7 +58,7 @@ export interface SideworkerRecord {
    * Still starting: its task is not given yet (kept here so a Household restart meanwhile resumes the start).
    * `reused`: its name was used before, so its thread may hold an earlier worker's history and is never removed.
    */
-  starting?: { task: string; reused?: boolean };
+  starting?: { task: string; reused?: boolean; /** Restored from a backup still starting: its task is sent again, said so. */ restored?: true };
 }
 /** Stable across daemon restarts: the task is queued once and precedes startup follow-ups. */
 export const sideworkerTaskRef = (worker: Pick<SideworkerRecord, "name" | "createdAt">) =>
@@ -74,6 +74,10 @@ export function sideworkerStarting(worker: Pick<SideworkerRecord, "name" | "pare
 /** The same notice when the worker did not come up: why, and that nothing of it runs. */
 export function sideworkerFailed(worker: Pick<SideworkerRecord, "name">, reason: string): string {
   return cardText({ title: `❌ Sideworker ⛏️ ${html(worker.name)} did not start`, note: html(reason) });
+}
+/** The notice in its parent's place that a worker restored from a backup is started again, its task sent again. */
+export function sideworkerRestored(worker: Pick<SideworkerRecord, "name">): string {
+  return cardText({ title: `⛏️ ${html(worker.name)} was restored from a backup`, note: "Its task is sent again: it may already have had it before the backup was made." });
 }
 /** The notice in its parent's place that a worker was spawned (a button to its thread goes under it). */
 export function sideworkerSpawned(worker: Pick<SideworkerRecord, "name" | "parent" | "cwd" | "worktree">): string {
@@ -560,7 +564,14 @@ export class Sideworkers {
    */
   private async begin(caller: PetIdentity, record: SideworkerRecord, announce: boolean, placed = false): Promise<void> {
     const { house, name, worktree } = record;
-    const { task, reused } = record.starting!;
+    const { task, reused, restored } = record.starting!;
+    // Restored from a backup while it was starting: its bot's place hears that its task goes again (Q9).
+    if (restored) {
+      await this.deps.announce?.(structuredClone(record), sideworkerRestored(record)).catch(() => undefined);
+      if (this.records.includes(record)) {
+        try { this.patch(record, { starting: { task, ...(reused ? { reused } : {}) } }); } catch { this.deps.log(`sideworker ${house}/${name}: its restored start could not be recorded`); }
+      }
+    }
     if (announce) {
       const announcement = await this.deps.announce?.(structuredClone(record), sideworkerStarting(record)).catch(() => undefined);
       if (announcement && this.records.includes(record)) {
