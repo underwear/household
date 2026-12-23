@@ -3,6 +3,23 @@ import { linkSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utim
 import { basename, dirname, join } from "node:path";
 import { OwnerError } from "../core/errors";
 
+/**
+ * How far ahead of `Date.now()` a file's time may be and still be now: a file written this instant is often a fraction of
+ * a millisecond ahead (its time is finer than the clock read). Further ahead, the clock was stepped back since.
+ */
+export const CLOCK_LEEWAY_MS = 1_000;
+
+/**
+ * How long ago `at` was, as of `now`: a time a little ahead (within CLOCK_LEEWAY_MS) is now (0). One clearly ahead (the
+ * clock stepped back since) is long ago when `aheadIsOld` (what has no other way to be found gone, a mutex, must not
+ * wait on it for good), else now (what is found gone otherwise, a pid, or ages out once the clock passes it).
+ */
+export function elapsedSince(at: number, now: number = Date.now(), aheadIsOld = true): number {
+  const elapsed = now - at;
+  if (elapsed < -CLOCK_LEEWAY_MS && aheadIsOld) return Number.POSITIVE_INFINITY;
+  return Math.max(0, elapsed);
+}
+
 /** A lock older than this is left over: an edit holds it for milliseconds. */
 const STALE_MS = 30_000;
 
@@ -116,7 +133,7 @@ export function sweepTemporaries(path: string, olderThanMs = LEFTOVER_MS): void 
   let names: string[];
   try { names = readdirSync(dir); } catch { return; }
   for (const name of names.filter((each) => leftover.test(each))) {
-    try { if (Date.now() - statSync(join(dir, name)).mtimeMs >= olderThanMs) rmSync(join(dir, name), { force: true }); } catch { /* gone meanwhile */ }
+    try { if (elapsedSince(statSync(join(dir, name)).mtimeMs, Date.now(), false) >= olderThanMs) rmSync(join(dir, name), { force: true }); } catch { /* gone meanwhile */ }
   }
 }
 
@@ -124,7 +141,7 @@ export function sweepTemporaries(path: string, olderThanMs = LEFTOVER_MS): void 
 function holderOf(lock: string): number | "stale" | undefined {
   let pid: number;
   try {
-    if (Date.now() - statSync(lock).mtimeMs > STALE_MS) return "stale";
+    if (elapsedSince(statSync(lock).mtimeMs, Date.now(), false) > STALE_MS) return "stale"; // its pid says if it is gone
     pid = Number(readFileSync(lock, "utf8"));
   } catch {
     return undefined; // removed meanwhile: the next try takes it

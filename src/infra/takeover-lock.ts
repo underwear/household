@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { linkSync, lstatSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
-import { createWhole, sweepTemporaries, temporaryOf, writeWhole } from "./file-lock";
+import { createWhole, elapsedSince, sweepTemporaries, temporaryOf, writeWhole } from "./file-lock";
 
 /*
  * The takeover machinery of Household's two state-dir locks, `daemon.lock` (infra/instance-lock.ts) and `backup.lock`
@@ -17,8 +17,8 @@ import { createWhole, sweepTemporaries, temporaryOf, writeWhole } from "./file-l
  * and never has to be put back.
  *
  * The mutex holds its taker's nonce; its taker removes it, only while it is still its own, and checks that right before
- * it writes. A taker that died holding it leaves it: once older than TAKEOVER_MS (or dated in the future: a clock
- * stepped back), it is cleared by one clearer at a time (`<lock>.takeover.clear`, made exclusively), which moves it aside
+ * it writes. A taker that died holding it leaves it: once older than TAKEOVER_MS (or dated clearly in the future: a clock
+ * stepped back; a fraction of a millisecond ahead is a file just written), it is cleared by one clearer at a time (`<lock>.takeover.clear`, made exclusively), which moves it aside
  * and deletes it only if it is the very mutex judged dead, else links it back.
  *
  * What is left: a taker stalled (not dead) past TAKEOVER_MS loses its mutex to a clearer. It finds that out at its check
@@ -40,12 +40,13 @@ export function readText(path: string): string | undefined {
   try { return readFileSync(path, "utf8"); } catch { return undefined; }
 }
 
-/** How long ago `path` was written (0 when it is not there); dated in the future (a clock stepped back): long ago. */
+/**
+ * How long ago `path` was written (0 when it is not there): a file just written, its time a fraction of a millisecond
+ * ahead of the clock, is 0; one dated clearly in the future (a clock stepped back since) is long ago (`elapsedSince`).
+ */
 export function ageOf(path: string, now: () => number = Date.now): number {
   const at = lstatSync(path, { throwIfNoEntry: false })?.mtimeMs;
-  if (at === undefined) return 0;
-  const elapsed = now() - at;
-  return elapsed < 0 ? Number.POSITIVE_INFINITY : elapsed;
+  return at === undefined ? 0 : elapsedSince(at, now());
 }
 
 /** The takeover mutex, held: whether it is still this taker's, and its release (only while it is). */

@@ -1,9 +1,10 @@
 // The takeover machinery both state-dir locks share (infra/takeover-lock.ts): exactly one taker wins a stale lock, a
 // dead taker's mutex is cleared by one clearer, and nothing a crash leaves beside a lock gets in anyone's way.
 import { expect, test } from "bun:test";
-import { readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tryMutex } from "../../src/infra/takeover-lock";
+import { CLOCK_LEEWAY_MS, elapsedSince, sweepTemporaries } from "../../src/infra/file-lock";
+import { ageOf, tryMutex } from "../../src/infra/takeover-lock";
 import { tempDir } from "../helpers";
 
 const taker = join(import.meta.dir, "lock-taker.ts");
@@ -97,4 +98,53 @@ test("a clearer never removes a mutex other than the dead one it judged: one mad
   expect(tryMutex(second.lock, swapAt(2, second.mutex, "fresh"))).toBeUndefined();
   expect(readFileSync(second.mutex, "utf8")).toBe("fresh");
   expect(readdirSync(second.dir)).toEqual(["x.lock.takeover"]);
+});
+
+test("a file just written is now, never long ago: its time is often a fraction of a millisecond ahead of the clock", () => {
+  expect(elapsedSince(1000.4, 1000)).toBe(0);
+  expect(elapsedSince(1000, 1500)).toBe(500);
+  expect(elapsedSince(1000 + CLOCK_LEEWAY_MS + 1, 1000)).toBe(Number.POSITIVE_INFINITY); // the clock stepped back since
+  expect(elapsedSince(1000 + CLOCK_LEEWAY_MS + 1, 1000, false)).toBe(0); // where a pid tells, or it ages out later
+  const dir = tempDir();
+  for (let round = 0; round < 500; round++) {
+    const file = join(dir, `f${round}`);
+    writeFileSync(file, "x");
+    expect(ageOf(file)).toBeLessThan(1_000);
+  }
+});
+
+test("a second taker right after the first never clears its mutex, nor a clearer's `.clear` made just now", () => {
+  const dir = tempDir();
+  const lock = join(dir, "x.lock");
+  for (let round = 0; round < 500; round++) {
+    const first = tryMutex(lock);
+    expect(first?.still()).toBe(true);
+    expect(tryMutex(lock)).toBeUndefined();
+    expect(first!.still()).toBe(true);
+    first!.release();
+  }
+  const mutex = `${lock}.takeover`;
+  const old = new Date(Date.now() - 60_000);
+  for (let round = 0; round < 300; round++) {
+    writeFileSync(mutex, "dead");
+    utimesSync(mutex, old, old);
+    writeFileSync(`${mutex}.clear`, `clearer ${round}`);
+    expect(tryMutex(lock)).toBeUndefined();
+    expect(readFileSync(`${mutex}.clear`, "utf8")).toBe(`clearer ${round}`);
+    expect(readFileSync(mutex, "utf8")).toBe("dead");
+    rmSync(`${mutex}.clear`);
+  }
+});
+
+test("a temporary file just written is swept only where no one writes one (age 0), never by the minute's sweep", () => {
+  const dir = tempDir();
+  const path = join(dir, "parked.json");
+  for (let round = 0; round < 300; round++) {
+    const temporary = join(dir, `.parked.json.${round.toString(16).padStart(8, "0")}.new`);
+    writeFileSync(temporary, "x");
+    sweepTemporaries(path);
+    expect(existsSync(temporary)).toBe(true);
+    sweepTemporaries(path, 0);
+    expect(existsSync(temporary)).toBe(false);
+  }
 });
