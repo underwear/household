@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { CREDENTIAL_SHORT, credentialLength, type CredentialView } from "../core/credentials";
+import { channelSecrets, type ChannelKinds } from "../core/channels";
 import type { Household } from "../core/household";
 import type { ConfigStore } from "../infra/config-store";
 import type { KeyValueStore } from "../infra/sqlite-store";
@@ -55,8 +56,11 @@ export const channelScope = (house: string, chat: string, field: string) => `cha
  * next look on. Only a short HMAC of each value is kept (keyed with this install's own key), never the value.
  */
 export class CredentialTimes {
-  /** `key`: this install's own random key (kept in its state folder), so a noted value cannot be confirmed by a guess offline. */
-  constructor(private readonly store: KeyValueStore, private readonly key: Uint8Array, private readonly now: () => number = Date.now) {}
+  /**
+   * `key`: this install's own random key (kept in its state folder), so a noted value cannot be confirmed by a guess
+   * offline. `kinds`: what tells a channel's secret fields (`channelSecrets`).
+   */
+  constructor(private readonly store: KeyValueStore, private readonly key: Uint8Array, private readonly kinds: () => ChannelKinds, private readonly now: () => number = Date.now) {}
 
   /** Notes the household's keys and secrets as they are now; forgets the ones gone (one added again is new). */
   observe(household: Pick<Household, "keys" | "houses">): void {
@@ -72,10 +76,7 @@ export class CredentialTimes {
     for (const key of household.keys) note(keyScope(key.name), key.value);
     for (const house of household.houses) {
       for (const secret of house.secrets ?? []) note(secretScope(house.name, secret.name), secret.value);
-      for (const channel of house.channels) {
-        note(channelScope(house.name, channel.chat, "token"), channel.token);
-        if (channel.appToken) note(channelScope(house.name, channel.chat, "appToken"), channel.appToken);
-      }
+      for (const channel of house.channels) for (const [field, value] of channelSecrets(this.kinds(), channel)) note(channelScope(house.name, channel.chat, field), value);
     }
     const after: Stored = { seeded: true, entries };
     if (JSON.stringify(after) !== JSON.stringify(before)) this.store.set(STORE_KEY, JSON.stringify(after));
@@ -120,7 +121,7 @@ type Generated = z.infer<typeof generatedSchema>;
  * later never push it out. A mark no saved field holds is dropped; a token of unknown origin counts as typed.
  */
 export class GeneratedTokens {
-  constructor(private readonly store: KeyValueStore, private readonly key: Uint8Array, private readonly now: () => number = Date.now) {}
+  constructor(private readonly store: KeyValueStore, private readonly key: Uint8Array, private readonly kinds: () => ChannelKinds, private readonly now: () => number = Date.now) {}
 
   /** A new token, noted as Household's own (pending until a channel saves it): given once to the form that asked. */
   mint(): string {
@@ -140,7 +141,7 @@ export class GeneratedTokens {
     let pending = before.pending.filter((each) => now - each.at < PENDING_MS);
     const saved: Generated["saved"] = {};
     for (const house of household.houses) for (const channel of house.channels) {
-      for (const [field, value] of [["token", channel.token], ["appToken", channel.appToken]] as const) {
+      for (const [field, value] of channelSecrets(this.kinds(), channel)) {
         if (!value) continue;
         const scope = channelScope(house.name, channel.chat, field), mark = this.mark(value);
         if (before.saved[scope] === mark) saved[scope] = mark;

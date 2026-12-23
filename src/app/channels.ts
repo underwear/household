@@ -3,6 +3,7 @@ import { httpMessenger } from "../channel-adapters/http";
 import { SlackBot, SlackChannel, isSlackBotToken, isSlackAppToken, slackPrivate } from "../channel-adapters/slack";
 import { isBotToken, TelegramBot, TelegramChannel, telegramDm, telegramGroup, telegramPlainGroup, telegramPrivate } from "../channel-adapters/telegram";
 import { WEB_CHAT, WebChannel, webChat } from "../channel-adapters/web";
+import type { Channel } from "../core/channel";
 import { channelKey, channelName, defaultPet, petPlaceKey, shownKind, type ChannelConfig } from "../core/channels";
 import type { MessengerContribution, Opened, WantedChannel } from "../core/messenger";
 import { fieldIssueWords } from "../core/workspace-problems";
@@ -23,8 +24,8 @@ export interface ChannelDeps {
   /** The one lock per bot (`BotReservations`): a bot's poller takes it before it reads. None: nothing else reads bots. */
   reservations?: Pick<BotReservations, "hold">;
   /**
-   * Messengers besides core's, by the kinds they open (a plugin's), asked on every call; a kind core's own messengers
-   * open stays theirs. None: core's only.
+   * Messengers besides core's, by the kinds they open (a plugin's), asked on every call, each the same object from call
+   * to call (what it opened is held as its own); a kind core's own messengers open stays theirs. None: core's only.
    */
   messengers?: () => ReadonlyMap<string, MessengerContribution>;
 }
@@ -218,6 +219,9 @@ function webMessenger(): MessengerContribution {
  * house, kind, chat and bot token) is the same instance as before; one that is new or changed (another bot, its token
  * rotated) is a new one, not started. A channel this build cannot read (`ChannelConfig.unavailable`: its kind unknown,
  * its fields refused) reaches no messenger and holds no bot: it opens nothing. Each problem is logged when it is new.
+ * A messenger answers only for what it was asked: what it gives for any other channel (core's own among them) is
+ * ignored, and said; an instance it gives that is another channel's (given for another one now, or held by another
+ * messenger or another workspace) opens nothing; one that throws leaves its channels closed, and the rest open.
  */
 export function openChannels({ state, events, telegramApi, reservedPorts, reservations, messengers }: ChannelDeps): OpenChannels {
   const telegram = telegramMessenger({ state, events, telegramApi, reservations });
@@ -230,6 +234,10 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
   ]);
   /** Problems already logged, by `house/key`: a reload logs only what is new. */
   let logged = new Map<string, string>();
+  /** Each channel opened on the last call: whose (its messenger) and which workspace's (an opened channel is one workspace's). */
+  let held = new Map<Channel, { messenger: MessengerContribution; house: string }>();
+  /** The messengers that gave back channels they were not asked of on the last call (said once, while they go on). */
+  let strays = new Set<MessengerContribution>();
   return (houses) => {
     const contributed = messengers?.() ?? new Map<string, MessengerContribution>();
     const messengerOf = (kind: string) => core.get(kind) ?? contributed.get(kind);
@@ -245,7 +253,32 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
       if (messenger) asked.get(messenger)!.push(each);
     }
     const results = new Map<string, Opened>();
-    for (const [messenger, theirs] of asked) for (const [id, result] of messenger.reconcile(theirs, reserved)) results.set(id, result);
+    const [nextHeld, nextStrays] = [new Map<Channel, { messenger: MessengerContribution; house: string; id: string }>(), new Set<MessengerContribution>()];
+    for (const [messenger, theirs] of asked) {
+      const mine = new Map(theirs.map((each) => [each.id, each]));
+      // What it gave, read whole before any of it counts: one that throws opens none of its channels.
+      let given: [string, Opened][];
+      try { given = [...messenger.reconcile(theirs, reserved)]; }
+      catch {
+        for (const { id } of theirs) results.set(id, { problem: "its messenger failed while opening it" });
+        continue;
+      }
+      for (const [id, result] of given) {
+        const one = mine.get(id);
+        if (!one) { nextStrays.add(messenger); continue; }
+        const channel = result?.channel;
+        if (!channel) { if (typeof result?.problem === "string") results.set(id, { problem: result.problem }); continue; }
+        // One instance is one channel, one messenger's, one workspace's.
+        const now = nextHeld.get(channel), before = held.get(channel);
+        if ((now && now.id !== id) || (before && (before.messenger !== messenger || before.house !== one.house.name))) {
+          results.set(id, { problem: "its messenger gave a channel another one has" });
+          continue;
+        }
+        nextHeld.set(channel, { messenger, house: one.house.name, id });
+        results.set(id, { channel });
+      }
+    }
+    for (const messenger of nextStrays) if (!strays.has(messenger)) events.error("a messenger gave back channels it was not asked to open: they are ignored");
     const opened = new Map<string, Map<string, Opened>>();
     const nextLogged = new Map<string, string>();
     for (const { id, house, key, config } of wanted) {
@@ -261,6 +294,8 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
     }
     for (const house of houses) if (!opened.has(house.name)) opened.set(house.name, new Map());
     logged = nextLogged;
+    held = nextHeld;
+    strays = nextStrays;
     return opened;
   };
 }

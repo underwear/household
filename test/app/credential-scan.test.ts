@@ -110,7 +110,7 @@ function fixture() {
   const previews = [{ id: "p1", house: "work", pet: "sibling", port: 3000, title: "App", status: "active" as const, requested_at: new Date().toISOString() }];
   const eventLog = join(dir, "events.jsonl");
   const environmentResult = { status: "complete" as const, logPath: "/home/agent/environment/setup.log", statusPath: "/home/agent/environment/setup.status" };
-  const times = new CredentialTimes(db, new Uint8Array(32).fill(3)), tokens = new GeneratedTokens(db, new Uint8Array(32).fill(3));
+  const times = new CredentialTimes(db, new Uint8Array(32).fill(3), knownChannelKinds), tokens = new GeneratedTokens(db, new Uint8Array(32).fill(3), knownChannelKinds);
   // As the daemon does: every write noted under the config's lock; reads never note.
   reconcileCredentials(store, times, tokens);
   const handle: ApiHandler = webRoutes({

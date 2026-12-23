@@ -25,7 +25,7 @@ test("write-only credentials: every route of the scout router answers 2xx somewh
   const capabilities = new Capabilities(config, store, async () => {});
   const drafts = new ScoutDrafts({ config, store, capabilities, applied: async () => {}, announce: async () => ({ place: "p", ref: { id: 1 } as never }), rewrite: async () => {}, send: () => {}, title: (_h, pet) => pet });
   // What went into a run's VM comes back out of its install log, its logs and its screen: the router masks it.
-  const values = () => householdSecrets(config.loadSync());
+  const values = () => householdSecrets(config.loadSync(), knownChannelKinds());
   const tests = new CapabilityTests({ store, secrets: values, launch: async () => ({ result: async () => ({ ok: true, output: `installed with ${IN_VM}` }), close: async () => {} }) });
   const run = { id: "scout-1", house: "work", scout: "breaker", parent: "sibling", task: "Look", report: "owner", status: "running", createdAt: 0, startedAt: 0, steps: 0, actions: [], secretRequests: [], files: [], capabilities: [], definition: {} } as unknown as ScoutRun;
   const runs: ScoutRun[] = [run];

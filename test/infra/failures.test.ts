@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { HouseholdError } from "../../src/core/errors";
 import { householdSecrets } from "../../src/core/redact";
@@ -17,7 +18,7 @@ test("an unexpected failure's whole log line is masked, the request's path too; 
 
 test("the log's inventory of credentials has every inbox URL's credentials: its user and password, token-shaped segments, its query; the owner's log keeps its host and path", () => {
   const household = { keys: [], houses: [{ name: "work", channels: [], inboxes: [{ source: { kind: "rss", url: "https://u:pw@example.com/feeds/alice-private-feed-2024/rss?k=ab", headers: {} } }] }] } as unknown as Household;
-  const values = householdSecrets(household);
+  const values = householdSecrets(household, knownChannelKinds());
   for (const unit of ["u:pw@", "alice-private-feed-2024", "?k=ab", "k=ab"]) expect(values).toContain(unit);
   for (const part of ["example.com", "/feeds/alice-private-feed-2024/rss", "https://u:pw@example.com/feeds/alice-private-feed-2024/rss?k=ab"]) expect(values).not.toContain(part);
 });

@@ -27,7 +27,7 @@ async function fixture() {
   let launched = 0;
   /** What the test VM's install log says (a script may echo its key). */
   let output = "installed";
-  const tests = new CapabilityTests({ store, secrets: () => householdSecrets(config.loadSync()), launch: async () => { launched++; return { result: async () => ({ ok: true, output }), close: async () => {} }; } });
+  const tests = new CapabilityTests({ store, secrets: () => householdSecrets(config.loadSync(), knownChannelKinds()), launch: async () => { launched++; return { result: async () => ({ ok: true, output }), close: async () => {} }; } });
   const routes = scoutRoutes({ config, storage: new ScoutStorage(root), capabilities, tests, scouts: { list: h => runs.filter(r => r.house === h), cancel: async (c, id) => { const r = runs.find(r => r.house === c.house && r.id === id)!; r.status = "cancelled"; return { status: r.status }; }, redact: (_h, _r, text) => text }, apply: async () => {}, applySecrets: async () => {} });
   const call = async (method: string, suffix: string, data?: unknown) => routes(new Request(`http://local/api/houses/work/${suffix}`, { method, ...(data === undefined ? {} : { body: JSON.stringify(data), headers: { "content-type": "application/json" } }) }));
   const json = async (method: string, suffix: string, data?: unknown) => (await call(method, suffix, data))!.json();

@@ -545,7 +545,7 @@ export async function startDaemon(deps: DaemonDeps) {
   let monitoring: Monitoring | undefined;
   // What a bot may be told of a failure, and the owner's log of the rest: every secret of the config and of a scout taken out.
   /** Every secret saved in the config, whether published or not: what logs and errors mask. */
-  const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold) : [], ...lastRead ? householdSecrets(lastRead) : []];
+  const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold, knownChannelKinds()) : [], ...lastRead ? householdSecrets(lastRead, knownChannelKinds()) : []];
   const failures = failureLog((text) => events.error(text), (house, pet) => [...savedSecrets(), ...scouts.secretValues(house, pet)]);
   /**
    * An error's words as the log may keep them: the config's secrets, `more` (a connector's own), and every credential
@@ -644,7 +644,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const household = await config.load();
       try { await pets.inventory(); } catch (error) {
         // Redacted with the config just read (this runs before any config is applied): never withheld whole.
-        const why = (() => { try { return redactSecrets(error instanceof Error ? error.message : describeError(error), householdSecrets(household)); } catch { return "[details withheld: they could not be redacted]"; } })();
+        const why = (() => { try { return redactSecrets(error instanceof Error ? error.message : describeError(error), householdSecrets(household, knownChannelKinds())); } catch { return "[details withheld: they could not be redacted]"; } })();
         logFailure(() => `the bots' home folders from before this version are not looked at yet: the VMs could not be listed (${why}); Household tries again at the next reload, and nothing is archived or refused meanwhile`);
         return;
       }
@@ -896,8 +896,8 @@ export async function startDaemon(deps: DaemonDeps) {
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
   const allowances = new KeyAllowances(records, (text) => events.info(text));
   // When keys and secrets were added and replaced: the config keeps no times, so each reload notes what changed.
-  const credentialTimes = new CredentialTimes(records, credentialKey);
-  const generatedTokens = new GeneratedTokens(records, credentialKey);
+  const credentialTimes = new CredentialTimes(records, credentialKey, knownChannelKinds);
+  const generatedTokens = new GeneratedTokens(records, credentialKey, knownChannelKinds);
   // Noted from every write of the config under its lock, and from the current config at each reload: never a snapshot.
   const credentials = reconcileCredentials(config, credentialTimes, generatedTokens);
   let appliedHousehold: Household | undefined;
@@ -2387,7 +2387,7 @@ export async function startDaemon(deps: DaemonDeps) {
           endedRuns: (house) => scouts.list(house).filter((run) => ["done", "failed", "cancelled"].includes(run.status))
             .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent })),
           // As the logs' redactor has them: the workspace's, its scout runs' (in their VMs), live sign-in tokens.
-          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, [...lastRead ? chatSecrets(lastRead) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens()]) : [],
+          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, knownChannelKinds(), [...lastRead ? chatSecrets(lastRead, knownChannelKinds()) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens()]) : [],
         }),
         scoutRoutes: scoutRoutes({config,storage:scoutStorage,scouts,capabilities,drafts:scoutDrafts,tests:capabilityTests,apply:applyConfig,applySecrets,
           vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,

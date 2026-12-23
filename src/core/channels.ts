@@ -265,6 +265,19 @@ export function channelField(channel: ChannelConfig, key: string): unknown {
 }
 
 /**
+ * A channel's secret values, by field key: its token always (what it holds, empty too), and, when set, its app token
+ * and every other field its kind marks secret (`ChannelKindField.secret`), wherever the channel keeps it (one of its
+ * `fields` too). Of a kind `kinds` does not have: its token and app token.
+ */
+export function channelSecrets(kinds: ChannelKinds, channel: ChannelConfig): [key: string, value: string][] {
+  const keys = new Set(["token", "appToken", ...(kinds.get(channel.kind)?.fields ?? []).filter(({ secret }) => secret).map(({ key }) => key)]);
+  return [...keys].flatMap((key): [string, string][] => {
+    const value = channelField(channel, key);
+    return typeof value === "string" && (key === "token" || value !== "") ? [[key, value]] : [];
+  });
+}
+
+/**
  * A channel's own fields as its kind's schema read them, split as `ChannelConfig` holds them: those it names, and the
  * rest as `fields`. `token` and `chat` as text (a chat id YAML keeps as a number).
  */
