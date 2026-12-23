@@ -114,6 +114,8 @@ function fixture() {
   // As the daemon does: every write noted under the config's lock; reads never note.
   reconcileCredentials(store, times, tokens);
   const handle: ApiHandler = webRoutes({
+    // Parked data: stand-ins (app/parked.ts is tested on its own); no credential in what they say.
+    parked: { list: () => ({ entries: [], unreadable: [] }), restore: async () => [], remove: async () => {} },
     auth,
     config: store,
     agents: knownAgents(),
@@ -289,6 +291,9 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("PUT", `${W}/resources`, { cpus: 8, memoryMiB: 8192 }, 200);
   await scan("PUT", `${W}/sideworker-profiles`, { profiles: [{ name: "review", agent: "claude-code-tmux", key: "claude", model: "sonnet" }] }, 200);
   await scan("PUT", "/api/timezone", { timezone: "Europe/Madrid" }, 200);
+  await scan("GET", "/api/parked", undefined, 200);
+  await scan("POST", "/api/parked/r/e/restore", {}, 200);
+  await scan("DELETE", "/api/parked/r/e", undefined, 200);
 
   // Bots: added, changed; their pages' parts.
   await scan("POST", `${W}/pets`, { name: "chair", key: "claude", channels: [] }, 201);

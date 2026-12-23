@@ -2,6 +2,7 @@ import { ScoutDetailPage } from "./components/scouts";
 import { ScoutDraftPage } from "./components/scout-drafts";
 import { CapabilityPage } from "./components/capabilities";
 import { TimezoneSettings } from "./components/timezone-settings";
+import { BackupPage } from "./components/backup";
 import { useCallback, useEffect, useState } from "react";
 import { api, SignedOut, whenSignedOut, type WorkspaceView, type KeyView, type MeView } from "./api";
 import { useDialog } from "./components/dialog";
@@ -126,6 +127,7 @@ export function App() {
             <KeysSection keys={keys} houses={houses.map((each) => each.name)} providers={me.providers} noteMax={me.noteMax} refresh={refresh} notify={notify} />
           </Page>
         )}
+        {route.page === "backup" && <BackupPage notify={notify} />}
         {route.page === "workspace" && house && <WorkspacePage key={house.name} house={house} tab={route.tab} bot={route.bot} known={me} keys={keys} capacity={capacity} refresh={refresh} notify={notify} />}
         {route.page === "capability" && house && <CapabilityPage key={`${house.name}/${route.capability}`} house={house} name={route.capability} refresh={refresh} notify={notify} />}
         {route.page === "scout-draft" && house && <ScoutDraftPage key={`${house.name}/${route.draft}`} house={house} id={route.draft} refresh={refresh} notify={notify} />}

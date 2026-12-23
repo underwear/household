@@ -4128,3 +4128,17 @@ test("the export's side checks the copy it is sent: one cut short is no archive"
     await control.stop();
   }
 });
+
+test("`/api/parked`: the admin's and the CLI's one way to parked data; replacing what is in the way is refused while Household runs", async () => {
+  const { paths, config, deps } = setup();
+  await config.createHouse("work");
+  const daemon = await startDaemon(deps);
+  try {
+    const api = (method: string, path: string, body?: unknown) => callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method, path, ...(body === undefined ? {} : { body }) });
+    expect((await api("GET", "/api/parked"))!.body).toEqual({ entries: [], unreadable: [] });
+    expect((await api("POST", "/api/parked/a/b/restore", { force: true }))!).toEqual({ status: 409, body: { error: "replacing what is in the way needs Household stopped: stop it, then run `house parked restore <entry> --force`" } });
+    expect((await api("DELETE", "/api/parked/a/b"))!).toEqual({ status: 400, body: { error: "no parked entry a/b" } });
+  } finally {
+    await daemon.stop();
+  }
+});

@@ -14,6 +14,7 @@ import { releasedImageFor } from "../app/agent-images";
 import { exportHousehold } from "../app/export";
 import { importHousehold } from "../app/import";
 import { abandonImport, releaseHeld, takeBackupLock } from "../app/backup-guard";
+import { PARKED_USAGE, runParked } from "./parked";
 import { backupRuntime } from "../app/backup-runtime";
 import { askDaemonMicrosandbox, microvmRuntime } from "../app/runtime-services";
 import { attachPet } from "../app/attach";
@@ -127,6 +128,7 @@ ${CHAT_USAGE}
   house import <file> [--force]  restore a backup (daemon stopped); --force moves the config and the database
                                  aside and replaces the bots' homes
   house import --abandon [--yes] after a restore cut off midway: put back what it moved aside
+${PARKED_USAGE}
 ${MORE_USAGE}
 ${ENDPOINT_USAGE}
 ${CONNECTOR_USAGE}
@@ -605,6 +607,7 @@ async function main(argv: string[]): Promise<void> {
   if (await runInboxes(paths, command, args)) return;
   if (await runScouts(paths, command, args, values)) return;
   if (await runMigrate(paths, command, args, values)) return;
+  if (await runParked(paths, command, args, values)) return;
   if (await runChat(paths, command, args, values)) return;
   if (await runMore(paths, command, args, values)) return;
   // None of the above. A command alone shows its own usage (`house bot`); one that is none at all is said in a line.

@@ -94,7 +94,8 @@ import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgent
 import { purgeBotData, SupersededError, type BotDataDeps, type FilesOutcome } from "./bot-data";
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
-import { parkedLines } from "./parked";
+import { listParked, parkedLines, removeParked, restoreParked } from "./parked";
+import { backupContributors } from "./backup-data";
 import { backupAtDaemonStart, backupFindings, Freezer, refuseStartForBackup } from "./backup-guard";
 import type { ContainerRuntime } from "../infra/runtime";
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
@@ -2188,6 +2189,15 @@ export async function startDaemon(deps: DaemonDeps) {
     try {
       const handle = webRoutes({
         ...(deps.host ? { host: deps.host } : {}),
+        parked: {
+          list: () => listParked(paths.stateDir, backupContributors(knownCredentialSources(deps.agents))),
+          restore: async (id) => {
+            const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, backupContributors(knownCredentialSources(deps.agents)));
+            askReload(); // the source takes up what it keeps again
+            return written;
+          },
+          remove: (id) => removeParked(paths.stateDir, id),
+        },
         onboarding,
         chatWatches,
         chatWatchers: messengers.chatWatchers,
