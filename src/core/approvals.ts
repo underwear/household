@@ -106,25 +106,72 @@ function expiry(expiresAt: string, now: number): string {
   return remaining <= 0 ? "Expired" : remaining < 60_000 ? "Expires in less than 1 min" : `Expires in ${Math.ceil(remaining / 60_000)} min`;
 }
 
+/** A piece of an approval's title: Household's own words (`text`), or a value from elsewhere (`value`: on one line). */
+export type ApprovalTitlePart = { text: string } | { value: string };
+
+/**
+ * One block of an approval as the owner reads it, in order, whatever shows it (the chat card's HTML, the admin's page):
+ *
+ * - `title`: what is asked, Household's words with the values from elsewhere (`value`) each on one line;
+ * - `quote`: a message itself, a block of its own, its line breaks kept;
+ * - `lines`: one line before the facts (`lead`: what a change does, on one line), then the facts, one per line.
+ *
+ * Everything in a block that comes from a bot or a third party is a value: never markup, never a line of the card's own.
+ */
+export type ApprovalBlock =
+  | { kind: "title"; parts: readonly ApprovalTitlePart[] }
+  | { kind: "quote"; text: string }
+  | { kind: "lines"; lead?: string; facts: readonly ApprovalFact[] };
+
+/**
+ * What an approval shows, as blocks (`ApprovalBlock`): the one source of the chat card's text (`approvalCard`) and of the
+ * admin's page, so both show the same. `account`: the owner's account it acts in.
+ */
+export function approvalBlocks(preview: ApprovalPreview, account: string): ApprovalBlock[] {
+  if (preview.kind === "message") {
+    return [
+      { kind: "title", parts: [{ text: "Send " }, { value: preview.what }, { text: " to " }, { value: preview.to }, { text: "?" }] },
+      ...(preview.text ? [{ kind: "quote" as const, text: preview.text }] : []),
+      {
+        kind: "lines",
+        facts: [
+          { label: "To", value: preview.to },
+          ...(preview.address && preview.address !== preview.to ? [{ label: "Address", value: preview.address }] : []),
+          ...(preview.text ? [] : [{ label: "Message", value: "no text" }]),
+          ...(preview.facts ?? []),
+          ...(preview.from ? [{ label: "From", value: preview.from }, { label: "Account", value: account }] : [{ label: "From", value: account }]),
+        ],
+      },
+    ];
+  }
+  return [
+    { kind: "title", parts: [{ text: "Make this change in " }, { value: preview.where }, { text: "?" }] },
+    { kind: "lines", lead: preview.action, facts: preview.facts ?? [] },
+    { kind: "lines", facts: [{ label: "Account", value: account }] },
+  ];
+}
+
+/** One block as the chat card's HTML: values escaped, on one line or quoted, so none reads as the card's own. */
+function blockHtml(block: ApprovalBlock): string {
+  switch (block.kind) {
+    case "title":
+      return `<b>${block.parts.map((part) => ("value" in part ? html(oneLine(part.value)) : html(part.text))).join("")}</b>`;
+    case "quote":
+      return quoted(block.text);
+    case "lines":
+      return [...(block.lead !== undefined ? [html(oneLine(block.lead))] : []), ...(block.facts.length ? [renderFacts(block.facts)] : [])].join("\n");
+  }
+}
+
 /**
  * One approval card, the same for every connector (and Gmail's later): the text (HTML: everything that comes from
  * elsewhere escaped, and quoted or on one line), its two buttons, and the line each outcome leaves at its end.
- * `account`: the owner's account it acts in.
+ * `account`: the owner's account it acts in. Its text is its blocks (`approvalBlocks`), as the admin shows them too.
  */
 export function approvalCard(preview: ApprovalPreview, { account, expiresAt, now = Date.now() }: { account: string; expiresAt: string; now?: number }) {
   const footer = `<i>${expiry(expiresAt, now)}</i>`;
   const message = preview.kind === "message";
-  const body = message
-    ? [
-      `<b>Send ${html(oneLine(preview.what))} to ${html(oneLine(preview.to))}?</b>`,
-      ...(preview.text ? [quoted(preview.text)] : []),
-      renderFacts([{ label: "To", value: preview.to }, ...(preview.address && preview.address !== preview.to ? [{ label: "Address", value: preview.address }] : []), ...(preview.text ? [] : [{ label: "Message", value: "no text" }]), ...(preview.facts ?? []), ...(preview.from ? [{ label: "From", value: preview.from }, { label: "Account", value: account }] : [{ label: "From", value: account }])]),
-    ].join("\n\n")
-    : [
-      `<b>Make this change in ${html(oneLine(preview.where))}?</b>`,
-      [html(oneLine(preview.action)), ...(preview.facts?.length ? [renderFacts(preview.facts)] : [])].join("\n"),
-      renderFacts([{ label: "Account", value: account }]),
-    ].join("\n\n");
+  const body = approvalBlocks(preview, account).map(blockHtml).join("\n\n");
   const words = message
     ? { working: "Sending…", done: "Sent ✓", denied: "Not sent", expired: "Expired: not sent", failed: "Failed", unknown: "May have been sent: check before sending again", closed: "Not sent: the request closed" }
     : { working: "Changing…", done: "Changed ✓", denied: "Not changed", expired: "Expired: not changed", failed: "Failed", unknown: "May have changed: check the account before asking again", closed: "Not changed: the request closed" };
