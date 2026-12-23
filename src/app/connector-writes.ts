@@ -26,6 +26,8 @@ export interface ConnectorWriteView {
   label?: string;
   /** The owner approved it: what happens after is its result, not its answer. */
   approved?: true;
+  /** Household stopped (or restarted) before it ran: nothing was done, and its card says Household restarted. */
+  restarted?: true;
 }
 /**
  * A change as this service works on it: its view, and what is kept with it. `incarnation`: the asking bot's
@@ -80,6 +82,7 @@ function writeOf(record: StoredApproval): Write | undefined {
     ...(preview !== undefined ? { preview: preview as ApprovalPreview } : {}), ...(typeof label === "string" ? { label } : {}),
     // The owner approved it: decided by them, and not a denial (what happens after is its result).
     ...(record.decidedBy !== undefined && record.decidedBy.via !== "policy" && record.state !== "denied" ? { approved: true as const } : {}),
+    ...(record.endReason !== undefined && record.state === "cancelled" ? { restarted: true as const } : {}),
     house: record.house, pet: record.agent, key: record.idempotencyKey, fingerprint: record.requestHash,
     ...(record.result !== undefined ? { result: record.result } : {}), ...(record.incarnation !== undefined ? { incarnation: record.incarnation } : {}),
   };
@@ -160,8 +163,9 @@ export function connectorWriteCard(write: ConnectorWriteView, now = Date.now(), 
 }
 
 /** How a change ended, for its card: made, denied, expired unanswered, failed after approval, unknown, or closed. */
-export function writeResult(write: Pick<ConnectorWriteView, "state" | "approved" | "expiresAt">, at: Date): ApprovalResult {
+export function writeResult(write: Pick<ConnectorWriteView, "state" | "approved" | "expiresAt" | "restarted">, at: Date): ApprovalResult {
   if (write.state === "succeeded") return "done";
+  if (write.restarted && write.state === "cancelled") return "restarted";
   if (write.state === "unknown") return "unknown";
   if (write.state === "denied") return "denied";
   if (write.approved) return "failed";
@@ -351,7 +355,7 @@ export class ConnectorWrites {
   /** How the bot's call ends: its result once done; the error that ended it before; else what its record says. */
   private finish<T>(w: Write, end: ApprovalEnd, asked: boolean): T {
     const now = writeOf(end.record) ?? w;
-    Object.assign(w, { state: now.state, ...(now.detail !== undefined ? { detail: now.detail } : {}), ...(now.approved ? { approved: true } : {}) });
+    Object.assign(w, { state: now.state, ...(now.detail !== undefined ? { detail: now.detail } : {}), ...(now.approved ? { approved: true } : {}), ...(now.restarted ? { restarted: true } : {}) });
     // Every end of a change the owner was asked about goes on its card (one never asked has none: no entry).
     if (asked) this.settle({ house: w.house, pet: w.pet }, now, (ref) => this.service.cardEnded(w.id, ref));
     if (end.record.state === "done") return (end.result !== undefined ? end.result : structuredClone(end.record.result)) as T;
@@ -360,7 +364,7 @@ export class ConnectorWrites {
   }
   /**
    * What a card of `record` posted before a restart says once it is closed (`ApprovalService.closeOldCards`): what it
-   * asked, and its line: still waiting, decide in the admin; ended by a start (its stored `endReason`, as
+   * asked, and its line: still waiting, decide in the admin; ended by a start or a stop (its stored `endReason`, as
    * `ApprovalStore.claimStart` kept it), «Not sent: Household restarted»; else how it ended. Undefined for a record not
    * of this service.
    */
@@ -370,7 +374,7 @@ export class ConnectorWrites {
     const at = new Date(record.endedAt ?? this.now());
     const card = cardOf(view(w), at.getTime());
     const line = record.state === "preparing" || record.state === "pending" ? "Household restarted: decide in the admin (Approvals)"
-      : card.outcome(record.endReason !== undefined && record.state === "cancelled" ? "restarted" : writeResult(view(w), at), at, timezone, w.detail);
+      : card.outcome(writeResult(view(w), at), at, timezone, w.detail);
     return { text: `${card.body}\n\n${html(line)}`, line };
   }
   /**
@@ -388,7 +392,8 @@ export class ConnectorWrites {
   }
   stop() {
     this.stopped = true;
-    for (const id of this.jobs.keys()) this.service.withdraw(id);
+    // Ended as Household stops, saying so (never «the request closed»), whichever of the two stops first.
+    for (const id of this.jobs.keys()) this.service.withdraw(id, true);
   }
   /**
    * A deleted bot's changes (of its incarnation `incarnation`, and its name's from before incarnations): those waiting

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { HouseholdError } from "../core/errors";
-import { NotDone, OPEN_STATES, type ApprovalDecider, type ApprovalState, type StoredCard } from "../core/approval-records";
+import { NotDone, OPEN_STATES, RESTART_DETAIL, type ApprovalDecider, type ApprovalState, type StoredCard } from "../core/approval-records";
 import type { ApprovalChange, ApprovalStore, StoredApproval } from "../infra/approval-store";
 
 /*
@@ -66,6 +66,8 @@ interface Live {
   bytes: number;
   result?: unknown;
   error?: unknown;
+  /** Withdrawn because Household stops (`withdraw` with `stopping`): it ends as a restart ends it, saying so. */
+  stopping?: boolean;
   release(): void;
 }
 
@@ -96,7 +98,7 @@ const TIMER_MAX = 2 ** 31 - 1;
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 const ENDED: readonly ApprovalState[] = ["done", "failed", "unknown", "denied", "cancelled", "expired"];
-/** What a withdrawal says (its call ended, its bot's access was revoked, it expired while prepared, Household stopped). */
+/** What a withdrawal says (its call ended, its bot's access was revoked, it expired while prepared); a stop says Household restarted. */
 export const WITHDRAWN = "Approval expired, access was revoked or the call was cancelled.";
 
 export class ApprovalService {
@@ -295,9 +297,15 @@ export class ApprovalService {
     if (live?.lockedAt === undefined && record?.state === "pending" && this.now() >= record.expiresAt) this.expire(id);
   }
 
-  /** Withdraws it as its call ending would: cancelled now, or by its decision's own check when it is being decided. */
-  withdraw(id: string): void {
-    this.live.get(id)?.controller.abort();
+  /**
+   * Withdraws it as its call ending would: cancelled now, or by its decision's own check when it is being decided.
+   * `stopping`: because Household stops: it ends as a restart ends it (`stop`), its record and card saying so.
+   */
+  withdraw(id: string, stopping = false): void {
+    const live = this.live.get(id);
+    if (!live) return;
+    if (stopping) live.stopping = true;
+    live.controller.abort();
   }
 
   /** Its end, once it ends (at once for one ended already); undefined for a record this run does not carry. */
@@ -381,7 +389,7 @@ export class ApprovalService {
    */
   private stoppedRefusal(id: string, live: Live): DecisionRefusal {
     live.lockedAt = undefined;
-    if (this.store.get(id)?.durable === false) this.end(id, ["preparing", "pending"], "cancelled", WITHDRAWN);
+    if (this.store.get(id)?.durable === false) this.endStopped(id);
     return { refused: "stopped", words: "Household is stopping: decide once it runs again", closed: false };
   }
 
@@ -404,7 +412,17 @@ export class ApprovalService {
     if (!live || live.lockedAt !== undefined) return;
     // A stop leaves a durable one waiting (the next start keeps it); anything else withdrawn is cancelled.
     if (this.stopped && this.store.get(id)?.durable === true && this.store.get(id)?.state === "pending") return;
+    if (this.stopped || live.stopping) return void this.endStopped(id);
     this.end(id, ["preparing", "pending"], "cancelled", WITHDRAWN);
+  }
+
+  /**
+   * Ended by Household's stop, as a start ends what a crash left (`restartFate`): cancelled, nothing done, its reason
+   * recorded (`endReason`), so its record, its card and its bot say Household restarted, whichever way it stopped.
+   */
+  private endStopped(id: string): void {
+    const reason = this.store.get(id)?.state === "preparing" ? "preparing" : "not-durable";
+    this.end(id, ["preparing", "pending"], "cancelled", RESTART_DETAIL[reason], { endReason: reason });
   }
 
   /** Its expiry, scheduled: one waiting expires, one prepared is withdrawn; one being decided is looked at once released. */

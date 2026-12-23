@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval } from "../../src/app/connector-writes";
+import { ConnectorWrites, connectorWriteCard, connectorWriteResult, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { APPROVAL_CAPS, ApprovalService } from "../../src/app/approvals";
 import { HouseholdError } from "../../src/core/errors";
 import { createHash } from "node:crypto";
@@ -53,6 +53,44 @@ test("denial, cancellation, expiry and shutdown fail closed, including late appr
     expect(s.executions()).toBe(0);
     expect(s.writes.status(caller, accessible)[0]!.state).toBe(end === "denied" ? "denied" : "cancelled");
     if (end !== "stop") await expect(s.writes.run(s.input)).rejects.toThrow();
+  }
+});
+
+test("a change waiting as Household stops ends as a restart ends it, whichever stops first: its record and card say Household restarted, as after a crash", async () => {
+  for (const first of ["writes", "service", "crash"] as const) {
+    const path = join(tempDir(), "household.db");
+    const store = new SqliteStore(path);
+    const lineage = memoryLineage();
+    store.approvals.claimStart({ lineage, now: Date.now(), ...declared });
+    const service = new ApprovalService({ store: store.approvals });
+    const settled: string[] = [];
+    let asked!: () => void;
+    const shown = new Promise<void>((resolve) => { asked = resolve; });
+    const approval: ConnectorWriteApproval = {
+      ask: async (_caller, _write, signal) => { asked(); return new Promise((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true })); },
+      settled: (_caller, write) => settled.push(connectorWriteResult(write, new Date()).line),
+    };
+    const writes = new ConnectorWrites(store, approval, Date.now, 600_000, () => "life", undefined, service);
+    const input = { caller, provider: "slack" as const, connection: "account", account: "Team", operation: "chat.postMessage", params: { channel: "C123", text: "hello" }, clientRequestId: `stop-${first}`, signal: new AbortController().signal, validate: () => {}, execute: async () => ({ sent: "1" }) };
+    const call = writes.run(input).catch((error: unknown) => error);
+    await shown;
+    let record;
+    if (first === "crash") {
+      // Nothing stops: the next start ends what it left.
+      const next = new SqliteStore(path);
+      next.approvals.claimStart({ lineage, now: Date.now(), ...declared });
+      record = next.approvals.list()[0]!;
+      next.close();
+    } else {
+      if (first === "writes") { writes.stop(); service.stop(); } else { service.stop(); writes.stop(); }
+      expect(String(await call)).toContain("Household restarted before you decided; nothing was done.");
+      expect(settled).toEqual(["Not changed: Household restarted"]);
+      record = store.approvals.list()[0]!;
+    }
+    expect([first, record.state, record.detail, record.endReason]).toEqual([first, "cancelled", "Household restarted before you decided; nothing was done.", "not-durable"]);
+    // As the next start reads it back, and closes a card it left.
+    const reread = new SqliteStore(path).approvals.list()[0]!;
+    expect([first, reread.endReason, writes.closing(reread)!.line]).toEqual([first, "not-durable", "Not changed: Household restarted"]);
   }
 });
 

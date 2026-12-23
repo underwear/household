@@ -300,13 +300,13 @@ test("a basis tampered with since the owner saw it: cancelled at the claim, noth
   expect(executed).toBe(0);
 });
 
-test("a stop leaves a durable record waiting, nobody deciding it; one of this run's ends with it", async () => {
+test("a stop leaves a durable record waiting, nobody deciding it; one of this run's ends with it, saying Household restarted as a crash's start would", async () => {
   const s = setup();
   const durable = s.waiting();
   const inRun = s.waiting({}, { durable: false });
   s.service.stop();
   expect(s.store.approvals.get(durable.id)!.state).toBe("pending");
-  expect((await inRun.ended).record).toMatchObject({ state: "cancelled", detail: WITHDRAWN });
+  expect((await inRun.ended).record).toMatchObject({ state: "cancelled", detail: "Household restarted before you decided; nothing was done.", endReason: "not-durable" });
   expect(durable.calls.execute + inRun.calls.execute).toBe(0);
 });
 
