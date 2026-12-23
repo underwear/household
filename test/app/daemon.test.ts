@@ -1,6 +1,5 @@
 import { homesRoot } from "../../src/app/homes";
 import { saveThroughDaemon } from "../../src/app/export";
-import { instanceId } from "../../src/app/pet-plane";
 import { runCommand } from "../../src/infra/process";
 import { HouseholdError } from "../../src/core/errors";
 import { BackupLock } from "../../src/infra/backup-lock";
@@ -11,7 +10,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { channelLines, signedOutLines } from "../../src/cli/status";
-import { launchWords, notReady, restartsAtOnce, startDaemon, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
+import { launchWords, notReady, restartsAtOnce, startDaemon, type ApiAnswer, type DaemonDeps, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
 import type { AgentAdapter } from "../../src/core/agent";
@@ -27,9 +26,9 @@ import { WebChannel } from "../../src/channel-adapters/web";
 import { ConfigStore } from "../../src/infra/config-store";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { capabilityDefinitionSchema } from "../../src/infra/config-schema";
-import { callControl } from "../../src/infra/control-socket";
+import { callControl, serveControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
-import { resolvePaths } from "../../src/infra/paths";
+import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeClock, tempDir, waitFor } from "../helpers";
 import { approvalRunFile } from "../../src/infra/approval-store";
@@ -2319,12 +2318,12 @@ test("agent events reach the log; a send waits while a dialog is open and goes o
 });
 
 /** A daemon with one Claude bot mid-turn, the calls its VM got since, and its state as the admin shows it. */
-async function busyBot(relaunchClock?: ReturnType<typeof fakeClock>) {
+async function busyBot(relaunchClock?: ReturnType<typeof fakeClock>, extra: (runtime: FakeRuntime, paths: Paths) => Partial<DaemonDeps> = () => ({})) {
   const { paths, config, runtime, lines, deps } = setup();
   runtime.output = () => READY;
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
-  const daemon = await startDaemon({ ...deps, ...(relaunchClock ? { relaunchClock } : {}) });
+  const daemon = await startDaemon({ ...deps, ...(relaunchClock ? { relaunchClock } : {}), ...extra(runtime, paths) });
   const api = (method: string, path: string, body?: unknown) => callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method, path, ...(body === undefined ? {} : { body }) });
   const state = async () => ((await api("GET", "/api/houses/work"))!.body as HouseView).pets.find((pet) => pet.name === "sibling")!.state;
   const vmCalls = () => runtime.calls.filter((call) => call.endsWith(" household.work.sibling"));
@@ -2335,7 +2334,7 @@ async function busyBot(relaunchClock?: ReturnType<typeof fakeClock>) {
   runtime.calls = [];
   runtime.execs = [];
   const toggle = () => api("PUT", "/api/houses/work/features", { features: { preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
-  return { paths, lines, daemon, api, state, vmCalls, typed, prompt, toggle, runtime };
+  return { paths, lines, daemon, api, state, vmCalls, typed, prompt, toggle, runtime, config };
 }
 const RELAUNCHED = ["stop household.work.sibling", "launch household.work.sibling", "start household.work.sibling"];
 
@@ -4046,7 +4045,7 @@ test("`/backup/save`: only for the export holding the lock in daemon mode; a hom
     lock.update({ mode: "daemon" });
     expect(await refused({ nonce: lock.nonce, target: { kind: "home", house: "elsewhere", name: "x" } })).toBe("no workspace elsewhere to copy");
     expect(await refused({ nonce: lock.nonce, target: { kind: "home", house: "work", name: "ghost" } })).toBe("no home of work/ghost to copy");
-    runtime.containers.set("household.work.sibling", { state: "running", labels: { "household.owner": instanceId(paths.stateDir) } });
+    runtime.containers.set("household.work.sibling", { state: "running", labels: { "household.owner": deps.pets.instance } });
     runtime.calls = [];
     const answer = await save({ nonce: lock.nonce, target });
     expect(answer.headers.get("content-type")).toBe("application/x-tar");
@@ -4065,5 +4064,67 @@ test("`/backup/save`: only for the export holding the lock in daemon mode; a hom
     lock.release();
   } finally {
     await daemon.stop();
+  }
+});
+
+
+test("a hold that lands mid-reload (a relaunch of the held bot) lapses that bot alone: the reload completes, the queue goes on, the reload after the hold relaunches it", async () => {
+  const helper = "household.work.chair";
+  const bot = await busyBot(undefined, (runtime, paths) => {
+    runtime.homesDir = homesRoot(paths);
+    return { backup: { runtime, mounts: () => runtime.mountedShares() } };
+  });
+  const home = join(homesRoot(bot.paths), "household.work.sibling.home");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "memory.md"), "x");
+  // Another bot whose VM writes this bot's home (by its mounts): its pause is where the hold waits, a while.
+  await bot.config.addPet("work", "chair", { key: "claude" });
+  await callControl(bot.paths.socket, "/reload");
+  bot.runtime.mounts.set(helper, [{ path: home, readOnly: false }]);
+  bot.runtime.calls = [];
+  const pauseGate = Promise.withResolvers<void>();
+  let pausing = false;
+  const pause = bot.runtime.pause.bind(bot.runtime);
+  bot.runtime.pause = async (name) => { if (name === helper) { pausing = true; await pauseGate.promise; } return pause(name); };
+  const stopGate = Promise.withResolvers<void>();
+  let stopping = false;
+  const stop = bot.runtime.stopContainer.bind(bot.runtime);
+  bot.runtime.stopContainer = async (name: string) => { if (name === "household.work.sibling") { stopping = true; await stopGate.promise; } return stop(name); };
+  const { lock } = BackupLock.acquire(bot.paths.stateDir, "export", "daemon");
+  try {
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" }); // idle: the toggle relaunches it at once
+    const toggled = bot.toggle();
+    await waitFor(() => stopping); // its relaunch is stopping the VM (its gate passed)
+    const saving = fetch("http://household/backup/save", { unix: bot.paths.socket, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ nonce: lock.nonce, target: { kind: "home", house: "work", name: "sibling" } }) } as RequestInit);
+    await Bun.sleep(50); // the hold is marked, waits for the stop in flight
+    stopGate.resolve();
+    // The relaunch's next lifecycle call is refused (held): that bot lapses, the reload completes.
+    expect((await toggled)!.status).toBe(200);
+    expect(bot.vmCalls()).toEqual(["stop household.work.sibling"]);
+    // The hold waits in its freeze: the job queue does not; another reload goes through meanwhile.
+    await waitFor(() => pausing);
+    await callControl(bot.paths.socket, "/reload");
+    pauseGate.resolve();
+    const copy = await saving;
+    expect(copy.headers.get("content-type")).toBe("application/x-tar");
+    await copy.arrayBuffer();
+    // The reload after the hold relaunches the bot that lapsed.
+    await waitFor(() => bot.vmCalls().includes("start household.work.sibling"));
+    expect(bot.vmCalls()).toEqual(RELAUNCHED);
+  } finally {
+    stopGate.resolve();
+    pauseGate.resolve();
+    lock.release();
+    await bot.daemon.stop();
+  }
+});
+
+test("the export's side checks the copy it is sent: one cut short is no archive", async () => {
+  const socket = join(tempDir(), "s.sock");
+  const control = await serveControl(socket, { "/backup/save": async () => new Response("not a tar at all", { headers: { "content-type": "application/x-tar" } }) });
+  try {
+    await expect(saveThroughDaemon(socket, { nonce: "n", target: { kind: "home", house: "work", name: "sibling" } }, join(tempDir(), "x.tar"), new AbortController().signal)).rejects.toThrow("the copy of work/sibling's home Household sent is not a whole archive: run the export again");
+  } finally {
+    await control.stop();
   }
 });

@@ -1,3 +1,4 @@
+import type { Exec } from "../../core/agent";
 import type { Chat } from "../chat";
 import type { DaemonDeps } from "../daemon";
 import type { Deletions, activity } from "../deletions";
@@ -104,7 +105,8 @@ export function wireSideworkers(wiring: SideworkerWiring): { sideworkers: Sidewo
       (output) => botError.report(new Error(output), { house, pet: parent, what: `the git worktree of sideworker ${name}` })),
     ready: async (house, pet) => {
       const current = placed().find(item => item.house === house && item.pet === pet);
-      return !!current && (await current.agent.isReady(pets.exec(house, pet), current.mode)).ready;
+      // A frozen VM (a backup's copy) is not judged: not ready yet, asked again.
+      return !!current && (await current.agent.isReady(frozenAsError(pets.exec(house, pet)), current.mode).catch(unlessFrozen({ ready: false }))).ready;
     },
     // It, or its bot, cannot run now: its start waits for the reload that places it again, never rolled back.
     held: (house, pet) => unavailable().some((item) => item.house === house && item.pet === pet),
@@ -114,7 +116,7 @@ export function wireSideworkers(wiring: SideworkerWiring): { sideworkers: Sidewo
     pendingMessages: (house, pet) => messages.unfinished(house, pet).filter(message => message.status === "received").length,
     isIdle: async (house, pet) => {
       const current = placed().find(item => item.house === house && item.pet === pet && item.enabled !== false);
-      return current?.agent.isIdle ? current.agent.isIdle(pets.exec(house, pet)) : false;
+      return current?.agent.isIdle ? current.agent.isIdle(frozenAsError(pets.exec(house, pet))).catch(unlessFrozen(false)) : false;
     },
     // To a bot placed now only: one not placed (gone, or being replaced by a reload) has no mailbox to take it.
     send: (house, pet, text) => {
@@ -136,3 +138,14 @@ export function wireSideworkers(wiring: SideworkerWiring): { sideworkers: Sidewo
   };
   return { sideworkers, recover };
 }
+
+/** What a command into a VM frozen for a backup fails with (`frozenAsError`): no verdict is drawn from its silence. */
+export class FrozenForBackup extends Error {}
+/** `exec`, where a command into a VM frozen for a backup fails outright (`FrozenForBackup`). */
+export const frozenAsError = (exec: Exec): Exec => async (...args) => {
+  const result = await exec(...args);
+  if (result.frozen) throw new FrozenForBackup("its VM is paused for a backup");
+  return result;
+};
+/** A verdict asked of a frozen VM: `fallback` (asked again later); any other failure as it was. */
+export const unlessFrozen = <T>(fallback: T) => (error: unknown): T => { if (error instanceof FrozenForBackup) return fallback; throw error; };

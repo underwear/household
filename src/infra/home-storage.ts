@@ -155,7 +155,8 @@ function pax(bytes: Buffer): Record<string, string> {
 }
 
 /** Read headers only: file contents stay streamed by tar, bounded by archive and declared expanded sizes. */
-async function validateTar(file: string, signal?: AbortSignal): Promise<void> {
+/** Whether tar `path` is a whole, safe archive of a home (no link out, no `..`, no special file): throws if not. */
+export async function validateTar(file: string, signal?: AbortSignal): Promise<void> {
   const handle = await open(file, "r");
   try {
     const { size: length } = await handle.stat();

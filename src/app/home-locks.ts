@@ -24,11 +24,13 @@ export class HomeLocks {
     this.tails.set(key, tail);
     const free = () => { release(); if (this.tails.get(key) === tail) this.tails.delete(key); };
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let aborted: (() => void) | undefined;
     const given = await Promise.race([
       before.then(() => true),
-      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); signal?.addEventListener("abort", () => resolve(false), { once: true }); }),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); aborted = () => resolve(false); signal?.addEventListener("abort", aborted, { once: true }); }),
     ]);
     clearTimeout(timer);
+    if (aborted) signal?.removeEventListener("abort", aborted);
     if (!given) {
       void before.then(free);
       throw new HouseholdError(`${house}/${pet}'s home is busy (an edit or a deletion holds it): run the export again in a moment`);

@@ -131,3 +131,27 @@ test("a VM whose resume failed stays frozen, its delivery paused, until a retry 
   expect(pauses).toContain("end work/sibling");
   holds.stop();
 });
+
+test("delivery is paused before the drain (nothing more is typed while the hold waits for calls in flight)", async () => {
+  const { holds, epochs, pauses } = setup();
+  epochs.set(SIBLING, undefined); // a start under way
+  const holding = holds.hold(HOME, async () => "x");
+  await Bun.sleep(20);
+  expect(pauses).toEqual(["pause work/sibling", "pause work/sw-one"]);
+  epochs.set(SIBLING, 1);
+  expect(await holding).toBe("x");
+});
+
+test("a spawn under a reused name, its kept home's lock taken while a hold of that home comes: both end, neither waits on the other (H2)", async () => {
+  const { holds, locks } = setup();
+  const kept: HoldTarget = { kind: "home", house: "work", name: "sw-old" };
+  const order: string[] = [];
+  // The spawn: its home's lock, then (as it resets the old session) a step the hold's mark makes lapse, never wait.
+  const spawn = locks.run("work", "sw-old", async () => {
+    await Bun.sleep(20);
+    order.push(holds.blocksHome("work", "sw-old") ? "spawn: lapsed" : "spawn: reset");
+  });
+  const holding = holds.hold(kept, async () => { order.push("copied"); });
+  await Promise.all([spawn, holding]);
+  expect(order).toEqual(["spawn: lapsed", "copied"]);
+});

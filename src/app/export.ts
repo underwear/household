@@ -1,4 +1,4 @@
-import { HostHomeStorage, MAX_HOME } from "../infra/home-storage";
+import { HostHomeStorage, MAX_HOME, validateTar } from "../infra/home-storage";
 import { MAX_UNPACKED_BYTES } from "./import";
 import { houseSkillsRoot } from "../infra/house-skills";
 import { lstatSync, readdirSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
@@ -94,6 +94,10 @@ export async function saveThroughDaemon(socket: string, request: { nonce: string
     for await (const chunk of response.body!) for (let done = 0; done < chunk.length;) done += writeSync(fd, chunk, done);
   } finally {
     closeSync(fd);
+  }
+  // Checked as the daemon checked it: whole (a connection cut midway leaves a partial one), and safe.
+  try { await validateTar(into, signal); } catch (error) {
+    throw new HouseholdError(`the copy of ${targetWords(request.target)} Household sent is not a whole archive: run the export again`, { cause: error });
   }
   return (response.headers.get("x-household-frozen") ?? "").split(",").filter(Boolean);
 }

@@ -55,7 +55,7 @@ export class Monitoring {
   /** When the regular ticks began (`start`). */
   private startedAt?: number;
   constructor(private readonly store: MetricsStore, private readonly states: () => Promise<MonitoredPet[]>,
-    private readonly probe: (house: string, pet: string, command: string[]) => Promise<{ ok: boolean; output: string }>,
+    private readonly probe: (house: string, pet: string, command: string[]) => Promise<{ ok: boolean; output: string; frozen?: true }>,
     private readonly now: () => number = Date.now, private readonly storage?: HostStorageReader) {}
   start() {
     if (this.timer || this.stopped) return;
@@ -144,6 +144,8 @@ export class Monitoring {
       try {
         const args = pet.home ? [pet.home, ...(figures?.homeTag ? [figures.homeTag] : [])] : [];
         const result = await this.probe(pet.house, pet.pet, ["python3", "-c", GUEST_METRICS, ...args]);
+        // Frozen for a backup: no sample now, and no gap said as unavailable (the next tick samples it).
+        if (result.frozen) continue;
         if (!result.ok || result.output.length > 128 * 1024) throw new Error("metrics unavailable");
         const snapshot = metricSnapshot.parse(JSON.parse(result.output));
         if (!snapshot.cpus.some(cpu => cpu.id === "cpu")) throw new Error("missing CPU counters");

@@ -73,6 +73,10 @@ const STOP_DECIDED_MS = 1_000;
 
 /** What an answer meant for a held bot is told (`Delivery.fenced`): one that can't run, one of a paused workspace. */
 export const HELD_FENCE = "The bot can't run right now: nothing reaches it until it can.";
+/** The longest a backup's pause is waited for by what reads or presses in a bot's VM: the longest a copy takes. */
+const BACKUP_WAIT_MS = 15 * 60_000;
+/** The longest a stop waits for a backup's pause to end before it says so instead. */
+const STOP_WAIT_MS = 2 * 60_000;
 export const PAUSED_FENCE = "The workspace is paused: nothing reaches its bots until it runs again.";
 
 /** What `Delivery` is made of. */
@@ -189,6 +193,21 @@ export class Delivery {
    * no fence set; `settled` resolves once what was being typed has settled (within `timeoutMs`, else it rejects, and the
    * pause is ended). `end` lets it go: its queue flushes. Pauses of two holds add up; the last end lets it go.
    */
+  /**
+   * Resolves once a backup's pause of the bot is over (at once when there is none), waiting at most `timeoutMs`:
+   * whether it is over. What reads or presses in its VM waits for it, never takes a frozen VM's silence for an answer.
+   */
+  private async thawed(house: string, pet: string, timeoutMs = BACKUP_WAIT_MS): Promise<boolean> {
+    const frozen = this.backup.get(key(house, pet));
+    if (!frozen) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([frozen.thawed.then(() => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   pauseForBackup(house: string, pet: string, timeoutMs = 30_000): { settled: Promise<void>; end(): void } {
     const name = key(house, pet);
     const there = this.backup.get(name);
@@ -529,10 +548,10 @@ export class Delivery {
   async interrupt(house: string, pet: string, answerDialogs: () => Promise<boolean>, waiting?: (text: string) => void): Promise<{ status: "stopped" | "idle" | "failed"; leftover?: string } | { status: "fenced"; reason: string }> {
     const name = `bot ${house}/${pet}`;
     // Frozen for a backup: the stop waits for the thaw (a moment), its person told so, and is applied then.
-    const frozen = this.backup.get(key(house, pet));
-    if (frozen) {
+    if (this.backup.has(key(house, pet))) {
       waiting?.("its home is being backed up; it stops when the copy ends (a moment)");
-      await frozen.thawed;
+      // Bounded: a resume that keeps failing never holds a stop for ever; then it is said, nothing pressed.
+      if (!(await this.thawed(house, pet, this.timing.backupStopWaitMs ?? STOP_WAIT_MS))) return { status: "fenced", reason: "its home is being backed up and is not resumed yet: try the stop again in a moment" };
     }
     const box = this.boxes.get(key(house, pet));
     // Held: nothing is pressed in its VM (stopped, or about to be); its person is told why (a thaw that came with a hold
@@ -961,6 +980,8 @@ export class Delivery {
     box.dialogHint = undefined;
     box.hintLookedAt = this.clock.now();
     const epoch = box.sessionEpoch, seen = box.dialogs;
+    // Frozen for a backup: the screen is looked at once it is resumed.
+    await this.thawed(house, pet);
     const visible = await box.agent.dialogVisible(this.execIn(house, pet)).catch(() => undefined);
     box.hintLooking = false;
     // A restart meanwhile: what was on the old session's screen is nothing now.
@@ -982,6 +1003,8 @@ export class Delivery {
     const open = () => this.boxes.get(key(house, pet)) === box && box.dialogState.open.includes(opened);
     box.screenAsked = opened;
     try {
+      // A VM frozen for a backup shows nothing: its screen is read once it is resumed.
+      if (!(await this.thawed(house, pet))) return void this.report({ kind: "dialog", house, pet, dialog: "unknown" });
       let read: ScreenDialog | undefined;
       for (const wait of this.timing.screenDialogReadsMs ?? [0, 500, 1_500]) {
         if (wait) await Bun.sleep(wait);
@@ -1012,6 +1035,12 @@ export class Delivery {
       // Held since it was asked (its workspace paused): nothing is pressed in its VM, now or while the adapter reads
       // its screen before a key (the fence goes into the press itself: `still`).
       const still = () => this.fenced(house, pet) === undefined;
+      // Pressed only in a VM that runs: one frozen for a backup meanwhile is waited for (its answer kept, not dropped).
+      if (!(await this.thawed(house, pet))) {
+        this.events.info(`${name}: the dialog on screen was answered while its bot was paused for a backup that did not end in time; it stays in the terminal`);
+        this.report({ kind: "dialog", house, pet, dialog: "unknown" });
+        return;
+      }
       // A choice that failed midway may or may not have pressed its key: unknown, and not counted as answered.
       const choice = still() ? await screen.choose(this.execIn(house, pet), read, chosen.key, still).catch(() => "unknown" as const) : "fenced";
       if (choice === "fenced") {
@@ -1108,6 +1137,8 @@ export class Delivery {
     // A main dialog can still be dismissed in the terminal: first observe it drawn, then gone.
     const only = box.dialogState.open.length === 1 ? box.dialogState.open[0] : undefined;
     if (box.asking.length && (!only || only.agent !== undefined)) return box.watch.schedule(() => void this.watchDialog(house, pet, box));
+    // Frozen for a backup: its screen says nothing now; looked at again later, never taken as dismissed.
+    if (this.backup.has(key(house, pet))) return box.watch.schedule(() => void this.watchDialog(house, pet, box));
     const visible = await box.agent.dialogVisible(this.execIn(house, pet));
     if (!this.current(house, pet, box, seen) || box.inbox.activity !== "dialog") return;
     if (visible === undefined) return box.watch.schedule(() => void this.watchDialog(house, pet, box));

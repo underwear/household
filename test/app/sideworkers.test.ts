@@ -1040,3 +1040,12 @@ test("a worker restored from a backup while it was starting: its bot's place hea
   expect(f.sent).toContainEqual({ house: "home", pet: "sw-review", text: task.task });
   expect(storedWorkers(f.store.agentRecords)[0]!.starting).toBeUndefined();
 });
+
+test("a readiness or idleness asked of a VM frozen for a backup draws no verdict from its silence: not yet, asked again", async () => {
+  const { frozenAsError, unlessFrozen } = await import("../../src/app/wiring/sideworkers");
+  const frozen = frozenAsError(async () => ({ ok: false, output: "", frozen: true }));
+  await expect(frozen(["true"])).rejects.toThrow("its VM is paused for a backup");
+  expect(await frozen(["true"]).catch(unlessFrozen("not now"))).toBe("not now");
+  // Any other failure is as it was.
+  await expect(Promise.reject(new Error("msb failed")).catch(unlessFrozen("not now"))).rejects.toThrow("msb failed");
+});

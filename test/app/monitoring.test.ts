@@ -315,3 +315,13 @@ test("before the first regular sample, disk_status answers when the next one com
     await monitoring.stop();
   }
 });
+
+test("a probe of a VM frozen for a backup takes no sample: no gap said as unavailable", async () => {
+  let now = 1_000_000, frozen = false;
+  const monitoring = new Monitoring(new MetricsStore(join(tempDir(), "metrics.db")), async () => [
+    { house: "work", pet: "a", agent: "fixture", container: "a", placement: "bot", state: "running" },
+  ], async () => (frozen ? { ok: false, output: "", frozen: true as const } : { ok: true, output: JSON.stringify(snapshot(100, 50)) }), () => now);
+  await monitoring.tick();
+  frozen = true; now += 60_000; await monitoring.tick();
+  expect(monitoring.history("work", "a", "1h").samples.map((sample) => sample.status)).toEqual(["ok"]);
+});

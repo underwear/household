@@ -23,6 +23,8 @@ export interface DeliveryTiming {
   batchMax: number;
   /** The waits before each look at a screen-only dialog to read it (it can be drawn after the agent says so). */
   screenDialogReadsMs?: number[];
+  /** How long a stop waits for a backup's pause of its bot to end before it says so (two minutes unless given). */
+  backupStopWaitMs?: number;
 }
 
 export const TIMING: DeliveryTiming = { retryMs: 3_000, watchMs: 5_000, eventsPerSecond: 20, reportMs: 10_000, batchMs: 1_200, batchMax: 25 };
