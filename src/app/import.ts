@@ -1,3 +1,6 @@
+import { channelKey, parsePlaceKey } from "../core/channels";
+import type { Household } from "../core/household";
+import { z } from "zod";
 import { HostHomeStorage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
 import { statfsSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -23,7 +26,8 @@ import { assertDataDestination, backupContributors, contributorFiles, dataTarget
 import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
 import type { BackupLock, ImportPhase } from "../infra/backup-lock";
-import { carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
+import { withFileLock } from "../infra/file-lock";
+import { parkedLock, carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
 import { randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
 import { knownCredentialSources } from "./agents";
@@ -43,6 +47,19 @@ function coreNewer(path: string): { version: number; latest: number } | undefine
   }
 }
 
+/** What of the restored config the database's records are checked against: its workspaces (bots, channels) and keys. */
+type RestoredHousehold = Pick<Household, "houses" | "keys">;
+
+/** A sideworker's record as `Sideworkers` takes it up (`SideworkerRecord`): what its start reads must be there. */
+const restoredWorker = z.object({
+  house: z.string(), name: z.string(), parent: z.string(), cwd: z.string().min(1),
+  createdAt: z.number(), cpus: z.number().positive(), memoryMiB: z.number().positive(),
+  channel: z.string().optional(), originPlace: z.string().optional(), place: z.string().optional(),
+  placement: z.enum(["same", "thread"]).optional(),
+  launch: z.object({ agent: z.string().min(1), key: z.string().min(1), model: z.string().min(1) }).passthrough().optional(),
+  starting: z.object({ task: z.string().min(1) }).passthrough().optional(),
+}).passthrough();
+
 /** A home volume's name as the home storage takes it: the names a database may record are checked against it. */
 const HOME_VOLUME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/;
 
@@ -57,7 +74,7 @@ const HOME_VOLUME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/;
  * Records of a workspace the restored config does not have are left (their homes are parked). None for a database from
  * before them.
  */
-function recordedHomes(path: string, household: { houses: readonly { name: string; pets: readonly { name: string }[] }[] }): { house: string; pet: string }[] {
+function recordedHomes(path: string, household: RestoredHousehold): { house: string; pet: string }[] {
   const refuse = (what: string) => new HouseholdError(`not a Household backup: its database ${what}`);
   const db = new Database(path, { readonly: true });
   try {
@@ -71,20 +88,31 @@ function recordedHomes(path: string, household: { houses: readonly { name: strin
   }
 }
 
-function checkRecorded(db: Database, refuse: (what: string) => HouseholdError, household: { houses: readonly { name: string; pets: readonly { name: string }[] }[] }): { house: string; pet: string }[] {
+function checkRecorded(db: Database, refuse: (what: string) => HouseholdError, household: RestoredHousehold): { house: string; pet: string }[] {
   {
     const has = (table: string) => !!db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
     const restoredHouse = (house: string) => household.houses.find((each) => each.name === house);
     /** A sideworker's record as the service parses it, checked. */
     const checkWorker = (record: unknown, row?: { house: string; name: string; parent: string | null; incarnation: string | null; incarnationHouse: string | null }) => {
-      const data = record as { house?: unknown; name?: unknown; parent?: unknown } | null;
-      if (!data || typeof data !== "object" || typeof data.house !== "string" || typeof data.name !== "string" || typeof data.parent !== "string") throw refuse("records a sideworker it cannot read");
+      const parsed = restoredWorker.safeParse(record);
+      if (!parsed.success) throw refuse("records a sideworker it cannot read");
+      const data = parsed.data;
       const where = shownName(`${data.house}/${data.name}`);
       if (row && (row.house !== data.house || row.name !== data.name || row.parent !== data.parent)) throw refuse(`records sideworker ${where} as two different ones (its row and its record)`);
       if (!NAME_PATTERN.test(data.house) || !PET_NAME_PATTERN.test(data.name)) throw refuse("records a sideworker under a name Household does not take");
       if (row?.incarnation && row.incarnationHouse !== data.house) throw refuse(`records sideworker ${where} as another workspace's`);
       const house = restoredHouse(data.house);
       if (house && !house.pets.some((pet) => pet.name === data.parent)) throw refuse(`records sideworker ${where} working for a bot its workspace does not have`);
+      if (house) {
+        // Where it talks, and the key it runs on: its own workspace's, never another's.
+        const channels = house.channels.map((channel) => channelKey(channel));
+        for (const place of [data.place, data.originPlace]) {
+          if (place !== undefined && !channels.includes(parsePlaceKey(place)?.channel ?? "\0")) throw refuse(`records sideworker ${where} in a place of a channel its workspace does not have`);
+        }
+        if (data.channel !== undefined && !channels.includes(data.channel)) throw refuse(`records sideworker ${where} on a channel its workspace does not have`);
+        const key = data.launch && household.keys.find((each) => each.name === data.launch!.key);
+        if (data.launch && (!key || (key.houses !== undefined && !key.houses.includes(data.house)))) throw refuse(`records sideworker ${where} running on a key its workspace may not use`);
+      }
     };
     if (has("agents")) {
       const rows = db.query<{ house: string; name: string; parent: string | null; incarnation: string | null; incarnationHouse: string | null; data: string }, []>(
@@ -98,8 +126,9 @@ function checkRecorded(db: Database, refuse: (what: string) => HouseholdError, h
         checkWorker(record, row);
       }
     }
-    // A database from before the agents' records keeps its sideworkers under a key: read as the migration reads it.
-    if (has("state")) {
+    // A database from before the agents' records keeps its sideworkers under a key: read as the migration reads it
+    // (only there: with the table, the key is no record of anything).
+    if (!has("agents") && has("state")) {
       const legacy = db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?").get(LEGACY_AGENT_KEYS.sideworkers)?.value;
       if (legacy !== undefined) {
         let list: unknown;
@@ -144,7 +173,7 @@ function markRestoredStarts(path: string): string[] {
         if (record.starting) db.run("UPDATE agents SET data = ? WHERE agent_id = ?", [JSON.stringify(restored(record)), row.agent_id]);
       }
     }
-    if (has("state")) {
+    if (!has("agents") && has("state")) {
       const legacy = db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?").get(LEGACY_AGENT_KEYS.sideworkers)?.value;
       if (legacy !== undefined) db.run("UPDATE state SET value = ? WHERE key = ?", [JSON.stringify((JSON.parse(legacy) as object[]).map(restored)), LEGACY_AGENT_KEYS.sideworkers]);
     }
@@ -152,6 +181,15 @@ function markRestoredStarts(path: string): string[] {
   } finally {
     db.close();
   }
+}
+
+/** The bytes free on the disk of `path` (that exists). */
+const freeOn = (path: string) => { const { bavail, bsize } = statfsSync(path); return bavail * bsize; };
+/** `path`, or the nearest folder above it that is there (a state dir not made yet). */
+function existingAncestor(path: string): string {
+  let at = path;
+  while (!existsSync(at) && dirname(at) !== at) at = dirname(at);
+  return at;
 }
 
 /** An archive's name as a parked entry's label: short (its full name is the entry's). */
@@ -217,7 +255,7 @@ function mergeCutOff(prior: Committing, planned: Committing): Committing {
 
 /** The import itself, its lock held: `lock` records its phase (what it moves aside, writes and replaces) before it commits. */
 async function importHeld(
-  { paths, runtime, log, now = () => new Date(), tmpDir, contributors = backupContributors(knownCredentialSources()) }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), tmpDir, contributors = backupContributors(knownCredentialSources()), freeBytes = freeOn }: BackupDeps,
   lock: BackupLock,
   file: string,
   { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {},
@@ -232,8 +270,8 @@ async function importHeld(
     const unpacked = join(staging, "archive"); // beside it, out of the archive's reach: the checked copies
     mkdirSync(unpacked);
     await unpackFile(file, unpacked, MAX_UNPACKED_BYTES, signal, (bytes) => {
-      const { bavail, bsize } = statfsSync(unpacked);
-      if (bavail * bsize < bytes + 1024 ** 3) throw new HouseholdError(`not enough free space to unpack this backup: it takes ${Math.ceil(bytes / 1024 ** 3)} GiB and a margin, and ${Math.floor((bavail * bsize) / 1024 ** 3)} GiB are free where it is unpacked (${tmpDir ?? tmpdir()}): nothing was restored`);
+      const free = freeBytes(unpacked);
+      if (free < bytes + 1024 ** 3) throw new HouseholdError(`not enough free space to unpack this backup: it takes ${Math.ceil(bytes / 1024 ** 3)} GiB and a margin, and ${Math.floor(free / 1024 ** 3)} GiB are free where it is unpacked (${tmpDir ?? tmpdir()}): nothing was restored (a restore needs about twice the backup's size)`);
     });
     signal?.throwIfAborted();
     const root = realpathSync(unpacked);
@@ -387,6 +425,12 @@ async function importHeld(
     const parkedAt = now();
     const parkIndex = parking.length ? planParked({ created, household: from.version }, parkedAt.toISOString(), parking) : undefined;
 
+    // Room for the homes and skills where they are restored too (as much again as they take in the backup).
+    const homesTotal = [...restore.map(({ tar }) => tar), ...skillArchives.map(({ tar }) => tar)].reduce((sum, tar) => sum + lstatSync(tar).size, 0);
+    const homesFree = freeBytes(existingAncestor(paths.stateDir));
+    if (homesTotal > 0 && homesFree < homesTotal + 1024 ** 3) {
+      throw new HouseholdError(`not enough free space to restore the bots' homes: they take ${Math.ceil(homesTotal / 1024 ** 3)} GiB and a margin, and ${Math.floor(homesFree / 1024 ** 3)} GiB are free where they go (${paths.stateDir}): nothing was restored (a restore needs about twice the backup's size)`);
+    }
     const mine = instanceId(paths.stateDir);
     const blocked: string[] = [];
     for (const { house, pet } of homes) {
@@ -484,12 +528,12 @@ async function importHeld(
       }
       // Parked: in the state dir, where nothing of it is used; said, until the owner takes it back or removes it.
       if (parkIndex) {
-        const dir = writeParked(paths.stateDir, `${backupStamp(parkedAt)}-${randomBytes(2).toString("hex")}`, parkIndex, parking);
+        const dir = await withFileLock(parkedLock(paths.stateDir), async () => writeParked(paths.stateDir, `${backupStamp(parkedAt)}-${randomBytes(2).toString("hex")}`, parkIndex, parking));
         restored.push("parked data");
         for (const each of parkIndex.entries) log(parkedLine(dir, parkIndex, each));
       }
       for (const { restore, dir, already } of carried) {
-        const placed = carryIn(paths.stateDir, restore, dir, already);
+        const placed = await withFileLock(parkedLock(paths.stateDir), async () => carryIn(paths.stateDir, restore, dir, already));
         restored.push(`parked data ${restore}`);
         log(already ? `parked data carried on: ${placed} (there already, the same)` : `parked data carried on: ${placed}`);
       }

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { withFileLock } from "../../src/infra/file-lock";
 import { tempDir } from "../helpers";
@@ -42,4 +42,14 @@ test("a lock older than 30 s is taken over even if its pid looks alive (a reused
   utimesSync(`${path}.lock`, old, old);
   expect(await withFileLock(path, async () => "ran", 100)).toBe("ran");
   expect(existsSync(`${path}.lock`)).toBe(false);
+});
+
+test("a lock held long is kept fresh: never taken for left over while its holder works", async () => {
+  const path = join(tempDir(), "store");
+  const old = new Date(Date.now() - 60_000);
+  await withFileLock(path, async () => {
+    utimesSync(`${path}.lock`, old, old);
+    await Bun.sleep(80);
+    expect(statSync(`${path}.lock`).mtimeMs).toBeGreaterThan(old.getTime() + 30_000);
+  }, 5000, 20);
 });

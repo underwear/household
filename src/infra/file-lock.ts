@@ -1,4 +1,4 @@
-import { closeSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, openSync, readFileSync, rmSync, statSync, utimesSync, writeSync } from "node:fs";
 import { OwnerError } from "../core/errors";
 
 /** A lock older than this is left over: an edit holds it for milliseconds. */
@@ -10,7 +10,7 @@ const STALE_MS = 30_000;
  * (no such pid, or older than STALE_MS) is removed. Waits up to `timeoutMs` for a live holder.
  * Not covered: two editors removing the same stale lock at the same instant (only after a crash, rare enough).
  */
-export async function withFileLock<T>(path: string, work: () => Promise<T>, timeoutMs = 5000): Promise<T> {
+export async function withFileLock<T>(path: string, work: () => Promise<T>, timeoutMs = 5000, refreshMs = STALE_MS / 3): Promise<T> {
   const lock = `${path}.lock`;
   const deadline = Date.now() + timeoutMs;
   while (!tryCreate(lock)) {
@@ -24,9 +24,13 @@ export async function withFileLock<T>(path: string, work: () => Promise<T>, time
     }
     await Bun.sleep(20);
   }
+  // Kept fresh while held, so a long hold (a big copy) never reads as left over.
+  const refresh = setInterval(() => { try { const now = new Date(); utimesSync(lock, now, now); } catch { /* gone: nothing to keep */ } }, refreshMs);
+  refresh.unref?.();
   try {
     return await work();
   } finally {
+    clearInterval(refresh);
     rmSync(lock, { force: true });
   }
 }

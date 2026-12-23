@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { abandonImport, backupAtDaemonStart, backupFindings, cleanUpAfter, Freezer, takeBackupLock } from "../../src/app/backup-guard";
 import { instanceId } from "../../src/app/pet-plane";
@@ -45,6 +45,34 @@ test("a holder whose lock was taken over (it slept past the limit) stops: it wri
   const there = readBackupLock(stateDir);
   expect(there && "state" in there ? there.state.nonce : undefined).toBe(taker.nonce);
   expect(there && "state" in there ? there.state.mode : undefined).toBe("pending");
+});
+
+test("a stale lock taken over by many processes at once: exactly one wins, the others are refused by it", async () => {
+  const taker = join(import.meta.dir, "backup-lock-taker.ts");
+  // A few rounds: a race between takers shows only now and then.
+  for (let round = 0; round < 6; round++) {
+    const stateDir = tempDir();
+    // Its holder failed and said so: stale for every taker at once.
+    writeFileSync(join(stateDir, "backup.lock"), JSON.stringify({ pid: process.pid, nonce: "0".repeat(32), kind: "export", mode: "standalone", started: "2026-11-03T21:15:07.000Z", heartbeat: Date.now(), failed: true }));
+    const runs = Array.from({ length: 8 }, () => Bun.spawn(["bun", taker, stateDir], { stdout: "pipe", stderr: "pipe" }));
+    const outputs = await Promise.all(runs.map(async (run) => { await run.exited; return (await new Response(run.stdout).text()).trim(); }));
+    expect(outputs.filter((output) => output === "won")).toHaveLength(1);
+    expect(outputs.filter((output) => output !== "won").every((output) => output.startsWith("refused: a backup is running"))).toBe(true);
+    expect(readdirSync(stateDir)).toEqual([]);
+  }
+}, 60_000);
+
+test("a takeover's mutex its taker left (it died mid-takeover) is cleared by the next taker, which then takes the stale lock", () => {
+  const stateDir = tempDir();
+  const first = BackupLock.acquire(stateDir, "export", "pending", { now: () => T0, alive }).lock;
+  writeFileSync(join(stateDir, "backup.lock.takeover"), "999");
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(join(stateDir, "backup.lock.takeover"), old, old);
+  const { lock, previous } = BackupLock.acquire(stateDir, "import", "pending", { now: () => T0, alive: dead });
+  expect(previous?.nonce).toBe(first.nonce);
+  expect(readdirSync(stateDir)).toEqual(["backup.lock"]);
+  lock.release();
+  expect(readdirSync(stateDir)).toEqual([]);
 });
 
 test("a lock that cannot be read refuses, naming the file; `takeBackupLock` says whether it made the state dir", () => {
@@ -250,7 +278,7 @@ test("abandon decides by the disk (A): a move done but never recorded is put bac
   expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
 });
 
-test("an abandon that stops says what to do; a stale lock's record kept aside is said by doctor", () => {
+test("an abandon that stops says what to do", () => {
   const stateDir = tempDir();
   const locked = join(tempDir(), "locked");
   mkdirSync(locked);
@@ -266,6 +294,4 @@ test("an abandon that stops says what to do; a stale lock's record kept aside is
   } finally {
     chmodSync(locked, 0o700);
   }
-  writeFileSync(join(stateDir, "backup.lock.stale-ab12"), "{}");
-  expect(backupFindings(stateDir, T0, dead)).toContainEqual({ ok: false, text: `backup: a stale lock's record was kept at ${join(stateDir, "backup.lock.stale-ab12")}: if a restore was cut off, it says what it moved aside (*.bak-*); remove it once you have looked` });
 });
