@@ -167,7 +167,7 @@ export class FakeRuntime implements ContainerRuntime {
   }
 
   /** The "tar" is the volume's files as JSON. */
-  async saveVolume(volume: string, file: string): Promise<void> {
+  async saveVolume(volume: string, file: string, _options?: { signal?: AbortSignal; maxBytes?: number }): Promise<void> {
     this.calls.push(`save ${volume}`);
     if (this.fail.has("save")) throw new Error("cancelled");
     writeFileSync(file, JSON.stringify(this.volumes.get(volume) ?? {}));

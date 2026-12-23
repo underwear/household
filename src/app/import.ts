@@ -1,6 +1,6 @@
 import { HostHomeStorage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { statfsSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { HouseholdError } from "../core/errors";
@@ -15,7 +15,8 @@ import { Database } from "bun:sqlite";
 import { unpackFile } from "../infra/tarball";
 import { BACKUP, parseManifest, TLS_FILES, volumeEntry, type BackupDeps } from "./backup";
 import { instanceId, ownedLabel, ownerOf } from "./pet-plane";
-import { petContainer } from "../core/names";
+import { NAME_PATTERN, PET_NAME_PATTERN, petContainer } from "../core/names";
+import { LEGACY_AGENT_KEYS } from "../infra/sqlite-schema";
 import { VERSION } from "./version";
 import { backupStamp } from "./migrations";
 import { assertDataDestination, backupContributors, contributorFiles, dataTarget, filesContributors, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
@@ -29,7 +30,7 @@ import { knownCredentialSources } from "./agents";
 import { homeVolume } from "./homes";
 
 /** No backup of a few pets' homes comes near this; an archive that unpacks to more is refused. */
-export const MAX_UNPACKED_BYTES = 20 * 1024 ** 3;
+export const MAX_UNPACKED_BYTES = 200 * 1024 ** 3;
 
 /** Household's own tables' version in database `path` (read only) when it is newer than this Household knows. */
 function coreNewer(path: string): { version: number; latest: number } | undefined {
@@ -46,51 +47,106 @@ function coreNewer(path: string): { version: number; latest: number } | undefine
 const HOME_VOLUME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/;
 
 /**
- * The homes the backup's database at `path` records (`home_owners`), each checked: its name one a home takes, its owner
- * an incarnation of its own workspace; and each sideworker it records working for a bot of its own workspace (one of a
- * workspace the restored config does not have is left: its home is parked). None for a database from before them.
+ * The homes the backup's database at `path` records (`home_owners`), and the sideworkers it records, each checked as the
+ * services will read them, before anything is restored:
+ * - a home: its workspace's and its own names ones Household takes; its owner an incarnation of its own workspace,
+ *   of its own name, or one whose sideworker it is;
+ * - a sideworker (in `agents`, or under the key of a database from before them): its record as the service parses it
+ *   (its `data`), the same workspace, name and bot as its row says, its bot one of its workspace, its incarnation of
+ *   its own workspace.
+ * Records of a workspace the restored config does not have are left (their homes are parked). None for a database from
+ * before them.
  */
 function recordedHomes(path: string, household: { houses: readonly { name: string; pets: readonly { name: string }[] }[] }): { house: string; pet: string }[] {
+  const refuse = (what: string) => new HouseholdError(`not a Household backup: its database ${what}`);
   const db = new Database(path, { readonly: true });
   try {
-    const has = (table: string) => !!db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
-    if (!has("home_owners")) return [];
-    const rows = db.query<{ house: string; name: string; incarnation: string; owner_house: string | null }, []>(
-      "SELECT h.house, h.name, h.incarnation, i.house AS owner_house FROM home_owners h LEFT JOIN incarnations i ON i.id = h.incarnation",
-    ).all();
-    for (const row of rows) {
-      if (!HOME_VOLUME.test(homeVolume(row.house, row.name))) throw new HouseholdError("not a Household backup: its database records a home under a name Household does not take");
-      if (row.owner_house !== row.house) throw new HouseholdError(`not a Household backup: its database records the home of ${shownName(`${row.house}/${row.name}`)} as another workspace's bot's`);
-    }
-    if (has("agents")) {
-      for (const worker of db.query<{ house: string; name: string; parent: string | null }, []>("SELECT house, name, parent FROM agents WHERE role = 'sideworker'").all()) {
-        const house = household.houses.find((each) => each.name === worker.house);
-        if (house && !house.pets.some((pet) => pet.name === worker.parent)) {
-          throw new HouseholdError(`not a Household backup: its database records sideworker ${shownName(`${worker.house}/${worker.name}`)} working for a bot its workspace does not have`);
-        }
-      }
-    }
-    return rows.map((row) => ({ house: row.house, pet: row.name }));
+    return checkRecorded(db, refuse, household);
+  } catch (error) {
+    // A table not as Household makes it (a column missing, say): no backup of Household's, before any change.
+    if (error instanceof HouseholdError) throw error;
+    throw refuse("cannot be read as Household reads its records");
   } finally {
     db.close();
   }
 }
 
+function checkRecorded(db: Database, refuse: (what: string) => HouseholdError, household: { houses: readonly { name: string; pets: readonly { name: string }[] }[] }): { house: string; pet: string }[] {
+  {
+    const has = (table: string) => !!db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+    const restoredHouse = (house: string) => household.houses.find((each) => each.name === house);
+    /** A sideworker's record as the service parses it, checked. */
+    const checkWorker = (record: unknown, row?: { house: string; name: string; parent: string | null; incarnation: string | null; incarnationHouse: string | null }) => {
+      const data = record as { house?: unknown; name?: unknown; parent?: unknown } | null;
+      if (!data || typeof data !== "object" || typeof data.house !== "string" || typeof data.name !== "string" || typeof data.parent !== "string") throw refuse("records a sideworker it cannot read");
+      const where = shownName(`${data.house}/${data.name}`);
+      if (row && (row.house !== data.house || row.name !== data.name || row.parent !== data.parent)) throw refuse(`records sideworker ${where} as two different ones (its row and its record)`);
+      if (!NAME_PATTERN.test(data.house) || !PET_NAME_PATTERN.test(data.name)) throw refuse("records a sideworker under a name Household does not take");
+      if (row?.incarnation && row.incarnationHouse !== data.house) throw refuse(`records sideworker ${where} as another workspace's`);
+      const house = restoredHouse(data.house);
+      if (house && !house.pets.some((pet) => pet.name === data.parent)) throw refuse(`records sideworker ${where} working for a bot its workspace does not have`);
+    };
+    if (has("agents")) {
+      const rows = db.query<{ house: string; name: string; parent: string | null; incarnation: string | null; incarnationHouse: string | null; data: string }, []>(
+        has("incarnations")
+          ? "SELECT a.house, a.name, a.parent, a.incarnation, i.house AS incarnationHouse, a.data FROM agents a LEFT JOIN incarnations i ON i.id = a.incarnation WHERE a.role = 'sideworker'"
+          : "SELECT house, name, parent, incarnation, NULL AS incarnationHouse, data FROM agents WHERE role = 'sideworker'",
+      ).all();
+      for (const row of rows) {
+        let record: unknown;
+        try { record = JSON.parse(row.data); } catch { throw refuse("records a sideworker it cannot read"); }
+        checkWorker(record, row);
+      }
+    }
+    // A database from before the agents' records keeps its sideworkers under a key: read as the migration reads it.
+    if (has("state")) {
+      const legacy = db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?").get(LEGACY_AGENT_KEYS.sideworkers)?.value;
+      if (legacy !== undefined) {
+        let list: unknown;
+        try { list = JSON.parse(legacy); } catch { throw refuse("records sideworkers it cannot read"); }
+        if (!Array.isArray(list)) throw refuse("records sideworkers it cannot read");
+        for (const record of list) checkWorker(record);
+      }
+    }
+    if (!has("home_owners")) return [];
+    const rows = db.query<{ house: string; name: string; incarnation: string; owner_house: string | null; owner_name: string | null }, []>(
+      "SELECT h.house, h.name, h.incarnation, i.house AS owner_house, i.name AS owner_name FROM home_owners h LEFT JOIN incarnations i ON i.id = h.incarnation",
+    ).all();
+    const childOf = db.query<{ one: number }, [string, string, string]>("SELECT 1 AS one FROM incarnations WHERE house = ? AND name = ? AND parent = ? LIMIT 1");
+    for (const row of rows) {
+      if (!NAME_PATTERN.test(row.house) || !PET_NAME_PATTERN.test(row.name) || !HOME_VOLUME.test(homeVolume(row.house, row.name))) throw refuse("records a home under a name Household does not take");
+      if (row.owner_house !== row.house) throw refuse(`records the home of ${shownName(`${row.house}/${row.name}`)} as another workspace's bot's`);
+      // Its own, or its sideworker's: a deletion of its owner takes it, so never another bot's.
+      if (row.owner_name !== row.name && !childOf.get(row.house, row.name, row.incarnation)) throw refuse(`records the home of ${shownName(`${row.house}/${row.name}`)} as another bot's`);
+    }
+    return rows.map((row) => ({ house: row.house, pet: row.name }));
+  }
+}
+
 /**
- * The sideworkers the restored database at `path` has still starting (their task not given yet): each marked restored,
- * so its start, when Household starts, says in its bot's place that its task is sent again. Their names.
+ * The sideworkers the backup's database at `path` (the import's own unpacked copy) has still starting (their task not
+ * given yet), in `agents` or under the key of a database from before them: each marked restored there, before anything
+ * is restored, so its start, when Household starts, says in its bot's place that its task is sent again. Their names.
  */
 function markRestoredStarts(path: string): string[] {
   const db = new Database(path);
   try {
-    if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get()) return [];
+    const has = (table: string) => !!db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
     const marked: string[] = [];
-    for (const row of db.query<{ agent_id: string; house: string; name: string; data: string }, []>("SELECT agent_id, house, name, data FROM agents WHERE role = 'sideworker'").all()) {
-      let data: { starting?: Record<string, unknown> };
-      try { data = JSON.parse(row.data); } catch { continue; }
-      if (!data.starting) continue;
-      db.run("UPDATE agents SET data = ? WHERE agent_id = ?", [JSON.stringify({ ...data, starting: { ...data.starting, restored: true } }), row.agent_id]);
-      marked.push(`${row.house}/${row.name}`);
+    const restored = (record: { house?: string; name?: string; starting?: Record<string, unknown> }) => {
+      if (!record.starting) return record;
+      marked.push(`${record.house}/${record.name}`);
+      return { ...record, starting: { ...record.starting, restored: true } };
+    };
+    if (has("agents")) {
+      for (const row of db.query<{ agent_id: string; data: string }, []>("SELECT agent_id, data FROM agents WHERE role = 'sideworker'").all()) {
+        const record = JSON.parse(row.data) as { starting?: Record<string, unknown> };
+        if (record.starting) db.run("UPDATE agents SET data = ? WHERE agent_id = ?", [JSON.stringify(restored(record)), row.agent_id]);
+      }
+    }
+    if (has("state")) {
+      const legacy = db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?").get(LEGACY_AGENT_KEYS.sideworkers)?.value;
+      if (legacy !== undefined) db.run("UPDATE state SET value = ? WHERE key = ?", [JSON.stringify((JSON.parse(legacy) as object[]).map(restored)), LEGACY_AGENT_KEYS.sideworkers]);
     }
     return marked;
   } finally {
@@ -175,7 +231,10 @@ async function importHeld(
   try {
     const unpacked = join(staging, "archive"); // beside it, out of the archive's reach: the checked copies
     mkdirSync(unpacked);
-    await unpackFile(file, unpacked, MAX_UNPACKED_BYTES, signal);
+    await unpackFile(file, unpacked, MAX_UNPACKED_BYTES, signal, (bytes) => {
+      const { bavail, bsize } = statfsSync(unpacked);
+      if (bavail * bsize < bytes + 1024 ** 3) throw new HouseholdError(`not enough free space to unpack this backup: it takes ${Math.ceil(bytes / 1024 ** 3)} GiB and a margin, and ${Math.floor((bavail * bsize) / 1024 ** 3)} GiB are free where it is unpacked (${tmpDir ?? tmpdir()}): nothing was restored`);
+    });
     signal?.throwIfAborted();
     const root = realpathSync(unpacked);
     // What it reads must be the archive's own: no link to elsewhere, at any level.
@@ -218,6 +277,9 @@ async function importHeld(
     // The homes it restores: the restored config's bots', and every home its database records (sideworkers', kept
     // ones, dormant bots'), checked first; one of a workspace the restored config does not have is parked (unclaimed).
     const recorded = recordedHomes(database, household);
+    // A sideworker still starting when the backup was made: marked in the unpacked copy now (what the commit copies),
+    // so its task is sent again and its bot's place told so.
+    const restarting = markRestoredStarts(database);
     const homes = [
       ...household.houses.flatMap((house) => house.pets.map((pet) => ({ house: house.name, pet: pet.name }))),
       ...recorded.filter(({ house, pet }) => household.houses.some((each) => each.name === house) && !household.houses.some((each) => each.name === house && each.pets.some((bot) => bot.name === pet))),
@@ -398,8 +460,6 @@ async function importHeld(
       copyFileSync(database, paths.database);
       chmodSync(paths.database, 0o600);
       done("written", paths.database);
-      // A sideworker still starting when the backup was made: its task is sent again, and its bot's place told so.
-      for (const worker of markRestoredStarts(paths.database)) notes.push(`sideworker ${worker} was starting when the backup was made: its task is sent again once Household starts (its bot's place says so)`);
       restored.push("database");
       log(`database: ${paths.database} (schema ${schema})`);
       if (ca.length > 0) {
@@ -456,6 +516,7 @@ async function importHeld(
       log(`restored before the failure: ${restored.join(", ") || "nothing"}`);
       throw error;
     }
+    for (const worker of restarting) notes.push(`sideworker ${worker} was starting when the backup was made: its task is sent again once Household starts (its bot's place says so)`);
     for (const note of notes) log(note);
     log("next: `house doctor`, then `house start`");
   } finally {

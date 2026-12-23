@@ -18,10 +18,13 @@ export async function packDir(dir: string, file: string): Promise<void> {
  * is counted first (an upper bound of what it unpacks to, whatever tar listed it). tar itself refuses absolute
  * paths and `..` in the archive.
  */
-export async function unpackFile(file: string, dir: string, maxBytes: number, signal?: AbortSignal): Promise<void> {
-  if ((await tarSize(file, maxBytes, signal)) > maxBytes) {
+export async function unpackFile(file: string, dir: string, maxBytes: number, signal?: AbortSignal, room?: (bytes: number) => void): Promise<void> {
+  const size = await tarSize(file, maxBytes, signal);
+  if (size > maxBytes) {
     throw new OwnerError(`${file} unpacks to more than ${maxBytes} bytes; not unpacked`);
   }
+  // Room for it where it is unpacked (the caller's check), before anything is written there.
+  room?.(size);
   const result = await runCommand(["tar", "-xzf", file, "-C", dir], { timeoutMs: TIMEOUT_MS, env: ENV, signal });
   if (!result.ok) throw new Error(`cannot unpack ${file}: ${result.stderr}`);
 }
