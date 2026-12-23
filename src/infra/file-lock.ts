@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { linkSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { linkSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { OwnerError } from "../core/errors";
 
@@ -67,12 +67,18 @@ function tryCreate(lock: string): boolean {
 }
 
 /**
+ * A temporary file beside `path` (`.<name>.<8 hex>.<kind>`): a dotfile, so nothing that lists a folder's files as its own
+ * (a parked restore folder's copy, which skips dotfiles) ever takes one a crash left for one of them.
+ */
+export const temporaryOf = (path: string, kind: "new" | "tmp" | "aside") => join(dirname(path), `.${basename(path)}.${randomBytes(4).toString("hex")}.${kind}`);
+
+/**
  * Makes `path` holding `text` whole (600), or false when it is there: written into a temporary file beside it, then
  * hard-linked in place (EEXIST: it is there), the temporary file removed. A crash at any point leaves no empty or partial
- * `path`, at most a temporary file (`sweepTemporaries`).
+ * `path`, at most a temporary dotfile (`sweepTemporaries`).
  */
 export function createWhole(path: string, text: string): boolean {
-  const temporary = `${path}.${randomBytes(4).toString("hex")}.new`;
+  const temporary = temporaryOf(path, "new");
   try {
     writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
     linkSync(temporary, path);
@@ -88,14 +94,29 @@ export function createWhole(path: string, text: string): boolean {
 /** How old a temporary file of `path`'s must be to be a crash's leftover: far longer than a write takes. */
 const LEFTOVER_MS = 60_000;
 
-/** Removes the temporary files a crash left beside `path` (`<name>.<hex>.new` or `.tmp`), each older than a minute. */
-export function sweepTemporaries(path: string): void {
+/** Writes `text` to `path` whole (600): a temporary file beside it, then renamed over it; one that fails leaves nothing. */
+export function writeWhole(path: string, text: string): void {
+  const temporary = temporaryOf(path, "tmp");
+  try {
+    writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * Removes the temporary files a crash left beside `path` (`temporaryOf`; and the names before they were dotfiles), each
+ * older than `olderThanMs` (a minute: far longer than a write takes; 0 where whoever writes them is shut out).
+ */
+export function sweepTemporaries(path: string, olderThanMs = LEFTOVER_MS): void {
   const dir = dirname(path);
-  const leftover = new RegExp(`^${basename(path).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[0-9a-f]{8}\\.(new|tmp)$`);
+  const leftover = new RegExp(`^\\.?${basename(path).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[0-9a-f]{8}\\.(new|tmp|aside)$`);
   let names: string[];
   try { names = readdirSync(dir); } catch { return; }
   for (const name of names.filter((each) => leftover.test(each))) {
-    try { if (Date.now() - statSync(join(dir, name)).mtimeMs > LEFTOVER_MS) rmSync(join(dir, name), { force: true }); } catch { /* gone meanwhile */ }
+    try { if (Date.now() - statSync(join(dir, name)).mtimeMs >= olderThanMs) rmSync(join(dir, name), { force: true }); } catch { /* gone meanwhile */ }
   }
 }
 

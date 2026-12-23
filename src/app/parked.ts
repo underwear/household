@@ -1,6 +1,6 @@
 import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { createWhole, withFileLock } from "../infra/file-lock";
+import { createWhole, sweepTemporaries, withFileLock } from "../infra/file-lock";
 import { assertDataDestination, dataTarget, readDataFile, writeDataFile, type DataContributor, type FilesContributor } from "./backup-data";
 import type { AgentKey } from "../core/keys";
 import { declaredFile, shownName, validRelative } from "../core/backup-data";
@@ -78,6 +78,9 @@ export function carryParked(stateDir: string, into: string, log: (line: string) 
     const dir = join(root, each.restore);
     if ("problem" in each) throw new HouseholdError(`parked data in ${dir} cannot be read (${each.problem}), so it would not be in this backup: move that folder out of ${root} and run the export again`);
     if (!restoreName(each.restore)) throw new HouseholdError(`parked data in ${dir} has a name a backup does not take: rename it to plain letters, digits, dots and dashes, then run the export again`);
+    // What a crash left beside its index as it was written (a temporary dotfile): gone first; under the parked store's
+    // lock no one is writing one now.
+    sweepTemporaries(join(dir, PARKED_INDEX), 0);
     copyParked(dir, join(into, each.restore), `parked data in ${dir}`, (path) => log(`skipped: ${shownName(join(dir, path))} (a dotfile, not Household's)`), tick);
     return each.restore;
   });

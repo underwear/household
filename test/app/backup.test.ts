@@ -1735,6 +1735,24 @@ test("a restore that parks takes the parked store's lock before it changes anyth
   expect(listParked(dest.paths.stateDir, []).entries.length).toBeGreaterThan(0);
 });
 
+test("a crash between linking the parked index in place and removing its temporary file leaves nothing in an export's way", async () => {
+  const source = await household();
+  const crash = Bun.spawn(["bun", join(import.meta.dir, "parked-index-crash.ts"), source.paths.stateDir, tempDir()], { stdout: "pipe", stderr: "pipe" });
+  expect(await crash.exited).toBe(9);
+  const restore = join(source.paths.stateDir, "parked", "20261223-1200-abcd");
+  // Left beside the index: its temporary file, a dotfile.
+  expect(readdirSync(restore).filter((name) => name.endsWith(".new"))).toHaveLength(1);
+  expect(readdirSync(restore).filter((name) => name.endsWith(".new")).every((name) => name.startsWith("."))).toBe(true);
+  const file = join(tempDir(), "after-crash.tar.gz");
+  await exportHousehold(source.deps, file);
+  const listing = (await runCommand(["tar", "-tzf", file])).stdout;
+  expect(listing).toContain("parked/20261223-1200-abcd/parked.json");
+  expect(listing).not.toContain(".new");
+  expect(source.lines.filter((line) => line.includes("dotfile"))).toEqual([]);
+  // Swept by the export, under the parked store's lock.
+  expect(readdirSync(restore).sort()).toEqual(["parked.json", "unknown-later.bin"]);
+});
+
 test("the approvals' blob file is no backup's: an export leaves it out, a restore neither parks nor touches it", async () => {
   const source = await household();
   writeFileSync(approvalBlobsFile(source.paths.stateDir), "blobs");
