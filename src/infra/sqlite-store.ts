@@ -267,11 +267,21 @@ export const toRecord = ({ seq, ref, place, pet, sender, excerpt, text, relayed,
 /** The mode of the database's files: its owner's alone. */
 const PRIVATE_FILE = 0o600;
 
-/** The database's files (`path`, its WAL and shared-memory files, those there) made its owner's alone. */
-function privateFiles(path: string): void {
+/**
+ * The database's files (`path`, its WAL and shared-memory files, those there) made its owner's alone, a missing database
+ * created so. One that cannot be (another user's file) stays as it is: what is said of it, one line each, never a
+ * failure, so an upgrade never stops a working install.
+ */
+export function privateFiles(path: string, chmod: (path: string, mode: number) => void = chmodSync): string[] {
+  const warnings: string[] = [];
+  if (!existsSync(path)) closeSync(openSync(path, "a", PRIVATE_FILE));
   for (const each of [path, `${path}-wal`, `${path}-shm`]) {
-    try { chmodSync(each, PRIVATE_FILE); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    try { chmod(each, PRIVATE_FILE); } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") warnings.push(`database file ${each} could not be made readable by its owner alone (${code ?? "an error"}): it stays as it is; chmod 600 it yourself`);
+    }
   }
+  return warnings;
 }
 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
@@ -284,6 +294,8 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   readonly incarnations: IncarnationStore;
   /** The spawned agents' records (core/agent-records.ts). */
   readonly agentRecords: AgentRecordStore;
+  /** Its files that could not be made its owner's alone as it opened, one line each (`privateFiles`). */
+  readonly fileWarnings: readonly string[];
   /** The owners' data its schema migration left behind as it opened (newer than this Household knows, or failed). */
   readonly dataProblems: readonly OwnerProblem[];
   /** Who hears a message's status change, by its origin: every write of a status notifies them in its transaction. */
@@ -292,9 +304,9 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   /** `registry`: whose schema it migrates as it opens, after the frozen history; Household's own core unless given. */
   constructor(path: string, registry = new MigrationRegistry([coreMigrations()])) {
     const file = path !== ":memory:" && !path.startsWith("file:");
-    // Its owner's alone, as household.yaml: it holds connector passwords and tokens. Made so before SQLite opens it (its
-    // WAL and shared-memory files take the database's mode), whatever the umask.
-    if (file && !existsSync(path)) closeSync(openSync(path, "a", PRIVATE_FILE));
+    // Its owner's alone, as household.yaml: it holds connector passwords and tokens. Made so (or tightened: one an older
+    // Household made with the umask) before SQLite opens it, so the WAL and shared-memory files it makes take that mode.
+    this.fileWarnings = file ? privateFiles(path) : [];
     this.db = new Database(path, { create: true, strict: true });
     // Another connection migrating it as it opens (`migrate`) holds the write lock a while: wait for it, while this one
     // migrates only. Then as before: the daemon's writes never block its event loop waiting for a lock.
@@ -302,8 +314,6 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.db.run("PRAGMA busy_timeout = 5000");
     try {
       this.walMode();
-      // One an older Household made with the umask is tightened, its WAL and shared-memory files too.
-      if (file) privateFiles(path);
       this.dataProblems = migrate(this.db, registry);
     } finally {
       this.db.run(`PRAGMA busy_timeout = ${timeout}`);

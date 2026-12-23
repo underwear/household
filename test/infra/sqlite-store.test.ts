@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
+import { privateFiles, SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import type { SenderRef } from "../../src/core/channel";
 import type { Header } from "../../src/core/header";
 import { searchHistory } from "../../src/infra/history-store";
@@ -573,4 +573,17 @@ test("the database and its WAL and shared-memory files are its owner's alone, ma
   } finally {
     process.umask(before);
   }
+});
+
+test("a database file that cannot be made private (another user's) stops nothing: it is said, by name, and the store opens", () => {
+  const path = join(tempDir(), "household.db");
+  new SqliteStore(path).close();
+  const denied = (file: string) => { throw Object.assign(new Error(`chmod '${file}'`), { code: existsSync(file) ? "EPERM" : "ENOENT" }); };
+  const there = [path, `${path}-wal`, `${path}-shm`].filter((file) => existsSync(file));
+  expect(privateFiles(path, denied)).toEqual(there.map((file) => `database file ${file} could not be made readable by its owner alone (EPERM): it stays as it is; chmod 600 it yourself`));
+  // One already private, its owner's: nothing to say.
+  expect(privateFiles(path)).toEqual([]);
+  const store = new SqliteStore(path);
+  expect(store.fileWarnings).toEqual([]);
+  store.close();
 });
