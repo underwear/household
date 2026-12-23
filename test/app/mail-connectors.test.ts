@@ -448,7 +448,7 @@ test("every end of a send the owner was asked about reaches its card: sent, deni
 });
 
 test("a mailbox change asked for approval is durable: carried out by name from its record (a draft composed with the record's id as seed); bound to the connection as it was (another revision cancels it); a failure before the server was reached is failed, one after may have changed the mailbox", async () => {
-  for (const scene of ["draft", "changed", "unreached", "after"] as const) {
+  for (const scene of ["draft", "changed", "unreached", "after", "before-login", "session"] as const) {
     let answer!: (value: "approved") => void;
     const s = setup(undefined, undefined, undefined, { ask: async () => new Promise((resolve) => { answer = resolve; }) });
     const id = await s.connect("approval", { writePolicy: "approval", allowManage: true });
@@ -465,6 +465,9 @@ test("a mailbox change asked for approval is durable: carried out by name from i
     }
     if (scene === "unreached") s.behavior(async () => { throw new MailTransportError("authentication"); });
     if (scene === "after") s.behavior(async () => { throw new MailTransportError("imap-operation"); });
+    // TLS failing as it connects: nothing reached the mailbox. The connection broken once logged in: it may have.
+    if (scene === "before-login") s.behavior(async () => { throw new MailTransportError("tls"); });
+    if (scene === "session") s.behavior(async () => { throw new MailTransportError("session"); });
     const before = s.calls.length;
     answer("approved");
     if (scene === "draft") {
@@ -475,7 +478,7 @@ test("a mailbox change asked for approval is durable: carried out by name from i
       continue;
     }
     await expect(call).rejects.toThrow();
-    expect({ scene, state: s.store.approvals.list()[0]!.state }).toEqual({ scene, state: scene === "changed" ? "cancelled" : scene === "unreached" ? "failed" : "unknown" });
+    expect({ scene, state: s.store.approvals.list()[0]!.state }).toEqual({ scene, state: scene === "changed" ? "cancelled" : scene === "unreached" || scene === "before-login" ? "failed" : "unknown" });
     if (scene === "changed") expect(s.calls.slice(before).some((each) => each.op === "mailboxes.create")).toBe(false);
   }
 });

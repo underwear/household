@@ -14,6 +14,7 @@ const errors: Record<string, string> = {
   "refused-local": "Nothing on this computer answers at that port. Check the port, and that the mail bridge (Proton Mail Bridge, for example) is running.",
   unreachable: "The mail server cannot be reached from this computer. Check the network and the server address.",
   timeout: "Mail request timed out.",
+  session: "The connection to the mail server broke during the request. If it was a change, it may have reached the mailbox: inspect it before retrying.",
   "reply-too-large": "Mail server response exceeds the size limit.",
   "stale-message": "Mailbox UIDVALIDITY changed. Search again; old message references are no longer valid.",
   uidvalidity: "The mailbox did not provide stable UIDVALIDITY.",

@@ -15,6 +15,7 @@ import { basisBlobs, runLineageFile, type RunLineage } from "../../src/infra/app
 import type { MailDriver, MailDriverResult } from "../../src/infra/mail/client";
 import { MAIL_APPROVAL_OPERATIONS, mailSendPreview, type MailSendWire } from "../../src/infra/mail/operations";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { APPROVAL_SAMPLES } from "../infra/connector-operation-samples";
 import { tempDir, waitFor } from "../helpers";
 
 const caller = { house: "home", pet: "alice" };
@@ -273,4 +274,11 @@ test("an email that answers a message says which, and how many earlier messages 
   expect(fact(refs(1))).toBe("<parent@example.test> (its thread references 1 earlier message)");
   expect(fact(refs(30))).toBe("<parent@example.test> (its thread references 20 earlier messages)");
   expect(mailSendPreview(content, []).facts!.some((each) => each.label === "In reply to")).toBe(false);
+});
+
+test("an email's approved content is strict: nothing but its fields (no password, no server, no wire form) is ever taken", () => {
+  const { content } = APPROVAL_SAMPLES["connector:mail/messages.send"]![1]!;
+  expect(SEND.content.safeParse(content).success).toBe(true);
+  for (const extra of [{ extra: 1 }, { password: "x" }, { raw: "eA==" }, { smtp: { host: "h" } }]) expect(SEND.content.safeParse({ ...(content as object), ...extra }).success).toBe(false);
+  expect(SEND.content.safeParse({ ...(content as object), replyHeaders: { messageId: "<a@b>", references: "", extra: 1 } }).success).toBe(false);
 });

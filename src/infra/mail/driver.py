@@ -79,7 +79,11 @@ def imap(endpoint):
             except imaplib.IMAP4.error: raise MailError("starttls") from None
         try: conn.login(endpoint["username"], endpoint["password"])
         except imaplib.IMAP4.error: raise MailError("authentication") from None
-        yield conn
+        # Logged in: a connection or TLS failure from here on may have cut off a command the server already carried
+        # out (a MOVE, a STORE, an APPEND): it is said as the session's (`session`), never as one before connecting.
+        try: yield conn
+        except (MailError, TimeoutError, socket.timeout): raise
+        except Exception: raise MailError("session") from None
     finally:
         try: conn.logout()
         except Exception:
