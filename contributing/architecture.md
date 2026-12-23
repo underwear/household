@@ -607,7 +607,10 @@ up and writes its result on it once the change is over. Every interface lists co
   then the backup lock, and given up in reverse (`app/backup-guard.ts`): a daemon takes its lock, then reads the backup
   lock (giving its own up when that refuses the start); an import and `--abandon` take both; an export and `house
   parked` take both with Household stopped, and only the backup lock (daemon mode) when a daemon holds its lock, which
-  then must answer (one still starting refuses them). The
+  then must answer (one still starting refuses them). Both locks share their machinery (`infra/takeover-lock.ts`): made
+  whole and exclusively, a stale one written over in one rename under a nonce mutex while it is the very text judged
+  stale, rewritten or released by nonce, a dead taker's mutex cleared by one clearer; each lock judges staleness and
+  words its refusals. The
   freezer records every VM a backup pauses before it pauses it, so a pause never sticks
   (`app/backup-guard.ts`). An import records its phase; one cut off midway blocks the start until it is run again or
   `house import --abandon`. While a target (a home, a workspace's skills) is copied it is held (`app/backup-holds.ts`):
