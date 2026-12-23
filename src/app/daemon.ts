@@ -6,7 +6,7 @@ import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-sto
 import { holdInstanceLock } from "../infra/instance-lock";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
-import { buildConnectors, ConnectorNotWorking, connectorKinds, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
+import { buildConnectors, ConnectorNotWorking, connectorKinds, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
 import { ProviderHealth, toolsKey, type ProviderTrouble } from "./provider-health";
 import { petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
@@ -921,7 +921,7 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The live incarnation of an agent: what a connector's sign-in under way binds, and a write is stamped with. */
   const incarnationOf = (caller: { house: string; pet: string }) => records.incarnations.current(caller.house, caller.pet)?.id;
   /** Every approval's state goes through it: a decision, from a chat card or the admin, is taken there only. */
-  const approvalService = new ApprovalService({ store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs });
+  const approvalService = new ApprovalService({ store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs, gate: revocations });
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations, approvalService);
   /** The connectors and sources of bots' tools that failed on their own, with why: status, doctor and the admin show them. */
   const providerHealth = new ProviderHealth();
@@ -943,7 +943,10 @@ export async function startDaemon(deps: DaemonDeps) {
    * Every kind of connector (`app/connectors.ts`), for what they all do alike: a reload, a bot's deletion, stop. Each
    * on its own: one that fails is degraded (and refuses its callers), the others carry on.
    */
-  const connectors = buildConnectors(connectorOptions, (deps.connectorKinds ?? connectorKinds)(connectorOptions));
+  const kinds = (deps.connectorKinds ?? connectorKinds)(connectorOptions);
+  /** The approvals' providers and operations declared (each kind's, made or not): what a start keeps records of. */
+  const declared = declaredApprovals(kinds);
+  const connectors = buildConnectors(connectorOptions, kinds);
   /** Every kind of connector's routes, in the order they are asked; each with its summary for `/connectors`, if it has one. */
   const connectorRouters = listed(connectors).map((connector) => connector.routes);
   /** The admin's Approvals (web and `house approvals`): every decision through the approvals' service. */
@@ -2527,13 +2530,16 @@ export async function startDaemon(deps: DaemonDeps) {
     const blobs = approvalBlobs;
     const claimed = records.approvals.claimStart({
       lineage: runLineageFile(approvalRunFile(paths.stateDir)), now: Date.now(),
-      // No provider runs its approvals by name yet (P2.6): every one kept so far is not durable, and ends.
-      provider: () => true, operation: () => true,
+      // Judged against what is declared, never against what could be made: a connector not working keeps its records.
+      provider: (provider) => declared.providers.includes(provider),
+      operation: (provider, operation, version) => declared.operations.some((each) => each.provider === provider && each.id === operation && each.version === version),
       blobs: (record) => (blobs ? blobs.holds(record.id, basisBlobs(record)) : basisBlobs(record).length === 0),
     });
     blobs?.sweep(records.approvals.openIds());
     for (const { id, state, reason } of claimed.ended) events.info(`approval ${id.slice(0, 8)}: ${state} as Household started (${reason})`);
     for (const connector of connectors) connector.claimStart?.();
+    // From now on, daily: ended records past retention, blobs no open record holds (and their pages given back).
+    approvalService.start();
   };
   // This is the one daemon now: no start while a backup or restore needs Household not to run, read only, before the
   // start's claim writes anything (`afterBind`, the first job below, cleans up after one that is gone).

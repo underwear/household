@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { HouseholdError } from "../core/errors";
-import { NotDone, OPEN_STATES, RESTART_DETAIL, type ApprovalDecider, type ApprovalState, type StoredCard } from "../core/approval-records";
-import type { ApprovalChange, ApprovalStore, StoredApproval } from "../infra/approval-store";
+import { NotDone, OPEN_STATES, RESTART_DETAIL, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
+import { basisBlobs, type ApprovalChange, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
+import type { Admission, CallerGate } from "./revocations";
 
 /*
  * The approvals' service (p2-design.md §2.5): every record's state goes through it once it is made. A decision, from
@@ -10,8 +11,10 @@ import type { ApprovalChange, ApprovalStore, StoredApproval } from "../infra/app
  * held in memory (the deciding lock) while what may have changed outside is checked again, then claimed in one step
  * with no wait in between. Whoever claims it, the execution happens once; an approval is never retried.
  *
- * Its records are carried out by continuations of this run (`InRunExecutor`) until their providers run them by name
- * (P2.6): a record a continuation no longer holds cannot be decided (nothing here could carry it out).
+ * A durable record is carried out by name (p2-design.md §2.2): its provider's executor for its operation and version,
+ * bound when the provider is made (`bind`), given the content its basis holds (parsed with the operation's strict
+ * schema) and its blobs, never anything else; a restart keeps it. Another is carried out by a continuation of this run
+ * (`InRunExecutor`): a record a continuation no longer holds cannot be decided (nothing here could carry it out).
  */
 
 /** How a record of this run is carried out: its provider's code, bound to the request as the bot made it. */
@@ -71,15 +74,31 @@ interface Live {
   release(): void;
 }
 
+/** What waiting records carry (`ApprovalBlobStore`): their files, kept apart from the database. */
+export interface ApprovalBlobs {
+  put(approval: string, blobs: readonly ApprovalBlob[]): void;
+  get(approval: string): ApprovalBlob[];
+  delete(approval: string): void;
+  sweep(open: readonly string[]): string[];
+  bytes?(of?: readonly string[]): number;
+}
+
+/** What a decision is refused with while the provider that would carry it out is not working (or not made). */
+export const NOT_WORKING = "Its connector is not working now: try again once it works. Nothing was done.";
+/** What a record ends with when what would be done is not what the owner was shown (its basis, its blobs). */
+export const NOT_WHAT_WAS_SHOWN = "What would be done is no longer what you approved; nothing was done.";
+
 export interface ApprovalServiceOptions {
   store: ApprovalStore;
+  /** The admission every durable record of this run is checked against before it is claimed (`revocations`). */
+  gate?: CallerGate;
   now?: () => number;
   /** Runs `run` after `ms` (a timer); returns how to cancel it. */
   after?: (ms: number, run: () => void) => () => void;
   /** Redacted already: what states a record moved through, never what it carries. */
   log?: (line: string) => void;
-  /** The blobs' store, for the daily sweep (none: nothing to sweep). */
-  blobs?: () => { sweep(open: readonly string[]): string[]; bytes?(of?: readonly string[]): number } | undefined;
+  /** The blobs' store (none: it could not be opened; nothing that needs blobs is taken). */
+  blobs?: () => ApprovalBlobs | undefined;
 }
 
 /**
@@ -107,6 +126,8 @@ export class ApprovalService {
   private readonly after: (ms: number, run: () => void) => () => void;
   private readonly log: (line: string) => void;
   private readonly live = new Map<string, Live>();
+  /** The executors of durable records and their operations, by `provider/operation@version`: bound while their provider is made. */
+  private readonly bound = new Map<string, { descriptor: ApprovalOperationDescriptor; executor: ApprovalExecutor }>();
   private stopped = false;
   private stopSweep?: () => void;
   /** The cards being closed (`closeOldCards`): one pass after another. */
@@ -124,10 +145,23 @@ export class ApprovalService {
   get run(): string { return this.store.run; }
 
   /**
-   * A new record of this run (`preparing`), carried out by `executor`. Withdrawn (cancelled, nothing done) when
-   * `signals` abort while it is prepared or waits: its call, its bot's admission; and at its expiry.
+   * The executor of a provider's operation at a version, bound as its provider is made (again as it is made again):
+   * what its durable records are carried out by. Returns how to unbind it (only itself).
    */
-  create(record: StoredApproval, executor: InRunExecutor, signals: readonly AbortSignal[] = []): void {
+  bind(descriptor: ApprovalOperationDescriptor, executor: ApprovalExecutor): () => void {
+    const key = `${descriptor.provider}/${descriptor.id}@${descriptor.version}`;
+    const entry = { descriptor, executor };
+    this.bound.set(key, entry);
+    return () => { if (this.bound.get(key) === entry) this.bound.delete(key); };
+  }
+
+  /**
+   * A new record of this run (`preparing`), carried out by `executor`, or (none given) a durable one by its operation's
+   * bound executor, checked against `admission` before it is claimed. Withdrawn (cancelled, nothing done) when `signals`
+   * abort while it is prepared or waits: its call, its bot's admission; and at its expiry.
+   */
+  create(record: StoredApproval, executor: InRunExecutor | undefined, signals: readonly AbortSignal[] = [], admission?: Admission): void {
+    if (!executor && !record.durable) throw new Error(`approval ${record.id}: no executor for a record that is not durable`);
     if (this.stopped) throw new HouseholdError("Approvals are stopped: Household is stopping");
     const open = this.store.list({ house: record.house }).filter((each) => OPEN_STATES.includes(each.state));
     if (open.filter((each) => each.agent === record.agent).length >= APPROVAL_CAPS.perBot) throw new HouseholdError(`You have ${APPROVAL_CAPS.perBot} changes waiting for approval or under way already: wait for them to end, or cancel one, before asking for another. Nothing was done.`);
@@ -136,7 +170,7 @@ export class ApprovalService {
     const controller = new AbortController(), asking = new AbortController();
     const withdraw = () => controller.abort();
     const live: Live = {
-      executor, controller, asking, ended: Promise.withResolvers<ApprovalEnd>(), house: record.house, bytes: 0,
+      executor: executor ?? this.byName(record.id, admission), controller, asking, ended: Promise.withResolvers<ApprovalEnd>(), house: record.house, bytes: 0,
       release: () => { for (const signal of signals) signal.removeEventListener("abort", withdraw); },
     };
     this.live.set(record.id, live);
@@ -168,6 +202,19 @@ export class ApprovalService {
     live.bytes = bytes;
   }
 
+  /**
+   * Its record's blobs, kept (once: they never change) before it is asked for; what it held in memory for them is
+   * counted as stored from then on. Throws a `HouseholdError` when they cannot be kept (nothing is then asked).
+   */
+  putBlobs(id: string, blobs: readonly ApprovalBlob[]): void {
+    if (blobs.length === 0) return;
+    const store = this.options.blobs?.();
+    if (!store) throw new HouseholdError("Household can't keep this change's files now. Nothing was done.");
+    store.put(id, blobs);
+    const live = this.live.get(id);
+    if (live) live.bytes = 0;
+  }
+
   /** What its record of this run is withdrawn with (aborted when it is). */
   signal(id: string): AbortSignal {
     return this.live.get(id)?.controller.signal ?? AbortSignal.abort();
@@ -183,10 +230,13 @@ export class ApprovalService {
     return this.store.update(id, ["preparing"], change, this.now());
   }
 
-  /** A card the record was asked on, posted: kept with it (to close it later, whatever happened meanwhile). */
-  cardPosted(id: string, card: Omit<StoredCard, "run" | "reposts">): void {
+  /**
+   * A card the record was asked on, posted: kept with it (to close it later, whatever happened meanwhile). `reposts`:
+   * how many fresh cards were posted for it after restarts, this one included.
+   */
+  cardPosted(id: string, card: Omit<StoredCard, "run" | "reposts">, reposts = 0): void {
     const record = this.store.get(id);
-    if (record) this.store.update(id, [record.state], { cards: [...record.cards, { ...card, run: this.run, reposts: 0 }] }, this.now());
+    if (record) this.store.update(id, [record.state], { cards: [...record.cards, { ...card, run: this.run, reposts }] }, this.now());
   }
 
   /** A card of the record had its end written in this run: closed, never closed again after a restart. */
@@ -373,6 +423,69 @@ export class ApprovalService {
     return { pruned, blobs };
   }
 
+  /**
+   * How a durable record is carried out: by its operation's bound executor (looked up at each step: a provider made
+   * again binds anew), on the content its stored basis holds, parsed with the operation's strict schema, and the blobs
+   * kept for it, each hashed again against the basis. Before its claim, its bot's admission as it asked (`admission`)
+   * must still hold. Nothing of the call that asked is used.
+   */
+  private byName(id: string, admission?: Admission): InRunExecutor {
+    let prepared: { content: unknown; blobs: ApprovalBlob[] } | undefined;
+    const record = () => this.store.get(id);
+    const context = (r: StoredApproval): ApprovalContext => ({
+      id: r.id, house: r.house, agent: r.agent, accountId: r.accountId, account: r.account,
+      ...(r.incarnation !== undefined ? { incarnation: r.incarnation } : {}), ...(r.connection !== undefined ? { connection: r.connection } : {}),
+    });
+    const resolve = (r: StoredApproval) => this.bound.get(`${r.provider}/${r.operation}@${r.operationVersion}`);
+    /** Its content and blobs, from what is stored, checked: anything not what the owner was shown cancels it. */
+    const load = (r: StoredApproval, descriptor: ApprovalOperationDescriptor) => {
+      let content: unknown, infos: ApprovalBlobInfo[];
+      try {
+        if (r.basis === undefined || sha256(r.basis) !== r.fingerprint) throw new Error("basis");
+        const parsed = descriptor.content.safeParse((JSON.parse(r.basis) as { content?: unknown }).content);
+        if (!parsed.success) throw new Error("content");
+        content = parsed.data;
+        infos = basisBlobs(r);
+      } catch { throw new HouseholdError(NOT_WHAT_WAS_SHOWN); }
+      const blobs = infos.length ? this.options.blobs?.()?.get(r.id) ?? [] : [];
+      const same = blobs.length === infos.length && blobs.every((blob, at) => {
+        const info = infos[at]!;
+        return blob.size === info.size && blob.bytes.length === info.size && blob.sha256 === info.sha256 && createHash("sha256").update(blob.bytes).digest("hex") === info.sha256 && blob.type === info.type && blob.name === info.name;
+      });
+      if (!same) throw new HouseholdError(NOT_WHAT_WAS_SHOWN);
+      return { content, blobs };
+    };
+    return {
+      unavailable: () => {
+        const r = record();
+        if (!r) return undefined;
+        const found = resolve(r);
+        return found ? found.executor.unavailable?.(context(r)) : NOT_WORKING;
+      },
+      recheck: async (signal) => {
+        const r = record();
+        const found = r && resolve(r);
+        if (!r || !found) throw new HouseholdError(NOT_WORKING);
+        prepared = load(r, found.descriptor);
+        await found.executor.recheck?.(context(r), prepared.content, signal);
+      },
+      authorize: () => {
+        const r = record();
+        const found = r && resolve(r);
+        if (!r || !found) throw new HouseholdError(NOT_WORKING);
+        if (admission && this.options.gate && !this.options.gate.admitted(admission)) throw new HouseholdError("Its bot lost its access meanwhile. Nothing changed.");
+        found.executor.authorize(context(r));
+      },
+      execute: async (signal) => {
+        const r = record();
+        const found = r && resolve(r);
+        if (!r || !found) throw new NotDone(NOT_WORKING);
+        const { content, blobs } = prepared ?? load(r, found.descriptor);
+        return found.executor.execute(context(r), content, blobs, signal);
+      },
+    };
+  }
+
   /** Why a decision cannot be taken now, or nothing. Never changes anything. */
   private refusal(id: string, fingerprint: string | undefined): DecisionRefusal | undefined {
     if (this.stopped) return { refused: "stopped", words: "Household is stopping: decide once it runs again", closed: false };
@@ -463,6 +576,8 @@ export class ApprovalService {
     const record = this.store.update(id, from, { ...change, state: to, ...(detail !== undefined ? { detail } : {}) }, this.now());
     if (!record) return undefined;
     this.logMove(record, before, to, change.decidedBy?.via);
+    // Ended: its files go (its basis keeps what they were); nothing ever sends them again.
+    if (ENDED.includes(to)) { try { this.options.blobs?.()?.delete(id); } catch { /* the daily sweep takes them */ } }
     const live = this.live.get(id);
     if (live && ENDED.includes(to)) {
       if (error !== undefined) live.error = error;

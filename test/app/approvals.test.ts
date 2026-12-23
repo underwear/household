@@ -254,7 +254,7 @@ test("the daily sweep: ended records past retention and blobs no open record hol
   const store = new SqliteStore(":memory:");
   const time = manualTime();
   const swept: string[][] = [];
-  const service = new ApprovalService({ store: store.approvals, now: time.now, after: time.after, blobs: () => ({ sweep: (open) => { swept.push([...open]); return ["gone"]; } }) });
+  const service = new ApprovalService({ store: store.approvals, now: time.now, after: time.after, blobs: () => ({ put: () => {}, get: () => [], delete: () => {}, sweep: (open) => { swept.push([...open]); return ["gone"]; } }) });
   service.start();
   time.tick(SWEEP_MS - 1);
   expect(swept).toEqual([]);

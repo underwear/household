@@ -1,6 +1,7 @@
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
-import type { ConnectorWrites } from "./connector-writes";
+import type { ConnectorWrites, DurableWrite } from "./connector-writes";
+import { NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { googleConnectSchema, GOOGLE_SCOPES, GOOGLE_WRITE_SCOPES, type GoogleConnectionView, type GoogleService } from "../core/google-connectors";
@@ -9,7 +10,7 @@ import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { boundedBytes, boundedText, googleClient, googleJson, GoogleHttpError, MAX_DRIVE_FILE_BYTES, type GoogleFetch } from "../infra/google/client";
-import { composeDraft, decodeMail, draftMessage, DRIVE_EXPORTS, googleRequest, operationCatalog, googleApprovalPreview, MAX_DRAFT_ATTACHMENT_BYTES, recipientAddresses, recipientLine, type MailAttachment } from "../infra/google/operations";
+import { decodeMail, draftMessage, DRIVE_EXPORTS, googleRequest, operationCatalog, googleApprovalPreview, GOOGLE_APPROVAL_OPERATIONS, GOOGLE_OPERATIONS, MAX_DRAFT_ATTACHMENT_BYTES, recipientAddresses, recipientLine, type DraftSendContent, type GoogleOperation, type GoogleWire, type UploadContent } from "../infra/google/operations";
 import { TokenBucket } from "./token-bucket";
 import { storableName } from "../infra/pet-inbox";
 import type { CallerGate } from "./revocations";
@@ -77,8 +78,6 @@ export class GoogleConnectors {
   private refreshes = new Map<string, Promise<string>>();
   private active = new Map<string, AbortController>();
   private budgets = new Map<string, TokenBucket>();
-  /** The drafts (`Google account/draft`) with a card to send them waiting: one at a time each. */
-  private draftsAwaiting = new Set<string>();
   private readonly client: { id: string; secret: string };
   private readonly fetcher: GoogleFetch;
   private readonly now: () => number;
@@ -94,6 +93,8 @@ export class GoogleConnectors {
     this.files = options.files;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
+    // Its changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
+    if (this.writes) for (const descriptor of GOOGLE_APPROVAL_OPERATIONS) this.writes.bind(descriptor, this.executorOf(descriptor), this.gate);
   }
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
@@ -285,12 +286,6 @@ export class GoogleConnectors {
   }
   async request(caller: PetIdentity, id: string, operation: string, params: unknown, signal?: AbortSignal, clientRequestId?: string) {
     const { url, spec, init, params: review } = googleRequest(operation, params);
-    /** Where the change goes: the operation's own endpoint, or (a draft sent as a new message) messages.send. */
-    let target = url;
-    /** A draft sent as a new message: its id and the revision (message id) reviewed, deleted once sent if unchanged. */
-    let draft: { id: string; revision: string; access: string } | undefined;
-    /** The draft this request holds the one waiting card of, and whether the request has ended (it takes none then). */
-    let awaiting: string | undefined, ended = false;
     const write = spec.write === true;
     const c = this.allowed(caller, id, spec.service, write);
     if (spec.file && !this.files) throw new HouseholdError("Drive file transfers are unavailable in this Household");
@@ -328,7 +323,7 @@ export class GoogleConnectors {
         if (spec.file === "upload") data = await this.upload(call, url, String(init.body), file!);
         else if (spec.file === "download") download = await this.download(call, url, review as { id: string; exportMimeType?: keyof typeof DRIVE_EXPORTS });
         else {
-          const response = await call(target, { method: init.method, body: init.body, headers: init.headers as Record<string, string> | undefined });
+          const response = await call(url, { method: init.method, body: init.body, headers: init.headers as Record<string, string> | undefined });
           if (!response.ok) { await response.body?.cancel(); throw new GoogleHttpError(response.status); }
           // Confirmed: a change whose answer cannot be read to its end any more (cut off meanwhile) is done all the same.
           let raw: string;
@@ -343,22 +338,6 @@ export class GoogleConnectors {
         // A read cancelled meanwhile gives nothing; a change Google confirmed is recorded as done whatever happens next:
         // no check sits between its confirmation and its result.
         if (controller.signal.aborted && !write) throw new Error("cancelled");
-        if (draft) {
-          // Sent: the draft goes, so it is not sent twice, but only the revision sent; a newer one (edited meanwhile)
-          // stays. A draft that stays is said so, never an error (the email went).
-          // The email went: a cleanup cut off (its bot's access ended meanwhile) or failing keeps the draft, said so,
-          // never an "outcome unknown".
-          let cleanup: "deleted" | "kept" | "edited" | "unchecked" = "unchecked";
-          try {
-            const unchanged = (await this.draftRevision(draft.id, draft.access, signal)) === draft.revision;
-            if (!unchanged) cleanup = "edited";
-            else {
-              cleanup = "kept";
-              if (await call(new URL(`/gmail/v1/users/me/drafts/${encodeURIComponent(draft.id)}`, "https://www.googleapis.com"), { method: "DELETE" }).then(async (response) => { await response.body?.cancel(); return response.ok; }, () => false)) cleanup = "deleted";
-            }
-          } catch { /* unchecked */ }
-          data = { ...(data as Record<string, unknown>), draft: cleanup === "deleted" ? "deleted" : cleanup === "kept" ? "kept: Household could not delete it; delete it in Gmail so it is not sent again" : cleanup === "edited" ? "kept: it was edited after it was sent; the newer version stays in your drafts" : "kept: Household could not check it; delete it in Gmail if it is the version that was sent, so it is not sent again" };
-        }
         // A change went through even if access was revoked meanwhile: say what happened rather than hide it.
         if (!write) this.allowed(caller, id, spec.service);
         if (download) {
@@ -385,72 +364,160 @@ export class GoogleConnectors {
           if (recipientAddresses(recipientLine(list)) === undefined) throw new HouseholdError(`Household can't read "${list.join(", ")}" as email addresses, so it won't send this email for approval. Write each recipient as name@example.org or Name <name@example.org>. Nothing was sent.`);
         }
       }
-      // A draft is not sent as it is: it is read into an email's fields, the card shows them, and a new message composed
-      // from exactly those is sent in its thread, then the draft is deleted. What can't be read so is refused. A draft ID
-      // is mutable: preparation runs after deduplication, so a retry of a sent draft still returns its result.
-      const prepare = spec.file === "upload" ? snapshot : requireApproval && operation === "gmail.drafts.send" ? async (preparationSignal: AbortSignal) => {
-        const access = await this.access(this.allowed(caller, id, "gmail", true));
-        this.allowed(caller, id, "gmail", true);
-        const draftId = (review as { id: string }).id;
-        // One card per draft at a time, per Gmail account (connected in any workspace): a second request for it waits
-        // for the first's answer instead. Taken only while this request lives: never after it was cancelled or ended
-        // (an await above may outlast it), and released when it ends, however it ends.
-        const key = `${c.subject}/${draftId}`;
-        if (ended) throw new HouseholdError("The request ended before the draft was read. Nothing was sent.");
-        preparationSignal.throwIfAborted();
-        if (this.draftsAwaiting.has(key)) throw new HouseholdError("A card to send this draft is already waiting for the owner's answer; wait for it instead of asking again. Nothing was sent.");
-        this.draftsAwaiting.add(key);
-        awaiting = key;
-        const preparing = () => AbortSignal.any([controller.signal, AbortSignal.timeout(30_000), preparationSignal]);
-        const full = await googleJson(this.fetcher, `https://www.googleapis.com/gmail/v1/users/me/drafts/${encodeURIComponent(draftId)}?format=full`, { headers: { authorization: `Bearer ${access}` }, signal: preparing() });
-        if (typeof full.message?.id !== "string" || !full.message.payload) throw new HouseholdError("The Gmail draft changed or could not be reviewed. Read it again before requesting approval.");
-        const refuse = (why: string) => new HouseholdError(`Household can't show this draft for review (${why}), so it won't send it. Nothing was sent.`);
-        const read = draftMessage(decodeMail(full.message, true));
-        if ("why" in read) throw refuse(read.why);
-        const files: MailAttachment[] = [];
-        let total = 0;
-        for (const file of read.files) {
-          let bytes: Uint8Array;
-          if (file.data !== undefined) bytes = Buffer.from(file.data, "base64url");
-          else {
-            const response = await this.fetcher(`https://www.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(full.message.id)}/attachments/${encodeURIComponent(file.attachmentId!)}`, { headers: { authorization: `Bearer ${access}` }, redirect: "error", signal: preparing() });
-            if (!response.ok) { await response.body?.cancel(); throw new GoogleHttpError(response.status); }
-            let body: { data?: unknown };
-            try { body = JSON.parse(Buffer.from(await boundedBytes(response, Math.ceil(MAX_DRAFT_ATTACHMENT_BYTES * 4 / 3) + 4096)).toString("utf8")); } catch { throw refuse("an attachment of it is larger than the 18 MiB Household sends, or could not be read"); }
-            if (typeof body.data !== "string") throw refuse("an attachment of it could not be read");
-            bytes = Buffer.from(body.data, "base64url");
+      // Asked for approval: carried out by name from what is approved (its content and blobs), whatever run decides it.
+      const descriptor = GOOGLE_APPROVAL_OPERATIONS.find((each) => each.id === operation)!;
+      const durable: DurableWrite = {
+        descriptor, accountId: c.subject,
+        // A draft is not sent as it is: it is read into an email's fields, the card shows them, and a new message composed
+        // from exactly those is sent in its thread, then the draft is deleted. What can't be read so is refused. One card
+        // per draft at a time, per Gmail account (connected in any workspace), across restarts: a second waits for the first.
+        ...(operation === "gmail.drafts.send" ? { lock: { key: `gmail-draft:${c.subject}/${(review as { id: string }).id}`, words: "A card to send this draft is already waiting for the owner's answer; wait for it instead of asking again. Nothing was sent." } } : {}),
+        prepare: operation === "gmail.drafts.send" ? (preparing) => this.readDraft(caller, id, (review as { id: string }).id, AbortSignal.any([controller.signal, preparing]))
+          : spec.file === "upload" ? async () => {
+            const reviewed = await snapshot();
+            const content: UploadContent = { path: reviewed.path, name: reviewed.name, contentType: reviewed.contentType, ...(reviewed.parents ? { parents: reviewed.parents } : {}), ...(reviewed.description !== undefined ? { description: reviewed.description } : {}) };
+            return { content, blobs: [{ name: reviewed.name, type: reviewed.contentType, size: reviewed.size, sha256: reviewed.sha256, bytes: file!.bytes }], review: reviewed };
           }
-          total += bytes.length;
-          if (total > MAX_DRAFT_ATTACHMENT_BYTES) throw refuse("its attachments are larger than the 18 MiB Household sends");
-          files.push({ name: file.name, type: file.type, bytes });
-        }
-        const composed = composeDraft(draftId, read.fields, files);
-        if (!composed) throw refuse("a recipient, its subject or a reference is too long or malformed for an email");
-        target = composed.url;
-        init.body = composed.body;
-        init.headers = { "content-type": "application/json" };
-        draft = { id: draftId, revision: full.message.id, access };
-        return composed.review;
-      } : undefined;
-      // Approved: the draft is read again, and sent only if it is still the revision the owner saw.
-      const recheck = async (signal: AbortSignal) => {
-        if (!draft) return;
-        const access = await this.access(this.allowed(caller, id, "gmail", true));
-        draft.access = access;
-        const revision = await this.draftRevision(draft.id, access, signal).catch(() => { throw new HouseholdError("Household could not check the draft again before sending it, so it didn't send it. Ask again shortly."); });
-        if (revision !== draft.revision) throw new HouseholdError("The draft changed (or was removed) after you were asked to approve it, so Household didn't send it. Nothing was sent; ask again to send it as it is now.");
+          : undefined,
       };
-      try {
-        return await this.writes.run({ caller, gate: this.gate, provider: "google", connection: id, account: c.email, operation, requireApproval, params: review, prepare, label: "Google", preview: (reviewed) => googleApprovalPreview(operation, reviewed), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, spec.service, true); }, recheck, execute,
-          // What it holds in memory while it waits: an upload's bytes, a draft's composed email (counted by the caps).
-          held: () => (file?.bytes.length ?? 0) + (draft && typeof init.body === "string" ? init.body.length : 0) });
-      } finally {
-        ended = true;
-        if (awaiting) this.draftsAwaiting.delete(awaiting);
-      }
+      return await this.writes.run({ caller, gate: this.gate, provider: "google", connection: id, account: c.email, operation, requireApproval, params: review, prepare: spec.file === "upload" ? snapshot : undefined, label: "Google", preview: (reviewed) => googleApprovalPreview(operation, reviewed), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, spec.service, true); }, execute,
+        // What it holds in memory while it waits, made without asking: an upload's bytes (counted by the caps).
+        held: () => file?.bytes.length ?? 0, durable });
     }
     if (spec.file === "upload") await snapshot();
     return execute(signal);
+  }
+  /**
+   * A draft read for sending as a new message (its approval's content): its fields at the revision read, and its
+   * attachments as blobs; refused (nothing sent) when it can't be shown faithfully.
+   */
+  private async readDraft(caller: PetIdentity, id: string, draftId: string, signal: AbortSignal): Promise<{ content: DraftSendContent; blobs: ApprovalBlob[]; review: Record<string, unknown> }> {
+    const access = await this.access(this.allowed(caller, id, "gmail", true));
+    this.allowed(caller, id, "gmail", true);
+    signal.throwIfAborted();
+    const preparing = () => AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+    const full = await googleJson(this.fetcher, `https://www.googleapis.com/gmail/v1/users/me/drafts/${encodeURIComponent(draftId)}?format=full`, { headers: { authorization: `Bearer ${access}` }, signal: preparing() });
+    if (typeof full.message?.id !== "string" || !full.message.payload) throw new HouseholdError("The Gmail draft changed or could not be reviewed. Read it again before requesting approval.");
+    const refuse = (why: string) => new HouseholdError(`Household can't show this draft for review (${why}), so it won't send it. Nothing was sent.`);
+    const read = draftMessage(decodeMail(full.message, true));
+    if ("why" in read) throw refuse(read.why);
+    const blobs: ApprovalBlob[] = [];
+    let total = 0;
+    for (const file of read.files) {
+      let bytes: Uint8Array;
+      if (file.data !== undefined) bytes = Buffer.from(file.data, "base64url");
+      else {
+        const response = await this.fetcher(`https://www.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(full.message.id)}/attachments/${encodeURIComponent(file.attachmentId!)}`, { headers: { authorization: `Bearer ${access}` }, redirect: "error", signal: preparing() });
+        if (!response.ok) { await response.body?.cancel(); throw new GoogleHttpError(response.status); }
+        let body: { data?: unknown };
+        try { body = JSON.parse(Buffer.from(await boundedBytes(response, Math.ceil(MAX_DRAFT_ATTACHMENT_BYTES * 4 / 3) + 4096)).toString("utf8")); } catch { throw refuse("an attachment of it is larger than the 18 MiB Household sends, or could not be read"); }
+        if (typeof body.data !== "string") throw refuse("an attachment of it could not be read");
+        bytes = Buffer.from(body.data, "base64url");
+      }
+      total += bytes.length;
+      if (total > MAX_DRAFT_ATTACHMENT_BYTES) throw refuse("its attachments are larger than the 18 MiB Household sends");
+      blobs.push({ name: file.name, type: file.type, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), bytes });
+    }
+    const descriptor = GOOGLE_APPROVAL_OPERATIONS.find((each) => each.id === "gmail.drafts.send")!;
+    const parsed = descriptor.content.safeParse({ draftId, revision: full.message.id, fields: read.fields });
+    if (!parsed.success) throw refuse("a recipient, its subject or a reference is too long or malformed for an email");
+    const content = parsed.data as DraftSendContent;
+    const attachments = blobs.map(({ name, type, size, sha256 }) => ({ name, type, size, sha256 }));
+    return { content, blobs, review: { id: draftId, ...content.fields, ...(attachments.length ? { attachments } : {}) } };
+  }
+  /**
+   * How an approved change of `descriptor`'s operation is carried out, from its record alone (`ApprovalContext`):
+   * allowed only through the connection it was asked on, still signed in to the same account (`accountId`), for a bot
+   * still bound to it with writing allowed; a draft only at the revision the owner saw.
+   */
+  private executorOf(descriptor: ApprovalOperationDescriptor): ApprovalExecutor {
+    const service = GOOGLE_OPERATIONS[descriptor.id as GoogleOperation].service;
+    const connection = (context: ApprovalContext) => {
+      const c = this.allowed({ house: context.house, pet: context.agent }, context.connection ?? "", service, true);
+      if (c.subject !== context.accountId) throw new HouseholdError("This Google connection is signed in to another account now, so the change was not made. Nothing was done.");
+      return c;
+    };
+    return {
+      authorize: (context) => { connection(context); },
+      ...(descriptor.id === "gmail.drafts.send" ? {
+        // Approved: the draft is read again, and sent only if it is still the revision the owner saw.
+        recheck: async (context: ApprovalContext, content: unknown, signal: AbortSignal) => {
+          const { draftId, revision } = content as DraftSendContent;
+          const access = await this.access(connection(context));
+          const now = await this.draftRevision(draftId, access, signal).catch(() => { throw new HouseholdError("Household could not check the draft again before sending it, so it didn't send it. Ask again shortly."); });
+          if (now !== revision) throw new HouseholdError("The draft changed (or was removed) after you were asked to approve it, so Household didn't send it. Nothing was sent; ask again to send it as it is now.");
+        },
+      } : {}),
+      execute: (context, content, blobs, signal) => this.executeApproved(descriptor, context, content, blobs, signal),
+    };
+  }
+  /**
+   * An approved change carried out: its request rebuilt from its content and its record's id (`descriptor.request`),
+   * the token fetched now. Nothing sent yet (the token, the bot's access, a refusal Google guarantees had no effect):
+   * `NotDone`. Anything after a byte went out may have happened: Household says so and never retries.
+   */
+  private async executeApproved(descriptor: ApprovalOperationDescriptor, context: ApprovalContext, content: unknown, blobs: readonly ApprovalBlob[], signal: AbortSignal): Promise<unknown> {
+    const caller = { house: context.house, pet: context.agent }, id = context.connection ?? "";
+    const service = GOOGLE_OPERATIONS[descriptor.id as GoogleOperation].service;
+    const request = descriptor.request(content, context.id, blobs) as GoogleWire;
+    if (!this.active.has(id)) this.active.set(id, new AbortController());
+    const controller = this.active.get(id)!;
+    let access: string;
+    try {
+      access = await this.access(this.allowed(caller, id, service, true));
+      this.allowed(caller, id, service, true);
+    } catch (error) {
+      throw new NotDone(`${error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "Household could not get Google's authorization."} Nothing was done.`);
+    }
+    /** Whether a request went out whose effect is not known: from then on a failure may have changed the account. */
+    let sent = false;
+    // Every provider request is checked first, synchronously: one whose bot lost its access meanwhile sends nothing.
+    const call: Call = (target, init = {}, timeoutMs = 30_000) => {
+      controller.signal.throwIfAborted(); signal.throwIfAborted();
+      sent = true;
+      return this.fetcher(target, { ...init, headers: { ...init.headers as Record<string, string>, authorization: `Bearer ${access}` }, redirect: "error", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs), signal]) });
+    };
+    /** An upload's session opened: its bytes may be at Drive from then on. */
+    let opened = false;
+    try {
+      let data: unknown;
+      if (descriptor.id === "drive.files.upload") {
+        const blob = blobs[0];
+        if (!blob) throw new NotDone("The file to upload is missing. Nothing was uploaded.");
+        data = await this.upload(call, new URL(request.url), request.body ?? "", { bytes: blob.bytes, contentType: (content as UploadContent).contentType }, () => { opened = true; });
+      } else {
+        const response = await call(new URL(request.url), { method: request.method, headers: request.headers, ...(request.body !== undefined ? { body: request.body } : {}) });
+        if (!response.ok) { await response.body?.cancel(); throw new GoogleHttpError(response.status); }
+        // Confirmed: a change whose answer cannot be read to its end any more (cut off meanwhile) is done all the same.
+        let raw = "";
+        try { raw = await boundedText(response); } catch { raw = ""; }
+        try { data = raw.trim() ? JSON.parse(raw) : { done: true }; } catch { data = { done: true }; }
+      }
+      if (descriptor.id === "gmail.drafts.send") data = { ...(data as Record<string, unknown>), draft: await this.draftCleanup(content as DraftSendContent, access, call, signal) };
+      return { trust: "external", data };
+    } catch (error) {
+      if (error instanceof NotDone) throw error;
+      const upload = descriptor.id === "drive.files.upload";
+      if (!sent || (upload && !opened)) throw new NotDone(error instanceof GoogleHttpError ? `Google refused the change (${error.status}). Nothing was done. Check access, enabled APIs and permissions; reconnect if authorization was revoked.` : error instanceof HouseholdError ? error.message : "Nothing was sent to Google: its bot lost its access, or the change was stopped. Nothing was done.");
+      if (!upload && error instanceof GoogleHttpError && error.status >= 400 && error.status < 500) throw new NotDone(`Google refused the change (${error.status}). Nothing was done. Check access, enabled APIs and permissions; reconnect if authorization was revoked.`);
+      throw new HouseholdError("Google write outcome is unknown; inspect the account before trying again");
+    }
+  }
+  /**
+   * A draft sent: it goes, so it is not sent twice, but only the revision sent; a newer one (edited meanwhile) stays.
+   * A draft that stays is said so, never an error (the email went).
+   */
+  private async draftCleanup(content: DraftSendContent, access: string, call: Call, signal: AbortSignal): Promise<string> {
+    let cleanup: "deleted" | "kept" | "edited" | "unchecked" = "unchecked";
+    try {
+      const unchanged = (await this.draftRevision(content.draftId, access, signal)) === content.revision;
+      if (!unchanged) cleanup = "edited";
+      else {
+        cleanup = "kept";
+        if (await call(new URL(`/gmail/v1/users/me/drafts/${encodeURIComponent(content.draftId)}`, "https://www.googleapis.com"), { method: "DELETE" }).then(async (response) => { await response.body?.cancel(); return response.ok; }, () => false)) cleanup = "deleted";
+      }
+    } catch { /* unchecked */ }
+    return cleanup === "deleted" ? "deleted" : cleanup === "kept" ? "kept: Household could not delete it; delete it in Gmail so it is not sent again" : cleanup === "edited" ? "kept: it was edited after it was sent; the newer version stays in your drafts" : "kept: Household could not check it; delete it in Gmail if it is the version that was sent, so it is not sent again";
   }
   /** A draft's current revision (its message id, new with every edit), or undefined when it is gone. */
   private async draftRevision(draftId: string, access: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -465,13 +532,15 @@ export class GoogleConnectors {
     }
   }
   /** Drive's resumable upload: open a session with the metadata, then send the bytes to it. Works for any size. */
-  private async upload(call: Call, url: URL, metadata: string, file: { bytes: Uint8Array; contentType: string }) {
+  private async upload(call: Call, url: URL, metadata: string, file: { bytes: Uint8Array; contentType: string }, opened?: () => void) {
     const start = await call(url, { method: "POST", body: metadata, headers: { "content-type": "application/json; charset=UTF-8", "x-upload-content-type": file.contentType, "x-upload-content-length": String(file.bytes.length) } });
     await start.body?.cancel();
     if (!start.ok) throw new GoogleHttpError(start.status);
-    // The session must stay on the upload endpoint asked for: a token never goes anywhere a response points.
+    // The session must stay on the upload endpoint asked for: a token never goes anywhere a response points. It is
+    // kept nowhere: it lives in this call only.
     const session = URL.parse(start.headers.get("location") ?? "");
     if (!session || session.protocol !== "https:" || session.host !== url.host || session.pathname !== url.pathname || session.username || session.password) throw new HouseholdError("Google did not open a usable upload session; nothing was uploaded. Retry shortly.");
+    opened?.();
     const response = await call(session, { method: "PUT", body: file.bytes as Uint8Array<ArrayBuffer>, headers: { "content-type": file.contentType } }, TRANSFER_MS);
     if (!response.ok) { await response.body?.cancel(); throw new GoogleHttpError(response.status); }
     return JSON.parse(await boundedText(response));
