@@ -354,20 +354,6 @@ export class MailConnectors {
     const accounts = this.accounts(caller);
     return this.records({ house: caller.house, agent: caller.pet }).filter(r => this.mine(r, caller) && (!id || r.id === id) && accounts.some(c => c.id === r.connection)).flatMap(r => mailSendOf(r) ?? []);
   }
-  async decide(house: string, id: string, decision: "approved" | "denied" | "cancelled") {
-    this.house(house);
-    const r = this.writes?.store.get(id);
-    if (!r || !isMailSend(r) || r.house !== house) throw new HouseholdError("Mail send request not found");
-    if (decision === "cancelled") {
-      if (r.state !== "preparing" && r.state !== "pending") return { cancelled: false, state: mailSendOf(r)!.state };
-      this.withdraw(id, "Withdrawn before submission.");
-      return { cancelled: true, state: "cancelled" };
-    }
-    // On what its record shows (its fingerprint), through the approvals' service, as every other decision.
-    const result = await this.approvals().service.decide(id, decision === "approved" ? "approve" : "deny", { via: "admin", fingerprint: r.fingerprint });
-    if ("refused" in result) throw new HouseholdError(result.words);
-    return { ok: true };
-  }
   /** Whether the connection sends nothing now. */
   private sendingOff(c: Connection) { return c.sendPolicy === "disabled" || mailWritePolicy(c) === "disabled" || !c.smtp; }
   /**
