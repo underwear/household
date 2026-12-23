@@ -1,5 +1,5 @@
 import { CONNECTOR_ACCESS_OPTIONS, connectorAccessWords, connectorWritePolicy, type ConnectorWritePolicy } from "../../src/core/connector-write-policy";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, type SlackConnectionView } from "../api";
 import { SLACK_READ_SCOPES, SLACK_WRITE_SCOPES } from "../../src/core/slack-connectors";
 import { Dialog } from "./dialog";
@@ -10,18 +10,18 @@ import { withBound } from "./connector-bots";
 export function useSlackConnections(house: string) {
   const [connections, setConnections] = useState<SlackConnectionView[]>();
   const [error, setError] = useState("");
-  const refresh = async () => {
+  const refresh = useCallback(async () => {
     try {
       setConnections((await api.slackConnections(house)).connections);
       setError("");
     } catch (e) {
       setError((e as Error).message);
     }
-  };
+  }, [house]);
   useEffect(() => {
     setConnections(undefined);
     void refresh();
-  }, [house]);
+  }, [refresh]);
   return { connections, error, refresh };
 }
 

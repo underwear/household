@@ -4,7 +4,7 @@ import { MailSetup, mailAccessWords, mailInput, mailPermissions, mailNotices, us
 import type { MailConnectionView } from "../api";
 import { MicrosoftSetup, microsoftAccessWords, useMicrosoftConnections } from "./microsoft-connectors";
 import type { MicrosoftConnectionView } from "../api";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { CalendarDays, Files, Mail } from "lucide-react";
 import { api, type ConnectorSummary, type GoogleConnectionView, type GoogleConnectorsView, type GoogleService, type SlackConnectionView, type WorkspaceView } from "../api";
 import { SlackSetup, slackAccessWords, useSlackConnections } from "./slack-connectors";
@@ -78,24 +78,26 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
   const [setup, setSetup] = useState<{ type?: ConnectorType; existing?: GoogleConnectionView; slack?: SlackConnectionView; microsoft?: MicrosoftConnectionView; mail?: MailConnectionView; whatsapp?: WhatsAppConnectionView }>();
   const [access, setAccess] = useState<{ google: GoogleConnectionView } | { slack: SlackConnectionView } | { microsoft: MicrosoftConnectionView } | { mail: MailConnectionView } | { whatsapp: WhatsAppConnectionView }>();
   const dialog = useDialog();
-  const refresh = async () => {
+  const refresh = useCallback(async () => {
     try {
       setView(await api.googleConnections(house.name));
       setError("");
     } catch (e) {
       setError((e as Error).message);
     }
-  };
+  }, [house.name]);
   useEffect(() => {
     void refresh();
     // Only to say which kinds are not working: what each kind shows comes from its own view, as before.
     void api.connectorSummaries(house.name).then((kinds) => setTroubled(kinds.filter((kind) => kind.trouble)), () => setTroubled([]));
-    // Back from Google's sign-in: say so once, and drop the marker from the address.
+  }, [house.name, refresh]);
+  // Back from Google's sign-in: say so once, and drop the marker from the address (so it is said only once).
+  useEffect(() => {
     if (new URLSearchParams(location.search).get("google") === "connected") {
       notify("Google account connected");
       redirect(workspacePath(house.name, "connectors"));
     }
-  }, [house.name]);
+  }, [house.name, notify]);
   const connections = view?.connections ?? [];
   const loaded = view !== undefined && slack.connections !== undefined && microsoft.connections !== undefined && mail.connections !== undefined && (whatsapp.connections !== undefined || !!whatsapp.error);
   const disconnect = (c: GoogleConnectionView) =>
