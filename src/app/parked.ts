@@ -1,6 +1,9 @@
-import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { shownName, validRelative } from "../core/backup-data";
+import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { withFileLock } from "../infra/file-lock";
+import { assertDataDestination, dataTarget, readDataFile, writeDataFile, type DataContributor, type FilesContributor } from "./backup-data";
+import type { AgentKey } from "../core/keys";
+import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { HouseholdError } from "../core/errors";
 import { copyPlainTree, sameFile } from "../infra/plain-tree";
 import { indexedFiles, MAX_INDEX_BYTES, PARKED_INDEX, parkedRoot, parseParkedIndex, readParked, type ParkedEntry, type ParkedIndex, type ParkedReason } from "../infra/parked-data";
@@ -162,4 +165,112 @@ function freeName(root: string, name: string): string {
     const dir = join(root, `${name.slice(0, 128 - suffix.length).trimEnd()}${suffix}`);
     if (!lstatSync(dir, { throwIfNoEntry: false })) return dir;
   }
+}
+
+/** The parked store's lock (`withFileLock`): its routes, and an export's carry of it, take turns. */
+export const parkedLock = (stateDir: string) => join(stateDir, "parked-store");
+
+/** A parked entry as the web and `house parked` show it: what it is, where from, whether it can be restored here, and why not. */
+export interface ParkedView {
+  /** `<restore>/<entry>`: how it is named to restore or remove it. */
+  id: string;
+  label: string;
+  reason: ParkedReason;
+  data?: { id: string; version: number };
+  files: number;
+  archive: { created: string; household: string };
+  parkedAt: string;
+  /** Whether this Household can put it back where it is used (a contributor's data it now reads). */
+  restorable: boolean;
+  /** Why not, when it cannot. */
+  why?: string;
+}
+
+/** Why parked `entry` cannot be restored by this Household (with `contributors`); none when it can. */
+function notRestorable(entry: ParkedEntry, contributors: readonly DataContributor[]): string | undefined {
+  if (!entry.data) return entry.name === "volumes" || entry.name === "skills"
+    ? "homes and shared skills of bots and workspaces the restored Household does not have: only removed here (or taken by hand)"
+    : "nothing in this Household uses it: only removed here";
+  const contributor = contributors.find((each) => each.id === entry.data!.id);
+  if (!contributor || contributor.data.kind !== "files") return "this Household has nothing that uses it: update Household, or remove it";
+  if (entry.data.version > contributor.data.version) return "its data is newer than this Household reads: update Household";
+  return undefined;
+}
+
+/** The parked data in the state dir, entry by entry, and the restore folders that cannot be read. */
+export function listParked(stateDir: string, contributors: readonly DataContributor[]): { entries: ParkedView[]; unreadable: string[] } {
+  const entries: ParkedView[] = [];
+  const unreadable: string[] = [];
+  for (const each of readParked(parkedRoot(stateDir))) {
+    if ("problem" in each) { unreadable.push(`${each.restore}: ${each.problem}`); continue; }
+    for (const entry of each.index.entries) {
+      const why = notRestorable(entry, contributors);
+      entries.push({ id: `${each.restore}/${entry.name}`, label: entry.label, reason: entry.reason, ...(entry.data ? { data: entry.data } : {}), files: entry.files.length, archive: each.index.archive, parkedAt: each.index.parkedAt, restorable: !why, ...(why ? { why } : {}) });
+    }
+  }
+  return { entries, unreadable };
+}
+
+/** `<restore>/<entry>` checked segment by segment (never a path of anything else): its restore folder and its index. */
+function parkedEntry(stateDir: string, id: string): { dir: string; restore: string; index: ParkedIndex; entry: ParkedEntry } {
+  const [restore, name, ...more] = id.split("/");
+  if (!restore || !name || more.length || !restoreName(restore) || !restoreName(name)) throw new HouseholdError(`no parked entry ${shownName(id)}: name it <folder>/<entry>, as \`house parked\` lists it`);
+  const found = readParked(parkedRoot(stateDir)).find((each) => each.restore === restore);
+  if (!found || "problem" in found) throw new HouseholdError(`no parked entry ${shownName(id)}`);
+  const entry = found.index.entries.find((each) => each.name === name);
+  if (!entry) throw new HouseholdError(`no parked entry ${shownName(id)}`);
+  return { dir: join(parkedRoot(stateDir), restore), restore, index: found.index, entry };
+}
+
+/** Drops `entry` from its restore folder: its files, then its line in the index; the folder goes with its last entry. */
+function dropEntry(dir: string, index: ParkedIndex, entry: ParkedEntry): void {
+  const rest = index.entries.filter((each) => each !== entry);
+  if (rest.length === 0) { rmSync(dir, { recursive: true, force: true }); return; }
+  const temporary = join(dir, `.${PARKED_INDEX}.${process.pid}.tmp`);
+  writeFileSync(temporary, `${JSON.stringify({ ...index, entries: rest }, null, 2)}\n`, { mode: 0o600 });
+  renameSync(temporary, join(dir, PARKED_INDEX));
+  rmSync(join(dir, entry.name), { recursive: true, force: true });
+}
+
+/** Removes parked entry `id` (`<restore>/<entry>`), the owner's explicit choice: its files are gone for good. */
+export async function removeParked(stateDir: string, id: string): Promise<void> {
+  await withFileLock(parkedLock(stateDir), async () => {
+    const { dir, index, entry } = parkedEntry(stateDir, id);
+    dropEntry(dir, index, entry);
+  });
+}
+
+/**
+ * Puts parked entry `id` back where its contributor (one of `contributors`, now able to read it) keeps it, beside the
+ * config at `configFile`, for its keys among `keys`: each file checked as a restore checks it (a path it declares for
+ * those keys, a plain file it accepts), into plain folders. Never over a file there, unless `force` (with Household
+ * stopped: the caller's to say) moves that aside first. Then the entry is gone from the parked data. Resolves to what
+ * it wrote.
+ */
+export async function restoreParked(stateDir: string, configFile: string, id: string, keys: readonly AgentKey[], contributors: readonly DataContributor[], { force = false, now = new Date() }: { force?: boolean; now?: Date } = {}): Promise<string[]> {
+  return withFileLock(parkedLock(stateDir), async () => {
+    const { dir, index, entry } = parkedEntry(stateDir, id);
+    const why = notRestorable(entry, contributors);
+    if (why) throw new HouseholdError(`${entry.label} (${shownName(id)}) cannot be restored: ${why}`);
+    const contributor = contributors.find((each) => each.id === entry.data!.id) as FilesContributor;
+    const owned = contributor.keys(keys);
+    const folder = join(dirname(configFile), contributor.folder);
+    const files = entry.files.map((path) => {
+      const file = declaredFile(contributor.data, path, owned);
+      if (!file) throw new HouseholdError(`${contributor.data.label}: parked ${shownName(path)} is not a file it keeps for this Household's keys: not restored`);
+      const content = readDataFile(contributor, join(dir, entry.name), file);
+      assertDataDestination(contributor, folder, file);
+      return { file, content, target: dataTarget(folder, file) };
+    });
+    const inTheWay = [...new Set(files.map(({ target }) => target))].filter((target) => lstatSync(target, { throwIfNoEntry: false }));
+    if (inTheWay.length && !force) throw new HouseholdError(`in the way: ${inTheWay.join(", ")}. With Household stopped, \`house parked restore ${id} --force\` moves it aside first`);
+    for (const target of inTheWay) {
+      let aside = `${target}.bak-${now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`;
+      for (let n = 2; lstatSync(aside, { throwIfNoEntry: false }); n++) aside = `${aside.replace(/-\d+$/, "")}-${n}`;
+      renameSync(target, aside);
+    }
+    for (const { file, content } of files) writeDataFile(folder, file, content);
+    dropEntry(dir, index, entry);
+    return files.map(({ target }) => target);
+  });
 }

@@ -17,7 +17,8 @@ import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
 import { askDaemonMicrosandbox } from "./runtime-services";
 import { backupContributors, contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
-import { carryParked } from "./parked";
+import { carryParked, parkedLock } from "./parked";
+import { withFileLock } from "../infra/file-lock";
 import { shownName } from "../core/backup-data";
 import { cleanUpAfter, Freezer, releaseHeld, takeBackupLock } from "./backup-guard";
 import { credentialRoot } from "./credential-sources";
@@ -165,7 +166,8 @@ async function exportHeld(
       data.push({ id: contributor.id, version: contributor.data.version, label: contributor.data.label, files: files.map((file) => file.path) });
     }
     // Parked data goes on as it is: never dropped by a backup.
-    const parked = carryParked(paths.stateDir, join(staging, BACKUP.parked), log);
+    // Under the parked store's lock: a restore or removal of parked data waits for the carry.
+    const parked = await withFileLock(parkedLock(paths.stateDir), async () => carryParked(paths.stateDir, join(staging, BACKUP.parked), log), 30_000);
     if (parked.length) log(`${BACKUP.parked}: ${parked.length} folder(s) of parked data carried on`);
     mkdirSync(join(staging, BACKUP.volumes));
     // Whose each home is, as the snapshot says: the daemon copies one only while it is still that one's.

@@ -18,6 +18,7 @@ import type { Monitoring } from "./monitoring";
 import type { PetMemory } from "./memory";
 import { MemoryError, memoryWrite, memoryDelete } from "../core/memory";
 import { householdTimezone, validTimezone } from "../core/timezone";
+import type { ParkedView } from "./parked";
 import type { Crons } from "./crons";
 import { CronError, cronFields } from "../core/cron";
 import { InstructionFileError } from "../infra/pet-instructions";
@@ -76,6 +77,12 @@ const newSkill = (path: string) => /^([^/]+)\/SKILL\.md$/.exec(path)?.[1];
 
 export interface WebRoutesDeps {
   resourceAllocations?(house: string): ResourceAllocation[];
+  /** The parked data a restore set aside (app/parked.ts): listed, restored where it is used, or removed. */
+  parked?: {
+    list(): { entries: ParkedView[]; unreadable: string[] };
+    restore(id: string): Promise<string[]>;
+    remove(id: string): Promise<void>;
+  };
   /**
    * Drops the records from before the agents' records that core's first migration set aside (the owner looked at
    * them, `house doctor`): how many there were.
@@ -323,6 +330,8 @@ class NotApplied extends Error {}
  * reload as `house reload`.
  */
 export function webRoutes(deps: WebRoutesDeps): ApiHandler {
+  /** The parked data's service; refused where there is none. */
+  const parked = () => { if (!deps.parked) throw new HouseholdError("parked data is not kept here"); return deps.parked; };
   const { auth, config, events } = deps;
   const host = deps.host ?? hostCapacity();
   const bootNow = async (house: string, pet: string) => await deps.currentBoot?.(house, pet).catch(() => null) ?? null;
@@ -847,6 +856,15 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (problems.length) throw new HouseholdError(problems.join("; "));
       return written(await config.setWorkspaceResources(name!, resources), name!, "resource budget changed");
     }],
+    ["GET", /^\/api\/parked$/, async () => json(parked().list())],
+    // With Household running only into empty places: replacing a live file (`--force`) needs it stopped (a source may be
+    // in the middle of a refresh).
+    ["POST", /^\/api\/parked\/([^/]+)\/([^/]+)\/restore$/, async ({ params: [restore, entry], request }) => {
+      const { force } = await bodyOf(request, z.strictObject({ force: z.boolean().optional() }));
+      if (force) return json({ error: "replacing what is in the way needs Household stopped: stop it, then run `house parked restore <entry> --force`" }, 409);
+      return json({ written: await parked().restore(`${restore}/${entry}`) });
+    }],
+    ["DELETE", /^\/api\/parked\/([^/]+)\/([^/]+)$/, async ({ params: [restore, entry] }) => { await parked().remove(`${restore}/${entry}`); return json({ removed: `${restore}/${entry}` }); }],
     ["GET", /^\/api\/timezone$/, async () => json({ timezone: householdTimezone((await config.load()).timezone) })],
     ["PUT", /^\/api\/timezone$/, async ({ request }) => {
       const { timezone } = await bodyOf(request,z.strictObject({timezone:z.string().max(100).refine(validTimezone,"Expected an IANA timezone")}));

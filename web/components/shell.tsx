@@ -46,7 +46,7 @@ const houseNav = (house: string, view?: WorkspaceView): NavEntry[] => {
 const HOUSEHOLD_NAV: NavEntry[] = [
   { label: "Workspaces", icon: Building2, path: "/" },
   { label: "Settings", icon: SlidersHorizontal, path: "/settings" },
-  { label: "Backup", icon: Archive },
+  { label: "Backup", icon: Archive, path: "/backup" },
 ];
 
 export interface ShellProps {

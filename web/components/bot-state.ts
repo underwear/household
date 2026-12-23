@@ -4,6 +4,8 @@ export function petState(state: string): { tone: "idle" | "busy" | "danger" | "o
   if (state === "running") return { tone: "idle", label: "Running" };
   if (state === "missing") return { tone: "off", label: "Not started" };
   if (state === "unavailable") return { tone: "danger", label: "Unavailable" };
+  // Paused while a backup copies its files (a moment): its messages wait.
+  if (state === "paused") return { tone: "busy", label: "Paused for backup" };
   if (state === "exited" || state === "dead") return { tone: "danger", label: "Stopped" };
   return { tone: "busy", label: state.charAt(0).toUpperCase() + state.slice(1) };
 }

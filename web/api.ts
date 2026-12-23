@@ -188,7 +188,15 @@ export type ChatSent = { id: string; withheld?: undefined; rejected?: undefined;
 /** A press: on one of a message's buttons (with the token of what it showed), or Stop on the bot's status line. */
 export type ChatPress = { message: string; index: number; state: string } | { status: string };
 
+/** The parked data a restore set aside (app/parked.ts), as the Backup page lists it. */
+export type ParkedView = import("../src/app/parked").ParkedView;
+export interface ParkedList { entries: ParkedView[]; unreadable: string[] }
+const parkedPath = (id: string) => `/api/parked/${id.split("/").map(encodeURIComponent).join("/")}`;
+
 export const api = {
+  parked: () => call<ParkedList>("GET", "/api/parked"),
+  restoreParked: (id: string) => call<{ written: string[] }>("POST", `${parkedPath(id)}/restore`, {}),
+  removeParked: (id: string) => call<{ removed: string }>("DELETE", parkedPath(id)),
   sideworkers: (house: string) => call<SideworkerRecord[]>("GET", `${housePath(house)}/sideworkers`),
   closeSideworker: (house: string, name: string) => call<void>("DELETE", `${housePath(house)}/sideworkers/${encodeURIComponent(name)}`),
   previews: (house: string, pet: string) => call<PreviewView[]>("GET", `${housePath(house)}/pets/${encodeURIComponent(pet)}/previews`),

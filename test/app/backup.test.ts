@@ -27,7 +27,11 @@ import { searchHistory } from "../../src/infra/history-store";
 import { v22Database } from "../infra/v22-database";
 import { setWorkers, storedWorkers } from "../agent-records-helpers";
 import { CORE_MIGRATIONS } from "../../src/infra/sqlite-schema";
-import { parkedFindings, parkedLines, planParked } from "../../src/app/parked";
+import { listParked, parkedFindings, parkedLines, planParked, removeParked, restoreParked } from "../../src/app/parked";
+import { backupContributors } from "../../src/app/backup-data";
+import { knownCredentialSources } from "../../src/app/agents";
+import { householdConfig } from "../../src/app/kinds";
+import { runParked } from "../../src/cli/parked";
 import type { DataContributor } from "../../src/app/backup-data";
 import { abandonImport, backupAtDaemonStart, backupFindings, releaseHeld, takeBackupLock } from "../../src/app/backup-guard";
 import { BackupLock, readBackupLock, readFrozen } from "../../src/infra/backup-lock";
@@ -1459,3 +1463,60 @@ test("an export bigger than a restore takes is refused before anything is writte
   expect(await fails(exportHousehold(setup.deps, file))).toMatch(/^this backup would be 2[12] GiB, more than a restore takes \(20 GiB\): nothing was written$/);
   expect(existsSync(file)).toBe(false);
 }, 120_000);
+
+// F5.5: parked data taken back, or removed, by the owner.
+
+test("parked data: listed with whether it can be restored here; restored where its contributor keeps it (never over a file, unless forced); removed for good", async () => {
+  const { file } = await subscriptionHousehold();
+  // Restored by a Household without the ChatGPT contributor: its data parked, unknown.
+  const dest = blank();
+  await importHousehold({ ...dest.deps, contributors: [] }, file);
+  const contributors = backupContributors(knownCredentialSources());
+  const { entries } = listParked(dest.paths.stateDir, contributors);
+  expect(entries).toEqual([expect.objectContaining({ label: "Codex subscription", reason: "unknown", data: { id: "codex-chatgpt", version: 1 }, files: 1, restorable: true })]);
+  const id = entries[0]!.id;
+  // Without the contributor it cannot be: said why.
+  expect(listParked(dest.paths.stateDir, []).entries[0]).toMatchObject({ restorable: false, why: "this Household has nothing that uses it: update Household, or remove it" });
+  const keys = (await householdConfig(dest.paths.configFile).load()).keys;
+  // A file in the way: refused, unless forced (it is moved aside).
+  const auth = join(dedicatedAuthRoot(dest.paths.configFile), "codex", "auth.json");
+  mkdirSync(dirname(auth), { recursive: true });
+  writeFileSync(auth, "in the way");
+  expect(await fails(restoreParked(dest.paths.stateDir, dest.paths.configFile, id, keys, contributors))).toStartWith(`in the way: ${dirname(auth)}. With Household stopped,`);
+  expect(await restoreParked(dest.paths.stateDir, dest.paths.configFile, id, keys, contributors, { force: true, now: NOW })).toEqual([dirname(auth)]);
+  expect(readFileSync(auth, "utf8")).toBe(CODEX_AUTH);
+  expect(readdirSync(dirname(dirname(auth))).sort()).toEqual(["codex", `codex${BAK}`]);
+  // Restored: no longer parked (its folder gone with its last entry).
+  expect(listParked(dest.paths.stateDir, contributors).entries).toEqual([]);
+  // Stray homes: only removed here; removed for good.
+  const other = blank();
+  await importHousehold(other.deps, await altered(file, (dir) => writeFileSync(join(dir, "volumes", "household.work.ghost.home.tar"), "x")));
+  const [stray] = listParked(other.paths.stateDir, contributors).entries;
+  expect(stray).toMatchObject({ restorable: false, why: "homes and shared skills of bots and workspaces the restored Household does not have: only removed here (or taken by hand)" });
+  expect(await fails(restoreParked(other.paths.stateDir, other.paths.configFile, stray!.id, keys, contributors))).toStartWith("bot homes no restored bot has");
+  await removeParked(other.paths.stateDir, stray!.id);
+  expect(listParked(other.paths.stateDir, contributors).entries).toEqual([]);
+  expect(await fails(removeParked(other.paths.stateDir, "../x"))).toBe("no parked entry ../x: name it <folder>/<entry>, as `house parked` lists it");
+});
+
+test("`house parked` with Household stopped: lists, restores (--force too) and removes, through the same functions as the admin's", async () => {
+  const { file } = await subscriptionHousehold();
+  const dest = blank();
+  await importHousehold({ ...dest.deps, contributors: [] }, file);
+  const said: string[] = [];
+  const log = console.log;
+  console.log = (line: string) => { said.push(line); };
+  try {
+    await runParked(dest.paths, "parked", [], {});
+    const id = said[0]!.split("  ")[0]!;
+    expect(said[0]).toEndWith(": can be restored");
+    await runParked(dest.paths, "parked", ["restore", id], { force: true });
+    expect(said).toContain(`restored: ${join(dedicatedAuthRoot(dest.paths.configFile), "codex")}`);
+    said.length = 0;
+    await runParked(dest.paths, "parked", [], {});
+    expect(said).toEqual(["nothing parked"]);
+  } finally {
+    console.log = log;
+  }
+  await expect(runParked(dest.paths, "parked", ["restore"], {})).rejects.toThrow("usage: house parked [restore <entry> [--force] | remove <entry>]");
+});
