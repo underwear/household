@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError, type BotView, type ChatEntryView, type ChatPageView } from "./api";
 import { chatListOrder, ChatList, agentState, type ChatAgent } from "./components/chat-list";
 import { ChatMessage, LocalMessage } from "./components/chat-message";
-import { ChatPoller, followAgents, mergeEntries, type PollClock } from "./components/chat-poll";
+import { ChatPoller, followAgents, followStates, mergeEntries, type PollClock } from "./components/chat-poll";
 import { ChatSession, isSecretCommand, isSecretDraft, sentOutcome, type ChatSessionApi } from "./components/chat-session";
 import { attachSession, problemLine, ChatThread, Composer, composerChange, emptyChatLine, startsSecret, withSecretPrefix, composerField, composerSubmit, EMPTY_COMPOSER, MALFORMED_SECRET, sendsOnKey, botNotice } from "./components/chat-thread";
 import { MarkdownRenderer } from "./markdown-renderer";
@@ -796,6 +796,26 @@ test("the chat's list of agents is read again every 12 s while the tab is visibl
   follow.stop();
   await clock.advance(60_000);
   expect(reads).toBe(4);
+  expect(clock.pending()).toEqual([]);
+});
+
+test("a page showing bots' states reads them again every 10 s while it is open and the tab visible, never at once", async () => {
+  const clock = fakeClock();
+  let reads = 0, visible = true;
+  const follow = followStates(async () => { reads++; }, clock, () => visible);
+  await flush();
+  expect(reads).toBe(0); // the page was just read
+  await clock.advance(10_000);
+  expect(reads).toBe(1); // a VM paused for a backup meanwhile shows
+  visible = false;
+  await clock.advance(30_000);
+  expect(reads).toBe(1);
+  visible = true;
+  await clock.advance(10_000);
+  expect(reads).toBe(2);
+  follow.stop(); // the page closed
+  await clock.advance(60_000);
+  expect(reads).toBe(2);
   expect(clock.pending()).toEqual([]);
 });
 

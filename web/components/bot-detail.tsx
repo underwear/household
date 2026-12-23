@@ -25,6 +25,7 @@ import { Link } from "./link";
 import { useDialog } from "./dialog";
 import { Cell, Cluster, List, ListRow, Page, Panel, Section, Stack, Tabs } from "./layout";
 import { availabilityText, petState, workersOf } from "./bot-state";
+import { useFollowedStates } from "./chat-poll";
 import { DisableDialog, RestartDialog, harnessLabel, modeLabel, BotDialog, type Capacity } from "./bots";
 import { gib, petResources } from "../../src/core/resources";
 import { TerminalDialog } from "./terminal";
@@ -86,6 +87,8 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
   useEffect(() => setConsoleBot(undefined), [identity]);
   const dialog = useDialog();
   const { tone, label } = petState(pet.state);
+  // Its state stays current while the page is open (paused for a backup, stopped, started), not only as it loads.
+  useFollowedStates(refresh);
   const [removing, setRemoving] = useState(false);
   const remove = () => setRemoving(true);
   /** Back on: its VM starts again (disabling asks how, in DisableDialog). */

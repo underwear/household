@@ -63,7 +63,7 @@ export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh,
   return (
     <>
       {tab === "overview" && <WorkspaceOverviewPage house={house} />}
-      {tab === "chat" && <ChatPage house={house} bot={bot} notify={notify} />}
+      {tab === "chat" && <ChatPage house={house} bot={bot} notify={notify} refresh={refresh} />}
       {tab === "bots" && <BotsPage {...props} agents={known.agents} keys={keys} capacity={capacity} />}
       {tab === "channels" && <ChannelsPage {...props} kinds={known.channelKinds} platforms={known.platforms} noteMax={known.noteMax} />}
       {tab === "inboxes" && (houseFeatures(house).inboxes

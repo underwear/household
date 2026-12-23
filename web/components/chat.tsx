@@ -4,9 +4,12 @@ import { pageMarkdownRenderer, type MarkdownRenderer } from "../markdown-rendere
 import { workspacePath } from "../router";
 import { agentEmoji, ChatList, type ChatAgent } from "./chat-list";
 import { ChatThread } from "./chat-thread";
-import { followAgents, PAGE_CLOCK } from "./chat-poll";
+import { followAgents, PAGE_CLOCK, useFollowedStates } from "./chat-poll";
 import { Page } from "./layout";
 import { Link } from "./link";
+
+/** No read of the bots' states (a page given none to call). */
+const NOTHING = async () => {};
 
 /**
  * Which conversation a thread is: the agent's name and its incarnation. A bot made again under the name is another
@@ -19,8 +22,10 @@ export const threadKey = (agent: Pick<ChatAgent, "name" | "incarnation">) => `${
  * of the one open (`bot`) on the other; no messenger needed. One Markdown renderer serves the page (its worker and
  * budget), made when the page opens and disposed when it goes.
  */
-export function ChatPage({ house, bot, notify }: { house: WorkspaceView; bot?: string; notify: (text: string, warning?: boolean) => void }) {
+export function ChatPage({ house, bot, notify, refresh }: { house: WorkspaceView; bot?: string; notify: (text: string, warning?: boolean) => void; refresh?: () => Promise<void> }) {
   const [agents, setAgents] = useState<ChatAgent[]>();
+  // The bots' states it shows (a VM paused for a backup: what you write waits) stay current while it is open.
+  useFollowedStates(refresh ?? NOTHING);
   const [problem, setProblem] = useState<string>();
   // The list stays current: read again every 12 s while the tab is visible, when another bot opens, and after a send
   // or a press (a scout run may have started or ended meanwhile).
