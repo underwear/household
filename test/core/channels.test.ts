@@ -1,3 +1,5 @@
+import { RateLimited } from "../../src/core/channel";
+import { MAX_TIMER_MS } from "../../src/core/clock";
 import { expect, test } from "bun:test";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { CHAT_TITLE_CHARS, channelKey, channelName, channelProblems, defaultPet, joining, parsePlaceKey, petPlaceKey, inboxKey, shownChatTitle, type ChannelConfig } from "../../src/core/channels";
@@ -77,4 +79,12 @@ test("a seen chat's title is shown on one line, what hides or reorders text mark
   const hidden = shownChatTitle(`${"y".repeat(CHAT_TITLE_CHARS - 5)}​${"z".repeat(50)}`);
   expect(hidden).toBe(`${"y".repeat(CHAT_TITLE_CHARS - 5)}…`);
   expect(shownChatTitle("")).toBe("");
+});
+
+test("a rate limit asks no wait longer than a timer can make: a service's far-off retry-after is capped, never overflowed to at once", () => {
+  expect(new RateLimited(30_000).retryAfterMs).toBe(30_000);
+  const far = new RateLimited(40 * 24 * 3_600_000);
+  expect(far.retryAfterMs).toBe(MAX_TIMER_MS);
+  expect(far.message).toBe(`rate limited: retry after ${Math.ceil(MAX_TIMER_MS / 1000)} s`);
+  expect(new RateLimited(-5).retryAfterMs).toBe(0);
 });
