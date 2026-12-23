@@ -1,6 +1,7 @@
 import { InboxEventStore } from "./inbox-event-store";
 import { MemoryStore } from "./memory-store";
 import { SqliteAgentRecords, type AgentRecordStore } from "./agent-record-store";
+import { SqliteApprovalStore, type ApprovalStore } from "./approval-store";
 import { IncarnationStore } from "./incarnation-store";
 import type { AgentEvent } from "../core/agent-events";
 import { CronStore } from "./cron-store";
@@ -16,6 +17,7 @@ import { changedLook, type ChannelFacts, type ChatRecord, type ChatSender, type 
 import { coreMigrations, factsColumn, floorKey, migrate, mint } from "./sqlite-schema";
 import { MigrationRegistry, type OwnerProblem } from "./migration-registry";
 import { MessageStatusListeners } from "./message-status";
+import { HouseholdError } from "../core/errors";
 
 export { SCHEMA_VERSION } from "./sqlite-schema";
 
@@ -70,6 +72,7 @@ export const BOT_TABLES_KEPT: Readonly<Record<string, string>> = {
   home_owners: "whose each home is, by incarnation: a deletion releases its own as it moves them; another's stays",
   incarnations: "the lives of names: a deletion retires the bot's (and its sideworkers'), never removes it, so what is bound to one stays bound to it",
   agents: "the spawned agents' records: a bot's sideworkers go with it (`Sideworkers.expanded`), its scout runs stay, each with its own cleanup (D-4)",
+  approvals: "the owner's record of what bots asked to do outside: a deletion withdraws those still waiting (`ConnectorWrites.forgetBot`) and keeps the rest under the deleted incarnation, so a bot made again under the name never sees or replays them",
 };
 
 /**
@@ -294,6 +297,8 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   readonly incarnations: IncarnationStore;
   /** The spawned agents' records (core/agent-records.ts). */
   readonly agentRecords: AgentRecordStore;
+  /** The stored approvals (core/approval-records.ts). */
+  readonly approvals: ApprovalStore;
   /** Its files that could not be made its owner's alone as it opened, one line each (`privateFiles`). */
   readonly fileWarnings: readonly string[];
   /** The owners' data its schema migration left behind as it opened (newer than this Household knows, or failed). */
@@ -314,6 +319,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.db.run("PRAGMA busy_timeout = 5000");
     try {
       this.walMode();
+      this.durable();
       this.dataProblems = migrate(this.db, registry);
     } finally {
       this.db.run(`PRAGMA busy_timeout = ${timeout}`);
@@ -324,6 +330,20 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.whatsapp = new WhatsAppStore(this.db);
     this.incarnations = new IncarnationStore(this.db);
     this.agentRecords = new SqliteAgentRecords(this.db);
+    this.approvals = new SqliteApprovalStore(this.db);
+  }
+
+  /**
+   * Every commit synced (`synchronous = FULL`), and every checkpoint that moves the log into the database's file with a
+   * full barrier (`checkpoint_fullfsync`, macOS' F_FULLFSYNC): an approval claimed for execution is never forgotten by a
+   * power cut, so never approved twice (p2-design.md §2.4). Read back: a database that does not take them is refused.
+   */
+  private durable(): void {
+    this.db.run("PRAGMA synchronous = FULL");
+    this.db.run("PRAGMA checkpoint_fullfsync = ON");
+    const synchronous = this.db.query<{ synchronous: number }, []>("PRAGMA synchronous").get()?.synchronous;
+    const checkpoint = this.db.query<{ checkpoint_fullfsync: number }, []>("PRAGMA checkpoint_fullfsync").get()?.checkpoint_fullfsync;
+    if (synchronous !== 2 || checkpoint !== 1) throw new HouseholdError(`the database ${this.db.filename} does not keep its writes safe on disk (synchronous ${synchronous ?? "unknown"}, checkpoint_fullfsync ${checkpoint ?? "unknown"}): Household won't start on it`);
   }
 
   /**

@@ -41,6 +41,8 @@ export function v22Database(path: string): ChatRecord[] {
   db.run("DROP TABLE owner_versions");
   db.run("DROP TABLE agents"); // core's own, after the history (B15)
   db.run("DELETE FROM sqlite_sequence WHERE name = 'agents'");
+  db.run("DROP TABLE approvals"); // core's own (P2.2), with their indexes
+  db.run("DROP TABLE approval_keys");
   db.run("PRAGMA user_version = 22");
   db.close();
   return records;

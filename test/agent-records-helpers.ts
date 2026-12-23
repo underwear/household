@@ -89,6 +89,8 @@ export function backToV016(path: string): void {
       db.run("INSERT INTO state (key, value) VALUES ('scouts.runs.v1', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [of("scout")]);
       db.run("DROP TABLE agents");
       db.run("DELETE FROM sqlite_sequence WHERE name = 'agents'");
+      db.run("DROP TABLE IF EXISTS approvals"); // core's third step's, made again with the others
+      db.run("DROP TABLE IF EXISTS approval_keys");
       db.run("UPDATE owner_versions SET version = 0 WHERE owner = 'core'");
     })();
   } finally { db.close(); }
