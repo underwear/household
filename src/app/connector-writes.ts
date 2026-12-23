@@ -450,6 +450,8 @@ export class ConnectorWrites {
   private finish<T>(w: Write, end: ApprovalEnd, asked: boolean): T {
     const now = writeOf(end.record) ?? w;
     Object.assign(w, { state: now.state, ...(now.detail !== undefined ? { detail: now.detail } : {}), ...(now.approved ? { approved: true } : {}), ...(now.restarted ? { restarted: true } : {}) });
+    // Still waiting (Household stopping: a durable one waits on): its call is told so, its card left for the next run.
+    if ((end.record.state === "pending" || end.record.state === "preparing") && end.error instanceof HouseholdError) throw end.error;
     // Every end of a change the owner was asked about goes on its card (one never asked has none: no entry).
     if (asked) this.settle({ house: w.house, pet: w.pet }, now, (ref) => this.service.cardEnded(w.id, ref));
     if (end.record.state === "done") return (end.result !== undefined ? end.result : structuredClone(end.record.result)) as T;

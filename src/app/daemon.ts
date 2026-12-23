@@ -2728,8 +2728,10 @@ export async function startDaemon(deps: DaemonDeps) {
       await scouts.stop();
       await monitoring?.stop();
       crons?.stop();
-      connectorWrites.stop();
+      // The approvals' service first: a durable change waiting stays waiting (the next start keeps it), its call told so;
+      // then the writes' own continuations, whose changes end with this run.
       approvalService.stop();
+      connectorWrites.stop();
       for (const connector of connectors) connector.stop();
       await houseInboxes.stop();
       lifecycles?.stop();

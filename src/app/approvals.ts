@@ -451,7 +451,20 @@ export class ApprovalService {
   stop(): void {
     this.stopped = true;
     this.stopSweep?.();
-    for (const live of this.live.values()) live.controller.abort();
+    for (const [id, live] of [...this.live]) {
+      const record = this.store.get(id);
+      // A durable one waiting, nobody deciding it, waits on: the next start keeps it. Its call is told so; its card is
+      // left as it is (the next run closes it, or posts a fresh one).
+      if (record?.durable && record.state === "pending" && live.lockedAt === undefined) {
+        live.cancelExpiry?.();
+        live.release();
+        this.live.delete(id);
+        live.ended.resolve({ record, error: new HouseholdError(`Household is stopping; your request is still waiting for approval (${id}).`) });
+        live.asking.abort();
+        continue;
+      }
+      live.controller.abort();
+    }
   }
 
   /** The daily sweep, from now on: ended records past retention dropped, blobs no open record holds dropped. */
