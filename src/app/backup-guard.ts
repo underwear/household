@@ -231,7 +231,6 @@ export function vmWords(vm: string): string {
 /** One line of what a backup or restore is doing, or left: `ok: false` for what needs the owner. */
 export interface BackupFinding { ok: boolean; text: string }
 
-/** What `house status` and `house doctor` say of backups: one running, a restore cut off, VMs a backup left paused. */
 /** Working copies earlier versions staged in the system's temporary folder `tmp` (this user's folders only). */
 function legacyStaging(tmp: string): string[] {
   let names: string[];
@@ -243,6 +242,81 @@ function legacyStaging(tmp: string): string[] {
   });
 }
 
+/** The most entries a look into an earlier version's working copy counts: past it, it says "over". */
+const STAGED_COUNT_MAX = 20_000;
+
+/**
+ * What a working copy an earlier export or import left holds: its files (up to `STAGED_COUNT_MAX` entries, symlinks
+ * not followed) and their size, and the parts of a backup they are of, at its top or in the archive an import unpacked
+ * (`archive/`). `secret`: a file of a part that holds keys, data or homes, or of none known (anything may).
+ */
+export function stagedContents(path: string): { files: number; bytes: number; over: boolean; parts: string[]; secret: boolean } {
+  let files = 0, bytes = 0, seen = 0, over = false, secret = false;
+  /** The parts with files, and of `volumes` the homes (its entries) that have some. */
+  const found = new Set<string>(), homes = new Set<string>();
+  /** `within`: where the folder is, from the top of the copy (the archive's top for what is under `archive/`). */
+  const walk = (dir: string, within: string[]) => {
+    let names: string[];
+    try { names = readdirSync(dir); } catch { return; }
+    for (const name of names) {
+      if (++seen > STAGED_COUNT_MAX) { over = true; return; }
+      const info = lstatSync(join(dir, name), { throwIfNoEntry: false });
+      if (!info) continue;
+      const at = dir === path && name === "archive" && info.isDirectory() ? [] : [...within, name];
+      if (info.isDirectory()) { walk(join(dir, name), at); if (over) return; continue; }
+      files++;
+      bytes += info.size;
+      const part = at[0]!;
+      found.add(part);
+      if (part === "volumes" && at.length > 1) homes.add(at[1]!);
+      // Only what is known to hold no keys, data or homes is harmless: anything else may.
+      if (STAGED_PARTS[part]?.secret !== false) secret = true;
+    }
+  };
+  walk(path, []);
+  if (over) secret = true;
+  const parts: string[] = [];
+  for (const [name, { words }] of Object.entries(STAGED_PARTS)) {
+    if (!found.has(name)) continue;
+    const said = name === "volumes" && homes.size > 0 ? `${homes.size} home${homes.size === 1 ? "" : "s"}` : words;
+    if (!parts.includes(said)) parts.push(said);
+  }
+  const others = [...found].filter((name) => !(name in STAGED_PARTS)).length;
+  if (others > 0) parts.push(`${others} other file${others === 1 ? "" : "s"} or folder${others === 1 ? "" : "s"}`);
+  return { files, bytes, over, parts, secret };
+}
+
+/** A backup's parts, by their name in a working copy, as the owner is told of them; `secret`: it holds keys, data or homes. */
+const STAGED_PARTS: Record<string, { words: string; secret: boolean }> = {
+  "household.yaml": { words: "the config with its keys", secret: true },
+  "household.db": { words: "the database", secret: true },
+  "install.key": { words: "the install key", secret: true },
+  tls: { words: "the gateway's TLS keys", secret: true },
+  data: { words: "sign-in data", secret: true },
+  volumes: { words: "homes", secret: true },
+  parked: { words: "parked data", secret: true },
+  parking: { words: "parked data", secret: true },
+  "parked-in": { words: "parked data", secret: true },
+  skills: { words: "shared skills", secret: false },
+  "manifest.json": { words: "the backup's list of contents", secret: false },
+};
+
+/** A size as the owner reads it: KB under a megabyte, else MB. */
+const sizeWords = (bytes: number) => (bytes < 1024 ** 2 ? `${Math.ceil(bytes / 1024)} KB` : `${Math.ceil(bytes / 1024 ** 2)} MB`);
+
+/** Doctor's line for a working copy an earlier version left at `path`: a failure only when it holds keys, data or homes. */
+function legacyFinding(path: string): BackupFinding {
+  const { files, bytes, over, parts, secret } = stagedContents(path);
+  const remove = "remove it once no export or import runs";
+  if (files === 0 && !over) return { ok: true, text: `backup: an export or import of an earlier Household left an empty working folder at ${path} (no files in it): ${remove}` };
+  const count = over ? `over ${STAGED_COUNT_MAX.toLocaleString("en-US")} files` : `${files} file${files === 1 ? "" : "s"}, ${sizeWords(bytes)}`;
+  const what = parts.length ? `: ${parts.join(", ")}` : "";
+  return secret
+    ? { ok: false, text: `backup: an export or import of an earlier Household left its working copy at ${path} (${count}${what}): ${remove}` }
+    : { ok: true, text: `backup: an export or import of an earlier Household left part of a working copy at ${path} (${count}${what}; no keys, data or homes): ${remove}` };
+}
+
+/** What `house status` and `house doctor` say of backups: one running, a restore cut off, VMs a backup left paused. */
 export function backupFindings(stateDir: string, now = Date.now(), alive = pidAlive, systemTmp?: string): BackupFinding[] {
   const findings: BackupFinding[] = [];
   const there = readBackupLock(stateDir);
@@ -273,7 +347,7 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
   }
   // An earlier Household's export or import staged in the system's temporary folder (`systemTmp`, doctor's); one killed
   // left it there. Never removed here: that folder is shared (another Household's export may be using its own now).
-  for (const path of systemTmp === undefined ? [] : legacyStaging(systemTmp)) findings.push({ ok: false, text: `backup: an export or import of an earlier Household left its working copy at ${path} (it holds the config's keys and every home): remove it once no export or import runs` });
+  for (const path of systemTmp === undefined ? [] : legacyStaging(systemTmp)) findings.push(legacyFinding(path));
   const frozen = readFrozen(stateDir);
   if (frozen && "unreadable" in frozen) findings.push({ ok: false, text: `backup: ${join(stateDir, FROZEN_FILE)} cannot be read (${frozen.unreadable}): a bot a backup paused may still be paused; resume each paused one (msb list shows them; msb resume <VM>), then remove that file` });
   else if (frozen) {

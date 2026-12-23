@@ -352,8 +352,28 @@ test("doctor says what an earlier Household's export or import left in the syste
   mkdirSync(join(tmp, "household-import-AbCd12"));
   writeFileSync(join(tmp, "household-export-not-a-folder"), "");
   mkdirSync(join(tmp, "something-else"));
-  expect(backupFindings(stateDir, T0, dead, tmp)).toEqual([{ ok: false, text: `backup: an export or import of an earlier Household left its working copy at ${join(tmp, "household-import-AbCd12")} (it holds the config's keys and every home): remove it once no export or import runs` }]);
+  // Empty (an import killed before it unpacked anything): said as it is, a warning, never "it holds every home".
+  expect(backupFindings(stateDir, T0, dead, tmp)).toEqual([{ ok: true, text: `backup: an export or import of an earlier Household left an empty working folder at ${join(tmp, "household-import-AbCd12")} (no files in it): remove it once no export or import runs` }]);
+  mkdirSync(join(tmp, "household-import-AbCd12", "archive", "volumes"), { recursive: true });
+  mkdirSync(join(tmp, "household-import-AbCd12", "tls"));
+  expect(backupFindings(stateDir, T0, dead, tmp)[0]!.text).toContain("an empty working folder");
+  // Only what holds no secret (the list of contents, shared skills): a warning that says what it has.
+  writeFileSync(join(tmp, "household-import-AbCd12", "archive", "manifest.json"), "{}");
+  mkdirSync(join(tmp, "household-import-AbCd12", "archive", "skills"));
+  writeFileSync(join(tmp, "household-import-AbCd12", "archive", "skills", "work.tar"), "x".repeat(2048));
+  expect(backupFindings(stateDir, T0, dead, tmp)).toEqual([{ ok: true, text: `backup: an export or import of an earlier Household left part of a working copy at ${join(tmp, "household-import-AbCd12")} (2 files, 3 KB: shared skills, the backup's list of contents; no keys, data or homes): remove it once no export or import runs` }]);
+  // Keys and homes: a failure, naming them.
+  writeFileSync(join(tmp, "household-import-AbCd12", "archive", "household.yaml"), "keys: {}");
+  writeFileSync(join(tmp, "household-import-AbCd12", "archive", "volumes", "household.work.sibling.home.tar"), "home");
+  writeFileSync(join(tmp, "household-import-AbCd12", "archive", "volumes", "household.work.other.home.tar"), "home");
+  expect(backupFindings(stateDir, T0, dead, tmp)).toEqual([{ ok: false, text: `backup: an export or import of an earlier Household left its working copy at ${join(tmp, "household-import-AbCd12")} (5 files, 3 KB: the config with its keys, 2 homes, shared skills, the backup's list of contents): remove it once no export or import runs` }]);
+  // A file of no part of a backup Household knows: it may hold anything, so it fails too.
+  const other = join(tmp, "household-export-Zz9");
+  mkdirSync(other);
+  writeFileSync(join(other, "partial.tmp"), "?");
+  expect(backupFindings(stateDir, T0, dead, tmp).find((finding) => finding.text.includes(other))).toEqual({ ok: false, text: `backup: an export or import of an earlier Household left its working copy at ${other} (1 file, 1 KB: 1 other file or folder): remove it once no export or import runs` });
   expect(existsSync(join(tmp, "household-import-AbCd12"))).toBe(true);
+  expect(existsSync(other)).toBe(true);
   // Status asks without it (a shared folder, read by doctor only).
   expect(backupFindings(stateDir, T0, dead)).toEqual([]);
 });
