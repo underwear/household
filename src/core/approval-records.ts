@@ -151,11 +151,20 @@ export interface ApprovalRecord {
 }
 
 /**
- * The record moved to `to` at `at`: a new record, the given one untouched. Throws on a move the table does not have
- * (a bug: a terminal record moved, an execution claimed twice). `detail` replaces the old one when given.
+ * Whether its policy allows the move: a record its connection makes without asking (`auto`) goes from preparing
+ * straight to executing and never waits; one the owner is asked about (`approval`) is executed only once it waited.
+ */
+const policyAllows = (policy: ApprovalRecord["policy"], from: ApprovalState, to: ApprovalState): boolean =>
+  from !== "preparing" || (to === "executing" ? policy === "auto" : to === "pending" ? policy === "approval" : true);
+
+/**
+ * The record moved to `to` at `at`: a new record, the given one untouched. Throws on a move the table does not have,
+ * or its policy does not (a bug: a terminal record moved, an execution claimed twice, an approval executed unasked).
+ * `detail` replaces the old one when given.
  */
 export function move(record: ApprovalRecord, to: ApprovalState, at: number, detail?: string): ApprovalRecord {
   if (!canMove(record.state, to)) throw new Error(`approval ${record.id}: no move from ${record.state} to ${to}`);
+  if (!policyAllows(record.policy, record.state, to)) throw new Error(`approval ${record.id}: no move from ${record.state} to ${to} under its policy (${record.policy})`);
   return {
     ...record,
     state: to,
@@ -182,22 +191,46 @@ function write(value: unknown, at: string): string {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item, index) => {
+    // Its own properties are its indices and its length only: no other key, none a symbol.
+    if (Reflect.ownKeys(value).some((key) => typeof key === "symbol" || (key !== "length" && !/^(0|[1-9]\d*)$/.test(key)))) throw new Error(`canonical: ${at || "the value"} is a list with other properties`);
+    const items: string[] = [];
+    // By index: a hole of a sparse list is undefined, and refused as one.
+    for (let index = 0; index < value.length; index++) {
+      const item: unknown = value[index];
       if (item === undefined) throw new Error(`canonical: ${at}[${index}] is undefined`);
-      return write(item, `${at}[${index}]`);
-    }).join(",")}]`;
+      items.push(write(item, `${at}[${index}]`));
+    }
+    return `[${items.join(",")}]`;
   }
   if (typeof value === "object") {
     const prototype = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null) throw new Error(`canonical: ${at || "the value"} is not plain data`);
+    if (Object.getOwnPropertySymbols(value).length) throw new Error(`canonical: ${at || "the value"} has a symbol key`);
     const entries = Object.entries(value).filter(([, item]) => item !== undefined).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${write(item, `${at}.${key}`)}`).join(",")}}`;
   }
   throw new Error(`canonical: ${at || "the value"} is ${value === undefined ? "undefined" : `a ${typeof value}`}`);
 }
 
-/** The text a record's fingerprint is the hash of, with its format's version (`v`): a later format never reads as this one. */
-export const basisOf = (basis: ApprovalBasis): string => canonical({ v: 1, ...basis });
+/**
+ * The text a record's fingerprint is the hash of, with its format's version (`v`): a later format never reads as this
+ * one. Its fields only, picked one by one: nothing else of a wider object goes in, and nothing in it sets the version.
+ */
+export const basisOf = (basis: ApprovalBasis): string => canonical({
+  v: 1,
+  provider: basis.provider,
+  operation: basis.operation,
+  operationVersion: basis.operationVersion,
+  house: basis.house,
+  agent: basis.agent,
+  incarnation: basis.incarnation,
+  connection: basis.connection,
+  accountId: basis.accountId,
+  account: basis.account,
+  preview: basis.preview,
+  content: basis.content,
+  blobs: basis.blobs,
+});
 
 /** What a restart does with a record, decided from it alone (`restartFate`). */
 export type RestartFate =
@@ -205,7 +238,7 @@ export type RestartFate =
   | { fate: "keep" }
   | { fate: "end"; state: "cancelled" | "expired" | "unknown"; reason: RestartReason; detail: string };
 
-export type RestartReason = "preparing" | "executing" | "lineage" | "expired" | "not-durable" | "no-provider" | "no-operation" | "no-blob";
+export type RestartReason = "preparing" | "executing" | "lineage" | "expired" | "not-durable" | "no-incarnation" | "no-provider" | "no-operation" | "no-blob";
 
 /** What a restart knows besides the record. */
 export interface RestartContext {
@@ -226,6 +259,7 @@ export const RESTART_DETAIL: Readonly<Record<RestartReason, string>> = {
   lineage: "Restored from a backup or another install; nothing was done.",
   expired: "Nobody decided in time; nothing was done.",
   "not-durable": "Household restarted before you decided; nothing was done.",
+  "no-incarnation": "Household restarted and can't tell which bot asked for this; nothing was done.",
   "no-provider": "What would carry it out is not available any more, so it was cancelled; nothing was done.",
   "no-operation": "Household was updated and no longer runs this change as it was asked; nothing was done. Ask again.",
   "no-blob": "Household restarted and lost what this change carries; nothing was done.",
@@ -236,8 +270,8 @@ const ended = (state: "cancelled" | "expired" | "unknown", reason: RestartReason
 /**
  * What becomes of a record at a start (p2-design.md §4): an ended one stays as it is; one being prepared is cancelled;
  * one being executed may have happened (`unknown`, never run again); one waiting is kept (`keep`: still to be checked
- * against who is placed now) only when it is this install's from the run before, unexpired, durable, its provider and
- * operation at its version declared, and its blobs all there. Otherwise it ends, saying why.
+ * against who is placed now) only when it is this install's from the run before, unexpired, durable, its incarnation
+ * known, its provider and operation at its version declared, and its blobs all there. Otherwise it ends, saying why.
  */
 export function restartFate(record: ApprovalRecord, context: RestartContext): RestartFate {
   switch (record.state) {
@@ -249,6 +283,8 @@ export function restartFate(record: ApprovalRecord, context: RestartContext): Re
       if (context.lastRun === undefined || record.run !== context.lastRun) return ended("cancelled", "lineage");
       if (record.expiresAt <= context.now) return ended("expired", "expired");
       if (!record.durable || record.basis === undefined) return ended("cancelled", "not-durable");
+      // Who asked is checked again before it runs: a record that cannot say which life of its bot asked never does.
+      if (record.incarnation === undefined) return ended("cancelled", "no-incarnation");
       if (!context.provider(record.provider)) return ended("cancelled", "no-provider");
       if (!context.operation(record.provider, record.operation, record.operationVersion)) return ended("cancelled", "no-operation");
       if (!context.blobs(record)) return ended("cancelled", "no-blob");
@@ -295,14 +331,15 @@ export interface ApprovalContext {
 
 /**
  * How a provider carries out one operation, bound when the provider runs (and again when it is made again):
- * - `prepare`: from the bot's parameters, the content, its blobs and what the owner is shown;
+ * - `prepare`: from the bot's parameters, the content and its blobs (the owner is shown the descriptor's `preview` of
+ *   them, never anything else);
  * - `authorize`: synchronous, right before the claim: throws a `HouseholdError` when the change may not happen now (its
  *   connection gone, its bot unbound, writing turned off, another account);
  * - `recheck`: before that, what may have changed outside (a draft edited since);
  * - `execute`: the change itself; `NotDone` when nothing happened, anything else is an unknown outcome.
  */
 export interface ApprovalExecutor<P = unknown, C = unknown> {
-  prepare(context: ApprovalContext, params: P, signal: AbortSignal): Promise<{ content: C; blobs: ApprovalBlob[]; preview: ApprovalPreview }>;
+  prepare(context: ApprovalContext, params: P, signal: AbortSignal): Promise<{ content: C; blobs: ApprovalBlob[] }>;
   authorize(context: ApprovalContext): void;
   recheck?(context: ApprovalContext, content: C, signal: AbortSignal): Promise<void>;
   execute(context: ApprovalContext, content: C, blobs: readonly ApprovalBlob[], signal: AbortSignal): Promise<unknown>;
