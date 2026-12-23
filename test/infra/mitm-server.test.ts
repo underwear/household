@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { petCredentials } from "../../src/app/gateway";
 import type { SubjectRule } from "../../src/core/egress";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor } from "../../src/infra/mitm-server";
+import { SIGNIN_ENDED, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
 import type { GatewayPolicy } from "../../src/infra/gateway-policy";
 import { startProxy, type ProxyLogEntry } from "../../src/infra/proxy-server";
 import { tempDir } from "../helpers";
@@ -29,8 +29,8 @@ const at = (pet: string | undefined) => {
 let secretError: Error | undefined;
 /** What the meter says of the next request (the gateway's `guard` seam); undefined lets it go. */
 let hold: { reason: string; retryAfterMs?: number } | undefined;
-/** A sign-in's renewal under way, by its key's file (the `renewing` seam); none: no renewal. */
-let renewal: ((secret: string) => Promise<void> | undefined) | undefined;
+/** Whether a sign-in's token is coming, by its key's file (the `tokenComing` seam); none: it may. */
+let coming: ((secret: string, signal: AbortSignal) => TokenOutlook) | undefined;
 /** What the meter was told of each answer (the `observe` seam). */
 const observed: { pet: string; target: string; headers: Record<string, string> }[] = [];
 const logs: ProxyLogEntry[] = [];
@@ -92,7 +92,7 @@ beforeAll(async () => {
   interceptor = startInterceptor({
     ...tlsFiles, credentials: (pet, to) => petCredentials(policy, pet, to), readSecret, log: (e) => logs.push(e), upstreamCa: ca,
     guard: () => hold,
-    renewing: (secret) => renewal?.(secret),
+    tokenComing: (secret, signal) => coming?.(secret, signal) ?? {},
     holdMs: 300,
     observe: (pet, to, headers) => observed.push({ pet: pet.pet, target: `${to.host}:${to.port}`, headers: Object.fromEntries(headers) }),
   });
@@ -186,7 +186,7 @@ test("fail closed: an unknown caller, a pet without a key, a key missing on the 
 });
 
 
-test("a sign-in's key between tokens: 503 with when to try again, never sent; held while its renewal is under way; an owner's secret missing is still a 403", async () => {
+test("a sign-in's key between tokens: 503 with when to try again, never sent; held while its renewal is under way; an ended sign-in and an owner's secret missing are 403s", async () => {
   seen.length = 0;
   logs.length = 0;
   const asked: string[] = [];
@@ -199,15 +199,19 @@ test("a sign-in's key between tokens: 503 with when to try again, never sent; he
     at("signed");
     // No renewal under way: told at once.
     expect(await answer()).toEqual(unavailable);
-    // A renewal that does not end in time: held no longer than the bound, then told the same.
-    renewal = (secret) => { asked.push(secret); return new Promise<void>(() => {}); };
+    // A renewal that does not end in time: held no longer than the bound (its wait called off), then told the same.
+    let calledOff = false;
+    coming = (secret, signal) => { asked.push(secret); signal.addEventListener("abort", () => { calledOff = true; }); return { renewal: new Promise<void>(() => {}) }; };
     const started = Date.now();
     expect(await answer()).toEqual(unavailable);
     expect(Date.now() - started).toBeLessThan(3000);
-    expect(asked).toEqual(["key.sub"]);
+    expect([asked, calledOff]).toEqual([["key.sub"], true]);
+    // A sign-in that ended: no token comes by waiting, refused at once, not told to try again.
+    coming = () => ({ ended: true });
+    expect(await answer()).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SIGNIN_ENDED}\n` });
     expect(seen).toEqual([]); // nothing reached upstream, not even the placeholder
     // A renewal that brings a token back while the request waits: it goes out with that token.
-    renewal = () => new Promise<void>((done) => setTimeout(() => { secrets["key.sub"] = "RENEWED-TOKEN"; done(); }, 50));
+    coming = () => ({ renewal: new Promise<void>((done) => setTimeout(() => { secrets["key.sub"] = "RENEWED-TOKEN"; done(); }, 50)) });
     expect((await answer()).status).toBe(200);
     expect(seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer RENEWED-TOKEN"]);
     // An owner's secret is no sign-in: missing, it is a 403, as ever.
@@ -215,13 +219,13 @@ test("a sign-in's key between tokens: 503 with when to try again, never sent; he
     delete secrets["secret.github"];
     expect((await answer("/own", PLACEHOLDER)).status).toBe(403);
   } finally {
-    renewal = undefined;
+    coming = undefined;
     delete secrets["key.sub"];
     secrets["secret.github"] = OWN;
     at("sibling");
   }
   const requests = logs.filter((e) => e.kind === "request");
-  expect(requests.map((e) => e.status)).toEqual([503, 503, 200, 403]);
+  expect(requests.map((e) => e.status)).toEqual([503, 503, 403, 200, 403]);
   expect(requests.slice(0, 2).map((e) => e.reason)).toEqual([TOKEN_UNAVAILABLE, TOKEN_UNAVAILABLE]);
   expect(requests[0]).toMatchObject({ pet: "signed", swapped: false });
   // The log never names the token.

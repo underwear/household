@@ -262,7 +262,7 @@ export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly Agent
 
 /** What a bot's chat says, once, when it is held for want of its sign-in's token (`title`: the bot's name as shown). */
 export const signinLapsedNotice = (title: string, key: string, label: string) =>
-  `${html(title)} is paused: key <b>${html(key)}</b> (${html(label)}) is not signed in on this Household any more, so it would get no answers. Messages to it wait. It starts again by itself once the sign-in is renewed; if it isn't, sign in again in Settings → Keys in the admin.`;
+  `${html(title)} is unavailable: key <b>${html(key)}</b> (${html(label)}) is not signed in on this Household any more, so it would get no answers. Messages to it wait. It starts again by itself once the sign-in is renewed; if it isn't, sign in again in Settings → Keys in the admin.`;
 
 /** What status and `house doctor` say of such a key. */
 export const signedOutLine = ({ key, label, bots }: SignedOutKey) =>

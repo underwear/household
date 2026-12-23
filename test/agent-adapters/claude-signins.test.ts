@@ -95,7 +95,7 @@ test("keeping sign-ins: the first look publishes what there is without a VM; a d
   keeper.stop();
 });
 
-test("a token that runs out while a failed renewal backs off is renewed at once, not when the backoff ends", async () => {
+test("a token that runs out while a failed renewal backs off is withdrawn as it does and renewed at once, not when the backoff ends", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));
   await store.save("claude", credentials("old", Date.now() + 1500), account);
   const state = new SigninState();
@@ -110,7 +110,8 @@ test("a token that runs out while a failed renewal backs off is renewed at once,
     expect([vm.used.launched, published]).toEqual([0, ["sk-ant-oat01-old"]]);
     await Bun.sleep(2600);
     expect(vm.used.launched).toBe(1);
-    expect(published).toEqual(["sk-ant-oat01-old", "sk-ant-oat01-new"]);
+    // Withdrawn before its renewal starts: meanwhile requests wait for the new one, never carry the dead one.
+    expect(published).toEqual(["sk-ant-oat01-old", undefined, "sk-ant-oat01-new"]);
     expect(renewals).toEqual([true, false]);
   } finally {
     keeper.stop();
@@ -208,11 +209,19 @@ test("a failing renewal is tried again in 5 minutes whatever reloads come (each 
   await ended.save("claude", credentials("old", Date.now() + 30 * 60_000, Date.now() - 1000), account);
   let booted = 0;
   const published: (string | undefined)[] = [];
-  const keeper = await startClaudeRefresh({ keys, onToken: (_, token) => void published.push(token) }, { store: ended, state: new SigninState(), launch: async () => { booted++; return failing(); } });
+  const told: string[] = [];
+  const keeper = await startClaudeRefresh({ keys, onToken: (_, token) => void published.push(token), ended: (name) => void told.push(name) }, { store: ended, state: new SigninState(), launch: async () => { booted++; return failing(); } });
   await Bun.sleep(1300);
   keeper.stop();
   expect(booted).toBe(0);
   expect(published).toEqual(["sk-ant-oat01-old"]); // its last token still holds until it runs out
+  expect(told).toEqual([]); // not ended for the gateway while it has a token
+  // Once that one ran out: no token, and none coming (the gateway refuses at once instead of asking to try again).
+  const over = new SigninStore(join(tempDir(), "claude-auth"));
+  await over.save("claude", credentials("old", Date.now() - 1000, Date.now() - 1000), account);
+  const after = await startClaudeRefresh({ keys, onToken: () => {}, ended: (name) => void told.push(name) }, { store: over, state: new SigninState(), launch: failing });
+  after.stop();
+  expect(told).toEqual(["claude"]);
 });
 
 test("a sign-in replaces only a sign-in: another kind of key of that name is refused before a VM boots, and a mistyped code keeps the link", async () => {

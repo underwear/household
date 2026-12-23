@@ -1261,22 +1261,38 @@ export async function startDaemon(deps: DaemonDeps) {
   });
   /** Each sign-in whose token went, with its grace period's timer. */
   const lapsing = new Map<string, ReturnType<typeof setTimeout>>();
-  /** The sign-ins whose lapse made bots unavailable, their owners told: told again only after a token came back. */
-  const lapseTold = new Set<string>();
   const signinGraceMs = deps.signinGraceMs ?? SIGNIN_GRACE_MS;
   /**
-   * A committed keeper's key got a token or lost it (the gateway already has it so). Lost: once the grace period is
-   * over with none back, the placement step grants use runs, finding its bots that never run without one unready
-   * (unavailable, needing their key), and their chats say so, once. Back within it: nothing changes. Back later: the
-   * reload that places them again. A sign-in its bots run without (`empty`) stays placed: the gateway answers their
+   * The reload that places again the agents waiting for a sign-in whose token is back. Never lost: asked while one runs,
+   * one more follows it, which goes only if some agent still waits on a key with a token then (so it never loops).
+   */
+  let placing = false;
+  let placeMore = false;
+  const placeAgain = () => {
+    if (placing) { placeMore = true; return; }
+    placing = true;
+    void applyConfig().catch(() => {}).finally(() => {
+      placing = false;
+      if (!placeMore) return;
+      placeMore = false;
+      if (keylessNow().some((pet) => subscriptionKeys.hasToken(pet.key))) placeAgain();
+    });
+  };
+  /**
+   * A key's live token came back or went (the gateway already has it so). Lost: once the grace period is over with
+   * none back, the placement step grants use runs, finding its bots that never run without one unready (unavailable,
+   * needing their key), and each one's chat says so, once per lapse (a lapse's timer runs once). Back within it: nothing
+   * changes. Back later: the reload that places them again, decided once the step under way (told from inside a
+   * placement's commit) is over and what is placed says so. A sign-in its bots run without (`empty`) stays placed: the gateway answers their
    * requests 503 until it has one, and they answer again the moment it does, with no restart.
    */
   const tokenChanged = (key: string, has: boolean) => {
     if (has) {
       clearTimeout(lapsing.get(key));
       lapsing.delete(key);
-      lapseTold.delete(key);
-      if (keylessNow().some((pet) => pet.key === key)) retryReload();
+      void enqueue(async () => {
+        if (subscriptionKeys.hasToken(key) && keylessNow().some((pet) => pet.key === key)) placeAgain();
+      }).catch(() => {});
       return;
     }
     const waiting = () => keylessNow().filter((pet) => pet.key === key);
@@ -1287,14 +1303,14 @@ export async function startDaemon(deps: DaemonDeps) {
         const household = appliedHousehold;
         if (!household || subscriptionKeys.hasToken(key)) return;
         if (refusingOn(key).length) await applyPlacement(household, placed);
-        // Whichever step found it gone (this one, or a reload or grant meanwhile): their chats are told, once.
-        const gone = waiting().filter((pet) => roleOf(pet) === "bot");
-        if (!gone.length || lapseTold.has(key)) return;
-        lapseTold.add(key);
-        const label = subscriptionMarker(gone[0]!.agent, household.keys.find((each) => each.name === key)?.value ?? "")?.label ?? "sign-in";
+        // Whichever step found it gone (this one, or a reload or grant meanwhile): their chats are told, never holding up
+        // the queue (a messenger slow or failing). A bot of a paused workspace is said to be paused instead, not this.
+        const gone = waiting().filter((pet) => roleOf(pet) === "bot" && !heldHouses.has(pet.house));
+        const label = (pet: PlacedPet) => subscriptionMarker(pet.agent, household.keys.find((each) => each.name === key)?.value ?? "")?.label ?? "sign-in";
         for (const pet of gone) {
-          events.info(`bot ${pet.house}/${pet.pet}: unavailable: key '${key}' (${label}) has no token; its owner told`);
-          await chat.notice(pet.house, pet.pet, signinLapsedNotice(lifecycleTitle(pet.house, pet.pet), key, label), "notice", "home");
+          events.info(`bot ${pet.house}/${pet.pet}: unavailable: key '${key}' (${label(pet)}) has no token; its chat is told`);
+          void chat.notice(pet.house, pet.pet, signinLapsedNotice(lifecycleTitle(pet.house, pet.pet), key, label(pet)), "notice", "home")
+            .catch((error) => logFailure(() => `bot ${pet.house}/${pet.pet}: the notice that it is unavailable was not sent: ${loggable(error)}`));
         }
       }).catch((error) => logFailure(() => `key ${key}: its bots could not be held for want of its token: ${loggable(error)}`));
     }, signinGraceMs);
@@ -2617,7 +2633,7 @@ export async function startDaemon(deps: DaemonDeps) {
         routeProxyLog(entry, { fact: (house, pet, target, outcome) => scouts.networkFact(house, pet, target, outcome), append: (event) => events.append(event), fold: (each) => denies.log(each) });
       }, {
         guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers),
-        renewing: (secret) => { const key = keyOfSecret(secret); return key === undefined ? undefined : subscriptionKeys.renewal(key); },
+        tokenComing: (secret, signal) => { const key = keyOfSecret(secret); return key === undefined ? {} : subscriptionKeys.outlook(key, signal); },
       });
     });
     await networkRequests.start();

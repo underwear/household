@@ -58,17 +58,26 @@ export interface InterceptorOptions {
   /** Told every answer's headers from `target` for the pet (what the host says of the key's allowance). */
   observe?: (pet: PetIdentity, target: Endpoint, headers: Headers) => void;
   /**
-   * Asked of a managed key's secret (`CredentialRule.managed`) with no value now: settles once its renewal under way
-   * has an outcome, or undefined when none is under way. The request is held that long, never past `holdMs`, then
-   * read again.
+   * Asked of a managed key's secret (`CredentialRule.managed`) with no value now: whether a token is coming. None
+   * given: one may be (503).
    */
-  renewing?: (secret: string) => Promise<void> | undefined;
+  tokenComing?: (secret: string, signal: AbortSignal) => TokenOutlook;
   /** The longest a request is held for a renewal under way (default 5 s). */
   holdMs?: number;
 }
 
+/**
+ * Whether a managed key without a token now gets one again: `ended`, its sign-in ended (none comes until it is signed
+ * in again), refused at once (403); else one may come: with `renewal` while one is under way (settling once it has its
+ * outcome, or `signal` given to `tokenComing` aborts), the request is held until then, never past `holdMs`, then read
+ * again; still none, 503 with when to try again.
+ */
+export type TokenOutlook = { ended: true } | { renewal?: Promise<void> };
+
 /** What a request on a managed key without a token now is told (503), fixed: it names no key, file or secret. */
-export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it is being renewed, or must be signed in again); try again shortly";
+export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it is being renewed); try again shortly";
+/** What one on a sign-in that ended is told (403), fixed. */
+export const SIGNIN_ENDED = "the key's sign-in has ended: it gets no token until it is signed in again";
 /** When a client told so may try again, in seconds. */
 export const TOKEN_RETRY_AFTER_S = 10;
 const HOLD_MS = 5_000;
@@ -85,7 +94,7 @@ const DROPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfe
  * Terminates TLS for intercepted tunnels and replays each request to the real host with the tunnel's pet's
  * credentials in place of whatever credential headers it sent; fails closed: a request whose pet has none, whose
  * secret is missing, or that sent no credential header, is refused here (a sign-in's key between tokens with a 503
- * and when to try again, after holding it briefly while its renewal is under way). An owner's secret is filled in only
+ * and when to try again, after holding it briefly while its renewal is under way; one whose sign-in ended, 403). An owner's secret is filled in only
  * where its placeholder stands; the request goes to the tunnel's host whatever its Host header says.
  * Bodies stream back untouched (SSE included); a request to upgrade the connection (a WebSocket) is refused with
  * 426, so the client uses plain HTTP. It knows headers and secrets, not agents.
@@ -145,11 +154,16 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           if (missing().some((credential) => !credential.managed)) return refuse("the caller's key is not available on the gateway");
           if (missing().length > 0) {
             // A sign-in between tokens: held while its renewal is under way (bounded), then tried once more. Still none:
-            // 503 with when to try again (it may be back in a moment), never anything sent without it.
-            const renewals = missing().flatMap((credential) => options.renewing?.(credential.secret) ?? []);
+            // 503 with when to try again (it may be back in a moment), never anything sent without it. One that ended
+            // gets no token by waiting: refused at once.
+            const hold = new AbortController();
+            const outlooks = missing().map((credential) => options.tokenComing?.(credential.secret, hold.signal) ?? {});
+            if (outlooks.some((outlook) => "ended" in outlook)) { hold.abort(); return refuse(SIGNIN_ENDED); }
+            const renewals = outlooks.flatMap((outlook) => ("renewal" in outlook && outlook.renewal ? [outlook.renewal] : []));
             if (renewals.length > 0) {
-              let timer: ReturnType<typeof setTimeout> | undefined;
-              await Promise.race([Promise.all(renewals), new Promise<void>((done) => { timer = setTimeout(done, options.holdMs ?? HOLD_MS); })]).finally(() => clearTimeout(timer));
+              const timer = setTimeout(() => hold.abort(), options.holdMs ?? HOLD_MS);
+              try { await Promise.race([Promise.all(renewals), new Promise<void>((done) => hold.signal.addEventListener("abort", () => done(), { once: true }))]); }
+              finally { clearTimeout(timer); hold.abort(); }
               secrets = read();
             }
             if (missing().length > 0) return refuse(TOKEN_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });

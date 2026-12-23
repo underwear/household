@@ -44,7 +44,7 @@ Removing a key removes everything Household keeps for it: for a sign-in to Claud
 
 ## When a sign-in has no token
 
-Household renews a sign-in's token before it runs out. If a renewal fails, the token in use goes on until it runs out; then Household tries again at once and says in its log that the token was withdrawn. Meanwhile a bot's request on that key is told to try again shortly. Nothing goes out without a token.
+Household renews a sign-in's token before it runs out. If a renewal fails, the token in use goes on until it runs out; then Household tries again at once and says in its log that the token was withdrawn. Meanwhile a bot's request on that key is told to try again shortly, or refused at once if the sign-in has ended. Nothing goes out without a token.
 
 What happens to the bots depends on the harness:
 
