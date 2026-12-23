@@ -273,7 +273,7 @@ test("an abandon cut off itself keeps the record as far as it got; run again, it
   expect(readFileSync(`${config}.abandoned-S-2`, "utf8")).toBe("restored config");
   expect(readFileSync(`${config}.abandoned-S`, "utf8")).toBe("an earlier abandon's");
   expect(readFileSync(never, "utf8")).toBe("mine, never moved");
-  expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
+  expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore");
   expect(readBackupLock(stateDir)).toBeUndefined();
 });
 
@@ -292,7 +292,7 @@ test("abandon decides by the disk (A): a move done but never recorded is put bac
   abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive });
   expect(readFileSync(config, "utf8")).toBe("my config");
   expect(readFileSync(join(`${auth}.abandoned-S`, "auth.json"), "utf8")).toBe("restored auth");
-  expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
+  expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore");
 });
 
 test("an abandon that stops says what to do", () => {
@@ -311,4 +311,46 @@ test("an abandon that stops says what to do", () => {
   } finally {
     chmodSync(locked, 0o700);
   }
+});
+
+test("a home a cut-off restore left half extracted is said by doctor, and removed by --abandon or the next start", async () => {
+  const stateDir = tempDir();
+  const half = (root: string) => {
+    const stage = join(stateDir, root, ".household-home-restore-ab12");
+    mkdirSync(stage, { recursive: true });
+    writeFileSync(join(stage, "home.tar"), Buffer.alloc(3 * 1024 ** 2));
+    return stage;
+  };
+  const cut = BackupLock.acquire(stateDir, "import", "standalone", { now: () => T0, alive }).lock;
+  cut.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [], written: [], homes: [{ path: "volume household.work.sibling.home", done: true }] } });
+  cut.fail();
+  const home = half("homes");
+  const skills = half("house-skills");
+  const said = backupFindings(stateDir, T0, dead).map(({ text }) => text);
+  expect(said).toContain(`backup: a restore that stopped left part of a home at ${home} (3 MB): the next export, import, start or \`house import --abandon\` removes it`);
+  expect(said).toContain(`backup: a restore that stopped left part of a home at ${skills} (3 MB): the next export, import, start or \`house import --abandon\` removes it`);
+  const lines: string[] = [];
+  abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive });
+  expect(existsSync(home) || existsSync(skills)).toBe(false);
+  expect(lines).toContain(`removed what a cut-off restore left of a home: ${home}`);
+  // A home it did replace: said so, at the end too.
+  expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
+  // Left again (a restore cut off before it recorded anything): the next start removes it.
+  const again = half("homes");
+  const { runtime } = vmSetup("running");
+  await backupAtDaemonStart(stateDir, runtime, () => {});
+  expect(existsSync(again)).toBe(false);
+  expect(backupFindings(stateDir, T0, dead)).toEqual([]);
+});
+
+test("doctor says what an earlier Household's export or import left in the system's temporary folder, and never removes it", () => {
+  const stateDir = tempDir();
+  const tmp = tempDir();
+  mkdirSync(join(tmp, "household-import-AbCd12"));
+  writeFileSync(join(tmp, "household-export-not-a-folder"), "");
+  mkdirSync(join(tmp, "something-else"));
+  expect(backupFindings(stateDir, T0, dead, tmp)).toEqual([{ ok: false, text: `backup: an export or import of an earlier Household left its working copy at ${join(tmp, "household-import-AbCd12")} (it holds the config's keys and every home): remove it once no export or import runs` }]);
+  expect(existsSync(join(tmp, "household-import-AbCd12"))).toBe(true);
+  // Status asks without it (a shared folder, read by doctor only).
+  expect(backupFindings(stateDir, T0, dead)).toEqual([]);
 });

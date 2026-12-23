@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
-import { parseManifest, sizeOf, stamp, type BackupDeps } from "../../src/app/backup";
+import { BACKUP, parseManifest, sizeOf, stamp, type BackupDeps } from "../../src/app/backup";
 import { backupRuntime } from "../../src/app/backup-runtime";
 import { exportHousehold } from "../../src/app/export";
 import { importHousehold } from "../../src/app/import";
@@ -21,7 +21,10 @@ import { resolvePaths } from "../../src/infra/paths";
 import { runCommand } from "../../src/infra/process";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import { packDir, unpackFile } from "../../src/infra/tarball";
-import { tarArchive, tempDir } from "../helpers";
+import { tarArchive, tempDir, waitFor } from "../helpers";
+import { FIXTURE, FIXTURE_CHANNEL, householdFixture } from "./household-fixture";
+import { channelKey, parsePlaceKey } from "../../src/core/channels";
+import { withBuiltinChannels } from "../../src/app/channels";
 import { FakeRuntime } from "./fake-runtime";
 import { searchHistory } from "../../src/infra/history-store";
 import { v22Database } from "../infra/v22-database";
@@ -37,7 +40,7 @@ import { approvalBlobsFile } from "../../src/infra/approval-blob-store";
 import type { DataContributor } from "../../src/app/backup-data";
 import { abandonImport, backupAtDaemonStart, backupFindings, releaseHeld, takeBackupLock, withBackupLocks } from "../../src/app/backup-guard";
 import { holdInstanceLock, instanceLockFile } from "../../src/infra/instance-lock";
-import { BackupLock, readBackupLock, readFrozen } from "../../src/infra/backup-lock";
+import { BackupLock, readBackupLock, readFrozen, stagingLeft } from "../../src/infra/backup-lock";
 import { dataLines } from "../../src/cli/status";
 import { protectedFolderList } from "../../src/infra/volume-folders";
 
@@ -382,15 +385,11 @@ test("house --version: package.json's version, and the commit from a checkout", 
 test("an import stopped by its signal changes nothing and leaves no unpacked archive behind", async () => {
   const { file } = await exported();
   const { deps, paths } = blank();
-  // Its own staging folder: the system's temporary folder is shared with whatever else runs (another import, another
-  // test process), so counting there was a race.
-  const own = tempDir();
-  const staged = () => readdirSync(own).filter((name) => name.startsWith("household-import-")).length;
-  const before = staged();
   const stop = new AbortController();
   stop.abort();
-  await fails(importHousehold({ ...deps, tmpDir: own }, file, { signal: stop.signal }));
-  expect(staged()).toBe(before);
+  await fails(importHousehold(deps, file, { signal: stop.signal }));
+  // Its working copy was in the state dir, and is gone with its folder.
+  expect(existsSync(join(paths.stateDir, "backup-staging"))).toBe(false);
   expect(existsSync(paths.configFile)).toBe(false);
 });
 
@@ -536,6 +535,58 @@ test("house migrate apply and restore check the backup lock under the daemon's l
   expect(readFileSync(paths.configFile, "utf8")).toBe(yaml);
   expect(readdirSync(paths.stateDir)).toEqual(["backup.lock"]);
 }, 30_000);
+
+/**
+ * Runs an export or an import as a process of its own (backup-killed.ts) until every secret is in its working copy, then
+ * kills it (SIGKILL): the working copy it left.
+ */
+async function killedMidway(kind: "export" | "import", paths: { configFile: string; stateDir: string }, file: string): Promise<string> {
+  const proc = Bun.spawn(["bun", join(import.meta.dir, "backup-killed.ts"), kind, dirname(paths.configFile), paths.stateDir, file], { stdout: "pipe", stderr: "pipe" });
+  const staged = () => stagingLeft(paths.stateDir).find((dir) => existsSync(join(dir, kind === "export" ? BACKUP.config : join("archive", BACKUP.config))));
+  const deadline = Date.now() + 20_000;
+  while (!staged()) {
+    if (Date.now() > deadline || proc.exitCode !== null) { proc.kill(9); throw new Error(`the ${kind} staged nothing: ${await new Response(proc.stderr).text()}`); }
+    await Bun.sleep(20);
+  }
+  proc.kill(9);
+  await proc.exited;
+  return staged()!;
+}
+
+test("an export or import killed midway leaves its working copy in the state dir, never in a shared folder: doctor says so; the next start, export or import removes it; a start clears the dead export's lock", async () => {
+  const source = await household();
+  const left = await killedMidway("export", source.paths, join(tempDir(), "killed.tar.gz"));
+  // Every secret in it, owner only, under the state dir.
+  expect(dirname(dirname(left))).toBe(source.paths.stateDir);
+  expect(readFileSync(join(left, BACKUP.config), "utf8")).toContain(KEY);
+  expect(statSync(dirname(left)).mode & 0o777).toBe(0o700);
+  const said = () => backupFindings(source.paths.stateDir).map(({ text }) => text);
+  expect(said()).toContain(`backup: a backup or restore that stopped left its working copy at ${left} (it holds the config's keys and every home): the next export, import or start removes it`);
+  expect(said().some((text) => text.startsWith("backup: an export stopped"))).toBe(true);
+  // A start removes it, and the dead export's lock (as doctor said it would).
+  const lines: string[] = [];
+  await backupAtDaemonStart(source.paths.stateDir, source.runtime, (line) => lines.push(line));
+  expect(existsSync(left)).toBe(false);
+  expect(readBackupLock(source.paths.stateDir)).toBeUndefined();
+  expect(lines.some((line) => line.startsWith("cleared the lock of an export that stopped (pid "))).toBe(true);
+  expect(said()).toEqual([]);
+  // Killed again: the next export removes it.
+  const again = await killedMidway("export", source.paths, join(tempDir(), "killed-again.tar.gz"));
+  await exportHousehold(source.deps, join(tempDir(), "next.tar.gz"));
+  expect(existsSync(again)).toBe(false);
+  expect(stagingLeft(source.paths.stateDir)).toEqual([]);
+
+  // An import killed midway: the archive unpacked (every secret) left in the state dir; the next import removes it.
+  const { file } = await exported();
+  const dest = blank();
+  const unpacked = await killedMidway("import", dest.paths, file);
+  expect(readFileSync(join(unpacked, "archive", BACKUP.config), "utf8")).toContain(KEY);
+  expect(backupFindings(dest.paths.stateDir).map(({ text }) => text)).toContain(`backup: a backup or restore that stopped left its working copy at ${unpacked} (it holds the config's keys and every home): the next export, import or start removes it`);
+  await importHousehold(dest.deps, file, { force: true });
+  expect(existsSync(unpacked)).toBe(false);
+  expect(stagingLeft(dest.paths.stateDir)).toEqual([]);
+  expect(existsSync(join(dest.paths.stateDir, "backup-staging"))).toBe(false);
+}, 60_000);
 
 test("house import refuses while the daemon runs", async () => {
   const { file } = await exported();
@@ -1284,7 +1335,7 @@ test("a restore cut off midway keeps its lock, failed, with what it moved aside:
   const lines: string[] = [];
   abandonImport(dest.paths.stateDir, (line) => lines.push(line));
   expect(readFileSync(dest.paths.configFile, "utf8")).toBe(before);
-  expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
+  expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore");
   await backupAtDaemonStart(dest.paths.stateDir, dest.runtime, () => {});
   // A refusal before any change leaves no lock behind.
   const clean = blank();
@@ -1769,6 +1820,51 @@ test("the approvals' blob file is no backup's: an export leaves it out, a restor
 
 // The verification of e643280.
 
+test("a backup with open sideworkers, spawned as a bot spawns them, is restored: every place a spawn records resolves as the service resolves it", async () => {
+  const f = await householdFixture();
+  // Its exec answers what the spawn asks: each path as itself (realpath), and READY for readiness.
+  f.runtime.output = () => {
+    const last = f.runtime.execs.at(-1) ?? "";
+    return last.includes(" realpath ") ? last.slice(last.lastIndexOf(" ") + 1) : "READY";
+  };
+  const daemon = await f.start();
+  const spawned: Record<string, string> = {};
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    const spawn = async (name: string, extra: { place?: string; placement?: "same" | "thread" } = {}) => {
+      const answer = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "sideworker_spawn", arguments: { name, cwd: "/home/agent/projects/one", task: "Count", cpus: 1, memoryMiB: 512, worktree: false, ...extra } } });
+      const record = JSON.parse(answer.result.content[0].text) as { place: string };
+      spawned[name] = record.place;
+    };
+    await spawn("sw-default"); // its own thread, from the bot's home place
+    await spawn("sw-same", { placement: "same" }); // the bot's place itself
+    await spawn("sw-inbox", { place: "inbox@c1", placement: "same" }); // the chat's inbox
+    await spawn("sw-inbox-thread", { place: "inbox@c1" }); // its own thread, from the inbox
+    await spawn("sw-web", { place: "pet:sibling@c2" }); // the web chat (built in): always its own place
+  } finally {
+    await daemon.stop();
+  }
+  expect(spawned).toEqual({ "sw-default": "pet:sw-default@c1", "sw-same": "pet:sibling@c1", "sw-inbox": "inbox@c1", "sw-inbox-thread": "pet:sw-inbox-thread@c1", "sw-web": "pet:sw-web@c2" });
+  // The fixture's VMs are labelled for its test instance: as this state dir's own, which an export copies.
+  for (const info of f.runtime.containers.values()) info.labels = { ...info.labels, "household.owner": instanceId(f.paths.stateDir) };
+  const file = join(tempDir(), "with-sideworkers.tar.gz");
+  await exportHousehold({ paths: f.paths, runtime: f.runtime, log: () => {}, now: () => NOW }, file);
+  const dest = blank();
+  await importHousehold(dest.deps, file);
+  // Restored as they were, each place's channel one of its workspace's, as the service resolves it.
+  const store = new SqliteStore(dest.paths.database);
+  try {
+    const restored = Object.fromEntries(store.agentRecords.list().filter((row) => row.role === "sideworker" && row.name !== FIXTURE.worker).map((row) => [row.name, (JSON.parse(row.data) as { place: string }).place]));
+    expect(restored).toEqual(spawned);
+    const channels = withBuiltinChannels((await householdConfig(dest.paths.configFile).load()).houses[0]!).channels.map((channel) => channelKey(channel));
+    const keys = Object.values(restored).map((place) => store.channelKeyOf(FIXTURE.house, parsePlaceKey(place)!.channel));
+    expect(keys.every((key) => key !== undefined && channels.includes(key))).toBe(true);
+    expect(keys.filter((key) => key === FIXTURE_CHANNEL)).toHaveLength(4);
+  } finally {
+    store.close();
+  }
+}, 30_000);
+
 test("a restored sideworker's record is checked whole: as its start reads it, its places, channel and key its workspace's", async () => {
   const setup = await withRecordedHomes();
   // A key only another workspace may use.
@@ -1788,6 +1884,12 @@ test("a restored sideworker's record is checked whole: as its start reads it, it
   await refuse("UPDATE agents SET data = json_set(data, '$.launch', json('{\"agent\":\"claude-code-tmux\",\"key\":\"limited\",\"model\":\"opus\"}')) WHERE name = 'sw-one'", "records sideworker work/sw-one running on a key its workspace may not use");
   await refuse("UPDATE agents SET data = json_set(data, '$.starting', json('{}')) WHERE name = 'sw-one'", "records a sideworker it cannot read");
   await refuse("UPDATE agents SET data = json_set(data, '$.place', 'slack:T1/C1#sw-one') WHERE name = 'sw-one'", "records sideworker work/sw-one in a place of a channel its workspace does not have");
+  // A place by Household's public id (as spawns record it): one this database never minted, and one it minted for a
+  // channel the workspace does not have.
+  await refuse("UPDATE agents SET data = json_set(data, '$.place', 'pet:sw-one@c99') WHERE name = 'sw-one'", "records sideworker work/sw-one in a place of a channel its workspace does not have");
+  await refuse("INSERT INTO chat_ids (house, kind, seq, value) VALUES ('work', 'channel', 98, 'telegram-private:999'); UPDATE agents SET data = json_set(data, '$.place', 'pet:sw-one@c98') WHERE name = 'sw-one'", "records sideworker work/sw-one in a place of a channel its workspace does not have");
+  // An id another workspace minted, even for this workspace's own chat: ids are each workspace's own.
+  await refuse(`INSERT INTO chat_ids (house, kind, seq, value) VALUES ('elsewhere', 'channel', 97, '${FIXTURE_CHANNEL}'); UPDATE agents SET data = json_set(data, '$.place', 'pet:sw-one@c97') WHERE name = 'sw-one'`, "records sideworker work/sw-one in a place of a channel its workspace does not have");
   await refuse("UPDATE agents SET data = json_set(data, '$.channel', 'slack:T1/C1') WHERE name = 'sw-one'", "records sideworker work/sw-one on a channel its workspace does not have");
   await refuse("UPDATE agents SET data = json_set(data, '$.launch', json('{\"agent\":\"claude-code-tmux\",\"key\":\"nobodys\",\"model\":\"opus\"}')) WHERE name = 'sw-one'", "records sideworker work/sw-one running on a key its workspace may not use");
   // Its incarnation another workspace's; its name one no bot may have.
@@ -1814,7 +1916,8 @@ test("a restore checks there is room: to unpack the backup, then for the homes w
   expect(await fails(importHousehold({ ...tight.deps, freeBytes: () => 0 }, file))).toStartWith("not enough free space to unpack this backup:");
   expect(existsSync(tight.paths.configFile)).toBe(false);
   const homes = blank();
-  const unpacking = (path: string) => path.includes("household-import-");
+  // Where it unpacks: its working copy, in the state dir (backup-staging/import-*).
+  const unpacking = (path: string) => path.includes("/backup-staging/import-");
   expect(await fails(importHousehold({ ...homes.deps, freeBytes: (path) => (unpacking(path) ? 1e15 : 0) }, file))).toStartWith("not enough free space to restore the bots' homes and parked data:");
   expect(existsSync(homes.paths.configFile)).toBe(false);
   // What it parks counts too: room for the homes (and the margin), not for a big file of no use here, parked.

@@ -1,10 +1,10 @@
 import { HostHomeStorage, MAX_HOME, validateTar } from "../infra/home-storage";
 import { MAX_UNPACKED_BYTES } from "./import";
 import { houseSkillsRoot } from "../infra/house-skills";
-import { lstatSync, readdirSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { dropStaging, newStaging } from "../infra/backup-lock";
+import { lstatSync, readdirSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { BackupHolds, targetWords, type HoldTarget } from "./backup-holds";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { householdConfig } from "./kinds";
@@ -107,7 +107,7 @@ export async function saveThroughDaemon(socket: string, request: { nonce: string
 
 /** The export itself, its lock held: each target copied by `copier`, held. */
 async function exportHeld(
-  { paths, runtime, log, now = () => new Date(), tmpDir, contributors = backupContributors(knownCredentialSources()) }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), contributors = backupContributors(knownCredentialSources()) }: BackupDeps,
   copier: Copier,
   file: string | undefined,
   signal: AbortSignal,
@@ -125,7 +125,8 @@ async function exportHeld(
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new HouseholdError(`${target} exists; give another file name`);
     throw error;
   }
-  const staging = mkdtempSync(join(tmpDir ?? tmpdir(), "household-export-"));
+  // Every secret goes in it: in the state dir (0700), swept by the next export, import or start if this one is killed.
+  const staging = newStaging(paths.stateDir, "export");
   const skillStorage = new HostHomeStorage(houseSkillsRoot(paths.stateDir));
   const cancelSkills = () => skillStorage.cancel();
   signal?.addEventListener("abort", cancelSkills, { once: true });
@@ -214,7 +215,7 @@ async function exportHeld(
     throw error;
   } finally {
     signal?.removeEventListener("abort", cancelSkills);
-    rmSync(staging, { recursive: true, force: true });
+    dropStaging(staging);
   }
 }
 

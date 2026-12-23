@@ -3,8 +3,7 @@ import type { Household } from "../core/household";
 import { z } from "zod";
 import { HostHomeStorage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
-import { statfsSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { statfsSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { installKeyFile, installKeyProblem } from "../infra/secrets";
@@ -25,13 +24,15 @@ import { backupStamp } from "./migrations";
 import { assertDataDestination, backupContributors, contributorFiles, dataTarget, filesContributors, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
 import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
-import type { BackupLock, ImportPhase } from "../infra/backup-lock";
+import { dropStaging, newStaging, type BackupLock, type ImportPhase } from "../infra/backup-lock";
 import { holdFileLock } from "../infra/file-lock";
 import { parkedLock, carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
 import { randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
 import { knownCredentialSources } from "./agents";
 import { homeVolume } from "./homes";
+import { withBuiltinChannels } from "./channels";
+import { parseId } from "../core/ids";
 
 /** No backup of a few pets' homes comes near this; an archive that unpacks to more is refused. */
 export const MAX_UNPACKED_BYTES = 200 * 1024 ** 3;
@@ -92,6 +93,16 @@ function checkRecorded(db: Database, refuse: (what: string) => HouseholdError, h
   {
     const has = (table: string) => !!db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
     const restoredHouse = (house: string) => household.houses.find((each) => each.name === house);
+    /**
+     * The channel key a public channel id of `house` stands for, as the service resolves it (`channelKeyOf`: the ids this
+     * database minted); a key that is no Household id (a record from before them) is its own.
+     */
+    const publicChannelKey = (house: string, channel: string): string | undefined => {
+      const id = parseId(channel);
+      if (!id) return channel;
+      if (id.kind !== "channel" || !has("chat_ids")) return undefined;
+      return db.query<{ value: string }, [string, number]>("SELECT value FROM chat_ids WHERE house = ? AND kind = 'channel' AND seq = ?").get(house, id.seq)?.value;
+    };
     /** A sideworker's record as the service parses it, checked. */
     const checkWorker = (record: unknown, row?: { house: string; name: string; parent: string | null; incarnation: string | null; incarnationHouse: string | null }) => {
       const parsed = restoredWorker.safeParse(record);
@@ -104,10 +115,17 @@ function checkRecorded(db: Database, refuse: (what: string) => HouseholdError, h
       const house = restoredHouse(data.house);
       if (house && !house.pets.some((pet) => pet.name === data.parent)) throw refuse(`records sideworker ${where} working for a bot its workspace does not have`);
       if (house) {
-        // Where it talks, and the key it runs on: its own workspace's, never another's.
-        const channels = house.channels.map((channel) => channelKey(channel));
-        for (const place of [data.place, data.originPlace]) {
-          if (place !== undefined && !channels.includes(parsePlaceKey(place)?.channel ?? "\0")) throw refuse(`records sideworker ${where} in a place of a channel its workspace does not have`);
+        // Where it talks, and the key it runs on: its own workspace's, never another's. Its channels as Chat follows
+        // them (the built-in ones too: one spawned from the web chat is there). Its `place` names its channel by
+        // Household's public id (`c2`), as a bot sees it, resolved as the service resolves it (the database's ids);
+        // `originPlace` and `channel` by the channel's own key.
+        const channels = withBuiltinChannels(house).channels.map((channel) => channelKey(channel));
+        const inChannels = (place: string | undefined, resolve: (channel: string) => string | undefined) => {
+          const channel = place === undefined ? undefined : parsePlaceKey(place)?.channel;
+          return place === undefined || (channel !== undefined && channels.includes(resolve(channel) ?? "\0"));
+        };
+        if (!inChannels(data.place, (channel) => publicChannelKey(data.house, channel)) || !inChannels(data.originPlace, (channel) => channel)) {
+          throw refuse(`records sideworker ${where} in a place of a channel its workspace does not have`);
         }
         if (data.channel !== undefined && !channels.includes(data.channel)) throw refuse(`records sideworker ${where} on a channel its workspace does not have`);
         const key = data.launch && household.keys.find((each) => each.name === data.launch!.key);
@@ -255,14 +273,16 @@ function mergeCutOff(prior: Committing, planned: Committing): Committing {
 
 /** The import itself, its lock held: `lock` records its phase (what it moves aside, writes and replaces) before it commits. */
 async function importHeld(
-  { paths, runtime, log, now = () => new Date(), tmpDir, contributors = backupContributors(knownCredentialSources()), freeBytes = freeOn }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), contributors = backupContributors(knownCredentialSources()), freeBytes = freeOn }: BackupDeps,
   lock: BackupLock,
   file: string,
   { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {},
   prior?: Committing,
 ): Promise<void> {
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new HouseholdError(`no such file: ${file}`);
-  const staging = mkdtempSync(join(tmpDir ?? tmpdir(), "household-import-"));
+  // The archive unpacked (every secret in it): in the state dir (0700), swept by the next export, import or start if
+  // this one is killed.
+  const staging = newStaging(paths.stateDir, "import");
   const skillStorage = new HostHomeStorage(houseSkillsRoot(paths.stateDir));
   const cancelSkills = () => skillStorage.cancel();
   signal?.addEventListener("abort", cancelSkills, { once: true });
@@ -271,7 +291,7 @@ async function importHeld(
     mkdirSync(unpacked);
     await unpackFile(file, unpacked, MAX_UNPACKED_BYTES, signal, (bytes) => {
       const free = freeBytes(unpacked);
-      if (free < bytes + 1024 ** 3) throw new HouseholdError(`not enough free space to unpack this backup: it takes ${Math.ceil(bytes / 1024 ** 3)} GiB and a margin, and ${Math.floor(free / 1024 ** 3)} GiB are free where it is unpacked (${tmpDir ?? tmpdir()}): nothing was restored (a restore needs about twice the backup's size)`);
+      if (free < bytes + 1024 ** 3) throw new HouseholdError(`not enough free space to unpack this backup: it takes ${Math.ceil(bytes / 1024 ** 3)} GiB and a margin, and ${Math.floor(free / 1024 ** 3)} GiB are free where it is unpacked (${paths.stateDir}): nothing was restored (a restore needs about twice the backup's size)`);
     });
     signal?.throwIfAborted();
     const root = realpathSync(unpacked);
@@ -572,7 +592,7 @@ async function importHeld(
     log("next: `house doctor`, then `house start`");
   } finally {
     signal?.removeEventListener("abort", cancelSkills);
-    rmSync(staging, { recursive: true, force: true });
+    dropStaging(staging);
   }
 }
 

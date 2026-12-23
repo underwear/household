@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
 import { writeWhole } from "./file-lock";
@@ -245,4 +245,33 @@ export function writeFrozen(stateDir: string, record: FrozenRecord | undefined):
 /** Removes what a holder that is gone left staged. */
 export function sweepStaging(stateDir: string): void {
   rmSync(join(stateDir, STAGING_DIR), { recursive: true, force: true });
+}
+
+/**
+ * A new folder for an export's or import's working copy (the config, the database, keys, homes: every secret), under
+ * the state dir's `backup-staging/` (0700), never in a shared temporary folder: one its holder leaves (killed midway)
+ * is removed by the next export, import or start (`sweepStaging`), and said by doctor until then.
+ */
+export function newStaging(stateDir: string, kind: "export" | "import"): string {
+  const root = join(stateDir, STAGING_DIR);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  chmodSync(root, 0o700);
+  return mkdtempSync(join(root, `${kind}-`));
+}
+
+/** A working copy (`newStaging`) removed, and `backup-staging/` with it when nothing else is in it. */
+export function dropStaging(staging: string): void {
+  rmSync(staging, { recursive: true, force: true });
+  try { rmdirSync(dirname(staging)); } catch { /* something else is in it, or it is gone */ }
+}
+
+/** What is in `backup-staging/` now (working copies, a daemon's copies for an export): their paths. */
+export function stagingLeft(stateDir: string): string[] {
+  const root = join(stateDir, STAGING_DIR);
+  try { return readdirSync(root).map((name) => join(root, name)); } catch { return []; }
+}
+
+/** Removes the lock of a backup that is gone, not cut off midway, if it is still that one (its nonce): what a start clears. */
+export function clearStaleLock(stateDir: string, nonce: string): boolean {
+  return changeIfOwn(lockFile(stateDir), (text) => { const there = parseLock(text); return "state" in there && there.state.nonce === nonce; }, undefined);
 }
