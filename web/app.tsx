@@ -24,8 +24,9 @@ export function App() {
   const route = routeOf(path);
   // A path that stands for another (a workspace's own: its first page) is replaced by it.
   useEffect(() => {
-    if (route.page === "redirect") redirect(route.to + location.search + location.hash);
-  }, [path]); // eslint-disable-line react-hooks/exhaustive-deps -- route is path's
+    const shown = routeOf(path);
+    if (shown.page === "redirect") redirect(shown.to + location.search + location.hash);
+  }, [path]);
   /** undefined: not known yet; null: signed out. */
   const [me, setMe] = useState<MeView | null>();
   const [houses, setWorkspaces] = useState<WorkspaceView[]>();

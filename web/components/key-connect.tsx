@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { guidePieces, type KeyMethod } from "../../src/core/onboarding";
 import { api, type DeviceLoginView } from "../api";
 import { useClaudeSignin } from "./claude-signin";
@@ -33,9 +33,13 @@ export function useKeyConnect(method: KeyMethod, name: string, onSignedIn: () =>
   const [error, setError] = useState<string>();
   const claude = useClaudeSignin(name);
   const { input } = method;
+  // What to call once signed in, as of the render that started the sign-in (the poll takes it then).
+  const signedIn = useRef(onSignedIn);
+  signedIn.current = onSignedIn;
 
   useEffect(() => {
     if (!login) return;
+    const done = signedIn.current;
     let stopped = false;
     let over = false;
     const end = () => { over = true; clearInterval(timer); setLogin(undefined); };
@@ -44,7 +48,7 @@ export function useKeyConnect(method: KeyMethod, name: string, onSignedIn: () =>
         if (stopped || state.status === "waiting") return;
         end();
         if (state.status === "failed") setError(state.error);
-        else onSignedIn();
+        else done();
       }, (failure) => {
         if (stopped || !(failure instanceof Error) || !failure.message.startsWith("no such")) return;
         end();
@@ -56,7 +60,7 @@ export function useKeyConnect(method: KeyMethod, name: string, onSignedIn: () =>
       clearInterval(timer);
       if (!over) void api.cancelChatgptLogin(login.id).catch(() => undefined);
     };
-  }, [login]); // eslint-disable-line react-hooks/exhaustive-deps -- one poll per sign-in
+  }, [login]);
 
   const submit = async (): Promise<ConnectResult> => {
     setError(undefined);
