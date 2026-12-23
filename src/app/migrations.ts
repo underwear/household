@@ -315,6 +315,7 @@ export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "databas
   const root = backupsDir(paths);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
+  privateBackups(root);
   const dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}`);
   mkdirSync(dir, { mode: 0o700 });
   try {
@@ -332,6 +333,23 @@ export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "databas
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
     throw error;
+  }
+}
+
+/**
+ * The backups an older Household kept (a database copied with the umask) made their owner's alone: each folder 0700,
+ * each file in it 0600. One that can't be (another user's) stays as it is: a start never stops for it.
+ */
+function privateBackups(root: string): void {
+  for (const name of readdirSync(root)) {
+    const dir = join(root, name);
+    try {
+      if (!statSync(dir).isDirectory()) continue;
+      chmodSync(dir, 0o700);
+      for (const file of readdirSync(dir)) {
+        try { chmodSync(join(dir, file), 0o600); } catch { /* not ours to change */ }
+      }
+    } catch { /* not ours to change */ }
   }
 }
 

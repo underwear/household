@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { chmodSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { EventLog, formatEvent } from "../../src/infra/event-log";
 import { tempDir } from "../helpers";
@@ -64,4 +64,22 @@ test("information written without holding up the caller is information: no probl
   await log.infoAsync("a refusal, said as it came");
   await log.errorAsync("a problem");
   expect(readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line).level)).toEqual(["info", "error"]);
+});
+
+test("the event log's files are its owner's alone (0600): made so, an older one tightened as it opens, a rotated one too", async () => {
+  const umask = process.umask(0o022);
+  try {
+    const path = join(tempDir(), "events.jsonl");
+    const mode = (file: string) => statSync(file).mode & 0o777;
+    const log = new EventLog(path, () => {}, { maxBytes: 200, keep: 2 });
+    log.info("first");
+    expect(mode(path)).toBe(0o600);
+    for (let n = 0; n < 5; n++) log.info(`line ${n} ${"x".repeat(60)}`);
+    await log.infoAsync("async line");
+    expect([mode(path), mode(`${path}.1`)]).toEqual([0o600, 0o600]);
+    // One an older Household made readable by others: tightened at the next start.
+    chmodSync(path, 0o644);
+    new EventLog(path, () => {}).info("again");
+    expect(mode(path)).toBe(0o600);
+  } finally { process.umask(umask); }
 });

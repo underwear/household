@@ -2666,7 +2666,9 @@ export async function startDaemon(deps: DaemonDeps) {
       access = { url: `http://127.0.0.1:${agentApi.port}`, secret };
       deps.reservedPorts?.add(agentApi.port);
       try {
-        monitoring = new Monitoring(new MetricsStore(join(paths.stateDir, "metrics.db")), () => pets.monitoringStates(placed),
+        const metrics = new MetricsStore(join(paths.stateDir, "metrics.db"));
+        for (const warning of metrics.fileWarnings) events.warn(warning);
+        monitoring = new Monitoring(metrics, () => pets.monitoringStates(placed),
           (house, pet, command) => pets.exec(house, pet)(command), Date.now,
           { vm: (pet) => pets.vmStorage(pet), homeFree: (volume) => pets.homeFree(volume), home: (volume, signal) => pets.homeUse(volume, signal), free: () => pets.hostFree(), fenced: () => pets.storageMoved(), identity: (pet) => pets.vmNow(pet) });
       } catch { events.error("Monitoring unavailable: could not open metrics database"); }

@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
+import { chmodSync } from "node:fs";
 
 /**
- * Writes a consistent copy of SQLite database `source` to `target` (a new file) while another process may be
+ * Writes a consistent copy of SQLite database `source` to `target` (a new file, 0600) while another process may be
  * writing it: `VACUUM INTO` reads one snapshot, the WAL included, which a copy of the file would miss. The copy
  * is in rollback-journal mode, a single file. Resolves to its schema version.
  */
@@ -17,6 +18,9 @@ export function snapshotDatabase(source: string, target: string): number {
   } finally {
     db.close();
   }
+  // Its owner's alone, as the database it copies. `VACUUM INTO` makes it with the umask and refuses a file made
+  // beforehand: tightened at once, in its caller's folder (0700: a backup's, an export's staging) meanwhile.
+  chmodSync(target, 0o600);
   return schemaVersion(target);
 }
 

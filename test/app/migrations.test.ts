@@ -1,7 +1,7 @@
 import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { backfillIncarnations, backUpBeforeMigrating, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, restoreBackup, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
 import { INBOX_RENAMES_KEY } from "../../src/app/house-inboxes";
@@ -164,6 +164,11 @@ test("a database from a newer Household (its schema, or Household's own data) is
 });
 
 test("before migrating, the config and the database are copied aside; nothing is kept when nothing is pending; a backup is restored", async () => {
+  const umask = process.umask(0o022);
+  try { await backUpAndRestore(); } finally { process.umask(umask); }
+});
+
+async function backUpAndRestore() {
   const paths = household();
   writeFileSync(paths.configFile, OLD);
   new SqliteStore(paths.database).close();
@@ -173,12 +178,17 @@ test("before migrating, the config and the database are copied aside; nothing is
   expect(report.pending.map((each) => each.id)).toEqual(MIGRATIONS.map((each) => each.id));
   expect(dir).toEndWith("backups/pre-migrate-20261108T100000Z");
   expect(listBackups(paths)[0]!.files).toEqual(["household.db", "household.yaml"]);
+  // Its owner's alone, as the files it copies: whatever the umask (a 0700 folder is not the only guard).
+  for (const file of ["household.db", "household.yaml"]) expect([file, statSync(join(dir!, file)).mode & 0o777]).toEqual([file, 0o600]);
 
   const store = new SqliteStore(paths.database);
   await migrateHousehold({ config: new ConfigStore(paths.configFile, knownChannelKinds()), records: store, key: KEY });
   store.set("after", "migrating");
   store.close();
+  // One an older Household kept readable by others: tightened at the next start, which keeps no new one.
+  chmodSync(join(dir!, "household.db"), 0o644);
   expect(backUpBeforeMigrating(paths, { now: new Date("2026-11-08T11:00:00Z") }).dir).toBeUndefined();
+  expect(statSync(join(dir!, "household.db")).mode & 0o777).toBe(0o600);
   expect(listBackups(paths)).toHaveLength(1);
 
   const aside = restoreBackup(paths, "pre-migrate-20261108T100000Z", new Date("2026-11-08T12:00:00Z"));
@@ -188,7 +198,7 @@ test("before migrating, the config and the database are copied aside; nothing is
   restored.close();
   expect(existsSync(join(aside, "household.yaml"))).toBe(true); // what it replaced
   expect(() => restoreBackup(paths, "../etc")).toThrow("no migration backup");
-});
+}
 
 test("only the newest five backups are kept", () => {
   const paths = household();

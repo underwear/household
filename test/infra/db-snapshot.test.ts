@@ -74,3 +74,17 @@ test("a file that is not SQLite has no schema version", () => {
   writeFileSync(path, "x".repeat(4096));
   expect(() => schemaVersion(path)).toThrow();
 });
+
+test("the snapshot is its owner's alone (0600), whatever the umask", () => {
+  const umask = process.umask(0o022);
+  try {
+    const dir = tempDir();
+    const source = join(dir, "household.db");
+    const db = new Database(source);
+    db.run("CREATE TABLE t (x)");
+    db.close();
+    const target = join(dir, "snapshot.db");
+    snapshotDatabase(source, target);
+    expect(statSync(target).mode & 0o777).toBe(0o600);
+  } finally { process.umask(umask); }
+});
