@@ -2,7 +2,8 @@ import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { dedicatedAuthRoot } from "../../src/app/codex-auth-backup";
+import { credentialRoot } from "../../src/app/credential-sources";
+import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { ConfigStore } from "../../src/infra/config-store";
 import { resolvePaths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
@@ -26,7 +27,7 @@ function setupLogin() {
     const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     return { code, out: out + err };
   };
-  return { paths, called, fake, run, root: dedicatedAuthRoot(paths.configFile) };
+  return { paths, called, fake, run, root: credentialRoot(paths.configFile, codexSubscription) };
 }
 
 test("dedicated valid login attaches without running Codex, stores only an account marker and secures credentials", async () => {

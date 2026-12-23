@@ -90,13 +90,13 @@ import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, too
 import { memoryTools } from "./memory-tools";
 import { cronTools } from "./cron-tools";
 import type { AgentAdapter } from "../core/agent";
-import { DEFAULT_AGENT, hostKeepers, hostLoginRefresher, knownAgents, knownCredentialSources, placeEffective, readiness, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, knownAgents, knownCredentialSources, placeEffective, readiness, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys } from "./subscription-keys";
-import { codeSignin, configKeys, keepersOf, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
+import { codeSignin, configKeys, deviceSignin, keepersOf, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
 import { channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
@@ -115,8 +115,6 @@ import { COMPILED, releaseShare } from "../infra/release";
 import { WebAuth } from "./web-auth";
 import { webRoutes, type ApiHandler } from "./web-routes";
 import { Onboarding } from "./onboarding";
-import { startDeviceLogin } from "./codex-login";
-import { codexSigninInfo, dedicatedAuthRoot } from "./codex-auth-backup";
 import { readPetLog } from "./pet-logs";
 import { backUpBeforeMigrating, migrateHousehold } from "./migrations";
 import { volumeRequestTool, withoutOverlappingVolumes } from "./volumes";
@@ -784,10 +782,11 @@ export async function startDaemon(deps: DaemonDeps) {
     apply: async () => { await applyConfig(); },
   }));
   // Each harness's sign-ins go to their own source's keeper (in its VMs, or on the host).
-  const keepers = new Map([...keepersOf(sources), ...hostKeepers(paths.configFile, hostLoginRefresher()), ...deps.keepers ?? []]);
+  const keepers = new Map([...keepersOf(sources), ...deps.keepers ?? []]);
   const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers);
   liveSubscriptionTokens = () => subscriptionKeys.tokens();
   const linkSignin = codeSignin(sources);
+  const deviceLogin = deviceSignin(sources);
   /** Ends every source's sign-ins under way. */
   const stopSignins = async () => { for (const { live } of sources) await live.stop?.(); };
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
@@ -2062,7 +2061,7 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   const messengers = messengerSetup(deps.telegramApi);
   const onboarding = new Onboarding({
-    deviceLogin: (name) => startDeviceLogin(paths, config, name),
+    ...(deviceLogin ? { deviceLogin: (name: string) => deviceLogin.flow.start(name) } : {}),
     watch: messengers.watch,
     checkGroup: messengers.checkGroup,
     reserve: async (kind, token, stop) => {
@@ -2177,8 +2176,8 @@ export async function startDaemon(deps: DaemonDeps) {
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates()],
         allowances: (key) => allowances.of(key),
         ...(linkSignin ? { claudeSignins: linkSignin.flow } : {}),
-        // Whose each sign-in is, from the first source that holds one of that name; ChatGPT's from its own auth.json.
-        signins: (key) => signinInfo(sources, key) ?? codexSigninInfo(dedicatedAuthRoot(paths.configFile), key),
+        // Whose each sign-in is, from the first source that holds one of that name.
+        signins: (key) => signinInfo(sources, key),
         forgetSignin: async (key) => { for (const { live } of sources) await live.forget?.(key); }, // each after any renewal of it
         credentialTimes,
         generatedTokens,

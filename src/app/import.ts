@@ -18,7 +18,9 @@ import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { VERSION } from "./version";
 import { backupStamp } from "./migrations";
-import { CODEX_AUTH_BACKUP, assertAuthDestination, copyDedicatedAuth, dedicatedAuthRoot, readDedicatedAuth, subscriptionAuthKeys } from "./codex-auth-backup";
+import { assertBackupDestination, backedUpSources, copyBackedUp, readBackedUp, sourceKeys } from "./credential-backup";
+import { credentialRoot } from "./credential-sources";
+import { knownCredentialSources } from "./agents";
 import { homeVolume } from "./homes";
 
 /** No backup of a few pets' homes comes near this; an archive that unpacks to more is refused. */
@@ -115,11 +117,14 @@ export async function importHousehold(
         if (lstatSync(join(root, name), {throwIfNoEntry:false})) skillArchives.push({house: house.name, tar: entry(name)});
       }
     }
-    const authRoot = dedicatedAuthRoot(paths.configFile);
-    const auth = subscriptionAuthKeys(household.keys).map(({ name, accountId }) => {
-      const source = readDedicatedAuth(join(root, CODEX_AUTH_BACKUP), name, accountId);
-      assertAuthDestination(authRoot, name);
-      return { name, source, target: join(authRoot, name) };
+    // The credential sources' data their declarations put in a backup (`CredentialSource.backup`), checked before any change.
+    const auth = backedUpSources(knownCredentialSources()).flatMap((source) => {
+      const authRoot = credentialRoot(paths.configFile, source);
+      return sourceKeys(source, household.keys).map(({ name, account }) => {
+        const content = readBackedUp(source, join(root, source.folder), name, account);
+        assertBackupDestination(source, authRoot, name);
+        return { source, name, content, authRoot, target: join(authRoot, name) };
+      });
     });
 
     const mine = instanceId(paths.stateDir);
@@ -179,10 +184,10 @@ export async function importHousehold(
         restored.push("install key");
         log(`${BACKUP.installKey}: this install's key`);
       }
-      for (const { name, source } of auth) {
-        copyDedicatedAuth(source, authRoot, name);
-        restored.push(`Codex subscription ${name}`);
-        log(`Codex subscription ${name}: dedicated authentication restored`);
+      for (const { source, name, content, authRoot } of auth) {
+        copyBackedUp(source, content, authRoot, name);
+        restored.push(`${source.backup.label} ${name}`);
+        log(`${source.backup.label} ${name}: dedicated authentication restored`);
       }
       // Preserve previous shared folders alongside restored state, including for old format-3 imports.
       for (const house of usedSkills) {

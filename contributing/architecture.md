@@ -336,7 +336,12 @@ Three checks, each in its own place:
 - Host folders reach a bot only as owner-approved volumes: a bot's request for one is decided on an owner card and
   applied through the config (`VolumeRequests` in `app/daemon.ts`).
 - **Model keys** stay on the host. The adapter declares where its key goes (`KeyUse.wire`); the VM gets a placeholder
-  and the MITM substitutes the real credential. Subscription sign-ins (Claude, ChatGPT) are refreshed on the host.
+  and the MITM substitutes the real credential. Subscription sign-ins (Claude, ChatGPT) are credential sources
+  (`core/credential-source.ts`): a harness with one declares it in its adapter folder and `app/agents.ts` registers it
+  (`knownCredentialSources`). A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
+  VM that reaches only its sign-in hosts) and declares what of its data a backup carries. App code finds sources in
+  the registry by what they declare, never by name. A sign-in key that no source keeps never gets a token, so its hosts
+  stay closed.
   For subscription keys the gateway reads the provider's allowance headers (`AgentAdapter.allowance`,
   `app/key-allowances.ts`) and refuses requests past the allowance unless the owner allows overage.
 - **Owner secrets** (`core/secrets.ts`) name exact hosts, an environment variable and a header. The bot sees
