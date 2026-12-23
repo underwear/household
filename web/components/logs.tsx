@@ -58,14 +58,18 @@ function useLogFollow<P extends { cursor: string }>(
   const [error, setError] = useState<string>();
   const follow = useRef<LogFollow>(undefined);
   const liveNow = useRef(live);
+  // `read` and `update` are made anew each render, but read the same while `key` stays: a follow takes the ones of
+  // the render that started it, and starts anew only when `key` changes.
+  const handlers = useRef({ read, update });
+  handlers.current = { read, update };
   useEffect(() => {
     if (!enabled) return;
+    const { read, update } = handlers.current;
     setError(undefined);
     const started = followLog(read, (page, first) => { setError(undefined); update(page, first); }, setError, { live: liveNow.current, schedule: every(everyMs) });
     follow.current = started;
     return () => started.stop();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `key` is what `read` reads
-  }, [key, enabled]);
+  }, [key, enabled, everyMs]);
   useEffect(() => {
     liveNow.current = live;
     follow.current?.setLive(live);
