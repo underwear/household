@@ -1,7 +1,7 @@
 import { basename, dirname, join } from "node:path";
 import { petVolume, type HomeVolume } from "../core/names";
 import { PetInboxFiles } from "../infra/pet-inbox";
-import { restoreStages, sweepRestoreStages } from "../infra/home-storage";
+import { restoreStages, settleRestoreStages } from "../infra/home-storage";
 import { NotFoundError } from "../infra/config-store";
 import type { HomeLocks } from "./home-locks";
 
@@ -17,8 +17,8 @@ export const homesRoot = (paths: { stateDir: string }) => join(paths.stateDir, "
 /** What a restore cut off left half-extracted beside the homes (a stage of `HostHomeStorage`), with its size. */
 export const homeRestoresLeft = (stateDir: string) => restoreStages(homesRoot({ stateDir }));
 
-/** Removes those: only where no restore runs (app/backup-guard.ts). */
-export const sweepHomeRestores = (stateDir: string) => sweepRestoreStages(homesRoot({ stateDir }));
+/** Settles those (`settleRestoreStages`): only where no restore runs (app/backup-guard.ts). */
+export const settleHomeRestores = (stateDir: string) => settleRestoreStages(homesRoot({ stateDir }));
 
 /** The folder of a bot's home, to read it whole (a backup's copy, app/backup-holds.ts); never to write into. */
 export const homeFolderToRead = (paths: { stateDir: string }, house: string, pet: string) => join(homesRoot(paths), petVolume(house, pet));

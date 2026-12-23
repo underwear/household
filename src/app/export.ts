@@ -55,7 +55,7 @@ export async function exportHousehold(deps: BackupDeps, file?: string, signal?: 
       ? { kind: "daemon", save: (target, into, owner) => saveThroughDaemon(paths.socket, { nonce: lock.nonce, target, ...(owner ? { owner } : {}) }, into, stop) }
       : { kind: "standalone", holds: standaloneHolds(deps, freezer) };
     try {
-      return await exportHeld(deps, copier, file, stop);
+      return await exportHeld(deps, copier, file, stop, lock.nonce);
     } finally {
       if (copier.kind === "standalone") copier.holds.stop();
     }
@@ -111,6 +111,7 @@ async function exportHeld(
   copier: Copier,
   file: string | undefined,
   signal: AbortSignal,
+  nonce: string,
 ): Promise<{ file: string; bytes: number }> {
   const created = now();
   const target = resolve(file ?? `household-${stamp(created)}.tar.gz`);
@@ -126,7 +127,7 @@ async function exportHeld(
     throw error;
   }
   // Every secret goes in it: in the state dir (0700), swept by the next export, import or start if this one is killed.
-  const staging = newStaging(paths.stateDir, "export");
+  const staging = newStaging(paths.stateDir, "export", nonce);
   const skillStorage = new HostHomeStorage(houseSkillsRoot(paths.stateDir));
   const cancelSkills = () => skillStorage.cancel();
   signal?.addEventListener("abort", cancelSkills, { once: true });

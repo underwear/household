@@ -127,6 +127,13 @@ function checkRecorded(db: Database, refuse: (what: string) => HouseholdError, h
         if (!inChannels(data.place, (channel) => publicChannelKey(data.house, channel)) || !inChannels(data.originPlace, (channel) => channel)) {
           throw refuse(`records sideworker ${where} in a place of a channel its workspace does not have`);
         }
+        // Whose place: its own thread or its bot's (as a spawn records `place`); where it was asked, its bot's own or
+        // an inbox (`originPlace`). Never another bot's of its workspace.
+        const placePet = data.place === undefined ? undefined : parsePlaceKey(data.place)?.pet;
+        const originPet = data.originPlace === undefined ? undefined : parsePlaceKey(data.originPlace)?.pet;
+        if ((placePet !== undefined && placePet !== data.name && placePet !== data.parent) || (originPet !== undefined && originPet !== data.parent)) {
+          throw refuse(`records sideworker ${where} in another's place`);
+        }
         if (data.channel !== undefined && !channels.includes(data.channel)) throw refuse(`records sideworker ${where} on a channel its workspace does not have`);
         const key = data.launch && household.keys.find((each) => each.name === data.launch!.key);
         if (data.launch && (!key || (key.houses !== undefined && !key.houses.includes(data.house)))) throw refuse(`records sideworker ${where} running on a key its workspace may not use`);
@@ -282,7 +289,7 @@ async function importHeld(
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new HouseholdError(`no such file: ${file}`);
   // The archive unpacked (every secret in it): in the state dir (0700), swept by the next export, import or start if
   // this one is killed.
-  const staging = newStaging(paths.stateDir, "import");
+  const staging = newStaging(paths.stateDir, "import", lock.nonce);
   const skillStorage = new HostHomeStorage(houseSkillsRoot(paths.stateDir));
   const cancelSkills = () => skillStorage.cancel();
   signal?.addEventListener("abort", cancelSkills, { once: true });

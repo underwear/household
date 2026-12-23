@@ -4,7 +4,10 @@ import { join } from "node:path";
 import { abandonImport, backupAtDaemonStart, backupFindings, cleanUpAfter, Freezer, refuseStartForBackup, takeBackupLock } from "../../src/app/backup-guard";
 import { withFileLock } from "../../src/infra/file-lock";
 import { instanceId } from "../../src/app/pet-plane";
-import { BackupLock, readBackupLock, readFrozen, STALE_AFTER_MS, writeFrozen } from "../../src/infra/backup-lock";
+import { BackupLock, newStaging, readBackupLock, readFrozen, STALE_AFTER_MS, writeFrozen } from "../../src/infra/backup-lock";
+import { HostHomeStorage } from "../../src/infra/home-storage";
+import { runCommand } from "../../src/infra/process";
+import { rename } from "node:fs/promises";
 import { tempDir } from "../helpers";
 import { FakeRuntime } from "./fake-runtime";
 
@@ -353,4 +356,95 @@ test("doctor says what an earlier Household's export or import left in the syste
   expect(existsSync(join(tmp, "household-import-AbCd12"))).toBe(true);
   // Status asks without it (a shared folder, read by doctor only).
   expect(backupFindings(stateDir, T0, dead)).toEqual([]);
+});
+
+const VOLUME = "household.work.sibling.home";
+
+/** A state dir whose bot has a home holding `memory`, and a home archive of `restored` to restore over it. */
+async function homeToRestore(memory = "the old home", restored = "the restored home") {
+  const stateDir = tempDir();
+  const root = join(stateDir, "homes");
+  mkdirSync(join(root, VOLUME), { recursive: true });
+  writeFileSync(join(root, VOLUME, "memory.md"), memory);
+  const source = join(tempDir(), "home");
+  mkdirSync(source);
+  writeFileSync(join(source, "memory.md"), restored);
+  const tar = join(tempDir(), "home.tar");
+  expect((await runCommand(["tar", "-cf", tar, "-C", source, "."])).ok).toBe(true);
+  return { stateDir, root, home: join(root, VOLUME), tar };
+}
+
+const stagesIn = (root: string) => readdirSync(root).filter((name) => name.startsWith(".household-home-restore-"));
+
+test("a restore whose rollback failed keeps the old home in its stage: the next start puts it back, never deletes it", async () => {
+  const { stateDir, root, home, tar } = await homeToRestore();
+  let moves = 0;
+  const failing = new HostHomeStorage(root, async (from, to) => {
+    // The live home moved aside; then neither the restored one in, nor the old one back.
+    if (++moves >= 2) throw Object.assign(new Error("no rename"), { code: "EIO" });
+    await rename(from, to);
+  });
+  await expect(failing.loadVolume(VOLUME, tar)).rejects.toThrow("old Household home retained at");
+  expect(existsSync(home)).toBe(false);
+  const said = backupFindings(stateDir, T0, dead).map(({ text }) => text);
+  expect(said.some((text) => text.includes("previous home") && text.includes(VOLUME))).toBe(true);
+  const { runtime } = vmSetup("running");
+  const lines: string[] = [];
+  await backupAtDaemonStart(stateDir, runtime, (line) => lines.push(line));
+  expect(readFileSync(join(home, "memory.md"), "utf8")).toBe("the old home");
+  expect(stagesIn(root)).toEqual([]);
+  expect(lines.some((line) => line.includes("put back") && line.includes(VOLUME))).toBe(true);
+});
+
+test("a restore killed between its two renames: its old home is put back by --abandon or the next start; the half-restored copy goes", async () => {
+  const { stateDir, root, home, tar } = await homeToRestore();
+  const killMidway = async () => {
+    const killed = Bun.spawn(["bun", join(import.meta.dir, "home-restore-killed.ts"), root, VOLUME, tar], { stdout: "pipe", stderr: "pipe" });
+    expect(await killed.exited).toBe(9);
+    // The owner's only copy of the old home is in the stage now; the home itself is gone.
+    expect(existsSync(home)).toBe(false);
+    expect(stagesIn(root)).toHaveLength(1);
+  };
+  // The restore it was part of cut off midway: `--abandon` puts the old home back.
+  await killMidway();
+  const cut = BackupLock.acquire(stateDir, "import", "standalone", { now: () => T0, alive }).lock;
+  cut.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [], written: [], homes: [{ path: `volume ${VOLUME}` }] } });
+  cut.fail();
+  const lines: string[] = [];
+  abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive });
+  expect(readFileSync(join(home, "memory.md"), "utf8")).toBe("the old home");
+  expect(stagesIn(root)).toEqual([]);
+  expect(lines.some((line) => line.startsWith(`put back the home a cut-off restore had moved aside: ${root}/.household-home-restore-${VOLUME}.`) && line.endsWith(`/previous → ${home}`))).toBe(true);
+  // Again, then the next start (or export, or import: the same cleanup) puts it back.
+  await killMidway();
+  await cleanUpAfter(stateDir, vmSetup("running").runtime, () => {});
+  expect(readFileSync(join(home, "memory.md"), "utf8")).toBe("the old home");
+  expect(stagesIn(root)).toEqual([]);
+});
+
+test("an old home kept beside one restored in its place is never deleted: doctor says it, the owner decides", async () => {
+  const { stateDir, root, home } = await homeToRestore("the restored home");
+  // As a restore killed after both renames leaves it: the restored home in place, the old one in the stage.
+  const stage = join(root, `.household-home-restore-${VOLUME}.ab12cd`);
+  mkdirSync(join(stage, "previous"), { recursive: true });
+  writeFileSync(join(stage, "previous", "memory.md"), "the old home");
+  writeFileSync(join(stage, "home.tar"), "half a tar");
+  await backupAtDaemonStart(stateDir, vmSetup("running").runtime, () => {});
+  expect(readFileSync(join(home, "memory.md"), "utf8")).toBe("the restored home");
+  expect(readFileSync(join(stage, "previous", "memory.md"), "utf8")).toBe("the old home");
+  expect(existsSync(join(stage, "home.tar"))).toBe(false);
+  expect(backupFindings(stateDir, T0, dead).map(({ text }) => text)).toContain(`backup: your previous home of ${VOLUME}, kept by a restore that stopped, is at ${join(stage, "previous")}: move it back to ${home}, or delete it`);
+});
+
+test("a daemon's start while an export through it runs leaves that export's working copy; a gone one's goes", async () => {
+  const stateDir = tempDir();
+  const { lock } = BackupLock.acquire(stateDir, "export", "daemon", { now: () => T0, alive });
+  const live = newStaging(stateDir, "export", lock.nonce);
+  writeFileSync(join(live, "household.yaml"), "keys");
+  const gone = newStaging(stateDir, "export", "0".repeat(32));
+  writeFileSync(join(gone, "household.yaml"), "keys");
+  await backupAtDaemonStart(stateDir, vmSetup("running").runtime, () => {}, T0, alive);
+  expect(readFileSync(join(live, "household.yaml"), "utf8")).toBe("keys");
+  expect(existsSync(gone)).toBe(false);
+  lock.release();
 });
