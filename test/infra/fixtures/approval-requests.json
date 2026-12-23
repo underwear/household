@@ -313,5 +313,124 @@
     "method": "DELETE",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-23/tasks/t-12/checklistItems/c-3",
     "headers": {}
+  },
+  "connector:mail/messages.send@1#0": {
+    "compose": {
+      "to": [
+        "ann@example.test"
+      ],
+      "cc": [],
+      "subject": "Plan",
+      "text": "Hi",
+      "messageId": "<send-1@household.local>",
+      "date": "Sat, 14 Nov 2026 10:00:00 GMT",
+      "from": "me@example.test",
+      "displayName": "",
+      "attachments": [],
+      "seed": "seed:messages.send#0"
+    },
+    "recipients": [
+      "ann@example.test"
+    ]
+  },
+  "connector:mail/messages.send@1#1": {
+    "compose": {
+      "to": [
+        "ann@example.test"
+      ],
+      "cc": [
+        "cc@example.test"
+      ],
+      "subject": "Re: Отчёт",
+      "text": "See attached",
+      "replyHeaders": {
+        "messageId": "<parent@example.test>",
+        "references": "<a@example.test> <parent@example.test>"
+      },
+      "messageId": "<send-2@household.local>",
+      "date": "Sat, 14 Nov 2026 10:01:00 GMT",
+      "from": "me@example.test",
+      "displayName": "Me",
+      "attachments": [
+        {
+          "filename": "report.txt",
+          "contentType": "text/plain",
+          "data": "bnVtYmVycw=="
+        }
+      ],
+      "seed": "seed:messages.send#1"
+    },
+    "recipients": [
+      "ann@example.test",
+      "cc@example.test",
+      "hidden@example.test"
+    ]
+  },
+  "connector:mail/flags.update@1#0": {
+    "operation": "flags.update",
+    "params": {
+      "ref": {
+        "account": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "mailbox": "INBOX",
+        "uidValidity": "42",
+        "uid": 7
+      },
+      "add": [
+        "Seen"
+      ],
+      "remove": []
+    }
+  },
+  "connector:mail/messages.move@1#0": {
+    "operation": "messages.move",
+    "params": {
+      "ref": {
+        "account": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "mailbox": "INBOX",
+        "uidValidity": "42",
+        "uid": 7
+      },
+      "destination": "Archive"
+    }
+  },
+  "connector:mail/messages.trash@1#0": {
+    "operation": "messages.trash",
+    "params": {
+      "ref": {
+        "account": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "mailbox": "INBOX",
+        "uidValidity": "42",
+        "uid": 7
+      }
+    }
+  },
+  "connector:mail/mailboxes.create@1#0": {
+    "operation": "mailboxes.create",
+    "params": {
+      "mailbox": "Receipts"
+    }
+  },
+  "connector:mail/mailboxes.rename@1#0": {
+    "operation": "mailboxes.rename",
+    "params": {
+      "mailbox": "Receipts",
+      "destination": "Receipts 2026"
+    }
+  },
+  "connector:mail/drafts.save@1#0": {
+    "operation": "drafts.save",
+    "params": {
+      "mailbox": "Drafts"
+    },
+    "compose": {
+      "to": [
+        "ann@example.test"
+      ],
+      "subject": "Draft",
+      "text": "Body",
+      "messageId": "<draft-1@household.local>",
+      "date": "Sat, 14 Nov 2026 10:02:00 GMT",
+      "seed": "seed:drafts.save#0"
+    }
   }
 }

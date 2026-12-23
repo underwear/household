@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { ApprovalBlob } from "../../src/core/approval-records";
 import { googleRequest, GOOGLE_APPROVAL_OPERATIONS, GOOGLE_OPERATIONS, GOOGLE_PROVIDER } from "../../src/infra/google/operations";
 import { microsoftRequest, MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
+import { MAIL_APPROVAL_OPERATIONS } from "../../src/infra/mail/operations";
 
 /** Arguments for every Google operation: the bare minimum, and one with every field its request is built from. */
 export const GOOGLE_SAMPLES: Record<keyof typeof GOOGLE_OPERATIONS, Record<string, unknown>[]> = {
@@ -109,6 +110,16 @@ export const APPROVAL_SAMPLES: Record<string, { content: unknown; blobs: Approva
     { content: { draftId: "d-1", revision: "r-1", fields: { to: ["Ann <ann@example.test>"], subject: "Plan", text: "Hi" } }, blobs: [] },
     { content: { draftId: "d-2", revision: "r-2", fields: { from: "\"Me\" <me@example.test>", to: ["ann@example.test"], cc: ["cc@example.test"], subject: "Report", text: "See attached", html: "<p>See attached</p>", threadId: "th-9", inReplyTo: "<p@example.test>", references: "<o@example.test> <p@example.test>" } }, blobs: [blob("report.txt", "text/plain", "numbers"), blob("Отчёт.csv", "text/csv", "a,b\n1,2")] },
   ],
+  "connector:mail/messages.send": [
+    { content: { to: ["ann@example.test"], cc: [], bcc: [], subject: "Plan", text: "Hi", from: "me@example.test", displayName: "", messageId: "<send-1@household.local>", date: "Sat, 14 Nov 2026 10:00:00 GMT" }, blobs: [] },
+    { content: { to: ["ann@example.test"], cc: ["cc@example.test"], bcc: ["hidden@example.test"], subject: "Re: Отчёт", text: "See attached", from: "me@example.test", displayName: "Me", replyHeaders: { messageId: "<parent@example.test>", references: "<a@example.test> <parent@example.test>" }, messageId: "<send-2@household.local>", date: "Sat, 14 Nov 2026 10:01:00 GMT" }, blobs: [blob("report.txt", "text/plain", "numbers")] },
+  ],
+  "connector:mail/flags.update": [{ content: { params: { ref: { account: "a".repeat(64), mailbox: "INBOX", uidValidity: "42", uid: 7 }, add: ["Seen"], remove: [] } }, blobs: [] }],
+  "connector:mail/messages.move": [{ content: { params: { ref: { account: "a".repeat(64), mailbox: "INBOX", uidValidity: "42", uid: 7 }, destination: "Archive" } }, blobs: [] }],
+  "connector:mail/messages.trash": [{ content: { params: { ref: { account: "a".repeat(64), mailbox: "INBOX", uidValidity: "42", uid: 7 } }, destination: "Trash" }, blobs: [] }],
+  "connector:mail/mailboxes.create": [{ content: { params: { mailbox: "Receipts" } }, blobs: [] }],
+  "connector:mail/mailboxes.rename": [{ content: { params: { mailbox: "Receipts", destination: "Receipts 2026" } }, blobs: [] }],
+  "connector:mail/drafts.save": [{ content: { params: { to: ["ann@example.test"], subject: "Draft", text: "Body" }, mailbox: "Drafts", messageId: "<draft-1@household.local>", date: "Sat, 14 Nov 2026 10:02:00 GMT" }, blobs: [] }],
   "connector:google/drive.files.upload": [
     { content: { path: "docs/report.pdf", name: "report.pdf", contentType: "application/pdf" }, blobs: [blob("report.pdf", "application/pdf", "%PDF-1.7")] },
     { content: { path: "scan.png", name: "Scan", contentType: "image/png", parents: ["p-5"], description: "A scan" }, blobs: [blob("Scan", "image/png", "PNG")] },
@@ -121,7 +132,7 @@ export const APPROVAL_SAMPLES: Record<string, { content: unknown; blobs: Approva
  */
 export function captureApprovalRequests(): Record<string, unknown> {
   const result: Record<string, unknown> = {};
-  for (const descriptor of [...GOOGLE_APPROVAL_OPERATIONS, ...MICROSOFT_APPROVAL_OPERATIONS]) {
+  for (const descriptor of [...GOOGLE_APPROVAL_OPERATIONS, ...MICROSOFT_APPROVAL_OPERATIONS, ...MAIL_APPROVAL_OPERATIONS]) {
     const own = APPROVAL_SAMPLES[`${descriptor.provider}/${descriptor.id}`];
     const samples = own ?? ((descriptor.provider === GOOGLE_PROVIDER ? GOOGLE_SAMPLES : MICROSOFT_SAMPLES) as Record<string, unknown[]>)[descriptor.id]!.map((params) => ({ content: params, blobs: [] }));
     samples.forEach(({ content, blobs }, i) => {
