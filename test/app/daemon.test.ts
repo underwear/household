@@ -196,11 +196,14 @@ test("as Household starts, an approval card an earlier run posted is closed in i
   await connect(config, "work");
   const key = channelKey((await config.load()).houses.find(({ name }) => name === "work")!.channels[0]!);
   const at = Date.now();
-  const card = { channel: key, place: petPlaceKey("sibling", key), ref: "t.1.5", split: false, format: "html" as const, headline: "Send a WhatsApp message to +34600111222?", run: "run-before", reposts: 0 };
+  // This install's run before (its lineage): a restart, not a restore from elsewhere.
+  const before = "run-00000000-0000-4000-8000-000000000001";
+  writeFileSync(approvalRunFile(deps.paths.stateDir), `${before}\n`, { mode: 0o600 });
+  const card = { channel: key, place: petPlaceKey("sibling", key), ref: "t.1.5", split: false, format: "html" as const, headline: "Send a WhatsApp message to +34600111222?", run: before, reposts: 0 };
   deps.records.approvals.insert({
     id: "a-before", provider: "connector:whatsapp", operation: "messages.send", operationVersion: 1, house: "work", agent: "sibling", connection: "c1",
     accountId: "", account: "Igor", policy: "approval", durable: false, keyNamespace: "writes", idempotencyKey: "k-before", requestHash: "h",
-    params: { to: "+34600111222", text: "On my way" }, fingerprint: "", state: "pending", cards: [card], run: "run-before",
+    params: { to: "+34600111222", text: "On my way" }, fingerprint: "", state: "pending", cards: [card], run: before,
     createdAt: at, updatedAt: at, expiresAt: at + 600_000, data: { label: "WhatsApp" },
   });
   const daemon = await startDaemon(deps);
