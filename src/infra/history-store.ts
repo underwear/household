@@ -43,6 +43,8 @@ export const ftsQuery = (words: string[]) => words.map((word) => `"${word.replac
  */
 export function openReadOnly(path: string): Database {
   const db = new Database(path, { readwrite: true, create: false, strict: true });
+  // Closing it may checkpoint the daemon's log into the file: with a full barrier, as the daemon's own connection does.
+  db.run("PRAGMA checkpoint_fullfsync = ON");
   db.run("PRAGMA query_only = ON");
   return db;
 }

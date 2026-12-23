@@ -1,8 +1,9 @@
 import { knownChannelKinds } from "../../src/app/kinds";
 import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { Database } from "bun:sqlite";
 import { channelLines, signedOutLines } from "../../src/cli/status";
 import { launchWords, notReady, restartsAtOnce, startDaemon, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
@@ -26,6 +27,7 @@ import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeClock, tempDir, waitFor } from "../helpers";
 import { approvalRunFile } from "../../src/infra/approval-store";
+import { instanceLockFile } from "../../src/infra/instance-lock";
 import type { HouseView } from "../../src/app/web-views";
 import { FakeChannel, text } from "./fake-channel";
 import { testServices } from "./test-services";
@@ -2990,6 +2992,47 @@ test("as a process: SIGTERM stops it cleanly (exit 0), also while it starts, and
   const broken = await daemonProcess("houses:\n  work: {}\n");
   expect(await broken.proc.exited).toBe(1);
   expect(await broken.output).toContain("invalid config");
+}, 15_000);
+
+test("as a process: a second start against a running daemon fails at the state dir's lock, before its database opens: no file, approval, mail send or scout run of the first changes", async () => {
+  const first = await daemonProcess();
+  try {
+    await reaches(first.paths.socket, first.proc, "running");
+    // What a second start's constructors and claims would rewrite if they ran: a scout run under way, an approval and a
+    // mail send waiting, each of an earlier run.
+    const seed = new Database(first.paths.database);
+    const at = Date.now();
+    seed.run(`INSERT INTO agents (agent_id, house, name, role, parent, created, state, status, cpus, memory_mib, launch, data) VALUES ('scout-x', 'work', 'scout-x', 'scout', 'alice', ?, 'active', 'running', 1, 512, NULL, ?)`,
+      [at, JSON.stringify({ id: "scout-x", house: "work", scout: "general", parent: "alice", task: "t", report: "owner", status: "running", createdAt: at, steps: 0, actions: [], secretRequests: [], files: [], capabilities: [], definition: { name: "general" } })]);
+    seed.run(`INSERT INTO approvals (id, provider, operation, operation_version, house, agent, account_id, account, policy, durable, key_namespace, idempotency_key, request_hash, params, fingerprint, state, run, created_at, updated_at, expires_at)
+      VALUES ('a-1', 'connector:kind', 'op', 1, 'work', 'alice', '', 'me', 'approval', 0, 'writes', 'k', 'h', '{}', '', 'pending', 'run-elsewhere', ?, ?, ?)`, [at, at, at + 600_000]);
+    seed.run("INSERT INTO state (key, value) VALUES ('house.connectors.mail.sends.v1', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [JSON.stringify([{ id: "s-1", connection: "c", house: "work", pet: "alice", state: "pending", createdAt: new Date(at).toISOString(), expiresAt: new Date(at + 600_000).toISOString() }])]);
+    const rows = () => JSON.stringify([
+      seed.query("SELECT * FROM agents ORDER BY seq").all(), seed.query("SELECT * FROM approvals ORDER BY id").all(),
+      seed.query("SELECT * FROM state WHERE key = 'house.connectors.mail.sends.v1'").all(),
+    ]);
+    const files = () => ["", "-wal"].map((suffix) => { const stat = statSync(`${first.paths.database}${suffix}`); return `${suffix}:${stat.size}:${stat.mtimeMs}:${readFileSync(`${first.paths.database}${suffix}`).toString("base64")}`; });
+    const before = { rows: rows(), files: files(), lineage: readFileSync(approvalRunFile(first.paths.stateDir), "utf8") };
+
+    // A second later: a start without the lock would get past its backup before migrating (named by the second) to
+    // the database and its services' constructors, which is what this guards.
+    await Bun.sleep(1100);
+    const env = { ...process.env, HOUSEHOLD_CONFIG_DIR: dirname(first.paths.configFile), HOUSEHOLD_STATE_DIR: first.paths.stateDir, HOUSEHOLD_TELEGRAM_API: undefined };
+    const second = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env, stdout: "pipe", stderr: "pipe" });
+    const output = await Promise.all([new Response(second.stdout).text(), new Response(second.stderr).text()]).then((parts) => parts.join(""));
+    expect(await second.exited).toBe(1);
+    expect({ rows: rows(), files: files(), lineage: readFileSync(approvalRunFile(first.paths.stateDir), "utf8") }).toEqual(before);
+    expect(output).toContain(`a daemon is already running (pid ${first.proc.pid})`);
+    seed.close();
+    // The first runs on, and its lock is its own until it stops.
+    expect((await status(first.paths.socket))?.state).toBe("running");
+    expect(readFileSync(instanceLockFile(first.paths.stateDir), "utf8")).toBe(String(first.proc.pid));
+    first.proc.kill("SIGTERM");
+    expect(await first.proc.exited).toBe(0);
+    expect(existsSync(instanceLockFile(first.paths.stateDir))).toBe(false);
+  } finally {
+    first.proc.kill();
+  }
 }, 15_000);
 
 test("network approvals apply only network policy: temporary grants are the pet's, survive restart, expire, appear in admin and revoke; permanent grants enter config", async () => {

@@ -2,6 +2,7 @@ import { ConnectorWrites } from "./connector-writes";
 import { ApprovalService } from "./approvals";
 import { approvalRunFile, basisBlobs, runLineageFile, type ApprovalStore } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
+import { holdInstanceLock } from "../infra/instance-lock";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
 import { buildConnectors, ConnectorNotWorking, connectorKinds, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
@@ -2500,6 +2501,9 @@ export interface DaemonServices {
 
 export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths)): Promise<void> {
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
+  // One daemon per state dir, decided before anything of it is read or written: a second start fails here, before the
+  // database opens (its migration and the backup before it, every service's constructor), and changes nothing.
+  const instance = holdInstanceLock(paths.stateDir);
   const events = new EventLog(paths.eventLog, console.log);
   const { runtime, network, pets, revocations } = services();
   // Before the database opens (its schema migrates then): what is to be migrated is copied aside first.
@@ -2561,6 +2565,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   } catch (error) {
     history.stop();
     store.close();
+    instance.release();
     if (!stopping) throw error;
     events.info(`stopped while starting (${(error as Error).message})`);
     process.exit(0);
@@ -2571,6 +2576,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   } finally {
     history.stop();
     store.close();
+    instance.release();
   }
   process.exit(0);
 }
