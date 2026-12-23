@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { chmodSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
@@ -551,4 +552,25 @@ test("a bot's records in a channel: what it was shown and what is its own, past 
   // Another bot's: its own, not sibling's.
   expect(store.botRecords("work", "chair", "c1", { floor: 0, limit: 20 }).records.map(({ id }) => id)).toEqual(["m8", "m6"]);
   store.close();
+});
+
+test("the database and its WAL and shared-memory files are its owner's alone, made so and tightened as it opens", () => {
+  const before = process.umask(0o022);
+  try {
+    const dir = tempDir();
+    const path = join(dir, "household.db");
+    const modes = () => ["", "-wal", "-shm"].map((suffix) => [suffix, existsSync(path + suffix) ? statSync(path + suffix).mode & 0o777 : "none"]);
+    const store = new SqliteStore(path);
+    store.add("work", "sibling", { text: "hello", origin: "cli" });
+    expect(modes()).toEqual([["", 0o600], ["-wal", 0o600], ["-shm", 0o600]]);
+    store.close();
+    // One an older Household made readable by others: tightened at the next start.
+    chmodSync(path, 0o644);
+    const again = new SqliteStore(path);
+    again.add("work", "sibling", { text: "again", origin: "cli" });
+    expect(modes()).toEqual([["", 0o600], ["-wal", 0o600], ["-shm", 0o600]]);
+    again.close();
+  } finally {
+    process.umask(before);
+  }
 });
