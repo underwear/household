@@ -28,7 +28,7 @@ import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalL
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
 import { channelLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, subjectLine, storageLines } from "./status";
-import { configKeys, deviceSignin, startCredentialSources, type StartedSource } from "../app/credential-sources";
+import { configKeys, deviceSignin, forgetSignin, startCredentialSources, type StartedSource } from "../app/credential-sources";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
 import { update } from "./update";
@@ -454,6 +454,7 @@ async function main(argv: string[]): Promise<void> {
       return;
     }
     await config.removeKey(args[1]!);
+    await forgetSignin(sources, args[1]!); // a sign-in's tokens go with its key, the daemon running or not
     console.log(`key '${args[1]}' removed`);
     return notifyDaemon(paths);
   }

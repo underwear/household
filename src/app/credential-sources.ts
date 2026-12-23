@@ -54,6 +54,14 @@ export function signinInfo(started: readonly StartedSource[], key: string): Sign
   return undefined;
 }
 
+/**
+ * A removed key's sign-in, forgotten by every source holding one of its name (its tokens, a refresh token too, go with
+ * the key), each after any renewal of it.
+ */
+export async function forgetSignin(started: readonly StartedSource[], key: string): Promise<void> {
+  for (const { live } of started) await live.forget?.(key);
+}
+
 /** The first source that signs in by a link out and a code typed back, and that sign-in. */
 export function codeSignin(started: readonly StartedSource[]): { source: CredentialSource; flow: CodeSignin } | undefined {
   for (const { source, live } of started) if (live.mint?.kind === "code") return { source, flow: live.mint.flow };

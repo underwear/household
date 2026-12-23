@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents, knownCredentialSources, readiness, type PlacedPet } from "../../src/app/agents";
-import { codeSignin, configKeys, deviceSignin, keepersOf, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
+import { codeSignin, configKeys, credentialRoot, deviceSignin, forgetSignin, keepersOf, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
 import { keySecret } from "../../src/app/gateway";
 import { SubscriptionKeys } from "../../src/app/subscription-keys";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
@@ -57,6 +57,24 @@ test("started sources are found by what they declare: their keepers by harness, 
   expect(signinInfo(started, "nobody")).toBeUndefined();
   expect(codeSignin([])).toBeUndefined();
   expect(deviceSignin([])).toBeUndefined();
+});
+
+test("a removed key's sign-in is forgotten by every source: its folder goes with it, another key's stays", async () => {
+  const config = join(tempDir(), "config", "household.yaml");
+  const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys }));
+  const folder = (source: CredentialSource, key: string) => join(credentialRoot(config, source), key);
+  for (const { source } of started) for (const key of ["gone", "kept"]) {
+    mkdirSync(folder(source, key), { recursive: true, mode: 0o700 });
+    writeFileSync(join(folder(source, key), "login.json"), "{}", { mode: 0o600 });
+  }
+  await forgetSignin(started, "gone");
+  for (const { source } of started) expect([source.id, existsSync(folder(source, "gone")), existsSync(folder(source, "kept"))]).toEqual([source.id, false, true]);
+  // A name that is no key's is never a path: each source refuses it on its own.
+  for (const { source, live } of started) {
+    const other = started.find((each) => each.source !== source)!.source;
+    await expect(live.forget!(`../${other.folder}`)).rejects.toThrow();
+    expect(existsSync(folder(other, "kept"))).toBe(true);
+  }
 });
 
 test("the backup declarations: the Claude sign-ins excluded on purpose, the ChatGPT stores carried per key at the same paths", () => {

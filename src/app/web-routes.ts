@@ -922,7 +922,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const active = (await loadEffective()).houses.flatMap(house => house.pets.filter(pet => roleOf(pet) === "sideworker" && pet.key === name).map(pet => `${house.name}/${pet.name}`));
       if (active.length) throw new HouseholdError(`key '${name}' is used by sideworkers: ${active.join(", ")}; close them first`);
       const removed = await config.removeKey(name!);
-      await deps.forgetSignin?.(name!); // a Claude sign-in's tokens go with its key
+      await deps.forgetSignin?.(name!); // a sign-in's tokens go with its key
       return keysWritten(removed, `${name} removed`);
     }],
     ["GET", /^\/api\/houses\/([^/]+)\/secrets$/, async ({ params: [houseName] }) => {

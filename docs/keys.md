@@ -38,6 +38,8 @@ Two things do hold the values, on purpose:
 - **Backups.** [`house export`](../backup/) writes your keys, secrets and tokens in plain form, so a restore works. Keep the file private: it is written readable by you only, so store it where you keep passwords, or encrypt it.
 - **The config file** on this computer, readable only by your user.
 
+Removing a key removes everything Household keeps for it: for a sign-in to Claude or ChatGPT, its stored login and tokens go too. The sign-in may still be listed in that account's own settings, where you can revoke it as well.
+
 `house dashboard` doesn't show a key either: it prints a one-time sign-in link for the admin that expires within a minute.
 
 ## A key Household can't use

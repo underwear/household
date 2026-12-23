@@ -96,7 +96,7 @@ import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fie
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys } from "./subscription-keys";
-import { codeSignin, configKeys, deviceSignin, keepersOf, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
+import { codeSignin, configKeys, deviceSignin, forgetSignin, keepersOf, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
 import { channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
@@ -2180,7 +2180,7 @@ export async function startDaemon(deps: DaemonDeps) {
         ...(linkSignin ? { claudeSignins: linkSignin.flow } : {}),
         // Whose each sign-in is, from the first source that holds one of that name.
         signins: (key) => signinInfo(sources, key),
-        forgetSignin: async (key) => { for (const { live } of sources) await live.forget?.(key); }, // each after any renewal of it
+        forgetSignin: (key) => forgetSignin(sources, key),
         credentialTimes,
         generatedTokens,
         secretValues: () => savedSecrets(),
