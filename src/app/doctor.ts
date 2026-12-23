@@ -15,6 +15,7 @@ import { pausedWords } from "../core/resource-state";
 import type { StatusReport } from "./daemon";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine } from "./deletions";
 import { unreadableAgentsLine } from "./agent-records";
+import { unreadableApprovalsLine } from "./approval-routes";
 import { troubleLine } from "./provider-health";
 import { IMAGE_REGISTRY } from "./agent-images";
 import { agentImage } from "./pet-plane";
@@ -204,7 +205,7 @@ export function microsandboxStorage(env: Record<string, string | undefined> = pr
  * a deletion not carried out yet or skipped, and records of what to delete it cannot read. Warnings: the owner decides.
  * Failures: microsandbox's storage moved, and data the database's migration left as it was.
  */
-export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords" | "storageMoved" | "homeLeftovers" | "unresolvedHomes" | "dataProblems" | "unreadableAgents">): Finding[] {
+export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords" | "storageMoved" | "homeLeftovers" | "unresolvedHomes" | "dataProblems" | "unreadableAgents" | "approvals">): Finding[] {
   const records = status.deletionRecords;
   return [
     // microsandbox's storage moved since the daemon started: no VM is made or changed until it is restarted.
@@ -218,6 +219,8 @@ export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords"
     ...(records && !records.broken && records.entries ? [{ ok: true, warning: true as const, text: `${records.entries} record(s) of what to delete cannot be read: kept as they are; nothing is deleted for them` }] : []),
     // Sideworkers' and scout runs' records from before the agents' records that could not move (core's first migration).
     ...(status.unreadableAgents ? [{ ok: true, warning: true as const, text: unreadableAgentsLine(status.unreadableAgents) }] : []),
+    // Approval records that cannot be read: never carried out.
+    ...(status.approvals?.unreadable ? [{ ok: true, warning: true as const, text: unreadableApprovalsLine(status.approvals.unreadable) }] : []),
   ];
 }
 

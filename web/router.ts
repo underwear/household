@@ -12,7 +12,7 @@ export type ScoutTab = (typeof SCOUT_TABS)[number];
 
 
 /** The screens so far: the workspaces, Household settings (keys, …), a page of one workspace, or a path that stands for another. */
-export type Route = { page: "workspaces" } | { page: "settings" } | { page: "backup" } | { page: "setup" } | { page: "workspace"; name: string; tab: WorkspaceTab; /** The bot whose web chat is open (the Chat tab only). */ bot?: string } | { page: "bot"; workspace: string; bot: string; tab: BotTab } | { page: "scout"; workspace: string; scout: string; tab: ScoutTab } | { page: "capability"; workspace: string; capability: string } | { page: "scout-draft"; workspace: string; draft: string } | { page: "redirect"; to: string } | { page: "missing" };
+export type Route = { page: "workspaces" } | { page: "settings" } | { page: "backup" } | { page: "approvals" } | { page: "setup" } | { page: "workspace"; name: string; tab: WorkspaceTab; /** The bot whose web chat is open (the Chat tab only). */ bot?: string } | { page: "bot"; workspace: string; bot: string; tab: BotTab } | { page: "scout"; workspace: string; scout: string; tab: ScoutTab } | { page: "capability"; workspace: string; capability: string } | { page: "scout-draft"; workspace: string; draft: string } | { page: "redirect"; to: string } | { page: "missing" };
 
 /**
  * The pages by path pattern, first match wins; `:name` is one path segment (URI-decoded). A new screen is a line
@@ -23,6 +23,7 @@ const ROUTES: RouteEntry[] = [
   ["/", () => ({ page: "workspaces" })],
   ["/settings", () => ({ page: "settings" })],
   ["/backup", () => ({ page: "backup" })],
+  ["/approvals", () => ({ page: "approvals" })],
   ["/setup", () => ({ page: "setup" })],
   ["/logs", () => ({ page: "redirect", to: "/" })],
   ["/keys", () => ({ page: "redirect", to: "/settings" })],
@@ -95,6 +96,9 @@ export function isCurrent(target: string, path: string): boolean {
   if (target === "/") return path === "/";
   return path === target || path.startsWith(`${target.replace(/\/$/, "")}/`);
 }
+
+/** The admin's Approvals, of one workspace when one is named (`?workspace=`). */
+export const approvalsPath = (workspace?: string) => `/approvals${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`;
 
 /** A page of a workspace: its overview unless another is named. */
 export const workspacePath = (name: string, tab: WorkspaceTab = "overview") => `/workspaces/${encodeURIComponent(name)}${tab === "overview" ? "" : `/${tab}`}`;

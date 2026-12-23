@@ -1,0 +1,48 @@
+# Approvals
+
+When a connection's access is **Ask me first**, every change a bot wants to make in that account waits for you:
+an email it would send, a file it would upload, an event it would create. You decide each one on a card in your chat
+with the bot, or on the **Approvals** page of the web admin. Whichever you use first counts.
+
+## Where you decide
+
+- **In the chat.** The bot's card shows exactly what it would do, and has two buttons: **Send** or **Don't send** for
+  a message, **Approve change** or **Don't change** for anything else.
+- **In the web admin, under Approvals.** Every change waiting for you, across your workspaces, with the soonest to
+  expire first. It shows exactly what the card shows, and works whatever your messengers do: nothing on it goes through
+  a chat. It is the fallback when you can't answer in the chat, for example when the bot is in no channel with you,
+  or the messenger is down. A change that couldn't be put to you in a chat waits there until it expires. (An email sent
+  through an Email connection is the exception for now: it needs the bot to be in a channel with you.)
+- **From the terminal.** `house approvals` lists what waits; `house approvals show <id>` prints one in full, with
+  its fingerprint; `house approvals approve <id> --fingerprint <fingerprint>` approves it, and
+  `house approvals deny <id>` denies it.
+
+## What you approve is what is done
+
+- **You decide on what you see.** Each change has a fingerprint of everything it would do and everything it shows
+  you. A decision carries the fingerprint of what you saw. If anything changed since, the decision is refused, and
+  you look again. That's why the terminal asks for the fingerprint.
+- **Everything is checked again before it runs.** The bot must still have access to the connection, the connection's
+  access must still allow changes, and the workspace must be running. If any of that changed, nothing is done, and
+  you're told why. If the connector isn't working at that moment, your decision is refused and the change keeps
+  waiting until it works again.
+- **A change runs once.** If Household can't tell whether it happened (the connection dropped while it was being
+  made), it's marked **May have happened**, and it is never tried again: check the account first. The bot has to ask
+  again, as a new change, for it to be retried.
+
+## How long it waits
+
+- **Ten minutes.** A change nobody decides on in that time expires, and nothing is done.
+- **A restart.** A change waiting when Household restarts is cancelled, and its card in the chat says so. Nothing was
+  done.
+- **The bot withdraws it, loses access, or is deleted,** or its workspace is paused: what waits is cancelled.
+
+## How much may wait
+
+So that one bot can't crowd out the others, each bot can have at most 5 changes waiting or under way at once, and each
+workspace at most 20, holding at most 64 MiB of files between them. Past that, the bot is told to wait.
+
+## History
+
+The Approvals page keeps the last week of ended changes, including those made without asking under **Full access**:
+how each ended, and who decided. Household keeps a change's record for 30 days.

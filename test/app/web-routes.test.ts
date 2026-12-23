@@ -42,6 +42,8 @@ import { tempDir, waitFor } from "../helpers";
 import { describeCredential, keyCredentialKind } from "../../src/app/credentials";
 import type { HomeVolume } from "../../src/core/names";
 import { setWorkers } from "../agent-records-helpers";
+import { ApprovalService } from "../../src/app/approvals";
+import { approvalRoutes, type ApprovalsView } from "../../src/app/approval-routes";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const ASSETS: WebAssets = new Map([
@@ -1853,4 +1855,27 @@ test("editing a channel of a kind that is no plain name is refused without showi
   const { error } = (await refused.json()) as { error: string };
   expect(error).toStartWith("unknown channel kind '(a kind that is not a plain name)' (known:");
   expect(error).not.toContain("matrix room");
+});
+
+test("the Approvals over the web: signed in only, a decision from this origin only, a refusal a 409 with why; the CLI's control socket decides as the CLI", async () => {
+  const records = new SqliteStore(":memory:");
+  const service = new ApprovalService({ store: records.approvals });
+  const router = approvalRoutes({ store: records.approvals, service, preview: () => undefined, label: () => "Email", title: (_h, agent) => agent, setAside: () => 0 });
+  const surfaces: string[] = [];
+  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({
+    approvalRoutes: (request, surface) => { surfaces.push(surface); return router(request, surface); },
+  }));
+  const at = Date.now();
+  service.create({ id: "appr-web-1", provider: "connector:mail", operation: "messages.send", operationVersion: 1, house: "work", agent: "sibling", accountId: "", account: "me", policy: "approval", durable: false, keyNamespace: "writes", idempotencyKey: "k", requestHash: "h", params: {}, fingerprint: "", state: "preparing", cards: [], run: records.approvals.run, createdAt: at, updatedAt: at, expiresAt: at + 600_000, data: {} }, { authorize: () => {}, execute: async () => ({}) });
+  service.ask("appr-web-1");
+  expect((await call("GET", "/api/approvals")).status).toBe(401);
+  expect((await call("POST", "/api/approvals/appr-web-1/decision", { decision: "approve", fingerprint: "" })).status).toBe(401);
+  await signIn();
+  expect(((await (await call("GET", "/api/approvals")).json()) as ApprovalsView).approvals.map(({ id }) => id)).toEqual(["appr-web-1"]);
+  expect((await call("POST", "/api/approvals/appr-web-1/decision", { decision: "approve", fingerprint: "" }, { origin: "http://evil.example" })).status).toBe(403);
+  const refused = await call("POST", "/api/approvals/appr-web-1/decision", { decision: "approve", fingerprint: "f".repeat(64) });
+  expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([409, "It changed since you saw it: look at it again"]);
+  expect((await call("POST", "/api/approvals/appr-web-1/decision", { decision: "deny", fingerprint: "" })).status).toBe(200);
+  expect(records.approvals.get("appr-web-1")).toMatchObject({ state: "denied", decidedBy: { via: "admin" } });
+  expect(surfaces.every((each) => each === "admin")).toBe(true);
 });

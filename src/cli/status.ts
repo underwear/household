@@ -3,6 +3,7 @@ import type { HeldWorkspace, PlacementProblem } from "../app/daemon";
 import { pausedWords } from "../core/resource-state";
 import { troubleLine, type ProviderTrouble } from "../app/provider-health";
 import { signedOutLine, type SignedOutKey } from "../app/agents";
+import { unreadableApprovalsLine } from "../app/approval-routes";
 
 /** The roles of the subject kinds a daemon reported before agent subjects: a scout run's, a sign-in VM's. */
 const LEGACY_ROLES: Readonly<Record<string, string>> = { scout: "scout", household: "utility" };
@@ -73,6 +74,15 @@ export function degradedLines(report: { degraded?: ProviderTrouble[] }): string[
 /** What `house status` says of the sign-in keys its bots run on with no token (`StatusReport.signedOut`). */
 export function signedOutLines(report: { signedOut?: SignedOutKey[] }): string[] {
   return (report.signedOut ?? []).map(signedOutLine);
+}
+
+/** What `house status` says of approvals: how many wait for the owner, and records that cannot be read. */
+export function approvalLines(report: { approvals?: { waiting: number; unreadable: number } }): string[] {
+  const { waiting = 0, unreadable = 0 } = report.approvals ?? {};
+  return [
+    ...(waiting ? [`approvals: ${waiting} waiting for your decision (house approvals, or Approvals in the admin)`] : []),
+    ...(unreadable ? [`approvals: ${unreadableApprovalsLine(unreadable)} (house doctor)`] : []),
+  ];
 }
 
 /** What `house status` says of the data the database's migration left as it was (`StatusReport.dataProblems`). */

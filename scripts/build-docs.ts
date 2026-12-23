@@ -26,6 +26,7 @@ const groups: { title: string; pages: { slug: string; source: string; title: str
   ] },
   { title: "What bots can reach", pages: [
     { slug: "connectors", source: "docs/connectors.md", title: "Connectors", heading: "Connectors", description: "Let bots use your accounts (mail, documents, calendars, chats, tasks) with the access you choose for each account and each bot." },
+    { slug: "approvals", source: "docs/approvals.md", title: "Approvals", heading: "Approvals", description: "Decide what bots may change in your accounts: on a card in the chat, or on the Approvals page of the web admin, on exactly what you see." },
     { slug: "network", source: "docs/network.md", title: "Network and secrets", heading: "Network and secrets", description: "Which hosts bots may reach, temporary access when they ask, and secrets they use without ever seeing them." },
     { slug: "volumes", source: "docs/volumes.md", title: "Shared folders", heading: "Shared folders", description: "Share folders of your computer with bots, read-only or writable, per bot." },
     { slug: "previews", source: "docs/previews.md", title: "Previews", heading: "Previews", description: "A bot shows you a web app it runs by a link: you approve each one, and choose who can open it." },

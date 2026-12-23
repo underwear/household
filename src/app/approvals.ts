@@ -60,6 +60,10 @@ interface Live {
   expiredLocked?: boolean;
   cancelExpiry?: () => void;
   ended: PromiseWithResolvers<ApprovalEnd>;
+  /** Its workspace: what its bytes count against. */
+  house: string;
+  /** What it holds in memory (an upload's bytes, before its provider runs it by name): counted by the caps. */
+  bytes: number;
   result?: unknown;
   error?: unknown;
   release(): void;
@@ -73,8 +77,15 @@ export interface ApprovalServiceOptions {
   /** Redacted already: what states a record moved through, never what it carries. */
   log?: (line: string) => void;
   /** The blobs' store, for the daily sweep (none: nothing to sweep). */
-  blobs?: () => { sweep(open: readonly string[]): string[] } | undefined;
+  blobs?: () => { sweep(open: readonly string[]): string[]; bytes?(of?: readonly string[]): number } | undefined;
 }
+
+/**
+ * How much may wait at once (p2-design.md §3): changes open (being prepared, waiting, under way) per bot and per
+ * workspace, and the bytes they hold (in memory, or as blobs) per workspace and in all. Past one, a new one is refused:
+ * one bot can never crowd out another's, nor one workspace the rest.
+ */
+export const APPROVAL_CAPS = { perBot: 5, perWorkspace: 20, workspaceBytes: 64 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 } as const;
 
 /** How long after its record's expiry an old card is still tried (its channel back by then): a day. */
 export const CARD_GRACE_MS = 24 * 60 * 60_000;
@@ -116,11 +127,14 @@ export class ApprovalService {
    */
   create(record: StoredApproval, executor: InRunExecutor, signals: readonly AbortSignal[] = []): void {
     if (this.stopped) throw new HouseholdError("Approvals are stopped: Household is stopping");
+    const open = this.store.list({ house: record.house }).filter((each) => OPEN_STATES.includes(each.state));
+    if (open.filter((each) => each.agent === record.agent).length >= APPROVAL_CAPS.perBot) throw new HouseholdError(`You have ${APPROVAL_CAPS.perBot} changes waiting for approval or under way already: wait for them to end, or cancel one, before asking for another. Nothing was done.`);
+    if (open.length >= APPROVAL_CAPS.perWorkspace) throw new HouseholdError(`Your workspace has ${APPROVAL_CAPS.perWorkspace} changes waiting for approval or under way already: wait for them to end before asking for another. Nothing was done.`);
     this.store.insert(record);
     const controller = new AbortController(), asking = new AbortController();
     const withdraw = () => controller.abort();
     const live: Live = {
-      executor, controller, asking, ended: Promise.withResolvers<ApprovalEnd>(),
+      executor, controller, asking, ended: Promise.withResolvers<ApprovalEnd>(), house: record.house, bytes: 0,
       release: () => { for (const signal of signals) signal.removeEventListener("abort", withdraw); },
     };
     this.live.set(record.id, live);
@@ -134,6 +148,23 @@ export class ApprovalService {
   }
 
   get(id: string): StoredApproval | undefined { return this.store.get(id); }
+
+  /**
+   * What its record of this run holds in memory (an upload's bytes), counted against the caps with every other open
+   * record's of its workspace and of all, in memory or as blobs: refused (a `HouseholdError`, nothing kept) past one.
+   */
+  hold(id: string, bytes: number): void {
+    const live = this.live.get(id);
+    if (!live) return;
+    const inMemory = (house?: string) => [...this.live.entries()].filter(([other, each]) => other !== id && (house === undefined || each.house === house)).reduce((total, [, each]) => total + each.bytes, 0);
+    const blobs = this.options.blobs?.();
+    const open = this.store.openIds();
+    const stored = (house?: string) => blobs?.bytes?.(house === undefined ? open : open.filter((each) => this.store.get(each)?.house === house)) ?? 0;
+    const mb = (n: number) => `${Math.round(n / 1024 / 1024)} MiB`;
+    if (inMemory(live.house) + stored(live.house) + bytes > APPROVAL_CAPS.workspaceBytes) throw new HouseholdError(`Your workspace's changes waiting for approval hold ${mb(APPROVAL_CAPS.workspaceBytes)} of files already: wait for some to end before sending more. Nothing was done.`);
+    if (inMemory() + stored() + bytes > APPROVAL_CAPS.totalBytes) throw new HouseholdError(`Changes waiting for approval hold ${mb(APPROVAL_CAPS.totalBytes)} of files in all already: wait for some to end before sending more. Nothing was done.`);
+    live.bytes = bytes;
+  }
 
   /** What its record of this run is withdrawn with (aborted when it is). */
   signal(id: string): AbortSignal {
@@ -255,6 +286,13 @@ export class ApprovalService {
     const live = this.live.get(id);
     if (live?.lockedAt !== undefined) return false;
     return this.end(id, ["preparing", "pending"], "cancelled", detail, undefined, error) !== undefined;
+  }
+
+  /** Expired now if its time is over and nobody is deciding it (a card that closed unanswered at its end, say). */
+  expireIfDue(id: string): void {
+    const live = this.live.get(id);
+    const record = this.store.get(id);
+    if (live?.lockedAt === undefined && record?.state === "pending" && this.now() >= record.expiresAt) this.expire(id);
   }
 
   /** Withdraws it as its call ending would: cancelled now, or by its decision's own check when it is being decided. */

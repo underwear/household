@@ -29,7 +29,7 @@ import { resolvePaths, type Paths } from "../infra/paths";
 import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalLines, removeChannelLine, runMore } from "./commands";
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
-import { channelLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
+import { approvalLines, channelLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { configKeys, deviceSignin, forgetSignin, startCredentialSources, type StartedSource } from "../app/credential-sources";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
@@ -44,6 +44,7 @@ import { holdInstanceLock } from "../infra/instance-lock";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
 import { CONNECTOR_USAGE, runConnectors } from "./connectors";
+import { APPROVALS_USAGE, runApprovals } from "./approvals";
 import { INBOX_USAGE, runInboxes } from "./inboxes";
 import { formatHosts } from "../core/secrets";
 import { credentialWords } from "../core/credentials";
@@ -132,6 +133,7 @@ ${PARKED_USAGE}
 ${MORE_USAGE}
 ${ENDPOINT_USAGE}
 ${CONNECTOR_USAGE}
+${APPROVALS_USAGE}
 ${INBOX_USAGE}
 ${VOLUME_USAGE}
 ${FEATURES_USAGE}
@@ -355,6 +357,7 @@ async function status(paths: Paths): Promise<void> {
   for (const operation of report.operations ?? []) console.log(`waiting: ${operation.house && operation.pet ? `${operation.house}/${operation.pet}: ` : ""}${operation.phase} (${Math.floor(operation.elapsedMs / 1000)}s)`);
   for (const line of storageLines(report)) console.log(line);
   for (const line of dataLines(report)) console.log(line);
+  for (const line of approvalLines(report)) console.log(line);
   for (const line of degradedLines(report)) console.log(line);
   for (const line of signedOutLines(report)) console.log(line);
   if (report.petStatusUnavailable) console.log("bot statuses: unavailable; could not read runtime status");
@@ -590,6 +593,7 @@ async function main(argv: string[]): Promise<void> {
   if (command === "volume" && await runVolumes(paths, config, () => notifyDaemon(paths), args, values)) return;
   if (await runEndpoints(paths, command, args, values)) return;
   if (await runConnectors(paths, command, args, values)) return;
+  if (await runApprovals(paths, command, args, values)) return;
   if (await runInboxes(paths, command, args)) return;
   if (await runScouts(paths, command, args, values)) return;
   if (await runMigrate(paths, command, args, values)) return;

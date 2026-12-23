@@ -3,6 +3,7 @@ import { ScoutDraftPage } from "./components/scout-drafts";
 import { CapabilityPage } from "./components/capabilities";
 import { TimezoneSettings } from "./components/timezone-settings";
 import { BackupPage } from "./components/backup";
+import { ApprovalsPage, useApprovalsWaiting } from "./components/approvals";
 import { useCallback, useEffect, useState } from "react";
 import { api, SignedOut, whenSignedOut, type WorkspaceView, type KeyView, type MeView } from "./api";
 import { useDialog } from "./components/dialog";
@@ -38,6 +39,7 @@ export function App() {
   const [theme, setTheme] = useState(savedTheme);
   const [creating, setCreating] = useState(false);
   const dialog = useDialog();
+  const approvalsWaiting = useApprovalsWaiting(me !== null && me !== undefined);
 
   const refresh = useCallback(async () => {
     try {
@@ -116,8 +118,10 @@ export function App() {
         }}
         onSignOut={signOut}
         onNewWorkspace={() => setCreating(true)}
+        approvalsWaiting={approvalsWaiting}
       >
         {route.page === "workspaces" && <WorkspacesPage houses={houses} platforms={me.platforms} onNewWorkspace={() => setCreating(true)} />}
+        {route.page === "approvals" && <ApprovalsPage key={location.search} houses={houses} workspace={new URLSearchParams(location.search).get("workspace") ?? undefined} notify={notify} />}
         {route.page === "setup" && (
           <SetupPage key={path + location.search} houses={houses} keys={keys} agents={me.agents} host={me.host} refresh={refresh} />
         )}

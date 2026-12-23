@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import type { ApprovalPreview } from "../core/approvals";
 import {
   APPROVAL_STATES, OPEN_STATES, TERMINAL_STATES, move, restartFate,
   type ApprovalBlobInfo, type ApprovalDecider, type ApprovalKeyNamespace, type ApprovalRecord, type ApprovalState, type RestartContext, type RestartReason, type StoredCard,
@@ -307,6 +308,22 @@ export function basisBlobs(record: Pick<ApprovalRecord, "basis">): ApprovalBlobI
     const parsed = z.object({ blobs: z.array(z.object({ name: z.string().optional(), type: z.string(), size: z.number(), sha256: z.string() })) }).safeParse(JSON.parse(record.basis));
     return parsed.success ? parsed.data.blobs.map(({ name, type, size, sha256 }) => ({ ...(name !== undefined ? { name } : {}), type, size, sha256 })) : [];
   } catch { return []; }
+}
+
+const factSchema = z.strictObject({ label: z.string(), value: z.string(), quote: z.boolean().optional() });
+/** What a basis says the owner is shown (`ApprovalPreview`), checked as it is read back. */
+const previewSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("message"), what: z.string(), to: z.string(), address: z.string().optional(), text: z.string(), from: z.string().optional(), facts: z.array(factSchema).optional(), shown: z.array(z.string()) }),
+  z.strictObject({ kind: z.literal("change"), where: z.string(), action: z.string(), facts: z.array(factSchema).optional(), shown: z.array(z.string()) }),
+]);
+
+/** What the owner is shown of a record, as its basis has it (the fingerprinted text); none without one, or a bad one. */
+export function basisPreview(record: Pick<ApprovalRecord, "basis">): ApprovalPreview | undefined {
+  if (record.basis === undefined) return undefined;
+  try {
+    const parsed = z.object({ preview: previewSchema }).safeParse(JSON.parse(record.basis));
+    return parsed.success ? parsed.data.preview : undefined;
+  } catch { return undefined; }
 }
 
 /** The lineage file: in the state dir, never in a backup (which carries only the database's snapshot). */
