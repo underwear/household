@@ -10,7 +10,7 @@ import { say } from "./print";
 /*
  * The admin's Approvals from the CLI: what bots asked to do outside, across workspaces, and the owner's decision on it,
  * through the daemon's own routes (`/api/approvals…`, over the control socket). Approving takes the fingerprint
- * `show` prints (its 16 characters exactly) or the whole one the admin and the API show (64): the decision is taken
+ * `show` prints (its 16 characters exactly) or the whole one the API returns (64): the decision is taken
  * on exactly what was shown. A denial takes none, and is checked on one given the same way.
  */
 
@@ -19,7 +19,7 @@ export const APPROVALS_USAGE = `  house approvals [--workspace <workspace>] [--a
                                  one's); --all adds the last week's ended ones
   house approvals show <id>      one in full: what it would do, as its card shows it, and its fingerprint
   house approvals approve <id> --fingerprint <fingerprint>
-                                 approve it: the fingerprint \`show\` printed, or the full one the admin shows (it is
+                                 approve it: the fingerprint \`show\` printed, or the full one the API returns (it is
                                  refused if what it would do changed)
   house approvals deny <id> [--fingerprint <fingerprint>]
                                  deny it: nothing is done`;
@@ -137,7 +137,7 @@ export async function runApprovals(paths: Paths, command: string | undefined, ar
     const view = await find(paths, id);
     if (given) {
       // The 16 characters shown, or the whole one, exactly: a shorter prefix would decide what was never compared in full.
-      if (given.length !== 16 && given.length !== 64) throw new UsageError(`the fingerprint is the 16 characters house approvals show ${shortId(view.id)} printed, or the full 64 the admin shows`);
+      if (given.length !== 16 && given.length !== 64) throw new UsageError(`the fingerprint is the 16 characters house approvals show ${shortId(view.id)} printed, or the full 64 the API returns`);
       if (given.length === 16 ? !view.fingerprint.startsWith(given) : view.fingerprint !== given) throw new HouseholdError(`it changed since you saw it (its fingerprint is not ${oneLine(given)}): look at it again with house approvals show ${shortId(view.id)}`);
     }
     const answer = await api<DecisionView>(paths, "POST", `/api/approvals/${enc(view.id)}/decision`, { decision: verb, fingerprint: view.fingerprint });

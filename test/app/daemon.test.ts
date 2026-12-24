@@ -248,9 +248,9 @@ test("house approvals over the control socket: listed with its workspace and bot
     expect(said).toContain(`Send: house approvals approve a1b2c3d4 --fingerprint ${fingerprint.slice(0, 16)}`);
     await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], {})).rejects.toThrow("approving takes the fingerprint of what you were shown");
     await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: "0123456789abcdef" })).rejects.toThrow("it changed since you saw it");
-    // The 16 characters shown, or the whole 64 the admin shows, exactly: fewer (a prefix of it) or more are not what was shown.
+    // The 16 characters shown, or the whole 64 the API returns, exactly: fewer (a prefix of it) or more are not what was shown.
     for (const given of [fingerprint.slice(0, 8), fingerprint.slice(0, 15), fingerprint.slice(0, 17), fingerprint.slice(0, 63), `${fingerprint}0`]) {
-      for (const verb of ["approve", "deny"]) await expect(runApprovals(paths, "approvals", [verb, "a1b2c3d4"], { fingerprint: given })).rejects.toThrow("the 16 characters house approvals show a1b2c3d4 printed, or the full 64 the admin shows");
+      for (const verb of ["approve", "deny"]) await expect(runApprovals(paths, "approvals", [verb, "a1b2c3d4"], { fingerprint: given })).rejects.toThrow("the 16 characters house approvals show a1b2c3d4 printed, or the full 64 the API returns");
     }
     // A whole fingerprint is compared whole: one that differs past the 16 shown is not it.
     for (const verb of ["approve", "deny"]) await expect(runApprovals(paths, "approvals", [verb, "a1b2c3d4"], { fingerprint: `${fingerprint.slice(0, 63)}${fingerprint.endsWith("0") ? "1" : "0"}` })).rejects.toThrow("it changed since you saw it");

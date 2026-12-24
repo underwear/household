@@ -14,7 +14,7 @@ with the bot, or on the **Approvals** page of the web admin. Whichever you use f
   or the messenger is down. A change or an email that couldn't be put to you in a chat waits there until it expires.
 - **From the terminal.** `house approvals` lists what waits; `house approvals show <id>` prints one in full, with
   its fingerprint; `house approvals approve <id> --fingerprint <fingerprint>` approves it (the short fingerprint `show`
-  prints, or the full one the web admin shows), and `house approvals deny <id>` denies it.
+  prints, or the full one the API returns), and `house approvals deny <id>` denies it.
 
 A change decided in the web admin or from the CLI closes its chat card, which then says how it ended and where it was
 decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old buttons afterwards tells you the same.
