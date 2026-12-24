@@ -9,7 +9,7 @@ import type { SenderRef } from "../../src/core/channel";
 import { runCommand } from "../../src/infra/process";
 import { tempDir, waitFor } from "../helpers";
 import { FIXTURE } from "./household-fixture";
-import { A, B, bundledBut, CORE_A, GUEST, OWNER, QUEUED_THROUGH_ENDPOINT, S, VM_A, VM_B, VM_S, configSnapshot, localPlugin, exported, baseline, endpointProblem, gateFixture, given, snapshot, spiedPlugins, unchanged, unspy, type Gate, type Source, type Spied } from "./plugins-gate-fixture";
+import { A, B, CORE_A, GUEST, OWNER, QUEUED_THROUGH_ENDPOINT, S, VM_A, VM_B, VM_S, configSnapshot, localPlugin, exported, baseline, endpointProblem, gateFixture, given, snapshot, spiedPlugins, unchanged, unspy, type Gate, type Source, type Spied } from "./plugins-gate-fixture";
 
 /*
  * The step-3 gate's scenarios (p3-design.md §10) for the pilots on and off in a running Household, on the gate's seed
@@ -72,7 +72,8 @@ export function gateRows(source: Source): void {
             expect(given(g, vm, `hello ${pet}, ${variant}`)).not.toContain("household-memory");
             expect((await g.webEntries(pet)).map((entry) => (entry as { body?: { text?: string } }).body?.text)).toContain(`${pet} here`);
           }
-          void S; void VM_S;
+          // Nor for S, which A writes to.
+          expect(await toWorker(g, `to the worker, ${variant}`)).not.toContain("household-memory");
         } finally {
           await running.stop();
         }
