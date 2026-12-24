@@ -18,14 +18,20 @@ export function describeError(error: unknown): string {
  * message is written for the owner; any other's could quote what it failed on.
  */
 export function withheldDetails(error: unknown, why: unknown): string {
-  let kind = "an error";
+  return `[${errorKind(error) ?? "an error"}; details withheld: ${why instanceof HouseholdError ? why.message : "they could not be redacted"}]`;
+}
+
+/**
+ * An error's kind as a log may name it without redacting it: its class's name when that is an error class's usual
+ * name (no digits, so no token can pass for one), else nothing. Never throws.
+ */
+export function errorKind(error: unknown): string | undefined {
   try {
-    // Read once (a getter may answer differently each time), and only an error class's usual name: no digits, so no
-    // token can pass for one.
+    // Read once: a getter may answer differently each time.
     const name: unknown = error instanceof Error ? error.name : undefined;
-    if (typeof name === "string" && /^(?:[A-Z][A-Za-z]{0,30})?Error$/.test(name)) kind = name;
-  } catch { /* a name that cannot be read: just "an error" */ }
-  return `[${kind}; details withheld: ${why instanceof HouseholdError ? why.message : "they could not be redacted"}]`;
+    if (typeof name === "string" && /^(?:[A-Z][A-Za-z]{0,30})?Error$/.test(name)) return name;
+  } catch { /* a name that cannot be read: no kind */ }
+  return undefined;
 }
 
 /** Where an owner-facing failure is logged, and every stored credential to mask in it first. */

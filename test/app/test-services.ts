@@ -16,7 +16,7 @@ export function testServices(paths: Paths, runtime: FakeRuntime, readyTimeoutMs 
   const network = () => new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, guestHost: "127.0.0.1", proxyPort: 0, relayPort: 0, gate: revocations });
   const transport = { host: "127.0.0.1", proxyPort: 3128, relayPort: 8080, tokenFor: (pet: { house: string; pet: string }) => tokens.tokenFor(pet) };
   return {
-    runtime, network, revocations, pets: new PetPlane(runtime, "/ca.crt", "test", readyTimeoutMs, transport),
+    runtime, network, revocations, petTokens: () => tokens.values(), pets: new PetPlane(runtime, "/ca.crt", "test", readyTimeoutMs, transport),
     get tokens() { return tokens; },
     /** Reads the registry's file again, as a new daemon process does (the next `network()` and VM launches use it). */
     reopenTokens: () => { tokens = new PetTokenRegistry(file); },

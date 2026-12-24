@@ -1028,3 +1028,19 @@ test('a run waiting for its owner is recorded so: the budget and workspace_resou
  expect(shown()).toEqual(['running','running']);
  await scouts.stop();
 });
+
+test('every run\'s secret values reach the owner\'s log, a capability test\'s too, and are told as the runs forget them',async()=>{
+  const retired:string[]=[];
+  const {scouts}=fixture(true,{prepare:async(r,_values,inVm)=>{inVm?.([`vm-value-of-a-${r.probe?'probe':'run'}`]);return {definition:r.scout,parent:r.parent,homePath:'/tmp/test',instructions:'scout',network:{kind:'allowlist',allow:[]}};},secretsRetired:values=>{retired.push(...values);}});
+  const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test',secrets:{token:'run-only-value'}});await settle();
+  const probe=await scouts.launchProbe('work',{name:'test',description:'',install:'',network:{any:true,allow:[]},keys:[]});
+  // A capability test is no run its workspace lists, and its values are in all the same.
+  expect(scouts.list('work').map(r=>r.id)).toEqual([id]);
+  expect(scouts.allSecretValues().sort()).toEqual(['run-only-value','vm-value-of-a-probe','vm-value-of-a-run']);
+  await scouts.end(probe,'cancelled');
+  expect(retired).toEqual(['vm-value-of-a-probe']);
+  expect(scouts.allSecretValues().sort()).toEqual(['run-only-value','vm-value-of-a-run']);
+  await scouts.stop();
+  expect(retired.sort()).toEqual(['run-only-value','vm-value-of-a-probe','vm-value-of-a-run']);
+  expect(scouts.allSecretValues()).toEqual([]);
+});

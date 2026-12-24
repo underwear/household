@@ -23,6 +23,7 @@ import { VERSION } from "./version";
 import { parkedFindings } from "./parked";
 import { backupFindings } from "./backup-guard";
 import { microvmRuntime, standaloneMsbIsolation } from "./runtime-services";
+import { strayErrorsLine } from "./stray-errors";
 import { overlapOf, protectedFolderList } from "../infra/volume-folders";
 import { defaultMicrosandboxPaths, microsandboxPaths, relocatedMicrosandboxPaths, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
 
@@ -181,6 +182,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
         if (at >= 0) findings.splice(at, 1);
       }
       findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...signedOutFindings(status), ...paused);
+      if (status.strayErrors) findings.push({ ok: true, warning: true, text: strayErrorsLine(status.strayErrors) });
     }
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });

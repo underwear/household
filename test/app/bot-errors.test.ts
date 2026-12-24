@@ -44,9 +44,11 @@ test("whatever was thrown, and whatever fails while logging it, a line with the 
   expect(describeError(hostile)).toBe("[an error that cannot be shown as text]");
   failureLog((text) => lines.push(text))({ ...context, ref: "00000001", error: hostile });
   expect(lines).toEqual(["bot work/sibling: the thing failed (ref 00000001): [an error that cannot be shown as text]"]);
-  // Redaction fails: the ref alone.
+  // Redaction fails: the ref, the error's kind and why when a HouseholdError says it, never the error's words.
   failureLog((text) => lines.push(text), () => { throw new Error("config gone"); })({ ...context, ref: "00000002", error: new Error("x") });
-  expect(lines.at(-1)).toBe("bot work/sibling: the thing failed (ref 00000002): [details withheld: they could not be redacted]");
+  expect(lines.at(-1)).toBe("bot work/sibling: the thing failed (ref 00000002): [Error; details withheld: they could not be redacted]");
+  failureLog((text) => lines.push(text), () => { throw new HouseholdError("connector Google's saved data could not be read"); })({ ...context, ref: "00000004", error: new TypeError("sent secret-words-of-the-error") });
+  expect(lines.at(-1)).toBe("bot work/sibling: the thing failed (ref 00000004): [TypeError; details withheld: connector Google's saved data could not be read]");
   // The log itself fails: the fallback (the service's stderr) gets the ref, not silence.
   failureLog(() => { throw new Error("disk full"); }, undefined, (text) => fallback.push(text))({ ...context, ref: "00000003", error: new Error("x") });
   expect(fallback).toEqual(["bot work/sibling: the thing failed (ref 00000003) [the log could not be written]"]);

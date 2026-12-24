@@ -1,7 +1,7 @@
 import { HouseholdError } from "../core/errors";
 import { redactSecrets } from "../core/redact";
 import { errorRef, internalErrorText } from "../infra/mcp-server";
-import { describeError } from "../infra/failures";
+import { describeError, withheldDetails } from "../infra/failures";
 
 /**
  * What a bot may be told when something it asked for fails, wherever it is told (a tool's answer, a notice, a
@@ -28,10 +28,10 @@ export { describeError } from "../infra/failures";
 
 /**
  * The owner's log of failures. Each line names the bot, what failed and the ref, then the error with every secret
- * Household knows for that bot (`secrets`: the config's, and a scout's own for its run), in their encoded forms
+ * Household knows (`secrets`: the daemon's are every one it holds or has seen since its start), in their encoded forms
  * too, and every credential shape taken out. The
  * ref never passes through redaction, so it always matches what the bot was told. When the error cannot be
- * described or redacted, the line has the ref alone; when `log` fails, `fallback` gets that (stderr: the service's
+ * described or redacted, the line has the ref, the error's kind and why (a `HouseholdError`'s words), never its words; when `log` fails, `fallback` gets that (stderr: the service's
  * own log); nothing is swallowed silently.
  */
 export function failureLog(
@@ -43,7 +43,7 @@ export function failureLog(
     const head = `bot ${failure.house}/${failure.pet}: ${failure.what} failed (ref ${failure.ref})`;
     let line: string;
     try { line = `${head}: ${redactSecrets(describeError(failure.error), secrets(failure.house, failure.pet))}`; }
-    catch { line = `${head}: [details withheld: they could not be redacted]`; }
+    catch (why) { line = `${head}: ${withheldDetails(failure.error, why)}`; }
     try { log(line, failure); } catch {
       try { fallback(`${head} [the log could not be written]`); } catch { /* stderr itself is gone: there is nowhere left to say it */ }
     }

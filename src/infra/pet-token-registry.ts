@@ -121,6 +121,9 @@ export class PetTokenRegistry {
     this.save(next); this.pets = next;
   }
 
+  /** Every raw token the registry holds now: what a log must never quote. */
+  values(): string[] { return [...this.pets.values()].map(({ token }) => token); }
+
   /** Publish exactly the wanted identities at once (`stage`, then `commit`). */
   entries(wanted: WantedToken[]): PetTokenIdentity[] {
     const staged = this.stage(wanted);

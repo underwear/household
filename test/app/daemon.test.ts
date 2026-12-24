@@ -30,7 +30,9 @@ import { capabilityDefinitionSchema } from "../../src/infra/config-schema";
 import { callControl, serveControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
+import { CRASH_LOOP_LINE } from "../../src/app/stray-errors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { PetMemory } from "../../src/app/memory";
 import { fakeClock, tempDir, waitFor } from "../helpers";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { holdInstanceLock, instanceLockFile } from "../../src/infra/instance-lock";
@@ -59,7 +61,7 @@ import { runConnectors } from "../../src/cli/connectors";
 import { runChat } from "../../src/cli/chat";
 import type { InboxView } from "../../src/core/house-inboxes";
 import type { ChatAgentsView, ChatPageView } from "../../src/core/chat-view";
-import { setWorkers, storedWorkers } from "../agent-records-helpers";
+import { setWorkers, storedRuns, storedWorkers } from "../agent-records-helpers";
 
 const replyFormatJson = JSON.stringify(telegramPrivate.replyFormat).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
@@ -3043,11 +3045,11 @@ test("a bot serves one house, whatever its token", async () => {
 });
 
 /** `house start` (over a fake VM runtime) as a process; `HANG_BUILD`: its image build waits until cancelled. */
-async function daemonProcess(config = "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\n", hang = false) {
+async function daemonProcess(config = "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\n", hang = false, more: Record<string, string> = {}) {
   const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
   const paths = resolvePaths(dirs);
   writeFileSync(paths.configFile, config);
-  const env: Record<string, string | undefined> = { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, HANG_BUILD: hang ? "1" : undefined };
+  const env: Record<string, string | undefined> = { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, HANG_BUILD: hang ? "1" : undefined, ...more };
   const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env, stdout: "pipe", stderr: "pipe" });
   const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]).then((parts) => parts.join(""));
   return { paths, proc, output };
@@ -3087,6 +3089,51 @@ test("as a process: SIGTERM stops it cleanly (exit 0), also while it starts, and
   expect(await broken.proc.exited).toBe(1);
   expect(await broken.output).toContain("invalid config");
 }, 15_000);
+
+test("as a process: once started, an error nothing handles is logged under a ref, redacted, and the daemon runs on; six uncaught exceptions within a minute stop it through the stop path with exit 1; one while it starts exits as before", async () => {
+  const secret = "correct-horse-battery-staple"; // no credential's shape: only the saved secrets' redaction takes it out
+  const config = `daemon:\n  agentPort: 0\n  webPort: 0\nhouses:\n  work:\n    network: {allow: []}\n    secrets:\n      plain: {value: ${secret}, hosts: [a.example.com], env: PLAIN}\n`;
+  const withPet = "daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: sk-ant-oat01-process}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude}\n";
+  const some = await daemonProcess(config, false, { STRAYS: "some", STRAY_SECRET: secret });
+  const loop = await daemonProcess(config, false, { STRAYS: "loop", STRAY_SECRET: secret });
+  const starting = await daemonProcess(withPet, true, { THROW_AT_START: "1" });
+  const log = (paths: Paths) => (existsSync(paths.eventLog) ? readFileSync(paths.eventLog, "utf8") : "");
+  try {
+    await reaches(some.paths.socket, some.proc, "running");
+    some.proc.kill("SIGUSR2");
+    await waitFor(() => log(some.paths).includes("an exception nothing caught"), 5_000);
+    const report = await status(some.paths.socket);
+    expect([report?.state, report?.strayErrors]).toEqual(["running", 8]);
+    const lines = log(some.paths).split("\n").filter((line) => line.includes("an unexpected error (ref "));
+    // Five rejections a minute one by one, the rest counted; each line with its ref, its kind and its words redacted.
+    expect(lines.filter((line) => line.includes("a promise's rejection nothing handled): Error: rejected with [redacted] (at "))).toHaveLength(5);
+    expect(lines.filter((line) => line.includes("an exception nothing caught): TypeError: thrown with [redacted] (at "))).toHaveLength(1);
+    some.proc.kill("SIGTERM");
+    expect(await some.proc.exited).toBe(0);
+    expect(log(some.paths)).toContain("2 more unexpected error(s) (promise rejections nothing handled) in a minute");
+    expect(log(some.paths)).not.toContain(secret);
+    expect(await some.output).not.toContain(secret);
+
+    await reaches(loop.paths.socket, loop.proc, "running");
+    loop.proc.kill("SIGUSR2");
+    expect(await loop.proc.exited).toBe(1);
+    const said = await loop.output;
+    expect(said).toContain(CRASH_LOOP_LINE);
+    expect(said).toContain("unexpected errors: stopping");
+    expect(said).toContain("stopped");
+    expect(said).not.toContain(secret);
+    expect(existsSync(loop.paths.socket)).toBe(false);
+
+    // While it starts, Bun's own handling stands: it exits, never runs on half started.
+    expect(await starting.proc.exited).toBe(1);
+    expect(await starting.output).toContain("thrown while starting");
+    expect(log(starting.paths)).not.toContain("unexpected error");
+  } finally {
+    some.proc.kill(); // exact PIDs: only these test daemons, if a check above failed
+    loop.proc.kill();
+    starting.proc.kill();
+  }
+}, 20_000);
 
 test("as a process: a second start against a running daemon fails at the state dir's lock, before its database opens: no file, approval, mail send or scout run of the first changes", async () => {
   const first = await daemonProcess();
@@ -3382,6 +3429,78 @@ test("a bot found unable to run is refused at the gateway, the relay, the agent 
     const again = env.services.tokens.tokenFor({ house: "work", pet: "chair" });
     expect(await env.chairAccess(again, relayed(env.paths, "chair"))).toEqual({ relay: "taken", tools: "some", connectors: all });
   } finally { letPublish(); connectors.restore(); await env.daemon.stop(); }
+}, 20_000);
+
+test("the owner's log keeps out every secret seen since the start: a sign-in token after it rotated, a secret after it left the config, the relay token of a bot that went, and those live", async () => {
+  const env = setup();
+  env.runtime.output = () => READY;
+  const agents = new Map(knownAgents()).set("tester", tester("refuse"));
+  // None of a credential's shape: only the daemon's values take them out.
+  const first = "first-token-of-the-sign-in", second = "second-token-of-the-sign-in", removed = "plain-secret-taken-out-of-the-config";
+  let publish: KeeperOptions["onToken"] | undefined;
+  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { publish = onToken; for (const { name } of keys) await onToken(name, first); return { stop() {} }; }]]);
+  await Bun.write(env.paths.configFile, `version: ${CONFIG_VERSION}\n${await Bun.file(env.paths.configFile).text()}`);
+  await env.config.createHouse("work");
+  await env.config.addSecret("work", "plain", { value: removed, hosts: ["a.example.com"], env: "PLAIN" });
+  await env.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await env.config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await env.config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
+  await env.config.addPet("work", "desk", { title: "Desk", key: "claude" });
+  await connect(env.config, "work");
+  const daemon = await startDaemon({ ...env.deps, agents, keepers, memory: (env.deps.records as SqliteStore).memory, petTokens: () => env.services.tokens.values() });
+  const failing = spyOn(PetMemory.prototype, "get");
+  try {
+    await waitFor(() => publish !== undefined && policyOf(env.paths).tokens.some(({ pet }) => pet === "desk"));
+    const desk = env.services.tokens.tokenFor({ house: "work", pet: "desk" });
+    // The sign-in renews: its first token is live no more. The secret and the bot desk leave the config, and a reload
+    // applies that: desk's relay token is gone from the gateway.
+    await publish!("sub", second);
+    await env.config.removeSecret("work", "plain");
+    await env.config.removePet("work", "desk");
+    await callControl(env.paths.socket, "/reload");
+    expect(env.services.tokens.values()).not.toContain(desk);
+    // A token issued since the last publication, and one of a bot placed now.
+    const issued = env.services.tokens.tokenFor({ house: "work", pet: "newcomer" });
+    const relay = env.services.tokens.tokenFor({ house: "work", pet: "sibling" });
+    const quoted = `sent ${first}, ${second}, ${removed}, ${desk}, ${issued} and ${relay}`;
+    const masked = "sent [redacted], [redacted], [redacted], [redacted], [redacted] and [redacted]";
+    // What a stray error's line is redacted with.
+    expect(daemon.redact(quoted)).toBe(masked);
+    // A tool's failure, logged under its ref: the same.
+    failing.mockImplementation(() => { throw new Error(quoted); });
+    const answer = await callMcp(env.paths, "sibling", { method: "tools/call", params: { name: "memory_get", arguments: { key: "notes" } } });
+    expect(answer.result.isError).toBe(true);
+    const line = env.lines.find((each) => each.includes("bot work/sibling: tool memory_get failed (ref "));
+    expect(line).toContain(`: Error: ${masked}`);
+    // The gateway's failure as a reload publishes, in the reload's line and in the control socket's: the same.
+    const gateway = spyOn(planes.get(env.paths.stateDir)!, "reconcile").mockRejectedValue(new Error(quoted));
+    try { await expect(callControl(env.paths.socket, "/reload")).rejects.toThrow("internal error (ref "); } finally { gateway.mockRestore(); }
+    expect(env.lines.find((each) => each.includes("ERROR reload failed: "))).toContain(masked);
+    expect(env.lines.find((each) => each.includes("control /reload failed (ref "))).toContain(masked);
+    for (const leak of [first, second, removed, desk, issued, relay]) expect(env.lines.join("\n")).not.toContain(leak);
+  } finally { failing.mockRestore(); await daemon.stop(); }
+}, 20_000);
+
+test("a scout run's secret value stays out of the owner's log once the run has ended and forgotten it", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.setScoutAgent("work", { agent: "claude-code-tmux", key: "claude" });
+  await config.addScout("work", { name: "breaker", description: "Diagnose incidents", instructions: "", capabilities: [] });
+  const daemon = await startDaemon(deps);
+  const value = "scout-only-value-of-the-run"; // no credential's shape, and in no config
+  const runs = () => storedRuns((deps.records as SqliteStore).agentRecords);
+  try {
+    const spawned = await callMcp(paths, "sibling", { method: "tools/call", params: { name: "scout_spawn", arguments: { scout: "breaker", task: "Look", secrets: { token: value } } } });
+    const { id } = JSON.parse(spawned.result.content[0].text) as { id: string };
+    // Not redacted with before it ends: each line's redaction remembers what is current, and this is about its end.
+    await callMcp(paths, "sibling", { method: "tools/call", params: { name: "scout_cancel", arguments: { id } } });
+    await waitFor(() => runs().some((run) => run.id === id && run.status === "cancelled" && run.cleanupPending === false));
+    expect(daemon.redact(`sent ${value}`)).toBe("sent [redacted]");
+  } finally { await daemon.stop(); }
 }, 20_000);
 
 test("a connector whose update fails holds up no other, lifts no revocation, and keeps no stop from being queued", async () => {

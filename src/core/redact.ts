@@ -164,6 +164,45 @@ export function redactSecrets(text: string, values: Iterable<string> = []): stri
   return secretsRedactor(values)(text);
 }
 
+/** How many secret values a log's memory keeps (`secretMemory`): far more than are ever live at once. */
+export const REMEMBERED_SECRETS = 2_048;
+
+/** The secret values a log has seen (`secretMemory`). */
+export interface SecretMemory {
+  /** Keeps `values` (a value kept again counts as seen last). */
+  remember(values: Iterable<string>): void;
+  /** `current` kept, and with it every value kept so far: what a log line is redacted with. */
+  with(current: Iterable<string>): string[];
+}
+
+/**
+ * The secret values seen since it was made, for a log's redaction: a token that rotated, or a secret taken out of the
+ * config, is still taken out of a line written after it went. Bounded by `limit`: past it, the value seen longest ago is
+ * forgotten first; what is current is passed again at each line (`with`), so it is never the one missing.
+ */
+export function secretMemory(limit = REMEMBERED_SECRETS): SecretMemory {
+  const seen = new Set<string>();
+  const remember = (values: Iterable<string>) => {
+    for (const value of values) {
+      if (typeof value !== "string" || !value) continue;
+      seen.delete(value);
+      seen.add(value);
+    }
+    for (const oldest of seen) {
+      if (seen.size <= limit) break;
+      seen.delete(oldest);
+    }
+  };
+  return {
+    remember,
+    with(current) {
+      const now = [...current];
+      remember(now);
+      return [...new Set([...now, ...seen])];
+    },
+  };
+}
+
 /** `redactSecrets` for many texts against the same values, the values' forms gathered once. */
 export function secretsRedactor(values: Iterable<string> = []): (text: string) => string {
   const redact = valuesRedactor(values);

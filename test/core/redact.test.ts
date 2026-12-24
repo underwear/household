@@ -1,6 +1,6 @@
 import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
-import { chatSecrets, householdSecrets, redactProviderText, redactSecrets, redactValues, sanitizeDescription, valuesRedactor } from "../../src/core/redact";
+import { chatSecrets, householdSecrets, redactProviderText, redactSecrets, redactValues, sanitizeDescription, secretMemory, valuesRedactor } from "../../src/core/redact";
 import type { Household } from "../../src/core/household";
 import type { ChannelKindSpec } from "../../src/core/channels";
 import { credentialName, credentialShaped } from "../../src/core/house-inboxes";
@@ -303,4 +303,17 @@ test("a secret field of a kind core has never heard of is a credential too, wher
   expect(redactSecrets("signed with pager-signing-key-0123456789 in eu-west-somewhere", householdSecrets(household, kinds))).toBe("signed with [redacted] in eu-west-somewhere");
   // A kind this build lacks: its token alone, as before.
   expect(householdSecrets(household, knownChannelKinds())).toEqual(["pager-token-0123456789"]);
+});
+
+test("a log's memory of secrets keeps a value that went, forgets the one seen longest ago past its bound, never what is current", () => {
+  const memory = secretMemory(3);
+  expect(memory.with(["token-one"])).toEqual(["token-one"]);
+  // Rotated: the old one is still taken out.
+  expect(memory.with(["token-two"]).sort()).toEqual(["token-one", "token-two"]);
+  memory.remember(["removed-secret", ""]);
+  // Past the bound the one seen longest ago goes; a value seen again counts as seen last.
+  memory.remember(["token-two"]);
+  expect(memory.with(["token-three"]).sort()).toEqual(["removed-secret", "token-three", "token-two"]);
+  // What is current is always in, whatever the bound.
+  expect(memory.with(["a-1", "a-2", "a-3", "a-4"]).sort()).toEqual(["a-1", "a-2", "a-3", "a-4"]);
 });

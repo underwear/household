@@ -99,6 +99,8 @@ export interface ScoutDeps {
   fileNames?(run: ScoutRun, ids: string[]): Promise<Record<string, string>>;
   /** Why the run's setup (its capabilities' install scripts, its workspace clone) failed, with its log's tail; none when it passed. */
   setupFailure?(run: ScoutRun): Promise<string | undefined>;
+  /** Told a run's secret values as it forgets them (its end, the stop): the owner's log keeps them out of its lines still. */
+  secretsRetired?(values: readonly string[]): void;
   /**
    * A notice in the run's own thread that Household rewrites as the run goes: posted with `text` (no `handle`), then
    * edited. Resolves to its handle, or undefined while the thread is not there yet.
@@ -315,6 +317,8 @@ export class Scouts {
   lapsed(id: string): boolean { return this.admissions.get(id)?.() === false; }
   /** The values of a run's secrets that went into its VM (and its owner-approved ones): for a log's redactor, never for a bot. */
   secretValues(_house:string,id:string): string[] { return [...(this.secrets.get(id)??[])]; }
+  /** The values of every run's secrets the service holds now, probes' and those of a workspace that is gone too: for the owner's log, never for a bot. */
+  allSecretValues(): string[] { return [...this.secrets.values()].flat(); }
   /**
    * `text` with the run's values masked, as they are and URL-encoded or in base64 (`redactValues`), at any length:
    * a secret of one character too (a run's own values; a garbled diagnostic is the price of a value that short).
@@ -965,7 +969,7 @@ export class Scouts {
       await this.deps.launch();
       if(this.deps.discarding?.(r))throw new Error("Its VM is not removed yet");
       await this.deps.remove(r);
-      this.secrets.delete(r.id);this.redactors.delete(r.id);this.tasked.delete(r.id);for(const id of this.uncertain.keys())if(id.startsWith(`${r.id}:`))this.uncertain.delete(id);
+      this.retireSecrets(r.id);this.redactors.delete(r.id);this.tasked.delete(r.id);for(const id of this.uncertain.keys())if(id.startsWith(`${r.id}:`))this.uncertain.delete(id);
       this.update(r,n=>{n.cleanupPending=false;});await notice().catch(()=>{});
       if(initial&&status!=="done"&&!r.probe&&!r.byOwner)this.toParent(r,`Household: scout ${r.id} ${status}.`);
       this.log(`scout ${r.house}/${r.id} ${r.status}`);
@@ -1051,7 +1055,9 @@ export class Scouts {
     }
   }
   start(){this.timer=setInterval(()=>void this.tick().catch(()=>this.log("scout lifecycle check failed")),30_000);}
-  async stop(){clearInterval(this.timer);for(const id of this.cards.keys())this.settle(id);for(const set of this.controls.values())for(const c of set)c.abort();for(const r of this.runs.filter(r=>!terminal(r.status)))await this.end(r,"cancelled").catch(()=>{});this.secrets.clear();this.redactors.clear();}
+  async stop(){clearInterval(this.timer);for(const id of this.cards.keys())this.settle(id);for(const set of this.controls.values())for(const c of set)c.abort();for(const r of this.runs.filter(r=>!terminal(r.status)))await this.end(r,"cancelled").catch(()=>{});for(const id of [...this.secrets.keys()])this.retireSecrets(id);this.redactors.clear();}
+  /** Forgets run `id`'s secret values, told to `secretsRetired` first. */
+  private retireSecrets(id:string){const values=this.secrets.get(id);if(values)try{this.deps.secretsRetired?.(values);}catch{/* the log's memory: never the run's end */}this.secrets.delete(id);}
 }
 function mergeFiles(a:ScoutFile[],b:ScoutFile[]){return [...new Map([...a,...b].map(f=>[f.id,f])).values()];}
 

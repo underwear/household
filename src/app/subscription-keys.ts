@@ -37,6 +37,11 @@ export class SubscriptionKeys {
      * placement follows.
      */
     private readonly changed: (key: string, hasToken: boolean) => void = () => {},
+    /**
+     * Told each token a keeper publishes, as it comes: the owner's log keeps it out of its lines once it has rotated
+     * too (the daemon's `secretMemory`).
+     */
+    private readonly seen: (token: string) => void = () => {},
   ) {}
 
   /**
@@ -57,6 +62,7 @@ export class SubscriptionKeys {
     const managed = [...byHarness.values()].flat();
     const publish = () => writeSecrets(this.directory, Object.fromEntries(managed.map(({ name }) => [keySecret(name), tokens.get(name) ?? ""])));
     const onToken = (name: string, token: string | undefined) => {
+      if (token) { try { this.seen(token); } catch { /* the log's memory: never the publication's failure */ } }
       // A keeper a later commit replaced publishes nothing more: the gateway's files are its successor's.
       if (active && this.live !== tokens) return;
       const had = tokens.has(name);

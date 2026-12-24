@@ -109,6 +109,8 @@ house bot logs <workspace> <bot> --source setup
 
 The admin shows them under **Logs** on a bot's page. A bot that keeps trying a host its network policy does not allow gets one line for the first denial and, some minutes later, one that counts the repeats and how long they went on ("×129 more in 6 min"), not a line each. Requests an [HTTP endpoint](../channels/) refuses are counted the same way, and are no problem unless one address keeps on. Backups: [Back up and move](../backup/).
 
+An error inside Household that nothing else handled does not stop it once it has started: its log says "an unexpected error" with a ref, its kind and its words with every secret taken out, and it runs on; `house status` and `house doctor` count them since the start. Please report one with its log line. If such errors come in a loop (more than five in a minute that would each have crashed it), Household stops cleanly and exits with an error, so that its service starts it afresh; your bots' VMs run on through that. One during the start still stops the start. Something that keeps Household busy without failing (a hang) is not caught this way: if `house status` gets no answer, restart Household.
+
 What a bot or its VM wrote (its logs, its screen, its files, scripts and memory) reaches your terminal with its control characters shown as codes (`\x1b[2K`), so nothing in it can move the cursor, hide or rewrite lines, or set your clipboard. Line breaks and tabs stay as they are. For a file's exact text, `house skills cat --json` and the `--json` of the scout and capability commands give its text as JSON.
 
 ## Troubleshooting

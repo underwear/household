@@ -203,5 +203,5 @@ export function runtimeServices(paths: Paths) {
     host: runtime.host, proxyPort: ports.proxy, relayPort: ports.relay,
     tokenFor: (pet: { house: string; pet: string }) => tokens.tokenFor(pet),
   };
-  return { runtime, freezes, network, revocations, pets: new PetPlane(runtime, tlsFiles(paths.tlsDir).caCert, instanceId(paths.stateDir), 60_000, transport, new HouseSkills(houseSkillsRoot(paths.stateDir)), new PetInstructions(homesRoot(paths))) };
+  return { runtime, freezes, network, revocations, petTokens: () => tokens.values(), pets: new PetPlane(runtime, tlsFiles(paths.tlsDir).caCert, instanceId(paths.stateDir), 60_000, transport, new HouseSkills(houseSkillsRoot(paths.stateDir)), new PetInstructions(homesRoot(paths))) };
 }
