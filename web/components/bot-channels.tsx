@@ -120,7 +120,7 @@ export function BotChannels({ house, pet, platforms, kinds = [], refresh, notify
           const isDefault = inside && others.length > 0 && channel.default === pet.name;
           const label = channelLabel(channel);
           // One of a kind this Household doesn't have is shown as the config has it, read-only.
-          const readOnly = channel.unavailable === "kind";
+          const readOnly = channel.unavailable === "kind" || channel.unavailable === "plugin";
           return (
             <ListRow
               key={channel.id}

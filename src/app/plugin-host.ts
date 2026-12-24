@@ -72,14 +72,35 @@ export class Generation {
 }
 
 /** Why a local plugin whose code changed in this run is not loaded again: Bun keeps the first code by its path. */
+/**
+ * What a described callback is, in the owner's words (`house plugin ls`, status, a request's error), by its path in what
+ * `describe` gave: the path itself goes to the log only, with the ref. Anything else is said as it is named.
+ */
+export function shownCallback(what: string): string {
+  if (!what.startsWith("describe.")) return what;
+  if (/^describe\.messenger\.platforms\[\d+\]\.valid$/.test(what)) return "its check of an owner id";
+  if (/^describe\.messenger\.platforms\[\d+\]\.botOf$/.test(what)) return "its check of whose a bot's credential is";
+  if (/^describe\.messenger\.kinds\[\d+\]\.schema \(a field's check\)$/.test(what)) return "its check of a channel's settings";
+  const field = /^describe\.messenger\.kinds\[\d+\]\.checks\.([^.]+)\.\w+$/.exec(what)?.[1];
+  if (field !== undefined) return /^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(field) ? `its check of a channel's ${field}` : "its check of a channel's field";
+  return "a check it gave";
+}
+
+/** What `describe` gives that answers with a promise, by its path: a field check's `accept` and `identify`. */
+const ASYNC_CHECK = /\.checks\.[^.]+\.(?:accept|identify)$/;
+
 export const RESTART_WORDS = "its code changed since Household loaded it: restart Household to load the new code";
 
 /** A plugin's failure as the owner or a bot is told it: its label and a ref to the log, never a stack or a path. */
 export class PluginFailure extends HouseholdError {
-  constructor(label: string, readonly reason: string) {
+  /** `plugin`: its id, when the failure is its code's (what the crash-loop breaker counts as its death). */
+  constructor(label: string, readonly reason: string, readonly plugin?: string) {
     super(`plugin ${label}: ${reason}`);
   }
 }
+
+/** The plugin whose code `error` is the failure of (a `PluginFailure` naming it), if any. */
+export const pluginOfFailure = (error: unknown): string | undefined => (error instanceof PluginFailure ? error.plugin : undefined);
 
 /** Settings as household.yaml has them, compared across reloads. */
 const settingsKey = (raw: unknown) => JSON.stringify(raw ?? null);
@@ -450,6 +471,10 @@ export class PluginHost {
   /** The newest wrapper of each such object (`guardedChannel`): an older activation's no longer stops it. */
   private readonly latestWrapper = new WeakMap<object, object>();
   private generations = 0;
+  /** The start's config parse is under way: each described callback that runs is in its plugin's parse phase meanwhile. */
+  private parsing = false;
+  /** Registrations during the start keep the plugins' deaths until the start has finished (`holdDeaths`), by id. */
+  private holding?: Set<string>;
   /**
    * Activations whose disable protocol is under way: their log, alone of ctx, still writes, so a plugin may say what it
    * has to say as it lets go (its abort handlers, `deactivate`). Closed once the protocol is over, and at once on a failure.
@@ -488,7 +513,7 @@ export class PluginHost {
     let words: string;
     try { words = this.deps.redact(String(error instanceof Error ? error.message : error)).slice(0, 500); } catch { words = "(its message withheld)"; }
     this.deps.log.error(`plugin ${entry.id}: ${what} failed (ref ${ref}): ${words}`);
-    return `${what} failed (ref ${ref})`;
+    return `${shownCallback(what)} failed (ref ${ref})`;
   }
 
   /** The plugin is failed: its generations end, its resources close, and `reason` says why. */
@@ -528,6 +553,12 @@ export class PluginHost {
   call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T): T {
     const entry = this.entries.get(id);
     if (!entry || !gen?.alive) throw new HouseholdError(offWords(entry?.label ?? id));
+    // In the start's parse, the plugin whose callback runs is the one in its phase: a death here is its own.
+    if (this.parsing) {
+      this.parsing = false;
+      this.deps.marker.enter(id, "parse");
+      try { return this.call(id, gen, what, fn); } finally { this.parsing = true; this.deps.marker.leave(id); }
+    }
     gen.inFlight++;
     let async = false;
     try {
@@ -549,7 +580,7 @@ export class PluginHost {
 
   private callFailure(entry: Entry, what: string, error: unknown): Error {
     if (error instanceof HouseholdError) return error;
-    return new PluginFailure(entry.label, this.failureWords(entry, what, error));
+    return new PluginFailure(entry.label, this.failureWords(entry, what, error), entry.id);
   }
 
   // ---- discovery ---------------------------------------------------------------------------------------------------
@@ -690,11 +721,16 @@ export class PluginHost {
       try { entry.settings = pluginSettings(entry.manifest!, wanted.settings); }
       catch (error) { this.failSettings(entry, wanted.settings, error); continue; }
       await this.loadAndDescribe(entry);
+      // Its load and describe are over: a death while the next plugin loads or describes is not its own.
+      this.deps.marker.leave(entry.id);
     }
-    // Their data's owners (§3.2 step 9): each plugin described, in id order, its database copied aside first.
-    for (const entry of this.sorted()) if (entry.describeGen?.alive) this.migrateData(entry);
-    // Their described functions run in the config's parse from here (§3.2 step 10).
-    for (const entry of this.sorted()) if (entry.describeGen?.alive) this.deps.marker.enter(entry.id, "parse");
+    // Their data's owners (§3.2 step 9): each plugin described, in id order, its database copied aside first; each
+    // leaves the phase once its own step is over, as above.
+    for (const entry of this.sorted()) if (entry.describeGen?.alive) { this.migrateData(entry); this.deps.marker.leave(entry.id); }
+    // Their described functions run in the config's parse from here (§3.2 step 10): each plugin in that phase, its
+    // code running only while one of its callbacks does (`call`).
+    for (const entry of this.sorted()) if (entry.describeGen?.alive) this.deps.marker.at(entry.id, "parse");
+    this.parsing = true;
   }
 
   /**
@@ -702,7 +738,30 @@ export class PluginHost {
    * turn to activate is not blamed for another's death meanwhile (its deaths so far are kept).
    */
   parsed(): void {
+    this.parsing = false;
     for (const entry of this.sorted()) if (entry.describeGen?.alive && !entry.activation) this.deps.marker.leave(entry.id);
+  }
+
+  /**
+   * From now until `startFinished`, a plugin registered keeps its deaths: the start may still die after it (its first
+   * reload, a callback's late error), and then that death counts with the ones before.
+   */
+  holdDeaths(): void {
+    this.holding = new Set();
+  }
+
+  /** The start has finished: the plugins registered during it forget their deaths. */
+  startFinished(): void {
+    const held = this.holding;
+    this.holding = undefined;
+    for (const id of held ?? []) this.deps.marker.registered(id);
+  }
+
+  /** It went through its start (or was turned on): its deaths are forgotten, or kept until the start ends (`holdDeaths`). */
+  private registered(id: string): void {
+    if (!this.holding) return this.deps.marker.registered(id);
+    this.deps.marker.leave(id);
+    this.holding.add(id);
   }
 
   private sorted(): Entry[] {
@@ -815,6 +874,9 @@ export class PluginHost {
    */
   private wrapDescribed(entry: Entry, gen: Generation, described: Described): Described {
     const wrapFn = (what: string, fn: (...args: unknown[]) => unknown, self: object) => (...args: unknown[]) => {
+      // A field check's accept and identify answer with a promise (`FieldCheck`): a refusal (the plugin off) or a throw
+      // is a rejected one then, never thrown where the caller waits for a promise.
+      if (ASYNC_CHECK.test(what)) return Promise.resolve().then(() => this.call(entry.id, gen, what, () => fn.apply(self, args))).catch((error: unknown) => { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; });
       try {
         const result = this.call(entry.id, gen, what, () => fn.apply(self, args));
         if (result && typeof (result as { then?: unknown }).then === "function") return (result as Promise<unknown>).catch((error) => { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; });
@@ -851,7 +913,8 @@ export class PluginHost {
         result = this.call(entry.id, gen, `${what} (a field's check)`, () => schema.safeParse(value));
       } catch (error) {
         if (error instanceof PluginFailure) this.degrade(entry, error.reason);
-        ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : offWords(entry.label), params: { pluginFailed: entry.id } });
+        const ref = error instanceof Error ? /\(ref ([0-9a-f]{8})\)/.exec(error.message)?.[1] : undefined;
+        ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : offWords(entry.label), params: { pluginFailed: entry.id, label: entry.label, ...(ref ? { ref } : {}) } });
         return z.NEVER;
       }
       if (!result.success) {
@@ -972,7 +1035,7 @@ export class PluginHost {
   private async activate(entry: Entry): Promise<void> {
     const plugin = entry.module!;
     if (typeof plugin.activate !== "function") {
-      this.deps.marker.registered(entry.id);
+      this.registered(entry.id);
       return;
     }
     const gen = new Generation(++this.generations);
@@ -1015,7 +1078,7 @@ export class PluginHost {
     delete entry.reason;
     delete entry.drainFailed;
     delete entry.drainFailing;
-    this.deps.marker.registered(entry.id);
+    this.registered(entry.id);
     this.deps.log.info(`plugin ${entry.label} (${entry.id} ${entry.manifest!.version}) is on`);
   }
 
@@ -1253,7 +1316,7 @@ export class PluginHost {
     try {
       listed = this.call(entry.id, activation.gen, "its tools", () => tools.tools());
       const problem = this.toolsProblem(entry, listed);
-      if (problem) throw new PluginFailure(entry.label, problem);
+      if (problem) throw new PluginFailure(entry.label, problem, entry.id);
     } catch (error) {
       this.degrade(entry, reasonOf(error));
       throw error;
@@ -1327,7 +1390,7 @@ export class PluginHost {
         const told = narrowed(entry, wanted);
         try {
           given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile(told, reserved));
-          if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels");
+          if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels", entry.id);
         } catch (error) {
           if (error instanceof PluginFailure) this.degrade(entry, error.reason);
           throw error;
@@ -1473,7 +1536,7 @@ export class PluginHost {
       holds: (house: string) => {
         try {
           const names: unknown = this.call(entry.id, activation.gen, "its bots' data (holds)", () => given.holds(house));
-          if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) throw new PluginFailure(entry.label, "its bots' data holds() gave no list of names");
+          if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) throw new PluginFailure(entry.label, "its bots' data holds() gave no list of names", entry.id);
           return [...names];
         } catch (error) {
           if (error instanceof PluginFailure) this.degrade(entry, error.reason);
@@ -1559,13 +1622,13 @@ export class PluginHost {
 
   /** What a plugin's `context.read` gave, checked: a revision and a value core can render, within its bound. */
   private contextOf(entry: Entry, read: unknown): { revision: string; json: string } {
-    if (!read || typeof read !== "object" || typeof (read as { then?: unknown }).then === "function") throw new PluginFailure(entry.label, "its context must be read at once, as { revision, value }");
+    if (!read || typeof read !== "object" || typeof (read as { then?: unknown }).then === "function") throw new PluginFailure(entry.label, "its context must be read at once, as { revision, value }", entry.id);
     const { revision, value } = read as { revision?: unknown; value?: unknown };
-    if ((typeof revision !== "string" && typeof revision !== "number") || String(revision).length > 200) throw new PluginFailure(entry.label, "its context's revision must be a short string or a number");
+    if ((typeof revision !== "string" && typeof revision !== "number") || String(revision).length > 200) throw new PluginFailure(entry.label, "its context's revision must be a short string or a number", entry.id);
     let json: string | undefined;
-    try { json = tagFreeJson(value); } catch { throw new PluginFailure(entry.label, "its context's value is not JSON"); }
-    if (json === undefined) throw new PluginFailure(entry.label, "its context's value is not JSON");
-    if (json.length > CONTEXT_MAX_CHARS) throw new PluginFailure(entry.label, `its context is larger than ${CONTEXT_MAX_CHARS / 1024} KiB`);
+    try { json = tagFreeJson(value); } catch { throw new PluginFailure(entry.label, "its context's value is not JSON", entry.id); }
+    if (json === undefined) throw new PluginFailure(entry.label, "its context's value is not JSON", entry.id);
+    if (json.length > CONTEXT_MAX_CHARS) throw new PluginFailure(entry.label, `its context is larger than ${CONTEXT_MAX_CHARS / 1024} KiB`, entry.id);
     return { revision: String(revision), json };
   }
 
@@ -1649,6 +1712,18 @@ export class PluginHost {
       if (running && (!wanted.on || wanted.problem)) {
         await this.disable(entry);
         if (wanted.problem) this.fail(entry, wanted.problem);
+        done.push(`plugin ${entry.label} turned off`);
+        continue;
+      }
+      // One that failed, turned off by its owner: off now, its failure no longer said (turned on again, it is tried
+      // again and says its own). Household's own that cannot be read at all stays failed: there is nothing to turn on.
+      if (!running && !wanted.on && was && entry.state === "failed" && entry.manifest) {
+        entry.state = "disabled";
+        delete entry.reason;
+        delete entry.breaker;
+        // Its drain's failure is said no more while it is off: its rows wait for it to be on (`house plugin pending`).
+        delete entry.drainFailed;
+        delete entry.drainFailing;
         done.push(`plugin ${entry.label} turned off`);
         continue;
       }

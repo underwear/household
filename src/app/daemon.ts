@@ -144,8 +144,8 @@ import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
-import { markerPath, pluginOfStack, StartMarker } from "./plugin-breaker";
-import { pluginsDir } from "./plugin-host";
+import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
+import { pluginOfFailure, pluginsDir } from "./plugin-host";
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
@@ -842,12 +842,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // The context blocks, as a list: each plugin's on (memory's among them: its switch on in the workspace, read for the bot
     // whose data the agent uses: a sideworker's parent), then the house's scouts. Their revisions in one, so a change to
     // any sends them all again. None for a scout run (nor a probe: no bot of the config).
-    memoryContext: (house, pet) => {
-      if (scouts.isScout({house,pet})) return {revision:0,text:""};
-      // Only pets call scouts: a sideworker gets its memory without them.
-      const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find(each => each.name === house) ?? {}, pet);
-      return joinContext([...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
-    },
+    memoryContext: (house, pet) => contextOf(house, pet),
     attachments: new AttachmentFetcher((house, place, attachment, signal) => chat.download(house, place, attachment, signal), inboxes, events, () => timezone, undefined, (house, pet) => {
       // A scout's home is in its run's storage, not among the pets' homes.
       const scout = placed.find(p => p.house === house && p.pet === pet)?.scout;
@@ -1136,7 +1131,11 @@ export async function startDaemon(deps: DaemonDeps) {
         const shown = plugins.list().filter((each) => each.state === "failed" || each.state === "degraded" || each.ports.length)
           .map((each): PluginStatus => ({ id: each.id, label: each.label, state: each.state, ...(each.reason ? { reason: each.reason } : {}), ...(each.ports.length ? { ports: each.ports } : {}), ...(each.breaker ? { breaker: true as const } : {}) }));
         const unknown = plugins.unknownLocal();
-        return shown.length || unknown ? { plugins: [...shown, ...(unknown ? [{ id: "local", label: "local plugins", state: "failed", reason: `unknown until the plugin records can be read (${unknown})` }] : [])] } : {};
+        // The fallback kept the local plugins off, and Household went on stopping soon after starting: not theirs.
+        let loop = false;
+        try { loop = pluginMarker.loopNotLocal(); } catch { /* the marker cannot be read: nothing to say */ }
+        const extra: PluginStatus[] = [...(unknown ? [{ id: "local", label: "local plugins", state: "failed", reason: `unknown until the plugin records can be read (${unknown})` }] : []), ...(loop ? [{ id: "local", label: "local plugins", state: "failed", reason: START_LOOP_WORDS }] : [])];
+        return shown.length || extra.length ? { plugins: [...shown, ...extra] } : {};
       })(),
       ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
@@ -1839,6 +1838,13 @@ export async function startDaemon(deps: DaemonDeps) {
    * (`BotScopes`): a bot placed again under its name, even in this reload, finds none of it. Every store and service
    * that keeps something of a bot by its name is registered here (test/app/bot-scoped.test.ts scans for one missing).
    */
+  /** The context blocks an agent is sent (see `memoryContext` below): read when its next message goes out. */
+  const contextOf = (house: string, pet: string) => {
+    if (scouts.isScout({ house, pet })) return { revision: 0, text: "" };
+    // Only pets call scouts: a sideworker gets its memory without them.
+    const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find((each) => each.name === house) ?? {}, pet);
+    return joinContext([...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
+  };
   const botScopes = new BotScopes({ scope: "records", forgetBot: (house, pet) => records.forgetBot(house, pet) }, [
     { scope: "mailbox", forgetBot: (house, pet) => delivery.forget(house, pet) },
     { scope: "chat places", forgetBot: (house, pet) => chat.forget(house, pet) },
@@ -2002,7 +2008,10 @@ export async function startDaemon(deps: DaemonDeps) {
         events.error(`${what}: its VM was deleted; its Docker disk ${teardown.diskKept} is kept, as nothing proves whose it is any more`);
       } else deletions.done(intent.id);
       carriedOut.push(intent);
-      const filesText = !files ? " (its home volume stays)" : files.files === "archived" ? `; its home and memory archived in ${files.archive}, its memory, scheduled tasks and queue cleared` : "; its home deleted, its memory, scheduled tasks and queue cleared";
+      // What the plugins keep of it is theirs to say: those on export and clear it with this (memory's memory.md among
+      // them), one off says it waits for it (`pending`, logged then).
+      const cleared = "its scheduled tasks, queue and the data of the plugins on cleared";
+      const filesText = !files ? " (its home volume stays)" : files.files === "archived" ? `; its home archived in ${files.archive} with what the plugins on export of it, ${cleared}` : `; its home deleted, ${cleared}`;
       if (teardown.vm === "deleted" && teardown.disk === "deleted") events.info(`removed ${petContainer(intent.house, intent.pet)} and its Docker disk, as asked${filesText}`);
       else if (!teardown.diskKept) events.info(`${what}: its VM ${teardown.vm === "deleted" ? "was deleted" : "was gone already"}; its Docker disk ${teardown.disk === "deleted" ? "deleted" : teardown.disk === "absent" ? "was gone already" : "kept: not proven its"}${files ? filesText : ""}`);
       else if (files) events.info(`${what}${filesText}`);
@@ -2838,9 +2847,16 @@ export async function startDaemon(deps: DaemonDeps) {
       coreToolPrefixes = [...new Set(coreToolNames.map((name) => name.split("_")[0]!.toLowerCase()))];
       // The plugins' start (p3-design.md §3.2): found and checked, then loaded and described, then activated in id
       // order, each within its time; one that fails is that plugin's alone.
+      // A plugin registered keeps its deaths until the start has finished: one that ends it later still counts.
+      plugins.holdDeaths();
       plugins.discover();
       await plugins.prepare(loaded.plugins);
-      plugins.parsed(); // the config was parsed above (P3.1 parses it with what the plugins described, between the two)
+      // The config parsed with what the plugins described (§3.2 step 10), in its phase: a described callback that ends
+      // the start here is its plugin's death, in parse. A moment is let pass in it too, so an error such a callback left
+      // for later (a timer, a promise) is put down to its plugin there.
+      startRead = await config.load();
+      await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+      plugins.parsed();
       await plugins.activateAll();
       agentHandle = agentRoutes({
         delivery,
@@ -2890,7 +2906,10 @@ export async function startDaemon(deps: DaemonDeps) {
     });
     await networkRequests.start();
     await reload();
+    plugins.startFinished();
   } catch (error) {
+    // Its approvals' timers first: an expiry scheduled by what the start had adopted never fires into a closed store.
+    approvalService.stop();
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
@@ -2994,6 +3013,8 @@ export async function startDaemon(deps: DaemonDeps) {
   return {
     /** What a bot's deletion forgets the bot in (`BotScopes`), in order. */
     botScopes: () => botScopes.scopes(),
+    /** The context blocks `pet` would be sent with its next message now (the plugins' on, the scouts'). */
+    context: (house: string, pet: string) => contextOf(house, pet).text,
     /**
      * `text` as the owner's log may keep it: every secret Household holds now or has seen since the start taken out
      * (`loggedSecrets`), with every credential shape. Throws when one of them cannot be read.
@@ -3135,6 +3156,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const onSignal = (name: string) => {
     if (stopping) return events.info(`${name}: already stopping`);
     stopping = true;
+    // Before anything else: a start or a plugin's phase this stop interrupts is no death, even if a SIGKILL follows.
+    if (name !== "unexpected errors") { try { marker.signalled(); } catch { /* the marker cannot be written */ } }
     events.info(`${name}: stopping`);
     runtime.cancel(); // an image build or a pull is not waited for
     pets.stopWaiting();
@@ -3163,8 +3186,19 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     died: (id) => marker.died(id),
     startFailed: () => marker.startFailed(),
     failPlugin: (id, ref) => running?.plugins.strayError(id, ref),
-    exiting: (attributed) => marker.exited(attributed, running?.plugins.activeLocal() ?? []),
+    exiting: (attributed) => { if (!stopping) marker.exited(attributed, running?.plugins.activeLocal() ?? []); },
   });
+  // The local plugins on as this start begins (household.yaml's, of those added), and the start kept as in progress
+  // before any plugin runs: a start that ends before it finished, however (an exit 0, SIGKILL, an abort), with no plugin
+  // to blame, keeps them off after two in a row (`StartMarker.beginStart`).
+  const localOn = (() => {
+    try {
+      const sections = config.loadSync().plugins ?? {};
+      return store.plugins.list().filter((record) => (sections[record.id] as { enabled?: unknown } | undefined)?.enabled === true).map((record) => record.id);
+    } catch { return []; }
+  })();
+  try { marker.beginStart(localOn); } catch { /* the marker cannot be written: this start is not kept */ }
+  if (marker.loopNotLocal()) events.error(START_LOOP_WORDS);
   // One lock per messenger bot, for the channels' pollers and for the daemon's other readers alike.
   const writtenBots = new WrittenBots();
   const reservations = new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
@@ -3206,8 +3240,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       ...(runtime.container && runtime.pause && runtime.unpause ? { afterBind: () => backupAtDaemonStart(paths.stateDir, { container: runtime.container!.bind(runtime), pause: runtime.pause!.bind(runtime), unpause: runtime.unpause!.bind(runtime) }, (line) => events.info(line)) } : {}),
     });
   } catch (error) {
-    // A start that failed for its own reasons: no plugin it had begun is blamed for it.
-    try { marker.startFailed(); } catch { /* the marker cannot be written: the next start may count one death too many */ }
+    // A start that failed for its own reasons (or was stopped by a signal): no plugin it had begun is blamed for it, and
+    // it is no death. One that failed for a plugin's code (a `PluginFailure` naming it) is that plugin's death.
+    try { marker.failedStart(stopping ? undefined : pluginOfFailure(error)); } catch { /* the marker cannot be written: the next start may count one death too many */ }
     strays.remove();
     history.stop();
     store.close();
@@ -3218,10 +3253,16 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   }
   running = daemon;
   started = true;
+  try { marker.endStart(); } catch { /* the marker cannot be written: the next start counts this one as ended early */ }
+  // A run past the quick-stop window: the exits before it are no loop any more (nor the fallback's).
+  const settledRun = setTimeout(() => { try { marker.stoppedCleanly(); } catch { /* the marker cannot be written */ } }, QUICK_STOP_MS);
+  settledRun.unref?.();
   await signalled.promise;
   try {
     await daemon.stop();
-    try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }
+    // A stop for unexpected errors (a crash loop: exit 1) is no clean one: the exit it just recorded must stay, so two in
+    // a row soon after starting keep the plugins they point at off (p3-design.md §3.6).
+    if (exitCode === 0) try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }
   } finally {
     strays.remove();
     history.stop();

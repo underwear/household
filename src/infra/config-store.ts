@@ -764,7 +764,7 @@ export class ConfigStore {
       for (const chat of chats) {
         const { index, channel } = this.findChannel(household, house, chat);
         // One this build cannot read is shown as it is and never changed here, as an edit of it is refused.
-        if (channel.unavailable) throw new HouseholdError(`channel ${index + 1} of workspace '${house}' is unavailable (its kind is none this Household has, or its settings are not ones its kind takes): a bot can't join it here`);
+        if (channel.unavailable) throw new HouseholdError(`channel ${index + 1} of workspace '${house}' is unavailable (${channel.unavailable.cause === "plugin" ? `plugin ${channel.unavailable.plugin} couldn't read its settings` : "its kind is none this Household has, or its settings are not ones its kind takes"}): a bot can't join it here`);
         setFields(doc, ["houses", house, "channels", index], joining(knownHouse(household, house).channels[index]!, pet));
       }
     });

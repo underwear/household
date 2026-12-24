@@ -317,7 +317,10 @@ export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "databas
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
   privateBackups(root);
-  const dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}`);
+  // Named by the second; one of that second there already (a start that died within it, restarted at once by its
+  // service manager) is never written over: the next free name of it.
+  let dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}`);
+  for (let n = 2; existsSync(dir); n++) dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}-${n}`);
   mkdirSync(dir, { mode: 0o700 });
   try {
     const report = inspectMigrations(paths, dir, migrations, registry);

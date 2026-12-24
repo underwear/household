@@ -13,7 +13,8 @@ export function testServices(paths: Paths, runtime: FakeRuntime, readyTimeoutMs 
   /** A fresh gateway on the same tokens (a second daemon's, say). */
   /** Who has lost access now, as `runtimeServices` shares it between the gateway and the daemon. */
   const revocations = new Revocations();
-  const network = () => new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, guestHost: "127.0.0.1", proxyPort: 0, relayPort: 0, gate: revocations });
+  /** The gateway on free ports, or on the instance's own (`gatewayPorts`, as `runtimeServices` gives them) when given. */
+  const network = (ports?: { proxy: number; relay: number }) => new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, guestHost: "127.0.0.1", proxyPort: ports?.proxy ?? 0, relayPort: ports?.relay ?? 0, gate: revocations });
   const transport = { host: "127.0.0.1", proxyPort: 3128, relayPort: 8080, tokenFor: (pet: { house: string; pet: string }) => tokens.tokenFor(pet) };
   return {
     runtime, network, revocations, petTokens: () => tokens.values(), pets: new PetPlane(runtime, "/ca.crt", "test", readyTimeoutMs, transport),

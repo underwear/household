@@ -125,6 +125,9 @@ export function chunkedSha256(bytes: Uint8Array): string {
   return hasher.digest("hex");
 }
 const ENDED: readonly ApprovalState[] = ["done", "failed", "unknown", "denied", "cancelled", "expired"];
+/** Whether `error` says the store's database is closed (bun:sqlite's words): what a timer outliving its store meets. */
+const storeGone = (error: unknown): boolean => error instanceof RangeError && /closed database/i.test(error.message);
+
 /** What a withdrawal says (its call ended, its bot's access was revoked, it expired while prepared); a stop says Household restarted. */
 export const WITHDRAWN = "Approval expired, access was revoked or the call was cancelled.";
 
@@ -486,6 +489,9 @@ export class ApprovalService {
       }
       live.controller.abort();
     }
+    // Every expiry still scheduled goes too (one being decided or carried out as it stopped kept its timer): none fires
+    // into a stopped service, whose store may be closed by then.
+    for (const live of this.live.values()) live.cancelExpiry?.();
   }
 
   /**
@@ -504,8 +510,12 @@ export class ApprovalService {
   start(): void {
     // The next one scheduled first: a sweep that fails (its blob file gone, say) is logged, and the next day's still runs.
     const tick = () => {
+      if (this.stopped) return;
       this.stopSweep = this.after(SWEEP_MS, tick);
-      try { this.sweep(); } catch (error) { this.log(`approvals' daily sweep failed (${error instanceof Error ? error.name : "error"}); tried again tomorrow`); }
+      try { this.sweep(); } catch (error) {
+        if (storeGone(error)) return this.storeClosed();
+        this.log(`approvals' daily sweep failed (${error instanceof Error ? error.name : "error"}); tried again tomorrow`);
+      }
     };
     this.stopSweep = this.after(SWEEP_MS, tick);
   }
@@ -673,10 +683,25 @@ export class ApprovalService {
     if (!live) return;
     const wait = Math.max(0, at - this.now());
     live.cancelExpiry = this.after(Math.min(wait, TIMER_MAX), () => {
+      if (this.stopped) return;
       if (this.now() < at) return this.expireAt(id, at);
       if (live.lockedAt !== undefined) { live.expiredLocked = true; return; }
-      this.expire(id);
+      // A timer's work never throws out of it: nothing here waits for it to say so.
+      try { this.expire(id); } catch (error) {
+        if (storeGone(error)) return this.storeClosed();
+        try { this.log(`approval ${id.slice(0, 8)}: its expiry failed (${error instanceof Error ? error.name : "error"}); it is looked at again at the next start`); } catch { /* nothing more to say it with */ }
+      }
     });
+  }
+
+  /**
+   * Its store was closed under it (its database gone, without `stop`: a teardown out of order): the service is over,
+   * every timer stops, and nothing more is done or said.
+   */
+  private storeClosed(): void {
+    this.stopped = true;
+    this.stopSweep?.();
+    for (const live of this.live.values()) live.cancelExpiry?.();
   }
 
   private expire(id: string): void {

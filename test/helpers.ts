@@ -1,5 +1,5 @@
 import { afterAll } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { channelKey, inboxKey, parsePlaceKey, petPlaceKey } from "../src/core/channels";
@@ -17,9 +17,24 @@ for (const name of Object.keys(process.env)) {
   if (proxy || household) delete process.env[name];
 }
 
-// Preloaded (bunfig.toml), so this afterAll is global and runs once after all test files.
+// Preloaded (bunfig.toml), so this afterAll is global and runs once after all test files, within Bun's hook timeout
+// (5 s), attributed to the last test of the last file. The temp tree of a whole run is large (over a GB, tens of
+// thousands of entries: compiled binaries, databases, archives) and removing it in place took 2.6 s to over 5 s on CI's
+// Linux runners: so the hook only moves it aside (one rename, whatever its size) and a process of its own removes it,
+// not waited for. Where that cannot start, it is removed here, as before.
 const root = mkdtempSync(join(tmpdir(), "household-test-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => removeAside(root));
+
+/** `dir` gone from where it was at once (renamed aside), and removed by an `rm -rf` this process does not wait for. */
+export function removeAside(dir: string): void {
+  const aside = `${dir}.removing-${process.pid}-${Date.now()}`;
+  try { renameSync(dir, aside); } catch { rmSync(dir, { recursive: true, force: true }); return; }
+  try {
+    Bun.spawn(["rm", "-rf", aside], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref();
+  } catch {
+    rmSync(aside, { recursive: true, force: true });
+  }
+}
 
 /** A fresh temp dir, removed after the test run (`--rerun-each` runs the global afterAll between reruns: made again). */
 export function tempDir(): string {

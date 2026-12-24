@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { waitFor } from "../helpers";
 import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
+import { homesRoot, homeVolume } from "../../src/app/homes";
 import { FIXTURE, fixtureDatabase, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 /*
@@ -173,7 +174,10 @@ test("the memory plugin off: no tools or block, its routes say the memory is kep
       expect((await f.api("GET", path))!).toEqual({ status: 409, body: { error: "plugin Memory is off: the bots' memory is kept; turn it on first (Settings → Plugins, or `house plugin enable memory`)" } });
     }
     expect(measure(database)).toEqual(kept);
-    // The bot deleted (its files kept) while memory is off: memory named as clearing it later, a pending row.
+    // The bot deleted (its files kept) while memory is off: memory named as clearing it later, a pending row. Its home
+    // is on the host, so the deletion makes its archive there (with none, the drain makes one of its own, named by the
+    // second it runs in: another name than the row's when that second has passed).
+    mkdirSync(join(homesRoot(f.paths), homeVolume(FIXTURE.house, FIXTURE.bot)), { recursive: true });
     const removed = (await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`))!;
     expect([removed.status, (removed.body as { later?: string[] }).later]).toEqual([200, ["Memory"]]);
     await waitFor(() => !f.read((store) => JSON.parse(store.get("deletions.v1") ?? "[]") as { pet: string }[]).some((intent) => intent.pet === FIXTURE.bot), 10_000);

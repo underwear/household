@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { HouseholdError } from "../../src/core/errors";
 import type { House } from "../../src/core/household";
 import { LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type Contributions, type Described, type ListenOptions, type PluginConnection, type PluginContext, type PluginLib } from "../../src/core/plugin";
-import { Generation, generationFetch, PluginHost, PortBook, PluginFailure, pluginsDir, RESTART_WORDS } from "../../src/app/plugin-host";
+import { Generation, generationFetch, PluginHost, PortBook, PluginFailure, pluginsDir, RESTART_WORDS, shownCallback } from "../../src/app/plugin-host";
 import { loadLocalPlugin, type LocalLoad } from "../../src/app/plugin-loader";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import type { BundledPlugin } from "../../src/app/plugins";
@@ -204,13 +204,29 @@ describe("describe (§3.2 step 8, describe callbacks)", () => {
     const parsed = own.schema.safeParse({ chat: "1" });
     expect(parsed.success).toBe(false);
     expect(parsed.error!.issues[0]).toMatchObject({ params: { pluginFailed: "chatty" } });
-    expect(parsed.error!.issues[0]!.message).toMatch(/^plugin Chatty: describe\.messenger\.kinds\[0\]\.schema \(a field's check\) failed \(ref [0-9a-f]{8}\)$/);
+    expect(parsed.error!.issues[0]!.message).toMatch(/^plugin Chatty: its check of a channel's settings failed \(ref [0-9a-f]{8}\)$/);
     expect(view(host, "chatty").state).toBe("degraded");
     expect(lines.some((line) => line.startsWith("error plugin chatty:") && line.includes("refine exploded"))).toBe(true);
     const valid = described.messenger!.platforms[0]!.valid;
     expect(() => valid("boom")).toThrow(PluginFailure);
     try { valid("boom"); } catch (error) { expect((error as Error).message).not.toContain("/Users"); }
     await expect(own.checks!.token!.accept("boom")).rejects.toThrow(/plugin Chatty: .* failed \(ref /);
+  });
+
+  test("a described callback's failure is said in the owner's words, its path in the log only", async () => {
+    expect(shownCallback("describe.messenger.platforms[0].valid")).toBe("its check of an owner id");
+    expect(shownCallback("describe.messenger.platforms[1].botOf")).toBe("its check of whose a bot's credential is");
+    expect(shownCallback("describe.messenger.kinds[0].schema (a field's check)")).toBe("its check of a channel's settings");
+    expect(shownCallback("describe.messenger.kinds[2].checks.token.accept")).toBe("its check of a channel's token");
+    expect(shownCallback("describe.messenger.kinds[0].checks.a b.describe")).toBe("its check of a channel's field");
+    expect(shownCallback("describe.messenger.kinds[0].spec.something")).toBe("a check it gave");
+    expect(shownCallback("activate")).toBe("activate");
+    let explode = false;
+    const { host, lines } = setup({ bundled: [bundled("chatty", { describe: (lib: PluginLib) => kind(lib, () => { if (explode) throw new Error("refine exploded"); return true; }) }, messenger)] });
+    await start(host, on("chatty"));
+    explode = true;
+    expect(host.described()[0]!.described.messenger!.kinds[0]!.schema.safeParse({ chat: "1" }).error!.issues[0]!.message).toMatch(/^plugin Chatty: its check of a channel's settings failed \(ref [0-9a-f]{8}\)$/);
+    expect(lines.some((line) => line.includes("describe.messenger.kinds[0].schema (a field's check) failed (ref "))).toBe(true);
   });
 
   test("after it is turned off a captured check is refused", async () => {
@@ -222,6 +238,10 @@ describe("describe (§3.2 step 8, describe callbacks)", () => {
     await host.reconcile({});
     expect(view(host, "chatty").state).toBe("disabled");
     expect(() => valid("1")).toThrow("plugin Chatty is turned off");
+    // A check that answers with a promise refuses with a rejected one, never a throw where a promise is waited for.
+    const accepted = described.messenger!.kinds[0]!.checks!.token!.accept("1");
+    expect(accepted).toBeInstanceOf(Promise);
+    await expect(accepted).rejects.toThrow("plugin Chatty is turned off");
     expect(described.messenger!.kinds[0]!.schema.safeParse({ chat: "1" }).error!.issues[0]!.message).toBe("plugin Chatty is turned off");
     expect(host.described()).toEqual([]);
   });
@@ -548,6 +568,51 @@ describe("the crash-loop breaker (M1)", () => {
     expect(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins).toEqual({});
   });
 
+  test("a plugin whose load and describe are over is not blamed for a death while the next one loads or describes", async () => {
+    const stateDir = tempDir();
+    // Where each plugin is in the marker as the last one's code runs (the process could die there).
+    const seen: Record<string, unknown>[] = [];
+    const look = () => { seen.push(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins); };
+    const { host } = setup({ stateDir, bundled: [
+      bundled("early", { describe: () => ({}) }),
+      bundled("late", { describe: () => { look(); return {}; } }),
+    ] });
+    const pid = (entry: unknown) => (entry as { pid?: number } | undefined)?.pid;
+    await start(host, on("early", "late"));
+    expect(seen).toHaveLength(1);
+    for (const plugins of seen) {
+      expect(pid((plugins as Record<string, unknown>).early)).toBeUndefined();
+      expect(pid((plugins as Record<string, unknown>).late)).toBe(process.pid);
+    }
+  });
+
+  test("in the start's parse only the plugin whose callback runs is in its phase; a registration during the start keeps deaths until the start has finished", async () => {
+    const stateDir = tempDir();
+    const seen: unknown[] = [];
+    const look = () => { seen.push(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins); };
+    /** A messenger of its own (`<id>-room` on platform `<id>`) whose schema runs `check` as it reads a channel. */
+    const room = (id: string, check: () => void) => bundled(id, { describe: (lib: PluginLib): Described => ({ messenger: {
+      platforms: [{ platform: id as never, label: id, icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "id" }, valid: () => true }],
+      kinds: [{ spec: { kind: `${id}-room`, platform: id, audience: "group", label: "Room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [] } as never, schema: lib.z.object({ chat: lib.z.string() }).refine(() => { check(); return true; }), checks: {} }],
+    } }) }, { grants: ["messenger"], provides: { platforms: [id], channelKinds: [`${id}-room`] } });
+    const { host } = setup({ stateDir, bundled: [room("early", () => {}), room("late", look)] });
+    // Two earlier starts' deaths of late's: one counted, one to come.
+    const earlier = new StartMarker(markerPath(stateDir), 901);
+    earlier.enter("late", "load");
+    host.holdDeaths();
+    host.discover();
+    await host.prepare(on("early", "late"));
+    // The parse: each plugin's described schema run as core runs it, late's looking at the marker meanwhile.
+    for (const { described } of host.described()) described.messenger!.kinds[0]!.schema.safeParse({ chat: "x" });
+    host.parsed();
+    expect(seen).toEqual([{ early: { phase: "parse", boot: expect.any(Number), deaths: 0 }, late: { phase: "parse", boot: expect.any(Number), pid: process.pid, deaths: 1 } }]);
+    await host.activateAll();
+    // Registered, but the start is not over: late's death is kept; once it is, forgotten.
+    expect(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins.late).toMatchObject({ deaths: 1 });
+    host.startFinished();
+    expect(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins).toEqual({});
+  });
+
   test("one death is not two; a registration forgets it; a failure that is no crash is no death", async () => {
     const stateDir = tempDir();
     const earlier = new StartMarker(markerPath(stateDir), 201);
@@ -607,6 +672,19 @@ describe("turning a local plugin on again while Household runs (§3.3)", () => {
     records.put({ ...records.get("notes")!, digest: digestPluginFolder(folder) });
     await host.reconcile(on("notes"));
     expect(view(host, "notes")).toMatchObject({ state: "failed", reason: "its code changed since Household loaded it: restart Household to load the new code" });
+  });
+
+  test("a failed plugin turned off is off, its failure no longer said; turned on again it is tried again", async () => {
+    let broken = true;
+    const { host } = setup({ bundled: [bundled("shaky", { activate: () => { if (broken) throw new Error("not yet"); } })] });
+    await start(host, on("shaky"));
+    expect(view(host, "shaky")).toMatchObject({ state: "failed", reason: expect.stringMatching(/^activate failed/) });
+    expect(await host.reconcile({})).toEqual(["plugin Shaky turned off"]);
+    expect(view(host, "shaky").state).toBe("disabled");
+    expect(view(host, "shaky").reason).toBeUndefined();
+    broken = false;
+    await host.reconcile(on("shaky"));
+    expect(view(host, "shaky").state).toBe("active");
   });
 
   test("a plugin's section that does not parse fails it, the YAML as written", async () => {
@@ -1000,7 +1078,9 @@ describe("re-review fixes", () => {
     host.discover();
     await host.prepare(on("alpha"));
     const read = () => JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins.alpha;
-    expect(read()).toMatchObject({ phase: "parse", pid: process.pid });
+    // In the parse's phase, its code not running (only while one of its callbacks runs is its pid there).
+    expect(read()).toMatchObject({ phase: "parse" });
+    expect(read().pid).toBeUndefined();
     host.parsed();
     expect(read().pid).toBeUndefined();
     await host.activateAll();

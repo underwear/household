@@ -27,7 +27,7 @@ test("`house bot remove` asks the daemon's API with the owner's choice for its f
   expect(done.calls).toEqual([{ method: "DELETE", path: "/api/houses/work/pets/chair?files=keep" }]);
   expect(done.out).toBe("bot 'chair' removed from workspace 'work'\n");
   const archived = await house(["bot", "remove", "work", "chair", "--keep-files"], () => ({ status: 200, body: { outcomes: [{ pet: "chair", vm: "deleted", disk: "deleted", files: "archived", archive: "/state/homes/archived/work/chair-20261219T084218Z" }] } }));
-  expect(archived.out).toContain("work/chair: its VM was deleted, its Docker disk deleted; its home folder and memory are archived in /state/homes/archived/work/chair-20261219T084218Z");
+  expect(archived.out).toContain("work/chair: its VM was deleted, its Docker disk deleted; its home folder is archived in /state/homes/archived/work/chair-20261219T084218Z");
   const deleted = await house(["bot", "rm", "work", "chair", "--delete-files"], () => ({ status: 200, body: {} }));
   expect(deleted.calls).toEqual([{ method: "DELETE", path: "/api/houses/work/pets/chair?files=delete" }]);
   const waiting = await house(["bot", "rm", "work", "chair", "--delete-files"], () => ({ status: 200, body: { deleting: ["chair"] } }));

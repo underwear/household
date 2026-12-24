@@ -16,6 +16,9 @@ import { FakeRuntime } from "./fake-runtime";
 import { testServices } from "./test-services";
 import { daemonConfig } from "../../src/app/agent-records";
 import { setWorkers } from "../agent-records-helpers";
+import { openChannels } from "../../src/app/channels";
+import { gatewayPorts } from "../../src/infra/gateway-ports";
+import { knownChannelKinds, type ChannelRegistry } from "../../src/app/kinds";
 
 /** The harness of the fixture's bot: a test's own, so a test can take it away (`Fixture.agents`). */
 export const FAKE_HARNESS = "fake-harness";
@@ -59,12 +62,13 @@ export const FIXTURE_CONNECTION = "google-fixture";
  * Nothing is started: `start()` starts the daemon, on a connection of its own to the fixture's database that its
  * `stop()` closes (and may be called again after it). `read()` looks into the database on another connection.
  */
-export async function householdFixture(options: { database?: string } = {}) {
+export async function householdFixture(options: { database?: string; channels?: ChannelRegistry; gatewayPorts?: true } = {}) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
   /** The running daemon's database: what the config's checks read of the sideworkers and scout runs (as `runDaemon` gives them). */
   let live: SqliteStore | undefined;
-  const config = daemonConfig(paths.configFile, () => live?.agentRecords, (house) => services.pets.resourceAllocations(house));
+  // Given a registry (`channels`), the config is read with the kinds the plugins on describe too, as `runDaemon` reads it.
+  const config = daemonConfig(paths.configFile, () => live?.agentRecords, (house) => services.pets.resourceAllocations(house), undefined, options.channels?.kinds);
   await config.createHouse(FIXTURE.house);
   await config.addPet(FIXTURE.house, FIXTURE.bot, { title: "Sibling", agent: FAKE_HARNESS, key: "fake" });
   await config.addOwner(FIXTURE.house, "telegram", FIXTURE.chat);
@@ -95,20 +99,38 @@ export async function householdFixture(options: { database?: string } = {}) {
   const lines: string[] = [];
   const channels = new Map<string, FakeChannel>();
   const services = testServices(paths, runtime);
-  const deps = (store: SqliteStore) => ({
-    paths, config, agents, pets: services.pets, revocations: services.revocations,
-    events: new EventLog(paths.eventLog, (line) => lines.push(line)),
-    messages: store, records: store, sessions: store,
-    crons: store.crons, inboxEvents: store.inboxEvents, whatsapp: store.whatsapp,
-    history: { search: async () => ({ records: [], more: false }) },
-    openChannels: (houses: House[]) => new Map(houses.map((house) => [house.name, new Map(house.channels.map((channel) => {
-      const name = `${house.name}/${channelKey(channel)}`;
-      if (!channels.has(name)) channels.set(name, new FakeChannel());
-      return [channelKey(channel), { channel: channels.get(name)! }];
-    }))])),
-    channelChecks: new Map(),
-    webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html><title>Household</title>"), type: "text/html;charset=utf-8" }]]),
-  });
+  /** A fake channel for each of core's messenger kinds but the web chat: nothing reaches Telegram or Slack. */
+  const fake = (house: House, channel: House["channels"][number]) => {
+    const name = `${house.name}/${channelKey(channel)}`;
+    if (!channels.has(name)) channels.set(name, new FakeChannel());
+    return [channelKey(channel), { channel: channels.get(name)! }] as const;
+  };
+  const deps = (store: SqliteStore) => {
+    const events = new EventLog(paths.eventLog, (line) => lines.push(line));
+    /**
+     * With a registry: the daemon's own opener for the web chat and the plugins' kinds (their messengers, as
+     * `runDaemon` opens them), a fake for core's messenger kinds (`fake`). Else a fake for every channel.
+     */
+    const registry = options.channels;
+    const reservedPorts = new Set<number>();
+    const real = registry && openChannels({ state: store, events, reservedPorts: () => reservedPorts, messengers: registry.messengers, needs: registry.needs });
+    const faked = (kind: string) => kind !== "web" && knownChannelKinds().has(kind);
+    return {
+      paths, config, agents, pets: services.pets, revocations: services.revocations, events,
+      messages: store, records: store, sessions: store,
+      crons: store.crons, inboxEvents: store.inboxEvents, whatsapp: store.whatsapp,
+      history: { search: async () => ({ records: [], more: false }) },
+      openChannels: (houses: House[]) => {
+        if (!real) return new Map(houses.map((house) => [house.name, new Map(house.channels.map((channel) => fake(house, channel)))]));
+        const opened = real(houses.map((house) => ({ ...house, channels: house.channels.filter((channel) => !faked(channel.kind)) })));
+        for (const house of houses) for (const channel of house.channels) if (faked(channel.kind)) opened.get(house.name)!.set(...fake(house, channel));
+        return opened;
+      },
+      channelChecks: new Map(),
+      ...(registry ? { channels: registry, reservedPorts } : {}),
+      webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html><title>Household</title>"), type: "text/html;charset=utf-8" }]]),
+    };
+  };
   let gateway: HostNetworkPlane | undefined;
   const fixture = {
     paths, config, runtime, agents, lines, channels, queued,
@@ -128,13 +150,15 @@ export async function householdFixture(options: { database?: string } = {}) {
     get channel() { return channels.get(`${FIXTURE.house}/${FIXTURE_CHANNEL}`); },
     /** Starts the daemon; `extra` replaces what the fixture gives it (its connectors' kinds, say). */
     start: async (extra: Pick<DaemonDeps, "connectorKinds" | "plugins" | "purgeGiveUpMs"> = {}) => {
-      gateway = services.network();
+      // The gateway on free ports, or on the instance's own, kept in its state (as `runtimeServices` starts it): then the
+      // daemon reserves them before any plugin runs, as it does in production.
+      gateway = services.network(options.gatewayPorts ? gatewayPorts(paths.stateDir) : undefined);
       const store = new SqliteStore(database);
       live = store;
       // Plugins' data in the database as `runDaemon` gives it (memory's among them), unless the test gives its own.
       const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...extra.plugins };
       const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra, plugins }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
-      return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes() };
+      return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes(), context: (house: string, pet: string) => daemon.context(house, pet) };
     },
     /** What the database holds now, read on a connection of its own. */
     read: <T>(look: (store: SqliteStore) => T): T => {
