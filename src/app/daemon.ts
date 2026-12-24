@@ -145,7 +145,7 @@ import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
-import { pluginsDir } from "./plugin-host";
+import { pluginOfFailure, pluginsDir } from "./plugin-host";
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
@@ -3233,11 +3233,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     });
   } catch (error) {
     // A start that failed for its own reasons (or was stopped by a signal): no plugin it had begun is blamed for it, and
-    // it is no death.
-    try {
-      marker.startFailed();
-      marker.endStart();
-    } catch { /* the marker cannot be written: the next start may count one death too many */ }
+    // it is no death. One that failed for a plugin's code (a `PluginFailure` naming it) is that plugin's death.
+    try { marker.failedStart(stopping ? undefined : pluginOfFailure(error)); } catch { /* the marker cannot be written: the next start may count one death too many */ }
     strays.remove();
     history.stop();
     store.close();

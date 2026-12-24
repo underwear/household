@@ -79,10 +79,14 @@ export const RESTART_WORDS = "its code changed since Household loaded it: restar
 
 /** A plugin's failure as the owner or a bot is told it: its label and a ref to the log, never a stack or a path. */
 export class PluginFailure extends HouseholdError {
-  constructor(label: string, readonly reason: string) {
+  /** `plugin`: its id, when the failure is its code's (what the crash-loop breaker counts as its death). */
+  constructor(label: string, readonly reason: string, readonly plugin?: string) {
     super(`plugin ${label}: ${reason}`);
   }
 }
+
+/** The plugin whose code `error` is the failure of (a `PluginFailure` naming it), if any. */
+export const pluginOfFailure = (error: unknown): string | undefined => (error instanceof PluginFailure ? error.plugin : undefined);
 
 /** Settings as household.yaml has them, compared across reloads. */
 const settingsKey = (raw: unknown) => JSON.stringify(raw ?? null);
@@ -562,7 +566,7 @@ export class PluginHost {
 
   private callFailure(entry: Entry, what: string, error: unknown): Error {
     if (error instanceof HouseholdError) return error;
-    return new PluginFailure(entry.label, this.failureWords(entry, what, error));
+    return new PluginFailure(entry.label, this.failureWords(entry, what, error), entry.id);
   }
 
   // ---- discovery ---------------------------------------------------------------------------------------------------
@@ -1297,7 +1301,7 @@ export class PluginHost {
     try {
       listed = this.call(entry.id, activation.gen, "its tools", () => tools.tools());
       const problem = this.toolsProblem(entry, listed);
-      if (problem) throw new PluginFailure(entry.label, problem);
+      if (problem) throw new PluginFailure(entry.label, problem, entry.id);
     } catch (error) {
       this.degrade(entry, reasonOf(error));
       throw error;
@@ -1371,7 +1375,7 @@ export class PluginHost {
         const told = narrowed(entry, wanted);
         try {
           given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile(told, reserved));
-          if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels");
+          if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels", entry.id);
         } catch (error) {
           if (error instanceof PluginFailure) this.degrade(entry, error.reason);
           throw error;
@@ -1517,7 +1521,7 @@ export class PluginHost {
       holds: (house: string) => {
         try {
           const names: unknown = this.call(entry.id, activation.gen, "its bots' data (holds)", () => given.holds(house));
-          if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) throw new PluginFailure(entry.label, "its bots' data holds() gave no list of names");
+          if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) throw new PluginFailure(entry.label, "its bots' data holds() gave no list of names", entry.id);
           return [...names];
         } catch (error) {
           if (error instanceof PluginFailure) this.degrade(entry, error.reason);
@@ -1603,13 +1607,13 @@ export class PluginHost {
 
   /** What a plugin's `context.read` gave, checked: a revision and a value core can render, within its bound. */
   private contextOf(entry: Entry, read: unknown): { revision: string; json: string } {
-    if (!read || typeof read !== "object" || typeof (read as { then?: unknown }).then === "function") throw new PluginFailure(entry.label, "its context must be read at once, as { revision, value }");
+    if (!read || typeof read !== "object" || typeof (read as { then?: unknown }).then === "function") throw new PluginFailure(entry.label, "its context must be read at once, as { revision, value }", entry.id);
     const { revision, value } = read as { revision?: unknown; value?: unknown };
-    if ((typeof revision !== "string" && typeof revision !== "number") || String(revision).length > 200) throw new PluginFailure(entry.label, "its context's revision must be a short string or a number");
+    if ((typeof revision !== "string" && typeof revision !== "number") || String(revision).length > 200) throw new PluginFailure(entry.label, "its context's revision must be a short string or a number", entry.id);
     let json: string | undefined;
-    try { json = tagFreeJson(value); } catch { throw new PluginFailure(entry.label, "its context's value is not JSON"); }
-    if (json === undefined) throw new PluginFailure(entry.label, "its context's value is not JSON");
-    if (json.length > CONTEXT_MAX_CHARS) throw new PluginFailure(entry.label, `its context is larger than ${CONTEXT_MAX_CHARS / 1024} KiB`);
+    try { json = tagFreeJson(value); } catch { throw new PluginFailure(entry.label, "its context's value is not JSON", entry.id); }
+    if (json === undefined) throw new PluginFailure(entry.label, "its context's value is not JSON", entry.id);
+    if (json.length > CONTEXT_MAX_CHARS) throw new PluginFailure(entry.label, `its context is larger than ${CONTEXT_MAX_CHARS / 1024} KiB`, entry.id);
     return { revision: String(revision), json };
   }
 

@@ -176,3 +176,18 @@ test.each([
     await stop(third);
   }
 }, 60_000);
+
+test("a local plugin whose owner-id check throws, with an owner on its platform in household.yaml: Household starts and reloads, the plugin not working fully, the owner matching nobody, said as a warning (review H2)", async () => {
+  const daemon = `export const describe = (lib) => ({ messenger: { platforms: [{ platform: "box", label: "Box", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Box user" }, valid: () => { throw new Error("the check broke"); } }], kinds: [{ spec: { kind: "box-room", platform: "box", audience: "group", label: "Box room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string() }), checks: {} }] } });\nexport const activate = () => ({ messenger: { reconcile: () => new Map() } });\n`;
+  const { dirs } = household("boxes", daemon, { grants: ["messenger"], provides: { platforms: ["box"], channelKinds: ["box-room"] } }, "houses:\n  work:\n    network: {allow: []}\n    people:\n      owners:\n        box: [boss]\n");
+  const started = await start(dirs);
+  try {
+    expect(started.running).toBe(true);
+    expect((await callControl<{ ok?: boolean }>(started.socket!, "/reload").then(() => "reloaded", (error: Error) => error.message))).toBe("reloaded");
+    const status = (await callControl<StatusReport>(started.socket!, "/status"))!;
+    expect(status.plugins).toEqual([{ id: "boxes", label: "boxes", state: "degraded", reason: expect.stringMatching(/valid failed \(ref [0-9a-f]{8}\)$/) }]);
+  } finally {
+    await stop(started);
+  }
+  expect(await started.output).toContain("workspace work: owner 1 (on Box): its plugin's check of it failed (`house plugin ls` says why): it makes nobody an owner until the check works");
+}, 30_000);

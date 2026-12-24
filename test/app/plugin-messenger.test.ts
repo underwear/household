@@ -35,14 +35,14 @@ class RoomChannel extends FakeChannel {
   override isSender(ref: SenderRef, id: string): boolean { return ref === `chat.user.${id}`; }
 }
 
-function fixture() {
+function fixture(valid: (id: string) => boolean = (id) => /^[a-z]+$/.test(id)) {
   const opened = new Map<string, RoomChannel>();
   const room: BundledPlugin = {
     manifest: { name: "household-plugin-rooms", version: "1.0.0", type: "module", engines: { household: ">=0.21.0 <0.22.0" }, household: { id: "rooms", label: "Rooms", description: "Chat rooms.", entry: { daemon: "./daemon.ts" }, grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] } } },
     load: async () => ({
       describe: (lib: PluginLib) => ({
         messenger: {
-          platforms: [{ platform: "chat", label: "Chat", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Chat user id" }, valid: (id: string) => /^[a-z]+$/.test(id) }],
+          platforms: [{ platform: "chat", label: "Chat", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Chat user id" }, valid }],
           kinds: [{ spec: { kind: "chat-room", platform: "chat", audience: "group", label: "Chat room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [], callerOwner: "chat" } as unknown as ChannelKindSpec, schema: lib.z.strictObject({ chat: lib.z.string().regex(/^room-\d+$/, "a room is room-<n>") }), checks: {} }],
         },
       }),
@@ -134,4 +134,23 @@ test("a plugin's kind parses through the getter, opens through openChannels, and
   await waitFor(() => sent.length === before + 1);
   expect(sent.at(-1)!.text).toContain("back again");
   expect(chat.conversation("work", "sibling")!.trust("chat.user.boss" as SenderRef, via)).toBe("owner");
+});
+
+test("an owner whose platform's check throws (its plugin's code) matches nobody, and the config still reads (review H2)", async () => {
+  let broken = false;
+  const { host, config, chat, opened, store } = fixture((id) => { if (broken) throw new Error("the check broke"); return /^[a-z]+$/.test(id); });
+  host.discover();
+  await host.prepare((await config.load()).plugins);
+  host.parsed();
+  await host.activateAll();
+  const household = await config.load();
+  const [room] = household.houses[0]!.channels;
+  await chat.setHouses(household.houses);
+  await waitFor(() => opened.get(`work/${channelKey(room!)}`)?.given !== undefined);
+  const via = store.channelId("work", channelKey(room!));
+  expect(chat.conversation("work", "sibling")!.trust("chat.user.boss" as SenderRef, via)).toBe("owner");
+  broken = true;
+  expect(chat.conversation("work", "sibling")!.trust("chat.user.boss" as SenderRef, via)).toBe("guest");
+  expect((await config.load()).houses[0]!.people.owners).toEqual([{ platform: "chat", id: "boss" }]);
+  expect(host.list().find((each) => each.id === "rooms")!.state).toBe("degraded");
 });

@@ -150,6 +150,15 @@ export class StartMarker {
     this.change((marker) => { if (marker.start?.pid === this.pid) delete marker.start; });
   }
 
+  /**
+   * The start failed with an error (not a signal's stop): one a plugin's code is named for (`culprit`) is that plugin's
+   * death, counted as `died` counts it; any other is the start's own, in order, and no death.
+   */
+  failedStart(culprit: string | undefined): void {
+    this.startFailed();
+    if (culprit) this.died(culprit); else this.endStart();
+  }
+
   /** Whether Household kept stopping soon after starting with the local plugins already kept off: the loop is not theirs. */
   loopNotLocal(): boolean {
     return this.read().fallback?.again === true;

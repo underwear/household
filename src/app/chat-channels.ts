@@ -10,7 +10,7 @@ import type { PostLook } from "../core/message";
 import type { EventLog } from "../infra/event-log";
 import type { ChatIds, ChatRecords, KeyValueStore } from "../infra/sqlite-store";
 import { unavailableWords, withBuiltinChannels } from "./channels";
-import { channelBotKey, implicitOwners, knownChannelKinds, knownPlatforms, type ChannelKinds, type Platforms } from "./kinds";
+import { channelBotKey, implicitOwners, knownChannelKinds, knownPlatforms, ownerValid, type ChannelKinds, type Platforms } from "./kinds";
 import { recorded } from "./recorded-channel";
 
 export type { Opened } from "../core/messenger";
@@ -461,8 +461,11 @@ export class ChatChannels {
     const platform = platformOf(this.known.kinds(), kindOfKey(via));
     // An owner is told apart by the open channels of their platform, each in its own terms; built-in channels know only their implicit owner.
     // One on a platform this build does not have is no one's: never matched (it fails closed).
-    if (platform !== undefined && trustOf(line.house.people, (owner) => owner.platform === platform && this.known.platforms().has(owner.platform) &&
-      line.house.channels.some((config) => !builtinKey(channelKey(config)) && platformOf(this.known.kinds(), config.kind) === platform && line.channels.get(channelKey(config))?.isSender(ref, owner.id) === true),
+    // An owner whose platform's check throws (a plugin's code), or a channel whose answer does, matches nobody.
+    const spec = platform === undefined ? undefined : this.known.platforms().get(platform);
+    const isSender = (channel: Channel | undefined, id: string) => { try { return channel?.isSender(ref, id) === true; } catch { return false; } };
+    if (platform !== undefined && spec && trustOf(line.house.people, (owner) => owner.platform === platform && this.known.platforms().has(owner.platform) && ownerValid(spec, owner.id) !== undefined &&
+      line.house.channels.some((config) => !builtinKey(channelKey(config)) && platformOf(this.known.kinds(), config.kind) === platform && isSender(line.channels.get(channelKey(config)), owner.id)),
     ) === "owner") return "owner";
     const through = builtinKey(via) ? line.house.channels.find((config) => channelKey(config) === via) : undefined;
     const channel = through && line.channels.get(via);

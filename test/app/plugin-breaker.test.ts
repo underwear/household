@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { markerPath, pluginOfStack, QUICK_STOPS_LOCAL, StartMarker } from "../../src/app/plugin-breaker";
+import { PluginFailure, pluginOfFailure } from "../../src/app/plugin-host";
 import { tempDir } from "../helpers";
 
 const known = (ids: string[]) => (id: string) => ids.includes(id);
@@ -72,4 +73,27 @@ test("the fallback firing again while the local plugins are kept off says the lo
   again.endStart();
   again.stoppedCleanly();
   expect(again.loopNotLocal()).toBe(false);
+});
+
+test("a start that failed with a plugin's failure naming it is that plugin's death; with any other error it is the start's own, and no death", () => {
+  const plugin = new PluginFailure("Boxes", "describe.messenger.platforms[0].valid failed (ref 0a1b2c3d)", "boxes");
+  expect([pluginOfFailure(plugin), pluginOfFailure(new PluginFailure("Boxes", "x")), pluginOfFailure(new Error("x"))]).toEqual(["boxes", undefined, undefined]);
+  const stateDir = tempDir();
+  for (const pid of [51, 52]) {
+    const marker = new StartMarker(markerPath(stateDir), pid);
+    marker.beginStart(["boxes", "notes"]);
+    marker.settle();
+    marker.failedStart(pluginOfFailure(plugin));
+  }
+  const third = new StartMarker(markerPath(stateDir), 53);
+  third.beginStart(["boxes", "notes"]);
+  expect(third.settle()).toEqual([]); // no exit with no plugin named: the deaths are boxes'
+  expect(third.stopped("boxes")?.reason).toBe("Household stopped twice while starting it (during load): turn it off, or update it; turning it on again tries once more");
+  expect(third.stopped("notes")).toBeUndefined();
+  // In order (its own error): neither a death nor an exit.
+  const orderly = tempDir();
+  for (const pid of [61, 62]) { const marker = new StartMarker(markerPath(orderly), pid); marker.beginStart(["notes"]); marker.settle(); marker.failedStart(undefined); }
+  const next = new StartMarker(markerPath(orderly), 63);
+  next.beginStart(["notes"]);
+  expect(next.settle()).toEqual([]);
 });

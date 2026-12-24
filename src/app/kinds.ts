@@ -205,8 +205,17 @@ export function ownerProblem(platforms: Platforms, { platform, id }: Owner): str
   const spec = platforms.get(platform);
   if (!spec) return `unknown platform '${shownName(platform, "platform")}' (known: ${[...platforms.values()].filter((each) => each.implicitOwner === undefined).map((each) => each.platform).join(", ")})`;
   if (spec.implicitOwner !== undefined) return `${spec.label}'s owner is built in: whoever signs in to Household is it, and no config lists one`;
-  if (!spec.valid(id)) return `'${id}' is not a ${spec.ownerId.label}${idHint(spec.ownerId.hint)}`;
+  // A check that failed (a plugin's code threw) is no fault of the config: the owner matches nobody, said as a warning.
+  if (ownerValid(spec, id) === false) return `'${id}' is not a ${spec.ownerId.label}${idHint(spec.ownerId.hint)}`;
   return undefined;
+}
+
+/**
+ * Whether `id` is one of the platform's owner ids: undefined when its check failed (a plugin's code threw; its plugin is
+ * made not to work fully by the host): such an owner matches nobody, and pauses nothing.
+ */
+export function ownerValid(spec: Pick<PlatformSpec, "valid">, id: string): boolean | undefined {
+  try { return spec.valid(id) === true; } catch { return undefined; }
 }
 
 /** Invalid owner identities, one line each. Channels and owners can be configured independently. */
@@ -242,7 +251,7 @@ export const workspaceOwnerProblems = (platforms: Platforms, house: House): stri
  * workspace's: reserved for plugins, read by nothing here). None of it pauses anything. Each is named by its
  * place or its own name, never by what the file holds there, unless that is a plain name (`shownName`).
  */
-export function configWarnings(platforms: Pick<Platforms, "has">, agents: Agents, household: Pick<Household, "houses" | "keys" | "pluginSections">, features: FeatureNames = {}): string[] {
+export function configWarnings(platforms: Pick<Platforms, "has"> & Partial<Pick<Platforms, "get">>, agents: Agents, household: Pick<Household, "houses" | "keys" | "pluginSections">, features: FeatureNames = {}): string[] {
   const featureLine = (house: string, feature: string) => {
     const owner = features.switchOf?.(feature);
     return owner
@@ -255,6 +264,10 @@ export function configWarnings(platforms: Pick<Platforms, "has">, agents: Agents
   return [
     ...plugins(household.pluginSections).map((line) => `Household-wide ${line}`),
     ...household.keys.filter((key) => !taken.has(key.provider)).map((key) => `key ${key.name}: no harness of this Household takes its provider '${shownName(key.provider, "provider")}' (one removed, or the config is from a newer Household): it is kept as written, and no bot runs on it`),
+    ...household.houses.flatMap((house) => house.people.owners.flatMap((owner, index) => {
+      const spec = platforms.get?.(owner.platform);
+      return spec && spec.implicitOwner === undefined && ownerValid(spec, owner.id) === undefined ? [`workspace ${house.name}: owner ${index + 1} (on ${spec.label}): its plugin's check of it failed (\`house plugin ls\` says why): it makes nobody an owner until the check works`] : [];
+    })),
     ...household.houses.flatMap((house) => [
       ...house.people.owners.flatMap((owner, index) => {
         if (platforms.has(owner.platform)) return [];
