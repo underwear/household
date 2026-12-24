@@ -4,7 +4,7 @@ import { saveThroughDaemon } from "../../src/app/export";
 import { runCommand } from "../../src/infra/process";
 import { HouseholdError } from "../../src/core/errors";
 import { BackupLock } from "../../src/infra/backup-lock";
-import { knownChannelKinds } from "../../src/app/kinds";
+import { ChannelRegistry } from "../../src/app/kinds";
 import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -79,7 +79,9 @@ const policyOf = (paths: ReturnType<typeof resolvePaths>) => planes.get(paths.st
 function setup() {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, `daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\n`);
-  const config = new ConfigStore(paths.configFile, knownChannelKinds);
+  // The kinds the daemon knows (core's, and the plugins' on, as it attaches its plugin host): what the config is read with.
+  const registry = new ChannelRegistry();
+  const config = new ConfigStore(paths.configFile, registry.kinds);
   const runtime = new FakeRuntime();
   const agents = knownAgents();
   const store = new SqliteStore(":memory:");
@@ -121,6 +123,7 @@ function setup() {
         }),
       ),
     channelChecks: new Map(), // no field checked here (the web routes' tests check them)
+    channels: registry,
     sessions: store,
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html><title>Household</title>"), type: "text/html;charset=utf-8" }]]),
   };
@@ -2674,7 +2677,8 @@ test("the CLI's budget, HTTP endpoint, inbox and connector commands go through t
   runtime.output = () => READY;
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
-  await config.setHouseFeatures("work", { features: { httpChannels: true, inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  // The HTTP channel plugin's switch, which it keeps from before it was a plugin: named as the features registry names it.
+  await config.setHouseFeatures("work", { features: { httpChannels: true, inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }, ["httpChannels", "inboxes"]);
   const free = createServer();
   await new Promise<void>((resolve) => free.listen(0, "127.0.0.1", resolve));
   const port = (free.address() as { port: number }).port;

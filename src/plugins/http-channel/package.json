@@ -1,0 +1,16 @@
+{
+  "name": "household-plugin-http-channel",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "http-channel",
+    "label": "HTTP channel",
+    "description": "A bot answers HTTP requests: a voice shortcut or a script posts text with a token and gets the bot's reply back (beta).",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["messenger", "listen"],
+    "provides": { "platforms": ["http"], "channelKinds": ["http-endpoint"], "features": ["httpChannels"] }
+  }
+}

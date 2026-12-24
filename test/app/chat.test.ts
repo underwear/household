@@ -14,6 +14,7 @@ import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/att
 import { DownloadRefused, type Choices, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
 import { channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { knownChannelKinds } from "../../src/app/kinds";
+import { httpRegistry } from "../plugins/http-channel-kit";
 import { headAndTail, oneLine } from "../../src/core/excerpt";
 import type { House } from "../../src/core/household";
 import { promptText, type Message, type MessageDraft } from "../../src/core/message";
@@ -142,7 +143,8 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
       permissionWaitMs: 30_000,
       stopWaitMs,
     },
-    { timing: { chatGapMs: 10 }, ...(commands ? { commands } : {}), ...(endedCard ? { endedCard } : {}), ...(tags ? { tags } : {}) },
+    // The kinds a daemon with the bundled plugins on knows: core's and the HTTP endpoint's.
+    { timing: { chatGapMs: 10 }, known: httpRegistry(), ...(commands ? { commands } : {}), ...(endedCard ? { endedCard } : {}), ...(tags ? { tags } : {}) },
   );
   return { chat, calls, opened, byKey, lines, records, stops, headers, webs, delivery };
 }

@@ -33,7 +33,7 @@
       "web/api.ts": 73,
       "web/components/add-key.tsx": 3,
       "web/components/bots.tsx": 4,
-      "web/components/channels.tsx": 11,
+      "web/components/channels.tsx": 10,
       "web/components/claude-signin.tsx": 11,
       "web/components/key-connect.tsx": 17,
       "web/components/keys.tsx": 10,

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ChannelDialog, EndpointCaller, EndpointTokenActions } from "./components/channels";
-import { httpEndpoint } from "../src/channel-adapters/http/kind";
+import { httpEndpoint } from "../src/plugins/http-channel/kind.ts";
 import type { WorkspaceView } from "./api";
 
 test("an endpoint's token in its form can be copied, the one time it is there; an empty field (a saved token) has nothing to copy", () => {

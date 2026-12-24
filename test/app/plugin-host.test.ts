@@ -1,10 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { HouseholdError } from "../../src/core/errors";
 import type { House } from "../../src/core/household";
-import type { Contributions, Described, PluginContext, PluginLib } from "../../src/core/plugin";
+import { LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type Contributions, type Described, type ListenOptions, type PluginConnection, type PluginContext, type PluginLib } from "../../src/core/plugin";
 import { Generation, generationFetch, PluginHost, PortBook, PluginFailure, pluginsDir, RESTART_WORDS } from "../../src/app/plugin-host";
 import { loadLocalPlugin, type LocalLoad } from "../../src/app/plugin-loader";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
@@ -44,6 +44,8 @@ interface Setup {
   stateDir?: string;
   records?: MemoryRecords;
   pid?: number;
+  /** The log's writes without holding up the caller take this long to land (`infoAsync`, `errorAsync`); none: no such writes. */
+  slowLog?: number;
 }
 
 function setup(options: Setup = {}) {
@@ -55,7 +57,13 @@ function setup(options: Setup = {}) {
   const marker = new StartMarker(markerPath(stateDir), options.pid);
   const host = new PluginHost({
     stateDir, version: VERSION, bundled: options.bundled ?? [], records,
-    log: { info: (line) => lines.push(`info ${line}`), warn: (line) => lines.push(`warn ${line}`), error: (line) => lines.push(`error ${line}`) },
+    log: {
+      info: (line) => lines.push(`info ${line}`), warn: (line) => lines.push(`warn ${line}`), error: (line) => lines.push(`error ${line}`),
+      ...(options.slowLog === undefined ? {} : {
+        infoAsync: async (line: string) => { await Bun.sleep(options.slowLog!); lines.push(`info (later) ${line}`); },
+        errorAsync: async (line: string) => { await Bun.sleep(options.slowLog!); lines.push(`error (later) ${line}`); },
+      }),
+    },
     redact: (text) => text.replaceAll("s3cret", "[redacted]"),
     reservedIds: () => ["scouts", "memoryx"],
     coreNames: () => ({ kinds: ["telegram-private", "web"], platforms: ["telegram", "web"] }),
@@ -362,6 +370,64 @@ describe("ports (M4)", () => {
     await host.reconcile({});
     expect(view(host, "ears").ports).toEqual([]);
     await expect(fetch(`http://127.0.0.1:${held}/`)).rejects.toThrow();
+  });
+
+  test("a request is told where it comes from and may wait longer; a body past the plugin's bound never reaches it", async () => {
+    const seen: string[] = [];
+    let server: { port: number } | undefined;
+    const { host, ports } = setup({ bundled: [bundled("ears", { activate: (ctx: PluginContext) => ({ messenger: { reconcile: () => {
+      server ??= ctx.net!.listen("127.0.0.1", 0, async (request, connection) => {
+        connection.keepOpen(30);
+        seen.push(connection.address);
+        return new Response(`${(await request.text()).length}`);
+      }, { maxBodyBytes: 64, idleSeconds: 5 });
+      return new Map();
+    } } }) }, { grants: ["listen", "messenger"], provides: {} })] });
+    ports.coreBound();
+    await start(host, on("ears"));
+    host.messengers()[0]!.reconcile([], new Set());
+    const url = `http://127.0.0.1:${server!.port}/`;
+    expect(await (await fetch(url, { method: "POST", body: "x".repeat(64) })).text()).toBe("64");
+    expect(seen).toEqual(["127.0.0.1"]);
+    expect((await fetch(url, { method: "POST", body: "x".repeat(65) })).status).toBe(413);
+    expect(seen).toHaveLength(1);
+  });
+
+  test("turned off, its port is free at once, and a request under way is answered (its signal fired first), not cut", async () => {
+    let server: { port: number } | undefined;
+    const waiting: (() => void)[] = [];
+    const { host, ports } = setup({ bundled: [bundled("ears", { activate: (ctx: PluginContext) => {
+      // A request waits for an answer until the plugin is turned off: then it is answered with what it has.
+      ctx.signal.addEventListener("abort", () => { for (const finish of waiting.splice(0)) finish(); });
+      return { messenger: { reconcile: () => {
+        server ??= ctx.net!.listen("127.0.0.1", 0, () => new Promise<Response>((resolve) => waiting.push(() => resolve(new Response("answered as it closed")))));
+        return new Map();
+      } } };
+    } }, { grants: ["listen", "messenger"], provides: {} })] });
+    ports.coreBound();
+    await start(host, on("ears"));
+    host.messengers()[0]!.reconcile([], new Set());
+    const port = server!.port;
+    const answer = fetch(`http://127.0.0.1:${port}/`, { method: "POST", body: "hi" });
+    await waitFor(() => waiting.length === 1);
+    await host.reconcile({});
+    expect(await (await answer).text()).toBe("answered as it closed");
+    expect(view(host, "ears").ports).toEqual([]);
+    await expect(fetch(`http://127.0.0.1:${port}/`)).rejects.toThrow();
+    // The port is the plugin's no more: anyone may take it.
+    const again = Bun.serve({ hostname: "127.0.0.1", port, fetch: () => new Response("someone else") });
+    await again.stop(true);
+  });
+
+  test("its log written later is redacted and prefixed as the rest; once it is off, every line is refused", async () => {
+    let ctx: PluginContext | undefined;
+    const { host, lines } = setup({ bundled: [bundled("ears", { activate: (given: PluginContext) => { ctx = given; return undefined; } })] });
+    await start(host, on("ears"));
+    await ctx!.log.infoAsync("a refusal with s3cret in it");
+    await ctx!.log.errorAsync("a probe");
+    expect(lines.filter((line) => line.includes("plugin ears:"))).toEqual(["info plugin ears: a refusal with [redacted] in it", "error plugin ears: a probe"]);
+    await host.reconcile({});
+    expect(() => ctx!.log.infoAsync("late")).toThrow("plugin Ears is turned off");
   });
 
   test("a plugin whose activate timed out has the server it opened closed", async () => {
@@ -849,4 +915,143 @@ describe("re-review fixes", () => {
     await host.activateAll();
     expect(read()).toBeUndefined();
   });
+});
+
+test("only a local messenger plugin is listed with a contract not frozen yet: a bundled one ships with Household", async () => {
+  const stateDir = tempDir();
+  const records = new MemoryRecords();
+  const messenger = { grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] } };
+  addLocal(stateDir, records, "rooms", { "daemon.ts": "export function activate() { return undefined; }\n" }, { ...messenger, provides: { platforms: ["room"], channelKinds: ["room-chat"] } });
+  const { host } = setup({ stateDir, records, bundled: [bundled("chats", { activate: () => undefined }, messenger)] });
+  host.discover();
+  expect([view(host, "rooms").unstable, view(host, "chats").unstable]).toEqual([true, false]);
+});
+
+describe("ctx.net.listen on the real host", () => {
+  /** A plugin "ears" whose messenger, at its first reconcile, opens one server with `fetch` and `options`. */
+  async function ears(fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options?: ListenOptions) {
+    let server: { port: number } | undefined;
+    const env = setup({ bundled: [bundled("ears", { activate: (ctx: PluginContext) => ({ messenger: { reconcile: () => { server ??= ctx.net!.listen("127.0.0.1", 0, fetch, options); return new Map(); } } }) }, { grants: ["listen", "messenger"], provides: {} })] });
+    env.ports.coreBound();
+    await start(env.host, on("ears"));
+    env.host.messengers()[0]!.reconcile([], new Set());
+    return { ...env, url: `http://127.0.0.1:${server!.port}/` };
+  }
+
+  test("a request outlives the server's idle timeout only when its handler keeps it open", async () => {
+    const { host, url } = await ears(async (request, connection) => {
+      if (new URL(request.url).searchParams.has("keep")) connection.keepOpen(30);
+      await Bun.sleep(6000); // Bun looks at idle connections every few seconds
+      return new Response("late answer");
+    }, { idleSeconds: 1 });
+    const [kept, cut] = await Promise.all([fetch(`${url}?keep`).then((response) => response.text(), () => "cut"), fetch(url).then((response) => response.text(), () => "cut")]);
+    expect([kept, cut]).toEqual(["late answer", "cut"]);
+    await host.reconcile({});
+  }, 20_000);
+
+  test("its bounds are clamped: a body, an idle timeout and a keepOpen past what the host allows, or below 1, are held to it", async () => {
+    const seen: { body?: number; idle?: number }[] = [];
+    const kept: number[] = [];
+    const real = Bun.serve.bind(Bun);
+    const serve = spyOn(Bun, "serve").mockImplementation(((options: Parameters<typeof Bun.serve>[0]) => {
+      const given = options as unknown as { maxRequestBodySize?: number; idleTimeout?: number; fetch: (request: Request, server: unknown) => unknown };
+      seen.push({ body: given.maxRequestBodySize, idle: given.idleTimeout });
+      const fetch = given.fetch;
+      return real({ ...options, fetch: (request: Request, server: { timeout(request: Request, seconds: number): void }) => fetch(request, new Proxy(server, { get: (target, name) => {
+        if (name === "timeout") return (r: Request, seconds: number) => { kept.push(seconds); target.timeout(r, seconds); };
+        const value = Reflect.get(target, name);
+        return typeof value === "function" ? value.bind(target) : value;
+      } })) } as never);
+    }) as never);
+    try {
+      const high = await ears(async (_request, connection) => { connection.keepOpen(1e9); return new Response("ok"); }, { maxBodyBytes: 1e12, idleSeconds: 1e6 });
+      expect(await (await fetch(high.url, { method: "POST", body: "x" })).text()).toBe("ok");
+      const low = await ears(async (_request, connection) => { connection.keepOpen(-5); return new Response("ok"); }, { maxBodyBytes: -1, idleSeconds: 0 });
+      expect(await (await fetch(low.url, { method: "POST", body: "x" })).text()).toBe("ok");
+      expect((await fetch(low.url, { method: "POST", body: "xy" })).status).toBe(413); // its body held to 1 byte
+      expect(seen).toEqual([{ body: LISTEN_BODY_MAX, idle: LISTEN_IDLE_MAX_S }, { body: 1, idle: 1 }]);
+      expect(kept).toEqual([LISTEN_IDLE_MAX_S, 1]);
+      await high.host.reconcile({});
+      await low.host.reconcile({});
+    } finally {
+      serve.mockRestore();
+    }
+  });
+
+  test("turned off, a request whose handler never answers is cut once the grace is over; the port is free at once", async () => {
+    const { host, url } = await ears(() => new Promise<Response>(() => {}));
+    const answer = fetch(url).then(() => "answered", () => "cut");
+    await Bun.sleep(100);
+    const before = Date.now();
+    await host.reconcile({});
+    await expect(fetch(url)).rejects.toThrow(); // refused at once
+    expect(await answer).toBe("cut");
+    const took = Date.now() - before;
+    expect(took).toBeGreaterThanOrEqual(LISTEN_CLOSE_GRACE_MS - 200);
+    expect(took).toBeLessThan(LISTEN_CLOSE_GRACE_MS + 2000);
+  }, 10_000);
+
+  test("a request's address is the socket's: a forwarded-for header changes nothing", async () => {
+    const seen: string[] = [];
+    const { host, url } = await ears(async (_request, connection) => { seen.push(connection.address); return new Response("ok"); });
+    await fetch(url, { headers: { "x-forwarded-for": "203.0.113.9", forwarded: "for=203.0.113.9", "x-real-ip": "203.0.113.9" } });
+    expect(seen).toEqual(["127.0.0.1"]);
+    await host.reconcile({});
+  });
+});
+
+test("a plugin's messenger is told a channel's own config and of its workspace only its name, switches, bots and owners on its platforms: no other channel's token, no secret", async () => {
+  const given: unknown[] = [];
+  const { host } = setup({ bundled: [bundled("rooms", {
+    describe: (lib: PluginLib) => ({ messenger: { platforms: [{ platform: "room", label: "Room", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Room user" }, valid: () => true }], kinds: [{ spec: { kind: "room-chat", platform: "room", audience: "group", label: "Room chat", description: "A room.", chat: { key: "chat", label: "Room" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }) }] } }),
+    activate: () => ({ messenger: { reconcile: (wanted: unknown[]) => { given.push(...wanted); return new Map(); } } }),
+  }, { grants: ["messenger"], provides: { platforms: ["room"], channelKinds: ["room-chat"] } })] });
+  await start(host, on("rooms"));
+  const own = { kind: "room-chat", token: "own-room-token-0001", chat: "lobby", pets: ["sibling"] };
+  const house = {
+    name: "work", features: { httpChannels: true }, network: { kind: "allowlist", allow: [] },
+    pets: [{ name: "sibling", title: "Sibling", key: "claude" }],
+    people: { owners: [{ platform: "room", id: "boss" }, { platform: "telegram", id: "100200300" }] },
+    secrets: [{ name: "github", env: "GH_TOKEN", value: "ghp_secret_value_never_sent", hosts: [{ host: "api.github.com", port: 443 }], header: "authorization" }],
+    channels: [own, { kind: "telegram-private", token: "777:other-channels-bot-token", chat: "100200300", pets: ["sibling"] }],
+    inboxes: [{ name: "feed", source: { kind: "telegram-bot", token: "888:an-inbox-token" } }],
+    volumes: [{ name: "photos", path: "/Users/someone/Photos", access: "read", bots: ["sibling"] }],
+  } as unknown as House;
+  host.messengers()[0]!.reconcile([{ id: "work/room-chat:lobby", house, key: "room-chat:lobby", config: own, mainPlace: "pet:sibling@room-chat:lobby" }], new Set());
+  expect(given).toEqual([{
+    id: "work/room-chat:lobby", key: "room-chat:lobby", mainPlace: "pet:sibling@room-chat:lobby", config: own,
+    house: { name: "work", features: { httpChannels: true }, bots: [{ name: "sibling", title: "Sibling" }], owners: [{ platform: "room", id: "boss" }] },
+  }]);
+  const said = JSON.stringify(given);
+  for (const value of ["777:other-channels-bot-token", "ghp_secret_value_never_sent", "888:an-inbox-token", "/Users/someone/Photos", "100200300", "claude"]) expect(said).not.toContain(value);
+  expect((given[0] as { config: unknown }).config).not.toBe(own); // a copy: the plugin cannot change core's config
+  // What it does to what it is told changes nothing of core's.
+  const told = given[0] as { house: { features: Record<string, boolean>; owners: unknown[] }; config: { chat: string; pets: string[] } };
+  told.house.features.httpChannels = false;
+  told.house.owners.length = 0;
+  told.config.chat = "elsewhere";
+  told.config.pets.push("intruder");
+  expect([house.features, house.people.owners.length, own.chat, own.pets]).toEqual([{ httpChannels: true }, 2, "lobby", ["sibling"]]);
+});
+
+test("what a plugin hands the log as it lets go (its abort handler) lands before its disable is over, within the in-flight bound", async () => {
+  const { host, lines } = setup({ slowLog: 100, bundled: [bundled("ears", { activate: (ctx: PluginContext) => {
+    ctx.signal.addEventListener("abort", () => { void ctx.log.infoAsync("its last counts"); });
+    return undefined;
+  } })] });
+  await start(host, on("ears"));
+  await host.reconcile({});
+  expect(lines).toContain("info (later) plugin ears: its last counts");
+});
+
+test("a channel kind's refusal names the plugin it is reserved for, never one that claimed it and failed for it (H1)", async () => {
+  const stateDir = tempDir();
+  const records = new MemoryRecords();
+  const provides = { platforms: ["room"], channelKinds: ["room-chat"] };
+  // A local plugin sorting first claims the bundled one's names: it fails for it, and reserves none.
+  addLocal(stateDir, records, "aaa-rooms", { "daemon.ts": "export function describe() { return {}; }\n" }, { grants: ["messenger"], provides });
+  const { host } = setup({ stateDir, records, bundled: [bundled("rooms", { describe: () => ({}) }, { grants: ["messenger"], provides })] });
+  await start(host, { "aaa-rooms": { enabled: true }, rooms: { enabled: false } });
+  expect(view(host, "aaa-rooms")).toMatchObject({ state: "failed" });
+  expect(host.kindRefusal("room-chat")).toBe("channel kind room-chat is plugin Rooms's, which is off: turn it on first (Settings → Plugins, or `house plugin enable rooms`)");
 });

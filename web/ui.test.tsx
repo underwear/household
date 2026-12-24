@@ -680,7 +680,7 @@ test("tabs that scroll sideways move only as far as shows the current one whole"
 });
 
 test("an HTTP endpoint (beta): offered only with its beta on; its form starts from the kind's defaults with a token to generate; its row says where requests go, never the token", async () => {
-  const { http, httpEndpoint } = await import("../src/channel-adapters/http");
+  const { http, httpEndpoint } = await import("../src/plugins/http-channel/kind.ts");
   const endpointKinds = [telegramPrivate, httpEndpoint];
   const withHttp = [...platforms, { platform: http.platform, label: http.label, icon: http.icon, ownerId: http.ownerId }];
   const off = renderToStaticMarkup(<ChannelDialog house={work} kinds={endpointKinds} onClose={() => {}} save={async () => {}} />);
@@ -724,7 +724,7 @@ test("a channel of a kind this Household doesn't have: listed as the config has 
 });
 
 test("a channel whose settings its kind refuses (B11's fixtures): its row says they need fixing and why, no value; Edit opens with what can be shown, the refused field empty with its issue beside it", async () => {
-  const { http, httpEndpoint } = await import("../src/channel-adapters/http");
+  const { http, httpEndpoint } = await import("../src/plugins/http-channel/kind.ts");
   const { slackPrivate } = await import("../src/channel-adapters/slack");
   const { SlackSetup } = await import("./components/slack-setup");
   const refusedKinds = [telegramPrivate, httpEndpoint, slackPrivate];

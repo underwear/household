@@ -9,7 +9,8 @@ import { Crons } from "../../src/app/crons";
 import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { petEnvironment } from "../../src/app/environment";
 import { HouseInboxes } from "../../src/app/house-inboxes";
-import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
+import { configCheck } from "../../src/app/kinds";
+import { httpFeatures, withHttpChecks, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
 import { PetMemory } from "../../src/app/memory";
 import { ChatWatches } from "../../src/app/chat-watches";
 import { BotReservations } from "../../src/app/bot-reservations";
@@ -85,7 +86,7 @@ function fixture() {
   servers.push(slack);
   const configFile = join(dir, "household.yaml");
   writeFileSync(configFile, CONFIG);
-  const store = new ConfigStore(configFile, knownChannelKinds, configCheck(knownAgents(), HOST));
+  const store = new ConfigStore(configFile, withHttpKinds, configCheck(knownAgents(), HOST, withHttpPlatforms));
   const db = new SqliteStore(":memory:");
   servers.push({ stop: () => db.close() });
   const auth = new WebAuth(new SqliteStore(":memory:"));
@@ -110,7 +111,7 @@ function fixture() {
   const previews = [{ id: "p1", house: "work", pet: "sibling", port: 3000, title: "App", status: "active" as const, requested_at: new Date().toISOString() }];
   const eventLog = join(dir, "events.jsonl");
   const environmentResult = { status: "complete" as const, logPath: "/home/agent/environment/setup.log", statusPath: "/home/agent/environment/setup.status" };
-  const times = new CredentialTimes(db, new Uint8Array(32).fill(3), knownChannelKinds), tokens = new GeneratedTokens(db, new Uint8Array(32).fill(3), knownChannelKinds);
+  const times = new CredentialTimes(db, new Uint8Array(32).fill(3), withHttpKinds), tokens = new GeneratedTokens(db, new Uint8Array(32).fill(3), withHttpKinds);
   // As the daemon does: every write noted under the config's lock; reads never note.
   reconcileCredentials(store, times, tokens);
   const handle: ApiHandler = webRoutes({
@@ -119,9 +120,10 @@ function fixture() {
     auth,
     config: store,
     agents: knownAgents(),
-    channelKinds: knownChannelKinds(),
-    platforms: knownPlatforms(),
-    checks: channelChecks(telegram.url, slack.url),
+    channelKinds: withHttpKinds(),
+    platforms: withHttpPlatforms(),
+    checks: withHttpChecks(channelChecks(telegram.url, slack.url)),
+    features: httpFeatures(),
     messengers: messengerSetup(telegram.url, slack.url),
     apply: async () => { houseInboxes.setHouses((await store.load()).houses); },
     petStates: async () => [{ house: "work", pet: "sibling", agent: "claude-code-tmux", container: "household.work.sibling", state: "running" }],
