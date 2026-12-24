@@ -125,6 +125,53 @@ describe("discovery: a local plugin is loaded only from its checked copy", () =>
   });
 });
 
+describe("names reserved per installed id (H1)", () => {
+  const chattyDescribe = (lib: PluginLib): Described => ({ messenger: {
+    platforms: [{ platform: "chat" as never, label: "Chat", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "id" }, valid: () => true }],
+    kinds: [{ spec: { kind: "chat-room", platform: "chat", audience: "group", label: "Room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [] } as never, schema: lib.z.object({ chat: lib.z.string() }) }],
+  } });
+  const chatty = (household: Record<string, unknown> = {}) => bundled("chatty", { describe: chattyDescribe }, { grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] }, ...household });
+
+  test("a local plugin claiming a bundled one's kind or platform fails, on or off, and never keeps the bundled one from starting", async () => {
+    const { host, stateDir, records } = setup({ bundled: [chatty()] });
+    addLocal(stateDir, records, "kindgrab", { "daemon.ts": "export const describe = () => ({});\n" }, { grants: ["messenger"], provides: { platforms: ["mine"], channelKinds: ["chat-room"] } });
+    addLocal(stateDir, records, "platgrab", { "daemon.ts": "export const describe = () => ({});\n" }, { grants: ["messenger"], provides: { platforms: ["chat"] } });
+    await start(host, on("chatty", "kindgrab", "platgrab"));
+    expect(view(host, "kindgrab")).toMatchObject({ state: "failed", reason: "the channel kind chat-room is plugin Chatty's (installed, on or off)" });
+    expect(view(host, "platgrab")).toMatchObject({ state: "failed", reason: "the platform chat is plugin Chatty's (installed, on or off)" });
+    expect(view(host, "chatty").state).toBe("active");
+    // Off, its names are still its own: one being added that claims them is refused.
+    await host.reconcile({});
+    expect(host.nameClash(host.validate(manifest("newgrab", { grants: ["messenger"], provides: { platforms: ["chat"] } }), false), host.installed())).toBe("the platform chat is plugin Chatty's (installed, on or off)");
+  });
+
+  test("a bundled plugin that failed (its breaker, its describe) keeps its names: no plugin added meanwhile takes them", async () => {
+    const { host } = setup({ bundled: [bundled("chatty", { describe: () => { throw new Error("describe broke"); } }, { grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] } })] });
+    await start(host, on("chatty"));
+    expect(view(host, "chatty").state).toBe("failed");
+    expect(host.nameClash(host.validate(manifest("newgrab", { grants: ["messenger"], provides: { platforms: ["chat"] } }), false), host.installed())).toBe("the platform chat is plugin Chatty's (installed, on or off)");
+  });
+
+  test("a plugin failed for claiming another's names reserves none of its own: a later one may have them", async () => {
+    const { host, stateDir, records } = setup({ bundled: [chatty()] });
+    addLocal(stateDir, records, "agrab", { "daemon.ts": "export const describe = () => ({});\n" }, { grants: ["messenger"], provides: { platforms: ["chat", "extra"] } });
+    addLocal(stateDir, records, "bextra", { "daemon.ts": "export const describe = () => ({});\n" }, { grants: ["messenger"], provides: { platforms: ["extra"] } });
+    await start(host, {});
+    expect(view(host, "agrab").state).toBe("failed");
+    expect(view(host, "bextra").state).toBe("disabled");
+  });
+
+  test("turned on again, a plugin that claims another's names is refused before any of its code runs", async () => {
+    const { host, stateDir, records, loads } = setup({ bundled: [chatty()] });
+    addLocal(stateDir, records, "platgrab", { "daemon.ts": "export const describe = () => ({});\n" }, { grants: ["messenger"], provides: { platforms: ["chat"] } });
+    await start(host, {});
+    host.retry("platgrab");
+    await host.reconcile(on("platgrab"));
+    expect(view(host, "platgrab")).toMatchObject({ state: "failed", reason: "the platform chat is plugin Chatty's (installed, on or off)" });
+    expect(loads).toEqual([]);
+  });
+});
+
 describe("describe (§3.2 step 8, describe callbacks)", () => {
   const kind = (lib: PluginLib, refine: (value: unknown) => boolean = () => true): Described => ({
     messenger: {

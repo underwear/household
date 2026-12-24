@@ -126,6 +126,8 @@ interface Entry {
   state: PluginState;
   reason?: string;
   breaker?: true;
+  /** Failed for claiming names another installed plugin (or core) has: it reserves none of its own (H1). */
+  clashed?: true;
   /** Wanted on by the config as last reconciled. */
   wanted: boolean;
   module?: HouseholdPlugin;
@@ -491,12 +493,13 @@ export class PluginHost {
       if (bundled && !record.override) { this.fail(entry, "a plugin of Household's own has this id: add it with --override to replace it"); continue; }
       this.entries.set(record.id, entry);
     }
-    // Names are reserved for the plugins that had them first: bundled ones, then local ones in id order.
+    // Names are reserved for the plugins that had them first: bundled ones, then local ones in id order. One that claims
+    // another's fails and reserves none of its own; one failed otherwise (on or off, failed or not) keeps its names.
     const seen: PluginManifest[] = [];
     for (const entry of [...this.entries.values()].sort((a, b) => (a.source === b.source ? a.id.localeCompare(b.id) : a.source === "bundled" ? -1 : 1))) {
       if (!entry.manifest) continue;
       const clash = this.nameClash(entry.manifest, seen);
-      if (clash && entry.state !== "failed") this.fail(entry, clash);
+      if (clash) { if (entry.state !== "failed") this.fail(entry, clash); entry.clashed = true; continue; }
       seen.push(entry.manifest);
     }
   }
@@ -517,7 +520,7 @@ export class PluginHost {
       entry.manifest = this.validate(parseManifestText(readPluginManifest(folder)), false);
       if (entry.manifest.id !== entry.id) throw new ManifestError(`its manifest says it is ${entry.manifest.id}`);
       entry.label = entry.manifest.label;
-      if (entry.state === "failed") { entry.state = "disabled"; delete entry.reason; }
+      if (entry.state === "failed") { entry.state = "disabled"; delete entry.reason; delete entry.clashed; }
     } catch (error) {
       // Its own words for a refusal; for anything else (a file that cannot be read) a phrase, never a path.
       this.fail(entry, error instanceof HouseholdError ? error.message : "its copy in Household's state cannot be read: run `house plugin add` again");
@@ -575,6 +578,9 @@ export class PluginHost {
   /** Loads the plugin's code (registry thunk or loader) and runs its `describe` under a new describe-generation. */
   private async loadAndDescribe(entry: Entry): Promise<boolean> {
     const manifest = entry.manifest!;
+    // Its names first (H1): one that claims another installed plugin's never has its code run.
+    const clash = this.nameClash(manifest, this.installed().filter((other) => other.id !== entry.id));
+    if (clash) { this.fail(entry, clash); entry.clashed = true; return false; }
     this.deps.marker.enter(entry.id, "load");
     try {
       entry.module = await this.load(entry);
@@ -662,8 +668,10 @@ export class PluginHost {
     for (const platform of platforms) if (platform.implicitOwner !== undefined) return `its platform ${platform.platform} may not have an implicit owner`;
     const featureNames = (features ?? []).map((feature) => feature?.name);
     if (!sameSet(featureNames, manifest.provides.features ?? [])) return "the features it describes are not the ones its manifest provides";
-    const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest).map((other) => other.manifest!);
-    return this.nameClash(manifest, others);
+    const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest && !other.clashed).map((other) => other.manifest!);
+    const clash = this.nameClash(manifest, others);
+    if (clash) entry.clashed = true;
+    return clash;
   }
 
   /**
@@ -1427,9 +1435,12 @@ export class PluginHost {
   /** Why local plugins are unknown this start, if they are (the plugin records could not be read). */
   unknownLocal(): string | undefined { return this.recordsProblem; }
 
-  /** The manifests of every plugin installed (on or off): whose names are reserved (H1). */
+  /**
+   * The manifests of every plugin installed whose names are reserved for it (H1): on or off, failed or not, but one that
+   * failed for claiming another's names (it reserves none).
+   */
   installed(): PluginManifest[] {
-    return this.sorted().filter((entry) => entry.manifest && entry.state !== "failed").map((entry) => entry.manifest!);
+    return this.sorted().filter((entry) => entry.manifest && !entry.clashed).map((entry) => entry.manifest!);
   }
 
   /**
