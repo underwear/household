@@ -2,7 +2,7 @@ import { ConnectorWrites, connectorWriteCard, connectorWriteResult, type Connect
 import { createHash } from "node:crypto";
 import { tempDir, waitFor } from "../helpers";
 import { join } from "node:path";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { HouseholdError } from "../../src/core/errors";
 import { GoogleConnectors, inboxName } from "../../src/app/google-connectors";
 import { googleConnectorTools } from "../../src/app/google-connector-tools";
@@ -187,7 +187,8 @@ test("a request cancelled during a slow sign-in refresh holds no draft: a new re
   const next = s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "next");
   refresh();
   await waitFor(() => cards === 1);
-  void next;
+  // Left waiting: its end (an expiry, the service's stop) is nobody's business here.
+  void next.catch(() => {});
 });
 
 test("one waiting card per draft of a Gmail account, though it is connected in two workspaces", async () => {
@@ -199,7 +200,7 @@ test("one waiting card per draft of a Gmail account, though it is connected in t
   s.service.setPets("other", other, ["alice"], "approval");
   expect(other).not.toBe(home);
   draftGmail(s, plainDraft());
-  void s.service.request(caller, home, "gmail.drafts.send", { id: "draft-1" }, undefined, "from-home");
+  void s.service.request(caller, home, "gmail.drafts.send", { id: "draft-1" }, undefined, "from-home").catch(() => {});
   await waitFor(() => cards === 1);
   await expect(s.service.request({ house: "other", pet: "alice" }, other, "gmail.drafts.send", { id: "draft-1" }, undefined, "from-other")).rejects.toThrow("already waiting");
   expect(cards).toBe(1);
@@ -243,6 +244,18 @@ test("Gmail refuses draft approval when text is only referenced by attachmentId"
     expect(s.calls.some(c => c.url.endsWith("/drafts/send"))).toBe(false);
   }
 });
+
+/**
+ * Each test's approval services, stopped as it ends: a change it left waiting never expires ten minutes later into
+ * whatever test runs then (its call's end, a rejection nobody awaits any more, would land there), and one whose end
+ * nobody handles fails the test that left it.
+ */
+const services: ApprovalService[] = [];
+afterEach(async () => {
+  for (const service of services.splice(0)) service.stop();
+  await Bun.sleep(0);
+});
+
 function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   let now = 1000000, refreshCount = 0;
   /** Run as a file is read from the outbox (a test's moment before an upload starts). */
@@ -265,7 +278,9 @@ function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   // In files: what the secret scan reads, raw, row by row.
   const dir = tempDir(), database = join(dir, "household.db"), blobsFile = join(dir, "approval-blobs.db");
   const store = new SqliteStore(database), blobs = new ApprovalBlobStore(blobsFile);
-  const writes = new ConnectorWrites(store, approval, Date.now, undefined, undefined, gate, new ApprovalService({ store: store.approvals, blobs: () => blobs }));
+  const approvals = new ApprovalService({ store: store.approvals, blobs: () => blobs });
+  services.push(approvals);
+  const writes = new ConnectorWrites(store, approval, Date.now, undefined, undefined, gate, approvals);
   const outbox = new Map<string, Uint8Array>(), inbox = new Map<string, Uint8Array>();
   const files = {
     read: async (_caller: unknown, path: string, max: number) => { hooks.reading?.(); const bytes = outbox.get(path); if (!bytes) throw new Error("no such file"); if (bytes.length > max) throw new Error("file too large"); return bytes; },

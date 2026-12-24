@@ -46,10 +46,17 @@ function addLocal(paths: ReturnType<typeof resolvePaths>, id: string, daemon: st
   if (on) writeFileSync(paths.configFile, readFileSync(paths.configFile, "utf8").replace("plugins:\n", `plugins:\n  ${id}:\n    enabled: true\n`));
 }
 
+/**
+ * `house start` as a process, with no core dump: a process that aborts (or is killed by a signal that dumps one) would
+ * write its whole address space first, gigabytes for Bun (10 GB in a container), which on a CI runner takes longer than
+ * the test waits; Household records such an end however long the dump takes, so it is no part of what is tested.
+ */
+const daemonCommand = () => ["sh", "-c", 'ulimit -c 0; exec bun "$0"', join(import.meta.dir, "run-daemon.ts")];
+
 /** `house start` as a process; resolves once it runs (its control socket answers "running") or has exited. */
 const startUp = (dirs: Record<string, string>, env: Record<string, string> = {}) => start(dirs, env);
 async function start(dirs: Record<string, string>, env: Record<string, string> = {}) {
-  const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, ...env }, stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn(daemonCommand(), { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, ...env }, stdout: "pipe", stderr: "pipe" });
   const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]).then((parts) => parts.join(""));
   const socket = resolvePaths(dirs).socket;
   const deadline = Date.now() + 15_000;
@@ -207,7 +214,7 @@ const marker = (stateDir: string) => JSON.parse(readFileSync(join(stateDir, "plu
 test("a start stopped by a signal is no death: nothing of it is kept for the breaker", async () => {
   const { dirs, paths } = household("quiet", "export const activate = () => undefined;\n", {}, WITH_A_BOT);
   for (let stop = 0; stop < 2; stop++) {
-    const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, HANG_BUILD: "1" }, stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn(daemonCommand(), { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, HANG_BUILD: "1" }, stdout: "pipe", stderr: "pipe" });
     const deadline = Date.now() + 15_000;
     while ((await callControl<StatusReport>(paths.socket, "/status").catch(() => undefined))?.state !== "starting") {
       if (Date.now() > deadline || proc.exitCode !== null) { proc.kill(); throw new Error("it did not reach starting"); }
@@ -250,7 +257,7 @@ test("a SIGKILL that follows a slow SIGTERM during a start, twice, counts for no
   // Its load waits (a top-level await): the start is in its phase when the signals come.
   const { dirs, paths } = household("slow", "await new Promise((resolve) => setTimeout(resolve, process.env.SLOW_SPARED ? 0 : 60_000));\nexport const activate = () => undefined;\n");
   for (let kill = 0; kill < 2; kill++) {
-    const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined }, stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn(daemonCommand(), { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined }, stdout: "pipe", stderr: "pipe" });
     const deadline = Date.now() + 15_000;
     const loading = () => { try { return (marker(paths.stateDir).plugins.slow as { phase?: string; pid?: number } | undefined)?.pid === proc.pid; } catch { return false; } };
     while (!loading()) {
@@ -284,9 +291,8 @@ test.each([
     const started = await start(dirs);
     expect(started.running).toBe(true); // its start finished: the plugin ends it afterwards
     expect(marker(paths.stateDir).running).toMatchObject({ pid: started.proc.pid, local: ["later"] });
-    const ended = await Promise.race([started.proc.exited.then(() => "ended"), Bun.sleep(15_000).then(() => "still running")]);
-    if (ended !== "ended") started.proc.kill();
-    expect(ended).toBe("ended");
+    // Its end, waited for as it comes (the test's own time bounds it).
+    await started.proc.exited;
   }
   const third = await start(dirs);
   try {
