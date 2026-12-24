@@ -76,6 +76,29 @@ test("stopped, the service keeps no timer: an expiry due later touches nothing (
   expect(() => s.time.tick(700_000)).not.toThrow();
 });
 
+test("its store closed under it, never stopped: an expiry that comes then does nothing and throws nothing, and every other timer stops", async () => {
+  const s = setup();
+  const first = s.waiting({}, { expiresAt: NOW + 600_000 });
+  const second = s.waiting({}, { expiresAt: NOW + 900_000 });
+  void first; void second;
+  s.service.start(); // its daily sweep too
+  const unhandled: unknown[] = [];
+  const onError = (error: unknown) => { unhandled.push(error); };
+  process.on("uncaughtException", onError);
+  process.on("unhandledRejection", onError);
+  try {
+    s.store.close();
+    expect(() => s.time.tick(700_000)).not.toThrow();
+    expect(() => s.time.tick(300_000)).not.toThrow();
+    expect(() => s.time.tick(2 * 86_400_000)).not.toThrow();
+    await Bun.sleep(0);
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("uncaughtException", onError);
+    process.off("unhandledRejection", onError);
+  }
+});
+
 test("an approval is claimed once: a second decision meanwhile is refused as being decided, one after it as decided elsewhere; it executes once", async () => {
   const s = setup();
   let release!: () => void;

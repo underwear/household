@@ -2908,6 +2908,8 @@ export async function startDaemon(deps: DaemonDeps) {
     await reload();
     plugins.startFinished();
   } catch (error) {
+    // Its approvals' timers first: an expiry scheduled by what the start had adopted never fires into a closed store.
+    approvalService.stop();
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
