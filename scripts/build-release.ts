@@ -39,6 +39,7 @@ const run = (command: string[], cwd = root, env: Record<string, string | undefin
 
 console.log(`house for ${platform}`);
 run(releaseBuildArgv({ target: target.bun, googleSecret: process.env.HOUSEHOLD_GOOGLE_CLIENT_SECRET ?? "", outfile: join(out, "bin", "house") }), root, { ...process.env, ...RELEASE_BUILD_ENV });
+rmSync(join(out, "bin", "house.map"), { force: true }); // embedded in the binary already (--sourcemap)
 
 console.log("codex");
 const codexVersion = pkg.dependencies["@openai/codex"];

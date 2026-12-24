@@ -1,0 +1,15 @@
+{
+  "name": "household-plugin-ticker",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "engines": { "household": ">=0.0.0" },
+  "household": {
+    "id": "ticker",
+    "label": "Ticker",
+    "description": "A bundled fixture whose code rejects a promise nothing handles, from a timer.",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": []
+  }
+}

@@ -10,9 +10,8 @@ import { installKeyFile, installKeyProblem } from "../infra/secrets";
 import { householdConfig } from "./kinds";
 import { schemaVersion } from "../infra/db-snapshot";
 import { copyPlainTree } from "../infra/plain-tree";
-import { SCHEMA_VERSION } from "../infra/sqlite-store";
-import { coreMigrations } from "../infra/sqlite-schema";
-import { CORE_OWNER, MigrationRegistry } from "../infra/migration-registry";
+import { householdRegistry, SCHEMA_VERSION } from "../infra/sqlite-store";
+import { CORE_OWNER } from "../infra/migration-registry";
 import { Database } from "bun:sqlite";
 import { unpackFile } from "../infra/tarball";
 import { BACKUP, parseManifest, sizeOf, TLS_FILES, volumeEntry, type BackupDeps } from "./backup";
@@ -40,7 +39,7 @@ export const MAX_UNPACKED_BYTES = 200 * 1024 ** 3;
 
 /** Household's own tables' version in database `path` (read only) when it is newer than this Household knows. */
 function coreNewer(path: string): { version: number; latest: number } | undefined {
-  const registry = new MigrationRegistry([coreMigrations()]);
+  const registry = householdRegistry();
   const db = new Database(path, { readonly: true });
   try {
     return registry.pending(registry.versions(db)).find((owner) => owner.owner === CORE_OWNER && owner.newer);

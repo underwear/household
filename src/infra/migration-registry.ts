@@ -127,6 +127,16 @@ export class MigrationRegistry {
     return problems;
   }
 
+  /**
+   * Brings one owner the registry lists to its latest version (a plugin enabled while Household runs), in its own
+   * transaction: what it left behind, or undefined when it is up to date. An owner the registry does not list is refused.
+   */
+  migrateOne(db: Database, owner: string): OwnerProblem | undefined {
+    const list = this.lists.find((each) => each.owner === owner);
+    if (!list) throw new Error(`migration owner '${owner}' is not one this registry lists`);
+    return this.migrateOwner(db, owner, list.migrations, list.required);
+  }
+
   private migrateOwner(db: Database, owner: string, migrations: readonly OwnerMigration[], required: boolean | undefined): OwnerProblem | undefined {
     const known = migrations.length;
     const data = dataOf(owner, required);

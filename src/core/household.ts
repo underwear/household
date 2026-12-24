@@ -123,8 +123,13 @@ export interface Household {
   /** The agent-provider keys the pets run on, in the config's order (core/keys.ts). */
   keys: AgentKey[];
   houses: House[];
-  /** The names of its Household-wide `plugins` sections, kept as written: Household reads nothing in them. */
+  /** The names of its Household-wide `plugins` sections, kept as written. */
   pluginSections?: string[];
+  /**
+   * Its Household-wide `plugins` sections as written (`plugins.<id>`): the plugin host reads `enabled` and `settings`
+   * of the plugins it knows (core/plugin-manifest.ts `pluginSection`), the rest is the plugin's own.
+   */
+  plugins?: Readonly<Record<string, unknown>>;
 }
 
 export function findHouse(household: Household, name: string): House | undefined {

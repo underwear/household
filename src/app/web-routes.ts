@@ -108,6 +108,8 @@ export interface WebRoutesDeps {
   chatRoutes?: (request: Request) => Promise<Response | undefined>;
   /** The approvals' API (`approvalRoutes`): told which surface asks (the admin, or the CLI over the control socket). */
   approvalRoutes?: (request: Request, surface: "admin" | "cli") => Promise<Response | undefined>;
+  /** The plugins' API (`pluginRoutes`): adding and removing a plugin's code only from the CLI (the control socket). */
+  pluginRoutes?: (request: Request, surface: "admin" | "cli") => Promise<Response | undefined>;
   previews?: Pick<Previews, "list" | "close">;
   sideworkers?: Pick<Sideworkers, "list" | "closeForOwner" | "expanded">;
   auth: WebAuth;
@@ -130,6 +132,8 @@ export interface WebRoutesDeps {
   channelKinds: ChannelKinds;
   /** What checks their fields a form gives (a bot token: its shape, with Telegram) and says what a value is. */
   checks: ChannelChecks;
+  /** Why a channel of a kind is refused now, when it is a plugin's that is off or failed (`ChannelRegistry.refusal`). */
+  kindRefusal?: (kind: string) => string | undefined;
   /** Finds a workspace member's DM with a bot, for a channel to it. */
   messengers: Pick<MessengerSetup, "memberDm">;
   /** Their platforms (what an owner's id is). */
@@ -362,9 +366,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   // Its own fields' schema is the server's: a form renders the fields as they are.
   /** The store's channel ids (`ConfigStore.channelRef`): what `checkFields` names the other channels a token goes to by. */
   const ref = (household: Household, house: string, index: number) => config.channelRef(household, house, index);
-  const channelKinds = [...deps.channelKinds.values()].map(({ schema: _, ...view }): ChannelKindView => view);
+  // The kinds and platforms as known at each request (a plugin's come and go with it).
+  const channelKinds = () => [...deps.channelKinds.values()].map(({ schema: _, ...view }): ChannelKindView => view);
   // What a form needs of a platform (its checks are the server's: an id's, and which bot a token names).
-  const platforms = [...deps.platforms.values()].map(({ valid: _, botOf: _bot, ...view }) => view);
+  const platforms = () => [...deps.platforms.values()].map(({ valid: _, botOf: _bot, ...view }) => view);
 
   /**
    * A channel's own fields as a request gives them, checked against its kind: only the kind's fields; when it is
@@ -426,7 +431,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
             const described = issued || deps.generatedTokens?.generated(scope, value) ? describeCredential(value, "token") : { last4: null, length: null, fingerprint: null };
             return [[key, { ...described, ...(deps.credentialTimes?.of(scope) ?? { createdAt: null, updatedAt: null }) }]];
           })),
-          shown: read ? fieldsShown(deps.checks, channel) : {},
+          shown: read ? fieldsShown(deps.checks, channel, deps.channelKinds) : {},
           chat: read ? channel.chat : refused?.readable?.chat ?? "",
           pets: channel.pets.filter(name => { const pet = house.pets.find(pet => pet.name === name); return !pet || profileOf(pet).listedInChannel; }),
           default: defaultPet(channel) ?? null,
@@ -911,7 +916,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { files } = await petSkills(house!, pet!); const b = await bodyOf(request, z.strictObject({path:z.string(), revision:z.string()}));
       return json(await files.delete(b.path, b.revision));
     }],
-    ["GET", /^\/api\/me$/, async () => json({ version: deps.version, state: deps.state(), agents, channelKinds, platforms, providers: PROVIDERS, noteMax: NOTE_MAX, host } satisfies MeView)],
+    ["GET", /^\/api\/me$/, async () => json({ version: deps.version, state: deps.state(), agents, channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, noteMax: NOTE_MAX, host } satisfies MeView)],
     ["GET", /^\/api\/agents\/([^/]+)\/models$/, async ({ request, params: [agent] }) => {
       const key = new URL(request.url).searchParams.get("key");
       if (!key) throw new HouseholdError("choose a key before loading native models");
@@ -1071,6 +1076,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["POST", at("/channels"), async ({ request, params: [name] }) => {
       const { kind, chat, slackMember, owner: callerOwns, name: shown, note, pets, default: first, forwardGeneral, ...own } = await bodyOf(request, newChannelBody);
       if (slackMember !== undefined && kind !== "slack-private") throw new HouseholdError("Slack member is only for Slack channels.");
+      // A plugin's kind while the plugin is off or failed: said so, before anything else is weighed.
+      const refused = deps.kindRefusal?.(kind);
+      if (refused) throw new HouseholdError(refused);
       generalForwarding(deps.channelKinds, kind, forwardGeneral);
       ownFields(kind, own, { chat });
       const household = await config.load();
@@ -1102,6 +1110,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // the edit is refused under the config's lock, never written over that one.
       const { index, channel: known } = config.findChannel(household, name!, chat!);
       const id = config.channelRef(household, name!, index);
+      const refused = deps.kindRefusal?.(known.kind);
+      if (refused) throw new HouseholdError(refused);
       // A secret field left empty (the form never had it) stays as it is.
       for (const field of deps.channelKinds.get(known.kind)?.fields ?? []) if (field.secret && !own[field.key]?.trim()) delete own[field.key];
       ownFields(known.kind, own);
@@ -1383,7 +1393,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /** An API request's answer: its route's, or the failure its error stands for. */
   async function answer(request: Request, path: string, surface: "admin" | "cli" = "admin"): Promise<Response> {
     try {
-      return await deps.connectorRoutes?.(request) ?? await deps.scoutRoutes?.(request) ?? await deps.chatRoutes?.(request) ?? await deps.approvalRoutes?.(request, surface) ?? await api(request, path);
+      return await deps.connectorRoutes?.(request) ?? await deps.scoutRoutes?.(request) ?? await deps.chatRoutes?.(request) ?? await deps.approvalRoutes?.(request, surface) ?? await deps.pluginRoutes?.(request, surface) ?? await api(request, path);
     } catch (error) {
       if (error instanceof InstructionFileError) return failure(error.status, error.message);
       if (error instanceof MemoryError) return failure(error.status, error.message);

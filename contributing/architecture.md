@@ -111,16 +111,20 @@ The daemon listens on:
 | Proxy and relay, two ports chosen once in 20000–32000 (`infra/gateway-ports.ts`) | bots' VMs | a per-bot token |
 | HTTP endpoint channels (beta), each on its configured address and port | outside callers | the channel's own token; only when the workspace turns the feature on (`app/channels.ts`) |
 
-Once the start has completed, `runDaemon` installs `guardStrayErrors` (`app/stray-errors.ts`) on `process`, removed at
-stop: an `unhandledRejection` or `uncaughtException` (each of which ends a Bun process by default) is logged under a
+`runDaemon` installs `guardStrayErrors` (`app/stray-errors.ts`) on `process` before the start, removed at stop: the one
+owner of what an error nothing handled does. Its stack is first matched to a plugin (`pluginOfStack`, a frame under
+`<stateDir>/plugins/<id>/` or `src/plugins/<id>/`, kept in the release binary by its embedded source map): after the
+start, a plugin's error is one log line naming it, that plugin is failed and turned off, and it counts toward no crash
+loop. Otherwise, once the start has completed, an `unhandledRejection` or `uncaughtException` (each of which ends a Bun process by default) is logged under a
 ref with its kind and its words and first stack frames redacted, then cut to 2 KB, and the daemon runs on; of each
 kind, those past five a minute are one count line. `redact` from `startDaemon` takes out credential shapes and every
 secret value the daemon holds or has seen since its start (`secretMemory`, bounded: the config's as read or applied,
 sign-in tokens as published, bots' relay tokens, connectors', every scout run's), so a token that rotated or a secret
 removed is still caught; failures logged under a ref (`failureLog`) use the same set. More than five uncaught
 exceptions within 60 s run the normal stop path (as a signal does) for at most 5 s, then exit 1, for the supervisor to
-restart it; errors meanwhile are only counted. During the start Bun's default stands (exit, never a half-started
-daemon). A synchronous hang is not caught. The count since the start is `StatusReport.strayErrors`.
+restart it; errors meanwhile are only counted, and the plugins' crash-loop breaker is told of the exit
+(`StartMarker.exited`). During the start every error is logged and exits 1 (never a half-started daemon), recorded
+first as the death of the plugin it names (`StartMarker.died`). A synchronous hang is not caught. The count since the start is `StatusReport.strayErrors`.
 
 The web admin is optional: if its port is taken or the bundle fails, the daemon logs why and runs without it.
 History search runs in a separate process (`infra/history-runner.ts`) so a slow SQLite query can be killed without

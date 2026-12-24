@@ -7,12 +7,16 @@
 // is set); and an environment's NODE_ENV (`test`, `development`) overrides `--production`, so the build sets it
 // itself. Both replace `process.env.NODE_ENV` with "production": nothing the daemon bundles reads it
 // (src/infra/web-bundle.ts only names it, as a string, for the web build).
+//
+// `--sourcemap`: the source map is embedded in the binary, so an error's stack names the source file it came from
+// (`src/plugins/<id>/daemon.ts`), not an offset in the bundle: what attributes a bundled plugin's error to it
+// (app/plugin-breaker.ts `pluginOfStack`). The build also writes it beside the binary; the release leaves that out.
 export const RELEASE_BUILD_ENV = { NODE_ENV: "production" } as const;
 
 /** The command that compiles `house` (or `entry`, for a test) for `target` (a `bun-…` target, or `bun` for this machine). */
 export function releaseBuildArgv(options: { target: string; googleSecret: string; outfile: string; metafile?: string; entry?: string }): string[] {
   return [
-    "bun", "build", "--compile", `--target=${options.target}`, "--production",
+    "bun", "build", "--compile", `--target=${options.target}`, "--production", "--sourcemap",
     "--define", `HOUSEHOLD_BUNDLED_GOOGLE_SECRET=${JSON.stringify(options.googleSecret)}`,
     options.entry ?? "src/cli/main.ts", "--outfile", options.outfile, ...(options.metafile ? [`--metafile=${options.metafile}`] : []),
   ];

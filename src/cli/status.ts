@@ -1,3 +1,5 @@
+import { pluginLine } from "../app/plugin-host";
+import type { PluginStatus } from "../app/daemon";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine, type KeptVm } from "../app/deletions";
 import type { HeldWorkspace, PlacementProblem } from "../app/daemon";
 import { pausedWords } from "../core/resource-state";
@@ -85,6 +87,9 @@ export function approvalLines(report: { approvals?: { waiting: number; unreadabl
     ...(unreadable ? [`approvals: ${unreadableApprovalsLine(unreadable)} (house doctor)`] : []),
   ];
 }
+
+/** What `house status` says of the plugins not working, or listening on ports (`StatusReport.plugins`). */
+export const pluginLines = (report: { plugins?: PluginStatus[] }): string[] => (report.plugins ?? []).map(pluginLine);
 
 /** What `house status` says of the data the database's migration left as it was (`StatusReport.dataProblems`). */
 export function dataLines(report: { dataProblems?: string[]; parked?: string[]; backup?: string[]; strayErrors?: number }): string[] {

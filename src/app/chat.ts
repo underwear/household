@@ -25,7 +25,7 @@ import type { Board, Dialogs } from "./dialogs";
 import type { Delivery, DeliveryUpdate } from "./delivery";
 import type { Conversation } from "./history";
 import { TokenBucket } from "./token-bucket";
-import { knownChannelKinds } from "./kinds";
+import { knownChannelKinds, knownPlatforms, type ChannelKinds, type Platforms } from "./kinds";
 import { Live, LIVE_TIMING, type LiveSpot, type LiveTiming } from "./live";
 import { CLOCK, type Clock } from "../core/clock";
 import { coreChatCommands, type ChatCommands, type StopOutcome } from "../core/chat-command";
@@ -333,6 +333,8 @@ export class Chat {
   private readonly live: Live;
   /** What a person may type for Household to do (`/stop`): Household's own unless given. */
   private readonly commands: ChatCommands;
+  /** The kinds and platforms known now (core's and the plugins' on). */
+  private readonly known: { kinds(): ChannelKinds; platforms(): Platforms };
 
   constructor(
     private readonly delivery: Pick<Delivery, "send" | "answered" | "reject" | "interrupt" | "fenced">,
@@ -345,9 +347,10 @@ export class Chat {
      */
     private readonly records: ChatRecords & ChatIds & KeyValueStore & { readonly incarnations: Pick<IncarnationStore, "current" | "historyFloor"> },
     private readonly limits = LIMITS,
-    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, post: PostRef) => string | undefined } = {},
+    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, post: PostRef) => string | undefined; known?: { kinds(): ChannelKinds; platforms(): Platforms } } = {},
   ) {
-    this.channels = new ChatChannels(open, events, records, limits.stopWaitMs);
+    this.known = options.known ?? { kinds: knownChannelKinds, platforms: knownPlatforms };
+    this.channels = new ChatChannels(open, events, records, limits.stopWaitMs, this.known);
     this.live = new Live(events, options.timing ?? LIVE_TIMING, options.clock ?? CLOCK);
     this.commands = options.commands ?? coreChatCommands();
     this.endedCard = options.endedCard;
@@ -443,7 +446,7 @@ export class Chat {
     if (!found) return {};
     const web = this.webSpot(house, pet);
     const or = (spot: Spot | undefined): Target => (usable({ spot }) ? { spot: spot! } : web ? { spot: web } : {});
-    const kinds = knownChannelKinds();
+    const kinds = this.known.kinds();
     const spec = (spot: Spot) => kinds.get(this.channels.configOf(house, spot.key)?.kind ?? "");
     if (profileOf(found).home === "own") {
       const named = homeChannel(kinds, this.channels.house(house)!, found);
@@ -502,7 +505,7 @@ export class Chat {
   private privateHome(house: string, pet: string): Target {
     const home = this.household(house, pet, undefined, false);
     const config = home.spot && this.channels.configOf(house, home.spot.key);
-    if (config && audienceOf(knownChannelKinds(), config.kind) === "private") return home;
+    if (config && audienceOf(this.known.kinds(), config.kind) === "private") return home;
     const web = this.webSpot(house, pet);
     return web ? { spot: web } : {};
   }
@@ -523,7 +526,7 @@ export class Chat {
     // Its one messenger chat: a built-in channel (the web chat) does not count, and gets the words only when the pet
     // has no chat that can hold a conversation (none, or only an HTTP endpoint, which answers its requests only).
     const spots = this.channels.spotsOf(house, pet).spots;
-    const spec = (spot: Spot) => knownChannelKinds().get(this.channels.configOf(house, spot.key)?.kind ?? "");
+    const spec = (spot: Spot) => this.known.kinds().get(this.channels.configOf(house, spot.key)?.kind ?? "");
     const configured = spots.filter((spot) => !spec(spot)?.builtin);
     if (!configured.some((spot) => !spec(spot)?.oneWay)) {
       const web = spots.find((spot) => spec(spot)?.builtin);
@@ -627,7 +630,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   /** The house's built-in channel (the web chat): its key and Household's id of it; none for a house Chat does not follow. */
   builtinChannel(house: string): { key: string; id: string; name: string } | undefined {
     const config = this.channels.house(house)?.channels.find((candidate) => this.channels.isBuiltin(house, channelKey(candidate)));
-    return config && { key: channelKey(config), id: this.records.channelId(house, channelKey(config)), name: channelName(knownChannelKinds(), config) };
+    return config && { key: channelKey(config), id: this.records.channelId(house, channelKey(config)), name: channelName(this.known.kinds(), config) };
   }
 
   /**
@@ -639,7 +642,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const config = spot && this.channels.configOf(house, spot.key);
     const found = this.channels.spotsOf(house, pet).found;
     if (!spot || !config || !found) return undefined;
-    const kinds = knownChannelKinds();
+    const kinds = this.known.kinds();
     const named = profileOf(found).home === "own" ? homeChannel(kinds, this.channels.house(house)!, found) : undefined;
     const chosen = named === "web" ? this.channels.isBuiltin(house, spot.key) : named !== undefined && channelKey(named) === spot.key;
     return { channel: this.records.channelId(house, spot.key), name: channelName(kinds, config), default: !chosen };
@@ -997,7 +1000,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const where = { ...spot.place, ...petPlace(found, spot.place.id), kind: spot.place.kind };
     if (!open) {
       const config = this.channels.house(house)?.channels.find((candidate) => channelKey(candidate) === spot.key);
-      throw new HouseholdError(`channel ${config ? channelName(knownChannelKinds(), config) : spot.key} of workspace ${house} is not open (see the daemon's log); the reply was not sent`);
+      throw new HouseholdError(`channel ${config ? channelName(this.known.kinds(), config) : spot.key} of workspace ${house} is not open (see the daemon's log); the reply was not sent`);
     }
     if (!this.budget("replies", house, pet).take()) throw new HouseholdError(`too many replies (over ${repliesPerMinute} a minute): not sent, wait a little`);
     const live = this.live.turnOf(house, pet);
@@ -1608,7 +1611,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         await this.receive(house, key, channel, { ...rawEnvelope!, text }, pet.name);
       },
       retainsIncomingSecrets: channel.retainsIncomingSecrets,
-      ...(audienceOf(knownChannelKinds(), config.kind) === "private" ? { privately: <S>(card: OwnerCard<S>, signal: AbortSignal) => this.ownerCardAt(house, pet?.name ?? "", { key, channel, place }, card, signal, secretFor) } : {}),
+      ...(audienceOf(this.known.kinds(), config.kind) === "private" ? { privately: <S>(card: OwnerCard<S>, signal: AbortSignal) => this.ownerCardAt(house, pet?.name ?? "", { key, channel, place }, card, signal, secretFor) } : {}),
       remove: async () => {
         if (!channel.removeMessage) throw new Error("This channel cannot remove sensitive messages");
         await channel.removeMessage(incomingRef);
@@ -1630,7 +1633,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const shown = Object.keys(message.external).length > 0 ? message.external : undefined;
     // A group's shared conversation (a group without topics: no General to forward): every message reaches a bot, which
     // steps in when it is its turn. Addressed only by what names it: never by the conversation a message continues.
-    const spec = knownChannelKinds().get(config.kind);
+    const spec = this.known.kinds().get(config.kind);
     const group = spec?.audience === "group" && !spec.forwardsGeneral && place.id === inbox.id && pet ? { addressed: addressedTo(pet.name, message, quoted, on, configured.pets.filter(p => config.pets.includes(p.name))) } : undefined;
     const envelope: Envelope = {
       from: { id: this.records.personId(house, message.from.ref), name: message.from.name, trust },
@@ -1645,11 +1648,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       if (this.channels.isBuiltin(house, key)) return pet ? this.choose(house, channel, config, message, envelope, where, pet.name) : undefined;
       return this.choose(house, channel, config, message, envelope, where);
     }
-    if (!pet) return this.events.error(`workspace ${house}: a message through channel ${channelName(knownChannelKinds(), config)}, which has no bots, was ignored`);
+    if (!pet) return this.events.error(`workspace ${house}: a message through channel ${channelName(this.known.kinds(), config)}, which has no bots, was ignored`);
     if (message.kind === "reaction") return this.reacted(house, pet.name, message, on, envelope, where);
     // An edit is for the pet that got the message it changes; one that has left the channel gets nothing more of it.
     if (original && original.pet !== pet.name) {
-      return this.events.info(`workspace ${house}: an edit of ${original.id} was dropped: ${original.pet || "no bot"} got it, and is not in channel ${channelName(knownChannelKinds(), config)} now`);
+      return this.events.info(`workspace ${house}: an edit of ${original.id} was dropped: ${original.pet || "no bot"} got it, and is not in channel ${channelName(this.known.kinds(), config)} now`);
     }
     // One of a message a replaced bot got: the bot now under the name never had it.
     if (original && !this.ownNow(house, pet.name, original)) {
@@ -1756,7 +1759,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    */
   private async misdirected(house: string, key: string, channel: Channel, config: ChannelConfig, configured: House, message: InboundMessage & { kind: "text" }): Promise<void> {
     if (!channel.answer || message.edits !== undefined || message.relayed) return;
-    if (audienceOf(knownChannelKinds(), config.kind) === "group" && this.channels.trust(house, message.from.ref, key) !== "owner") return;
+    if (audienceOf(this.known.kinds(), config.kind) === "group" && this.channels.trust(house, message.from.ref, key) !== "owner") return;
     const name = `${house}/${key}/${message.from.ref}`;
     const last = this.misdirectedAt.get(name);
     if (last !== undefined && Date.now() - last < MISDIRECTED_EVERY_MS) return;

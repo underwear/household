@@ -30,7 +30,7 @@ import { resolvePaths, type Paths } from "../infra/paths";
 import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalLines, removeChannelLine, runMore } from "./commands";
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
-import { approvalLines, channelLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
+import { approvalLines, pluginLines, channelLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { configKeys, deviceSignin, forgetSignin, startCredentialSources, type StartedSource } from "../app/credential-sources";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
@@ -46,6 +46,7 @@ import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
 import { CONNECTOR_USAGE, runConnectors } from "./connectors";
 import { APPROVALS_USAGE, runApprovals } from "./approvals";
+import { addPluginChannel, PLUGIN_USAGE, runPlugins } from "./plugins";
 import { INBOX_USAGE, runInboxes } from "./inboxes";
 import { formatHosts } from "../core/secrets";
 import { credentialWords } from "../core/credentials";
@@ -96,7 +97,7 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  add or remove an allowlist entry: host, host:port (443 when left out),
                                  '*.example.com' (its subdomains at any depth, not example.com itself), or
                                  '*' / '*:*' (any public host on 443 / any port; never private addresses)
-  house channel add <workspace> --kind telegram-dm|telegram-private|telegram-group|telegram-plain-group|slack-private [--app-token -] --chat <id> [--bots a,b] [--default a] [--name <name>] [--note <text>]
+  house channel add <workspace> --kind telegram-dm|telegram-private|telegram-group|telegram-plain-group|slack-private|<a plugin's kind> [--app-token -] --chat <id> [--bots a,b] [--default a] [--name <name>] [--note <text>] [--setting <field>=<value>]...
                                  a chat of the workspace: a private chat with a bot (its token from @BotFather, pasted
                                  when asked or piped in, never on the command line; checked with Telegram as the web UI does; chat:
                                  your Telegram user id), its bots (default: who gets unaddressed messages, and General
@@ -136,6 +137,7 @@ ${MORE_USAGE}
 ${ENDPOINT_USAGE}
 ${CONNECTOR_USAGE}
 ${APPROVALS_USAGE}
+${PLUGIN_USAGE}
 ${INBOX_USAGE}
 ${VOLUME_USAGE}
 ${FEATURES_USAGE}
@@ -362,6 +364,7 @@ async function status(paths: Paths): Promise<void> {
   for (const line of dataLines(report)) say(line);
   for (const line of approvalLines(report)) say(line);
   for (const line of degradedLines(report)) say(line);
+  for (const line of pluginLines(report)) say(line);
   for (const line of signedOutLines(report)) say(line);
   if (report.petStatusUnavailable) say("bot statuses: unavailable; could not read runtime status");
   if (report.petStatusAgeMs !== undefined) say(`bot statuses: cached (${Math.floor(report.petStatusAgeMs / 1000)}s old); could not refresh runtime status`);
@@ -516,6 +519,12 @@ async function main(argv: string[]): Promise<void> {
     const pets = values.pets?.split(",").map((pet) => pet.trim()).filter(Boolean);
     const { kind, chat, default: first, name } = values;
     if (kind === "http-endpoint") throw new UsageError("an HTTP endpoint (beta) has its own commands: house endpoint add");
+    // A kind a plugin brings is known only to the running Household: added through its API, its plugin's checks run
+    // there (and a plugin that is off or failed is said so). Its fields are given with --setting <field>=<value>.
+    if (!knownChannelKinds().has(kind)) {
+      say(await addPluginChannel(paths, args[1]!, { kind, chat, ...(pets ? { pets } : {}), ...(first ? { default: first } : {}), ...(name ? { name } : {}), ...(values.note ? { note: values.note } : {}), ...(values.setting ? { setting: values.setting } : {}) }));
+      return;
+    }
     // The shell's history and the process list keep a command line: a bot token is pasted (hidden) or piped in.
     if (values.token !== undefined) throw new UsageError("a bot token never goes on the command line, where the shell's history and the process list keep it: leave --token out, and paste it when asked (hidden) or pipe it in");
     // A kind whose app also has an app-level token (Socket Mode) takes both as secrets.
@@ -601,6 +610,7 @@ async function main(argv: string[]): Promise<void> {
   if (await runEndpoints(paths, command, args, values)) return;
   if (await runConnectors(paths, command, args, values)) return;
   if (await runApprovals(paths, command, args, values)) return;
+  if (await runPlugins(paths, config, command, args, values)) return;
   if (await runInboxes(paths, command, args)) return;
   if (await runScouts(paths, command, args, values)) return;
   if (await runMigrate(paths, command, args, values)) return;

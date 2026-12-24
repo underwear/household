@@ -3136,10 +3136,11 @@ test("as a process: once started, an error nothing handles is logged under a ref
     expect(said).not.toContain(secret);
     expect(existsSync(loop.paths.socket)).toBe(false);
 
-    // While it starts, Bun's own handling stands: it exits, never runs on half started.
+    // While it starts it exits with 1, never runs on half started: the guard (installed from the start, for the plugins'
+    // crash-loop breaker) says it once in the log, as Bun's own handling would have on stderr.
     expect(await starting.proc.exited).toBe(1);
     expect(await starting.output).toContain("thrown while starting");
-    expect(log(starting.paths)).not.toContain("unexpected error");
+    expect(log(starting.paths).split("\n").filter((line) => line.includes("unexpected error"))).toEqual([expect.stringMatching(/an unexpected error while Household starts \(ref [0-9a-f]+, an exception nothing caught\): Error: thrown while starting .*; Household stops/)]);
   } finally {
     some.proc.kill(); // exact PIDs: only these test daemons, if a check above failed
     loop.proc.kill();

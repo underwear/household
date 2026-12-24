@@ -36,3 +36,56 @@ test("with the release's flags and environment a package resolves to its product
   expect(compile({ ...process.env, ...RELEASE_BUILD_ENV }, "release")).toEqual(["node_modules/fixture/production.js"]);
   expect(compile({ ...process.env, NODE_ENV: "development" }, "other")).toEqual(["node_modules/fixture/development.js"]);
 }, 60_000);
+
+/** A plugin folder made for the release-build test: its manifest and `files`. */
+function pluginFolder(id: string, files: Record<string, string>): string {
+  const root = join(tempDir(), id);
+  const all = { "package.json": JSON.stringify({ name: `household-plugin-${id}`, version: "1.0.0", type: "module", engines: { household: ">=0.21.0 <0.22.0" }, household: { id, label: id, description: "A fixture.", entry: { daemon: "./daemon.ts" }, grants: [] } }), ...files };
+  for (const [path, text] of Object.entries(all)) {
+    mkdirSync(join(root, path, ".."), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+  return root;
+}
+
+test("in the compiled binary: a local .ts plugin loads; a refused one never reaches the loader and nothing goes to the network; a bundled plugin's stray error is attributed to it by its source path", async () => {
+  expect(releaseBuildArgv({ target: "bun", googleSecret: "", outfile: "x" })).toContain("--sourcemap");
+  const out = tempDir();
+  const binary = join(out, "plugin-host");
+  const argv = releaseBuildArgv({ target: "bun", googleSecret: "", outfile: binary, entry: "test/fixtures/plugin-release/entry.ts" });
+  expect(Bun.spawnSync(argv, { cwd: REPO, env: { ...process.env, ...RELEASE_BUILD_ENV }, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
+  const notes = pluginFolder("notes", { "daemon.ts": 'import { greeting } from "./lib/greeting.ts";\nexport const activate = () => { void greeting; return undefined; };\n', "lib/greeting.ts": "export const greeting = 'hi';\n" });
+  const bare = pluginFolder("bare", { "daemon.ts": 'import pad from "left-pad";\nexport const activate = () => { void pad; return undefined; };\n' });
+  // Any request at all (a package registry, through a proxy or not) lands here, and fails the test.
+  const requests: string[] = [];
+  const sink = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => { requests.push(request.url); return new Response("no", { status: 500 }); } });
+  const sinkUrl = `http://127.0.0.1:${sink.port}`;
+  const stateDir = tempDir(), report = join(out, "report.json");
+  try {
+    const run = Bun.spawn([binary, stateDir, notes, bare, report], {
+      cwd: tempDir(), // no bunfig.toml where it runs: the scan is what keeps Bun from installing anything
+      env: { PATH: process.env.PATH ?? "", HOME: tempDir(), HTTP_PROXY: sinkUrl, HTTPS_PROXY: sinkUrl, http_proxy: sinkUrl, https_proxy: sinkUrl, NPM_CONFIG_REGISTRY: `${sinkUrl}/`, BUN_CONFIG_REGISTRY: `${sinkUrl}/` },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const killer = setTimeout(() => run.kill(), 30_000);
+    const code = await run.exited;
+    clearTimeout(killer);
+    expect({ code, stderr: code === 0 ? "" : await new Response(run.stderr).text() }).toEqual({ code: 0, stderr: "" });
+    const shown = JSON.parse(readFileSync(report, "utf8")) as { plugins: { id: string; state: string; reason?: string }[]; addRefused?: string; loaderCalled: string[]; lines: string[] };
+    expect(shown.addRefused).toBe('refused: daemon.ts:1: "left-pad": a package import is not allowed (Bun would fetch it from the internet); a plugin imports only its own files');
+    expect(shown.plugins.find((each) => each.id === "notes")).toEqual({ id: "notes", state: "active" });
+    expect(shown.plugins.find((each) => each.id === "bare")).toMatchObject({ state: "failed", reason: 'daemon.ts:1: "left-pad": a package import is not allowed (Bun would fetch it from the internet); a plugin imports only its own files' });
+    expect(shown.loaderCalled).toEqual(["notes"]);
+    const ticker = shown.plugins.find((each) => each.id === "ticker")!;
+    expect(ticker.state).toBe("failed");
+    expect(ticker.reason).toMatch(/^an error nothing handled came from its code \(ref [0-9a-f]{8}\); turn it on again to try it once more$/);
+    // Household's guard said it once, the plugin named; notes, another plugin, runs on.
+    const said = shown.lines.filter((line) => line.includes("stray from the ticker"));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toStartWith("an unexpected error from plugin ticker's code");
+    expect(said[0]).toContain("src/plugins/ticker/daemon.ts");
+    expect(requests).toEqual([]);
+  } finally {
+    await sink.stop(true);
+  }
+}, 120_000);

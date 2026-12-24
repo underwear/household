@@ -234,8 +234,12 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
   ]);
   /** Problems already logged, by `house/key`: a reload logs only what is new. */
   let logged = new Map<string, string>();
-  /** Each channel opened on the last call: whose (its messenger) and which workspace's (an opened channel is one workspace's). */
-  let held = new Map<Channel, { messenger: MessengerContribution; house: string }>();
+  /**
+   * Whose each channel instance ever opened is, for good (never cleared): its messenger and its workspace. An instance
+   * given again for another workspace, or by another messenger, opens nothing, even after reloads without it: a
+   * channel's posts go to one workspace only (ChatChannels binds its wrapper to the instance).
+   */
+  const owners = new WeakMap<Channel, { messenger: MessengerContribution; house: string }>();
   /** The messengers that gave back channels they were not asked of on the last call (said once, while they go on). */
   let strays = new Set<MessengerContribution>();
   return (houses) => {
@@ -269,11 +273,12 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
         const channel = result?.channel;
         if (!channel) { if (typeof result?.problem === "string") results.set(id, { problem: result.problem }); continue; }
         // One instance is one channel, one messenger's, one workspace's.
-        const now = nextHeld.get(channel), before = held.get(channel);
-        if ((now && now.id !== id) || (before && (before.messenger !== messenger || before.house !== one.house.name))) {
+        const now = nextHeld.get(channel), first = owners.get(channel);
+        if ((now && now.id !== id) || (first && (first.messenger !== messenger || first.house !== one.house.name))) {
           results.set(id, { problem: "its messenger gave a channel another one has" });
           continue;
         }
+        if (!first) owners.set(channel, { messenger, house: one.house.name });
         nextHeld.set(channel, { messenger, house: one.house.name, id });
         results.set(id, { channel });
       }
@@ -294,7 +299,6 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
     }
     for (const house of houses) if (!opened.has(house.name)) opened.set(house.name, new Map());
     logged = nextLogged;
-    held = nextHeld;
     strays = nextStrays;
     return opened;
   };

@@ -268,6 +268,21 @@ test("one instance is one channel: a messenger giving it for two channels, or on
   expect(open(fifth).get("work")!.get("other-chat:x")).toEqual(TAKEN);
 });
 
+test("an instance stays the first workspace's for good: after a reload without it, given for another workspace, it opens nothing", () => {
+  const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
+  const shared = new FakeChannel();
+  let gives: (wanted: readonly WantedChannel[]) => Map<string, Opened> = (wanted) => new Map(wanted.map(({ id }) => [id, { channel: shared }]));
+  const fake: MessengerContribution = { reconcile: (wanted) => gives(wanted) };
+  const open = openChannels({ state: new SqliteStore(":memory:"), events, messengers: () => new Map([["fake-chat", fake]]) });
+  expect(open(messengerHouses(["work", "a"])).get("work")!.get("fake-chat:a")!.channel).toBe(shared);
+  gives = () => new Map();
+  open(messengerHouses());
+  gives = (wanted) => new Map(wanted.map(({ id }) => [id, { channel: shared }]));
+  expect(open(messengerHouses(["home", "b"])).get("home")!.get("fake-chat:b")).toEqual({ problem: "its messenger gave a channel another one has" });
+  // Back to its own workspace, it opens again.
+  const back = open(messengerHouses(["work", "a"])).get("work")!.get("fake-chat:a"); expect(back?.problem).toBeUndefined(); expect(back!.channel).toBe(shared);
+});
+
 test("a messenger that throws leaves its own channels closed, saying so; the others open, and the next reload goes on", () => {
   const lines: string[] = [];
   const events = new EventLog(join(tempDir(), "events.jsonl"), (line) => lines.push(line));

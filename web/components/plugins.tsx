@@ -1,0 +1,85 @@
+import { useCallback, useEffect, useState } from "react";
+import { api, type PluginView } from "../api";
+import { useDialog } from "./dialog";
+import { Switch } from "./fields";
+import { Section } from "./layout";
+
+/** A plugin's state in the owner's words. */
+function stateWords(plugin: PluginView): string {
+  if (plugin.state === "active") return "On";
+  if (plugin.state === "disabled") return plugin.enabled ? "Turning on" : "Off";
+  if (plugin.state === "degraded") return `Not working fully: ${plugin.reason ?? "see the log"}`;
+  return `Failed: ${plugin.reason ?? "see the log"}`;
+}
+
+/** One plugin: what it is, where from, its state in words, what it may do; its switch. */
+export function PluginRow({ plugin, onToggle }: { plugin: PluginView; onToggle: (on: boolean) => void }) {
+  return (
+    <li className="stack gap-1">
+      <div className="cluster gap-3 between">
+        <div>
+          <strong>{plugin.label}</strong> <span className="muted">{plugin.id} {plugin.version} · {plugin.source === "bundled" ? "built in" : plugin.override ? "local, replaces the built-in one" : "local"}</span>
+        </div>
+        <div className="cluster gap-2">
+          {/* A failed plugin household.yaml still has on: tried again, or turned off by the switch. */}
+          {plugin.state === "failed" && plugin.enabled && <button type="button" className="btn small" onClick={() => onToggle(true)}>Try again</button>}
+          <Switch label={`${plugin.label} on`} hideLabel on={plugin.enabled} onChange={onToggle} />
+        </div>
+      </div>
+      <p className="muted">{plugin.description}</p>
+      <p>{stateWords(plugin)}</p>
+      {plugin.grants.length > 0 && <p className="muted">It may: {plugin.grants.map((grant) => grant.words).join("; ")}.</p>}
+      {plugin.ports.length > 0 && <p className="muted">Listens on port{plugin.ports.length === 1 ? "" : "s"} {plugin.ports.join(", ")}.</p>}
+      {plugin.unstable && <p className="muted">Its contract is not frozen yet: it works with this minor version of Household only.</p>}
+    </li>
+  );
+}
+
+/**
+ * Settings → Plugins (p3-design.md §8): every plugin, built in or local, with what it may do and whether it is on; a
+ * switch turns one on or off (and tries a failed one again), after a confirmation. Adding a local plugin is done on
+ * this computer with `house plugin add`: the page says so.
+ */
+export function PluginsSection({ notify }: { notify: (text: string, warning?: boolean) => void }) {
+  const [plugins, setPlugins] = useState<PluginView[]>();
+  const [unknownLocal, setUnknownLocal] = useState<string>();
+  const [error, setError] = useState("");
+  const dialog = useDialog();
+  const load = useCallback(async () => {
+    try {
+      const view = await api.plugins();
+      setPlugins(view.plugins);
+      setUnknownLocal(view.unknownLocal);
+      setError("");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+  const toggle = (plugin: PluginView, on: boolean) =>
+    dialog.open({
+      title: on ? `Turn ${plugin.label} on?` : `Turn ${plugin.label} off?`,
+      body: on
+        ? plugin.state === "failed" ? "Household tries it again. A plugin runs as Household itself." : "A plugin runs as Household itself: it may do what it lists here."
+        : "Its code stops at once. What it keeps (its data, its settings) stays, for when it is on again.",
+      confirmLabel: on ? (plugin.state === "failed" ? "Try again" : "Turn on") : "Turn off",
+      danger: !on,
+      onConfirm: async () => {
+        const answer = await api.togglePlugin(plugin.id, on);
+        notify(`${plugin.label}: ${answer.done}${answer.applying ? " (still applying)" : ""}`, answer.plugin.state === "failed");
+        await load();
+      },
+    });
+  return (
+    <Section title="Plugins" hint="Built-in and local plugins. A plugin runs as Household and could read every secret it holds: add only code you trust as much as Household itself.">
+      {error && <p className="error" role="alert">{error}</p>}
+      {plugins?.length === 0 && <p className="muted">No plugins yet.</p>}
+      <ul className="stack gap-3 plugin-list">
+        {plugins?.map((plugin) => <PluginRow key={plugin.id} plugin={plugin} onToggle={(on) => toggle(plugin, on)} />)}
+      </ul>
+      {unknownLocal && <p className="error">Local plugins are unknown now: {unknownLocal}</p>}
+      <p className="muted">To add a local plugin, run <code>house plugin add &lt;folder&gt;</code> on this computer: its folder is copied once and shown before you confirm.</p>
+      {dialog.element}
+    </Section>
+  );
+}

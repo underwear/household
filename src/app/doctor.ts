@@ -13,6 +13,7 @@ import { budgetProblems } from "../core/resources";
 import { workspaceProblems } from "../core/workspace-problems";
 import { pausedWords } from "../core/resource-state";
 import type { StatusReport } from "./daemon";
+import { pluginLine } from "./plugin-host";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine } from "./deletions";
 import { unreadableAgentsLine } from "./agent-records";
 import { unreadableApprovalsLine } from "./approval-routes";
@@ -181,7 +182,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
         const at = findings.findIndex((finding) => finding.ok && finding.text.startsWith(`key ${key} (`));
         if (at >= 0) findings.splice(at, 1);
       }
-      findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...signedOutFindings(status), ...paused);
+      findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...signedOutFindings(status), ...pluginFindings(status), ...paused);
       if (status.strayErrors) findings.push({ ok: true, warning: true, text: strayErrorsLine(status.strayErrors) });
     }
   } catch (error) {
@@ -232,6 +233,10 @@ export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords"
  * What the running daemon says of the connectors and sources of bots' tools not working now: each failed on its own,
  * the others carry on; a reload that finds it working again clears it.
  */
+/** The plugins not working: failed (a problem) or degraded (a warning), each with why (`StatusReport.plugins`). */
+export const pluginFindings = (status: Pick<StatusReport, "plugins">): Finding[] =>
+  (status.plugins ?? []).filter((plugin) => plugin.state === "failed" || plugin.state === "degraded").map((plugin): Finding => (plugin.state === "failed" ? { ok: false, text: pluginLine(plugin) } : { ok: true, warning: true, text: pluginLine(plugin) }));
+
 export function degradedFindings(status: Pick<StatusReport, "degraded">): Finding[] {
   return (status.degraded ?? []).map((trouble): Finding => ({ ok: false, text: `${troubleLine(trouble)} (the daemon's log says what failed; house reload tries again)` }));
 }

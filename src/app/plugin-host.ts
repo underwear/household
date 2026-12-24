@@ -1,0 +1,1312 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod";
+import { HouseholdError } from "../core/errors";
+import { QUEUED_UNAVAILABLE, type Channel } from "../core/channel";
+import type { MessengerContribution, MessengerDescription, Opened } from "../core/messenger";
+import type { House } from "../core/household";
+import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { ManifestError, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
+import { errorRef, type McpTool } from "../infra/mcp-server";
+import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
+import type { PluginRecord, PluginRecords } from "../infra/plugin-store";
+import { parseManifestText } from "../core/plugin-manifest";
+import type { BundledPlugin } from "./plugins";
+import type { LocalLoad } from "./plugin-loader";
+import type { StartMarker } from "./plugin-breaker";
+
+/*
+ * The plugin host (p3-design.md §3): which plugins there are (bundled ones from the registry, local ones from their
+ * records and their copies in the state dir), which are on (household.yaml's `plugins.<id>.enabled`), and their lives.
+ * Every entry into a plugin's code goes through `call`, bound to a generation: the describe-generation from its load
+ * to its end, an activation generation per `activate`. A failure, a timeout or turning it off ends the generation,
+ * and from then on everything it was given (ctx, its servers and timers, the wrappers of what it described and
+ * contributed) refuses. A plugin's failure is its own: it is `failed` or `degraded` with a reason, never Household.
+ */
+
+export const DESCRIBE_TIMEOUT_MS = 2_000;
+export const ACTIVATE_TIMEOUT_MS = 10_000;
+export const DEACTIVATE_TIMEOUT_MS = 5_000;
+export const IN_FLIGHT_WAIT_MS = 5_000;
+/** Timer callbacks failing this often within `TIMER_WINDOW_MS` make the plugin degraded. */
+const TIMER_FAILURES = 3;
+const TIMER_WINDOW_MS = 10 * 60_000;
+/** Names a tool's input may not have at any depth: who calls comes from core, never from arguments. */
+const IDENTITY_PROPERTIES = new Set(["house", "workspace", "pet", "bot", "agent"]);
+
+/** The plugins' folder in the state dir: local copies at `<id>/`, staging copies under `.staging/`. */
+export const pluginsDir = (stateDir: string) => join(stateDir, "plugins");
+export const stagingDir = (stateDir: string) => join(pluginsDir(stateDir), ".staging");
+
+/** A generation of a plugin's code: live until it ends, then everything bound to it refuses. */
+export class Generation {
+  private live = true;
+  /** Calls into the plugin's code under this generation, still running. */
+  inFlight = 0;
+  private readonly enders: (() => void)[] = [];
+  readonly controller = new AbortController();
+  constructor(readonly id: number) {}
+  get alive(): boolean { return this.live; }
+  onEnd(fn: () => void): void { if (this.live) this.enders.push(fn); else fn(); }
+  end(): void {
+    if (!this.live) return;
+    this.live = false;
+    this.controller.abort();
+    for (const fn of this.enders.splice(0)) { try { fn(); } catch { /* a resource that will not close: nothing more to do */ } }
+  }
+}
+
+/** Why a local plugin whose code changed in this run is not loaded again: Bun keeps the first code by its path. */
+export const RESTART_WORDS = "its code changed since Household loaded it: restart Household to load the new code";
+
+/** A plugin's failure as the owner or a bot is told it: its label and a ref to the log, never a stack or a path. */
+export class PluginFailure extends HouseholdError {
+  constructor(label: string, readonly reason: string) {
+    super(`plugin ${label}: ${reason}`);
+  }
+}
+
+/** Why a plugin failed, for its state: a failure's own words (without its label), or the error's message. */
+const reasonOf = (error: unknown) => (error instanceof PluginFailure ? error.reason : error instanceof Error ? error.message : String(error));
+
+/** The words for a plugin turned off whose handle is still used. */
+const offWords = (label: string) => `plugin ${label} is turned off`;
+
+/** A plugin as the API lists it. */
+export interface PluginView {
+  id: string;
+  label: string;
+  description: string;
+  version: string;
+  source: "bundled" | "local";
+  /** Whether household.yaml (or the default) wants it on. */
+  enabled: boolean;
+  state: PluginState;
+  reason?: string;
+  grants: { grant: string; words: string }[];
+  /** Its contract is not frozen yet (a messenger, D6). */
+  unstable: boolean;
+  /** The ports its servers listen on now. */
+  ports: number[];
+  /** A local plugin that replaces a bundled one of its id. */
+  override?: true;
+  /** Kept off by the crash-loop breaker: turning it on tries again. */
+  breaker?: true;
+  /** What it provides, by name (kinds, platforms, its switch, its context tag): reserved for it while it is installed. */
+  provides: string[];
+}
+
+/** One plugin the host knows. */
+interface Entry {
+  id: string;
+  source: "bundled" | "local";
+  manifest?: PluginManifest;
+  /** Its label before a manifest could be read: the id. */
+  label: string;
+  bundled?: BundledPlugin;
+  record?: PluginRecord;
+  state: PluginState;
+  reason?: string;
+  breaker?: true;
+  /** Wanted on by the config as last reconciled. */
+  wanted: boolean;
+  module?: HouseholdPlugin;
+  described?: Described;
+  describeGen?: Generation;
+  activation?: Activation;
+  settings: Record<string, unknown>;
+  timerFailures: number[];
+  /** Its messenger as core holds it (`messengerOf`): one object for the plugin, across its activations. */
+  messenger?: MessengerContribution;
+}
+
+interface Activation {
+  gen: Generation;
+  contributions: Contributions;
+  /** The wrapper of each channel object its messenger gave (`guardedChannel`): one per object for the activation. */
+  wrappers: WeakMap<object, object>;
+  servers: Set<PluginServer>;
+  listeners: ((settings: Record<string, unknown>) => void)[];
+}
+
+/** Where the host's ports come from and go: the core's, reserved before any plugin runs, and those plugins hold. */
+export class PortBook {
+  private bound = false;
+  private readonly held = new Map<number, string>();
+  constructor(readonly reserved: Set<number> = new Set()) {}
+  /** Reserves the core's ports (web, agent, the gateway's proxy and relay): no plugin may listen on one. */
+  reserve(...ports: (number | undefined)[]): void { for (const port of ports) if (port) this.reserved.add(port); }
+  /** The core's servers are bound: plugins may listen from now on. */
+  coreBound(): void { this.bound = true; }
+  get isCoreBound(): boolean { return this.bound; }
+  /** The plugin holding `port` now, if any. */
+  holder(port: number): string | undefined { return this.held.get(port); }
+  hold(port: number, id: string): void { this.held.set(port, id); }
+  release(port: number): void { this.held.delete(port); }
+  heldBy(id: string): number[] { return [...this.held].filter(([, holder]) => holder === id).map(([port]) => port).sort((a, b) => a - b); }
+  /** Why a config that moves the web or agent port to `ports` cannot be taken: a plugin holds one. */
+  problems(ports: { webPort?: number; agentPort?: number }, label: (id: string) => string): string[] {
+    return (["webPort", "agentPort"] as const).flatMap((key) => {
+      const port = ports[key];
+      const holder = port ? this.held.get(port) : undefined;
+      return holder ? [`daemon.${key}: port ${port} is held by plugin ${label(holder)}: choose another, or turn ${label(holder)} off first`] : [];
+    });
+  }
+}
+
+/** What `house status` and `house doctor` say of a plugin not working, or listening on ports (`StatusReport.plugins`). */
+export function pluginLine(plugin: { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true }): string {
+  const ports = plugin.ports?.length ? `; listens on port${plugin.ports.length === 1 ? "" : "s"} ${plugin.ports.join(", ")}` : "";
+  if (plugin.state === "failed" || plugin.state === "degraded") return `plugin ${plugin.label}: ${plugin.state}: ${plugin.reason ?? "see the log"}${plugin.breaker ? " (`house plugin enable " + plugin.id + "` tries it again)" : ""}${ports}`;
+  return `plugin ${plugin.label}${ports}`;
+}
+
+/** Who the caller of a plugin's tool is, as core placed it (the relay's identity). */
+export interface CallerOf {
+  (caller: { house: string; pet: string }): { bot: string; role: ToolCaller["role"] } | undefined;
+}
+
+export interface PluginHostDeps {
+  stateDir: string;
+  version: string;
+  bundled: readonly BundledPlugin[];
+  legacy?: Readonly<Record<string, { tables?: readonly string[]; features?: readonly string[] }>>;
+  /** The local plugins' records; refusing (its tables could not be made) leaves local plugins unknown this start. */
+  records: PluginRecords;
+  log: { info(line: string): void; warn(line: string): void; error(line: string): void };
+  /** Text as the log may keep it: every secret Household knows taken out. */
+  redact(text: string): string;
+  /** Ids reserved at run time: the features registry's names, core tools' prefixes. */
+  reservedIds(): Iterable<string>;
+  /** The channel kinds and platforms core has (no plugin may describe one). */
+  coreNames(): { kinds: Iterable<string>; platforms: Iterable<string> };
+  /** The workspaces as last applied (or read). */
+  houses(): readonly House[];
+  ports: PortBook;
+  marker: StartMarker;
+  /** Loads a local plugin's entry (app/plugin-loader.ts `loadLocalPlugin`). */
+  loader(load: LocalLoad): Promise<unknown>;
+  /** Core's own tools' full names: a plugin's may not be one. */
+  coreToolNames?(): Iterable<string>;
+  /** Who calls a tool: whose bot-scoped data, and the role. */
+  callerOf?: CallerOf;
+  timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number }>;
+  now?: () => number;
+}
+
+/**
+ * What every plugin is given as `lib`, frozen: no plugin can change it under another. (`z` is zod's module namespace,
+ * which no one can assign to; zod's own classes are not frozen, as zod changes them itself as it works.)
+ */
+const pluginLib = (): PluginLib => Object.freeze({
+  z,
+  userError: Object.freeze((message: string, status?: number) => Object.assign(new HouseholdError(message), status === undefined ? {} : { status })),
+  QUEUED_UNAVAILABLE,
+});
+
+/** `promise`, or a rejection with `words` after `ms` (the call goes on; its generation is ended by the caller). */
+function timed<T>(promise: Promise<T>, ms: number, words: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new TimedOut(words)), ms); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+class TimedOut extends Error {}
+
+/** The values of a channel config's secret fields, by its kind as the plugin described it (its token among them). */
+function secretFieldValues(entry: { described?: Described }, config: { kind: string } & Record<string, unknown>): string[] {
+  const kind = entry.described?.messenger?.kinds.find((each) => each.spec.kind === config.kind)?.spec;
+  const keys = new Set(["token", ...(kind?.fields ?? []).filter((field) => field.secret).map((field) => field.key)]);
+  const fields = config.fields && typeof config.fields === "object" ? config.fields as Record<string, unknown> : {};
+  return [...keys].flatMap((key) => [config[key], fields[key]]).filter((value): value is string => typeof value === "string" && value.length > 0);
+}
+
+/**
+ * The names of an object's own string-keyed properties and of the methods its class chain adds (not Object's own):
+ * what a copy of a plugin's object takes.
+ */
+function propertyNames(value: object): string[] {
+  const names = new Set(Object.keys(value));
+  for (let proto = Object.getPrototypeOf(value); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+    for (const name of Object.getOwnPropertyNames(proto)) if (name !== "constructor") names.add(name);
+  }
+  return [...names];
+}
+
+/**
+ * A plugin server's `fetch` as Bun calls it: refused (404) once its generation has ended, whatever is still in flight;
+ * a plugin's failure is a 500 that says only its own words (a `lib.userError`), else "internal error".
+ */
+export function generationFetch(gen: Generation, run: (request: Request) => Promise<Response>): (request: Request) => Promise<Response> {
+  return async (request) => {
+    if (!gen.alive) return new Response("not found", { status: 404 });
+    try {
+      return await run(request);
+    } catch (error) {
+      return new Response(error instanceof HouseholdError && !(error instanceof PluginFailure) ? error.message : "internal error", { status: 500 });
+    }
+  };
+}
+
+/** `obj[name]` as a function bound to `obj` (its `this`), or the value as it is. */
+function bound(obj: unknown, name: string): unknown {
+  const value = obj && typeof obj === "object" ? (obj as Record<string, unknown>)[name] : undefined;
+  return typeof value === "function" ? (...args: unknown[]) => (value as (...a: unknown[]) => unknown).apply(obj, args) : value;
+}
+
+/**
+ * What `activate` gave, copied: each contribution's members read once (methods bound to their object), so what is
+ * checked is what is kept, and a getter runs only here. Unknown keys are kept as names, for the check to refuse.
+ */
+function copyContributions(raw: unknown): Contributions {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object") throw new HouseholdError("activate gave something that is not its contributions");
+  const out: Record<string, unknown> = {};
+  for (const key of propertyNames(raw)) {
+    const value: unknown = (raw as Record<string, unknown>)[key];
+    if (value === undefined) continue;
+    if (key === "tools") out.tools = { tools: bound(value, "tools") };
+    else if (key === "context") out.context = { read: bound(value, "read") };
+    else if (key === "botData") out.botData = { archive: bound(value, "archive"), purge: bound(value, "purge"), holds: bound(value, "holds") };
+    else if (key === "messenger") out.messenger = { reconcile: bound(value, "reconcile") };
+    else if (key === "prompt") out.prompt = Object.freeze({ title: bound(value, "title"), for: bound(value, "for"), text: bound(value, "text") });
+    else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle") })) : value;
+    else out[key] = value;
+  }
+  return out as Contributions;
+}
+
+/** Whether a JSON Schema names an identity property at any depth. */
+function identityProperty(schema: unknown, depth = 0): string | undefined {
+  if (!schema || typeof schema !== "object" || depth > 32) return undefined;
+  if (Array.isArray(schema)) { for (const each of schema) { const found = identityProperty(each, depth + 1); if (found) return found; } return undefined; }
+  const record = schema as Record<string, unknown>;
+  const properties = record.properties;
+  if (properties && typeof properties === "object" && !Array.isArray(properties)) {
+    for (const name of Object.keys(properties)) if (IDENTITY_PROPERTIES.has(name.toLowerCase())) return name;
+  }
+  for (const value of Object.values(record)) { const found = identityProperty(value, depth + 1); if (found) return found; }
+  return undefined;
+}
+
+/** The longest problem line a plugin's messenger may have logged and shown. */
+const MESSENGER_PROBLEM_MAX = 300;
+
+/** The members every `Channel` has (core/channel.ts): what a plugin's channel must have to be taken as one. */
+const CHANNEL_METHODS = ["isSender", "start", "stop", "post", "notice", "setChoices", "resolve", "delivered", "react"] as const;
+const isChannelShaped = (value: unknown): value is object =>
+  !!value && typeof value === "object" && typeof (value as { inbox?: unknown }).inbox === "string" && CHANNEL_METHODS.every((name) => typeof (value as Record<string, unknown>)[name] === "function");
+
+export class PluginHost {
+  private readonly entries = new Map<string, Entry>();
+  /**
+   * The digest of each local plugin's code this run has tried to import, by id, set before the import (a load that
+   * failed halfway counts): never forgotten, a removal included, as Bun keeps a module by its path for the whole run.
+   */
+  private readonly attempted = new Map<string, string>();
+  /** Whose each channel object a plugin's messenger gave is, for good: its plugin and its workspace. */
+  private readonly channelOwners = new WeakMap<object, { plugin: string; house: string }>();
+  /** The newest wrapper of each such object (`guardedChannel`): an older activation's no longer stops it. */
+  private readonly latestWrapper = new WeakMap<object, object>();
+  private generations = 0;
+  private readonly lib = pluginLib();
+  private recordsProblem: string | undefined;
+  private readonly now: () => number;
+
+  constructor(private readonly deps: PluginHostDeps) {
+    this.now = deps.now ?? Date.now;
+  }
+
+  private timeout(kind: "describe" | "activate" | "deactivate" | "inFlight"): number {
+    return this.deps.timeouts?.[kind] ?? { describe: DESCRIBE_TIMEOUT_MS, activate: ACTIVATE_TIMEOUT_MS, deactivate: DEACTIVATE_TIMEOUT_MS, inFlight: IN_FLIGHT_WAIT_MS }[kind];
+  }
+
+  /** The label of a plugin, for the owner's words. */
+  label(id: string): string { return this.entries.get(id)?.label ?? id; }
+
+  /** Whether `id` is a plugin the host knows (installed, bundled or local). */
+  knows(id: string): boolean { return this.entries.has(id); }
+
+  /** The local plugins whose code runs now. */
+  activeLocal(): string[] {
+    return [...this.entries.values()].filter((entry) => entry.source === "local" && entry.describeGen?.alive).map((entry) => entry.id);
+  }
+
+  // ---- failure isolation -------------------------------------------------------------------------------------------
+
+  /** Logs a plugin's failure under a ref (redacted), and the words for the owner. */
+  private failureWords(entry: Entry, what: string, error: unknown): string {
+    const ref = errorRef();
+    let words: string;
+    try { words = this.deps.redact(String(error instanceof Error ? error.message : error)).slice(0, 500); } catch { words = "(its message withheld)"; }
+    this.deps.log.error(`plugin ${entry.id}: ${what} failed (ref ${ref}): ${words}`);
+    return `${what} failed (ref ${ref})`;
+  }
+
+  /** The plugin is failed: its generations end, its resources close, and `reason` says why. */
+  private fail(entry: Entry, reason: string): void {
+    entry.activation?.gen.end();
+    entry.describeGen?.end();
+    entry.state = "failed";
+    entry.reason = reason;
+    entry.described = undefined;
+    entry.activation = undefined;
+  }
+
+  /** The plugin failed in a phase of its start (or while turned on): failed, and no death of Household for the marker. */
+  private failRun(entry: Entry, reason: string): void {
+    this.fail(entry, reason);
+    this.deps.marker.clear(entry.id);
+  }
+
+  /** Marks the plugin degraded with `reason`, unless it is failed or off already. */
+  private degrade(entry: Entry, reason: string): void {
+    if (entry.state !== "active") return;
+    entry.state = "degraded";
+    entry.reason = reason;
+  }
+
+  /**
+   * Runs `fn` (plugin code) under `gen`: refused once it has ended, counted while in flight, and its failure caught and
+   * told as the plugin's (`PluginFailure`, with a ref), never its message as is, unless it is a `lib.userError`.
+   */
+  call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T): T {
+    const entry = this.entries.get(id);
+    if (!entry || !gen?.alive) throw new HouseholdError(offWords(entry?.label ?? id));
+    gen.inFlight++;
+    let async = false;
+    try {
+      const result = fn();
+      if (result && typeof (result as { then?: unknown }).then === "function") {
+        async = true;
+        return (result as unknown as Promise<unknown>).then(
+          (value) => value,
+          (error) => { throw this.callFailure(entry, what, error); },
+        ).finally(() => { gen.inFlight--; }) as T;
+      }
+      return result;
+    } catch (error) {
+      throw this.callFailure(entry, what, error);
+    } finally {
+      if (!async) gen.inFlight--;
+    }
+  }
+
+  private callFailure(entry: Entry, what: string, error: unknown): Error {
+    if (error instanceof HouseholdError) return error;
+    return new PluginFailure(entry.label, this.failureWords(entry, what, error));
+  }
+
+  // ---- discovery ---------------------------------------------------------------------------------------------------
+
+  /** The manifest context for `id`: this Household, the names reserved now, what its id keeps from before. */
+  private manifestContext(bundled: boolean, id?: string) {
+    const legacy = id ? this.deps.legacy?.[id] : undefined;
+    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}) };
+  }
+
+  /** A manifest's `household.id` before it is validated (for the legacy grants of its id). */
+  private static idOf(raw: unknown): string | undefined {
+    const household = raw && typeof raw === "object" ? (raw as { household?: unknown }).household : undefined;
+    const id = household && typeof household === "object" ? (household as { id?: unknown }).id : undefined;
+    return typeof id === "string" && PLUGIN_ID.test(id) ? id : undefined;
+  }
+
+  /** Validates a manifest for this host (bundled or local), with its id's legacy grants. */
+  validate(raw: unknown, bundled: boolean): PluginManifest {
+    return validateManifest(raw, this.manifestContext(bundled, PluginHost.idOf(raw)));
+  }
+
+  /** The names a manifest provides, each reserved for its id while it is installed (H1). */
+  static names(manifest: PluginManifest): { kinds: string[]; platforms: string[] } {
+    return { kinds: manifest.provides.channelKinds ?? [], platforms: manifest.provides.platforms ?? [] };
+  }
+
+  /**
+   * Why `manifest` (of a plugin being added, or discovered) may not take its names: one core has, or one another
+   * installed plugin provides (on or off). A local plugin replacing a bundled one of its own id (`--override`) may.
+   */
+  nameClash(manifest: PluginManifest, others: Iterable<PluginManifest>): string | undefined {
+    const core = this.deps.coreNames();
+    const coreKinds = new Set(core.kinds), corePlatforms = new Set(core.platforms);
+    const own = PluginHost.names(manifest);
+    for (const kind of own.kinds) if (coreKinds.has(kind)) return `the channel kind ${kind} is Household's own`;
+    for (const platform of own.platforms) if (corePlatforms.has(platform)) return `the platform ${platform} is Household's own`;
+    for (const other of others) {
+      if (other.id === manifest.id) continue;
+      const theirs = PluginHost.names(other);
+      const kind = own.kinds.find((name) => theirs.kinds.includes(name));
+      if (kind) return `the channel kind ${kind} is plugin ${other.label}'s (installed, on or off)`;
+      const platform = own.platforms.find((name) => theirs.platforms.includes(name));
+      if (platform) return `the platform ${platform} is plugin ${other.label}'s (installed, on or off)`;
+    }
+    return undefined;
+  }
+
+  /**
+   * Finds the plugins there are (§3.2 steps 3–4): the bundled ones, and the local ones from their records, each
+   * checked: its copy where it must be, its digest the one approved, every file passing the scan, its manifest valid,
+   * its names its own. A plugin that does not pass is `failed` with why; nothing of its code runs. Run once, at the start.
+   */
+  discover(): void {
+    for (const bundled of this.deps.bundled) {
+      const id = PluginHost.idOf(bundled.manifest) ?? "unknown";
+      const entry = this.blank(id, "bundled");
+      entry.bundled = bundled;
+      try { entry.manifest = this.validate(bundled.manifest, true); entry.label = entry.manifest.label; }
+      catch (error) { this.fail(entry, `its manifest: ${(error as Error).message}`); }
+      this.entries.set(id, entry);
+    }
+    let records: PluginRecord[] = [];
+    try { records = this.deps.records.list(); this.recordsProblem = undefined; }
+    catch (error) { this.recordsProblem = (error as Error).message; this.deps.log.error(`plugins: ${this.recordsProblem}`); }
+    for (const record of records) {
+      if (!PLUGIN_ID.test(record.id)) continue;
+      const entry = this.blank(record.id, "local");
+      entry.record = record;
+      this.checkLocal(entry);
+      // A local plugin of a bundled one's id replaces it only when added so (`--override`); else it is failed.
+      const bundled = this.entries.get(record.id);
+      if (bundled && !record.override) { this.fail(entry, "a plugin of Household's own has this id: add it with --override to replace it"); continue; }
+      this.entries.set(record.id, entry);
+    }
+    // Names are reserved for the plugins that had them first: bundled ones, then local ones in id order.
+    const seen: PluginManifest[] = [];
+    for (const entry of [...this.entries.values()].sort((a, b) => (a.source === b.source ? a.id.localeCompare(b.id) : a.source === "bundled" ? -1 : 1))) {
+      if (!entry.manifest) continue;
+      const clash = this.nameClash(entry.manifest, seen);
+      if (clash && entry.state !== "failed") this.fail(entry, clash);
+      seen.push(entry.manifest);
+    }
+  }
+
+  private blank(id: string, source: "bundled" | "local"): Entry {
+    return { id, source, label: id, state: "disabled", wanted: false, settings: {}, timerFailures: [] };
+  }
+
+  /** A local plugin's copy checked as discovery does: there, unchanged, scanned, its manifest valid. */
+  private checkLocal(entry: Entry): void {
+    const folder = join(pluginsDir(this.deps.stateDir), entry.id);
+    const record = entry.record!;
+    try {
+      if (!existsSync(folder)) throw new HouseholdError("code missing: run `house plugin add`");
+      if (digestPluginFolder(folder) !== record.digest) throw new HouseholdError("changed since added: run `house plugin add` again");
+      const problems = scanPluginFolder(folder);
+      if (problems.length) throw new HouseholdError(`${scanLine(problems[0]!)}${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ""}`);
+      entry.manifest = this.validate(parseManifestText(readPluginManifest(folder)), false);
+      if (entry.manifest.id !== entry.id) throw new ManifestError(`its manifest says it is ${entry.manifest.id}`);
+      entry.label = entry.manifest.label;
+      if (entry.state === "failed") { entry.state = "disabled"; delete entry.reason; }
+    } catch (error) {
+      // Its own words for a refusal; for anything else (a file that cannot be read) a phrase, never a path.
+      this.fail(entry, error instanceof HouseholdError ? error.message : "its copy in Household's state cannot be read: run `house plugin add` again");
+    }
+  }
+
+  // ---- what the config wants ---------------------------------------------------------------------------------------
+
+  /** Whether the config's sections want `entry` on: `plugins.<id>.enabled`, else its manifest's default (bundled only). */
+  private wants(entry: Entry, sections: Readonly<Record<string, unknown>> | undefined): { on: boolean; settings?: unknown; problem?: string } {
+    try {
+      const section = pluginSection(sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined);
+      return { on: section.enabled ?? entry.manifest?.defaultEnabled ?? false, ...(section.settings === undefined ? {} : { settings: section.settings }) };
+    } catch (error) {
+      return { on: false, problem: (error as Error).message };
+    }
+  }
+
+  // ---- the start ---------------------------------------------------------------------------------------------------
+
+  /**
+   * The start (§3.2 steps 5–8): which plugins are on, the crash-loop breaker, then each one's load and `describe`, in
+   * id order. Each failure is that plugin's alone. Activation comes after the config's parse (`activateAll`).
+   */
+  async prepare(sections: Readonly<Record<string, unknown>> | undefined): Promise<void> {
+    for (const id of this.deps.marker.settle()) this.deps.log.warn(`plugin ${this.label(id)}: kept off: Household stopped twice soon after starting`);
+    for (const entry of this.sorted()) {
+      const wanted = this.wants(entry, sections);
+      entry.wanted = wanted.on;
+      if (entry.state === "failed") continue;
+      if (wanted.problem) { this.fail(entry, wanted.problem); continue; }
+      if (!wanted.on) continue;
+      const stopped = this.deps.marker.stopped(entry.id);
+      if (stopped) { this.fail(entry, stopped.reason); entry.breaker = true; continue; }
+      try { entry.settings = pluginSettings(entry.manifest!, wanted.settings); }
+      catch (error) { this.fail(entry, `its settings in household.yaml: ${(error as Error).message}`); continue; }
+      await this.loadAndDescribe(entry);
+    }
+    // Their described functions run in the config's parse from here (§3.2 step 10).
+    for (const entry of this.sorted()) if (entry.describeGen?.alive) this.deps.marker.enter(entry.id, "parse");
+  }
+
+  /**
+   * The config's parse is done: the plugins that described themselves leave its phase, so a plugin waiting for its
+   * turn to activate is not blamed for another's death meanwhile (its deaths so far are kept).
+   */
+  parsed(): void {
+    for (const entry of this.sorted()) if (entry.describeGen?.alive && !entry.activation) this.deps.marker.leave(entry.id);
+  }
+
+  private sorted(): Entry[] {
+    return [...this.entries.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  /** Loads the plugin's code (registry thunk or loader) and runs its `describe` under a new describe-generation. */
+  private async loadAndDescribe(entry: Entry): Promise<boolean> {
+    const manifest = entry.manifest!;
+    this.deps.marker.enter(entry.id, "load");
+    try {
+      entry.module = await this.load(entry);
+    } catch (error) {
+      this.failRun(entry, error instanceof HouseholdError ? error.message : this.failureWords(entry, "loading it", error));
+      return false;
+    }
+    const plugin = entry.module;
+    const gen = new Generation(++this.generations);
+    entry.describeGen = gen;
+    entry.state = "active";
+    delete entry.reason;
+    if (typeof plugin.describe !== "function") {
+      if (typeof plugin.activate !== "function") { this.failRun(entry, "its daemon entry exports neither describe nor activate"); return false; }
+      if (manifest.provides.channelKinds?.length || manifest.provides.platforms?.length || manifest.provides.features?.length) { this.failRun(entry, "it provides kinds, platforms or features but exports no describe"); return false; }
+      return true;
+    }
+    this.deps.marker.enter(entry.id, "describe");
+    let described: Described;
+    try {
+      described = await timed(Promise.resolve().then(() => this.call(entry.id, gen, "describe", () => plugin.describe!(this.lib))), this.timeout("describe"), "describe did not finish within its time");
+    } catch (error) {
+      this.failRun(entry, error instanceof TimedOut ? `describe did not finish within ${this.timeout("describe") / 1000} s` : reasonOf(error));
+      return false;
+    }
+    // Copied (and wrapped) first, then the copy validated: what it gave is read once, inside a try (a getter that
+    // throws is the plugin's failure), and what is checked is what core keeps.
+    let copy: Described;
+    try {
+      copy = this.wrapDescribed(entry, gen, described);
+      const problem = this.describedProblem(entry, copy);
+      if (problem) { this.failRun(entry, problem); return false; }
+    } catch (error) {
+      this.failRun(entry, error instanceof HouseholdError ? error.message : this.failureWords(entry, "reading what describe gave", error));
+      return false;
+    }
+    entry.described = copy;
+    return true;
+  }
+
+  /** Its module: a bundled plugin's registry thunk, a local one's loader (its digest checked again, ESM loaded once per run). */
+  private async load(entry: Entry): Promise<HouseholdPlugin> {
+    if (entry.source === "local") {
+      const tried = this.attempted.get(entry.id);
+      if (tried !== undefined && tried !== entry.record!.digest) throw new HouseholdError(RESTART_WORDS);
+      this.attempted.set(entry.id, entry.record!.digest);
+    }
+    if (entry.module) return entry.module;
+    const raw = entry.source === "bundled"
+      ? await entry.bundled!.load()
+      : await this.deps.loader({ folder: join(pluginsDir(this.deps.stateDir), entry.id), digest: entry.record!.digest, entry: entry.manifest!.entry.daemon });
+    if (!raw || typeof raw !== "object") throw new HouseholdError("its daemon entry is not a module");
+    const module = raw as Record<string, unknown>;
+    const plugin: HouseholdPlugin = {};
+    for (const name of ["describe", "activate", "deactivate"] as const) {
+      const value = module[name];
+      if (value === undefined) continue;
+      if (typeof value !== "function") throw new HouseholdError(`its ${name} export is not a function`);
+      (plugin as Record<string, unknown>)[name] = value;
+    }
+    if (module.migrations !== undefined) {
+      if (!Array.isArray(module.migrations) || module.migrations.length > 200 || !module.migrations.every((step) => typeof step === "string" || typeof step === "function")) throw new HouseholdError("its migrations must be a list of at most 200 steps (SQL or functions)");
+      plugin.migrations = module.migrations as HouseholdPlugin["migrations"];
+    }
+    return plugin;
+  }
+
+  /** Why what `describe` gave does not match the manifest (§3.2 step 8, H1), or undefined. */
+  private describedProblem(entry: Entry, described: unknown): string | undefined {
+    const manifest = entry.manifest!;
+    if (!described || typeof described !== "object") return "describe gave nothing a plugin describes";
+    const { messenger, features } = described as Described;
+    const kinds = messenger?.kinds ?? [], platforms = messenger?.platforms ?? [];
+    if (messenger && !manifest.grants.includes("messenger")) return "it describes a messenger without the grant messenger";
+    const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((each) => b.includes(each));
+    if (!Array.isArray(kinds) || !Array.isArray(platforms)) return "its messenger's kinds and platforms must be lists";
+    const kindNames = kinds.map((kind) => kind?.spec?.kind), platformNames = platforms.map((platform) => platform?.platform);
+    if (!sameSet(kindNames, manifest.provides.channelKinds ?? [])) return "the channel kinds it describes are not the ones its manifest provides";
+    if (!sameSet(platformNames, manifest.provides.platforms ?? [])) return "the platforms it describes are not the ones its manifest provides";
+    for (const kind of kinds) {
+      if (kind.spec.builtin) return `its kind ${kind.spec.kind} may not be built in`;
+      if (!(manifest.provides.platforms ?? []).includes(kind.spec.platform)) return `its kind ${kind.spec.kind} is on the platform ${kind.spec.platform}, which it does not provide`;
+      if (!(kind.schema instanceof z.ZodType)) return `its kind ${kind.spec.kind} has no schema (made with lib.z)`;
+    }
+    for (const platform of platforms) if (platform.implicitOwner !== undefined) return `its platform ${platform.platform} may not have an implicit owner`;
+    const featureNames = (features ?? []).map((feature) => feature?.name);
+    if (!sameSet(featureNames, manifest.provides.features ?? [])) return "the features it describes are not the ones its manifest provides";
+    const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest).map((other) => other.manifest!);
+    return this.nameClash(manifest, others);
+  }
+
+  /**
+   * What `describe` gave, with every function in it wrapped in `call` under the describe-generation: field checks,
+   * platform checks, schemas (run with `safeParse` inside the call), anything else a spec holds. A throw in one is the
+   * plugin's failure, said with a ref, and makes it degraded; once the generation has ended each refuses.
+   */
+  private wrapDescribed(entry: Entry, gen: Generation, described: Described): Described {
+    const wrapFn = (what: string, fn: (...args: unknown[]) => unknown, self: object) => (...args: unknown[]) => {
+      try {
+        const result = this.call(entry.id, gen, what, () => fn.apply(self, args));
+        if (result && typeof (result as { then?: unknown }).then === "function") return (result as Promise<unknown>).catch((error) => { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; });
+        return result;
+      } catch (error) {
+        if (error instanceof PluginFailure) this.degrade(entry, error.reason);
+        throw error;
+      }
+    };
+    const wrapObject = <T>(value: T, what: string, depth = 0): T => {
+      if (!value || typeof value !== "object" || depth > 8) return value;
+      if (value instanceof z.ZodType) return this.wrapSchema(entry, gen, value, what) as T;
+      if (Array.isArray(value)) return [...value].map((each, index) => wrapObject(each, `${what}[${index}]`, depth + 1)) as T;
+      const out: Record<string, unknown> = {};
+      // Its own properties and its class's methods (a check made as a class instance), each read once.
+      for (const key of propertyNames(value)) {
+        const inner: unknown = (value as Record<string, unknown>)[key];
+        out[key] = typeof inner === "function" ? wrapFn(`${what}.${key}`, inner as (...args: unknown[]) => unknown, value) : wrapObject(inner, `${what}.${key}`, depth + 1);
+      }
+      return out as T;
+    };
+    return wrapObject(described, "describe");
+  }
+
+  /**
+   * A described schema as core keeps it: run (`safeParse`) inside `call`, under the describe-generation. Its own
+   * refusals stay its issues; a throw is the plugin's failure: one issue that says so (`params.pluginFailed`), and the
+   * plugin degraded. The parse it is part of goes on.
+   */
+  private wrapSchema(entry: Entry, gen: Generation, schema: z.ZodType, what: string): z.ZodType {
+    return z.unknown().transform((value, ctx) => {
+      let result: z.ZodSafeParseResult<unknown>;
+      try {
+        result = this.call(entry.id, gen, `${what} (a field's check)`, () => schema.safeParse(value));
+      } catch (error) {
+        if (error instanceof PluginFailure) this.degrade(entry, error.reason);
+        ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : offWords(entry.label), params: { pluginFailed: entry.id } });
+        return z.NEVER;
+      }
+      if (!result.success) {
+        for (const issue of result.error.issues) ctx.addIssue({ code: "custom", message: issue.message, path: issue.path as PropertyKey[] });
+        return z.NEVER;
+      }
+      return result.data;
+    });
+  }
+
+  /** What the plugins on now describe (wrapped): for the config's parse and the registries (P3.1). */
+  described(): { id: string; described: Described }[] {
+    return this.sorted().filter((entry) => entry.described && entry.describeGen?.alive).map((entry) => ({ id: entry.id, described: entry.described! }));
+  }
+
+  // ---- activation --------------------------------------------------------------------------------------------------
+
+  /** Activates every plugin on and described, in id order (§3.2 step 11), on the reload queue. */
+  async activateAll(): Promise<void> {
+    for (const entry of this.sorted()) {
+      if (!entry.wanted || !entry.describeGen?.alive || entry.activation) continue;
+      await this.activate(entry);
+    }
+  }
+
+  /** One activation (§3.2 step 11): a new generation, `activate(ctx)` within its time, its contributions checked, registered. */
+  private async activate(entry: Entry): Promise<void> {
+    const plugin = entry.module!;
+    if (typeof plugin.activate !== "function") {
+      this.deps.marker.registered(entry.id);
+      return;
+    }
+    const gen = new Generation(++this.generations);
+    entry.describeGen!.onEnd(() => gen.end());
+    const activation: Activation = { gen, contributions: {}, servers: new Set(), listeners: [], wrappers: new WeakMap() };
+    entry.activation = activation;
+    gen.onEnd(() => { for (const server of activation.servers) void server.stop(); });
+    this.deps.marker.enter(entry.id, "activate");
+    let contributions: Contributions | undefined;
+    try {
+      const ctx = this.context(entry, activation);
+      contributions = await timed(Promise.resolve().then(() => this.call(entry.id, gen, "activate", () => plugin.activate!(ctx))), this.timeout("activate"), "activate did not finish within its time");
+    } catch (error) {
+      this.failRun(entry, error instanceof TimedOut ? `activate did not finish within ${this.timeout("activate") / 1000} s` : reasonOf(error));
+      return;
+    }
+    // Copied first (each read once, inside a try: a getter that throws is the plugin's failure), then the copy checked.
+    let copy: Contributions;
+    try {
+      copy = copyContributions(contributions);
+      const problem = this.contributionProblem(entry, copy);
+      if (problem) { this.failRun(entry, problem); return; }
+    } catch (error) {
+      this.failRun(entry, error instanceof HouseholdError ? error.message : this.failureWords(entry, "reading what activate gave", error));
+      return;
+    }
+    activation.contributions = copy;
+    entry.state = "active";
+    delete entry.reason;
+    this.deps.marker.registered(entry.id);
+    this.deps.log.info(`plugin ${entry.label} (${entry.id} ${entry.manifest!.version}) is on`);
+  }
+
+  /** Why the contributions do not match the plugin's grants and `provides`, or undefined. */
+  private contributionProblem(entry: Entry, contributions: unknown): string | undefined {
+    if (contributions === undefined || contributions === null) return undefined;
+    if (typeof contributions !== "object") return "activate gave something that is not its contributions";
+    const manifest = entry.manifest!;
+    const given = contributions as Contributions;
+    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"]];
+    for (const key of Object.keys(given)) if (!needs.some(([known]) => known === key)) return `activate gave ${JSON.stringify(key.slice(0, 40))}, which is no contribution`;
+    for (const [key, grant] of needs) if (given[key] !== undefined && !manifest.grants.includes(grant)) return `it contributes ${key} without the grant ${grant}`;
+    if (given.context !== undefined && manifest.provides.contextTag === undefined) return "it contributes context without a context tag (provides.contextTag)";
+    if (given.botData !== undefined && !manifest.provides.botData) return "it contributes bots' data without provides.botData";
+    if (given.tools !== undefined && typeof given.tools?.tools !== "function") return "its tools contribution has no tools()";
+    if (given.context !== undefined && typeof given.context?.read !== "function") return "its context contribution has no read()";
+    if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
+    if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
+    if (given.prompt !== undefined && (typeof given.prompt?.title !== "string" || typeof given.prompt?.text !== "string" || !["bot", "bot-and-helpers"].includes(given.prompt?.for))) return "its prompt needs a title, a text and whom it is for (`bot` or `bot-and-helpers`)";
+    if (given.routes !== undefined && (!Array.isArray(given.routes) || given.routes.some((route) => typeof route?.handle !== "function" || typeof route?.path !== "string" || !["GET", "POST", "PUT", "DELETE"].includes(route?.method)))) return "its routes need a method, a path and handle()";
+    return undefined;
+  }
+
+  /** Its `ctx`, bound to the activation's generation: every call refused once it has ended. */
+  private context(entry: Entry, activation: Activation): PluginContext {
+    const { gen } = activation;
+    const live = () => { if (!gen.alive) throw new HouseholdError(offWords(entry.label)); };
+    const manifest = entry.manifest!;
+    const say = (level: "info" | "warn" | "error") => (message: string) => {
+      live();
+      let line: string;
+      try { line = this.deps.redact(String(message)).slice(0, 2000); } catch { line = "(a line withheld: it could not be redacted)"; }
+      this.deps.log[level](`plugin ${entry.id}: ${line}`);
+    };
+    const timers = new Set<() => void>();
+    gen.onEnd(() => { for (const cancel of timers) cancel(); timers.clear(); });
+    const timerCallback = (fn: () => void) => () => {
+      if (!gen.alive) return;
+      try { this.call(entry.id, gen, "a timer", fn); } catch (error) {
+        const at = this.now();
+        entry.timerFailures = [...entry.timerFailures.filter((each) => at - each < TIMER_WINDOW_MS), at];
+        if (entry.timerFailures.length >= TIMER_FAILURES) this.degrade(entry, `its timers failed ${TIMER_FAILURES} times in ${TIMER_WINDOW_MS / 60_000} minutes (the last: ${reasonOf(error)})`);
+      }
+    };
+    const houseOf = (name: string) => this.deps.houses().find((house) => house.name === name);
+    const ctx: PluginContext = {
+      plugin: { id: entry.id, version: manifest.version, generation: gen.id },
+      signal: gen.controller.signal,
+      log: { info: say("info"), warn: say("warn"), error: say("error") },
+      lib: this.lib,
+      settings: {
+        get: () => { live(); return { ...entry.settings }; },
+        onChange: (listener) => { live(); activation.listeners.push(listener); },
+      },
+      houses: {
+        list: () => { live(); return this.deps.houses().map((house) => ({ name: house.name, bots: house.pets.map((pet) => pet.name) })); },
+        switchOn: (house) => { live(); return this.switchOn(entry, houseOf(house)); },
+        bot: (house, name): BotRef | undefined => {
+          live();
+          const pet = houseOf(house)?.pets.find((each) => each.name === name);
+          return pet ? { house, name: pet.name, title: pet.title ?? pet.name } : undefined;
+        },
+      },
+      timers: {
+        timeout: (fn, ms) => {
+          live();
+          const timer = setTimeout(timerCallback(() => { timers.delete(cancel); fn(); }), ms);
+          timer.unref?.();
+          const cancel = () => { clearTimeout(timer); timers.delete(cancel); };
+          timers.add(cancel);
+          return cancel;
+        },
+        interval: (fn, ms) => {
+          live();
+          const timer = setInterval(timerCallback(fn), Math.max(ms, 10));
+          timer.unref?.();
+          const cancel = () => { clearInterval(timer); timers.delete(cancel); };
+          timers.add(cancel);
+          return cancel;
+        },
+      },
+      ...(manifest.grants.includes("listen") ? { net: { listen: (bind: string, port: number, fetch: (request: Request) => Promise<Response>) => { live(); return this.listen(entry, activation, bind, port, fetch); } } } : {}),
+    };
+    return ctx;
+  }
+
+  /** Whether the plugin's workspace switch is on in `house` (its default where the workspace does not set it), for any role. */
+  private switchOn(entry: Entry, house: House | undefined): boolean {
+    if (!house) return false;
+    const own = entry.manifest?.provides.switch;
+    if (!own) return true;
+    const set = house.features && Object.hasOwn(house.features, entry.id) ? house.features[entry.id] : undefined;
+    return set ?? own.default;
+  }
+
+  /**
+   * `ctx.net.listen` (grant `listen`): refused on a port core reserves (web, agent, the gateway's proxy and relay) and
+   * before core's servers are bound; held by the plugin until it stops it or its generation ends.
+   */
+  private listen(entry: Entry, activation: Activation, bind: string, port: number, fetch: (request: Request) => Promise<Response>): PluginServer {
+    const { ports } = this.deps;
+    if (!ports.isCoreBound) throw new HouseholdError("Household's own servers are not up yet: listen once the plugin is running (its messenger's reconcile)");
+    if (!Number.isInteger(port) || port < 0 || port > 65535) throw new HouseholdError(`port ${String(port).slice(0, 20)} is not a port`);
+    if (typeof bind !== "string" || !bind.trim()) throw new HouseholdError("listen needs an address to bind");
+    if (port !== 0 && ports.reserved.has(port)) throw new HouseholdError(`port ${port} is Household's own`);
+    if (port !== 0 && ports.holder(port) !== undefined) throw new HouseholdError(`port ${port} is held by plugin ${this.label(ports.holder(port)!)}`);
+    const { gen } = activation;
+    const server = Bun.serve({
+      hostname: bind,
+      port,
+      fetch: generationFetch(gen, (request) => this.call(entry.id, gen, "a request to its server", () => fetch(request))),
+    });
+    const bound = server.port ?? port;
+    if (ports.reserved.has(bound)) { void server.stop(true); throw new HouseholdError(`port ${bound} is Household's own`); }
+    ports.hold(bound, entry.id);
+    let stopped = false;
+    const handle: PluginServer = {
+      port: bound,
+      stop: async () => {
+        if (stopped) return;
+        stopped = true;
+        activation.servers.delete(handle);
+        ports.release(bound);
+        await server.stop(true);
+      },
+    };
+    activation.servers.add(handle);
+    return handle;
+  }
+
+  // ---- what plugins contribute -------------------------------------------------------------------------------------
+
+  /**
+   * The tools of every plugin on, as the agent API serves them: each refused once its activation has ended, offered only
+   * where the plugin's workspace switch is on (for any role), called with the caller core resolved. A plugin whose
+   * `tools()` throws offers none and is degraded (asked again at the next listing).
+   */
+  mcpTools(): McpTool<{ house: string; pet: string }>[] {
+    const out: McpTool<{ house: string; pet: string }>[] = [];
+    for (const entry of this.sorted()) {
+      const activation = entry.activation;
+      const tools = activation?.contributions.tools;
+      if (!activation?.gen.alive || !tools) continue;
+      let listed: PluginTool[];
+      try {
+        listed = this.call(entry.id, activation.gen, "its tools", () => tools.tools());
+        const problem = this.toolsProblem(entry, listed);
+        if (problem) throw new PluginFailure(entry.label, problem);
+      } catch (error) {
+        this.degrade(entry, reasonOf(error));
+        continue;
+      }
+      for (const tool of listed) out.push(this.wrapTool(entry, activation.gen, tool));
+    }
+    return out;
+  }
+
+  private toolsProblem(entry: Entry, tools: unknown): string | undefined {
+    if (!Array.isArray(tools)) return "its tools() gave no list";
+    const prefix = `${entry.id.replaceAll("-", "_")}_`;
+    const names = new Set<string>();
+    const core = new Set(this.deps.coreToolNames?.() ?? []);
+    for (const tool of tools as PluginTool[]) {
+      if (!tool || typeof tool.name !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(tool.name) || !tool.name.startsWith(prefix)) return `its tool names must start with ${prefix}`;
+      if (names.has(tool.name)) return `it has two tools named ${tool.name}`;
+      if (core.has(tool.name)) return `its tool ${tool.name} has the name of one of Household's own`;
+      names.add(tool.name);
+      if (typeof tool.call !== "function" || typeof tool.description !== "string") return `its tool ${tool.name} has no call or description`;
+      if (!tool.inputSchema || tool.inputSchema.type !== "object") return `its tool ${tool.name}'s input is not an object schema`;
+      const identity = identityProperty(tool.inputSchema);
+      if (identity) return `its tool ${tool.name} takes ${JSON.stringify(identity.slice(0, 40))}: who calls comes from Household, never from a tool's arguments`;
+    }
+    return undefined;
+  }
+
+  private wrapTool(entry: Entry, gen: Generation, tool: PluginTool): McpTool<{ house: string; pet: string }> {
+    const callerOf = this.deps.callerOf;
+    return {
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      available: (caller) => gen.alive && this.switchOn(entry, this.deps.houses().find((house) => house.name === caller.house)) && callerOf?.(caller) !== undefined,
+      call: async (caller, args, signal) => {
+        if (!gen.alive) throw new HouseholdError(offWords(entry.label));
+        const who = callerOf?.(caller);
+        if (!who) throw new HouseholdError("this tool is not offered to you");
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        signal?.addEventListener("abort", abort, { once: true });
+        gen.controller.signal.addEventListener("abort", abort, { once: true });
+        try {
+          return await this.call(entry.id, gen, `its tool ${tool.name}`, () => tool.call({ house: caller.house, agent: caller.pet, bot: who.bot, role: who.role, signal: controller.signal }, args));
+        } finally {
+          signal?.removeEventListener("abort", abort);
+          gen.controller.signal.removeEventListener("abort", abort);
+        }
+      },
+    };
+  }
+
+  /**
+   * The messenger of a plugin on (`Contributions.messenger`), wrapped for core's `openChannels` (core/messenger.ts
+   * `MessengerContribution`), the same object for its whole activation (core holds what it opened by that identity):
+   * refused once its activation ends, its throw the plugin's (degraded), and what it gives back taken only as far as it
+   * can be trusted. A channel must have a channel's shape, and is handed on wrapped (`guardedChannel`). A problem it
+   * states is its own text: redacted of every secret Household knows and of its channels' own secret fields, made one
+   * line and cut short. (That one instance stays one workspace's for good is `openChannels`', for every messenger.)
+   */
+  private messengerOf(entry: Entry): MessengerContribution | undefined {
+    if (!entry.activation?.gen.alive || !entry.activation.contributions.messenger) return undefined;
+    // One object for the plugin, whatever activation runs now: core keeps whose each channel is by it (another
+    // messenger may never take one), and a plugin turned off and on again keeps its channels.
+    entry.messenger ??= {
+      reconcile: (wanted, reserved) => {
+        const activation = entry.activation;
+        const contribution = activation?.contributions.messenger;
+        if (!activation?.gen.alive || !contribution) throw new HouseholdError(offWords(entry.label));
+        let given: unknown;
+        try {
+          given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile([...wanted], reserved));
+          if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels");
+        } catch (error) {
+          if (error instanceof PluginFailure) this.degrade(entry, error.reason);
+          throw error;
+        }
+        const secrets = wanted.flatMap((channel) => secretFieldValues(entry, channel.config as unknown as { kind: string } & Record<string, unknown>));
+        const said = (text: string) => this.messengerProblem(entry, text, secrets);
+        const out = new Map<string, Opened>();
+        for (const channel of wanted) {
+          if (!given.has(channel.id)) continue;
+          const opened: unknown = given.get(channel.id);
+          const problem = opened && typeof opened === "object" ? (opened as { problem?: unknown }).problem : undefined;
+          const instance = opened && typeof opened === "object" ? (opened as { channel?: unknown }).channel : undefined;
+          if (instance === undefined) { out.set(channel.id, { problem: said(typeof problem === "string" ? problem : "it gave nothing for this channel") }); continue; }
+          if (!isChannelShaped(instance)) { out.set(channel.id, { problem: said("it gave something that is not a channel") }); continue; }
+          // The plugin's own object is one workspace's for good (its wrappers change with each activation).
+          const owner = this.channelOwners.get(instance);
+          if (owner && (owner.plugin !== entry.id || owner.house !== channel.house.name)) { out.set(channel.id, { problem: said("it gave a channel it opened for another workspace") }); continue; }
+          if (!owner) this.channelOwners.set(instance, { plugin: entry.id, house: channel.house.name });
+          out.set(channel.id, { channel: this.guardedChannel(entry, activation, instance) as Channel });
+        }
+        return out;
+      },
+    };
+    return entry.messenger;
+  }
+
+  /** The messengers of the plugins on, in id order: each the same object while it is on. */
+  messengers(): MessengerContribution[] {
+    return this.sorted().flatMap((entry) => { const messenger = this.messengerOf(entry); return messenger ? [messenger] : []; });
+  }
+
+  /** The plugins' messengers by the kinds they describe (`ChannelDeps.messengers`): each the same object while it is on. */
+  messengerMap(): ReadonlyMap<string, MessengerContribution> {
+    const map = new Map<string, MessengerContribution>();
+    for (const entry of this.sorted()) {
+      const messenger = this.messengerOf(entry);
+      if (!messenger) continue;
+      for (const kind of entry.described?.messenger?.kinds ?? []) map.set(kind.spec.kind, messenger);
+    }
+    return map;
+  }
+
+  /** What the plugins on describe of their messengers (wrapped): the kinds and platforms the config is parsed with. */
+  messengerDescriptions(): MessengerDescription[] {
+    return this.described().flatMap(({ described }) => (described.messenger ? [{ platforms: described.messenger.platforms, kinds: described.messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) }] : []));
+  }
+
+  /** A problem a plugin's messenger states, as core may log and show it: its plugin named, redacted, at most 300 characters. */
+  private messengerProblem(entry: Entry, text: string, secrets: readonly string[]): string {
+    let words: string;
+    try {
+      words = this.deps.redact(String(text));
+      for (const secret of secrets) if (secret.length >= 4) words = words.split(secret).join("[redacted]");
+    } catch { words = "(its words withheld: they could not be redacted)"; }
+    words = words.replace(/[\p{Cc}\p{Cf}]+/gu, " ");
+    const line = `plugin ${entry.label}: ${words}`;
+    return line.length > MESSENGER_PROBLEM_MAX ? `${line.slice(0, MESSENGER_PROBLEM_MAX - 1)}…` : line;
+  }
+
+  /** What the plugins on contribute besides tools (for the seams later slices wire: context, prompt, bots' data, routes). */
+  contributions(): { id: string; contributions: Omit<Contributions, "tools" | "messenger"> }[] {
+    return this.sorted().filter((entry) => entry.activation?.gen.alive).map((entry) => {
+      const { gen, contributions: given } = entry.activation!;
+      const guard = <A extends unknown[], R>(what: string, fn: ((...args: A) => R) | undefined) => (fn ? (...args: A): R => this.call(entry.id, gen, what, () => fn(...args)) : undefined);
+      const out: Omit<Contributions, "tools" | "messenger"> = {
+        ...(given.context ? { context: { read: guard("its context", given.context.read)! } } : {}),
+        ...(given.prompt ? { prompt: given.prompt } : {}),
+        ...(given.botData ? { botData: { ...(given.botData.archive ? { archive: guard("its bots' data (archive)", given.botData.archive)! } : {}), purge: guard("its bots' data (purge)", given.botData.purge)!, holds: guard("its bots' data (holds)", given.botData.holds)! } } : {}),
+        ...(given.routes ? { routes: given.routes.map((route) => ({ method: route.method, path: route.path, handle: guard(`its route ${route.method} ${route.path}`, route.handle)! })) } : {}),
+      };
+      return { id: entry.id, contributions: out };
+    });
+  }
+
+  /**
+   * A channel a plugin's messenger opened, as core holds it: the same wrapper for the same instance (core tells a
+   * channel that goes on from a new one by identity). Every method runs through `call` under its activation, refused
+   * once it ends, but `stop`: core closing it then still reaches it, so it lets go of what it holds. The `onMessage` core gives
+   * `start` is bound to the generation too: a call from an old channel after the plugin is off is dropped, said once.
+   */
+  private guardedChannel(entry: Entry, activation: Activation, instance: object): object {
+    const { gen } = activation;
+    const known = activation.wrappers.get(instance);
+    if (known) return known;
+    const methods = new Map<PropertyKey, unknown>();
+    let said = false;
+    const guardedOnMessage = (onMessage: unknown) => (...args: unknown[]) => {
+      if (!gen.alive) {
+        if (!said) { said = true; this.deps.log.warn(`plugin ${entry.id}: a call after it was turned off (a message from its old channel), dropped`); }
+        return Promise.resolve();
+      }
+      return (onMessage as (...a: unknown[]) => unknown)(...args);
+    };
+    // Over an object of its own (no proxy invariant ties it to the instance's frozen members): reads go to the instance.
+    const target = instance;
+    const wrapper = new Proxy({}, {
+      get: (_own, property) => {
+        const value: unknown = Reflect.get(target, property, target);
+        if (typeof value !== "function") return value;
+        if (!methods.has(property)) {
+          methods.set(property, (...args: unknown[]) => {
+            // Core closing a channel of a plugin that is off: the channel lets go of what it holds (a request waiting is
+            // answered), its failure its own; nothing else of it runs once the plugin is off.
+            if (property === "stop" && !gen.alive) {
+              // Not when the plugin, on again, gave the same object to a newer activation: that one runs it now.
+              if (this.latestWrapper.get(instance) !== wrapper) return Promise.resolve();
+              try { return Promise.resolve((value as (...a: unknown[]) => unknown).apply(target, args)).then(() => undefined, () => undefined); } catch { return Promise.resolve(); }
+            }
+            const given = property === "start" && typeof args[0] === "function" ? [guardedOnMessage(args[0]), ...args.slice(1)] : args;
+            const result = this.call(entry.id, gen, `its channel's ${String(property)}`, () => (value as (...a: unknown[]) => unknown).apply(target, given));
+            // The tools a channel offers bots run as its code too, under its activation.
+            return property === "tools" && Array.isArray(result) ? result.map((tool: unknown) => this.guardedChannelTool(entry, gen, tool)) : result;
+          });
+        }
+        return methods.get(property);
+      },
+      has: (_own, property) => Reflect.has(target, property),
+      set: () => false,
+      defineProperty: () => false,
+      deleteProperty: () => false,
+    });
+    activation.wrappers.set(instance, wrapper);
+    this.latestWrapper.set(instance, wrapper);
+    return wrapper;
+  }
+
+  /** A tool a plugin's channel offers (`Channel.tools`): copied, its call run through `call` under the activation. */
+  private guardedChannelTool(entry: Entry, gen: Generation, tool: unknown): unknown {
+    if (!tool || typeof tool !== "object") return tool;
+    const own = tool as Record<string, unknown>;
+    const call = own.call;
+    return Object.freeze({
+      name: own.name, description: own.description, inputSchema: own.inputSchema, ...(own.target === undefined ? {} : { target: own.target }),
+      call: (...args: unknown[]) => this.call(entry.id, gen, `its channel's tool ${String(own.name).slice(0, 60)}`, () => (call as (...a: unknown[]) => unknown).apply(tool, args)),
+    });
+  }
+
+  // ---- turning on and off while Household runs ---------------------------------------------------------------------
+
+  /**
+   * Brings the plugins to what the config wants (a reload, §3.3): each one turned off is disabled (§3.4), each one
+   * turned on is loaded, described and activated, each one whose settings changed has its listeners told. Resolves to
+   * what was done, in the owner's words.
+   */
+  async reconcile(sections: Readonly<Record<string, unknown>> | undefined): Promise<string[]> {
+    const done: string[] = [];
+    for (const entry of this.sorted()) {
+      const wanted = this.wants(entry, sections);
+      const was = entry.wanted;
+      entry.wanted = wanted.on;
+      const running = !!entry.describeGen?.alive;
+      if (running && (!wanted.on || wanted.problem)) {
+        await this.disable(entry);
+        if (wanted.problem) this.fail(entry, wanted.problem);
+        done.push(`plugin ${entry.label} turned off`);
+        continue;
+      }
+      if (!running && wanted.on && (!was || entry.state !== "failed")) {
+        if (entry.state === "failed" && entry.breaker) continue;
+        const ok = await this.enable(entry, wanted.settings);
+        if (ok) done.push(`plugin ${entry.label} turned on`);
+        continue;
+      }
+      if (running && wanted.on) this.settingsChanged(entry, wanted.settings);
+    }
+    return done;
+  }
+
+  /** Its settings as the config has them now; its listeners told when they changed. */
+  private settingsChanged(entry: Entry, raw: unknown): void {
+    let next: Record<string, unknown>;
+    try { next = pluginSettings(entry.manifest!, raw); } catch (error) {
+      this.deps.log.error(`plugin ${entry.label}: its settings in household.yaml: ${(error as Error).message}; it keeps the ones it has`);
+      return;
+    }
+    if (JSON.stringify(next) === JSON.stringify(entry.settings)) return;
+    entry.settings = next;
+    const activation = entry.activation;
+    if (!activation?.gen.alive) return;
+    for (const listener of activation.listeners) {
+      try { this.call(entry.id, activation.gen, "its settings' listener", () => listener({ ...next })); } catch (error) { this.degrade(entry, reasonOf(error)); }
+    }
+  }
+
+  /** Turns one plugin on while Household runs: its copy checked again, loaded, described, activated. */
+  private async enable(entry: Entry, rawSettings: unknown): Promise<boolean> {
+    if (entry.source === "local") {
+      try { entry.record = this.deps.records.get(entry.id) ?? entry.record; } catch { /* the records cannot be read: the one discovered */ }
+      const tried = this.attempted.get(entry.id);
+      if (tried !== undefined && entry.record && tried !== entry.record.digest) {
+        this.fail(entry, RESTART_WORDS);
+        return false;
+      }
+      this.checkLocal(entry);
+      if (entry.state === "failed") return false;
+    } else if (!entry.manifest) return false;
+    const stopped = this.deps.marker.stopped(entry.id);
+    if (stopped) { this.fail(entry, stopped.reason); entry.breaker = true; return false; }
+    try { entry.settings = pluginSettings(entry.manifest!, rawSettings); }
+    catch (error) { this.fail(entry, `its settings in household.yaml: ${(error as Error).message}`); return false; }
+    if (!(await this.loadAndDescribe(entry))) return false;
+    await this.activate(entry);
+    return entry.state === "active";
+  }
+
+  /**
+   * The disable protocol (§3.4): its generation ends at once (everything it was given refuses, its servers and timers
+   * close, its signal fires), then the host waits for its calls in flight, calls `deactivate` within its time, and
+   * forgets what it registered. One with no live activation (it only described itself, or its activation failed)
+   * takes the short way: no `deactivate`.
+   */
+  async disable(entry: Entry | string): Promise<void> {
+    const own = typeof entry === "string" ? this.entries.get(entry) : entry;
+    if (!own) return;
+    const activation = own.activation;
+    const hadActivation = !!activation?.gen.alive;
+    activation?.gen.end();
+    own.describeGen?.end();
+    if (hadActivation) {
+      const until = this.now() + this.timeout("inFlight");
+      while (((activation?.gen.inFlight ?? 0) > 0 || (own.describeGen?.inFlight ?? 0) > 0) && this.now() < until) await Bun.sleep(20);
+      const deactivate = own.module?.deactivate;
+      if (deactivate) {
+        try { await timed(Promise.resolve().then(() => deactivate()), this.timeout("deactivate"), "deactivate did not finish within its time"); }
+        catch (error) { this.failureWords(own, "deactivate", error); }
+      }
+    }
+    own.activation = undefined;
+    own.described = undefined;
+    if (own.state !== "failed") { own.state = "disabled"; delete own.reason; }
+    this.deps.marker.clear(own.id);
+    this.deps.log.info(`plugin ${own.label} is off`);
+  }
+
+  /**
+   * An error nothing handled that `id`'s frames name, after the start (§3.5), logged by the guard under `ref`
+   * (app/stray-errors.ts): the plugin is failed and turned off; Household runs on.
+   */
+  async strayError(id: string, ref: string | undefined): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    await this.disable(entry);
+    entry.state = "failed";
+    entry.reason = `an error nothing handled came from its code${ref ? ` (ref ${ref})` : ""}; turn it on again to try it once more`;
+  }
+
+  /**
+   * The owner turns a plugin on (`house plugin enable`, the admin's toggle): one the breaker keeps off has its mark
+   * cleared and is tried again at the next reconcile. Resolves to whether it was the breaker's.
+   */
+  retry(id: string): boolean {
+    const entry = this.entries.get(id);
+    if (!entry) throw new HouseholdError(`no plugin ${id}: \`house plugin ls\` lists them`);
+    const breaker = !!entry.breaker || !!this.deps.marker.stopped(id);
+    this.deps.marker.clear(id);
+    if (entry.state === "failed") {
+      delete entry.breaker;
+      entry.state = "disabled";
+      delete entry.reason;
+      entry.wanted = false; // the reconcile turns it on as one wanted anew
+    }
+    return breaker;
+  }
+
+  /** Stops every plugin (Household stops): each one's disable protocol. */
+  async stopAll(): Promise<void> {
+    for (const entry of this.sorted()) if (entry.describeGen?.alive) await this.disable(entry);
+  }
+
+  // ---- what is shown -------------------------------------------------------------------------------------------------
+
+  list(): PluginView[] {
+    return this.sorted().map((entry) => {
+      const manifest = entry.manifest;
+      const provides = manifest ? [...(manifest.provides.channelKinds ?? []).map((kind) => `kind ${kind}`), ...(manifest.provides.platforms ?? []).map((platform) => `platform ${platform}`), ...(manifest.provides.switch ? [`switch ${entry.id}`] : []), ...(manifest.provides.contextTag ? [`context ${manifest.provides.contextTag}`] : [])] : [];
+      return {
+        id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
+        source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : {}),
+        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: GRANT_WORDS[grant] })), unstable: manifest?.unstable ?? false,
+        ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
+      };
+    });
+  }
+
+  /** Why local plugins are unknown this start, if they are (the plugin records could not be read). */
+  unknownLocal(): string | undefined { return this.recordsProblem; }
+
+  /** The manifests of every plugin installed (on or off): whose names are reserved (H1). */
+  installed(): PluginManifest[] {
+    return this.sorted().filter((entry) => entry.manifest && entry.state !== "failed").map((entry) => entry.manifest!);
+  }
+
+  /**
+   * Why a channel of `kind` cannot be saved now, when an installed plugin provides that kind but is off or failed (its
+   * kinds are known only while it is on), in the owner's words; undefined for any other kind.
+   */
+  kindRefusal(kind: string): string | undefined {
+    for (const entry of this.sorted()) {
+      if (!entry.manifest?.provides.channelKinds?.includes(kind) || entry.described) continue;
+      return entry.state === "failed"
+        ? `channel kind ${kind} is plugin ${entry.label}'s, which failed (\`house plugin ls\` says why): fix or try it again first`
+        : `channel kind ${kind} is plugin ${entry.label}'s, which is off: turn it on first (Settings → Plugins, or \`house plugin enable ${entry.id}\`)`;
+    }
+    return undefined;
+  }
+
+  /** The manifest of `id`, when it could be read. */
+  manifestOf(id: string): PluginManifest | undefined { return this.entries.get(id)?.manifest; }
+
+  /** Whether `id`'s code runs now. */
+  isOn(id: string): boolean { return !!this.entries.get(id)?.describeGen?.alive; }
+
+  /** Whether `id` is wanted on by the config as last reconciled. */
+  isWanted(id: string): boolean { return !!this.entries.get(id)?.wanted; }
+
+  /** Whether `id` is a bundled plugin. */
+  isBundled(id: string): boolean { return this.deps.bundled.some((each) => PluginHost.idOf(each.manifest) === id); }
+
+  /** A local plugin added (or replaced) while Household runs: known from now on, off until turned on. */
+  installedLocal(record: PluginRecord): void {
+    const entry = this.entries.get(record.id);
+    if (entry && entry.source === "local") {
+      entry.record = record;
+      if (!entry.describeGen?.alive) this.checkLocal(entry);
+      return;
+    }
+    const fresh = this.blank(record.id, "local");
+    fresh.record = record;
+    this.checkLocal(fresh);
+    this.entries.set(record.id, fresh);
+  }
+
+  /** A local plugin's code removed: it is no longer installed (a bundled one of its id is shown again at the next start). */
+  removedLocal(id: string): void {
+    const entry = this.entries.get(id);
+    if (entry?.source === "local") this.entries.delete(id);
+  }
+
+  /** Whether a frame of a plugin's code may name `id` (a bundled one, or a local one installed). */
+  knowsFrame(id: string): boolean { return this.entries.has(id) || this.isBundled(id); }
+}
