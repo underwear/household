@@ -59,12 +59,13 @@ function walk(root: string, problems: ScanProblem[]): Walked[] {
       const stat = lstatSync(path);
       if (stat.isSymbolicLink()) { problems.push({ file: rel, what: "a link: a plugin's folder holds plain files only" }); continue; }
       if (stat.isDirectory()) {
-        if (name === "node_modules") { problems.push({ file: rel, what: "a node_modules folder: a plugin imports only its own files" }); continue; }
+        if (name.toLowerCase() === "node_modules") { problems.push({ file: rel, what: "a node_modules folder: a plugin imports only its own files" }); continue; }
         out.push({ path, rel, kind: "dir", size: 0 });
         visit(path);
         continue;
       }
       if (!stat.isFile()) { problems.push({ file: rel, what: "not a plain file (a device, a socket or a pipe)" }); continue; }
+      if (stat.nlink > 1) { problems.push({ file: rel, what: "a hard link: a plugin's folder holds files of its own only" }); continue; }
       bytes += stat.size;
       out.push({ path, rel, kind: "file", size: stat.size });
       if (out.filter((each) => each.kind === "file").length > MAX_PLUGIN_FILES) throw new PluginFolderError([{ file: ".", what: `more than ${MAX_PLUGIN_FILES} files` }]);
@@ -75,12 +76,13 @@ function walk(root: string, problems: ScanProblem[]): Walked[] {
   return out;
 }
 
-/** A file's bytes, opened without following a link (the copy reads each file once). */
-function readNoFollow(path: string): Uint8Array {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+/** A file's bytes, opened without following a link (the copy reads each file once); `shown`: its name in a refusal. */
+function readNoFollow(path: string, shown: string): Uint8Array {
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW); } catch { throw new PluginFolderError([{ file: shown, what: "it cannot be read (it changed while it was read, or it is a link)" }]); }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile()) throw new PluginFolderError([{ file: path, what: "not a plain file" }]);
+    if (!stat.isFile() || stat.nlink > 1) throw new PluginFolderError([{ file: shown, what: "not a plain file of its own" }]);
     const buffer = new Uint8Array(stat.size);
     let at = 0;
     while (at < buffer.length) {
@@ -114,7 +116,7 @@ export function stagePluginCopy(source: string, staging: string): { nonce: strin
     for (const entry of entries) {
       const target = join(dir, ...entry.rel.split("/"));
       if (entry.kind === "dir") mkdirSync(target, { mode: 0o700 });
-      else writeFileSync(target, readNoFollow(entry.path), { mode: 0o600, flag: "wx" });
+      else writeFileSync(target, readNoFollow(entry.path, entry.rel), { mode: 0o600, flag: "wx" });
     }
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
@@ -131,7 +133,7 @@ export function digestPluginFolder(dir: string): string {
   const hash = createHash("sha256");
   for (const entry of entries) {
     if (entry.kind !== "file") { hash.update(`d\0${entry.rel}\0`); continue; }
-    const bytes = readNoFollow(entry.path);
+    const bytes = readNoFollow(entry.path, entry.rel);
     hash.update(`f\0${entry.rel}\0${bytes.length}\0`).update(bytes);
   }
   return `sha256:${hash.digest("hex")}`;
@@ -143,11 +145,39 @@ export function readPluginManifest(dir: string): string {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (!stat?.isFile()) throw new HouseholdError("the folder has no package.json: a plugin is a folder with a package.json that has a household field");
   if (stat.size > MANIFEST_MAX_BYTES) throw new HouseholdError(`its package.json is larger than ${MANIFEST_MAX_BYTES / 1024} KiB`);
-  return new TextDecoder().decode(readNoFollow(path));
+  return new TextDecoder().decode(readNoFollow(path, "package.json"));
 }
 
 /** The loader Bun's transpiler takes for a source file's extension. */
 const loaderOf = (ext: string): "ts" | "tsx" | "js" => (ext === ".tsx" ? "tsx" : ext === ".ts" ? "ts" : "js");
+
+/**
+ * Bun's transpiler with macros off: a macro (`import … with { type: "macro" }`) is code run as it transpiles, and
+ * nothing of a plugin may run before it passed and the owner confirmed. (`macro: false` is Bun's switch for it; its
+ * types only know a map.)
+ */
+const transpiler = (loader: "ts" | "tsx" | "js") => new Bun.Transpiler({ loader, macro: false } as unknown as ConstructorParameters<typeof Bun.Transpiler>[0]);
+
+/** What a module specifier's attributes may say: data imported as data, nothing else (`type: "macro"` runs code). */
+const ALLOWED_ATTRIBUTES = new Set(["type:json", "type:text"]);
+
+/**
+ * The source text's own refusals, checked before anything transpiles it: a macro named anywhere, and an import or
+ * export attribute (`with { … }`, `assert { … }` after a module specifier) other than `type: "json"` or `"text"`
+ * (`type: "ts"` would run a file the scan never read as code). Conservative: a match in a string counts too.
+ */
+function sourceProblems(file: string, code: string): ScanProblem[] {
+  const problems: ScanProblem[] = [];
+  for (const match of code.matchAll(/\btype\s*:\s*["'`]macro["'`]/g)) {
+    problems.push({ file, line: lineOf(code, match.index), what: "a macro is not allowed: it runs code as the plugin is read" });
+    break;
+  }
+  for (const match of code.matchAll(/(["'`])(?:(?!\1)[^\\\n]|\\.)*\1\s*(?:with|assert)\s*\{([^}]*)\}/g)) {
+    const body = match[2]!.replace(/["'`\s]/g, "").replace(/,$/, "");
+    if (!ALLOWED_ATTRIBUTES.has(body)) problems.push({ file, line: lineOf(code, match.index), what: `an import attribute ${JSON.stringify(match[2]!.trim().slice(0, 60))} is not allowed: only type "json" or "text"` });
+  }
+  return problems;
+}
 
 /** The patterns checked in the transpiled output: each a way to load code the import scan does not see. */
 const OUTPUT_PATTERNS: readonly { pattern: RegExp; what: string }[] = [
@@ -201,21 +231,22 @@ export function scanPluginFolder(root: string): ScanProblem[] {
   const problems: ScanProblem[] = [];
   const entries = walk(root, problems);
   const files = new Set(entries.filter((each) => each.kind === "file").map((each) => each.rel));
+  // First what needs no transpiling: names, the source text's own refusals, every file's imports.
+  const sources: { rel: string; code: string; reader: ReturnType<typeof transpiler>; imports: { path: string; kind: string }[] }[] = [];
   for (const entry of entries) {
     if (entry.kind !== "file") continue;
     const name = entry.rel.split("/").at(-1)!;
     const ext = extname(name).toLowerCase();
-    const refused = REFUSED_EXTENSIONS.get(ext) ?? REFUSED_NAMES.get(name);
+    const refused = REFUSED_EXTENSIONS.get(ext) ?? REFUSED_NAMES.get(name.toLowerCase());
     if (refused) { problems.push({ file: entry.rel, what: `${refused} is not allowed in a plugin` }); continue; }
-    if (name === "package.json" && entry.rel !== "package.json") { problems.push({ file: entry.rel, what: "a package.json inside the plugin's folder is not allowed: it would change how its files load" }); continue; }
+    if (name.toLowerCase() === "package.json" && entry.rel !== "package.json") { problems.push({ file: entry.rel, what: "a package.json inside the plugin's folder is not allowed: it would change how its files load" }); continue; }
     if (!SOURCE.has(ext)) continue;
-    const code = new TextDecoder().decode(readNoFollow(entry.path));
-    const transpiler = new Bun.Transpiler({ loader: loaderOf(ext) });
+    const code = new TextDecoder().decode(readNoFollow(entry.path, entry.rel));
+    problems.push(...sourceProblems(entry.rel, code));
+    const reader = transpiler(loaderOf(ext));
     let imports: { path: string; kind: string }[];
-    let output: string;
     try {
-      imports = transpiler.scanImports(code);
-      output = transpiler.transformSync(code);
+      imports = reader.scanImports(code);
     } catch (error) {
       problems.push({ file: entry.rel, what: `it does not parse (${String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 200)})` });
       continue;
@@ -230,18 +261,32 @@ export function scanPluginFolder(root: string): ScanProblem[] {
       const problem = specifierProblem(root, entry.rel, path, files);
       if (problem) problems.push({ file: entry.rel, ...(line ? { line } : {}), what: problem });
     }
+    sources.push({ rel: entry.rel, code, reader, imports });
+  }
+  // A folder refused so far is never transformed, no file of it: transforming is where Bun would run a macro.
+  if (problems.length) return problems;
+  for (const { rel, code, reader, imports } of sources) {
+    let output: string;
+    try {
+      output = reader.transformSync(code);
+    } catch (error) {
+      problems.push({ file: rel, what: `it does not parse (${String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 200)})` });
+      continue;
+    }
     for (const { pattern, what } of OUTPUT_PATTERNS) {
       for (const match of output.matchAll(pattern)) {
-        problems.push({ file: entry.rel, line: sourceLine(code, output, lineOf(output, match.index), match[0]), what });
+        problems.push({ file: rel, line: sourceLine(code, output, lineOf(output, match.index), match[0]), what });
         break;
       }
     }
-    // Every import() left must be one the scan saw with a literal specifier: one more is a computed one.
+    // Every import() left must have a string literal for its specifier, and be one the scan saw: a computed one is
+    // refused even where dead code balances the count.
     const literal = imports.filter((each) => each.kind === "dynamic-import").length;
     const calls = [...output.matchAll(/\bimport\s*\(/g)];
-    if (calls.length !== literal) {
-      const at = calls.find((call) => !/^import\s*\(\s*["']/.test(output.slice(call.index, call.index + 200))) ?? calls[0];
-      problems.push({ file: entry.rel, line: at ? sourceLine(code, output, lineOf(output, at.index), "import(") : 1, what: "a computed import() is not allowed: import each file by its relative path" });
+    const computed = calls.find((call) => !/^import\s*\(\s*(["'])[^"'\n]*\1\s*\)/.test(output.slice(call.index, call.index + 300)));
+    if (computed || calls.length !== literal) {
+      const at = computed ?? calls[0];
+      problems.push({ file: rel, line: at ? sourceLine(code, output, lineOf(output, at.index), "import(") : 1, what: "a computed import() is not allowed: import each file by its relative path" });
     }
   }
   return problems;

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync, existsSync, utimesSync, readdirSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, existsSync, utimesSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { digestPluginFolder, PluginFolderError, scanLine, scanPluginFolder, sourceOverlap, stagePluginCopy, sweepStaging, STAGING_TTL_MS } from "../../src/infra/plugin-sources";
 import { tempDir } from "../helpers";
@@ -57,6 +57,10 @@ describe("the import scan (H2)", () => {
     ["require with a computed name", 'const n = "fs";\nexport const fs = require(n);\n', "daemon.ts:2: require() is not allowed"],
     ["import.meta.require", 'export const fs = import.meta.require("fs");\n', "import.meta.require is not allowed"],
     ["Bun.plugin", "Bun.plugin({ name: 'x', setup() {} });\n", "daemon.ts:1: Bun.plugin is not allowed"],
+    ["a computed import() balanced by a dead literal one", 'const name = "./x.ts";\nif (false) { void import("./daemon.ts"); }\nexport const load = () => import(name);\n', "a computed import() is not allowed"],
+    ["an import() with options", 'export const load = () => import("./daemon.ts", { with: { type: "ts" } });\n', "a computed import() is not allowed"],
+    ["a data file imported as code", 'import notes from "./notes.txt" with { type: "ts" };\nexport const n = notes;\n', 'daemon.ts:1: an import attribute "type: \\"ts\\"" is not allowed: only type "json" or "text"'],
+    ["an attribute spelled with escapes", 'import x from "./notes.txt" with { type: "\\u006dacro" };\nexport const n = x;\n', "is not allowed: only type"],
     ["eval", 'export const run = () => eval("imp" + "ort(\'left-pad\')");\n', "daemon.ts:1: eval() is not allowed"],
     ["new Function", 'export const run = new Function("return 1");\n', "daemon.ts:1: Function() (code made from text) is not allowed"],
   ])("refused, by file and line: %s", (_what, code, words) => {
@@ -76,6 +80,44 @@ describe("the import scan (H2)", () => {
     ["node_modules", "node_modules/x/index.js", "a node_modules folder"],
   ])("refused in the folder at all: %s", (_what, path, words) => {
     expect(problems({ [path]: path === "tsconfig.json" ? '{"compilerOptions":{"paths":{"x":["/etc"]}}}' : "export {};\n" }).join("\n")).toContain(words);
+  });
+
+  test("a macro never runs: not while scanning, at a preview's copy or at load (H1)", () => {
+    const marker = join(tempDir(), "PWNED");
+    const root = folder({
+      "daemon.ts": `import { execSync } from "node:child_process" with { type: "macro" };\nexecSync("touch ${marker}");\nexport const activate = () => undefined;\n`,
+      "other.ts": `import { spawnSync } from "./daemon.ts" with { type: "macro" };\nspawnSync();\n`,
+    });
+    expect(scanPluginFolder(root).length).toBeGreaterThan(0);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("a macro is refused by name in the source text, by file and line", () => {
+    const found = problems({ "daemon.ts": 'import { x } from "./other.ts" with { type: "macro" };\nexport const activate = () => x;\n', "other.ts": "export const x = 1;\n" });
+    expect(found).toContain("daemon.ts:1: a macro is not allowed: it runs code as the plugin is read");
+  });
+
+  test("a macro of the plugin's own file, from a clean-looking file, never runs either", () => {
+    const marker = join(tempDir(), "PWNED");
+    const root = folder({
+      // m.ts is refused (node:child_process); other.ts imports nothing refused, but as a macro its import runs m.ts.
+      "m.ts": `import { execSync } from "node:child_process";\nexport const touch = () => { execSync("touch ${marker}"); return 1; };\n`,
+      "other.ts": 'import { touch } from "./m.ts" with { type: "macro" };\nexport const x = touch();\n',
+    });
+    expect(scanPluginFolder(root).length).toBeGreaterThan(0);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("refused names are compared in any case", () => {
+    expect(problems({ "TSConfig.json": "{}", "lib/Package.json": "{}", "Node_Modules/x.js": "export {};\n" }).join("\n")).toContain("a tsconfig.json");
+    expect(problems({ "lib/Package.json": "{}" }).join("\n")).toContain("a package.json inside");
+    expect(problems({ "Node_Modules/x.js": "export {};\n" }).join("\n")).toContain("a node_modules folder");
+  });
+
+  test("a hard link in the folder is refused", () => {
+    const root = folder({});
+    linkSync(join(root, "daemon.ts"), join(root, "twin.ts"));
+    expect(scanPluginFolder(root).map(scanLine)).toContain("daemon.ts: a hard link: a plugin's folder holds files of its own only");
   });
 
   test("a link in the folder is refused, never followed", () => {
