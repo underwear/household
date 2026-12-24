@@ -66,3 +66,17 @@ test("memory off (its notes cannot be listed): the tab says that alone, never an
   for (const word of ["Not written yet", "No other notes yet", "New note"]) expect(shown).not.toContain(word);
   expect(renderToStaticMarkup(<MemoryPanel listError="">{list}</MemoryPanel>)).toContain("Not written yet");
 });
+
+test("only memory not there (the daemon's 409) replaces the tab; any other listing failure is said in the list, the search kept", async () => {
+  const { ApiError } = await import("./api");
+  const { memoryOff } = await import("./components/bot-memory");
+  expect(memoryOff(new ApiError("plugin Memory is off: …", 409, undefined))).toBe(true);
+  expect(memoryOff(new ApiError("a search of at most 200 characters", 400, undefined))).toBe(false);
+  expect(memoryOff(new Error("Failed to fetch"))).toBe(false);
+});
+
+test("the memory search takes at most 200 characters, as the daemon does", async () => {
+  const { BotMemory } = await import("./components/bot-memory");
+  const page = renderToStaticMarkup(<BotMemory house="work" pet="sibling" />);
+  expect(page).toMatch(/<input type="search" aria-label="Search memory"[^>]*maxLength="200"/);
+});

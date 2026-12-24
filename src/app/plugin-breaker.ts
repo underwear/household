@@ -166,12 +166,17 @@ export class StartMarker {
    * clean stop) or runs past the quick-stop window (`stoppedCleanly`): a run that ends otherwise, however, is seen by the
    * next start (`beginStart`).
    */
-  started(): void {
+  started(local?: readonly string[]): void {
     this.change((marker) => {
       const start = marker.start?.pid === this.pid ? marker.start : undefined;
       delete marker.start;
-      marker.running = { pid: this.pid, at: this.now(), local: start?.local ?? [] };
+      marker.running = { pid: this.pid, at: this.now(), local: [...(local ?? start?.local ?? [])] };
     });
+  }
+
+  /** The local plugins running now, as they change while Household runs (turned on or off): its run record says them. */
+  runningLocal(local: readonly string[]): void {
+    this.change((marker) => { if (marker.running?.pid === this.pid) marker.running.local = [...local]; });
   }
 
   /**
