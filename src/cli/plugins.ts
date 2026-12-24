@@ -108,15 +108,16 @@ export function resetsOf(pairs: string[]): Record<string, null> {
 }
 
 /** A plugin's settings as `house plugin settings` shows them: each one's value, then what it takes and its default. */
-export function settingsLines(view: Pick<PluginSettingsView, "plugin" | "fields" | "values" | "problem">): string[] {
+export function settingsLines(view: Pick<PluginSettingsView, "plugin" | "fields" | "values" | "problem" | "written">): string[] {
   if (view.fields.length === 0) return [`plugin ${inline(view.plugin.label)} has no settings`];
   return [
     ...view.fields.flatMap((field) => [
-      `${field.name} = ${inline(valueWords(own(view.values, field.name)))}`,
+      // As written where it is (a wrong one too, to fix), else its default.
+      `${field.name} = ${inline(valueWords(own(view.written, field.name) ?? own(view.values, field.name)))}`,
       `  ${inline(field.label)}: ${inline(field.hint)}${field.default === undefined ? "" : `; ${inline(valueWords(field.default))} if not set`}${field.required ? "; required" : ""}`,
       ...(field.description ? [`  ${inline(field.description)}`] : []),
     ]),
-    ...(view.problem ? [`household.yaml has one wrong: ${inline(view.problem)} (its default is shown)`] : []),
+    ...(view.problem ? [`household.yaml has one wrong: ${inline(view.problem)}; fix it with \`house plugin set ${view.plugin.id} <name>=<value>\`, or put it back with --reset`] : []),
   ];
 }
 
@@ -230,6 +231,7 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
     const answer = await request<PluginSettingsView>("PUT", `${pluginPath(id)}/settings`, { settings, merge: true });
     const now = answer.fields.map((field) => `${field.name}=${inline(valueWords(own(answer.values, field.name)))}`).join(", ");
     say(`plugin ${inline(answer.plugin.label)}: ${now ? `settings now ${now}` : "no settings left"}${answer.applying ? " (still applying: house status shows when it is done)" : ""}`);
+    for (const name of answer.dropped ?? []) say(`dropped ${inline(JSON.stringify(name))}: this version of the plugin doesn't have it (a newer one may have written it)`);
     return true;
   }
   if (verb === "pending" && id && rest.length === 0) {

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PluginRow, PluginSettingsForm, PluginsSection, SettingsFields, settingsDraft, settingsFromDraft } from "./components/plugins";
+import { PluginRow, PluginSettingsForm, PluginsSection, SettingsFields, savedWords, settingsDraft, settingsFromDraft } from "./components/plugins";
 import type { PluginView } from "./api";
 import { settingFields } from "../src/core/plugin-settings";
 
@@ -109,19 +109,25 @@ test("the settings form is drawn from the schema: text, a choice, a whole number
   expect(html).toContain("Says more.");
   expect(html).toContain(">Save settings</button>");
   const wrong = renderToStaticMarkup(<PluginSettingsForm view={{ plugin: plugin(), fields, values, written: { level: 9 }, problem: "Level must be at most 5" }} onSaved={() => {}} notify={() => {}} />);
-  expect(wrong).toContain("household.yaml has a setting it does not take: Level must be at most 5. Its default is shown.");
+  expect(wrong).toContain("household.yaml has a setting it does not take: Level must be at most 5. Fix it below; a setting this version of the plugin doesn&#x27;t have is dropped when you save.");
+  expect(wrong).not.toContain("default is shown");
   expect(wrong).toContain('value="9"'); // the wrong one as written, to fix
 });
 
-test("saving sends only what household.yaml has written or the owner changed, typed: no default written that nobody chose", () => {
+test("saving sends only what the owner changed, typed, to be merged: no default written that nobody chose, no change made meanwhile undone", () => {
   expect(start.draft).toEqual({ greeting: "", tone: "", level: "2", verbose: false });
-  // Nothing changed: the written one only.
-  expect(settingsFromDraft(fields, start.draft, start)).toEqual({ settings: { level: 2 } });
+  // Nothing changed: nothing sent (what is written stays, merged).
+  expect(settingsFromDraft(fields, start.draft, start)).toEqual({ settings: {} });
   // A switch turned on, a choice made, a number typed: those, typed.
   expect(settingsFromDraft(fields, { ...start.draft, tone: "loud", level: " 4 ", verbose: true }, start)).toEqual({ settings: { tone: "loud", level: 4, verbose: true } });
-  // One written and emptied goes back to its default (null); a written switch is sent as it is.
+  // One written and emptied goes back to its default (null); the written ones not changed are not sent.
   const all = { written: { greeting: "hey", verbose: false, level: 3 }, draft: settingsDraft(fields, { greeting: "hey", verbose: false, level: 3 }) };
-  expect(settingsFromDraft(fields, { ...all.draft, greeting: "" }, all)).toEqual({ settings: { greeting: null, level: 3, verbose: false } });
+  expect(settingsFromDraft(fields, { ...all.draft, greeting: "" }, all)).toEqual({ settings: { greeting: null } });
+  // Checked as they will be: emptying the required one (written) is refused, though nothing else is sent.
+  expect(settingsFromDraft(fields, { ...all.draft, level: "" }, all)).toEqual({ field: "level", error: "Level is required" });
+  // A wrong one written and left alone is refused under its field, to fix.
+  const wrong = { written: { level: 9 }, draft: settingsDraft(fields, { level: 9 }) };
+  expect(settingsFromDraft(fields, { ...wrong.draft, verbose: true }, wrong)).toEqual({ field: "level", error: "Level must be at most 5" });
   // A name every object has is never read as a value.
   expect(settingsDraft(fields, Object.create({ greeting: "inherited" }) as Record<string, unknown>).greeting).toBe("");
 });
@@ -142,4 +148,10 @@ test.each([
   expect(html.indexOf(error)).toBeGreaterThan(html.indexOf(`>${label}</label>`));
   const next = fields[fields.findIndex((each) => each.name === field) + 1];
   if (next) expect(html.indexOf(error)).toBeLessThan(html.indexOf(`>${next.label}<`));
+});
+
+test("saving says which names were dropped: ones this version of the plugin doesn't have", () => {
+  expect(savedWords("Tuned", {})).toBe("Tuned: settings saved");
+  expect(savedWords("Tuned", { dropped: ["fancy"] })).toBe("Tuned: settings saved; dropped fancy: this version of the plugin doesn't have it");
+  expect(savedWords("Tuned", { dropped: ["a", "b"], applying: true })).toBe("Tuned: settings saved; dropped a, b: this version of the plugin doesn't have them (still applying)");
 });

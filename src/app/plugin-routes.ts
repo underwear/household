@@ -72,6 +72,11 @@ export interface PluginSettingsView {
   problem?: string;
   /** The ones household.yaml has, as written (no defaults): what a form starts from, so saving writes no default. */
   written: Record<string, unknown>;
+  /**
+   * After a merged change: names household.yaml had that this version of the plugin does not take (one a newer version
+   * wrote, before a downgrade), dropped from it now (each cut to 40 characters).
+   */
+  dropped?: string[];
   applying?: true;
 }
 
@@ -231,7 +236,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const names = (list: string[]) => list.map((name) => (declared.has(name) ? name : JSON.stringify(name.slice(0, 40)))).join(", ");
         const named = Object.keys(given).filter((name) => declared.has(name) || given[name] === null);
         deps.log(`plugin ${id}: settings changed (${names(named)})${dropped.length ? `; dropped ones it does not take (${names(dropped)})` : ""}`);
-        return json({ plugin: viewOf(id)!, fields, values, written: wanted, ...state } satisfies PluginSettingsView);
+        return json({ plugin: viewOf(id)!, fields, values, written: wanted, ...(dropped.length ? { dropped: dropped.map((name) => name.slice(0, 40)) } : {}), ...state } satisfies PluginSettingsView);
       }
       if (action === "enable") {
         // On a plugin that failed (the breaker's, or its start's), turning it on means trying it again.

@@ -203,8 +203,8 @@ export const api = {
   plugins: () => call<PluginsView>("GET", "/api/plugins"),
   togglePlugin: (id: string, on: boolean) => call<PluginToggleView>("POST", `/api/plugins/${encodeURIComponent(id)}/${on ? "enable" : "disable"}`, {}),
   pluginSettings: (id: string) => call<PluginSettingsView>("GET", `/api/plugins/${encodeURIComponent(id)}/settings`),
-  /** All of a plugin's settings, as its form has them: null goes back to a setting's default. */
-  setPluginSettings: (id: string, settings: Record<string, string | number | boolean | null>) => call<PluginSettingsView>("PUT", `/api/plugins/${encodeURIComponent(id)}/settings`, { settings }),
+  /** The settings its form changed, merged into the ones written (a change made meanwhile stays): null goes back to a setting's default. */
+  setPluginSettings: (id: string, settings: Record<string, string | number | boolean | null>) => call<PluginSettingsView>("PUT", `/api/plugins/${encodeURIComponent(id)}/settings`, { settings, merge: true }),
   pluginPending: (id: string) => call<PluginPendingView>("GET", `/api/plugins/${encodeURIComponent(id)}/pending`),
   /** The owner's confirmed choice: the deleted bots' data they were shown (`rows`) is deleted without its archive. */
   finishPluginPending: (id: string, rows: number[]) => call<PluginFinishView>("POST", `/api/plugins/${encodeURIComponent(id)}/pending/finish`, { withoutArchive: true, rows }),

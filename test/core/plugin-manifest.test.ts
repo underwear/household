@@ -70,6 +70,7 @@ describe("a plugin's manifest", () => {
     ["a setting titled like a secret", manifest({ settings: { type: "object", properties: { shared: { type: "string", title: "Shared Secret" } } } }), "says it holds a secret"],
     ...[
       ["passwd"], ["passphrase"], ["apikey"], ["openaiApiKey"], ["token"], ["accessToken"], ["authToken"], ["bearer"], ["privateKey"],
+      ["githubToken"], ["apiToken"], ["botToken"], ["credential"], ["credentials"], ["level", "Bot token"], ["level", "API token"], ["level", "Credentials"],
       ["level", "API-Key"], ["level", "api_key"], ["level", "Access token"], ["level", "Auth Token"], ["level", "Bearer"], ["level", "Token"], ["level", "Private key"], ["level", "Passphrase"],
     ].map(([name, title]) => [`a setting ${title === undefined ? `named ${name}` : `titled ${title}`}`, manifest({ settings: { type: "object", properties: { [name!]: { type: "string", ...(title === undefined ? {} : { title }) } } } }), "says it holds a secret (a password, token or key); plugin settings are plain text in household.yaml and shown in the admin, so they can't hold one"] as const),
     ["a default its setting does not take", manifest({ settings: { type: "object", properties: { level: { type: "integer", maximum: 3, default: 9 } } } }), "its default is not one of its values"],
@@ -81,7 +82,8 @@ describe("a plugin's manifest", () => {
   test("a count of tokens is no secret: such settings pass", () => {
     const named = (properties: Record<string, unknown>) => validateManifest(manifest({ settings: { type: "object", properties } }), context).settings?.properties;
     expect(Object.keys(named({ maxTokens: { type: "integer" }, tokens: { type: "integer" }, tokenLimit: { type: "integer" }, keyboard: { type: "string" }, monkey: { type: "string" } })!)).toEqual(["maxTokens", "tokens", "tokenLimit", "keyboard", "monkey"]);
-    expect(named({ budget: { type: "integer", title: "Tokens per reply" }, cap: { type: "integer", title: "Token limit" } })).toBeDefined();
+    expect(named({ budget: { type: "integer", title: "Tokens per reply" }, cap: { type: "integer", title: "Token limit" }, most: { type: "integer", title: "Max tokens" } })).toBeDefined();
+    expect(named({ replyTokens: { type: "integer" }, tokensPerReply: { type: "integer" } })).toBeDefined();
   });
 
   test("its own tables, legacy names granted to its id, and an exact-minor messenger pass", () => {

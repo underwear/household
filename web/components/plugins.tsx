@@ -24,24 +24,36 @@ export function settingsDraft(fields: readonly SettingField[], written: Record<s
 }
 
 /**
- * The form as the API takes it, checked with the schema the daemon checks with (core/plugin-settings.ts). Only a field
- * household.yaml has written, or one the owner changed, is sent (switches too): saving writes no default nobody chose.
- * An empty field goes back to its default (null); a value that does not read as its type is left as typed, for the
- * check to refuse. Resolves to the settings, or the first thing wrong: the field it is about, in its own words.
+ * The form as the API takes it, a change merged into what household.yaml has (so a change made meanwhile, by `house
+ * plugin set` say, stays): only a field the owner changed is sent, switches too, so saving writes no default nobody
+ * chose. A field emptied goes back to its default (null); a value that does not read as its type is left as typed, for
+ * the check to refuse. Checked with the schema the daemon checks with (core/plugin-settings.ts), on the settings as
+ * they will be. Resolves to the change, or the first thing wrong: the field it is about, in its own words.
  */
 export function settingsFromDraft(fields: readonly SettingField[], draft: SettingDraft, start: { written: Record<string, unknown>; draft: SettingDraft }): { settings: Record<string, string | number | boolean | null> } | { field?: string; error: string } {
   const settings: Record<string, string | number | boolean | null> = {};
   for (const field of fields) {
     const value = own(draft, field.name) as string | boolean | undefined;
-    if (!Object.hasOwn(start.written, field.name) && value === own(start.draft, field.name)) continue;
+    if (value === own(start.draft, field.name)) continue;
     if (typeof value === "boolean") settings[field.name] = value;
     else if (value === undefined || value === "") settings[field.name] = null;
     else settings[field.name] = field.type === "string" ? value : settingFromText(field, value);
   }
-  const given = Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== null));
-  const checked = checkSettings(fields, given);
+  // As they will be: what is written (the settings it has), the change over it.
+  const after = new Map(fields.filter((field) => Object.hasOwn(start.written, field.name)).map((field) => [field.name, start.written[field.name]]));
+  for (const [name, value] of Object.entries(settings)) {
+    if (value === null) after.delete(name);
+    else after.set(name, value);
+  }
+  const checked = checkSettings(fields, Object.fromEntries(after));
   if ("issue" in checked) return { ...(checked.issue.field === undefined ? {} : { field: checked.issue.field }), error: issueWords(fields, checked.issue) };
   return { settings };
+}
+
+/** What saving came to, in the owner's words: the names dropped (ones this version of the plugin doesn't have) said. */
+export function savedWords(label: string, answer: Pick<PluginSettingsView, "dropped" | "applying">): string {
+  const dropped = answer.dropped?.length ? `; dropped ${answer.dropped.join(", ")}: this version of the plugin doesn't have ${answer.dropped.length === 1 ? "it" : "them"}` : "";
+  return `${label}: settings saved${dropped}${answer.applying ? " (still applying)" : ""}`;
 }
 
 /** What a setting takes, as its field's hint: its description, then its kind of value and its default. */
@@ -93,7 +105,7 @@ export function PluginSettingsForm({ view, onSaved, notify }: { view: Pick<Plugi
     setSaving(true);
     try {
       const answer = await api.setPluginSettings(view.plugin.id, read.settings);
-      notify(`${view.plugin.label}: settings saved${answer.applying ? " (still applying)" : ""}`);
+      notify(savedWords(view.plugin.label, answer));
       onSaved(answer);
     } catch (e) {
       const field = e instanceof ApiError ? (e.data as { field?: unknown } | undefined)?.field : undefined;
@@ -104,7 +116,7 @@ export function PluginSettingsForm({ view, onSaved, notify }: { view: Pick<Plugi
   };
   return (
     <form className="stack gap-2" onSubmit={(event) => { event.preventDefault(); void save(); }}>
-      {view.problem && <p className="error">household.yaml has a setting it does not take: {view.problem}. Its default is shown.</p>}
+      {view.problem && <p className="error">household.yaml has a setting it does not take: {view.problem}. Fix it below; a setting this version of the plugin doesn't have is dropped when you save.</p>}
       <SettingsFields fields={view.fields} draft={draft} error={error} onChange={set} />
       {error && error.field === undefined && <p className="error" role="alert">{error.error}</p>}
       <div><button type="submit" className="btn small" disabled={saving}>{saving ? "Saving…" : "Save settings"}</button></div>

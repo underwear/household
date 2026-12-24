@@ -123,12 +123,14 @@ const OBJECT_MEMBERS: readonly string[] = Object.getOwnPropertyNames(Object.prot
 /**
  * Whether a setting's name or title says it holds a secret (settings are plain text in household.yaml and shown, so
  * none may): read lower-case with spaces, dashes and underscores gone, so `api_key`, "API key" and `apiKey` read the
- * same. A count of tokens (`maxTokens`, "tokens per reply", `tokenLimit`) is no secret; a bare `token` is.
+ * same. A count of tokens (`maxTokens`, "tokens per reply", `tokenLimit`) is no secret; a name ending in one token
+ * (`token`, `githubToken`, "Bot token") is.
  */
-const SECRET_WORDS = /password|passwd|passphrase|secret|apikey|accesstoken|authtoken|bearer|privatekey/;
+const SECRET_WORDS = /password|passwd|passphrase|secret|credential|apikey|accesstoken|authtoken|bearer|privatekey/;
 const soundsSecret = (words: string): boolean => {
   const plain = words.toLowerCase().replace(/[\s_-]+/g, "");
-  return plain === "token" || SECRET_WORDS.test(plain);
+  // Ending in one token (`token`, `githubToken`, "Bot token"): a secret; in tokens (`maxTokens`): a count.
+  return plain.endsWith("token") || SECRET_WORDS.test(plain);
 };
 const settingsSchema = z.strictObject({
   type: z.literal("object"),

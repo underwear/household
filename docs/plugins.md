@@ -71,12 +71,15 @@ follows its default, even when a new version of the plugin changes it.
 Settings are kept in household.yaml under the plugin's name, as plain text; your comments there stay when you change
 one. A plugin that is on picks a change up without restarting, and one that is off keeps its settings for when it is
 on again. If household.yaml has a value a setting doesn't take, the plugin won't turn on, and says why; once you fix
-it, the plugin starts. One already on keeps the settings it had. A setting a newer version of the plugin no longer has
-is dropped the next time you change its settings, or with `--reset`.
+it, the plugin starts. One already on keeps the settings it had.
+
+A setting the plugin's version doesn't have is dropped the next time you change its settings (or with `--reset`), and
+you are told which. That happens when a newer version dropped one, and when you go back to an older version: a setting
+only the newer one has is lost then, and you set it again after updating.
 
 Settings aren't for secrets: they are plain text in household.yaml and shown in the admin, so never put a key or a
-password in one. Household refuses a plugin whose settings are named or titled as a password, a secret, an API key, an access token or a
-private key (a count of tokens is fine).
+password in one. Household refuses a plugin whose settings are named or titled as a password, a secret, a credential, an
+API key, a token or a private key (a count of tokens is fine).
 
 ## A plugin's workspace switch
 

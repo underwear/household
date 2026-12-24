@@ -81,10 +81,10 @@ export class PluginFailure extends HouseholdError {
   }
 }
 
-/** Why a plugin failed, for its state: a failure's own words (without its label), or the error's message. */
 /** Settings as household.yaml has them, compared across reloads. */
 const settingsKey = (raw: unknown) => JSON.stringify(raw ?? null);
 
+/** Why a plugin failed, for its state: a failure's own words (without its label), or the error's message. */
 const reasonOf = (error: unknown) => (error instanceof PluginFailure ? error.reason : error instanceof Error ? error.message : String(error));
 
 /** The words for a plugin turned off whose handle is still used. */
@@ -1648,6 +1648,7 @@ export class PluginHost {
       const settingsFixed = entry.state === "failed" && entry.settingsFailed !== undefined && entry.settingsFailed !== settingsKey(wanted.settings);
       if (!running && wanted.on && (!was || entry.state !== "failed" || settingsFixed)) {
         if (entry.state === "failed" && entry.breaker) continue;
+        if (settingsFixed) this.deps.log.info(`plugin ${entry.label}: its settings in household.yaml changed: trying it again`);
         const ok = await this.enable(entry, wanted.settings);
         if (ok) done.push(`plugin ${entry.label} turned on`);
         continue;

@@ -380,17 +380,23 @@ describe("activate, ctx and generations (M7)", () => {
   test("one that failed for its settings is tried again once they are fixed, and only then", async () => {
     const levels = { settings: { type: "object", properties: { level: { type: "integer", maximum: 3 } } } };
     let activations = 0;
-    const { host } = setup({ bundled: [bundled("tuned", { activate: () => { activations++; } }, levels)] });
+    const { host, lines } = setup({ bundled: [bundled("tuned", { activate: () => { activations++; } }, levels)] });
+    const retries = () => lines.filter((line) => line === "info plugin Tuned: its settings in household.yaml changed: trying it again").length;
     await start(host, { tuned: { enabled: true, settings: { level: 9 } } });
     expect(view(host, "tuned")).toMatchObject({ state: "failed", reason: "its settings in household.yaml: its setting level must be at most 3" });
     await host.reconcile({ tuned: { enabled: true, settings: { level: 9 } } });
     expect(view(host, "tuned").state).toBe("failed");
+    expect(retries()).toBe(0);
     await host.reconcile({ tuned: { enabled: true, settings: { level: 7 } } });
+    expect(retries()).toBe(1);
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 7 } } });
+    expect(retries()).toBe(1);
     expect(view(host, "tuned")).toMatchObject({ state: "failed", reason: "its settings in household.yaml: its setting level must be at most 3" });
     await host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
     expect(view(host, "tuned")).toMatchObject({ state: "active" });
     expect(view(host, "tuned").reason).toBeUndefined();
     expect(activations).toBe(1);
+    expect(retries()).toBe(2);
     // A plugin that failed for anything else is not tried again by a change of its settings.
     const broken = setup({ bundled: [bundled("tuned", { activate: () => { throw new Error("no"); } }, levels)] });
     await start(broken.host, { tuned: { enabled: true, settings: { level: 1 } } });

@@ -11,6 +11,8 @@ import { ConfigStore } from "../../src/infra/config-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { resolvePaths } from "../../src/infra/paths";
 import { runPlugins, settingsLines } from "../../src/cli/plugins";
+import { settingsDraft, settingsFromDraft } from "../../web/components/plugins";
+import { api } from "../../web/api";
 import { tempDir } from "../helpers";
 
 /*
@@ -57,7 +59,7 @@ function setup(yaml = "# my household\nplugins:\n  tuned:\n    enabled: true # o
     const response = (await routes(new Request(`http://household${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }) }), surface))!;
     return { status: response.status, body: await response.json() as T };
   };
-  return { configFile, config, host, call, heard, log, lines };
+  return { configFile, config, host, call, heard, log, lines, routes };
 }
 
 test("the settings: each field as the manifest declares it, in words; the values household.yaml has, defaults filled in", async () => {
@@ -140,6 +142,7 @@ test("a name written that the plugin no longer has: shown as wrong, dropped (and
   const set = await call<PluginSettingsView>("PUT", "/api/plugins/tuned/settings", { settings: { level: 3 }, merge: true });
   expect(set.status).toBe(200);
   expect(set.body.written).toEqual({ level: 3 });
+  expect(set.body.dropped).toEqual(["old"]);
   expect(readFileSync(configFile, "utf8")).toBe("plugins:\n  tuned:\n    settings:\n      level: 3\n");
   expect(log).toEqual(['plugin tuned: settings changed (level); dropped ones it does not take ("old")']);
   // A reset (null) of a name it does not have is taken too.
@@ -213,6 +216,37 @@ describe("house plugin settings and set", () => {
     expect(said).toEqual(["plugin Bare has no settings"]);
   });
 
+  test("settings: a wrong value shows as written, to fix, with how", async () => {
+    const { run, said } = cli("plugins:\n  tuned:\n    settings:\n      level: 9\n");
+    await run(["settings", "tuned"]);
+    expect(said).toContain("level = 9");
+    expect(said.at(-1)).toBe("household.yaml has one wrong: Level must be at most 5; fix it with `house plugin set tuned <name>=<value>`, or put it back with --reset");
+  });
+
+  test("set says which names it dropped: ones this version of the plugin doesn't have (a newer one wrote them)", async () => {
+    const { run, said, configFile } = cli("plugins:\n  tuned:\n    settings:\n      level: 2\n      fancy: true # from version 2\n");
+    await run(["set", "tuned", "level=3"]);
+    expect(said).toEqual(['plugin Tuned: settings now greeting="hi", tone="calm", level=3, verbose=false', `dropped "fancy": this version of the plugin doesn't have it (a newer one may have written it)`]);
+    expect(readFileSync(configFile, "utf8")).toBe("plugins:\n  tuned:\n    settings:\n      level: 3\n");
+  });
+
+  test("the admin's form and the CLI at once: a field the CLI set while the form was open survives the form's save", async () => {
+    const { run, call, configFile, routes } = cli();
+    const loaded = (await call<PluginSettingsView>("GET", "/api/plugins/tuned/settings")).body;
+    const start = { written: loaded.written, draft: settingsDraft(loaded.fields, loaded.written) };
+    await run(["set", "tuned", "greeting=hey"]);
+    const read = settingsFromDraft(loaded.fields, { ...start.draft, verbose: true }, start);
+    if (!("settings" in read)) throw new Error(read.error);
+    expect(read.settings).toEqual({ verbose: true });
+    // Saved as the admin saves it (web/api.ts), its fetch answered by these routes.
+    const fetched = globalThis.fetch;
+    globalThis.fetch = (async (path: string, init?: RequestInit) => (await routes(new Request(`http://household${path}`, init)))!) as typeof fetch;
+    let saved: PluginSettingsView;
+    try { saved = await api.setPluginSettings("tuned", read.settings); } finally { globalThis.fetch = fetched; }
+    expect(saved.written).toEqual({ level: 2, tone: "calm", greeting: "hey", verbose: true });
+    expect(readFileSync(configFile, "utf8")).toContain("greeting: hey");
+  });
+
   test("set: each value read as its setting's type, checked with the same schema, written merged", async () => {
     const { run, said, configFile } = cli();
     await run(["set", "tuned", "verbose=on", "greeting=hey you"]);
@@ -232,7 +266,7 @@ describe("house plugin settings and set", () => {
   });
 
   test("a setting's value is its own: a name every object has is never shown as a function", () => {
-    const lines = settingsLines({ plugin: { label: "Odd" } as never, fields: [{ name: "constructor", type: "string", label: "constructor", hint: "text, at most 1000 characters", maxLength: 1000, required: false }], values: {} });
+    const lines = settingsLines({ plugin: { label: "Odd" } as never, fields: [{ name: "constructor", type: "string", label: "constructor", hint: "text, at most 1000 characters", maxLength: 1000, required: false }], values: {}, written: {} });
     expect(lines[0]).toBe("constructor = not set");
   });
 
