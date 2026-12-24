@@ -512,11 +512,31 @@ export function effortForModel(current: string | null, model: HarnessModel | und
 }
 
 /**
+ * Whether the bot's harness runs now, as the daemon says (undefined until it has: `initial`, a test's): a restart or a
+ * stop with notice asks only a running harness to save its work; one gone is not asked, and nothing waits for it.
+ */
+function useHarnessRunning(house: string, pet: string, initial?: boolean): boolean | undefined {
+  const [running, setRunning] = useState<boolean | undefined>(initial);
+  useEffect(() => {
+    let live = true;
+    void api.harness(house, pet).then((answer) => { if (live) setRunning(answer.running); }, () => undefined);
+    return () => { live = false; };
+  }, [house, pet]);
+  return running;
+}
+
+/** What letting the harness save its work first does, for `action`: asked and waited for, or (its harness gone) nothing to wait for. */
+export function noticeWords(action: "restarts" | "stops", running: boolean | undefined): string {
+  return running === false ? `Its harness is not running, so nothing is asked and nothing waits: it ${action} at once.` : `Asks the harness to wrap up; ${action} when done or after 3 min.`;
+}
+
+/**
  * Restarting a bot's VM: files, packages and Household memory stay; the harness starts a fresh session. Either the
  * harness is asked to save its work first (Household waits up to three minutes) or the current turn stops at once.
  */
-export function RestartDialog({ house, pet, onClose, onRestarted }: { house: string; pet: BotView; onClose: () => void; onRestarted: () => void }) {
+export function RestartDialog({ house, pet, onClose, onRestarted, running: known }: { house: string; pet: BotView; onClose: () => void; onRestarted: () => void; running?: boolean }) {
   const [mode, setMode] = useState<"notify" | "now">("notify");
+  const running = useHarnessRunning(house, pet.name, known);
   return (
     <Dialog
       onClose={onClose}
@@ -529,14 +549,14 @@ export function RestartDialog({ house, pet, onClose, onRestarted }: { house: str
             value={mode}
             onChange={(value) => setMode(value as "notify" | "now")}
             options={[
-              { value: "notify", label: "Let it save its work first", description: "Asks the harness to wrap up; restarts when done or after 3 min." },
+              { value: "notify", label: "Let it save its work first", description: noticeWords("restarts", running) },
               { value: "now", label: "Restart now", description: "Stops the current turn. Unsaved work is lost." },
             ]}
           />
         ),
         confirmLabel: mode === "notify" ? "Restart" : "Restart now",
         danger: mode === "now",
-        busyLabel: mode === "notify" ? "Waiting for the harness…" : "Restarting…",
+        busyLabel: mode === "notify" && running !== false ? "Waiting for the harness…" : "Restarting…",
         onConfirm: async () => {
           await api.restartEnvironment(house, pet.name, mode);
           onRestarted();
@@ -546,18 +566,19 @@ export function RestartDialog({ house, pet, onClose, onRestarted }: { house: str
   );
 }
 
-export function DisableDialog({ house, pet, onClose, onDisabled }: { house: string; pet: BotView; onClose: () => void; onDisabled: () => void }) {
+export function DisableDialog({ house, pet, onClose, onDisabled, running: known }: { house: string; pet: BotView; onClose: () => void; onDisabled: () => void; running?: boolean }) {
   const [mode, setMode] = useState<"notify" | "now">("notify");
+  const running = useHarnessRunning(house, pet.name, known);
   return <Dialog onClose={onClose} spec={{
     title: `Disable ${pet.title}?`,
     body: "Its VM stops until you enable it. Files, packages and memory stay.",
     children: <ChoiceList label="How" value={mode} onChange={value => setMode(value as "notify" | "now")} options={[
-      { value: "notify", label: "Let it save its work first", description: "Asks the harness to wrap up; stops when done or after 3 min." },
+      { value: "notify", label: "Let it save its work first", description: noticeWords("stops", running) },
       { value: "now", label: "Disable now", description: "Stops the VM at once. Unsaved work is lost." },
     ]} />,
     confirmLabel: mode === "notify" ? "Disable" : "Disable now",
     danger: mode === "now",
-    busyLabel: mode === "notify" ? "Waiting for the harness…" : "Disabling…",
+    busyLabel: mode === "notify" && running !== false ? "Waiting for the harness…" : "Disabling…",
     onConfirm: async () => { await api.disableBot(house, pet.name, mode); onDisabled(); },
   }} />;
 }

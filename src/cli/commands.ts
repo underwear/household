@@ -286,7 +286,9 @@ const down = (sample: MetricSample) =>
  */
 async function sayNotice(paths: Paths, at: string, now: boolean | undefined, done: "restarted" | "stopped"): Promise<void> {
   if (now) return;
-  const { running } = await api<{ running: boolean }>(paths, "GET", `${at}/harness`);
+  // A daemon that cannot say (an older one without the route, or one that fails to look): said as before, and the
+  // restart or stop goes on; the daemon decides whether it waits.
+  const running = await api<{ running?: unknown }>(paths, "GET", `${at}/harness`).then((answer) => answer.running !== false, () => true);
   say(running ? "asking the harness to save its work (up to three minutes)…" : `its harness is not running, so it is ${done} without waiting for it to save its work`);
 }
 

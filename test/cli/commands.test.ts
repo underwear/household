@@ -49,6 +49,16 @@ test("pet restart, disable and enable go to the web API's routes: the agent save
   expect(said.filter((line) => line.includes("save its work"))).toEqual(["asking the harness to save its work (up to three minutes)…"]);
 });
 
+test("pet restart and disable with a daemon that can't say whether the harness runs (an older one, or one failing to look): said as before, and they go on", async () => {
+  for (const status of [404, 500]) {
+    const { paths, calls, said } = await daemon({ "GET /api/houses/work/pets/sibling/harness": { status, body: { error: "not here" } } });
+    expect(await runMore(paths, "bot", ["restart", "work", "sibling"], {})).toBe(true);
+    expect(await runMore(paths, "pet", ["disable", "work", "sibling"], {})).toBe(true);
+    expect(calls.filter((call) => call.method === "POST").map((call) => call.path)).toEqual(["/api/houses/work/pets/sibling/environment/restart", "/api/houses/work/pets/sibling/disable"]);
+    expect(said.filter((line) => line.includes("save its work"))).toEqual(["asking the harness to save its work (up to three minutes)…", "asking the harness to save its work (up to three minutes)…"]);
+  }
+});
+
 test("environment scripts and instructions from a file; an empty script removes it", async () => {
   const { paths, calls, dir } = await daemon({ "GET /api/houses/work/pets/sibling/instructions": { body: { content: "old", revision: "r1", path: "AGENTS.md" } } });
   const script = join(dir, "setup.sh");

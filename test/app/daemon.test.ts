@@ -4663,6 +4663,8 @@ test("house bot restart and disable say they ask the harness to save its work on
   try {
     const harness = async () => (await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "GET", path: "/api/houses/work/pets/sibling/harness" }))!.body;
     expect(await harness()).toEqual({ running: true });
+    // A bot that is not there: not found, never "running".
+    expect(await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "GET", path: "/api/houses/work/pets/nobody/harness" })).toMatchObject({ status: 404, body: { error: "bot not found" } });
     // Restart now asks nothing of it, and says nothing of saving.
     const now = await said(() => runMore(paths, "pet", ["restart", "work", "sibling"], { now: true }));
     expect(now).toEqual({ out: ["bot 'sibling' of workspace 'work' restarted"], err: [] });
