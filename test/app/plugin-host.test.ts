@@ -1,10 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { HouseholdError } from "../../src/core/errors";
 import type { House } from "../../src/core/household";
-import type { Contributions, Described, PluginContext, PluginLib } from "../../src/core/plugin";
+import { LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type Contributions, type Described, type ListenOptions, type PluginConnection, type PluginContext, type PluginLib } from "../../src/core/plugin";
 import { Generation, generationFetch, PluginHost, PortBook, PluginFailure, pluginsDir, RESTART_WORDS } from "../../src/app/plugin-host";
 import { loadLocalPlugin, type LocalLoad } from "../../src/app/plugin-loader";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
@@ -906,5 +906,88 @@ describe("re-review fixes", () => {
     expect(read().pid).toBeUndefined();
     await host.activateAll();
     expect(read()).toBeUndefined();
+  });
+});
+
+test("only a local messenger plugin is listed with a contract not frozen yet: a bundled one ships with Household", async () => {
+  const stateDir = tempDir();
+  const records = new MemoryRecords();
+  const messenger = { grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] } };
+  addLocal(stateDir, records, "rooms", { "daemon.ts": "export function activate() { return undefined; }\n" }, { ...messenger, provides: { platforms: ["room"], channelKinds: ["room-chat"] } });
+  const { host } = setup({ stateDir, records, bundled: [bundled("chats", { activate: () => undefined }, messenger)] });
+  host.discover();
+  expect([view(host, "rooms").unstable, view(host, "chats").unstable]).toEqual([true, false]);
+});
+
+describe("ctx.net.listen on the real host", () => {
+  /** A plugin "ears" whose messenger, at its first reconcile, opens one server with `fetch` and `options`. */
+  async function ears(fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options?: ListenOptions) {
+    let server: { port: number } | undefined;
+    const env = setup({ bundled: [bundled("ears", { activate: (ctx: PluginContext) => ({ messenger: { reconcile: () => { server ??= ctx.net!.listen("127.0.0.1", 0, fetch, options); return new Map(); } } }) }, { grants: ["listen", "messenger"], provides: {} })] });
+    env.ports.coreBound();
+    await start(env.host, on("ears"));
+    env.host.messengers()[0]!.reconcile([], new Set());
+    return { ...env, url: `http://127.0.0.1:${server!.port}/` };
+  }
+
+  test("a request outlives the server's idle timeout only when its handler keeps it open", async () => {
+    const { host, url } = await ears(async (request, connection) => {
+      if (new URL(request.url).searchParams.has("keep")) connection.keepOpen(30);
+      await Bun.sleep(6000); // Bun looks at idle connections every few seconds
+      return new Response("late answer");
+    }, { idleSeconds: 1 });
+    const [kept, cut] = await Promise.all([fetch(`${url}?keep`).then((response) => response.text(), () => "cut"), fetch(url).then((response) => response.text(), () => "cut")]);
+    expect([kept, cut]).toEqual(["late answer", "cut"]);
+    await host.reconcile({});
+  }, 20_000);
+
+  test("its bounds are clamped: a body, an idle timeout and a keepOpen past what the host allows, or below 1, are held to it", async () => {
+    const seen: { body?: number; idle?: number }[] = [];
+    const kept: number[] = [];
+    const real = Bun.serve.bind(Bun);
+    const serve = spyOn(Bun, "serve").mockImplementation(((options: Parameters<typeof Bun.serve>[0]) => {
+      const given = options as unknown as { maxRequestBodySize?: number; idleTimeout?: number; fetch: (request: Request, server: unknown) => unknown };
+      seen.push({ body: given.maxRequestBodySize, idle: given.idleTimeout });
+      const fetch = given.fetch;
+      return real({ ...options, fetch: (request: Request, server: { timeout(request: Request, seconds: number): void }) => fetch(request, new Proxy(server, { get: (target, name) => {
+        if (name === "timeout") return (r: Request, seconds: number) => { kept.push(seconds); target.timeout(r, seconds); };
+        const value = Reflect.get(target, name);
+        return typeof value === "function" ? value.bind(target) : value;
+      } })) } as never);
+    }) as never);
+    try {
+      const high = await ears(async (_request, connection) => { connection.keepOpen(1e9); return new Response("ok"); }, { maxBodyBytes: 1e12, idleSeconds: 1e6 });
+      expect(await (await fetch(high.url, { method: "POST", body: "x" })).text()).toBe("ok");
+      const low = await ears(async (_request, connection) => { connection.keepOpen(-5); return new Response("ok"); }, { maxBodyBytes: -1, idleSeconds: 0 });
+      expect(await (await fetch(low.url, { method: "POST", body: "x" })).text()).toBe("ok");
+      expect((await fetch(low.url, { method: "POST", body: "xy" })).status).toBe(413); // its body held to 1 byte
+      expect(seen).toEqual([{ body: LISTEN_BODY_MAX, idle: LISTEN_IDLE_MAX_S }, { body: 1, idle: 1 }]);
+      expect(kept).toEqual([LISTEN_IDLE_MAX_S, 1]);
+      await high.host.reconcile({});
+      await low.host.reconcile({});
+    } finally {
+      serve.mockRestore();
+    }
+  });
+
+  test("turned off, a request whose handler never answers is cut once the grace is over; the port is free at once", async () => {
+    const { host, url } = await ears(() => new Promise<Response>(() => {}));
+    const answer = fetch(url).then(() => "answered", () => "cut");
+    await Bun.sleep(100);
+    const before = Date.now();
+    await host.reconcile({});
+    await expect(fetch(url)).rejects.toThrow(); // refused at once
+    expect(await answer).toBe("cut");
+    const took = Date.now() - before;
+    expect(took).toBeGreaterThanOrEqual(LISTEN_CLOSE_GRACE_MS - 200);
+    expect(took).toBeLessThan(LISTEN_CLOSE_GRACE_MS + 2000);
+  }, 10_000);
+
+  test("a request's address is the socket's: a forwarded-for header changes nothing", async () => {
+    const seen: string[] = [];
+    const { host, url } = await ears(async (_request, connection) => { seen.push(connection.address); return new Response("ok"); });
+    await fetch(url, { headers: { "x-forwarded-for": "203.0.113.9", forwarded: "for=203.0.113.9", "x-real-ip": "203.0.113.9" } });
+    expect(seen).toEqual(["127.0.0.1"]);
+    await host.reconcile({});
   });
 });

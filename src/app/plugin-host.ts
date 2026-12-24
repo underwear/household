@@ -96,7 +96,7 @@ export interface PluginView {
   state: PluginState;
   reason?: string;
   grants: { grant: string; words: string }[];
-  /** Its contract is not frozen yet (a messenger, D6). */
+  /** A local plugin whose contract is not frozen yet (a messenger, D6): made for this minor version only. Never a bundled one. */
   unstable: boolean;
   /** The ports its servers listen on now. */
   ports: number[];
@@ -1509,7 +1509,9 @@ export class PluginHost {
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
         source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : {}),
-        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: GRANT_WORDS[grant] })), unstable: manifest?.unstable ?? false,
+        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: GRANT_WORDS[grant] })),
+        // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
+        unstable: entry.source === "local" && (manifest?.unstable ?? false),
         ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
       };
     });
