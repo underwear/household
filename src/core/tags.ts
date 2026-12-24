@@ -46,7 +46,9 @@ export const CORE_TAGS: readonly string[] = [BATCH_TAG, MESSAGE_TAG, HEADER_TAG,
  * bracket: `household-size > 3` is text.
  */
 const tagPattern = (tags: readonly string[]) => {
-  const names = [...new Set(tags.filter((tag) => tag.startsWith("household-")).map((tag) => tag.slice("household-".length).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))];
+  // Each dash inside a name matches as the one after `household` does: any 3 characters that are no letter or digit.
+  const escape = (part: string) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const names = [...new Set(tags.filter((tag) => tag.startsWith("household-")).map((tag) => tag.slice("household-".length).split("-").map(escape).join(String.raw`[^\p{L}\p{N}]{0,3}`)))];
   return new RegExp(String.raw`[${OPENERS}]\s*\/?\s*household[^\p{L}\p{N}]{0,3}(?:${names.length ? names.join("|") : "(?!)"})`, "u");
 };
 const CORE_PATTERN = tagPattern(CORE_TAGS);
