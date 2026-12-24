@@ -37,10 +37,26 @@ function household(id: string, daemon: string, household: Record<string, unknown
   return { dirs, paths };
 }
 
+/** One more local plugin added to that Household (off unless `on`), as `house plugin add` leaves it. */
+function addLocal(paths: ReturnType<typeof resolvePaths>, id: string, daemon: string, on = false) {
+  const folder = join(pluginsDir(paths.stateDir), id);
+  cpSync(localPlugin(id, daemon), folder, { recursive: true });
+  const store = new SqliteStore(paths.database);
+  try { store.plugins.put({ id, version: "1.0.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt: 1 }); } finally { store.close(); }
+  if (on) writeFileSync(paths.configFile, readFileSync(paths.configFile, "utf8").replace("plugins:\n", `plugins:\n  ${id}:\n    enabled: true\n`));
+}
+
+/**
+ * `house start` as a process, with no core dump: a process that aborts (or is killed by a signal that dumps one) would
+ * write its whole address space first, gigabytes for Bun (10 GB in a container), which on a CI runner takes longer than
+ * the test waits; Household records such an end however long the dump takes, so it is no part of what is tested.
+ */
+const daemonCommand = () => ["sh", "-c", 'ulimit -c 0; exec bun "$0"', join(import.meta.dir, "run-daemon.ts")];
+
 /** `house start` as a process; resolves once it runs (its control socket answers "running") or has exited. */
 const startUp = (dirs: Record<string, string>, env: Record<string, string> = {}) => start(dirs, env);
 async function start(dirs: Record<string, string>, env: Record<string, string> = {}) {
-  const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, ...env }, stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn(daemonCommand(), { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, ...env }, stdout: "pipe", stderr: "pipe" });
   const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]).then((parts) => parts.join(""));
   const socket = resolvePaths(dirs).socket;
   const deadline = Date.now() + 15_000;
@@ -193,12 +209,12 @@ test("a local plugin whose owner-id check throws, with an owner on its platform 
 }, 30_000);
 
 const WITH_A_BOT = "keys:\n  claude: {provider: anthropic, value: sk-ant-oat01-gate}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude}\n";
-const marker = (stateDir: string) => JSON.parse(readFileSync(join(stateDir, "plugins", "starting.json"), "utf8")) as { start?: unknown; exits: unknown[]; plugins: Record<string, unknown> };
+const marker = (stateDir: string) => JSON.parse(readFileSync(join(stateDir, "plugins", "starting.json"), "utf8")) as { start?: unknown; running?: unknown; exits: unknown[]; plugins: Record<string, unknown> };
 
 test("a start stopped by a signal is no death: nothing of it is kept for the breaker", async () => {
   const { dirs, paths } = household("quiet", "export const activate = () => undefined;\n", {}, WITH_A_BOT);
   for (let stop = 0; stop < 2; stop++) {
-    const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, HANG_BUILD: "1" }, stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn(daemonCommand(), { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, HANG_BUILD: "1" }, stdout: "pipe", stderr: "pipe" });
     const deadline = Date.now() + 15_000;
     while ((await callControl<StatusReport>(paths.socket, "/status").catch(() => undefined))?.state !== "starting") {
       if (Date.now() > deadline || proc.exitCode !== null) { proc.kill(); throw new Error("it did not reach starting"); }
@@ -241,7 +257,7 @@ test("a SIGKILL that follows a slow SIGTERM during a start, twice, counts for no
   // Its load waits (a top-level await): the start is in its phase when the signals come.
   const { dirs, paths } = household("slow", "await new Promise((resolve) => setTimeout(resolve, process.env.SLOW_SPARED ? 0 : 60_000));\nexport const activate = () => undefined;\n");
   for (let kill = 0; kill < 2; kill++) {
-    const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined }, stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn(daemonCommand(), { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined }, stdout: "pipe", stderr: "pipe" });
     const deadline = Date.now() + 15_000;
     const loading = () => { try { return (marker(paths.stateDir).plugins.slow as { phase?: string; pid?: number } | undefined)?.pid === proc.pid; } catch { return false; } };
     while (!loading()) {
@@ -262,5 +278,102 @@ test("a SIGKILL that follows a slow SIGTERM during a start, twice, counts for no
     expect(Object.fromEntries(plugins.map(({ id, state }) => [id, state]))).toEqual({ "http-channel": "active", memory: "active", slow: "active" });
   } finally {
     await stop(third);
+  }
+}, 60_000);
+
+test.each([
+  ["process.exit(0)", "process.exit(0)"],
+  ["SIGKILL to itself", "process.kill(process.pid, \"SIGKILL\")"],
+  ["abort()", "process.abort()"],
+])("a local plugin that ends Household with no trace of itself a few seconds after its start finished (%s), twice: the third start keeps the local plugins off (D-75)", async (_how, code) => {
+  const { dirs, paths } = household("later", `export const activate = (ctx) => { ctx.timers.timeout(() => ${code}, 2500); return undefined; };\n`);
+  for (let run = 0; run < 2; run++) {
+    const started = await start(dirs);
+    expect(started.running).toBe(true); // its start finished: the plugin ends it afterwards
+    expect(marker(paths.stateDir).running).toMatchObject({ pid: started.proc.pid, local: ["later"] });
+    // Its end, waited for as it comes (the test's own time bounds it).
+    await started.proc.exited;
+  }
+  const third = await start(dirs);
+  try {
+    expect(third.running).toBe(true);
+    expect((await callControl<StatusReport>(third.socket!, "/status"))!.plugins).toEqual([
+      { id: "later", label: "later", state: "failed", breaker: true, reason: "Household stopped twice soon after starting; local plugins are kept off until you turn them on again" },
+    ]);
+  } finally {
+    await stop(third);
+  }
+  // Stopped in order (SIGTERM): its run record goes with it, nothing kept for the next start.
+  expect(marker(paths.stateDir).running).toBeUndefined();
+}, 90_000);
+
+/** The local plugins' states as the running Household lists them. */
+const localStates = async (socket: string) => Object.fromEntries(((await callControl<{ status: number; body: { plugins: { id: string; state: string; source: string }[] } }>(socket, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins).filter(({ source }) => source === "local").map(({ id, state }) => [id, state]));
+
+test.each(["SIGHUP", "SIGQUIT"] as const)("%s (its terminal closed, a quit from the keyboard) is a stop asked for: twice soon after starting, and the local plugin stays on", async (signal) => {
+  const { dirs, paths } = household("steady", "export const activate = () => undefined;\n");
+  for (let stop = 0; stop < 2; stop++) {
+    const started = await start(dirs);
+    expect(started.running).toBe(true);
+    started.proc.kill(signal);
+    expect(await started.proc.exited).toBe(0);
+    expect(marker(paths.stateDir)).toMatchObject({ exits: [] });
+    expect(marker(paths.stateDir).running).toBeUndefined();
+  }
+  const third = await start(dirs);
+  try {
+    expect(await localStates(third.socket!)).toEqual({ steady: "active" });
+  } finally {
+    await stop(third);
+  }
+}, 60_000);
+
+test("one crash loop leaves one exit and no run record; the next start keeps the local plugin on", async () => {
+  const { dirs, paths } = household("steady", "export const activate = () => undefined;\n");
+  const looping = await start(dirs, { STRAYS: "loop", STRAY_SECRET: "nothing" });
+  looping.proc.kill("SIGUSR2");
+  expect(await looping.proc.exited).toBe(1);
+  const left = marker(paths.stateDir);
+  expect([left.exits.length, left.running]).toEqual([1, undefined]);
+  const next = await start(dirs);
+  try {
+    expect(await localStates(next.socket!)).toEqual({ steady: "active" });
+  } finally {
+    await stop(next);
+  }
+}, 60_000);
+
+test("a run past the quick-stop window forgets its run record and the exits before it: killed after it, twice, it counts nothing", async () => {
+  const { dirs, paths } = household("steady", "export const activate = () => undefined;\n");
+  for (let kill = 0; kill < 2; kill++) {
+    const started = await start(dirs, { QUICK_STOP_MS: "800" });
+    expect(marker(paths.stateDir).running).toMatchObject({ pid: started.proc.pid });
+    const deadline = Date.now() + 10_000;
+    while (marker(paths.stateDir).running !== undefined && Date.now() < deadline) await Bun.sleep(50);
+    expect(marker(paths.stateDir)).toMatchObject({ exits: [] });
+    expect(marker(paths.stateDir).running).toBeUndefined();
+    started.proc.kill("SIGKILL");
+    await started.proc.exited;
+  }
+  const third = await start(dirs);
+  try {
+    expect(await localStates(third.socket!)).toEqual({ steady: "active" });
+  } finally {
+    await stop(third);
+  }
+}, 60_000);
+
+test("the run record names the local plugins running, not merely turned on, and follows one turned on while Household runs", async () => {
+  const { dirs, paths } = household("steady", "export const activate = () => undefined;\n");
+  addLocal(paths, "broken", "export const activate = () => { throw new Error('no'); };\n", true);
+  addLocal(paths, "spare", "export const activate = () => undefined;\n");
+  const started = await start(dirs);
+  try {
+    expect(await localStates(started.socket!)).toEqual({ steady: "active", broken: "failed", spare: "disabled" });
+    expect(marker(paths.stateDir).running).toMatchObject({ local: ["steady"] });
+    expect((await callControl<{ status: number }>(started.socket!, "/api", { method: "POST", path: "/api/plugins/spare/enable" }))!.status).toBe(200);
+    expect((marker(paths.stateDir).running as { local: string[] }).local.sort()).toEqual(["spare", "steady"]);
+  } finally {
+    await stop(started);
   }
 }, 60_000);

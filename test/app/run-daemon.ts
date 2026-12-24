@@ -30,10 +30,11 @@ if (strays) {
 }
 const paths = resolvePaths();
 // No top-level await, as `house`'s own entry (cli/main.ts): with one pending, Bun defers its exit on an error nothing handles.
+// QUICK_STOP_MS: the quick-stop window, shorter (a run past it forgets the exits before it).
 runDaemon(paths, () => {
   const services = testServices(paths, runtime);
   return { ...services, network: services.network() };
-}).catch((error: unknown) => {
+}, process.env.QUICK_STOP_MS ? { quickStopMs: Number(process.env.QUICK_STOP_MS) } : {}).catch((error: unknown) => {
   process.stderr.write(`${String((error as Error)?.stack ?? error)}\n`);
   process.exit(1);
 });

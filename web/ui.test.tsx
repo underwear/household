@@ -799,3 +799,16 @@ test("an owner on a platform this Household doesn't have, and a key of a provide
   const edit = renderToStaticMarkup(<KeyDialog houses={["work"]} providers={["anthropic", "openai"]} keyView={gem} onClose={() => {}} save={async () => {}} />);
   expect(edit).toContain('<option value="gemini" selected="">gemini (no harness takes it)</option>');
 });
+
+test("an HTTP endpoint while its plugin is off: its row says so, never an address or a wait it cannot know", async () => {
+  const { http, httpEndpoint } = await import("../src/plugins/http-channel/kind.ts");
+  const withHttp = [...platforms, { platform: http.platform, label: http.label, icon: http.icon, ownerId: http.ownerId }];
+  // As GET gives it with the HTTP channel off: its kind unknown now, none of its fields read, the plugin it needs named.
+  const endpoint = { id: "0.dddddddddddddddd", kind: "http-endpoint", platform: "http", label: "http-endpoint", name: "HomePod", ownName: "HomePod", note: null, fields: {}, secrets: {}, shown: {}, chat: "homepod", pets: ["sibling"], default: null, forwardGeneral: false,
+    problem: "unavailable: it needs plugin HTTP channel, which is off (Settings → Plugins, or `house plugin enable http-channel`); it stays in the config as it is, its history kept, and opens once the plugin is on", unavailable: "kind" as const, needs: { id: "http-channel", label: "HTTP channel" } };
+  const page = renderToStaticMarkup(<ChannelsPage house={{ ...work, channels: [endpoint] }} ask={() => {}} save={async () => {}} kinds={[telegramPrivate, httpEndpoint]} platforms={withHttp} />);
+  const row = page.split('class="list-row').slice(1).find((each) => each.includes("HomePod"))!;
+  expect(row).toContain('<span class="id ellipsis">unavailable: plugin HTTP channel is off</span>');
+  expect(row).not.toContain("undefined");
+  expect(row).not.toContain("POST http");
+});

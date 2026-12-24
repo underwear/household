@@ -137,6 +137,8 @@ export interface WebRoutesDeps {
   kindRefusal?: (kind: string) => string | undefined;
   /** The plugin a kind no one knows now needs (installed, off or failed): what an unavailable channel of it is said with. */
   kindPlugin?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
+  /** The installed plugin a platform no one knows now is of, off or not working (its owners are kept for it). */
+  platformPlugin?: (platform: string) => { id: string; label: string; failed?: boolean } | undefined;
   /** Finds a workspace member's DM with a bot, for a channel to it. */
   messengers: Pick<MessengerSetup, "memberDm">;
   /** Their platforms (what an owner's id is). */
@@ -149,7 +151,7 @@ export interface WebRoutesDeps {
    */
   removal: Omit<RemovalDeps, "config">;
   /** The plugins that keep bots' data and are not on now, by label: what they keep of a deleted bot is cleared when each is next on. */
-  laterKeepers?: () => string[];
+  laterKeepers?: () => { id: string; label: string }[];
   /** Update gateway secret rules without restarting pet sessions. */
   applySecrets?: () => Promise<unknown>;
   petStates: () => Promise<PetStatus[]>;
@@ -241,6 +243,9 @@ const setupBody = z.strictObject({
 });
 /** What the admin says of an owner on a platform this Household does not have. */
 const UNKNOWN_PLATFORM_OWNER = "This Household doesn't have this platform (one removed, or the config is from a newer Household): the owner is kept as written and makes nobody an owner. Remove it, or add the platform back.";
+/** What the admin says of an owner on the platform of a plugin installed but not on: kept for it, of no use until then. */
+const offPluginOwner = (plugin: { id: string; label: string; failed?: boolean }) =>
+  `This platform is plugin ${plugin.label}'s, which is ${plugin.failed ? "not working (`house plugin ls` says why)" : `off (Settings → Plugins, or \`house plugin enable ${plugin.id}\`)`}: the owner is kept as written and makes nobody an owner until the plugin is on.`;
 const ownerBody = z.strictObject({ platform: z.string(), id: z.string(), note: z.string().nullish() });
 const ownerNoteBody = z.strictObject({ note: z.string().nullable() });
 // A field left out stays as it is; null (or "") removes it. The config's own rules check the values.
@@ -413,7 +418,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // name): it can be removed, never edited.
       owners: house.people.owners.map((owner, index) => deps.platforms.has(owner.platform)
         ? { platform: owner.platform, id: owner.id, note: owner.note ?? null, problem: ownerProblem(deps.platforms, owner) ?? null, ref: ownerRefOf(index) }
-        : { platform: shownName(owner.platform, "platform"), id: owner.id, note: owner.note ?? null, problem: UNKNOWN_PLATFORM_OWNER, unknownPlatform: true as const, ref: ownerRefOf(index) }),
+        : ((plugin) => ({ platform: shownName(owner.platform, "platform"), id: owner.id, note: owner.note ?? null, problem: plugin ? offPluginOwner(plugin) : UNKNOWN_PLATFORM_OWNER, unknownPlatform: true as const, ref: ownerRefOf(index) }))(deps.platformPlugin?.(owner.platform))),
       // One this build cannot read (its kind unknown, its fields refused) shows none of what its fields hold, its chat and
       // token included: only its kind, its own name, note and bots, and why. One whose kind refuses some of its fields
       // shows, for its form, those its kind took that are no secret (its chat among them), and what is wrong with each of
@@ -444,6 +449,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           forwardGeneral: channel.forwardGeneral === true,
           problem: channel.unavailable ? unavailableWords(channel, deps.kindPlugin) : deps.channelProblem(house.name, channelKey(channel)) ?? null,
           ...(channel.unavailable ? { unavailable: channel.unavailable.cause } : {}),
+          ...((plugin) => (channel.unavailable?.cause === "kind" && plugin ? { needs: { id: plugin.id, label: plugin.label, ...(plugin.failed ? { failed: true as const } : {}) } } : {}))(deps.kindPlugin?.(channel.kind)),
           ...(refused ? { issues: refused.issues.map((issue) => ({ field: issueField(issue) ?? null, message: fieldIssueMessage(issue) })) } : {}),
         }; }),
       pets: house.pets.map((pet) => {
@@ -564,9 +570,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ...unconfirmed.map((pet): DeletionOutcome => ({ pet, vm: "needs-owner", disk: "kept" })),
     ];
     const pending = state.applying ? deleting : outcomes.filter((outcome) => outcome.vm === "pending" || outcome.vm === "failed").map((outcome) => outcome.pet);
-    let later: string[] = [];
+    let later: { id: string; label: string }[] = [];
     try { later = intents.length ? deps.laterKeepers?.() ?? [] : []; } catch { /* unknown now: the deletion says so itself */ }
-    return json({ house: await viewOf(household, name), ...state, ...pausedAfter(household, name), ...(pending.length ? { deleting: pending } : {}), ...(outcomes.length ? { outcomes } : {}), ...(unconfirmed.length ? { unconfirmed } : {}), ...(later.length ? { later } : {}) } satisfies WriteView);
+    return json({ house: await viewOf(household, name), ...state, ...pausedAfter(household, name), ...(pending.length ? { deleting: pending } : {}), ...(outcomes.length ? { outcomes } : {}), ...(unconfirmed.length ? { unconfirmed } : {}), ...(later.length ? { later: later.map(({ label }) => label), laterPlugins: later } : {}) } satisfies WriteView);
   };
   /**
    * What becomes of the files of the bots a removal deletes, as the owner chose (`?files=keep|delete`): never assumed,

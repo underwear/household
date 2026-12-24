@@ -135,7 +135,14 @@ export class PluginInstalls {
   remove(id: string): void {
     const record = this.deps.records.get(id);
     if (!record) throw new HouseholdError(`no local plugin ${id}: \`house plugin ls\` lists them`);
-    if (this.deps.host.isOn(id) || this.deps.host.isWanted(id)) throw new HouseholdError(`plugin ${this.deps.host.label(id)} is on: turn it off first`);
+    // On in household.yaml (running, or failed and tried again at each start): turned off first, so nothing asks for
+    // code that is gone. Said as it is: a failed one is not "on".
+    if (this.deps.host.isOn(id) || this.deps.host.isWanted(id)) {
+      const failed = this.deps.host.list().find((each) => each.id === id)?.state === "failed";
+      throw new HouseholdError(failed
+        ? `plugin ${this.deps.host.label(id)} is failed (\`house plugin ls\` says why) but still turned on: turn it off first (\`house plugin disable ${id}\`), then remove it`
+        : `plugin ${this.deps.host.label(id)} is on: turn it off first (\`house plugin disable ${id}\`), then remove it`);
+    }
     rmSync(join(pluginsDir(this.deps.stateDir), id), { recursive: true, force: true });
     this.deps.records.markRemoved(id, this.now());
     this.deps.host.removedLocal(id);

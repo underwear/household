@@ -256,6 +256,8 @@ export interface ChannelView {
    * its settings (its workspace is paused until they are fixed). Absent when it can.
    */
   unavailable?: "kind" | "plugin" | "fields";
+  /** Of one unavailable because the plugin its kind is of is installed but not on: that plugin, and whether it is failed. */
+  needs?: { id: string; label: string; failed?: true };
   /**
    * Of one whose kind refuses its settings (`unavailable: "fields"`): what is wrong, each by the field it is about (its
    * key; null for the channel as a whole, a field its kind doesn't have) and in the kind's words, holding no value.
@@ -342,6 +344,8 @@ export interface WriteView {
    * when it is next on (p3-design.md §6.5).
    */
   later?: string[];
+  /** The same plugins, each with its id (what `house plugin pending <id>` takes). */
+  laterPlugins?: { id: string; label: string }[];
   /**
    * Saved, and the workspace's config as written still pauses it (a problem the write did not add, typed in by hand):
    * why. Its bots wait until that is fixed.

@@ -150,13 +150,18 @@ in the plugin's tables, and a new bot of the same name may see it once the plugi
 
 ## When a plugin goes wrong
 
-- **A plugin that fails** (it doesn't start in time, its code throws, it isn't what its description says) is marked
-  failed, with why, in the web admin, `house plugin ls`, `house status` and `house doctor`. Household and the other
-  plugins go on running.
-- **A plugin whose code throws where nothing catches it** is marked failed and turned off; Household goes on.
+- **A plugin that fails as it starts** (it doesn't start in time, its start throws, it isn't what its description
+  says) is marked failed, with why, in the web admin, `house plugin ls`, `house status` and `house doctor`. Household
+  and the other plugins go on running.
+- **A plugin whose code throws where nothing catches it** is marked failed and stops running until Household starts
+  again; Household goes on. It stays turned on in household.yaml, so the next start tries it again: one error is no
+  reason to keep it off for good. If it keeps Household from running, the breaker below keeps it off.
+- **A plugin whose timer throws** (one it set through Household) has the error logged, with a ref, and goes on
+  running. After three such errors within ten minutes it is shown as not working fully.
 - **A plugin that keeps Household from starting** is caught by a breaker: after Household stopped twice while starting
   it, the plugin stays off, and says during which step. If Household stopped twice soon after starting and no plugin
-  could be named, local plugins stay off until you turn them on again. `house plugin enable <id>` tries one again.
+  could be named (however it stopped: an exit, a crash, a kill), local plugins stay off until you turn them on again,
+  and `house status` says so. `house plugin enable <id>` tries one again.
 - **When Household won't start at all**, `house plugin disable <id>` still works: with Household stopped, it turns the
   plugin off in household.yaml itself.
 - **A plugin that hangs** (code that never gives control back) blocks Household, and nothing restarts it by itself.

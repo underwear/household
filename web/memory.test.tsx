@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { actorWord, MemoryTree, memoryTree } from "./components/bot-memory";
+import { actorWord, MemoryPanel, MemoryTree, memoryTree } from "./components/bot-memory";
 import { SkillPreview } from "./components/skills";
 import { routeOf, botPath } from "./router";
 import { api } from "./api";
@@ -56,4 +56,27 @@ test("a bot's memory is the memory plugin's: the tab reads and writes it under t
     globalThis.fetch = (async () => Response.json({ error: off }, { status: 409 })) as unknown as typeof fetch;
     await expect(api.memories("work", "owl")).rejects.toThrow(off);
   } finally { globalThis.fetch = original; }
+});
+
+test("memory off (its notes cannot be listed): the tab says that alone, never an empty-looking list or a New note beside it", () => {
+  const off = "plugin Memory is off: the bots' memory is kept; turn it on first (Settings → Plugins, or `house plugin enable memory`)";
+  const list = <div><span>core</span><span>Not written yet</span><p>No other notes yet.</p><button type="button">New note</button></div>;
+  const shown = renderToStaticMarkup(<MemoryPanel listError={off}>{list}</MemoryPanel>);
+  expect(shown).toContain("plugin Memory is off: the bots&#x27; memory is kept");
+  for (const word of ["Not written yet", "No other notes yet", "New note"]) expect(shown).not.toContain(word);
+  expect(renderToStaticMarkup(<MemoryPanel listError="">{list}</MemoryPanel>)).toContain("Not written yet");
+});
+
+test("only memory not there (the daemon's 409) replaces the tab; any other listing failure is said in the list, the search kept", async () => {
+  const { ApiError } = await import("./api");
+  const { memoryOff } = await import("./components/bot-memory");
+  expect(memoryOff(new ApiError("plugin Memory is off: …", 409, undefined))).toBe(true);
+  expect(memoryOff(new ApiError("a search of at most 200 characters", 400, undefined))).toBe(false);
+  expect(memoryOff(new Error("Failed to fetch"))).toBe(false);
+});
+
+test("the memory search takes at most 200 characters, as the daemon does", async () => {
+  const { BotMemory } = await import("./components/bot-memory");
+  const page = renderToStaticMarkup(<BotMemory house="work" pet="sibling" />);
+  expect(page).toMatch(/<input type="search" aria-label="Search memory"[^>]*maxLength="200"/);
 });

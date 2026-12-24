@@ -2010,8 +2010,9 @@ export async function startDaemon(deps: DaemonDeps) {
       carriedOut.push(intent);
       // What the plugins keep of it is theirs to say: those on export and clear it with this (memory's memory.md among
       // them), one off says it waits for it (`pending`, logged then).
-      const cleared = "its scheduled tasks, queue and the data of the plugins on cleared";
-      const filesText = !files ? " (its home volume stays)" : files.files === "archived" ? `; its home archived in ${files.archive} with what the plugins on export of it, ${cleared}` : `; its home deleted, ${cleared}`;
+      const filesText = !files ? " (its home volume stays)" : files.files === "archived"
+        ? `; its home archived in ${files.archive}, with what the plugins that are on keep of it; its scheduled tasks, its queue and those plugins' data of it cleared`
+        : "; its home deleted; its scheduled tasks, its queue and the data the plugins that are on keep of it cleared";
       if (teardown.vm === "deleted" && teardown.disk === "deleted") events.info(`removed ${petContainer(intent.house, intent.pet)} and its Docker disk, as asked${filesText}`);
       else if (!teardown.diskKept) events.info(`${what}: its VM ${teardown.vm === "deleted" ? "was deleted" : "was gone already"}; its Docker disk ${teardown.disk === "deleted" ? "deleted" : teardown.disk === "absent" ? "was gone already" : "kept: not proven its"}${files ? filesText : ""}`);
       else if (files) events.info(`${what}${filesText}`);
@@ -2614,11 +2615,12 @@ export async function startDaemon(deps: DaemonDeps) {
         checks: channelRegistry.liveChecks,
         kindRefusal: channelRegistry.refusal,
         kindPlugin: channelRegistry.needs,
+        platformPlugin: (platform) => plugins.offOwner("platform", platform),
         messengers,
         platforms: channelRegistry.livePlatforms,
         apply: applyConfig,
         removal,
-        laterKeepers: () => plugins.botDataKeepersOff().map((id) => plugins.label(id)),
+        laterKeepers: () => plugins.botDataKeepersOff().map((id) => ({ id, label: plugins.label(id) })),
         applySecrets,
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates()],
         allowances: (key) => allowances.of(key),
@@ -3109,7 +3111,7 @@ export interface DaemonServices {
   petTokens: NonNullable<DaemonDeps["petTokens"]>;
 }
 
-export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths)): Promise<void> {
+export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths), options: { quickStopMs?: number } = {}): Promise<void> {
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
   // One daemon per state dir, decided before anything of it is read or written: a second start fails here, before the
   // database opens (its migration and the backup before it, every service's constructor), and changes nothing. So does
@@ -3165,6 +3167,10 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   };
   process.on("SIGINT", () => onSignal("SIGINT"));
   process.on("SIGTERM", () => onSignal("SIGTERM"));
+  // Its terminal closed (a `house start` in a window), or a quit asked from the keyboard: a stop asked for, as SIGTERM is,
+  // never taken for a crash by the breaker.
+  process.on("SIGHUP", () => onSignal("SIGHUP"));
+  process.on("SIGQUIT", () => onSignal("SIGQUIT"));
   let daemon;
   const stopped = Promise.withResolvers<void>();
   let exitCode = 0; // 1 once it stops for unexpected errors: its service manager starts it again
@@ -3253,9 +3259,10 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   }
   running = daemon;
   started = true;
-  try { marker.endStart(); } catch { /* the marker cannot be written: the next start counts this one as ended early */ }
+  // The local plugins running now (not merely turned on: one failed or kept off is not among them).
+  try { marker.started(daemon.plugins.activeLocal()); } catch { /* the marker cannot be written: the next start counts this one as ended early */ }
   // A run past the quick-stop window: the exits before it are no loop any more (nor the fallback's).
-  const settledRun = setTimeout(() => { try { marker.stoppedCleanly(); } catch { /* the marker cannot be written */ } }, QUICK_STOP_MS);
+  const settledRun = setTimeout(() => { try { marker.stoppedCleanly(); } catch { /* the marker cannot be written */ } }, options.quickStopMs ?? QUICK_STOP_MS);
   settledRun.unref?.();
   await signalled.promise;
   try {

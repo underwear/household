@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronRight, Pin, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
-import { api, type MemoryEntry, type MemorySummary } from "../api";
+import { api, ApiError, type MemoryEntry, type MemorySummary } from "../api";
 import { Dialog, useDialog } from "./dialog";
 import { TextField } from "./fields";
 import { Section } from "./layout";
@@ -68,6 +68,18 @@ export function MemoryTree({ nodes, selected, collapsed, toggle, select, depth =
   );
 }
 
+/** Whether a listing's failure means memory itself is not there now (its plugin off or not working: the daemon's 409). */
+export const memoryOff = (error: unknown): boolean => error instanceof ApiError && error.status === 409;
+
+/**
+ * The Memory tab's frame: when the notes could not be listed (`listError`: memory off, or not working), that alone, in
+ * its words; never a list that looks empty beside it ("Not written yet", "No other notes yet") nor a "New note".
+ */
+export function MemoryPanel({ listError, children }: { listError: string; children: React.ReactNode }) {
+  if (listError) return <Section width="wide"><p className="memory-doc-error error">{listError}</p></Section>;
+  return <>{children}</>;
+}
+
 /**
  * A bot's memory: its notes by key (dot segments make the tree; `core`, pinned, is what the bot loads at the start
  * of each session), searched as you type; the open note on the right, to edit, read, or go back through its versions.
@@ -84,6 +96,10 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
   const [entry, setEntry] = useState<MemoryEntry>();
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
+  /** Why the notes cannot be listed at all (memory off, or not working: the daemon's 409): then that alone is shown. */
+  const [listError, setListError] = useState("");
+  /** Why the last listing failed otherwise (a search refused, the daemon unreachable): said in the list, the search kept. */
+  const [listProblem, setListProblem] = useState("");
   const listSeq = useRef(0);
   const readSeq = useRef(0);
 
@@ -96,8 +112,14 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
       setEntries((old) => (after ? [...old, ...page.entries] : page.entries));
       setNext(page.next);
       setError("");
+      setListError("");
+      setListProblem("");
     } catch (e) {
-      if (seq === listSeq.current) setError((e as Error).message);
+      if (seq === listSeq.current) {
+        setError((e as Error).message);
+        if (memoryOff(e)) setListError((e as Error).message);
+        else setListProblem((e as Error).message);
+      }
     } finally {
       if (seq === listSeq.current) setLoaded(true);
     }
@@ -143,15 +165,17 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
     });
   const group = entry && entry.key !== "core" ? entry.key.split(".").slice(0, -1).join(".") : "";
   return (
+    <MemoryPanel listError={listError}>
     <Section width="wide" hint="Private to this bot. core loads every session; other notes on demand.">
       <div className="memory">
         <nav className="memory-side" aria-label="Memory notes" inert={locked}>
           <label className="memory-search">
             <Search size={14} strokeWidth={1.75} aria-hidden />
-            <input type="search" aria-label="Search memory" placeholder="Search keys and text" value={query} onChange={(event) => setQuery(event.target.value)} />
+            <input type="search" aria-label="Search memory" placeholder="Search keys and text" maxLength={200} value={query} onChange={(event) => setQuery(event.target.value)} />
           </label>
           <div className="memory-list">
-            {(!query || core) && (
+            {listProblem && <p className="memory-none error">{listProblem}</p>}
+            {!listProblem && (!query || core) && (
               <button type="button" className={`memory-core${entry?.key === "core" ? " selected" : ""}${core ? "" : " empty"}`} onClick={() => void select("core")}>
                 <Pin size={13} strokeWidth={1.75} aria-hidden />
                 <span className="memory-core-text">
@@ -161,8 +185,8 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
               </button>
             )}
             {tree.length > 0 && <MemoryTree nodes={tree} selected={entry?.key} collapsed={query ? new Set() : collapsed} toggle={toggle} select={(key) => void select(key)} />}
-            {loaded && entries.length === 0 && query && <p className="memory-none">Nothing matches “{query}”.</p>}
-            {loaded && tree.length === 0 && !query && <p className="memory-none">No other notes yet.</p>}
+            {!listProblem && loaded && entries.length === 0 && query && <p className="memory-none">Nothing matches “{query}”.</p>}
+            {!listProblem && loaded && tree.length === 0 && !query && <p className="memory-none">No other notes yet.</p>}
             {next && (
               <button type="button" className="text-btn plain memory-more" disabled={query !== searched} onClick={() => void load(next)}>
                 Load more
@@ -207,6 +231,7 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
         />
       )}
     </Section>
+    </MemoryPanel>
   );
 }
 

@@ -219,7 +219,9 @@ test("a place's thread is made once, on first need, named with its title; a mess
   const channel = listen(open());
   await Promise.all([channel.post(sibling, "one"), channel.post(sibling, "two")]);
   expect(api.sent("createForumTopic")).toEqual([{ chat_id: OWNER, name: "🐾 Sibling" }]);
-  expect(api.sent("sendMessage").map((params) => [params.message_thread_id, params.text])).toEqual([[100, "one"], [100, "two"]]);
+  // Both in that one thread. Asked at once, the two go as two requests at once: which reaches Telegram first is its
+  // network's (on Linux either does), no part of this.
+  expect(api.sent("sendMessage").map((params) => [params.message_thread_id, params.text]).sort()).toEqual([[100, "one"], [100, "two"]]);
 
   api.push({ message: fromOwner({ text: "in the thread", message_thread_id: 100, is_topic_message: true }) });
   api.push({ message: fromOwner({ text: "in someone else's thread", message_thread_id: 55, is_topic_message: true }, 2) });

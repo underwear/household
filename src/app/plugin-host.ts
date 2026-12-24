@@ -1743,6 +1743,8 @@ export class PluginHost {
         await this.drainRunning(entry);
       }
     }
+    // The run record says the local plugins running now (none kept unless Household's start has finished).
+    try { this.deps.marker.runningLocal(this.activeLocal()); } catch { /* the marker cannot be written */ }
     return done;
   }
 

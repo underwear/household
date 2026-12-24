@@ -392,7 +392,7 @@ test("`house bot remove` (the API) deletes a bot's VM and disk, and those of one
     expect(runtime.containers.has("household.work.chair")).toBe(false);
     expect(runtime.disks.has("household.work.chair.test.docker")).toBe(false);
     // Its memory is nothing core names: these tests run without the memory plugin, and the line claims none.
-    expect(lines.some((line) => line.includes("removed household.work.chair and its Docker disk, as asked; its home archived in ") && line.endsWith(" with what the plugins on export of it, its scheduled tasks, queue and the data of the plugins on cleared"))).toBe(true);
+    expect(lines.some((line) => line.includes("removed household.work.chair and its Docker disk, as asked; its home archived in ") && line.endsWith(", with what the plugins that are on keep of it; its scheduled tasks, its queue and those plugins' data of it cleared"))).toBe(true);
     // Kept since it left the config by hand: the same.
     await config.removePet("work", "desk");
     await callControl(paths.socket, "/reload");

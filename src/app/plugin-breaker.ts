@@ -35,11 +35,14 @@ interface Entry {
 interface Exit { at: number; startedAt: number; attributed: string[]; local: string[] }
 /** A start in progress: its process, when it began, the local plugins on as it began; `signalled`: a signal stops it. */
 interface Start { pid: number; at: number; local: string[]; signalled?: true }
+/** A run that finished its start: its process, when, the local plugins on. Gone once it stops in order or runs long. */
+interface Run { pid: number; at: number; local: string[] }
 interface Marker {
   version: 1;
   plugins: Record<string, Entry>;
   exits: Exit[];
   start?: Start;
+  running?: Run;
   /** The fallback kept the local plugins off at this time; set again while it is: the loop is not theirs. */
   fallback?: { at: number; again?: true };
 }
@@ -80,7 +83,8 @@ export class StartMarker {
       const exits = Array.isArray(marker.exits) ? marker.exits.filter((exit) => exit && typeof exit.at === "number" && typeof exit.startedAt === "number").map((exit) => ({ at: exit.at, startedAt: exit.startedAt, attributed: Array.isArray(exit.attributed) ? exit.attributed.filter((id) => typeof id === "string") : [], local: Array.isArray(exit.local) ? exit.local.filter((id) => typeof id === "string") : [] })) : [];
       const start = marker.start && typeof marker.start.pid === "number" && typeof marker.start.at === "number" ? { pid: marker.start.pid, at: marker.start.at, local: Array.isArray(marker.start.local) ? marker.start.local.filter((id) => typeof id === "string") : [], ...(marker.start.signalled === true ? { signalled: true as const } : {}) } : undefined;
       const fallback = marker.fallback && typeof marker.fallback.at === "number" ? { at: marker.fallback.at, ...(marker.fallback.again === true ? { again: true as const } : {}) } : undefined;
-      return { version: 1, plugins, exits: exits.slice(-10), ...(start ? { start } : {}), ...(fallback ? { fallback } : {}) };
+      const running = marker.running && typeof marker.running.pid === "number" && typeof marker.running.at === "number" ? { pid: marker.running.pid, at: marker.running.at, local: Array.isArray(marker.running.local) ? marker.running.local.filter((id) => typeof id === "string") : [] } : undefined;
+      return { version: 1, plugins, exits: exits.slice(-10), ...(start ? { start } : {}), ...(running ? { running } : {}), ...(fallback ? { fallback } : {}) };
     } catch {
       return empty();
     }
@@ -145,8 +149,34 @@ export class StartMarker {
       } else if (left && !Object.values(marker.plugins).some((entry) => entry.pid === left.pid)) {
         marker.exits = [...marker.exits, { at: left.at, startedAt: left.at, attributed: [], local: left.local }].slice(-10);
       }
+      // A run left behind that had finished its start: one that ended within the quick-stop window (an exit 0, SIGKILL,
+      // an abort from a timer of a plugin's, say) is such an exit too, unless a plugin's phase holds its pid. One older
+      // than the window (power lost during a long, healthy run) counts nothing.
+      const run = marker.running;
+      if (run && this.now() - run.at < QUICK_STOP_MS && !Object.values(marker.plugins).some((entry) => entry.pid === run.pid)) {
+        marker.exits = [...marker.exits, { at: run.at, startedAt: run.at, attributed: [], local: run.local }].slice(-10);
+      }
+      delete marker.running;
       marker.start = { pid: this.pid, at: this.now(), local: [...local] };
     });
+  }
+
+  /**
+   * This process's start finished: its start record becomes a run record, kept until it stops in order (a signal, a
+   * clean stop) or runs past the quick-stop window (`stoppedCleanly`): a run that ends otherwise, however, is seen by the
+   * next start (`beginStart`).
+   */
+  started(local?: readonly string[]): void {
+    this.change((marker) => {
+      const start = marker.start?.pid === this.pid ? marker.start : undefined;
+      delete marker.start;
+      marker.running = { pid: this.pid, at: this.now(), local: [...(local ?? start?.local ?? [])] };
+    });
+  }
+
+  /** The local plugins running now, as they change while Household runs (turned on or off): its run record says them. */
+  runningLocal(local: readonly string[]): void {
+    this.change((marker) => { if (marker.running?.pid === this.pid) marker.running.local = [...local]; });
   }
 
   /**
@@ -156,6 +186,7 @@ export class StartMarker {
   signalled(): void {
     this.change((marker) => {
       if (marker.start?.pid === this.pid) marker.start.signalled = true;
+      if (marker.running?.pid === this.pid) delete marker.running;
       for (const entry of Object.values(marker.plugins)) if (entry.pid === this.pid) delete entry.pid;
     });
   }
@@ -237,6 +268,7 @@ export class StartMarker {
   /** This process exits for errors after its start: kept, with the plugins its errors named and the local ones running. */
   exited(attributed: readonly string[], local: readonly string[]): void {
     this.change((marker) => {
+      if (marker.running?.pid === this.pid) delete marker.running; // this exit is kept here, with what it names
       for (const entry of Object.values(marker.plugins)) if (entry.pid === this.pid) delete entry.pid;
       marker.exits = [...marker.exits, { at: this.now(), startedAt: this.boot, attributed: [...attributed], local: [...local] }].slice(-10);
     });
@@ -249,7 +281,7 @@ export class StartMarker {
 
   /** A clean stop, or a run past `QUICK_STOP_MS`: the exits before it are no loop, and the fallback's loop is over. */
   stoppedCleanly(): void {
-    this.change((marker) => { marker.exits = []; delete marker.fallback; });
+    this.change((marker) => { marker.exits = []; delete marker.fallback; if (marker.running?.pid === this.pid) delete marker.running; });
   }
 }
 
