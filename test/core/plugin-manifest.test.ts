@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { ManifestError, parseManifestText, pluginSection, pluginSettings, satisfies, validateManifest, withinOneMinor } from "../../src/core/plugin-manifest";
+import { CORE_TAGS } from "../../src/core/tags";
+import { ManifestError, RESERVED_PLUGIN_IDS, parseManifestText, pluginSection, pluginSettings, satisfies, validateManifest, withinOneMinor } from "../../src/core/plugin-manifest";
 
 const context = { version: "0.21.3", reservedIds: new Set(["memory", "scouts"]), bundled: false };
 
@@ -111,4 +112,13 @@ describe("a plugin's section and settings in household.yaml", () => {
     expect(() => pluginSettings(declared, { count: 1, other: 1 })).toThrow('it has no setting "other"');
     expect(() => pluginSettings(declared, { count: 1, loud: "yes" })).toThrow("must be true or false");
   });
+});
+
+test("no plugin id is the name of one of Household's own tags: its context tag would be Household's structure", () => {
+  expect(CORE_TAGS.length).toBeGreaterThan(5);
+  for (const tag of CORE_TAGS) {
+    const id = tag.replace(/^household-/, "");
+    expect([tag, RESERVED_PLUGIN_IDS.includes(id)]).toEqual([tag, true]);
+    if (id.length >= 3) expect(refusal(manifest({ id }), { ...context, reservedIds: new Set() })).toBe(`the id ${id} is reserved for Household`);
+  }
 });
