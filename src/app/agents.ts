@@ -403,6 +403,24 @@ export function subscriptionOf(agents: Agents, key: Pick<AgentKey, "value"> & Pa
   return undefined;
 }
 
+/**
+ * Why a key's value the owner typed (`house key add`, the admin's Keys page, onboarding) is not one, or nothing: a
+ * reference Household writes itself for a sign-in it keeps (a harness's `subscription` marker), which only that
+ * sign-in may write; or the placeholder a bot holds in place of a key. Either is refused as it is typed, never left to
+ * fail once a bot runs on it.
+ */
+export function typedKeyProblem(agents: Agents, value: string): string | undefined {
+  const typed = value.trim();
+  const marked = subscriptionOf(agents, { value: typed });
+  if (marked) return `that value is how Household refers to a ${marked.marker.label} it keeps itself, not a key: sign in through Household instead (on the Keys page of the admin, or with the sign-in command \`house help\` lists)`;
+  for (const agent of agents.values()) {
+    for (const provider of agent.providers) {
+      const use = agent.useKey(provider, typed);
+      if (!("problem" in use) && Object.values(use.env).includes(typed)) return "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself";
+    }
+  }
+  return undefined;
+}
 
 /**
  * The pets whose traffic follows a policy of their own (`AgentProfile.network: "own"`), each with its own exact

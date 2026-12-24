@@ -125,7 +125,7 @@ test("restart: a WhatsApp reply waiting stays waiting; decided while Household s
   const record = await second.settled(asked.id);
   expect(record).toMatchObject({ state: "done", result: { data: { sent: true, chat: MUM } }, detail: SENT_FROM_DEVICE });
   // Its card's end says it went from this device, WhatsApp's delivery not confirmed.
-  expect(connectorWriteResult(second.writes.status(caller, () => true)[0]!, new Date("2026-12-20T08:41:00Z"), "UTC").line).toBe(`Sent ✓ 08:41; ${SENT_FROM_DEVICE}`);
+  expect(connectorWriteResult(second.writes.status(caller, () => true)[0]!, new Date("2026-12-20T08:41:00Z"), "UTC").line).toBe("Sent ✓ 08:41; WhatsApp has not confirmed its delivery (it went out from Household's linked device).");
   const wire = WHATSAPP_APPROVAL_OPERATIONS[0]!.request(WHATSAPP_APPROVAL_OPERATIONS[0]!.content.parse(JSON.parse(record.basis!).content), asked.id, []) as Extract<WhatsAppWire, { call: "sendText" }>;
   expect(second.sent).toEqual([{ call: "sendText", chat: MUM, text: wire.text, quoted: { chat: MUM, ...wire.quoted } }]);
   expect(second.lookups).toEqual(["34611222333"]);

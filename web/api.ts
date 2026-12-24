@@ -272,6 +272,8 @@ export const api = {
   environment: (house: string, pet: string) => call<EnvironmentView>("GET", `${under(house, "pets", pet)}/environment`),
   updateEnvironment: (house: string, pet: string, fields: { setup?: string | null; onStart?: string | null }) => call<EnvironmentView>("PATCH", `${under(house, "pets", pet)}/environment`, fields),
   disableBot: (house: string, pet: string, mode: "now" | "notify") => call<void>("POST", `${under(house, "pets", pet)}/disable`, { mode }),
+  /** Whether the bot's harness runs now: a restart or a stop with notice asks only a running one to save its work. */
+  harness: (house: string, pet: string) => call<{ running: boolean }>("GET", `${under(house, "pets", pet)}/harness`),
   restartEnvironment: (house: string, pet: string, mode: "now" | "notify" = "now") => call<void>("POST", `${under(house, "pets", pet)}/environment/restart`, { mode }),
   runEnvironment: (house: string, pet: string, phase: "setup" | "onStart" = "setup") => call<EnvironmentSetupResult>("POST", `${under(house, "pets", pet)}/environment/run`, { phase }),
   agentModels: (agent: string, key: string) => call<HarnessModelsView>("GET", `/api/agents/${encodeURIComponent(agent)}/models?key=${encodeURIComponent(key)}`),

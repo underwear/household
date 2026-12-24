@@ -130,6 +130,22 @@ test("refused at once, the record as it was: what the owner saw changed, its pro
   expect(w.calls.execute + down.calls.execute).toBe(0);
 });
 
+test("cancelled for a cause (its connection gone) while nobody decides it; while a decision holds it, refused: the decision goes on, its own checks decide", async () => {
+  const s = setup();
+  const free = s.waiting();
+  expect(s.service.cancelFor(free.id, "its Slack account was disconnected, so this change was cancelled; nothing was done.")).toBe(true);
+  expect((await free.ended).record).toMatchObject({ state: "cancelled", data: { cause: true } });
+  let release!: () => void;
+  const held = s.waiting({ recheck: () => new Promise<void>((resolve) => { release = resolve; }) });
+  const deciding = s.service.decide(held.id, "approve", { via: "admin", fingerprint: held.record.fingerprint });
+  await Promise.resolve();
+  expect(s.service.cancelFor(held.id, "its Slack account was disconnected, so this change was cancelled; nothing was done.")).toBe(false);
+  expect(s.store.approvals.get(held.id)).toMatchObject({ state: "pending", data: {} });
+  release();
+  expect(await deciding).toEqual({ taken: "approved" });
+  expect((await held.ended).record.state).toBe("done");
+});
+
 test("the deciding lock and the expiry: a lock taken in time claims even if its check outlasts the expiry; one taken after it is refused; the timer leaves a locked one alone", async () => {
   const s = setup();
   let release!: () => void;

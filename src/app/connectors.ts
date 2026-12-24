@@ -3,7 +3,7 @@
  * and seen by the daemon only as a `Connector`. A kind's name belongs here and in its own modules
  * (`app/<kind>-connector…`), not in the daemon.
  */
-import type { ApprovalOperationDescriptor } from "../core/approval-records";
+import { connectionRemovedDetail, type ApprovalOperationDescriptor } from "../core/approval-records";
 import type { ConnectorSummary } from "../core/connectors";
 import { HouseholdError } from "../core/errors";
 import type { House } from "../core/household";
@@ -80,6 +80,8 @@ export interface Connector {
   closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined;
   /** How one of its own approvals ended, for the owner's Approvals, when its state and detail don't say it all; undefined otherwise. */
   ending?(record: StoredApproval): string | undefined;
+  /** Whether its connection `id` of workspace `house` is kept now; undefined while it can't tell (not working). */
+  connected?(house: string, id: string): boolean | undefined;
   stop(): void;
 }
 
@@ -116,8 +118,19 @@ export interface ConnectorOptions {
 /** What a kind's service is reached by: the `Connector` it is, but for its name. */
 export type ConnectorService = Omit<Connector, "provider" | "label">;
 
+/**
+ * Why a change waiting from the run before can't wait on (`restoredCheck`): the connection it was asked on is gone
+ * (disconnected while Household was stopped), its connector working and sure of it. Undefined otherwise.
+ */
+export function connectionGone(connectors: readonly Connector[], record: Pick<StoredApproval, "provider" | "house" | "connection" | "keyNamespace">): string | undefined {
+  const kind = connectors.find((each) => `connector:${each.provider}` === record.provider);
+  if (!kind || record.connection === undefined) return undefined;
+  if (kind.connected?.(record.house, record.connection) !== false) return undefined;
+  return connectionRemovedDetail(kind.provider === "mail" ? "email" : kind.label, "disconnected", record.keyNamespace === "smtp" ? "email" : "change");
+}
+
 /** A service and what the daemon reaches it by (tests make a kind over fakes with it). */
-export function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "closing" | "ending"> & { accounts(caller: PetIdentity): { id: string }[]; repost?(ids: readonly string[]): Promise<void>; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined; ending?(record: StoredApproval): string | undefined }>(
+export function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "closing" | "ending" | "connected"> & { accounts(caller: PetIdentity): { id: string }[]; connected?(house: string, id: string): boolean; repost?(ids: readonly string[]): Promise<void>; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined; ending?(record: StoredApproval): string | undefined }>(
   service: S, routes: (service: S) => ConnectorRoutes, tools: (service: S) => McpTool<PetIdentity>[],
 ): ConnectorService {
   return {
@@ -132,6 +145,7 @@ export function connector<S extends Omit<ConnectorService, "tools" | "routes" | 
     ...(service.repost ? { repost: (ids: readonly string[]) => service.repost!(ids) } : {}),
     ...(service.closing ? { closing: (record: StoredApproval, timezone?: string) => service.closing!(record, timezone) } : {}),
     ...(service.ending ? { ending: (record: StoredApproval) => service.ending!(record) } : {}),
+    ...(service.connected ? { connected: (house: string, id: string) => service.connected!(house, id) } : {}),
     stop: () => service.stop(),
   };
 }
@@ -314,6 +328,11 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     },
     ending: (record) => {
       try { return built?.ending?.(record); } catch { return undefined; }
+    },
+    // Not working, it can't tell: what waits on it waits on, as for a connector not working.
+    connected: (house, id) => {
+      if (!built || closed()) return undefined;
+      try { return built.connected?.(house, id); } catch { return undefined; }
     },
     stop: () => {
       try { built?.stop(); } catch (error) { degrade(TROUBLE.stop, error); }

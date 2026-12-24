@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
-import { BackupLock, clearStaleLock, cutOffRestore, heldBy, lockLive, pidAlive, partialGone, partialLeft, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type LockState } from "../infra/backup-lock";
+import { BackupLock, clearStaleLock, cutOffRestore, heldBy, lockLive, pidAlive, partialGone, partialLeft, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type ImportPhase, type LockState } from "../infra/backup-lock";
 import { holdInstanceLock, InstanceLockHeld, type InstanceLock } from "../infra/instance-lock";
 import { restoreStages, settleRestoreStages, type RestoreStage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
@@ -60,6 +60,23 @@ export class Freezer {
   }
 }
 
+/**
+ * Whether a stage beside the homes is `cut`'s own (the restore cut off midway whose `--abandon` runs): of a home its
+ * record names, and named for its suffix. A stage from before stages were named for their restore is taken when it was
+ * made after `cut` began: under the backup lock only `cut` made stages since, its first run before an update among them
+ * (its rerun after it keeps its suffix and when it began). One made before holds an older restore's home, never the one
+ * `cut` moved aside. Of a home's own stages, the oldest holds what `cut` replaced (`settleRestoreStages` goes oldest first).
+ */
+function ownStage(cut: Extract<ImportPhase, { name: "committing" }>): (stage: RestoreStage) => boolean {
+  const named = new Set(cut.homes.map(({ path }) => path));
+  const began = Date.parse(cut.at);
+  return (stage) => {
+    if (stage.volume === undefined || !named.has(`volume ${stage.volume}`)) return false;
+    if (stage.restore !== undefined) return stage.restore === cut.suffix;
+    return Number.isFinite(began) && stage.made >= began;
+  };
+}
+
 /** What restores cut off left half-extracted: beside the bots' homes, and beside the workspaces' shared skills. */
 const restoresLeft = (stateDir: string) => [...homeRestoresLeft(stateDir), ...restoreStages(houseSkillsRoot(stateDir))];
 
@@ -75,7 +92,7 @@ const previousWords = (stage: RestoreStage) => stage.target
  * `--abandon`; or a daemon's start, which no import runs beside). Nothing else puts one back: by then the name may be
  * another bot's.
  */
-function sweepRestores(stateDir: string, log: (line: string) => void, mayPutBack?: (volume: string) => boolean): void {
+function sweepRestores(stateDir: string, log: (line: string) => void, mayPutBack?: (stage: RestoreStage) => boolean): void {
   for (const { stage, removedCopy, putBack, kept } of [...settleHomeRestores(stateDir, mayPutBack), ...settleRestoreStages(houseSkillsRoot(stateDir))]) {
     if (removedCopy) log(`removed what a cut-off restore left of a home: ${stage.path}`);
     if (putBack) log(`put back the home a cut-off restore had moved aside: ${stage.previous} → ${stage.target}`);
@@ -351,13 +368,18 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
   }
   // What a restore cut off left beside the homes (none is under way: no import holds the lock).
   if (live?.kind !== "import") {
+    const cut = there && "state" in there && there.state.phase?.name === "committing" ? there.state.phase : undefined;
+    const own = cut && ownStage(cut);
+    // Of a home's own stages, the oldest is the one put back (`settleRestoreStages` goes oldest first).
+    const claimed = new Set<string>();
     for (const stage of restoresLeft(stateDir)) {
       if (stage.copyBytes > 0) findings.push({ ok: false, text: `backup: a restore that stopped left part of a home at ${stage.path} (${Math.ceil(stage.copyBytes / 1024 ** 2)} MB): ${removes}` });
       if (!stage.previous) continue;
       // Its restore's record still names it, its home missing: that restore's `--abandon` puts it back; else the owner.
       const missing = stage.target !== undefined && !lstatSync(stage.target, { throwIfNoEntry: false });
-      const recovers = there && "state" in there && there.state.phase?.name === "committing" && there.state.phase.homes.some(({ path }) => path === `volume ${stage.volume}`);
-      findings.push({ ok: false, text: missing && recovers
+      const recovers = missing && own !== undefined && own(stage) && !claimed.has(stage.target!);
+      if (recovers) claimed.add(stage.target!);
+      findings.push({ ok: false, text: recovers
         ? `backup: your previous home of ${stage.volume} is at ${stage.previous}, moved aside by a restore that stopped: \`house import --abandon\` puts it back`
         : `backup: ${previousWords(stage)}` });
     }
@@ -409,8 +431,8 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
   let phase = previous.phase;
   // What the restore left half-extracted beside the homes: of no use, removed (no restore runs: this holds the lock); an
   // old home it had moved aside, of a home its record names and still missing, put back.
-  const named = new Set(phase.homes.map(({ path }) => path));
-  sweepRestores(stateDir, log, (volume) => named.has(`volume ${volume}`));
+  // Of its own stages only (`ownStage`): another restore's of the same home kept an older one.
+  sweepRestores(stateDir, log, ownStage(phase));
   // And its working copy (the archive it unpacked, every secret): no holder is left to use it, as doctor said.
   if (stagingLeft(stateDir, lock.nonce).length) {
     sweepStaging(stateDir, lock.nonce);

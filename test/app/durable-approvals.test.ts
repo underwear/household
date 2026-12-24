@@ -276,10 +276,11 @@ test("degraded: a connector declared but not made keeps its changes waiting, a d
   after.close();
 });
 
-test("an operation version no longer declared at the start cancels the change (Household was updated), nothing sent", async () => {
+test("an operation version no longer declared at the start cancels the change (another version of Household runs, newer or older: neither is assumed), nothing sent", async () => {
   const { dir, lineage, record } = await waitingAcrossRestart();
   const after = durable(dir);
   expect(after.claim(lineage, { version: 2 }).ended).toEqual([{ id: record.id, state: "cancelled", reason: "no-operation" }]);
+  expect(after.store.approvals.get(record.id)!.detail).toBe("A different version of Household runs now, and it does not run this change as it was asked; nothing was done. Ask again.");
   expect(after.sent).toEqual([]);
   after.close();
 });
