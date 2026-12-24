@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { startDaemon, type ApiAnswer, type DaemonDeps } from "../../src/app/daemon";
@@ -59,7 +59,7 @@ export const FIXTURE_CONNECTION = "google-fixture";
  * Nothing is started: `start()` starts the daemon, on a connection of its own to the fixture's database that its
  * `stop()` closes (and may be called again after it). `read()` looks into the database on another connection.
  */
-export async function householdFixture() {
+export async function householdFixture(options: { database?: string } = {}) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
   /** The running daemon's database: what the config's checks read of the sideworkers and scout runs (as `runDaemon` gives them). */
@@ -75,6 +75,8 @@ export async function householdFixture() {
   await config.putScout(FIXTURE.house, { name: "meter", description: "Reads the meter", instructions: "", capabilities: ["meter"] }, undefined);
 
   const database = join(paths.stateDir, "household.db");
+  // A database a Household left before (an older release's), that the fixture's things are added to.
+  if (options.database) copyFileSync(options.database, database);
   const seed = new SqliteStore(database);
   // What the bot owns besides its VM, put where the daemon keeps it.
   seed.set("house.connectors.google.v1", JSON.stringify([{ id: FIXTURE_CONNECTION, house: FIXTURE.house, subject: "fixture-subject", email: "owner@example.com", services: ["calendar"], writable: [], pets: [FIXTURE.bot], connectedAt: "2026-01-01T00:00:00.000Z", needsReconnect: false, accessToken: "fake-access-token", refreshToken: "fake-refresh-token", expiresAt: 0 }]));
