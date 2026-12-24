@@ -122,7 +122,7 @@ export class PluginInstalls {
         rmSync(aside, { recursive: true, force: true });
       }
       renameSync(dir, target);
-      const record = { id: manifest.id, version: manifest.version, digest, grants: manifest.grants, override: staged.override, addedAt: this.now() };
+      const record = { id: manifest.id, version: manifest.version, digest, grants: manifest.grants, override: staged.override, addedAt: this.now(), botData: manifest.provides.botData === true };
       this.deps.records.put(record);
       this.deps.host.installedLocal(record);
       return record;

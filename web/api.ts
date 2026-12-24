@@ -202,8 +202,8 @@ export const api = {
   plugins: () => call<PluginsView>("GET", "/api/plugins"),
   togglePlugin: (id: string, on: boolean) => call<PluginToggleView>("POST", `/api/plugins/${encodeURIComponent(id)}/${on ? "enable" : "disable"}`, {}),
   pluginPending: (id: string) => call<PluginPendingView>("GET", `/api/plugins/${encodeURIComponent(id)}/pending`),
-  /** The owner's confirmed choice: the deleted bots' data the plugin still keeps is deleted without its archive. */
-  finishPluginPending: (id: string) => call<PluginFinishView>("POST", `/api/plugins/${encodeURIComponent(id)}/pending/finish`, { withoutArchive: true }),
+  /** The owner's confirmed choice: the deleted bots' data they were shown (`rows`) is deleted without its archive. */
+  finishPluginPending: (id: string, rows: number[]) => call<PluginFinishView>("POST", `/api/plugins/${encodeURIComponent(id)}/pending/finish`, { withoutArchive: true, rows }),
   parked: () => call<ParkedList>("GET", "/api/parked"),
   restoreParked: (id: string) => call<{ written: string[] }>("POST", `${parkedPath(id)}/restore`, {}),
   removeParked: (id: string) => call<{ removed: string }>("DELETE", parkedPath(id)),

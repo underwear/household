@@ -302,8 +302,10 @@ export const backupStamp = (at: Date): string => at.toISOString().replace(/[-:]/
 
 export const backupsDir = (paths: Pick<Paths, "stateDir">) => join(paths.stateDir, "backups");
 const BACKUP_PREFIX = "pre-migrate-";
-/** How many migration backups are kept: the oldest go. */
+/** How many migration backups are kept, of Household's own and of plugins' each: the oldest go. */
 const KEEP_BACKUPS = 5;
+/** Whether a migration backup is one taken before a plugin's data was upgraded (`backUpDatabase` with `plugin-<id>`). */
+const pluginBackup = (name: string) => /^pre-migrate-\d{8}T\d{6}Z-plugin-/.test(name);
 
 /**
  * Copies the config and the database aside when something is to be migrated (`backups/pre-migrate-<time>`, mode
@@ -327,7 +329,7 @@ export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "databas
       copyFileSync(paths.configFile, join(dir, "household.yaml"));
       chmodSync(join(dir, "household.yaml"), 0o600);
     }
-    for (const old of listBackups(paths).slice(KEEP_BACKUPS)) rmSync(join(root, old.name), { recursive: true, force: true });
+    for (const old of listBackups(paths).filter((each) => !pluginBackup(each.name)).slice(KEEP_BACKUPS)) rmSync(join(root, old.name), { recursive: true, force: true });
     return { dir, report };
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
@@ -354,7 +356,8 @@ export function backUpDatabase(paths: Pick<Paths, "database" | "stateDir">, labe
     rmSync(dir, { recursive: true, force: true });
     throw error;
   }
-  for (const old of listBackups(paths).slice(KEEP_BACKUPS)) rmSync(join(root, old.name), { recursive: true, force: true });
+  // Only plugins' copies count against each other: Household's own pre-migrate copies are never pruned by them.
+  for (const old of listBackups(paths).filter((each) => pluginBackup(each.name)).slice(KEEP_BACKUPS)) rmSync(join(root, old.name), { recursive: true, force: true });
   return dir;
 }
 

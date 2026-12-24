@@ -66,8 +66,11 @@ const addBody = z.union([
   z.strictObject({ nonce: z.string().max(64), confirm: z.string().max(100) }),
 ]);
 const settingsBody = z.strictObject({ settings: z.record(z.string(), z.unknown()), merge: z.boolean().optional() });
-/** The owner's confirmed choice: their data deleted without the archive (the only way the route finishes them). */
-const finishBody = z.strictObject({ withoutArchive: z.literal(true) });
+/**
+ * The owner's confirmed choice: the data of the rows they were shown (`rows`, their ids) deleted without the archive,
+ * and no other (one added since they looked stays as it is).
+ */
+const finishBody = z.strictObject({ withoutArchive: z.literal(true), rows: z.array(z.number().int().positive()).min(1).max(1000) });
 
 /** Values typed as text (`house plugin set n=3`) read as the setting's declared type: a whole number, true or false. */
 function typed(manifest: PluginManifest, given: Record<string, unknown>): Record<string, unknown> {
@@ -85,6 +88,8 @@ export interface PluginRoutesDeps {
   installs: Pick<PluginInstalls, "preview" | "confirm" | "remove">;
   /** Where the owner's choice on pending rows is recorded (none: there are no rows to finish). */
   records?: Pick<PluginRecords, "finishWithoutArchive">;
+  /** Runs a job on the reload queue (the daemon's): the owner's choice is recorded there, as deciding on pending rows is (§6.5). */
+  queued?<T>(job: () => Promise<T>): Promise<T>;
   now?: () => number;
   config: Pick<ConfigStore, "setPlugin" | "load">;
   /** The reload that applies a change (on the queue); waited for `applyWaitMs` at most. */
@@ -138,10 +143,15 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         // Finishing (§6.5, review item A): only the owner's confirmed choice recorded on the rows, and a reload. Nothing
         // of the plugin runs here; its next activation (or the reload, while it is on) purges them, with no archive.
         const body = finishBody.safeParse(await request.json().catch(() => undefined));
-        if (!body.success || step !== "finish") return json({ error: "confirm deleting their data without the archive: { withoutArchive: true }" }, 400);
-        if (deps.host.pending(id).length === 0) return json({ error: `plugin ${deps.host.label(id)} keeps no deleted bot's data waiting` }, 409);
-        const recorded = deps.records?.finishWithoutArchive?.(id, surface, (deps.now ?? Date.now)()) ?? 0;
-        deps.host.pendingDecided(id);
+        if (!body.success || step !== "finish") return json({ error: "confirm deleting their data without the archive, naming the ones you were shown: { withoutArchive: true, rows: [ids] }" }, 400);
+        const recorded = await (deps.queued ?? ((job) => job()))(async () => {
+          const shown = new Set(body.data.rows);
+          if (!deps.host.pending(id).some((row) => shown.has(row.id) && !row.withoutArchive)) return 0;
+          const count = deps.records?.finishWithoutArchive?.(id, body.data.rows, surface, (deps.now ?? Date.now)()) ?? 0;
+          deps.host.pendingDecided(id);
+          return count;
+        });
+        if (recorded === 0) return json({ error: `none of those is waiting for plugin ${deps.host.label(id)} any more: \`house plugin pending ${id}\` shows what is` }, 409);
         deps.log(`plugin ${id}: the owner chose to finish ${recorded} deleted bot's data without the archive (${surface})`);
         const state = await applied();
         return json({ plugin: viewOf(id)!, recorded, pending: deps.host.pending(id), ...state } satisfies PluginFinishView);

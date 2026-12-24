@@ -180,6 +180,17 @@ test("before a plugin's data is upgraded, the database is copied aside as a migr
   expect(() => backUpDatabase(paths, "../elsewhere")).toThrow("invalid backup label");
 });
 
+test("plugins' database copies never prune Household's own pre-migrate backups away; each kind keeps its newest five", () => {
+  const paths = household();
+  new SqliteStore(paths.database).close();
+  writeFileSync(paths.configFile, OLD);
+  const core = backUpBeforeMigrating(paths, { now: new Date("2026-12-20T10:00:00Z") }).dir!;
+  for (let n = 0; n < 7; n++) backUpDatabase(paths, "plugin-notes", new Date(Date.UTC(2026, 11, 21, 10, n)));
+  const names = listBackups(paths).map((each) => each.name);
+  expect(names).toContain(core.split("/").at(-1)!);
+  expect(names.filter((name) => name.includes("-plugin-"))).toHaveLength(5);
+});
+
 test("before migrating, the config and the database are copied aside; nothing is kept when nothing is pending; a backup is restored", async () => {
   const umask = process.umask(0o022);
   try { await backUpAndRestore(); } finally { process.umask(umask); }

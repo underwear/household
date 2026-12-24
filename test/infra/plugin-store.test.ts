@@ -65,10 +65,14 @@ test("pending rows: added once (said so), the owner's choice recorded on those n
     store.plugins.addPending({ plugin: "notes", house: "home", pet: "two", incarnation: "i2" }, 3);
     store.plugins.addPending({ plugin: "diary", house: "work", pet: "three" }, 4);
     expect(store.plugins.pendingIn("work")).toEqual([{ plugin: "diary", pet: "three" }, { plugin: "notes", pet: "one" }]);
-    expect(store.plugins.finishWithoutArchive("notes", "cli", 10)).toBe(2);
-    expect(store.plugins.finishWithoutArchive("notes", "admin", 11)).toBe(0); // decided already: the first choice kept
     const [one, two] = store.plugins.pendingOf("notes");
-    expect(one).toMatchObject({ pet: "one", withoutArchive: { by: "cli", at: 10 } });
+    const diary = store.plugins.pendingOf("diary")[0]!.id;
+    // Only the rows named, and only the plugin's own: another plugin's row named by mistake is left alone.
+    expect(store.plugins.finishWithoutArchive("notes", [one!.id, diary], "cli", 10)).toBe(1);
+    expect(store.plugins.pendingOf("notes")[1]!.withoutArchive).toBeUndefined();
+    expect(store.plugins.finishWithoutArchive("notes", [one!.id], "admin", 11)).toBe(0); // decided already: the first choice kept
+    expect(store.plugins.finishWithoutArchive("notes", [], "admin", 11)).toBe(0);
+    expect(store.plugins.pendingOf("notes")[0]).toMatchObject({ pet: "one", withoutArchive: { by: "cli", at: 10 } });
     store.plugins.movePending(one!.id, "work/one-20261225T000000Z");
     expect(store.plugins.pendingOf("notes")[0]!.archive).toBe("work/one-20261225T000000Z");
     store.plugins.removePending(two!.id);

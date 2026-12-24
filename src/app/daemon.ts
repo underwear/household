@@ -1222,6 +1222,7 @@ export async function startDaemon(deps: DaemonDeps) {
   });
   const pluginRouter = pluginRoutes({
     host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`), records: pluginRecords,
+    queued: (job) => enqueue(job),
   });
   // Pets reach the agent API only through the gateway relay, which presents this run's secret.
   const secret = randomBytes(32).toString("hex");
@@ -2616,6 +2617,7 @@ export async function startDaemon(deps: DaemonDeps) {
         platforms: channelRegistry.livePlatforms,
         apply: applyConfig,
         removal,
+        laterKeepers: () => plugins.botDataKeepersOff().map((id) => plugins.label(id)),
         applySecrets,
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates()],
         allowances: (key) => allowances.of(key),

@@ -44,9 +44,9 @@ export function PluginRow({ plugin, onToggle, onFinish }: { plugin: PluginView; 
       {plugin.unstable && <p className="muted">Its contract is not frozen yet: it works with this minor version of Household only.</p>}
       {pending.length > 0 && (
         <div className="stack gap-1">
-          <p>It still keeps data of {pending.length === 1 ? "a deleted bot" : `${pending.length} deleted bots`}, archived and cleared when it is next on:</p>
+          <p>It still keeps data of {pending.length === 1 ? "a deleted bot" : `${pending.length} deleted bots`}, {plugin.state === "active" || plugin.state === "degraded" ? "archived and cleared at each reload until it works" : "archived and cleared when it is next on"}:</p>
           <ul className="muted">{pending.map((row) => <li key={`${row.house}/${row.pet}/${row.since}`}>{pendingWords(row)}</li>)}</ul>
-          {undecided && onFinish && <div><button type="button" className="btn small danger" onClick={onFinish}>Delete without archive</button></div>}
+          {undecided && plugin.pendingFailing && onFinish && <div><button type="button" className="btn small danger" onClick={onFinish}>Delete without archive</button></div>}
         </div>
       )}
     </li>
@@ -89,18 +89,21 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
       },
     });
   /** The owner's way out when the archive keeps failing: their data deleted without it, after a confirmation. */
-  const finish = (plugin: PluginView) =>
-    dialog.open({
+  const finish = (plugin: PluginView) => {
+    // Only the rows shown, not decided yet: one added after this page was loaded stays as it is.
+    const chosen = (plugin.pending ?? []).filter((row) => !row.withoutArchive);
+    return dialog.open({
       title: `Delete ${plugin.label}'s data of deleted bots without archiving it?`,
-      body: "Household could not archive it. What the plugin kept of these bots is deleted for good, without a copy in their archives.",
+      body: `Household could not finish it. What the plugin kept of ${chosen.map((row) => `${row.house}/${row.pet}`).join(", ")} is deleted for good, without a copy in their archives.`,
       confirmLabel: "Delete without archive",
       danger: true,
       onConfirm: async () => {
-        const answer = await api.finishPluginPending(plugin.id);
+        const answer = await api.finishPluginPending(plugin.id, chosen.map((row) => row.id));
         notify(answer.pending.length === 0 ? `${plugin.label}: the deleted bots' data is cleared` : `${plugin.label}: it is cleared without the archive when the plugin is next on`);
         await load();
       },
     });
+  };
   return (
     <Section title="Plugins" hint="Built-in and local plugins. A plugin runs as Household and could read every secret it holds: add only code you trust as much as Household itself.">
       {error && <p className="error" role="alert">{error}</p>}

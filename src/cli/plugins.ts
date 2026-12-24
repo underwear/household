@@ -182,14 +182,18 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
     say(`plugin ${label} still keeps data of ${view.pending.length === 1 ? "a deleted bot" : `${view.pending.length} deleted bots`}: ${view.plugin.state === "active" || view.plugin.state === "degraded" ? "tried again at each reload" : "finished when it is next on"}`);
     for (const row of view.pending) say(pendingLine(row));
     if (!values["finish-without-archive"]) {
-      if (view.plugin.state === "failed" || view.plugin.state === "degraded") say(`if its archive keeps failing: \`house plugin pending ${id} --finish-without-archive\` deletes that data without it`);
+      if (view.plugin.pendingFailing) say(`finishing it keeps failing: if its archive is what fails, \`house plugin pending ${id} --finish-without-archive\` deletes that data without it`);
       return true;
     }
-    if (!values.yes && !(await confirm(`Delete this data in ${label} without archiving it? What it kept of these bots is gone for good. [y/N] `))) throw new HouseholdError("nothing changed (add --yes to finish it without being asked)");
-    const done = await request<PluginFinishView>("POST", `${pluginPath(id)}/pending/finish`, { withoutArchive: true });
+    // Only the rows shown here, not decided yet: one added after this list was read stays as it is.
+    const chosen = view.pending.filter((row) => !row.withoutArchive);
+    if (chosen.length === 0) { say(`plugin ${label}: each of them is already to be deleted without its archive`); return true; }
+    const bots = chosen.map((row) => `${inline(row.house)}/${inline(row.pet)}`).join(", ");
+    if (!values.yes && !(await confirm(`Delete what ${label} kept of ${bots} without archiving it? It is gone for good. [y/N] `))) throw new HouseholdError("nothing changed (add --yes to finish it without being asked)");
+    const done = await request<PluginFinishView>("POST", `${pluginPath(id)}/pending/finish`, { withoutArchive: true, rows: chosen.map((row) => row.id) });
     if (values.json) { sayJson(done); return true; }
-    const left = done.pending.length;
-    say(`plugin ${inline(done.plugin.label)}: recorded; ${left === 0 ? "its deleted bots' data is cleared, without the archive" : `${left === 1 ? "that data is" : `${left} of them are`} cleared without the archive when the plugin is next on`}${done.applying ? " (still applying: house status shows when it is done)" : ""}`);
+    const left = done.pending.filter((row) => chosen.some((each) => each.id === row.id)).length;
+    say(`plugin ${inline(done.plugin.label)}: recorded for ${bots}; ${left === 0 ? "their data is cleared, without the archive" : `cleared without the archive when the plugin is next on`}${done.applying ? " (still applying: house status shows when it is done)" : ""}`);
     return true;
   }
   if (verb === "remove" && id && rest.length === 0) {

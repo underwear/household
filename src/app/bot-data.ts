@@ -266,14 +266,24 @@ export interface DrainDeps {
  * Drains a plugin's pending rows (p3-design.md §6.5), oldest first, through its bots' data hook (as its code, under its
  * activation): for each, what it archives of the bot written into the row's archive by core (into a new archive of the
  * name when that one was moved or deleted, said in the log), then its purge, then the row deleted. A row the owner chose
- * to finish without its archive is purged alone. The first failure stops it, that row and the rest kept. Resolves to how
- * many it drained.
+ * to finish without its archive is purged alone; with no hook (the plugin no longer clears bots' data) it is forgotten,
+ * the data left in the plugin's tables. The first failure stops it, that row and the rest kept. Resolves to how many it
+ * drained.
  */
 export async function drainPending(deps: DrainDeps, hook: Pick<BotDataHook, "label" | "plugin" | "archive" | "purge"> | undefined): Promise<number> {
   let drained = 0;
   for (const row of deps.rows()) {
     const name = `${row.house}/${row.pet}`;
-    if (!hook) throw new HouseholdError(`it keeps data of the deleted bot ${name}, and gives no way to clear it (botData)`);
+    if (!hook) {
+      // The owner's way out for a plugin that no longer clears bots' data: the row forgotten, its data left where it is.
+      if (row.withoutArchive) {
+        deps.remove(row.id);
+        drained++;
+        deps.log(`bot ${name}: its pending deletion is forgotten, as you chose: the plugin gives no way to clear a bot's data, so what it kept of it stays in its tables`);
+        continue;
+      }
+      throw new HouseholdError(`it keeps data of the deleted bot ${name}, and gives no way to clear it (botData); finishing it without the archive forgets the deletion and leaves that data in its tables`);
+    }
     let archived: string | undefined;
     if (!row.withoutArchive && row.archive && hook.archive) {
       const kept = await hook.archive(row.house, row.pet);

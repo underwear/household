@@ -34,18 +34,26 @@ test("the section says a plugin runs as Household, and how to add one", () => {
 
 test("a plugin's row lists the deleted bots' data it still keeps, and offers deleting it without the archive", () => {
   const pending = [
-    { house: "work", pet: "old", since: Date.UTC(2026, 11, 1), archive: "work/old-20261201T000000Z" },
-    { house: "work", pet: "older", since: Date.UTC(2026, 11, 2) },
+    { id: 1, house: "work", pet: "old", since: Date.UTC(2026, 11, 1), archive: "work/old-20261201T000000Z" },
+    { id: 2, house: "work", pet: "older", since: Date.UTC(2026, 11, 2) },
   ];
-  const html = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "failed", reason: "could not finish a deleted bot's data", pending })} onToggle={() => {}} onFinish={() => {}} />);
+  const html = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "failed", reason: "could not finish a deleted bot's data", pending, pendingFailing: true })} onToggle={() => {}} onFinish={() => {}} />);
   expect(html).toContain("It still keeps data of 2 deleted bots, archived and cleared when it is next on:");
   expect(html).toContain("work/old (since ");
   expect(html).toContain("to be archived, then cleared");
   expect(html).toContain("to be cleared (its files were deleted)");
   expect(html).toContain(">Delete without archive</button>");
   // Every one decided already: nothing more to offer.
-  const decided = renderToStaticMarkup(<PluginRow plugin={plugin({ pending: [{ ...pending[0]!, withoutArchive: { by: "admin", at: 1 } }] })} onToggle={() => {}} onFinish={() => {}} />);
+  const decided = renderToStaticMarkup(<PluginRow plugin={plugin({ pending: [{ ...pending[0]!, withoutArchive: { by: "admin", at: 1 } }], pendingFailing: true })} onToggle={() => {}} onFinish={() => {}} />);
   expect(decided).toContain("to be deleted without its archive, as you chose");
   expect(decided).not.toContain("Delete without archive");
   expect(renderToStaticMarkup(<PluginRow plugin={plugin()} onToggle={() => {}} onFinish={() => {}} />)).not.toContain("deleted bot");
+  // Simply off, nothing failed: listed, no way out offered (nothing needs one).
+  const off = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "disabled", enabled: false, pending })} onToggle={() => {}} onFinish={() => {}} />);
+  expect(off).toContain("archived and cleared when it is next on");
+  expect(off).not.toContain("Delete without archive");
+  // On and not working fully because finishing fails: said so, the way out offered.
+  const degraded = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "degraded", reason: "could not finish a deleted bot's data", pending, pendingFailing: true })} onToggle={() => {}} onFinish={() => {}} />);
+  expect(degraded).toContain("archived and cleared at each reload until it works");
+  expect(degraded).toContain(">Delete without archive</button>");
 });

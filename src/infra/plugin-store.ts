@@ -18,6 +18,10 @@ export const PLUGIN_HOST_MIGRATIONS: readonly string[] = [
   CREATE TABLE plugin_pending (id INTEGER PRIMARY KEY, plugin TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('bot-data')),
     house TEXT NOT NULL, pet TEXT NOT NULL, incarnation TEXT, archive TEXT, skip_archive INTEGER NOT NULL DEFAULT 0,
     skip_decided_by TEXT, skip_decided_at INTEGER, created_at INTEGER NOT NULL);`,
+  // Whether the plugin keeps bots' data (its manifest's provides.botData as added): known without reading its code, so
+  // a deleted bot's data it keeps is left pending for it even when its copy is missing, changed or removed. NULL: added
+  // before this was recorded.
+  `ALTER TABLE plugins ADD COLUMN bot_data INTEGER;`,
 ];
 
 export const pluginHostMigrations = (): OwnerMigrations => ({ owner: PLUGIN_HOST_OWNER, migrations: PLUGIN_HOST_MIGRATIONS });
@@ -33,6 +37,8 @@ export interface PluginRecord {
   addedAt: number;
   /** Its code removed (`house plugin remove`): the row and its data are kept, it is no longer installed. */
   removedAt?: number;
+  /** Whether it keeps bots' data (`provides.botData` as added); undefined for a row from before this was recorded. */
+  botData?: boolean;
 }
 
 /** What the host reads and writes of the records. */
@@ -42,6 +48,8 @@ export interface PluginRecords {
   get(id: string): PluginRecord | undefined;
   put(record: Omit<PluginRecord, "removedAt">): void;
   markRemoved(id: string, at: number): void;
+  /** The plugins whose code was removed (their rows and data kept). */
+  removedRecords?(): PluginRecord[];
   /**
    * Records that a deleted bot's data `plugin` keeps is still to clear (its plugin off when the deletion reached it, or its
    * purge failing for a day): a `plugin_pending` row, once per plugin and incarnation. The plugin drains its rows as it is
@@ -56,10 +64,11 @@ export interface PluginRecords {
   /** A row's archive was moved or deleted: its plugin's export goes into this one instead. */
   movePending?(id: number, archive: string): void;
   /**
-   * The owner's confirmed choice (`house plugin pending <id> --finish-without-archive`): `plugin`'s rows are drained
-   * without their archive (purged alone) when it is next on. Resolves to how many rows it recorded the choice on.
+   * The owner's confirmed choice (`house plugin pending <id> --finish-without-archive`): the rows of `plugin` they were
+   * shown and confirmed (`ids`), and no other, are drained without their archive (purged alone) when it is next on.
+   * Resolves to how many rows it recorded the choice on (one decided before keeps its first choice).
    */
-  finishWithoutArchive?(plugin: string, by: string, at: number): number;
+  finishWithoutArchive?(plugin: string, ids: readonly number[], by: string, at: number): number;
   /** The rows of a workspace (its deleted bots' names, by plugin). */
   pendingIn?(house: string): { plugin: string; pet: string }[];
 }
@@ -89,12 +98,12 @@ const pendingOf = (row: PendingTableRow): PendingRow => ({
   ...(row.skip_archive === 1 ? { withoutArchive: { by: row.skip_decided_by ?? "the owner", at: row.skip_decided_at ?? 0 } } : {}),
 });
 
-interface Row { id: string; version: string; digest: string; grants: string; override: number; added_at: number; removed_at: number | null }
+interface Row { id: string; version: string; digest: string; grants: string; override: number; added_at: number; removed_at: number | null; bot_data?: number | null }
 
 const recordOf = (row: Row): PluginRecord => {
   let grants: string[] = [];
   try { const parsed: unknown = JSON.parse(row.grants); if (Array.isArray(parsed)) grants = parsed.filter((each): each is string => typeof each === "string"); } catch { /* a row written by hand: no grants */ }
-  return { id: row.id, version: row.version, digest: row.digest, grants, override: row.override === 1, addedAt: row.added_at, ...(row.removed_at === null ? {} : { removedAt: row.removed_at }) };
+  return { id: row.id, version: row.version, digest: row.digest, grants, override: row.override === 1, addedAt: row.added_at, ...(row.removed_at === null ? {} : { removedAt: row.removed_at }), ...(row.bot_data === null || row.bot_data === undefined ? {} : { botData: row.bot_data === 1 }) };
 };
 
 /** The records in `household.db`; refuses with the owner's words when the `plugin-host` tables could not be made. */
@@ -120,14 +129,19 @@ export class SqlitePluginRecords implements PluginRecords {
   put(record: Omit<PluginRecord, "removedAt">): void {
     this.ready();
     this.db.run(
-      "INSERT INTO plugins (id, source, version, digest, grants, override, added_at, removed_at) VALUES (?, 'local', ?, ?, ?, ?, ?, NULL) ON CONFLICT (id) DO UPDATE SET version = excluded.version, digest = excluded.digest, grants = excluded.grants, override = excluded.override, added_at = excluded.added_at, removed_at = NULL",
-      [record.id, record.version, record.digest, JSON.stringify(record.grants), record.override ? 1 : 0, record.addedAt],
+      "INSERT INTO plugins (id, source, version, digest, grants, override, added_at, removed_at, bot_data) VALUES (?, 'local', ?, ?, ?, ?, ?, NULL, ?) ON CONFLICT (id) DO UPDATE SET version = excluded.version, digest = excluded.digest, grants = excluded.grants, override = excluded.override, added_at = excluded.added_at, removed_at = NULL, bot_data = excluded.bot_data",
+      [record.id, record.version, record.digest, JSON.stringify(record.grants), record.override ? 1 : 0, record.addedAt, record.botData === undefined ? null : record.botData ? 1 : 0],
     );
   }
 
   markRemoved(id: string, at: number): void {
     this.ready();
     this.db.run("UPDATE plugins SET removed_at = ? WHERE id = ? AND removed_at IS NULL", [at, id]);
+  }
+
+  removedRecords(): PluginRecord[] {
+    this.ready();
+    return this.db.query<Row, []>("SELECT * FROM plugins WHERE removed_at IS NOT NULL ORDER BY id").all().map(recordOf);
   }
 
   addPending(row: PendingBotData, at = Date.now()): boolean {
@@ -156,9 +170,11 @@ export class SqlitePluginRecords implements PluginRecords {
     this.db.run("UPDATE plugin_pending SET archive = ? WHERE id = ?", [archive, id]);
   }
 
-  finishWithoutArchive(plugin: string, by: string, at: number): number {
+  finishWithoutArchive(plugin: string, ids: readonly number[], by: string, at: number): number {
     this.ready();
-    return this.db.run("UPDATE plugin_pending SET skip_archive = 1, skip_decided_by = ?, skip_decided_at = ? WHERE plugin = ? AND kind = 'bot-data' AND skip_archive = 0", [by, at, plugin]).changes;
+    const wanted = [...new Set(ids)].filter((id) => Number.isSafeInteger(id));
+    if (wanted.length === 0) return 0;
+    return this.db.run(`UPDATE plugin_pending SET skip_archive = 1, skip_decided_by = ?, skip_decided_at = ? WHERE plugin = ? AND kind = 'bot-data' AND skip_archive = 0 AND id IN (${wanted.map(() => "?").join(", ")})`, [by, at, plugin, ...wanted]).changes;
   }
 
   pendingIn(house: string): { plugin: string; pet: string }[] {

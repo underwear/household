@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { House } from "../../src/core/household";
 import type { BotRef, PluginContext } from "../../src/core/plugin";
@@ -10,6 +10,13 @@ import type { BundledPlugin } from "../../src/app/plugins";
 import { HomeArchive } from "../../src/infra/home-archive";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { loadLocalPlugin } from "../../src/app/plugin-loader";
+import { pluginsDir } from "../../src/app/plugin-host";
+import type { BotDataHook } from "../../src/app/bot-data";
+import { digestPluginFolder } from "../../src/infra/plugin-sources";
+import type { PluginRecords } from "../../src/infra/plugin-store";
 import { writeFileSync } from "node:fs";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { pluginRoutes, type PluginFinishView, type PluginPendingView } from "../../src/app/plugin-routes";
@@ -58,7 +65,7 @@ function notes(calls: string[], fail: { archive?: boolean; purge?: boolean } = {
   };
 }
 
-function setup(bundled: BundledPlugin[]) {
+function setup(bundled: BundledPlugin[], options: { records?: PluginRecords; storage?: boolean; drain?: (plugin: string, hook: BotDataHook | undefined) => Promise<unknown> } = {}) {
   const stateDir = tempDir();
   const homes = new HomeArchive(join(stateDir, "homes"));
   const store = new SqliteStore(":memory:");
@@ -66,19 +73,20 @@ function setup(bundled: BundledPlugin[]) {
   const lines: string[] = [];
   const records = store.plugins;
   const host = new PluginHost({
-    stateDir, version: "0.21.3", bundled, records,
+    stateDir, version: "0.21.3", bundled, records: options.records ?? records,
+    ...(options.storage ? { storage: store.pluginStorage(() => "aside") } : {}),
     log: { info: (line) => lines.push(`info ${line}`), warn: (line) => lines.push(`warn ${line}`), error: (line) => lines.push(`error ${line}`) },
     redact: (text) => text, reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }),
     houses: () => [{ name: "work", pets: [{ name: "sibling" }], features: {} } as unknown as House],
-    ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: async () => { throw new Error("no local plugins here"); },
+    ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     callerOf: (caller) => ({ bot: caller.pet, role: "bot" }),
-    drain: async (plugin, hook) => drainPending({
+    drain: options.drain ?? (async (plugin, hook) => drainPending({
       rows: () => records.pendingOf(plugin), remove: (id) => records.removePending(id), moved: (id, archive) => records.movePending(id, archive),
       homes, inForce: () => false, log: (line) => lines.push(`info ${line}`), now: Date.now,
-    }, hook),
+    }, hook)),
     timeouts: { describe: 500, activate: 500, deactivate: 500, inFlight: 200 },
   });
-  return { host, records, homes, lines };
+  return { host, records, homes, lines, store, stateDir };
 }
 
 const view = (host: PluginHost, id: string) => host.list().find((each) => each.id === id)!;
@@ -99,7 +107,7 @@ describe("draining as a plugin is turned on", () => {
     records.addPending({ plugin: "notes", house: "work", pet: "old", incarnation: "i1", archive: "work/old-20261201T000000Z" }, 1);
     records.addPending({ plugin: "notes", house: "work", pet: "older", incarnation: "i2" }, 2);
     host.discover();
-    expect(view(host, "notes").pending).toEqual([{ house: "work", pet: "old", since: 1, archive: "work/old-20261201T000000Z" }, { house: "work", pet: "older", since: 2 }]);
+    expect(view(host, "notes").pending?.map(({ id: _id, ...row }) => row)).toEqual([{ house: "work", pet: "old", since: 1, archive: "work/old-20261201T000000Z" }, { house: "work", pet: "older", since: 2 }]);
     await host.prepare({ notes: { enabled: true } });
     await host.activateAll();
     expect(view(host, "notes").state).toBe("active");
@@ -128,9 +136,10 @@ describe("draining as a plugin is turned on", () => {
     await host.reconcile({ notes: { enabled: true } });
     expect(view(host, "notes").state).toBe("failed");
     // The owner's confirmed choice is recorded on the rows; the plugin is tried again at the next reload.
-    expect(records.finishWithoutArchive("notes", "cli", 5)).toBe(1);
+    const [row] = records.pendingOf("notes");
+    expect(records.finishWithoutArchive("notes", [row!.id], "cli", 5)).toBe(1);
     host.pendingDecided("notes");
-    expect(view(host, "notes").pending).toEqual([{ house: "work", pet: "old", since: 1, archive: "work/old-20261201T000000Z", withoutArchive: { by: "cli", at: 5 } }]);
+    expect(view(host, "notes").pending).toEqual([{ id: row!.id, house: "work", pet: "old", since: 1, archive: "work/old-20261201T000000Z", withoutArchive: { by: "cli", at: 5 } }]);
     expect(await host.reconcile({ notes: { enabled: true } })).toEqual(["plugin Notes turned on"]);
     expect(view(host, "notes").state).toBe("active");
     expect(calls).toEqual(["archive work/old", "purge work/old"]);
@@ -195,31 +204,40 @@ describe("the owner's way out: finishing without the archive (API and CLI)", () 
     await start(host, (await config.load()).plugins ?? {});
     expect(view(host, "notes").state).toBe("failed");
     const log: string[] = [];
-    const routes = pluginRoutes({ host, installs: { preview: async () => { throw new Error("no"); }, confirm: () => { throw new Error("no"); }, remove: () => {} }, config, records, now: () => 99, apply: async () => host.reconcile((await config.load()).plugins), log: (line) => log.push(line) });
+    const queue: string[] = [];
+    // The reload queue: the owner's choice is recorded on it, before the reload it asks for.
+    const queued = async <T>(job: () => Promise<T>) => { queue.push("choice"); return job(); };
+    const routes = pluginRoutes({ host, installs: { preview: async () => { throw new Error("no"); }, confirm: () => { throw new Error("no"); }, remove: () => {} }, config, records, now: () => 99, queued, apply: async () => { queue.push("reload"); return host.reconcile((await config.load()).plugins); }, log: (line) => log.push(line) });
     const call = async <T>(method: string, path: string, body?: unknown, surface: "admin" | "cli" = "admin") => {
       const response = (await routes(new Request(`http://household${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }) }), surface))!;
       return { status: response.status, body: await response.json() as T };
     };
-    return { ...made, calls, paths, config, call, log };
+    return { ...made, calls, paths, config, call, log, queue };
   }
 
-  test("API: the rows listed; finishing needs the explicit choice, records it (who, when), and the reload tries the plugin again", async () => {
-    const { call, calls, records, host, log } = await failing();
+  test("API: the rows listed; finishing needs the explicit choice naming the rows shown, records it (who, when), and the reload tries the plugin again", async () => {
+    const { call, calls, records, host, log, queue } = await failing();
     const listed = await call<PluginPendingView>("GET", "/api/plugins/notes/pending");
-    expect(listed.body.pending).toEqual([{ house: "work", pet: "old", since: Date.UTC(2026, 11, 1), archive: "work/old-20261201T000000Z" }]);
-    expect(listed.body.plugin).toMatchObject({ id: "notes", state: "failed" });
-    for (const body of [undefined, {}, { withoutArchive: false }, { withoutArchive: true, more: 1 }]) {
-      expect(await call("POST", "/api/plugins/notes/pending/finish", body)).toEqual({ status: 400, body: { error: "confirm deleting their data without the archive: { withoutArchive: true }" } });
+    const [row] = listed.body.pending;
+    expect(listed.body.pending).toEqual([{ id: row!.id, house: "work", pet: "old", since: Date.UTC(2026, 11, 1), archive: "work/old-20261201T000000Z" }]);
+    expect(listed.body.plugin).toMatchObject({ id: "notes", state: "failed", pendingFailing: true });
+    for (const body of [undefined, {}, { withoutArchive: false, rows: [row!.id] }, { withoutArchive: true }, { withoutArchive: true, rows: [] }, { withoutArchive: true, rows: [row!.id], more: 1 }]) {
+      expect(await call("POST", "/api/plugins/notes/pending/finish", body)).toEqual({ status: 400, body: { error: "confirm deleting their data without the archive, naming the ones you were shown: { withoutArchive: true, rows: [ids] }" } });
     }
     expect(records.pendingOf("notes")[0]!.withoutArchive).toBeUndefined();
-    const done = await call<PluginFinishView>("POST", "/api/plugins/notes/pending/finish", { withoutArchive: true });
+    // A bot deleted after the owner looked: its row is not among those they confirmed, and stays as it is.
+    records.addPending({ plugin: "notes", house: "work", pet: "later", incarnation: "i9", archive: "work/later-20261202T000000Z" }, 2);
+    const done = await call<PluginFinishView>("POST", "/api/plugins/notes/pending/finish", { withoutArchive: true, rows: [row!.id] });
     expect(done.status).toBe(200);
-    expect(done.body).toMatchObject({ recorded: 1, pending: [], plugin: { state: "active" } });
-    expect(calls).toEqual(["archive work/old", "purge work/old"]);
-    expect(view(host, "notes").pending).toBeUndefined();
+    expect(done.body).toMatchObject({ recorded: 1 });
+    expect(queue).toEqual(["choice", "reload"]);
+    // Tried again: the one confirmed purged alone; the later one's archive still fails, so it stays, and so does the failure.
+    expect(calls).toEqual(["archive work/old", "purge work/old", "archive work/later"]);
+    expect(records.pendingOf("notes").map((each) => [each.pet, each.withoutArchive !== undefined])).toEqual([["later", false]]);
+    expect(view(host, "notes").state).toBe("failed");
     expect(log).toContain("plugin notes: the owner chose to finish 1 deleted bot's data without the archive (admin)");
-    // Nothing left: said so.
-    expect(await call("POST", "/api/plugins/notes/pending/finish", { withoutArchive: true })).toEqual({ status: 409, body: { error: "plugin Notes keeps no deleted bot's data waiting" } });
+    // Asked again for rows no longer waiting: said so, nothing recorded.
+    expect(await call("POST", "/api/plugins/notes/pending/finish", { withoutArchive: true, rows: [row!.id] })).toEqual({ status: 409, body: { error: "none of those is waiting for plugin Notes any more: `house plugin pending notes` shows what is" } });
     expect((await call("GET", "/api/plugins/ghost/pending")).status).toBe(404);
   });
 
@@ -227,16 +245,19 @@ describe("the owner's way out: finishing without the archive (API and CLI)", () 
     const { call, config, records, host } = await failing();
     await config.setPlugin("notes", { enabled: false });
     await host.reconcile((await config.load()).plugins);
-    const done = await call<PluginFinishView>("POST", "/api/plugins/notes/pending/finish", { withoutArchive: true }, "cli");
+    const [row] = records.pendingOf("notes");
+    const done = await call<PluginFinishView>("POST", "/api/plugins/notes/pending/finish", { withoutArchive: true, rows: [row!.id] }, "cli");
     expect(done.body).toMatchObject({ recorded: 1, pending: [{ pet: "old", withoutArchive: { by: "cli", at: 99 } }] });
     expect(records.pendingOf("notes")).toHaveLength(1);
   });
 
-  test("CLI: house plugin pending lists them; --finish-without-archive asks first, and does nothing unless confirmed", async () => {
+  test("CLI: house plugin pending lists them; --finish-without-archive names the bots, asks first, and records only those shown", async () => {
     const { call, paths, config, records, calls } = await failing();
     const said: string[] = [];
     const say = (line: string) => said.push(line);
+    let between: (() => void) | undefined;
     const request = async <T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> => {
+      if (method === "POST") between?.();
       const answer = await call<T>(method, path, body, "cli");
       if (answer.status !== 200) throw new Error((answer.body as { error: string }).error);
       return answer.body;
@@ -244,21 +265,24 @@ describe("the owner's way out: finishing without the archive (API and CLI)", () 
     const run = (values: Record<string, boolean>, confirm: (question: string) => Promise<boolean>) => runPlugins(paths, config, "plugin", ["pending", "notes"], values, confirm, request);
     const out = await captured(say, () => run({}, async () => { throw new Error("not asked"); }));
     expect(out).toBe(true);
+    const [row] = records.pendingOf("notes");
     expect(said).toEqual([
       "plugin Notes still keeps data of a deleted bot: finished when it is next on",
-      pendingLine({ house: "work", pet: "old", since: Date.UTC(2026, 11, 1), archive: "work/old-20261201T000000Z" }),
-      "if its archive keeps failing: `house plugin pending notes --finish-without-archive` deletes that data without it",
+      pendingLine({ id: row!.id, house: "work", pet: "old", since: Date.UTC(2026, 11, 1), archive: "work/old-20261201T000000Z" }),
+      "finishing it keeps failing: if its archive is what fails, `house plugin pending notes --finish-without-archive` deletes that data without it",
     ]);
     expect(said[1]).toBe("  work/old  since 2026-12-01 00:00 UTC: archived into work/old-20261201T000000Z, then cleared");
     const asked: string[] = [];
     await expect(run({ "finish-without-archive": true }, async (question) => { asked.push(question); return false; })).rejects.toThrow("nothing changed (add --yes to finish it without being asked)");
-    expect(asked).toEqual(["Delete this data in Notes without archiving it? What it kept of these bots is gone for good. [y/N] "]);
+    expect(asked).toEqual(["Delete what Notes kept of work/old without archiving it? It is gone for good. [y/N] "]);
     expect(records.pendingOf("notes")[0]!.withoutArchive).toBeUndefined();
     said.length = 0;
+    // A bot deleted between the list and the answer: not named, not recorded.
+    between = () => { records.addPending({ plugin: "notes", house: "work", pet: "later", incarnation: "i9", archive: "work/later-20261202T000000Z" }, 3); between = undefined; };
     await captured(say, () => run({ "finish-without-archive": true }, async () => true));
-    expect(said.at(-1)).toBe("plugin Notes: recorded; its deleted bots' data is cleared, without the archive");
-    expect(records.pendingOf("notes")).toEqual([]);
-    expect(calls).toEqual(["archive work/old", "purge work/old"]);
+    expect(said.at(-1)).toBe("plugin Notes: recorded for work/old; their data is cleared, without the archive");
+    expect(records.pendingOf("notes").map((each) => [each.pet, each.withoutArchive])).toEqual([["later", undefined]]);
+    expect(calls).toEqual(["archive work/old", "purge work/old", "archive work/later"]);
   });
 });
 
@@ -268,3 +292,114 @@ async function captured<T>(say: (line: string) => void, fn: () => Promise<T>): P
   console.log = (...args: unknown[]) => say(args.map(String).join(" "));
   try { return await fn(); } finally { console.log = log; }
 }
+
+/** A local plugin's copy in the state dir, as `house plugin add` leaves it; resolves to its folder and digest. */
+function localCopy(stateDir: string, id: string, daemon: string, household: Record<string, unknown> = {}): { folder: string; digest: string } {
+  const folder = join(pluginsDir(stateDir), id);
+  for (const [path, text] of Object.entries({ "package.json": JSON.stringify(manifest(id, household)), "daemon.ts": daemon })) {
+    mkdirSync(dirname(join(folder, path)), { recursive: true });
+    writeFileSync(join(folder, path), text);
+  }
+  return { folder, digest: digestPluginFolder(folder) };
+}
+
+/** A local plugin that clears a bot's data, saying so on a list the test reads (its code is loaded from its file). */
+const LOCAL_NOTES = "export const activate = () => ({ botData: { purge: (bot) => { globalThis.p35Purged?.push(`${bot.house}/${bot.name}`); }, holds: () => [] } });\n";
+
+describe("plugins that keep bots' data but can't run now still get their pending rows (review H4)", () => {
+  test("code missing, changed, refused by the scan, an invalid manifest, a clashing name, removed: each is asked", async () => {
+    const { host, records, stateDir } = setup([{ manifest: manifest("chatty", { grants: ["storage", "messenger"], provides: { botData: true, platforms: ["chat"] } }), load: async () => ({ describe: () => ({}) }) }]);
+    const put = (id: string, digest: string, botData: boolean | undefined) => records.put({ id, version: "1.0.0", digest, grants: ["storage"], override: false, addedAt: 1, ...(botData === undefined ? {} : { botData }) });
+    put("gone", "sha256:x", true);
+    put("changed", localCopy(stateDir, "changed", LOCAL_NOTES).digest, true);
+    writeFileSync(join(pluginsDir(stateDir), "changed", "daemon.ts"), "export const activate = () => undefined;\n");
+    put("refused", localCopy(stateDir, "refused", 'import pad from "left-pad";\nexport const activate = () => pad;\n').digest, true);
+    put("badman", localCopy(stateDir, "badman", LOCAL_NOTES, { hosts: ["example.com"] }).digest, true);
+    put("clasher", localCopy(stateDir, "clasher", LOCAL_NOTES, { grants: ["storage", "messenger"], provides: { botData: true, platforms: ["chat"] } }).digest, false);
+    put("plain", localCopy(stateDir, "plain", "export const activate = () => undefined;\n", { grants: [], provides: {} }).digest, false);
+    put("removed", "sha256:y", true);
+    records.markRemoved("removed", 2);
+    put("gone-plain", "sha256:z", false);
+    host.discover();
+    for (const id of ["gone", "changed", "refused", "badman", "clasher"]) expect([id, view(host, id).state]).toEqual([id, "failed"]);
+    expect(host.botDataKeepersOff()).toEqual(["badman", "changed", "chatty", "clasher", "gone", "refused", "removed"]);
+  });
+
+  test("a record from before what it keeps was recorded: a keeper when it has data in the database", async () => {
+    const { host, records, store } = setup([], { storage: true });
+    records.put({ id: "old-one", version: "1.0.0", digest: "sha256:x", grants: ["storage"], override: false, addedAt: 1 });
+    records.put({ id: "old-two", version: "1.0.0", digest: "sha256:x", grants: ["storage"], override: false, addedAt: 1 });
+    store.pluginStorage(() => "aside").migrate("old-one", ["CREATE TABLE p_old_one__notes (x)"]);
+    host.discover();
+    expect(host.botDataKeepersOff()).toEqual(["old-one"]);
+  });
+
+  test("while the plugin records cannot be read, which local plugins keep bots' data is unknown: the deletion waits", () => {
+    const broken: PluginRecords = { list: () => { throw new Error("the plugin records cannot be read"); }, get: () => undefined, put: () => {}, markRemoved: () => {} };
+    const { host } = setup([], { records: broken });
+    host.discover();
+    expect(() => host.botDataKeepersOff()).toThrow("a bot's deletion waits until they can be");
+  });
+
+  test("restored without its code: a deleted bot's row waits; added again, it clears that data before anything of it runs for a new bot", async () => {
+    const purged: string[] = [];
+    (globalThis as { p35Purged?: string[] }).p35Purged = purged;
+    try {
+      const { host, records, stateDir } = setup([]);
+      const copy = localCopy(stateDir, "diary", LOCAL_NOTES);
+      rmSync(copy.folder, { recursive: true, force: true });
+      records.put({ id: "diary", version: "1.0.0", digest: copy.digest, grants: ["storage"], override: false, addedAt: 1, botData: true });
+      await start(host, { diary: { enabled: true } });
+      expect(view(host, "diary").reason).toBe("code missing: run `house plugin add`");
+      expect(host.botDataKeepersOff()).toEqual(["diary"]); // so the deletion of work/x leaves it a row:
+      records.addPending({ plugin: "diary", house: "work", pet: "x", incarnation: "old" });
+      // A new work/x is made meanwhile; the plugin is added again.
+      const again = localCopy(stateDir, "diary", LOCAL_NOTES);
+      records.put({ id: "diary", version: "1.0.0", digest: again.digest, grants: ["storage"], override: false, addedAt: 2, botData: true });
+      host.installedLocal(records.get("diary")!);
+      host.retry("diary");
+      await host.reconcile({ diary: { enabled: true } });
+      expect(view(host, "diary").state).toBe("active");
+      expect(purged).toEqual(["work/x"]);
+      expect(records.pendingOf("diary")).toEqual([]);
+    } finally { delete (globalThis as { p35Purged?: string[] }).p35Purged; }
+  });
+});
+
+describe("a plugin that no longer clears bots' data, with rows waiting (review M3)", () => {
+  test("it fails saying the way out; finished without the archive, the rows are forgotten, the data left in its tables, and it runs", async () => {
+    const { host, records, lines } = setup([{ manifest: manifest("notes"), load: async () => ({ activate: () => ({ tools: { tools: () => [] } }) }) }]);
+    records.addPending({ plugin: "notes", house: "work", pet: "old", incarnation: "i1" });
+    await start(host, { notes: { enabled: true } });
+    expect(view(host, "notes").state).toBe("failed");
+    expect(view(host, "notes").reason).toContain("gives no way to clear it (botData); finishing it without the archive forgets the deletion and leaves that data in its tables");
+    records.finishWithoutArchive("notes", records.pendingOf("notes").map((row) => row.id), "cli", 1);
+    host.pendingDecided("notes");
+    await host.reconcile({ notes: { enabled: true } });
+    expect(view(host, "notes").state).toBe("active");
+    expect(records.pendingOf("notes")).toEqual([]);
+    expect(lines).toContain("info bot work/old: its pending deletion is forgotten, as you chose: the plugin gives no way to clear a bot's data, so what it kept of it stays in its tables");
+  });
+});
+
+describe("one drain at a time (review minor 3)", () => {
+  test("a drain that timed out goes on; until it ends, another is refused, so no two work on the same rows", async () => {
+    let release: (() => void) | undefined;
+    let runs = 0;
+    const drain = async () => { runs++; await new Promise<void>((resolve) => { release = resolve; }); };
+    const { host, records } = setup([notes([])], { drain });
+    records.addPending({ plugin: "notes", house: "work", pet: "old", incarnation: "i1" });
+    await start(host, { notes: { enabled: true } });
+    expect(view(host, "notes").reason).toContain("it did not finish within 0.5 s");
+    host.pendingDecided("notes");
+    host.retry("notes");
+    await host.reconcile({ notes: { enabled: true } });
+    expect(view(host, "notes").reason).toContain("an earlier attempt to finish them is still running");
+    expect(runs).toBe(1);
+    release!();
+    await Bun.sleep(10);
+    host.retry("notes");
+    await host.reconcile({ notes: { enabled: true } });
+    expect(runs).toBe(2);
+  });
+});

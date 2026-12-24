@@ -264,7 +264,10 @@ test("a plugin off for a whole deletion: its row is written with the archive, an
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
     await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "notes_add", arguments: { text: "keep this" } } });
     expect((await f.api("POST", "/api/plugins/notes/disable", {}))!.status).toBe(200);
-    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`))!.status).toBe(200);
+    const removed = (await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`))!;
+    expect(removed.status).toBe(200);
+    // The reply names the plugins whose data of it is cleared later (§6.5).
+    expect((removed.body as { later?: string[] }).later).toEqual(["Notes"]);
     const deleting = () => intentsOf(f).some((intent) => intent.pet === FIXTURE.bot);
     await waitFor(() => !deleting(), 10_000);
     expect(calls.filter((call) => !call.startsWith("add "))).toEqual([]);
@@ -314,6 +317,23 @@ test("a name whose deleted bot's data a plugin still keeps counts as left behind
     const removed = (await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/ghost?files=delete`))!;
     expect([removed.status, (removed.body as { outcomes: { pet: string; files?: string }[] }).outcomes]).toEqual([200, [expect.objectContaining({ pet: "ghost", files: "deleted" })]]);
     expect(records.plugins.pendingOf("notes")).toEqual([]); // the plugin on cleared it as the deletion ended
+  } finally {
+    await daemon.stop();
+    records.close();
+  }
+}, 60_000);
+
+test("a workspace taken out of the config by hand: a name only a plugin's pending row still holds goes into its deletion plan", async () => {
+  const f = await householdFixture();
+  f.agents.set(FAKE_HARNESS, harness());
+  f.runtime.output = () => "READY";
+  const records = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  const daemon = await f.start({ plugins: { bundled: [notesPlugin([])], records: records.plugins } });
+  try {
+    expect((await f.api("DELETE", "/api/houses/gone?files=delete"))!.status).toBe(404);
+    records.plugins.addPending({ plugin: "notes", house: "gone", pet: "ghost", incarnation: "old" });
+    const removed = (await f.api("DELETE", "/api/houses/gone?files=delete"))!;
+    expect([removed.status, (removed.body as { outcomes?: { pet: string }[] }).outcomes?.map((each) => each.pet)]).toEqual([200, ["ghost"]]);
   } finally {
     await daemon.stop();
     records.close();

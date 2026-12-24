@@ -732,6 +732,8 @@ test("what each removal says, resource by resource: never both gone unless both 
   ]);
   expect(removalLines("bot 'a' removed", "work", { outcomes: [{ pet: "a", vm: "deleted", disk: "kept" }] })).toEqual(["bot 'a' removed", "work/a: its VM was deleted, its Docker disk kept"]);
   expect(removalLines("bot 'a' removed", "work", { queued: true })).toEqual(["waiting for the reload under way: the removal runs right after it (`house kept` and `house logs` say how it went)"]);
+  // The plugins that are off and keep bots' data: named, what they keep finished when each is next on (§6.5).
+  expect(removalLines("bot 'a' removed", "work", { outcomes: [{ pet: "a", vm: "deleted", disk: "deleted", files: "deleted" }], later: ["Notes"] })).toEqual(["bot 'a' removed", "work/a: its VM was deleted, its Docker disk deleted; its home folder deleted, and its memory, scheduled tasks and queued messages cleared", "plugin Notes is off: what it keeps of the deleted bot is archived and cleared when it is next on (`house plugin pending <id>`)"]);
 });
 
 test("the API says what became of the VM and of the disk: both deleted for a new VM's scoped disk", async () => {

@@ -8,6 +8,7 @@ import { inspectMigrations } from "../../src/app/migrations";
 import { HouseholdError } from "../../src/core/errors";
 import { controlFree, CORE_OWNER, MigrationRegistry, sqlTokens, type OwnerMigration, type StepDatabase, type StepStatement } from "../../src/infra/migration-registry";
 import { CORE_MIGRATIONS, coreMigrations, SCHEMA_HISTORY } from "../../src/infra/sqlite-schema";
+import { PLUGIN_HOST_MIGRATIONS } from "../../src/infra/plugin-store";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
 import { v22Database } from "./v22-database";
@@ -176,7 +177,7 @@ test("a database v0.15 left (user_version 24, with data) upgrades: nothing chang
   const { owner_versions: versions, agents, approvals, approval_keys: keys, plugins, plugin_pending: pending, ...rest } = contents(upgraded);
   expect(rest).toEqual(data);
   expect([agents, approvals, keys, plugins, pending]).toEqual([[], [], [], [], []]);
-  expect(versions).toEqual([JSON.stringify({ owner: "core", version: CORE_MIGRATIONS.length }), JSON.stringify({ owner: "plugin-host", version: 1 })]);
+  expect(versions).toEqual([JSON.stringify({ owner: "core", version: CORE_MIGRATIONS.length }), JSON.stringify({ owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length })]);
   upgraded.close();
 });
 
@@ -196,7 +197,7 @@ test("a fresh database's schema is v0.15's plus owner_versions and core's own st
     ["index", "approvals_agent"], ["index", "approvals_key"], ["index", "approvals_lock"], ["index", "approvals_open"],
     ["index", "sqlite_autoindex_approval_keys_1"], ["index", "sqlite_autoindex_approvals_1"], ["table", "approval_keys"], ["table", "approvals"],
   ]);
-  expect(ownerVersions(fresh)).toEqual([{ owner: "core", version: CORE_MIGRATIONS.length }, { owner: "plugin-host", version: 1 }]);
+  expect(ownerVersions(fresh)).toEqual([{ owner: "core", version: CORE_MIGRATIONS.length }, { owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length }]);
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "plugins" || row.tbl_name === "plugin_pending").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_plugins_1"], ["table", "plugin_pending"], ["table", "plugins"]]);
   // The bridge: core starts at 0 where the history ends; its first step (B15) made the agents' records, its second (F4)
   // dropped the cron trigger, its third (P2.2) made the stored approvals, its fourth (P2.5) their end's reason, its
@@ -280,7 +281,7 @@ test("an owner the code no longer knows (a plugin taken out) keeps its version a
   expect(store.dataProblems).toEqual([]);
   store.close();
   const db = new Database(path);
-  expect(ownerVersions(db)).toEqual([{ owner: "core", version: CORE_MIGRATIONS.length }, { owner: "notes", version: 1 }, { owner: "plugin-host", version: 1 }]);
+  expect(ownerVersions(db)).toEqual([{ owner: "core", version: CORE_MIGRATIONS.length }, { owner: "notes", version: 1 }, { owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length }]);
   expect(tables(db)).toContain("p_notes");
   db.close();
 });
@@ -588,7 +589,7 @@ test("house migrate lists an owner's steps still to run, backs up for them, and 
   // Today's: core's own steps (B15's agents' records).
   expect(inspectMigrations(paths, tempDir()).pending.filter((each) => each.store === "database")).toEqual([
     { id: CORE_MIGRATIONS.length, store: "database", name: `database tables of Household 0 → ${CORE_MIGRATIONS.length}` },
-    { id: 1, store: "database", name: "database tables of plugin-host 0 → 1" },
+    { id: PLUGIN_HOST_MIGRATIONS.length, store: "database", name: `database tables of plugin-host 0 → ${PLUGIN_HOST_MIGRATIONS.length}` },
   ]);
 
   const core = new Database(paths.database);

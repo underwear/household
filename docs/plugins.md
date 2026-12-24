@@ -89,8 +89,10 @@ A plugin may keep data of each bot (notes it took, for example). When you delete
 archives what it kept of it, next to the bot's other files when you keep them, and then clears it, so a new bot of the
 same name starts empty.
 
-A plugin that is off can't do that then. Household notes that it still keeps data of the deleted bot (a pending
-deletion), and the plugin archives and clears it the next time it is turned on, before it does anything else. A plugin
+A plugin that is off can't do that then, nor can one that can't run now (its code missing after a restore on another
+computer, changed, or removed). Household notes that it still keeps data of the deleted bot (a pending deletion), and
+says so when you delete the bot; the plugin archives and clears that data the next time it is turned on (or added
+again), before it does anything else, so a new bot of the same name never finds it. A plugin
 that keeps failing to clear a deleted bot's data while it is on tries again at each reload; meanwhile no new bot can
 take that name. If the archive the data belongs in was moved or deleted in the meantime, Household makes a new one for
 it.
@@ -98,8 +100,12 @@ it.
 `house plugin pending <id>`, and the plugin's entry under **Settings → Plugins**, list what is pending. When the
 archive itself keeps failing (no space left, a folder Household can't write), a plugin that can't finish a deleted
 bot's data stays off with why. You can then choose to delete that data without archiving it: `house plugin pending
-<id> --finish-without-archive`, or **Delete without archive** in the admin, both after you confirm. Household records
-your choice, and the plugin clears that data, unarchived, when it next starts. Nothing of it can be brought back.
+<id> --finish-without-archive`, or **Delete without archive** in the admin, both naming the bots and asking you to
+confirm. Household records your choice for those bots only (a bot deleted after you looked is not among them), and the
+plugin clears that data, unarchived, when it next starts. Nothing of it can be brought back.
+
+A new version of a plugin may no longer clear bots' data at all. Then finishing without the archive makes Household
+forget those pending deletions: what the plugin kept of those bots stays in its tables.
 
 ## When a plugin goes wrong
 
