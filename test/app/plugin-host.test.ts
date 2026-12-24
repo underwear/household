@@ -653,6 +653,31 @@ describe("the crash-loop breaker (M1)", () => {
     expect(after.stopped("notes")).toBeUndefined();
   });
 
+  test("as docs/plugins.md says: a plugin failed for an error nothing handled stays turned on and is tried again at the next start; a timer's throw is logged, and three in ten minutes make it not work fully", async () => {
+    const docs = readFileSync(join(import.meta.dir, "..", "..", "docs", "plugins.md"), "utf8").replace(/\s+/g, " ");
+    expect(docs).toContain("It stays turned on in household.yaml, so the next start tries it again");
+    expect(docs).toContain("has the error logged, with a ref, and goes on running. After three such errors within ten minutes it is shown as not working fully");
+    const stateDir = tempDir();
+    const first = setup({ stateDir, bundled: [bundled("ticker", { activate: () => undefined })] });
+    await start(first.host, on("ticker"));
+    await first.host.strayError("ticker", "abcd1234");
+    expect(view(first.host, "ticker")).toMatchObject({ state: "failed", enabled: true });
+    first.marker.settle();
+    // The next start, household.yaml as it was: tried again, and running.
+    const next = setup({ stateDir, bundled: [bundled("ticker", { activate: () => undefined })] });
+    await start(next.host, on("ticker"));
+    expect(view(next.host, "ticker").state).toBe("active");
+    // A timer's throw: logged, still on; three within ten minutes: not working fully.
+    let ctx!: PluginContext;
+    const timed = setup({ bundled: [bundled("tock", { activate: (given: PluginContext) => { ctx = given; } })] });
+    await start(timed.host, on("tock"));
+    ctx.timers.timeout(() => { throw new Error("tick failed"); }, 1);
+    await waitFor(() => timed.lines.some((line) => line.includes("a timer failed")));
+    expect(view(timed.host, "tock").state).toBe("active");
+    for (let i = 0; i < 2; i++) ctx.timers.timeout(() => { throw new Error("tick failed"); }, 1);
+    await waitFor(() => view(timed.host, "tock").state === "degraded");
+  });
+
   test("an error a plugin's code threw after the start fails that plugin alone", async () => {
     const { host } = setup({ bundled: [bundled("ticker", { activate: () => undefined }), bundled("calm", { activate: () => undefined })] });
     await start(host, on("ticker", "calm"));
