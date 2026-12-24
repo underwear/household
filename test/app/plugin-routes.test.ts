@@ -10,7 +10,7 @@ import { knownChannelKinds } from "../../src/app/kinds";
 import { ConfigStore } from "../../src/infra/config-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { resolvePaths } from "../../src/infra/paths";
-import { runPlugins } from "../../src/cli/plugins";
+import { addPluginChannel, runPlugins } from "../../src/cli/plugins";
 import { tempDir } from "../helpers";
 import { HouseholdError } from "../../src/core/errors";
 
@@ -110,4 +110,22 @@ test("an error answered to the owner names no path", async () => {
   });
   const response = (await routes(new Request("http://household/api/plugins", { method: "POST", body: JSON.stringify({ folder: "/x" }) }), "cli"))!;
   expect(await response.json()).toEqual({ error: "could not read daemon.ts" });
+});
+
+test("house channel add for a plugin's kind: its secret fields never on the command line, asked for instead; the rest as --setting", async () => {
+  const calls: { method: string; path: string; body?: unknown }[] = [];
+  const asked: string[][] = [];
+  const deps = {
+    api: async <T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> => {
+      calls.push({ method, path, ...(body === undefined ? {} : { body }) });
+      return (method === "GET" ? { channelKinds: [{ kind: "chat-room", chat: { key: "chat", label: "Room" }, fields: [{ key: "token", label: "Room token", secret: true }, { key: "label", label: "Label" }] }] } : {}) as T;
+    },
+    secrets: async (fields: { key: string; label: string }[]) => { asked.push(fields.map((field) => field.key)); return { token: "room-1" }; },
+  };
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  await expect(addPluginChannel(paths, "work", { kind: "chat-room", chat: "lobby", setting: ["token=room-1"] }, deps)).rejects.toThrow("Room token is a secret: it never goes on the command line");
+  expect(calls.filter((call) => call.method === "POST")).toEqual([]);
+  expect(await addPluginChannel(paths, "work", { kind: "chat-room", chat: "lobby", setting: ["label=Lobby"], pets: ["sibling"] }, deps)).toBe("workspace 'work' is in chat lobby (bots: sibling)");
+  expect(asked).toEqual([["token"]]);
+  expect(calls.at(-1)).toEqual({ method: "POST", path: "/api/houses/work/channels", body: { label: "Lobby", token: "room-1", kind: "chat-room", chat: "lobby", pets: ["sibling"] } });
 });

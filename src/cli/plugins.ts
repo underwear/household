@@ -8,6 +8,7 @@ import type { Paths } from "../infra/paths";
 import { api } from "./commands";
 import { inline, say, sayJson, write } from "./print";
 import { noSuchForm, UsageError } from "./usage";
+import { hiddenLine } from "./terminal";
 
 /*
  * `house plugin …` (p3-design.md §8): through the daemon's own routes (`/api/plugins…`, over the control socket). Adding
@@ -57,6 +58,49 @@ function settingsOf(pairs: string[]): Record<string, string> {
     settings[pair.slice(0, at)] = pair.slice(at + 1);
   }
   return settings;
+}
+
+/** What `house channel add` gives for a channel of a plugin's kind. */
+export interface PluginChannelValues { kind: string; chat: string; pets?: string[]; default?: string; name?: string; note?: string; setting?: string[] }
+
+/** The kind's secret fields' values, in the order asked: hidden at a terminal, else one per line from stdin. */
+async function secretsAsked(fields: { key: string; label: string }[]): Promise<Record<string, string>> {
+  if (fields.length === 0) return {};
+  if (process.stdin.isTTY) {
+    const out: Record<string, string> = {};
+    for (const field of fields) out[field.key] = await hiddenLine(`${field.label} (hidden): `);
+    return out;
+  }
+  const lines = (await Bun.stdin.text()).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length < fields.length) throw new UsageError(`pipe in ${fields.map((field) => field.label).join(", then ")}, one per line`);
+  return Object.fromEntries(fields.map((field, index) => [field.key, lines[index]!]));
+}
+
+/**
+ * `house channel add` for a kind a plugin brings: only the running Household knows it, so the channel goes through its
+ * API (its plugin's checks run there; a plugin that is off or failed is said so). Its fields come as
+ * `--setting <field>=<value>`, but never a secret one (the shell's history and the process list keep a command line):
+ * those are asked for hidden, or piped in one per line, as a core kind's token is. Resolves to what is said.
+ */
+export async function addPluginChannel(paths: Paths, house: string, values: PluginChannelValues, deps: { api: <T>(method: "GET" | "POST", path: string, body?: unknown) => Promise<T>; secrets: (fields: { key: string; label: string }[]) => Promise<Record<string, string>> } = { api: (method, path, body) => api(paths, method, path, body), secrets: secretsAsked }): Promise<string> {
+  const me = await deps.api<{ channelKinds: { kind: string; chat: { key: string; label: string; secret?: true }; fields: { key: string; label: string; secret?: true }[] }[] }>("GET", "/api/me");
+  const spec = me.channelKinds.find((each) => each.kind === values.kind);
+  const secret = [...(spec?.fields ?? []), ...(spec?.chat.secret ? [spec.chat] : [])].filter((field) => field.secret);
+  const fields: Record<string, string> = {};
+  for (const pair of values.setting ?? []) {
+    const at = pair.indexOf("=");
+    if (at <= 0) throw new UsageError("a channel field is --setting <field>=<value>");
+    const key = pair.slice(0, at);
+    const field = secret.find((each) => each.key === key);
+    if (field) throw new UsageError(`${inline(field.label)} is a secret: it never goes on the command line, where the shell's history and the process list keep it: leave it out, and paste it when asked (hidden) or pipe it in`);
+    fields[key] = pair.slice(at + 1);
+  }
+  const given = await deps.secrets(secret.map(({ key, label }) => ({ key, label })));
+  await deps.api("POST", `/api/houses/${encodeURIComponent(house)}/channels`, {
+    ...fields, ...given, kind: values.kind, chat: values.chat.trim(), ...(values.pets ? { pets: values.pets } : {}), ...(values.default ? { default: values.default } : {}),
+    ...(values.name ? { name: values.name } : {}), ...(values.note?.trim() ? { note: values.note.trim() } : {}),
+  });
+  return `workspace '${house}' is in chat ${values.chat} (bots: ${values.pets?.join(", ") || "none yet"})`;
 }
 
 /** Runs one of these commands; false when `command` is none of them. */

@@ -102,6 +102,8 @@ test("a plugin's kind parses through the getter, opens through openChannels, and
   await chat.setHouses(household.houses);
   await waitFor(() => opened.get(`work/${channelKey(room!)}`)?.given !== undefined);
   const channel = opened.get(`work/${channelKey(room!)}`)!;
+  // A reload with the plugin on keeps its channel as it is (its messenger the same object: what it opened stays its own).
+  await chat.setHouses((await config.load()).houses);
   await channel.say(text("hello", { from: { ref: "chat.user.boss" as SenderRef, name: "Boss" } }));
   await waitFor(() => sent.length === 1);
   const via = store.channelId("work", channelKey(room!));
@@ -119,4 +121,17 @@ test("a plugin's kind parses through the getter, opens through openChannels, and
   await channel.given!(text("after it is off", { from: { ref: "chat.user.boss" as SenderRef, name: "Boss" } }) as never);
   expect(sent.length).toBe(before);
   expect(chat.conversation("work", "sibling")!.trust("chat.user.boss" as SenderRef, via)).toBe("guest");
+
+  // On again: the same channel object the plugin kept is opened anew, under its new activation; messages flow, and
+  // its platform's owner is trusted again.
+  await host.reconcile({ rooms: { enabled: true } });
+  const again = await config.load();
+  expect(again.houses[0]!.channels[0]!.unavailable).toBeUndefined();
+  const onBefore = channel.given;
+  await chat.setHouses(again.houses);
+  await waitFor(() => channel.given !== onBefore);
+  await channel.say(text("back again", { from: { ref: "chat.user.boss" as SenderRef, name: "Boss" } }));
+  await waitFor(() => sent.length === before + 1);
+  expect(sent.at(-1)!.text).toContain("back again");
+  expect(chat.conversation("work", "sibling")!.trust("chat.user.boss" as SenderRef, via)).toBe("owner");
 });

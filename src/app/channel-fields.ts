@@ -177,12 +177,21 @@ export function fieldRefusal(spec: Pick<ChannelKindSpec, "chat" | "fields"> | un
   return new HouseholdError([...new Set(said)].join("\n"));
 }
 
-/** How the channel's fields that have a check are shown (its bot's @username), by key, from memory; null for a value that is not such. */
-export function fieldsShown(checks: ChannelChecks, channel: ChannelConfig): Record<string, string | null> {
+/**
+ * How the channel's fields that have a check are shown (its bot's @username), by key, from memory; null for a value that
+ * is not such. A check that throws shows null (a plugin's: the host has made it degraded already): one field never takes
+ * the workspace's view down. A plugin kind's secret field shows nothing of its check (`kinds`: what it is, core's or a
+ * plugin's): what the plugin would say of it could repeat the secret; core's say their bot's name.
+ */
+export function fieldsShown(checks: ChannelChecks, channel: ChannelConfig, kinds: ChannelKinds = knownChannelKinds()): Record<string, string | null> {
+  const core = knownChannelKinds().has(channel.kind);
+  const spec = kinds.get(channel.kind);
   return Object.fromEntries(
     [...(checks.get(channel.kind) ?? new Map<string, FieldCheck>())].map(([key, check]) => {
       const value = channelField(channel, key);
-      return [key, typeof value === "string" ? check.describe(value) : null];
+      const secret = (spec?.fields ?? []).some((field) => field.key === key && field.secret) || spec?.chat.key === key && spec.chat.secret === true;
+      if (typeof value !== "string" || (secret && !core)) return [key, null];
+      try { return [key, check.describe(value)]; } catch { return [key, null]; }
     }),
   );
 }

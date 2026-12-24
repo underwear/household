@@ -637,3 +637,46 @@ describe("review fixes", () => {
     }
   });
 });
+
+describe("re-review fixes", () => {
+  const channelOf = () => ({ inbox: "inbox", isSender: () => false, start: () => {}, stop: async () => {}, post: async () => [], notice: async () => [], setChoices: async () => {}, resolve: async () => {}, delivered: async () => {}, react: async () => {} });
+  const wanted = (house: string, key: string) => ({ id: `${house}/${key}`, house: { name: house }, key, config: { kind: "chat-room" } }) as unknown as WantedChannel;
+
+  test("the tools a plugin's channel offers run as its code, and are refused once it is off", async () => {
+    const own = { ...channelOf(), tools: () => [{ name: "pin", description: "Pin", inputSchema: { type: "object", properties: {}, additionalProperties: false }, call: async (_c: unknown, args: Record<string, unknown>) => { if (args.boom) throw new Error("tool exploded at /Users/x"); return { text: "pinned" }; } }] };
+    const { host } = setup({ bundled: [bundled("chatty", { activate: () => ({ messenger: { reconcile: () => new Map([["work/x", { channel: own }]]) } }) }, { grants: ["messenger"] })] });
+    await start(host, on("chatty"));
+    const opened = (host.messengers()[0]!.reconcile([wanted("work", "x")], new Set()).get("work/x") as unknown as { channel: { tools(): { call(c: unknown, a: Record<string, unknown>): Promise<{ text: string }> }[] } }).channel;
+    const [tool] = opened.tools();
+    expect(await tool!.call({}, {})).toEqual({ text: "pinned" });
+    await expect(tool!.call({}, { boom: true })).rejects.toThrow(/^plugin Chatty: its channel's tool pin failed \(ref [0-9a-f]{8}\)$/);
+    await host.reconcile({});
+    expect(() => tool!.call({}, {})).toThrow("plugin Chatty is turned off");
+  });
+
+  test("the plugin's own channel object stays its first workspace's, across its activations", async () => {
+    const shared = channelOf();
+    let gives = "work/x";
+    const { host } = setup({ bundled: [bundled("chatty", { activate: () => ({ messenger: { reconcile: () => new Map([[gives, { channel: shared }]]) } }) }, { grants: ["messenger"] })] });
+    await start(host, on("chatty"));
+    const messenger = host.messengers()[0]!;
+    expect(messenger.reconcile([wanted("work", "x")], new Set()).get("work/x")!.channel).toBeDefined();
+    await host.reconcile({});
+    await host.reconcile(on("chatty"));
+    expect(host.messengers()[0]).toBe(messenger); // one object for the plugin, across activations
+    gives = "home/y";
+    expect(messenger.reconcile([wanted("home", "y")], new Set()).get("home/y")).toEqual({ problem: "plugin Chatty: it gave a channel it opened for another workspace" });
+  });
+
+  test("parsed(): plugins waiting for their turn to activate leave the parse phase (their pid gone, their deaths kept)", async () => {
+    const { host, stateDir } = setup({ bundled: [bundled("alpha", { describe: () => ({}), activate: () => undefined })] });
+    host.discover();
+    await host.prepare(on("alpha"));
+    const read = () => JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins.alpha;
+    expect(read()).toMatchObject({ phase: "parse", pid: process.pid });
+    host.parsed();
+    expect(read().pid).toBeUndefined();
+    await host.activateAll();
+    expect(read()).toBeUndefined();
+  });
+});

@@ -3103,6 +3103,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     started: () => started,
     attribute: (error) => pluginOfStack(error instanceof Error ? error.stack : undefined, { stateDir: paths.stateDir, known: (id) => running?.plugins.knows(id) ?? (bundledIds.has(id) || existsSync(join(pluginsDir(paths.stateDir), id))) }),
     died: (id) => marker.died(id),
+    startFailed: () => marker.startFailed(),
     failPlugin: (id, ref) => running?.plugins.strayError(id, ref),
     exiting: (attributed) => marker.exited(attributed, running?.plugins.activeLocal() ?? []),
   });

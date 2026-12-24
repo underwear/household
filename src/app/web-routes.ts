@@ -361,9 +361,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   // Its own fields' schema is the server's: a form renders the fields as they are.
   /** The store's channel ids (`ConfigStore.channelRef`): what `checkFields` names the other channels a token goes to by. */
   const ref = (household: Household, house: string, index: number) => config.channelRef(household, house, index);
-  const channelKinds = [...deps.channelKinds.values()].map(({ schema: _, ...view }): ChannelKindView => view);
+  // The kinds and platforms as known at each request (a plugin's come and go with it).
+  const channelKinds = () => [...deps.channelKinds.values()].map(({ schema: _, ...view }): ChannelKindView => view);
   // What a form needs of a platform (its checks are the server's: an id's, and which bot a token names).
-  const platforms = [...deps.platforms.values()].map(({ valid: _, botOf: _bot, ...view }) => view);
+  const platforms = () => [...deps.platforms.values()].map(({ valid: _, botOf: _bot, ...view }) => view);
 
   /**
    * A channel's own fields as a request gives them, checked against its kind: only the kind's fields; when it is
@@ -425,7 +426,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
             const described = issued || deps.generatedTokens?.generated(scope, value) ? describeCredential(value, "token") : { last4: null, length: null, fingerprint: null };
             return [[key, { ...described, ...(deps.credentialTimes?.of(scope) ?? { createdAt: null, updatedAt: null }) }]];
           })),
-          shown: read ? fieldsShown(deps.checks, channel) : {},
+          shown: read ? fieldsShown(deps.checks, channel, deps.channelKinds) : {},
           chat: read ? channel.chat : refused?.readable?.chat ?? "",
           pets: channel.pets.filter(name => { const pet = house.pets.find(pet => pet.name === name); return !pet || profileOf(pet).listedInChannel; }),
           default: defaultPet(channel) ?? null,
@@ -909,7 +910,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { files } = await petSkills(house!, pet!); const b = await bodyOf(request, z.strictObject({path:z.string(), revision:z.string()}));
       return json(await files.delete(b.path, b.revision));
     }],
-    ["GET", /^\/api\/me$/, async () => json({ version: deps.version, state: deps.state(), agents, channelKinds, platforms, providers: PROVIDERS, noteMax: NOTE_MAX, host } satisfies MeView)],
+    ["GET", /^\/api\/me$/, async () => json({ version: deps.version, state: deps.state(), agents, channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, noteMax: NOTE_MAX, host } satisfies MeView)],
     ["GET", /^\/api\/agents\/([^/]+)\/models$/, async ({ request, params: [agent] }) => {
       const key = new URL(request.url).searchParams.get("key");
       if (!key) throw new HouseholdError("choose a key before loading native models");

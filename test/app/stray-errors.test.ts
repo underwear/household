@@ -215,13 +215,14 @@ test("status and doctor say the count in words", () => {
 
 test("while Household starts: every error is logged, redacted, and ends it with 1; a plugin's is first recorded as its death", () => {
   const died: string[] = [];
-  const { events, lines, exits } = guarded({ started: () => false, attribute: (error) => ((error as Error).message.includes("notes") ? "notes" : undefined), died: (id) => died.push(id) });
+  const { events, lines, exits } = guarded({ started: () => false, attribute: (error) => ((error as Error).message.includes("notes") ? "notes" : undefined), died: (id) => died.push(id), startFailed: () => died.push("(core's)") });
   events.emit("uncaughtException", new Error(`notes broke with ${SECRET}`));
   expect(died).toEqual(["notes"]);
   expect(lines[0]).toMatch(/^an unexpected error while Household starts from plugin notes's code \(ref [0-9a-f]+, an exception nothing caught\): Error: notes broke with \[redacted\] \(at .+\); Household stops$/);
   events.emit("unhandledRejection", new Error("core broke"));
   expect(lines[1]).toMatch(/^an unexpected error while Household starts \(ref [0-9a-f]+, a promise's rejection nothing handled\): Error: core broke/);
-  expect([exits, died]).toEqual([[1, 1], ["notes"]]);
+  // Core's own error: no plugin in its start is blamed (the marker's pids cleared).
+  expect([exits, died]).toEqual([[1, 1], ["notes", "(core's)"]]);
 });
 
 test("once started: a plugin's error is one line, redacted, that plugin failed with its ref; it counts toward no crash loop", async () => {

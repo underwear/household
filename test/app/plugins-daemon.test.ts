@@ -111,16 +111,20 @@ function rooms(): BundledPlugin {
         messenger: {
           platforms: [{ platform: "chat", label: "Chat", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Chat user id" }, valid: (id: string) => /^[a-z]+$/.test(id) }],
           kinds: [{
-            spec: { kind: "chat-room", platform: "chat", audience: "group", label: "Chat room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [{ key: "token", label: "Room token", secret: true }] },
-            schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }),
-            checks: { token: {
+            spec: { kind: "chat-room", platform: "chat", audience: "group", label: "Chat room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [{ key: "token", label: "Room token", secret: true }, { key: "label", label: "Label" }] },
+            schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string(), label: lib.z.string().optional() }),
+            checks: { label: {
+              accept: async (value: string) => ({ value, identity: value, shown: value }),
+              identityOf: () => undefined,
+              describe: (value: string) => { if (value === "boom") throw new Error("describe exploded"); return `label ${value}`; },
+            }, token: {
               accept: async (value: string) => {
                 if (value === "boom") throw new Error("the check exploded at /Users/someone/rooms/check.ts");
                 if (!value.startsWith("room-")) throw lib.userError("a room token starts with room-");
                 return { value, identity: value, shown: "a room token" };
               },
               identityOf: (value: string) => (value.startsWith("room-") ? value : undefined),
-              describe: () => null,
+              describe: (value: string) => `the token is ${value}`, // what a careless plugin might show
             } },
           }],
         },
@@ -136,7 +140,7 @@ test("a plugin kind's field checks run as its code when a channel is saved; its 
   const config = new ConfigStore(paths.configFile, registry.kinds, configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }, registry.platforms));
   await config.createHouse("work");
   const daemon = await startDaemon({ ...deps, config, channels: registry });
-  const post = (body: Record<string, unknown>) => callControl<{ status: number; body: { error?: string } }>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/channels", body });
+  const post = (body: Record<string, unknown>) => callControl<{ status: number; body: { error?: string } }>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/channels", body: { label: "plain", ...body } });
   try {
     expect((await post({ kind: "chat-room", chat: "lobby", token: "nope", pets: [] }))!).toEqual({ status: 400, body: { error: "a room token starts with room-" } });
     const exploded = (await post({ kind: "chat-room", chat: "lobby", token: "boom", pets: [] }))!;
@@ -144,6 +148,13 @@ test("a plugin kind's field checks run as its code when a channel is saved; its 
     expect(exploded.body.error).toMatch(/^plugin Rooms: describe\.messenger\.kinds\[0\]\.checks\.token\.accept failed \(ref [0-9a-f]{8}\)$/);
     expect((await post({ kind: "chat-room", chat: "lobby", token: "room-1", pets: [] }))!.status).toBe(201);
     expect((await config.load()).houses[0]!.channels.find((channel) => channel.kind === "chat-room")).toMatchObject({ chat: "lobby", token: "room-1" });
+    // The admin's view of the workspace: its secret field shows nothing of the plugin's words; a check that throws
+    // shows null, and the view still answers.
+    expect((await post({ kind: "chat-room", chat: "den", token: "room-3", label: "boom", pets: [] }))!.status).toBe(201);
+    const houses = (await callControl<{ status: number; body: { channels: { chat: string; shown: Record<string, string | null> }[] }[] }>(paths.socket, "/api", { method: "GET", path: "/api/houses" }))!;
+    expect(houses.status).toBe(200);
+    const shown = Object.fromEntries(houses.body[0]!.channels.filter((channel) => channel.chat === "lobby" || channel.chat === "den").map((channel) => [channel.chat, channel.shown]));
+    expect(shown).toEqual({ lobby: { label: "label plain", token: null }, den: { label: null, token: null } });
     // An owner on its platform, while it is on: taken as any owner is.
     await config.addOwner("work", "chat", "boss");
 

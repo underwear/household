@@ -46,7 +46,7 @@ import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
 import { CONNECTOR_USAGE, runConnectors } from "./connectors";
 import { APPROVALS_USAGE, runApprovals } from "./approvals";
-import { PLUGIN_USAGE, runPlugins } from "./plugins";
+import { addPluginChannel, PLUGIN_USAGE, runPlugins } from "./plugins";
 import { INBOX_USAGE, runInboxes } from "./inboxes";
 import { formatHosts } from "../core/secrets";
 import { credentialWords } from "../core/credentials";
@@ -518,9 +518,7 @@ async function main(argv: string[]): Promise<void> {
     // A kind a plugin brings is known only to the running Household: added through its API, its plugin's checks run
     // there (and a plugin that is off or failed is said so). Its fields are given with --setting <field>=<value>.
     if (!knownChannelKinds().has(kind)) {
-      const fields = Object.fromEntries((values.setting ?? []).map((pair) => { const at = pair.indexOf("="); if (at <= 0) throw new UsageError("a channel field is --setting <field>=<value>"); return [pair.slice(0, at), pair.slice(at + 1)]; }));
-      await api(paths, "POST", `/api/houses/${encodeURIComponent(args[1]!)}/channels`, { ...fields, kind, chat: chat.trim(), ...(pets ? { pets } : {}), ...(first ? { default: first } : {}), ...(name ? { name } : {}), ...(values.note?.trim() ? { note: values.note.trim() } : {}) });
-      say(`workspace '${args[1]}' is in chat ${chat} (bots: ${pets?.join(", ") || "none yet"})`);
+      say(await addPluginChannel(paths, args[1]!, { kind, chat, ...(pets ? { pets } : {}), ...(first ? { default: first } : {}), ...(name ? { name } : {}), ...(values.note ? { note: values.note } : {}), ...(values.setting ? { setting: values.setting } : {}) }));
       return;
     }
     // The shell's history and the process list keep a command line: a bot token is pasted (hidden) or piped in.

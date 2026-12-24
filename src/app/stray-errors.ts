@@ -47,6 +47,8 @@ export interface StrayErrorOptions {
   attribute?(error: unknown): string | undefined;
   /** Before the start finished: that plugin's death, recorded before the exit (the crash-loop breaker). */
   died?(id: string): void;
+  /** Before the start finished, for an error no plugin's frame names: core's own, so no plugin in its start is blamed. */
+  startFailed?(): void;
   /**
    * After it: the plugin's error is its own. It is failed and turned off (its reason the ref of the line logged, or of
    * none when the minute's lines were used up); Household runs on, and the error counts toward no crash loop.
@@ -157,7 +159,7 @@ export function guardStrayErrors(options: StrayErrorOptions): StrayErrors {
   const whileStarting = (kind: Kind, error: unknown): boolean => {
     if (!options.started || options.started()) return false;
     const plugin = pluginOf(error);
-    try { if (plugin !== undefined) options.died?.(plugin); } catch { /* the marker cannot be written: the exit still happens */ }
+    try { if (plugin !== undefined) options.died?.(plugin); else options.startFailed?.(); } catch { /* the marker cannot be written: the exit still happens */ }
     write(`an unexpected error while Household starts${plugin === undefined ? "" : ` from plugin ${plugin}'s code`} (ref ${errorRef()}, ${KINDS[kind].one}): ${details(error, redact)}; Household stops`);
     options.exit(1);
     return true;

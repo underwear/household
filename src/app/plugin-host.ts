@@ -116,13 +116,15 @@ interface Entry {
   activation?: Activation;
   settings: Record<string, unknown>;
   timerFailures: number[];
+  /** Its messenger as core holds it (`messengerOf`): one object for the plugin, across its activations. */
+  messenger?: MessengerContribution;
 }
 
 interface Activation {
   gen: Generation;
   contributions: Contributions;
-  /** Its messenger as core holds it (`messengerOf`): one object for the activation. */
-  messenger?: MessengerContribution;
+  /** The wrapper of each channel object its messenger gave (`guardedChannel`): one per object for the activation. */
+  wrappers: WeakMap<object, object>;
   servers: Set<PluginServer>;
   listeners: ((settings: Record<string, unknown>) => void)[];
 }
@@ -301,8 +303,10 @@ export class PluginHost {
    * failed halfway counts): never forgotten, a removal included, as Bun keeps a module by its path for the whole run.
    */
   private readonly attempted = new Map<string, string>();
-  /** The wrapper core holds of each such instance (`guardedChannel`): one per instance, for its identity. */
-  private readonly channelWrappers = new WeakMap<object, object>();
+  /** Whose each channel object a plugin's messenger gave is, for good: its plugin and its workspace. */
+  private readonly channelOwners = new WeakMap<object, { plugin: string; house: string }>();
+  /** The newest wrapper of each such object (`guardedChannel`): an older activation's no longer stops it. */
+  private readonly latestWrapper = new WeakMap<object, object>();
   private generations = 0;
   private readonly lib = pluginLib();
   private recordsProblem: string | undefined;
@@ -718,7 +722,7 @@ export class PluginHost {
     }
     const gen = new Generation(++this.generations);
     entry.describeGen!.onEnd(() => gen.end());
-    const activation: Activation = { gen, contributions: {}, servers: new Set(), listeners: [] };
+    const activation: Activation = { gen, contributions: {}, servers: new Set(), listeners: [], wrappers: new WeakMap() };
     entry.activation = activation;
     gen.onEnd(() => { for (const server of activation.servers) void server.stop(); });
     this.deps.marker.enter(entry.id, "activate");
@@ -953,11 +957,14 @@ export class PluginHost {
    * line and cut short. (That one instance stays one workspace's for good is `openChannels`', for every messenger.)
    */
   private messengerOf(entry: Entry): MessengerContribution | undefined {
-    const activation = entry.activation;
-    const contribution = activation?.contributions.messenger;
-    if (!activation?.gen.alive || !contribution) return undefined;
-    activation.messenger ??= {
+    if (!entry.activation?.gen.alive || !entry.activation.contributions.messenger) return undefined;
+    // One object for the plugin, whatever activation runs now: core keeps whose each channel is by it (another
+    // messenger may never take one), and a plugin turned off and on again keeps its channels.
+    entry.messenger ??= {
       reconcile: (wanted, reserved) => {
+        const activation = entry.activation;
+        const contribution = activation?.contributions.messenger;
+        if (!activation?.gen.alive || !contribution) throw new HouseholdError(offWords(entry.label));
         let given: unknown;
         try {
           given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile([...wanted], reserved));
@@ -976,12 +983,16 @@ export class PluginHost {
           const instance = opened && typeof opened === "object" ? (opened as { channel?: unknown }).channel : undefined;
           if (instance === undefined) { out.set(channel.id, { problem: said(typeof problem === "string" ? problem : "it gave nothing for this channel") }); continue; }
           if (!isChannelShaped(instance)) { out.set(channel.id, { problem: said("it gave something that is not a channel") }); continue; }
-          out.set(channel.id, { channel: this.guardedChannel(entry, activation.gen, instance) as Channel });
+          // The plugin's own object is one workspace's for good (its wrappers change with each activation).
+          const owner = this.channelOwners.get(instance);
+          if (owner && (owner.plugin !== entry.id || owner.house !== channel.house.name)) { out.set(channel.id, { problem: said("it gave a channel it opened for another workspace") }); continue; }
+          if (!owner) this.channelOwners.set(instance, { plugin: entry.id, house: channel.house.name });
+          out.set(channel.id, { channel: this.guardedChannel(entry, activation, instance) as Channel });
         }
         return out;
       },
     };
-    return activation.messenger;
+    return entry.messenger;
   }
 
   /** The messengers of the plugins on, in id order: each the same object while it is on. */
@@ -1038,8 +1049,9 @@ export class PluginHost {
    * once it ends, but `stop`: core closing it then still reaches it, so it lets go of what it holds. The `onMessage` core gives
    * `start` is bound to the generation too: a call from an old channel after the plugin is off is dropped, said once.
    */
-  private guardedChannel(entry: Entry, gen: Generation, instance: object): object {
-    const known = this.channelWrappers.get(instance);
+  private guardedChannel(entry: Entry, activation: Activation, instance: object): object {
+    const { gen } = activation;
+    const known = activation.wrappers.get(instance);
     if (known) return known;
     const methods = new Map<PropertyKey, unknown>();
     let said = false;
@@ -1061,10 +1073,14 @@ export class PluginHost {
             // Core closing a channel of a plugin that is off: the channel lets go of what it holds (a request waiting is
             // answered), its failure its own; nothing else of it runs once the plugin is off.
             if (property === "stop" && !gen.alive) {
+              // Not when the plugin, on again, gave the same object to a newer activation: that one runs it now.
+              if (this.latestWrapper.get(instance) !== wrapper) return Promise.resolve();
               try { return Promise.resolve((value as (...a: unknown[]) => unknown).apply(target, args)).then(() => undefined, () => undefined); } catch { return Promise.resolve(); }
             }
             const given = property === "start" && typeof args[0] === "function" ? [guardedOnMessage(args[0]), ...args.slice(1)] : args;
-            return this.call(entry.id, gen, `its channel's ${String(property)}`, () => (value as (...a: unknown[]) => unknown).apply(target, given));
+            const result = this.call(entry.id, gen, `its channel's ${String(property)}`, () => (value as (...a: unknown[]) => unknown).apply(target, given));
+            // The tools a channel offers bots run as its code too, under its activation.
+            return property === "tools" && Array.isArray(result) ? result.map((tool: unknown) => this.guardedChannelTool(entry, gen, tool)) : result;
           });
         }
         return methods.get(property);
@@ -1074,8 +1090,20 @@ export class PluginHost {
       defineProperty: () => false,
       deleteProperty: () => false,
     });
-    this.channelWrappers.set(instance, wrapper);
+    activation.wrappers.set(instance, wrapper);
+    this.latestWrapper.set(instance, wrapper);
     return wrapper;
+  }
+
+  /** A tool a plugin's channel offers (`Channel.tools`): copied, its call run through `call` under the activation. */
+  private guardedChannelTool(entry: Entry, gen: Generation, tool: unknown): unknown {
+    if (!tool || typeof tool !== "object") return tool;
+    const own = tool as Record<string, unknown>;
+    const call = own.call;
+    return Object.freeze({
+      name: own.name, description: own.description, inputSchema: own.inputSchema, ...(own.target === undefined ? {} : { target: own.target }),
+      call: (...args: unknown[]) => this.call(entry.id, gen, `its channel's tool ${String(own.name).slice(0, 60)}`, () => (call as (...a: unknown[]) => unknown).apply(tool, args)),
+    });
   }
 
   // ---- turning on and off while Household runs ---------------------------------------------------------------------
