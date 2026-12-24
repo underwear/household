@@ -180,6 +180,17 @@ test("before a plugin's data is upgraded, the database is copied aside as a migr
   expect(() => backUpDatabase(paths, "../elsewhere")).toThrow("invalid backup label");
 });
 
+test("two starts within one second that each have something to migrate keep two backups: the second never fails on the first's name", () => {
+  const paths = household();
+  new SqliteStore(paths.database).close();
+  writeFileSync(paths.configFile, OLD);
+  const now = new Date("2026-12-24T11:57:19Z");
+  const first = backUpBeforeMigrating(paths, { now }).dir!;
+  const second = backUpBeforeMigrating(paths, { now }).dir!;
+  expect([first, second].map((dir) => dir.split("/").at(-1))).toEqual(["pre-migrate-20261224T115719Z", "pre-migrate-20261224T115719Z-2"]);
+  expect(listBackups(paths).map((each) => [each.name, each.files])).toEqual([["pre-migrate-20261224T115719Z-2", ["household.db", "household.yaml"]], ["pre-migrate-20261224T115719Z", ["household.db", "household.yaml"]]]);
+});
+
 test("plugins' database copies never prune Household's own pre-migrate backups away; each kind keeps its newest five", () => {
   const paths = household();
   new SqliteStore(paths.database).close();
