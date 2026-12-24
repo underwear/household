@@ -344,6 +344,8 @@ export interface WriteView {
    * when it is next on (p3-design.md §6.5).
    */
   later?: string[];
+  /** The same plugins, each with its id (what `house plugin pending <id>` takes). */
+  laterPlugins?: { id: string; label: string }[];
   /**
    * Saved, and the workspace's config as written still pauses it (a problem the write did not add, typed in by hand):
    * why. Its bots wait until that is fixed.
