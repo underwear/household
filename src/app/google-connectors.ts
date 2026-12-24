@@ -211,7 +211,8 @@ export class GoogleConnectors {
       const items = this.read();
       const old = items.find(c => c.house === p.house && c.subject === identity.sub);
       // Reconnecting replaces this account's grants and services; no accumulated hidden permissions.
-      if (old) this.abort(old.id);
+      // A new connection in its place: what waits for approval on the old one is cancelled, saying so (its card, its bot).
+      if (old) { this.writes?.connectionRemoved("google", p.house, old.id, "Google", "reconnected"); this.abort(old.id); }
       const c: Connection = { id: randomUUID(), house: p.house, subject: identity.sub, email: identity.email, services, writable, pets, writePolicy: p.writePolicy, connectedAt: new Date(this.now()).toISOString(), accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt: this.expiry(tokens.expires_in), needsReconnect: false };
       this.write([...items.filter(i => i !== old), c]);
       return p.house;

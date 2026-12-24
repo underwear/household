@@ -179,7 +179,8 @@ export class SlackConnectors {
     if (!/^T[A-Z0-9]+$/.test(teamId) || !/^[UW][A-Z0-9]+$/.test(userId) || data.bot_id) throw new HouseholdError("Use a user token, not a Slack bot token");
     if (!scopes.length || scopes.some(s => !([...SLACK_READ_SCOPES, ...SLACK_WRITE_SCOPES, "identify"] as string[]).includes(s))) throw new HouseholdError("Use a dedicated token with only the documented Slack connector scopes");
     const items = this.read(), old = items.find(c => c.house === house && c.teamId === teamId && c.userId === userId);
-    if (old) this.abort(old.id);
+    // A new connection in its place: what waits for approval on the old one is cancelled, saying so (its card, its bot).
+    if (old) { this.writes?.connectionRemoved("slack", house, old.id, "Slack", "reconnected"); this.abort(old.id); }
     const c: Connection = { id: randomUUID(), house, token, writePolicy, allowWrite: allowWrite && SLACK_WRITE_SCOPES.some(scope => scopes.includes(scope)), teamId, team: data.team ?? teamId, userId, user: data.user ?? userId, scopes, pets, connectedAt: new Date(this.now()).toISOString(), needsReconnect: false, ...rotation };
     this.write([...items.filter(i => i !== old), c]); return this.view(c);
   }

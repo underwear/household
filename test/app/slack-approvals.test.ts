@@ -154,6 +154,23 @@ test("a Slack connection disconnected while a change waits cancels it saying so:
   second.close();
 });
 
+test("connecting the same Slack account again cancels what waits on the connection it replaces, saying so; nothing is sent", async () => {
+  const AGAIN = "its Slack account was connected again, so this change was cancelled; nothing was done. Ask again.";
+  const lines: string[] = [];
+  const s = run(tempDir(), { ask: () => new Promise(() => {}), settled: (_caller, write) => void lines.push(connectorWriteResult(write, new Date()).line) });
+  s.claim();
+  const id = await s.connect();
+  const call = s.slack.request(caller, id, "chat.postMessage", { channel: "C123", text: "Hi" }, undefined, "again-1");
+  const asked = await s.pending();
+  const again = await s.connect();
+  expect(again).not.toBe(id);
+  expect(String(await within(call))).toContain(AGAIN);
+  expect(s.store.approvals.get(asked.id)).toMatchObject({ state: "cancelled", detail: AGAIN });
+  expect(lines).toEqual([`Not sent: ${AGAIN}`]);
+  expect(s.sends()).toEqual([]);
+  s.close();
+});
+
 test("restart: a Slack message being posted when Household stopped may have gone (unknown) and is never posted again", async () => {
   const dir = tempDir();
   const first = run(dir);

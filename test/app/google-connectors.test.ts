@@ -1,4 +1,4 @@
-import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval } from "../../src/app/connector-writes";
+import { ConnectorWrites, connectorWriteCard, connectorWriteResult, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { createHash } from "node:crypto";
 import { tempDir, waitFor } from "../helpers";
 import { join } from "node:path";
@@ -487,6 +487,23 @@ test("multiple Google accounts coexist; reconnecting and disconnecting one leave
   expect(accounts.find(c => c.email === "me@example.com")!.id).not.toBe(first);
   s.service.disconnect("home", accounts.find(c => c.email === "me@example.com")!.id);
   expect(s.service.list("home").connections).toEqual([{ ...second, pets: ["bob"] }]);
+});
+
+test("connecting the same Google account again cancels what waits on the connection it replaces, saying so; nothing is sent", async () => {
+  const lines: string[] = [];
+  const s = setup({ ask: async () => new Promise(() => {}), settled: (_caller, write) => void lines.push(connectorWriteResult(write, new Date()).line) });
+  const id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  const sent = s.calls.length;
+  const pending = s.service.request(caller, id, "gmail.messages.send", { to: ["a@example.com"], text: "hello" }, undefined, "again-1").catch((error: Error) => error);
+  await waitFor(() => s.store.approvals.list().some((record) => record.state === "pending"));
+  await s.service.finish(s.callback(s.begin(true)), "session");
+  const AGAIN = "its Google account was connected again, so this change was cancelled; nothing was done. Ask again.";
+  expect(String(await pending)).toContain(AGAIN);
+  expect(s.store.approvals.list()[0]).toMatchObject({ state: "cancelled", detail: AGAIN, connection: id });
+  expect(lines).toEqual([`Not sent: ${AGAIN}`]);
+  expect(s.service.list("home").connections.map((c) => c.id)).not.toContain(id);
+  expect(s.calls.slice(sent).filter((call) => call.url.includes("/send"))).toEqual([]);
 });
 
 test("write asks for the write scopes beside the read ones; a read-only connection refuses changes", async () => {
