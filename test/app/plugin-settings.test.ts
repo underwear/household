@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PluginHost, PortBook } from "../../src/app/plugin-host";
@@ -9,6 +9,8 @@ import { knownChannelKinds } from "../../src/app/kinds";
 import type { PluginContext } from "../../src/core/plugin";
 import { ConfigStore } from "../../src/infra/config-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { resolvePaths } from "../../src/infra/paths";
+import { runPlugins } from "../../src/cli/plugins";
 import { tempDir } from "../helpers";
 
 /*
@@ -130,4 +132,65 @@ test("a plugin with no settings has none to change", async () => {
   const { call } = setup();
   expect((await call<PluginSettingsView>("GET", "/api/plugins/bare/settings")).body).toMatchObject({ fields: [], values: {} });
   expect(await call("PUT", "/api/plugins/bare/settings", { settings: { level: 1 } })).toEqual({ status: 400, body: { error: "plugin Bare has no settings" } });
+});
+
+/** Runs `fn` with the CLI's output lines (console.log, which the CLI's print module writes to) handed to `say`. */
+async function captured<T>(say: (line: string) => void, fn: () => Promise<T>): Promise<T> {
+  const log = console.log;
+  console.log = (...args: unknown[]) => say(args.map(String).join(" "));
+  try { return await fn(); } finally { console.log = log; }
+}
+
+describe("house plugin settings and set", () => {
+  function cli(yaml?: string) {
+    const all = setup(yaml);
+    const sent: { method: string; path: string; body?: unknown }[] = [];
+    const request = async <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<T> => {
+      sent.push({ method, path, ...(body === undefined ? {} : { body }) });
+      const answer = await all.call<T>(method, path, body, "cli");
+      if (answer.status !== 200) throw new Error((answer.body as { error: string }).error);
+      return answer.body;
+    };
+    const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+    const said: string[] = [];
+    const run = (args: string[], values: { json?: boolean } = {}) => captured((line) => said.push(line), () => runPlugins(paths, all.config, "plugin", args, values, async () => false, request));
+    return { ...all, sent, said, run };
+  }
+
+  test("settings: each one's value, what it takes, its default", async () => {
+    const { run, said } = cli();
+    expect(await run(["settings", "tuned"])).toBe(true);
+    expect(said).toEqual([
+      'greeting = "hi"', '  Greeting: text, at most 10 characters; "hi" if not set', "  What it says first.",
+      'tone = "calm"', '  Tone: one of calm, loud; "calm" if not set',
+      "level = 2", "  Level: a whole number from 1 to 5; 1 if not set",
+      "verbose = false", "  Verbose: true or false; false if not set",
+    ]);
+    said.length = 0;
+    await run(["settings", "bare"]);
+    expect(said).toEqual(["plugin Bare has no settings"]);
+  });
+
+  test("set: each value read as its setting's type, checked with the same schema, written merged", async () => {
+    const { run, said, configFile } = cli();
+    await run(["set", "tuned", "verbose=on", "greeting=hey you"]);
+    expect(said).toEqual(['plugin Tuned: settings now greeting="hey you", tone="calm", level=2, verbose=true']);
+    expect(readFileSync(configFile, "utf8")).toContain("      level: 2 # two is enough\n      tone: calm\n      verbose: true\n      greeting: hey you\n");
+  });
+
+  test.each([
+    [["level=9"], "plugin Tuned: Level must be at most 5 (a whole number from 1 to 5)"],
+    [["level=three"], "plugin Tuned: Level must be a whole number (a whole number from 1 to 5)"],
+    [["tone=shrill"], "plugin Tuned: Tone must be one of calm, loud (one of calm, loud)"],
+    [["verbose=maybe"], "plugin Tuned: Verbose must be true or false (true or false)"],
+    [["greeting=" + "x".repeat(11)], "plugin Tuned: Greeting must be at most 10 characters (text, at most 10 characters)"],
+    [["colour=red"], 'plugin Tuned has no setting "colour": `house plugin settings tuned` lists them'],
+    [["level"], "level: a setting is <name>=<value>"],
+  ])("set refuses a bad value in the setting's words before anything is sent: %j", async (pairs, words) => {
+    const { run, sent, configFile } = cli();
+    const before = readFileSync(configFile, "utf8");
+    await expect(run(["set", "tuned", ...pairs])).rejects.toThrow(words);
+    expect(sent.filter((each) => each.method === "PUT")).toEqual([]);
+    expect(readFileSync(configFile, "utf8")).toBe(before);
+  });
 });
