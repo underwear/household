@@ -1,3 +1,4 @@
+import { knownAgents, typedKeyProblem } from "../app/agents";
 import { roleOf } from "../core/agent-profile";
 import { shownKind } from "../core/channels";
 import { HouseholdError } from "../core/errors";
@@ -232,6 +233,9 @@ async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): P
   }
   await until(t, () => t.secret(`${input.label} (hidden): `), async (value) => {
     if (!value.startsWith(input.prefix)) throw new Error(input.wrong);
+    // A value only Household writes (a bot's placeholder in a key's shape): refused, asked again.
+    const problem = typedKeyProblem(knownAgents(), value);
+    if (problem) throw new Error(problem);
     await config.addKey(name, { provider: method.provider, value, note: method.label });
   });
 }
