@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseDocument } from "yaml";
 import { doctor } from "../../src/app/doctor";
 import { importHousehold } from "../../src/app/import";
 import { homesRoot, homeVolume } from "../../src/app/homes";
@@ -370,6 +371,27 @@ export function gateRows(source: Source): void {
         expect(existsSync(join(archived, rowAgain.archive!, "memory.md"))).toBe(false);
         expect(g.lines.some((line) => line.includes(`bot ${FIXTURE.house}/${A}: its data in plugin Memory deleted without its archive, as you chose`))).toBe(true);
         expect(g.read((store) => store.plugins.pendingOf("memory"))).toEqual([]);
+      } finally {
+        await daemon.stop();
+      }
+    }, 60_000);
+
+    test("while a deleted bot's memory waits for memory to be on, its name is left behind (leftNames): the workspace taken out of household.yaml by hand, its deletion's plan has it", async () => {
+      const g = await gateFixture({ source });
+      const { daemon } = await baseline(g);
+      try {
+        expect((await g.api("POST", "/api/plugins/memory/disable", {}))!.status).toBe(200);
+        expect((await g.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${A}?files=keep`))!.status).toBe(200);
+        await waitFor(() => !deleting(g, A), 10_000);
+        expect(g.read((store) => store.plugins.pendingOf("memory")).map((row) => row.pet)).toEqual([A]);
+        // Gone from household.yaml by hand: what is left of the workspace is its VMs (B's, S's) and A, by its pending row.
+        const doc = parseDocument(readFileSync(g.paths.configFile, "utf8"));
+        doc.deleteIn(["houses", FIXTURE.house]);
+        writeFileSync(g.paths.configFile, doc.toString());
+        await g.reload();
+        const removed = (await g.api("DELETE", `/api/houses/${FIXTURE.house}?files=keep`))!;
+        expect(removed.status).toBe(200);
+        expect((removed.body as { outcomes?: { pet: string }[] }).outcomes?.map((each) => each.pet)).toContain(A);
       } finally {
         await daemon.stop();
       }

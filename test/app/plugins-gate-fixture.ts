@@ -130,6 +130,12 @@ export function spiedPlugins(options: { archiveFails?: () => boolean } = {}): { 
   return { bundled, spied };
 }
 
+/** The range of this Household's minor version (`>=0.20.0 <0.21.0`): what a local plugin's manifest says it runs on. */
+export function thisMinor(): string {
+  const [major, minor] = VERSION.split(".").map(Number) as [number, number];
+  return `>=${major}.${minor}.0 <${major}.${minor + 1}.0`;
+}
+
 /** Where the pilots are in Household's source. */
 const PILOTS = join(import.meta.dir, "..", "..", "src", "plugins");
 
@@ -142,8 +148,7 @@ export function pilotCopy(id: "http-channel" | "memory"): string {
   const root = join(tempDir(), id);
   cpSync(join(PILOTS, id), root, { recursive: true });
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as Record<string, unknown>;
-  const [major, minor] = VERSION.split(".").map(Number) as [number, number];
-  writeFileSync(join(root, "package.json"), JSON.stringify({ ...manifest, engines: { household: `>=${major}.${minor}.0 <${major}.${minor + 1}.0` } }, null, 2));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ ...manifest, engines: { household: thisMinor() } }, null, 2));
   renameSync(join(root, "daemon.ts"), join(root, "pilot.ts"));
   writeFileSync(join(root, "daemon.ts"), [
     "// The pilot's own entry (pilot.ts), its activation handed to the step-3 gate's spy when a test has one.",
@@ -163,7 +168,7 @@ export function pilotCopy(id: "http-channel" | "memory"): string {
 /** A local plugin's folder (`daemon.ts` its entry, `files` more of it), as `house plugin add` is given it. */
 export function localPlugin(id: string, daemon: string, household: Record<string, unknown> = {}, files: Record<string, string> = {}): string {
   const root = join(tempDir(), id);
-  const manifest = { name: `household-plugin-${id}`, version: "1.0.0", type: "module", engines: { household: ">=0.20.0 <0.21.0" }, household: { id, label: id, description: "A fixture.", entry: { daemon: "./daemon.ts" }, grants: [], ...household } };
+  const manifest = { name: `household-plugin-${id}`, version: "1.0.0", type: "module", engines: { household: thisMinor() }, household: { id, label: id, description: "A fixture.", entry: { daemon: "./daemon.ts" }, grants: [], ...household } };
   for (const [path, words] of Object.entries({ "package.json": JSON.stringify(manifest), "daemon.ts": daemon, ...files })) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), words);
