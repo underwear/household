@@ -12,6 +12,7 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { resolvePaths } from "../../src/infra/paths";
 import { runPlugins } from "../../src/cli/plugins";
 import { tempDir } from "../helpers";
+import { HouseholdError } from "../../src/core/errors";
 
 /*
  * The plugins' API (§8) as the admin and `house plugin` reach it: the list, adding (CLI only), on and off (a failed one
@@ -98,4 +99,15 @@ test("house plugin disable with Household stopped turns it off in household.yaml
   expect(readFileSync(paths.configFile, "utf8")).toBe("# mine\nplugins:\n  notes:\n    enabled: false # on for now\n");
   await expect(runPlugins(paths, config, "plugin", ["disable", "Bad Id"], {})).rejects.toThrow("is not a plugin's id");
   await expect(runPlugins(paths, config, "plugin", ["enable", "notes"], {})).rejects.toThrow("daemon not running");
+});
+
+test("an error answered to the owner names no path", async () => {
+  const routes = pluginRoutes({
+    host: { list: () => [], retry: () => false, label: (id) => id, knows: () => true, unknownLocal: () => undefined, manifestOf: () => undefined },
+    installs: { preview: async () => { throw new HouseholdError("could not read /Users/someone/secret/plugins/notes/daemon.ts"); }, confirm: () => { throw new Error("no"); }, remove: () => {} },
+    config: { setPlugin: async () => { throw new Error("no"); }, load: async () => { throw new Error("no"); } } as never,
+    apply: async () => undefined, log: () => {},
+  });
+  const response = (await routes(new Request("http://household/api/plugins", { method: "POST", body: JSON.stringify({ folder: "/x" }) }), "cli"))!;
+  expect(await response.json()).toEqual({ error: "could not read daemon.ts" });
 });

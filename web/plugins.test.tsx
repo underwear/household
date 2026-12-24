@@ -18,7 +18,11 @@ test("a plugin's row: where it comes from, its state in words, what it may do, i
   const failed = renderToStaticMarkup(<PluginRow plugin={plugin({ source: "bundled", state: "failed", reason: "Household stopped twice while starting it (during describe)", breaker: true, ports: [] })} onToggle={() => {}} />);
   expect(failed).toContain("built in");
   expect(failed).toContain("Failed: Household stopped twice while starting it (during describe)");
-  expect(failed).toContain('aria-checked="false"');
+  expect(failed).toContain('aria-checked="true"'); // still on in household.yaml: the switch turns it off
+  expect(failed).toContain(">Try again</button>");
+  const off = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "failed", enabled: false, reason: "code missing" })} onToggle={() => {}} />);
+  expect(off).toContain('aria-checked="false"');
+  expect(off).not.toContain("Try again");
   expect(renderToStaticMarkup(<PluginRow plugin={plugin({ ports: [8123], unstable: true })} onToggle={() => {}} />)).toContain("Listens on port 8123.");
 });
 

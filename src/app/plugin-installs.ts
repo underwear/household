@@ -1,4 +1,4 @@
-import { existsSync, renameSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { GRANT_WORDS, type PluginGrant } from "../core/plugin";
@@ -51,6 +51,9 @@ export class PluginInstalls {
     if (problems.length) throw new HouseholdError(`refused: ${scanLine(problems[0]!)}${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ""}`);
     const { host } = this.deps;
     const manifest = host.validate(parseManifestText(readPluginManifest(dir)), false);
+    const entry = join(dir, manifest.entry.daemon);
+    const found = lstatSync(entry, { throwIfNoEntry: false });
+    if (!found?.isFile()) throw new HouseholdError(`its entry ${manifest.entry.daemon} is not a file in its folder`);
     if (host.isBundled(manifest.id) && !override) throw new HouseholdError(`plugin ${manifest.id} is built into Household: add it with --override to replace it`);
     if (!host.isBundled(manifest.id) && override) throw new HouseholdError(`--override replaces a plugin built into Household, and ${manifest.id} is none`);
     if (host.isOn(manifest.id)) throw new HouseholdError(`plugin ${host.label(manifest.id)} is on: turn it off, then add it again`);
@@ -68,9 +71,12 @@ export class PluginInstalls {
     sweepStaging(staging, this.now());
     if (!folder.startsWith("/")) throw new HouseholdError("give the plugin's folder as an absolute path");
     if (!existsSync(folder)) throw new HouseholdError("no such folder");
-    const overlap = sourceOverlap(folder, await this.deps.guarded());
+    // Resolved once: the folder checked is the folder copied, whatever its path's links do meanwhile.
+    let real: string;
+    try { real = realpathSync(folder); } catch { throw new HouseholdError("that folder cannot be read"); }
+    const overlap = sourceOverlap(real, await this.deps.guarded());
     if (overlap) throw new HouseholdError(overlap);
-    const { nonce, dir } = stagePluginCopy(folder, staging);
+    const { nonce, dir } = stagePluginCopy(real, staging);
     try {
       const manifest = this.check(dir, override);
       const digest = digestPluginFolder(dir);

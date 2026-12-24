@@ -6,6 +6,7 @@ import type { PluginRecord } from "../infra/plugin-store";
 import type { PluginHost, PluginView } from "./plugin-host";
 import type { PluginInstalls, PluginPreview } from "./plugin-installs";
 import { tabled, type RouteEntry } from "./route-table";
+import { withoutPaths } from "./web-routes";
 
 /*
  * The plugins' API (p3-design.md §8), for the admin and `house plugin` alike: the list, turning one on and off, its
@@ -140,7 +141,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
       return json({ plugin: viewOf(id)!, done: "turned off", ...state } satisfies PluginToggleView);
     } catch (error) {
       if (error instanceof NotFound) return json({ error: error.message }, 404);
-      if (error instanceof HouseholdError) return json({ error: error.message }, 400);
+      if (error instanceof HouseholdError) return json({ error: withoutPaths(error.message) }, 400);
       throw error;
     }
   });

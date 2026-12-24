@@ -20,7 +20,11 @@ export function PluginRow({ plugin, onToggle }: { plugin: PluginView; onToggle: 
         <div>
           <strong>{plugin.label}</strong> <span className="muted">{plugin.id} {plugin.version} · {plugin.source === "bundled" ? "built in" : plugin.override ? "local, replaces the built-in one" : "local"}</span>
         </div>
-        <Switch label={`${plugin.label} on`} hideLabel on={plugin.enabled && plugin.state !== "failed"} onChange={onToggle} />
+        <div className="cluster gap-2">
+          {/* A failed plugin household.yaml still has on: tried again, or turned off by the switch. */}
+          {plugin.state === "failed" && plugin.enabled && <button type="button" className="btn small" onClick={() => onToggle(true)}>Try again</button>}
+          <Switch label={`${plugin.label} on`} hideLabel on={plugin.enabled} onChange={onToggle} />
+        </div>
       </div>
       <p className="muted">{plugin.description}</p>
       <p>{stateWords(plugin)}</p>

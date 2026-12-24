@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { dirname, join } from "node:path";
 import { PluginHost, PortBook, pluginsDir } from "../../src/app/plugin-host";
 import { PluginInstalls, OVERRIDE_WARNING } from "../../src/app/plugin-installs";
@@ -93,4 +94,54 @@ test("re-adding: refused while on; replacing one that is off shows the old one; 
   expect(existsSync(join(pluginsDir(stateDir), "notes"))).toBe(false);
   expect(store.plugins.list()).toEqual([]);
   expect(host.list().map((each) => each.id)).toEqual([]);
+});
+
+/** A plugin whose macro would leave `marker` if anything ran it as it is read. */
+const macroFiles = (marker: string) => ({ "daemon.ts": `import { execSync } from "node:child_process" with { type: "macro" };\nexecSync("touch ${marker}");\nexport const activate = () => undefined;\n` });
+
+test("a macro never runs: not at a preview (before the owner confirms), not at discovery, not at load (H1)", async () => {
+  const marker = join(tempDir(), "PWNED");
+  const { installs, stateDir, store } = setup();
+  await expect(installs.preview(source("notes", macroFiles(marker)))).rejects.toThrow("a macro is not allowed");
+  expect(existsSync(marker)).toBe(false);
+  // Put in place by hand, as if changed after it was added: discovery refuses it, and so does the loader itself.
+  const folder = join(pluginsDir(stateDir), "notes");
+  cpSync(source("notes", macroFiles(marker)), folder, { recursive: true });
+  store.plugins.put({ id: "notes", version: "1.0.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt: 1 });
+  const loads: string[] = [];
+  const host = new PluginHost({
+    stateDir, version: "0.21.3", bundled: [], records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (text) => text,
+    reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }), houses: () => [], ports: new PortBook(),
+    marker: new StartMarker(markerPath(stateDir)), loader: async (load) => { loads.push(load.folder); return loadLocalPlugin(load); },
+  });
+  host.discover();
+  await host.prepare({ notes: { enabled: true } });
+  expect(host.list()[0]).toMatchObject({ state: "failed" });
+  expect(loads).toEqual([]);
+  await expect(loadLocalPlugin({ folder, digest: digestPluginFolder(folder), entry: "./daemon.ts" })).rejects.toThrow("a macro is not allowed");
+  expect(existsSync(marker)).toBe(false);
+});
+
+test("the loader checks the copy again itself: its digest, the scan, its entry inside the folder", async () => {
+  const folder = source("notes", { "daemon.ts": "export const activate = () => 'loaded';\n" });
+  const digest = digestPluginFolder(folder);
+  await expect(loadLocalPlugin({ folder, digest: "sha256:other", entry: "./daemon.ts" })).rejects.toThrow("changed since added");
+  const bare = source("bare", { "daemon.ts": 'import pad from "left-pad";\nexport const activate = () => pad;\n' });
+  await expect(loadLocalPlugin({ folder: bare, digest: digestPluginFolder(bare), entry: "./daemon.ts" })).rejects.toThrow('"left-pad": a package import is not allowed');
+  await expect(loadLocalPlugin({ folder, digest, entry: "../daemon.ts" })).rejects.toThrow("must start with ./");
+  const module = await loadLocalPlugin({ folder, digest, entry: "./daemon.ts" }) as { activate: () => string };
+  expect(module.activate()).toBe("loaded");
+});
+
+test("a preview refuses a plugin whose entry is not in its folder", async () => {
+  const { installs } = setup();
+  await expect(installs.preview(source("notes", {}, { entry: { daemon: "./missing.ts" } }))).rejects.toThrow("its entry ./missing.ts is not a file in its folder");
+});
+
+test("the source is resolved once: a link to a folder a bot can write is refused by where it really is", async () => {
+  const { installs, volume } = setup();
+  mkdirSync(join(volume, "plugin"));
+  const link = join(tempDir(), "innocent");
+  symlinkSync(join(volume, "plugin"), link);
+  await expect(installs.preview(link)).rejects.toThrow("a bot can write this folder");
 });

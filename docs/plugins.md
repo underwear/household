@@ -23,14 +23,18 @@ lists every plugin under **Settings**, says whether each one works and why not, 
 
 ## What Household checks, and what it can't
 
-Household checks a local plugin before any of its code runs, at `house plugin add` and every time it loads it:
+Household reads a local plugin's files before any of its code runs, at `house plugin add` (before you confirm) and
+every time it loads it. Reading them runs none of it:
 
 - Its code imports only its own files and a short list of Household-approved modules. A plugin that would fetch
-  packages from the internet, read files from outside its folder, or load code by a computed name is refused, with
-  the file and line that did it.
+  packages from the internet, import files from outside its folder, load code by a computed name, or run code while it
+  is read (a macro) is refused, with the file and line that did it.
 - The copy is the one you approved: if its files changed, it stays off with "changed since added".
 - It may not take a name another plugin or Household itself already uses (a messenger's name, for example), and it
   may not make anyone an owner.
+
+These checks are about what a plugin *imports*. Once it runs, its code has Household's rights: it can read files and
+reach the network directly, like Household itself. That is why you add only code you trust.
 
 What a plugin lists as what it may do (add tools to bots, keep data in Household's database, listen on network
 ports, …) is its stated intent, shown to you so you can judge it. It is not a wall around the plugin. What Household
@@ -43,9 +47,10 @@ own homes, or from Household's own folders.
 
 ## Turning a plugin off
 
-Turning a plugin off stops its code at once: its tools disappear from bots, its network ports close, and what it
-registered goes away. What it keeps stays: its data in Household's database, its settings, and the configuration that
-uses it (a channel of a messenger it brings shows as unavailable until it is on again). Turning it on again picks all
+Turning a plugin off takes back at once everything Household gave it: its tools disappear from bots, its network ports
+close, its timers stop, and what it registered goes away. Its code stays loaded in Household until the next restart;
+nothing Household gave it works any more. What it keeps stays: its data in Household's database, its settings, and the
+configuration that uses it (a channel of a messenger it brings shows as unavailable until it is on again). Turning it on again picks all
 of that up.
 
 If a local plugin's code changed while Household was running, turning it on again asks you to restart Household
