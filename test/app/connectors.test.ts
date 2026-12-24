@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { buildConnectors, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions, type ConnectorService } from "../../src/app/connectors";
+import { buildConnectors, connectionGone, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions, type ConnectorService } from "../../src/app/connectors";
 import { ConnectorWrites, type ConnectorProvider } from "../../src/app/connector-writes";
-import { ProviderHealth } from "../../src/app/provider-health";
+import { connectorKey, ProviderHealth } from "../../src/app/provider-health";
 import { BotScopes } from "../../src/app/bot-scoped";
 import { GoogleConnectors } from "../../src/app/google-connectors";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
@@ -303,4 +303,20 @@ test("disconnecting any kind's connection cancels what waits for approval on it 
     for (const connector of connectors) connector.stop();
     fetched.mockRestore();
   }
+});
+
+test("the start's check of a change from before: its connection gone cancels it, naming its connector; a connector not working can't tell, so it waits on", () => {
+  const base = options(false);
+  const health = new ProviderHealth();
+  const connectors = buildConnectors({ ...base, health });
+  try {
+    for (const connector of connectors) connector.setHouses([HOUSE]);
+    base.store.set("house.connectors.slack.v1", JSON.stringify([{ id: "slack-1", house: "home", pets: ["alice"] }]));
+    const record = (connection: string) => ({ provider: "connector:slack", house: "home", connection });
+    expect(connectionGone(connectors, record("slack-1"))).toBeUndefined();
+    expect(connectionGone(connectors, record("slack-2"))).toBe("Its Slack account was disconnected, so this change was cancelled; nothing was done.");
+    expect(connectionGone(connectors, { provider: "connector:whatsapp", house: "home", connection: "x" })).toBeUndefined();
+    health.degrade(connectorKey("slack"), "connector Slack", "it could not be started");
+    expect(connectionGone(connectors, record("slack-2"))).toBeUndefined();
+  } finally { for (const connector of connectors) connector.stop(); }
 });

@@ -266,6 +266,8 @@ export class MailConnectors {
     this.writes?.connectionRemoved("mail", house, id, "Email");
     this.abort(id); this.store.set(KEY, JSON.stringify(items.filter(c => c.house !== house || c.id !== id)));
   }
+  /** Whether its connection `id` of workspace `house` is kept now (the start's check of what waited: `connectionGone`). */
+  connected(house: string, id: string) { return this.connections().some(c => c.house === house && c.id === id); }
   async request(caller: PetIdentity, id: string, operation: string, input: unknown, signal?: AbortSignal, clientRequestId?: string) {
     const { params, manage } = mailOperation(operation, input), c = this.allowed(caller, id, manage);
     const account = this.accountIdentity(c);

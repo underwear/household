@@ -6,7 +6,7 @@ import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-sto
 import { holdInstanceLock } from "../infra/instance-lock";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
-import { buildConnectors, ConnectorNotWorking, connectorKinds, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
+import { buildConnectors, ConnectorNotWorking, connectionGone, connectorKinds, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
 import { ProviderHealth, toolsKey, type ProviderTrouble } from "./provider-health";
 import { petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
@@ -2240,8 +2240,8 @@ export async function startDaemon(deps: DaemonDeps) {
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses, frozen));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       // What waited from the run before is checked once, now that the bots are placed: one whose bot is gone, replaced,
-      // not running or revoked is cancelled; the rest wait again, decidable from now on. (What the bots were answering
-      // as Household stopped is told after the reconcile: `delivery.tellInterrupted` below.)
+      // not running or revoked, or whose connection is gone, is cancelled; the rest wait again, decidable from now on.
+      // (What the bots were answering as Household stopped is told after the reconcile: `delivery.tellInterrupted` below.)
       let reposting: Promise<void> = Promise.resolve();
       if (!approvalsAdopted) {
         approvalsAdopted = true;
@@ -2250,6 +2250,7 @@ export async function startDaemon(deps: DaemonDeps) {
           placed: (house, agent) => placed.some((each) => each.house === house && each.pet === agent && each.enabled !== false),
           active: (house, agent) => active.name(house, agent),
           revoked: (caller) => revocations.revoked(caller),
+          connection: (record) => connectionGone(connectors, record),
         }));
         // Each gets a fresh card where its last one was, when it still can (its old card then points to it): a
         // connector's change through the writes, a connector's own (an email) through it.

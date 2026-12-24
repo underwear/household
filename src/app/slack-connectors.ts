@@ -260,6 +260,8 @@ export class SlackConnectors {
     // Revoked at Slack too, so the token is dead everywhere; best effort: offline, it is gone from here all the same.
     void slackRead(this.fetcher, gone.token, "auth.revoke").catch(() => {});
   }
+  /** Whether its connection `id` of workspace `house` is kept now (the start's check of what waited: `connectionGone`). */
+  connected(house: string, id: string) { return this.read().some(c => c.house === house && c.id === id); }
   available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
   private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
