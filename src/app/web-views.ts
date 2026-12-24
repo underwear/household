@@ -251,10 +251,11 @@ export interface ChannelView {
   problem: string | null;
   /**
    * This Household cannot read it as the config has it: `kind`, its kind is none it has (a messenger removed, a config
-   * from a newer Household): shown as written, closed, and read-only (it can be removed, not edited); `fields`, its
-   * kind does not take its settings (its workspace is paused until they are fixed). Absent when it can.
+   * from a newer Household): shown as written, closed, and read-only (it can be removed, not edited); `plugin`, its
+   * kind's plugin failed while reading it: the same until the plugin reads it again; `fields`, its kind does not take
+   * its settings (its workspace is paused until they are fixed). Absent when it can.
    */
-  unavailable?: "kind" | "fields";
+  unavailable?: "kind" | "plugin" | "fields";
   /**
    * Of one whose kind refuses its settings (`unavailable: "fields"`): what is wrong, each by the field it is about (its
    * key; null for the channel as a whole, a field its kind doesn't have) and in the kind's words, holding no value.

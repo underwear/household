@@ -60,6 +60,7 @@ export function withBuiltinChannels(house: House): House {
  */
 export function unavailableWords(config: Pick<ChannelConfig, "kind" | "unavailable">, needs?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined): string {
   if (config.unavailable?.cause === "fields") return `its settings are not ones its kind takes (${config.unavailable.issues.map(fieldIssueWords).join("; ")}); its workspace is paused until they are fixed`;
+  if (config.unavailable?.cause === "plugin") return `unavailable: ${config.unavailable.message} while reading its settings (\`house plugin ls\` says why); it stays in the config as it is, its history kept, and opens once the plugin reads them again`;
   // A kind of a plugin installed but not on (off, or failed): said by the plugin, and what brings it back.
   const plugin = needs?.(config.kind);
   if (plugin) return `unavailable: it needs plugin ${plugin.label}, which is ${plugin.failed ? "not working (`house plugin ls` says why)" : `off (Settings → Plugins, or \`house plugin enable ${plugin.id}\`)`}; it stays in the config as it is, its history kept, and opens once the plugin is on`;
