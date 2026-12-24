@@ -364,20 +364,31 @@ export function runLineageFile(path: string): RunLineage {
 
 /** What an exported change that was waiting or being prepared says in the export (and after it is imported). */
 export const EXPORTED_DETAIL = "Exported while it waited: an export never carries a change waiting for approval; nothing was done.";
+/** The headline an exported change's cards keep (theirs said what it would do, to whom): what closing one shows. */
+export const EXPORTED_HEADLINE = "A change a bot asked you to approve";
 /** What an exported change that was under way says: it may have happened in the household it was exported from. */
 export const EXPORTED_UNKNOWN = "Exported while it was being carried out: it may have happened; check the account. It will not run again.";
 
 /**
  * An export's copy of the database (`path`, the staging snapshot), scrubbed so that it never carries a waiting change
  * (p2-design.md §3): one being prepared or waiting is cancelled, one under way unknown, and none keeps its basis (what
- * was shown and would be done, its blobs' hashes: blobs are never exported), its parameters or its data (a preview). The run lineage still cancels anything
- * waiting a copy restored from elsewhere carries. How many were scrubbed; none when the copy has no approvals.
+ * was shown and would be done, its blobs' hashes: blobs are never exported), its parameters, its data (a preview) or
+ * its cards' headlines («Send an email to …?»: a card closed after the restore says `EXPORTED_HEADLINE`). The run
+ * lineage still cancels anything waiting a copy restored from elsewhere carries. How many were scrubbed; none when the
+ * copy has no approvals.
  */
 export function scrubExportedApprovals(path: string, now: number): number {
   const db = new Database(path);
   try {
     if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'approvals'").get()) return 0;
     const scrubbed = db.transaction(() => {
+      // Its cards' headlines say what it would do (to whom): a generic one instead, each card otherwise as it was (to close it).
+      for (const row of db.query<{ id: string; cards: string }, []>("SELECT id, cards FROM approvals WHERE state IN ('preparing', 'pending', 'executing')").all()) {
+        let cards: unknown;
+        try { cards = JSON.parse(row.cards); } catch { cards = []; }
+        const kept = Array.isArray(cards) ? cards.map((card: unknown) => (typeof card === "object" && card !== null ? { ...card, headline: EXPORTED_HEADLINE } : card)) : [];
+        db.run("UPDATE approvals SET cards = ? WHERE id = ?", [JSON.stringify(kept), row.id]);
+      }
       // Nor what it would send in any other column: its parameters and what is kept with it (a preview) go too.
       const waiting = db.run("UPDATE approvals SET state = 'cancelled', detail = ?, basis = NULL, params = 'null', data = '{}', updated_at = ?, ended_at = ? WHERE state IN ('preparing', 'pending')", [EXPORTED_DETAIL, now, now]).changes;
       const underWay = db.run("UPDATE approvals SET state = 'unknown', detail = ?, basis = NULL, params = 'null', data = '{}', updated_at = ?, ended_at = ? WHERE state = 'executing'", [EXPORTED_UNKNOWN, now, now]).changes;

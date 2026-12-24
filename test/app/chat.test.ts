@@ -27,7 +27,7 @@ import { MailConnectors } from "../../src/app/mail-connectors";
 import type { MailDriver } from "../../src/infra/mail/client";
 import { ApprovalService } from "../../src/app/approvals";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
-import { scrubExportedApprovals, type RunLineage } from "../../src/infra/approval-store";
+import { EXPORTED_HEADLINE, scrubExportedApprovals, type RunLineage } from "../../src/infra/approval-store";
 import type { ApprovalOperationDescriptor } from "../../src/core/approval-records";
 import { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -4309,14 +4309,22 @@ test("an email waiting when a backup was taken, restored from it: its old card i
   await waitFor(() => before.records.approvals.list()[0]?.cards.length === 1);
   const [record] = before.records.approvals.list();
   before.records.close(); before.blobs.close();
-  // What `house import` puts back: the export's copy, scrubbed (cancelled, its basis gone).
+  // What `house import` puts back: the export's copy, scrubbed (cancelled, its basis gone, its card's headline too:
+  // nothing of its record says to whom it was).
+  expect(record!.cards[0]!.headline).toBe("Send an email to ann@example.org?");
   expect(scrubExportedApprovals(join(dir, "household.db"), Date.now())).toBe(1);
+  const scrubbed = new SqliteStore(join(dir, "household.db"));
+  const kept = scrubbed.approvals.get(record!.id)!;
+  scrubbed.close();
+  expect(kept.cards.map((card) => [card.ref, card.headline])).toEqual([[record!.cards[0]!.ref, EXPORTED_HEADLINE]]);
+  expect(JSON.stringify(kept)).not.toContain("ann@example.org");
   const after = await mailRun(dir, lineage);
   expect(after.service.adopt(() => undefined)).toEqual([]);
   expect(after.records.approvals.get(record!.id)!.basis).toBeUndefined();
   expect(await after.close()).toBe(1);
   const closed = after.run.opened[0]!.replaced.find((each) => each.ref === record!.cards[0]!.ref)!;
-  expect(closed.text).toStartWith("<b>Send an email to ann@example.org?</b>");
+  expect(closed.text).toStartWith(`<b>${EXPORTED_HEADLINE}</b>`);
+  expect(closed.text).not.toContain("ann@example.org");
   expect(closed.text.split("\n").at(-1)).toBe("Exported while it waited: an export never carries a change waiting for approval; nothing was done.");
   expect(closed.text).not.toContain("Expires");
   expect(after.calls.filter((call) => call.op === "send")).toEqual([]);
