@@ -57,3 +57,14 @@ test("a plugin's row lists the deleted bots' data it still keeps, and offers del
   expect(degraded).toContain("archived and cleared at each reload until it works");
   expect(degraded).toContain(">Delete without archive</button>");
 });
+
+test("a plugin that gives no way to clear a bot's data: off, it offers to forget the deletions (its data staying); on, it says to turn it off", () => {
+  const pending = [{ id: 1, house: "work", pet: "old", since: Date.UTC(2026, 11, 1) }];
+  const off = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "failed", pending, pendingFailing: true, pendingUnclearable: true })} onToggle={() => {}} onFinish={() => {}} />);
+  expect(off).toContain(">Forget these deletions</button>");
+  expect(off).toContain("forgetting these deletions leaves what it kept in its tables");
+  expect(off).not.toContain("Delete without archive");
+  const on = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "degraded", pending, pendingFailing: true, pendingUnclearable: true })} onToggle={() => {}} onFinish={() => {}} />);
+  expect(on).toContain("turn it off to forget these deletions");
+  expect(on).not.toContain("Forget these deletions</button>");
+});

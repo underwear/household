@@ -176,7 +176,7 @@ describe("while a plugin is on", () => {
     expect(calls).toEqual(["purge work/gone", "purge work/gone"]);
   });
 
-  test("the keepers of bots' data that are not on now: off and failed ones, never one on or one that clashed", async () => {
+  test("the keepers of bots' data that are not on now: off and failed ones, never one on", async () => {
     const { host } = setup([
       notes([]),
       { manifest: manifest("diary"), load: async () => ({ activate: () => { throw new Error("broken"); } }) },
@@ -366,19 +366,71 @@ describe("plugins that keep bots' data but can't run now still get their pending
   });
 });
 
-describe("a plugin that no longer clears bots' data, with rows waiting (review M3)", () => {
-  test("it fails saying the way out; finished without the archive, the rows are forgotten, the data left in its tables, and it runs", async () => {
-    const { host, records, lines } = setup([{ manifest: manifest("notes"), load: async () => ({ activate: () => ({ tools: { tools: () => [] } }) }) }]);
+describe("a plugin that no longer clears bots' data, with rows waiting (review M3, re-review N2)", () => {
+  /** Such a plugin, failed on its rows, with the routes over it. */
+  async function noHook() {
+    const made = setup([{ manifest: manifest("notes"), load: async () => ({ activate: () => ({ tools: { tools: () => [] } }) }) }]);
+    const { host, records } = made;
     records.addPending({ plugin: "notes", house: "work", pet: "old", incarnation: "i1" });
     await start(host, { notes: { enabled: true } });
-    expect(view(host, "notes").state).toBe("failed");
-    expect(view(host, "notes").reason).toContain("gives no way to clear it (botData); finishing it without the archive forgets the deletion and leaves that data in its tables");
-    records.finishWithoutArchive("notes", records.pendingOf("notes").map((row) => row.id), "cli", 1);
+    const log: string[] = [];
+    const routes = pluginRoutes({ host, installs: { preview: async () => { throw new Error("no"); }, confirm: () => { throw new Error("no"); }, remove: () => {} }, config: { setPlugin: async () => {}, load: async () => ({ plugins: { notes: { enabled: true } } }) } as never, records, apply: async () => host.reconcile({ notes: { enabled: true } }), log: (line) => log.push(line) });
+    const finish = async (rows: number[]) => {
+      const response = (await routes(new Request("http://household/api/plugins/notes/pending/finish", { method: "POST", body: JSON.stringify({ withoutArchive: true, rows }) }), "cli"))!;
+      return { status: response.status, body: await response.json() as PluginFinishView & { error?: string } };
+    };
+    return { ...made, log, finish };
+  }
+
+  test("it fails saying the way out; while it is off, finishing forgets the rows (the data stays in its tables), and it runs again", async () => {
+    const { host, records, log, finish } = await noHook();
+    expect(view(host, "notes")).toMatchObject({ state: "failed", pendingFailing: true, pendingUnclearable: true });
+    expect(view(host, "notes").reason).toContain("gives no way to clear it (botData); turned off, finishing it forgets the deletion, and that data stays in its tables");
+    const done = await finish(records.pendingOf("notes").map((row) => row.id));
+    expect(done.status).toBe(200);
+    expect(done.body).toMatchObject({ recorded: 1, forgotten: true, pending: [] });
+    expect(view(host, "notes").state).toBe("active");
+    expect(log).toContain("plugin notes: the owner chose to forget 1 pending deletion(s); what the plugin kept of those bots stays in its tables (cli)");
+  });
+
+  test("never as it is turned on, nor while it is on: a row chosen to finish without the archive still holds it back, and on, it must be turned off first", async () => {
+    const { host, records } = await noHook();
+    const [row] = records.pendingOf("notes");
+    records.finishWithoutArchive("notes", [row!.id], "cli", 1);
     host.pendingDecided("notes");
     await host.reconcile({ notes: { enabled: true } });
-    expect(view(host, "notes").state).toBe("active");
+    expect(view(host, "notes").state).toBe("failed");
+    expect(records.pendingOf("notes")).toHaveLength(1);
+    // On, with a row left for it since: the drain at each reload fails, and finishing is refused until it is off.
+    const { host: running, records: rows, finish: finishing } = await (async () => {
+      const made = await noHook();
+      made.records.removePending(made.records.pendingOf("notes")[0]!.id);
+      made.host.retry("notes");
+      await made.host.reconcile({ notes: { enabled: true } });
+      made.records.addPending({ plugin: "notes", house: "work", pet: "later", incarnation: "i2" });
+      await made.host.reconcile({ notes: { enabled: true } });
+      return made;
+    })();
+    expect(view(running, "notes")).toMatchObject({ state: "degraded", pendingUnclearable: true });
+    const refused = await finishing(rows.pendingOf("notes").map((each) => each.id));
+    expect([refused.status, refused.body.error]).toEqual([409, "plugin Notes gives no way to clear a bot's data: turn it off first; finishing then forgets those deletions, and what it kept stays in its tables"]);
+    expect(rows.pendingOf("notes")).toHaveLength(1);
+  });
+
+  test("CLI: the prompt says the deletions are forgotten and the data stays, where a new bot of the name may see it", async () => {
+    const { records, finish } = await noHook();
+    const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+    const config = new ConfigStore(paths.configFile, knownChannelKinds);
+    const asked: string[] = [];
+    const said: string[] = [];
+    const request = async <T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> => {
+      if (method === "POST") { const done = await finish((body as { rows: number[] }).rows); return done.body as T; }
+      return { plugin: { id: "notes", label: "Notes", state: "failed", pendingFailing: true, pendingUnclearable: true }, pending: records.pendingOf("notes").map((row) => ({ id: row.id, house: row.house, pet: row.pet, since: row.createdAt })) } as T;
+    };
+    await captured((line) => said.push(line), () => runPlugins(paths, config, "plugin", ["pending", "notes"], { "finish-without-archive": true }, async (question) => { asked.push(question); return true; }, request));
+    expect(asked).toEqual(["Notes gives no way to clear a bot's data. Forget the pending deletions of work/old? What it kept of them is NOT deleted: it stays in its tables, and a new bot of the same name may see it once the plugin is on again. [y/N] "]);
+    expect(said.at(-1)).toBe("plugin Notes: the pending deletions of work/old are forgotten; what it kept of them stays in its tables");
     expect(records.pendingOf("notes")).toEqual([]);
-    expect(lines).toContain("info bot work/old: its pending deletion is forgotten, as you chose: the plugin gives no way to clear a bot's data, so what it kept of it stays in its tables");
   });
 });
 

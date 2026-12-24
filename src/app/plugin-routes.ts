@@ -49,8 +49,10 @@ export interface PluginPendingView {
 /** What finishing a plugin's pending data without its archive came to: the choice recorded on how many, and the plugin now. */
 export interface PluginFinishView {
   plugin: PluginView;
-  /** The rows the owner's choice was recorded on now (one decided before keeps its first choice). */
+  /** The rows the owner's choice was recorded on now (one decided before keeps its first choice), or forgotten. */
   recorded: number;
+  /** The plugin gives no way to clear a bot's data: those rows were forgotten, the data left in its tables. */
+  forgotten?: true;
   /** The rows still waiting after the reload (the plugin off: all of them, until it is next on). */
   pending: PendingView[];
   applying?: true;
@@ -84,10 +86,10 @@ function typed(manifest: PluginManifest, given: Record<string, unknown>): Record
 }
 
 export interface PluginRoutesDeps {
-  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided">;
+  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn">;
   installs: Pick<PluginInstalls, "preview" | "confirm" | "remove">;
   /** Where the owner's choice on pending rows is recorded (none: there are no rows to finish). */
-  records?: Pick<PluginRecords, "finishWithoutArchive">;
+  records?: Pick<PluginRecords, "finishWithoutArchive" | "removePending">;
   /** Runs a job on the reload queue (the daemon's): the owner's choice is recorded there, as deciding on pending rows is (§6.5). */
   queued?<T>(job: () => Promise<T>): Promise<T>;
   now?: () => number;
@@ -144,17 +146,28 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         // of the plugin runs here; its next activation (or the reload, while it is on) purges them, with no archive.
         const body = finishBody.safeParse(await request.json().catch(() => undefined));
         if (!body.success || step !== "finish") return json({ error: "confirm deleting their data without the archive, naming the ones you were shown: { withoutArchive: true, rows: [ids] }" }, 400);
+        // A plugin that gives no way to clear a bot's data: its rows can only be forgotten, the data left in its tables,
+        // and only while it is off (on, it would serve that data to a bot of the same name at once).
+        const unclearable = viewOf(id)?.pendingUnclearable === true;
+        if (unclearable && deps.host.isOn(id)) return json({ error: `plugin ${deps.host.label(id)} gives no way to clear a bot's data: turn it off first; finishing then forgets those deletions, and what it kept stays in its tables` }, 409);
         const recorded = await (deps.queued ?? ((job) => job()))(async () => {
           const shown = new Set(body.data.rows);
-          if (!deps.host.pending(id).some((row) => shown.has(row.id) && !row.withoutArchive)) return 0;
-          const count = deps.records?.finishWithoutArchive?.(id, body.data.rows, surface, (deps.now ?? Date.now)()) ?? 0;
+          const chosen = deps.host.pending(id).filter((row) => shown.has(row.id) && (unclearable || !row.withoutArchive));
+          if (chosen.length === 0) return 0;
+          let count: number;
+          if (unclearable) {
+            for (const row of chosen) deps.records?.removePending?.(row.id);
+            count = chosen.length;
+          } else count = deps.records?.finishWithoutArchive?.(id, body.data.rows, surface, (deps.now ?? Date.now)()) ?? 0;
           deps.host.pendingDecided(id);
           return count;
         });
         if (recorded === 0) return json({ error: `none of those is waiting for plugin ${deps.host.label(id)} any more: \`house plugin pending ${id}\` shows what is` }, 409);
-        deps.log(`plugin ${id}: the owner chose to finish ${recorded} deleted bot's data without the archive (${surface})`);
+        deps.log(unclearable
+          ? `plugin ${id}: the owner chose to forget ${recorded} pending deletion(s); what the plugin kept of those bots stays in its tables (${surface})`
+          : `plugin ${id}: the owner chose to finish ${recorded} deleted bot's data without the archive (${surface})`);
         const state = await applied();
-        return json({ plugin: viewOf(id)!, recorded, pending: deps.host.pending(id), ...state } satisfies PluginFinishView);
+        return json({ plugin: viewOf(id)!, recorded, pending: deps.host.pending(id), ...(unclearable ? { forgotten: true as const } : {}), ...state } satisfies PluginFinishView);
       }
       if (action === "settings") {
         const body = settingsBody.safeParse(await request.json().catch(() => undefined));

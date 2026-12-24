@@ -46,7 +46,9 @@ export function PluginRow({ plugin, onToggle, onFinish }: { plugin: PluginView; 
         <div className="stack gap-1">
           <p>It still keeps data of {pending.length === 1 ? "a deleted bot" : `${pending.length} deleted bots`}, {plugin.state === "active" || plugin.state === "degraded" ? "archived and cleared at each reload until it works" : "archived and cleared when it is next on"}:</p>
           <ul className="muted">{pending.map((row) => <li key={`${row.house}/${row.pet}/${row.since}`}>{pendingWords(row)}</li>)}</ul>
-          {undecided && plugin.pendingFailing && onFinish && <div><button type="button" className="btn small danger" onClick={onFinish}>Delete without archive</button></div>}
+          {plugin.pendingUnclearable && plugin.state !== "active" && plugin.state !== "degraded" && onFinish && <div><p className="muted">It gives no way to clear a bot's data: forgetting these deletions leaves what it kept in its tables.</p><button type="button" className="btn small danger" onClick={onFinish}>Forget these deletions</button></div>}
+          {plugin.pendingUnclearable && (plugin.state === "active" || plugin.state === "degraded") && <p className="muted">It gives no way to clear a bot's data: turn it off to forget these deletions (what it kept stays in its tables).</p>}
+          {!plugin.pendingUnclearable && undecided && plugin.pendingFailing && onFinish && <div><button type="button" className="btn small danger" onClick={onFinish}>Delete without archive</button></div>}
         </div>
       )}
     </li>
@@ -91,10 +93,22 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
   /** The owner's way out when the archive keeps failing: their data deleted without it, after a confirmation. */
   const finish = (plugin: PluginView) => {
     // Only the rows shown, not decided yet: one added after this page was loaded stays as it is.
-    const chosen = (plugin.pending ?? []).filter((row) => !row.withoutArchive);
-    return dialog.open({
+    const unclearable = plugin.pendingUnclearable === true;
+    const chosen = (plugin.pending ?? []).filter((row) => unclearable || !row.withoutArchive);
+    const bots = chosen.map((row) => `${row.house}/${row.pet}`).join(", ");
+    return dialog.open(unclearable ? {
+      title: `Forget ${plugin.label}'s pending deletions?`,
+      body: `${plugin.label} gives no way to clear a bot's data. Household forgets the pending deletions of ${bots}, but what the plugin kept of them is NOT deleted: it stays in its tables, and a new bot of the same name may see it once the plugin is on again.`,
+      confirmLabel: "Forget them",
+      danger: true,
+      onConfirm: async () => {
+        await api.finishPluginPending(plugin.id, chosen.map((row) => row.id));
+        notify(`${plugin.label}: the pending deletions are forgotten; its data of those bots stays`);
+        await load();
+      },
+    } : {
       title: `Delete ${plugin.label}'s data of deleted bots without archiving it?`,
-      body: `Household could not finish it. What the plugin kept of ${chosen.map((row) => `${row.house}/${row.pet}`).join(", ")} is deleted for good, without a copy in their archives.`,
+      body: `Household could not finish it. What the plugin kept of ${bots} is deleted for good, without a copy in their archives.`,
       confirmLabel: "Delete without archive",
       danger: true,
       onConfirm: async () => {

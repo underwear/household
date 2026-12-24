@@ -269,7 +269,7 @@ describe("the security review's probes: the token layer", () => {
   test("Bun's SQLite: which dangerous functions it has (fts3_tokenizer) and lacks (extension loading, files)", () => {
     const db = database();
     const has = (name: string) => db.query("SELECT 1 FROM pragma_function_list WHERE name = ?").all(name).length > 0;
-    expect([...DENIED_FUNCTIONS].map((name) => [name, has(name)])).toEqual([["fts3_tokenizer", true], ["load_extension", false], ["readfile", false], ["writefile", false], ["edit", false]]);
+    expect([...DENIED_FUNCTIONS].map((name) => [name, has(name)])).toEqual([["fts3_tokenizer", true], ["load_extension", false], ["readfile", false], ["writefile", false], ["edit", false], ["rtreecheck", true]]);
   });
 
   test("a CTE never takes the name of SQLite's eponymous tables, which it would reach out of its scope", () => {
@@ -361,5 +361,51 @@ describe("the second layer: what SQLite compiled of a statement", () => {
     // A schema change lets all of them go: each prepared and judged again by what it reaches now.
     sql.run("ALTER TABLE p_notes__items ADD COLUMN more TEXT");
     expect(first.get()).toEqual({ n: 1 });
+  });
+});
+
+describe("virtual table options (re-review N1, minor 1)", () => {
+  test("token layer: FTS4 compress/uncompress refused, tokenizers only SQLite's own, R*Tree columns only", () => {
+    for (const sql of [
+      "CREATE VIRTUAL TABLE p_notes__f4 USING fts4(a, compress=fts3_tokenizer, uncompress=hex)",
+      "CREATE VIRTUAL TABLE p_notes__f4 USING fts4(a, uncompress=hex)",
+    ]) expect([sql, refusal(sql)]).toEqual([sql, expect.stringContaining("option calls a function from SQLite's own SQL")]);
+    for (const sql of [
+      "CREATE VIRTUAL TABLE p_notes__t USING fts4(a, tokenize=mine)",
+      "CREATE VIRTUAL TABLE p_notes__t USING fts3(a, tokenize mine)",
+      "CREATE VIRTUAL TABLE p_notes__t USING fts5(a, tokenize='porter mine')",
+      "CREATE VIRTUAL TABLE p_notes__t USING fts5(a, tokenize=\"icu\")",
+      "CREATE VIRTUAL TABLE p_notes__t USING fts4(a, tokenize=)",
+    ]) expect([sql, refusal(sql)]).toEqual([sql, expect.stringContaining("is not one SQLite has built in")]);
+    expect(refusal("CREATE VIRTUAL TABLE p_notes__r USING rtree(id, a, b, x=1)")).toContain("an R*Tree table takes column names only");
+    for (const sql of [
+      "CREATE VIRTUAL TABLE p_notes__t USING fts4(a, tokenize=unicode61 \"remove_diacritics=0\")",
+      "CREATE VIRTUAL TABLE p_notes__t USING fts3(a, tokenize porter)",
+      "CREATE VIRTUAL TABLE p_notes__t USING fts5(a, tokenize='porter unicode61')",
+      "CREATE VIRTUAL TABLE p_notes__t USING fts5(a, tokenize='unicode61 remove_diacritics 2', prefix='2 3', content='', detail=column)",
+      "CREATE VIRTUAL TABLE p_notes__t USING fts5(a, tokenize=trigram)",
+      "CREATE VIRTUAL TABLE p_notes__r USING rtree(id, a, b, +aux)",
+    ]) expect([sql, refusal(sql)]).toEqual([sql, undefined]);
+  });
+
+  test("schema change layer: a virtual table made with options the tokens never saw is checked from its stored definition", () => {
+    const db = database();
+    const read: SqlReader = (text, ...params) => db.query(text).all(...params) as never;
+    const made = (sql: string) => db.transaction(() => judgedSchemaChange(read, notes, () => db.run(sql))).immediate();
+    expect(() => made("CREATE VIRTUAL TABLE p_notes__f4 USING fts4(a, compress=fts3_tokenizer, uncompress=hex)")).toThrow("option calls a function from SQLite's own SQL");
+    expect(() => made("CREATE VIRTUAL TABLE p_notes__t USING fts4(a, tokenize=porter)")).not.toThrow();
+    expect(schemaNames(db).has("p_notes__f4")).toBe(false);
+  });
+
+  test("second layer, a schema change alone: another's virtual table or SQLite's schema never copied into a table; ALTER and DROP of its own pass", () => {
+    const db = database();
+    db.run("CREATE VIRTUAL TABLE p_notes__s USING fts5(t)");
+    for (const sql of ["CREATE TABLE p_notes__c AS SELECT * FROM pet_memory_search", "CREATE TABLE p_notes__c AS SELECT * FROM pragma_table_list"]) {
+      expect([sql, compiledRefusal(sql, notes, db, true)]).toEqual([sql, expect.stringContaining("it reaches a virtual table that is not its own")]);
+    }
+    expect(compiledRefusal("CREATE TABLE p_notes__c AS SELECT * FROM sqlite_schema", notes, db, true)).toContain(`it reaches "sqlite_schema"`);
+    for (const sql of ["CREATE TABLE p_notes__c AS SELECT * FROM p_notes__s", "ALTER TABLE p_notes__items RENAME TO p_notes__entries", "ALTER TABLE p_notes__more ADD COLUMN x TEXT", "ALTER TABLE p_notes__s RENAME TO p_notes__s2", "DROP TABLE p_notes__more", "DROP TABLE p_notes__s", "CREATE VIRTUAL TABLE p_notes__s3 USING fts5(t)", "CREATE INDEX p_notes__ix ON p_notes__items (text)"]) {
+      expect([sql, compiledRefusal(sql, notes, db, true)]).toEqual([sql, undefined]);
+    }
   });
 });

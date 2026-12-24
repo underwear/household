@@ -182,17 +182,24 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
     say(`plugin ${label} still keeps data of ${view.pending.length === 1 ? "a deleted bot" : `${view.pending.length} deleted bots`}: ${view.plugin.state === "active" || view.plugin.state === "degraded" ? "tried again at each reload" : "finished when it is next on"}`);
     for (const row of view.pending) say(pendingLine(row));
     if (!values["finish-without-archive"]) {
-      if (view.plugin.pendingFailing) say(`finishing it keeps failing: if its archive is what fails, \`house plugin pending ${id} --finish-without-archive\` deletes that data without it`);
+      if (view.plugin.pendingUnclearable) say(`it gives no way to clear a bot's data: turned off, \`house plugin pending ${id} --finish-without-archive\` forgets these deletions, and what it kept stays in its tables`);
+      else if (view.plugin.pendingFailing) say(`finishing it keeps failing: if its archive is what fails, \`house plugin pending ${id} --finish-without-archive\` deletes that data without it`);
       return true;
     }
     // Only the rows shown here, not decided yet: one added after this list was read stays as it is.
-    const chosen = view.pending.filter((row) => !row.withoutArchive);
+    const unclearable = view.plugin.pendingUnclearable === true;
+    if (unclearable && (view.plugin.state === "active" || view.plugin.state === "degraded")) throw new HouseholdError(`plugin ${label} gives no way to clear a bot's data: turn it off first (\`house plugin disable ${id}\`); finishing then forgets these deletions`);
+    const chosen = view.pending.filter((row) => unclearable || !row.withoutArchive);
     if (chosen.length === 0) { say(`plugin ${label}: each of them is already to be deleted without its archive`); return true; }
     const bots = chosen.map((row) => `${inline(row.house)}/${inline(row.pet)}`).join(", ");
-    if (!values.yes && !(await confirm(`Delete what ${label} kept of ${bots} without archiving it? It is gone for good. [y/N] `))) throw new HouseholdError("nothing changed (add --yes to finish it without being asked)");
+    const question = unclearable
+      ? `${label} gives no way to clear a bot's data. Forget the pending deletions of ${bots}? What it kept of them is NOT deleted: it stays in its tables, and a new bot of the same name may see it once the plugin is on again. [y/N] `
+      : `Delete what ${label} kept of ${bots} without archiving it? It is gone for good. [y/N] `;
+    if (!values.yes && !(await confirm(question))) throw new HouseholdError("nothing changed (add --yes to finish it without being asked)");
     const done = await request<PluginFinishView>("POST", `${pluginPath(id)}/pending/finish`, { withoutArchive: true, rows: chosen.map((row) => row.id) });
     if (values.json) { sayJson(done); return true; }
     const left = done.pending.filter((row) => chosen.some((each) => each.id === row.id)).length;
+    if (done.forgotten) { say(`plugin ${inline(done.plugin.label)}: the pending deletions of ${bots} are forgotten; what it kept of them stays in its tables`); return true; }
     say(`plugin ${inline(done.plugin.label)}: recorded for ${bots}; ${left === 0 ? "their data is cleared, without the archive" : `cleared without the archive when the plugin is next on`}${done.applying ? " (still applying: house status shows when it is done)" : ""}`);
     return true;
   }

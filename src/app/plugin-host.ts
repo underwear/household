@@ -111,6 +111,11 @@ export interface PluginView {
   pending?: PendingView[];
   /** Finishing that data failed (as it was turned on, or at the last reload while on): finishing it without the archive is the way out. */
   pendingFailing?: true;
+  /**
+   * It gives no way to clear a bot's data at all: finishing then forgets those deletions, only while it is off, and what
+   * it kept of those bots stays in its tables (a bot of the same name may see it once it is on again).
+   */
+  pendingUnclearable?: true;
 }
 
 /** A deleted bot's data a plugin still keeps, as the API shows it. */
@@ -166,6 +171,8 @@ interface Entry {
   drainFailed?: true;
   /** On, and its deleted bots' data could not be finished at the last reload. */
   drainFailing?: true;
+  /** That failure: it gives no way to clear a bot's data (no `botData`). Finishing then forgets the rows, while it is off. */
+  drainNoHook?: true;
 }
 
 interface Activation {
@@ -1564,7 +1571,13 @@ export class PluginHost {
     const run = Promise.resolve().then(() => this.deps.drain!(entry.id, hook));
     this.draining.add(entry.id);
     void run.then(() => undefined, () => undefined).finally(() => this.draining.delete(entry.id));
-    await timed(run, this.timeout("activate"), "draining did not finish within its time");
+    try {
+      await timed(run, this.timeout("activate"), "draining did not finish within its time");
+      delete entry.drainNoHook;
+    } catch (error) {
+      if (hook) delete entry.drainNoHook; else entry.drainNoHook = true;
+      throw error;
+    }
   }
 
   /** Its settings as the config has them now; its listeners told when they changed. */
@@ -1684,6 +1697,7 @@ export class PluginHost {
         ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
         ...(pending.length ? { pending } : {}),
         ...(entry.drainFailed || entry.drainFailing ? { pendingFailing: true as const } : {}),
+        ...((entry.drainFailed || entry.drainFailing) && entry.drainNoHook ? { pendingUnclearable: true as const } : {}),
       };
     });
   }

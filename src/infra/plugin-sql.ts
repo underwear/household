@@ -20,7 +20,9 @@ import { MigrationRegistry, sqlTokens, type OwnerMigration, type OwnerProblem, t
  *   one as part of a name, the tokens would not).
  * - `fts3_tokenizer`, and functions that reach files or load code, wherever they are called; `zeroblob`/`randomblob`
  *   but with a literal size of at most `MAX_BLOB_BYTES`; AUTOINCREMENT (its counters live in SQLite's own table);
- * - a CTE named like SQLite's eponymous tables (`pragma_*`, `dbstat`, `json_each`, …), which it would reach out of scope.
+ * - a CTE named like SQLite's eponymous tables (`pragma_*`, `dbstat`, `json_each`, …), which it would reach out of scope;
+ * - in a virtual table's arguments: an R*Tree's anything but column names; an FTS tokenizer SQLite doesn't build in,
+ *   FTS4's `compress`/`uncompress` (functions called from the module's own SQL, which no layer sees).
  * Every statement of a text split by `;` is checked; `query` takes one. A trigger's body is checked statement by
  * statement. An FTS table's shadow tables (`<fts>_data`, …) are their table's owner's.
  *
@@ -30,6 +32,12 @@ import { MigrationRegistry, sqlTokens, type OwnerMigration, type OwnerProblem, t
  * Plugin code that builds SQL from text a bot gave it is an honest bug, and these layers are what keeps it from
  * reaching Household's own tables (sessions, credentials, approvals, chats). They are no boundary against a plugin's
  * code itself, which runs as Household (§7.1).
+ *
+ * Known limits, accepted (plugins are trusted code; the guard is for their honest mistakes):
+ * - memory a statement makes from sizes computed as it runs (`printf('%.*c', 900000000, 'x')`, `replace`, a recursive
+ *   CTE) is not bounded: no heap limit is set on the connection Household shares with its plugins;
+ * - Household's core must never write a table a plugin owns (a legacy-granted one included): a trigger the plugin hangs
+ *   on it would run inside core's statement, which neither layer judges.
  */
 
 /** Whose schema objects a plugin's SQL may name. */
@@ -49,6 +57,9 @@ export class PluginSqlRefused extends HouseholdError {}
 const SHADOW_SUFFIXES = ["_data", "_idx", "_content", "_docsize", "_config", "_segments", "_segdir", "_stat", "_node", "_rowid", "_parent"];
 /** The virtual table modules a plugin may make tables of. */
 const MODULES = new Set(["fts3", "fts4", "fts5", "rtree"]);
+/** The tokenizers SQLite builds into FTS5 and FTS3/4: a plugin's FTS table names one of these only. */
+const FTS5_TOKENIZERS = new Set(["unicode61", "ascii", "porter", "trigram"]);
+const FTS3_TOKENIZERS = new Set(["simple", "porter", "unicode61"]);
 /** The table-valued functions a plugin may read from. */
 const TABLE_FUNCTIONS = new Set(["json_each", "json_tree"]);
 /** The statements a plugin may run (their first word, after a WITH clause for the first five). */
@@ -59,9 +70,10 @@ const FROM_ENDS = new Set(["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION"
 /**
  * SQL functions no plugin may call: `fts3_tokenizer` (Bun's SQLite has it: it hands out a native pointer, and takes one
  * back), and those a SQLite build may carry that reach files or load code (`load_extension`, `readfile`, `writefile`,
- * `edit`: absent from Bun's 3.43 build, which omits extension loading, refused all the same).
+ * `edit`: absent from Bun's 3.43 build, which omits extension loading, refused all the same), and `rtreecheck` (it
+ * reads any R*Tree table it is named).
  */
-export const DENIED_FUNCTIONS = new Set(["fts3_tokenizer", "load_extension", "readfile", "writefile", "edit"]);
+export const DENIED_FUNCTIONS = new Set(["fts3_tokenizer", "load_extension", "readfile", "writefile", "edit", "rtreecheck"]);
 /** Functions that make a blob of a size they are given: only a literal size, at most this. */
 const BLOB_FUNCTIONS = new Set(["zeroblob", "randomblob"]);
 export const MAX_BLOB_BYTES = 1024 * 1024;
@@ -330,10 +342,46 @@ class StatementCheck {
     if (this.word(at) !== "USING") this.refuse("it is not clear which module the virtual table uses");
     const module = unquoted(this.tokens[at + 1]);
     if (module === undefined || !MODULES.has(module)) this.refuse(`the virtual table module ${shown(module ?? "")} is not one a plugin may use (fts3, fts4, fts5, rtree)`);
-    for (let k = at + 2; k < this.tokens.length; k++) {
-      if (unquoted(this.tokens[k]) !== "content" || !this.is(k + 1, "=")) continue;
-      const content = unquoted(this.tokens[k + 2]);
-      if (content === undefined) this.refuse("it is not clear which table its FTS content is");
+    if (!this.is(at + 2, "(")) return;
+    // Its arguments, split at the commas of its own parentheses, as the module is handed them.
+    const close = this.skipParens(at + 2) - 1;
+    const args: Token[][] = [[]];
+    let depth = 0;
+    for (let k = at + 3; k < close; k++) {
+      if (this.is(k, "(")) depth++;
+      else if (this.is(k, ")")) depth--;
+      if (depth === 0 && this.is(k, ",")) { args.push([]); continue; }
+      args.at(-1)!.push(this.tokens[k]!);
+    }
+    for (const arg of args) if (arg.length) this.virtualArgument(module, arg);
+  }
+
+  /**
+   * One argument of a virtual table: an R*Tree's only ever a column; an FTS table's options held to what Household can
+   * judge. Its tokenizer is one SQLite has built in (a module's own code, never a function a plugin names), FTS4's
+   * `compress`/`uncompress` (functions its internal SQL calls, which no layer of the guard sees) are refused, and its
+   * external `content=` is the plugin's own table, or none.
+   */
+  private virtualArgument(module: string, arg: Token[]): void {
+    if (module === "rtree") {
+      if (arg.some((token) => token.kind === "other" && token.text !== "+")) this.refuse("an R*Tree table takes column names only");
+      return;
+    }
+    const key = unquoted(arg[0]);
+    const option = arg[1]?.kind === "other" && arg[1].text === "=";
+    // FTS3/4 also take `tokenize porter`, with no `=`.
+    if (key === "tokenize" && (option || module !== "fts5")) {
+      const words = arg.slice(option ? 2 : 1).flatMap((token) => (unquoted(token) ?? token.text).split(/\s+/)).filter(Boolean);
+      const known = module === "fts5" ? FTS5_TOKENIZERS : FTS3_TOKENIZERS;
+      const named = module === "fts5" && words[0] === "porter" && words.length > 1 ? [words[0], words[1]!] : words.slice(0, 1);
+      if (named.length === 0 || named.some((word) => !known.has(word))) this.refuse(`the tokenizer ${shown(named.join(" "))} is not one SQLite has built in (${[...known].join(", ")})`);
+      return;
+    }
+    if (!option) return;
+    if (key === "compress" || key === "uncompress") this.refuse(`FTS4's ${key} option calls a function from SQLite's own SQL, which Household can't judge: it is not a plugin's`);
+    if (key === "content") {
+      const content = unquoted(arg[2]);
+      if (content === undefined || arg.length > 3) this.refuse("it is not clear which table its FTS content is");
       if (content !== "") this.ownOnly(content, "the FTS table's content");
     }
   }
@@ -500,26 +548,31 @@ function ownVirtualTables(read: SqlReader, scope: SqlScope): Set<string> {
 /** The second layer for one statement (see above): throws a `PluginSqlRefused` for the first thing it reaches that is not the plugin's. */
 export function inspectCompiled(read: SqlReader, sql: string, scope: SqlScope, ddl: boolean): void {
   const refuse = (words: string): never => { throw new PluginSqlRefused(`plugin ${scope.label}'s SQL: ${words}`); };
+  // SQLite's own schema: a schema change writes it, and ALTER and DROP read it to rewrite it; a CREATE only ever writes
+  // it, so a CREATE that reads it (`CREATE TABLE … AS SELECT * FROM sqlite_schema`) would copy it into a table.
+  const verb = sqlTokens(sql)[0]?.text.toUpperCase();
+  const readsSchema = ddl && (verb === "ALTER" || verb === "DROP");
   const ops = read<CompiledOp>("SELECT opcode, p1, p2, p3, p4, p5 FROM bytecode(?)", sql);
   let roots: Set<string> | undefined;
   let virtual: Set<string> | undefined;
-  const root = (db: number, page: number) => {
+  const root = (db: number, page: number, writes: boolean) => {
     if (db > 1) refuse("it reaches another database: a plugin reaches only Household's");
-    if (ddl && page === 1) return; // a schema change writes SQLite's schema; what it wrote is judged after it ran
+    if (page === 1 && (writes ? ddl : readsSchema)) return; // a schema change's own work on SQLite's schema; what it wrote is judged after it ran
     roots ??= ownRoots(read, scope);
     if (!roots.has(`${db}:${page}`)) refuse(`it reaches ${shown(rootName(read, db, page))}, which is not its own: its tables are named ${scope.prefix}…`);
   };
   for (const op of ops) {
     if (ROOT_OPENS.has(op.opcode)) {
       if (op.p5 & P2_IS_REGISTER) { if (!ddl) refuse("it opens a table SQLite cannot name"); continue; }
-      root(op.p3, op.p2);
-    } else if (op.opcode === "Clear") root(op.p2, op.p1);
-    else if (op.opcode === "Destroy") root(op.p3, op.p1);
+      root(op.p3, op.p2, op.opcode === "OpenWrite");
+    } else if (op.opcode === "Clear") root(op.p2, op.p1, false);
+    else if (op.opcode === "Destroy") root(op.p3, op.p1, false);
     else if (FUNCTION_OPS.has(op.opcode)) {
       const name = String(op.p4 ?? "").replace(/\(.*$/, "").toLowerCase();
       if (DENIED_FUNCTIONS.has(name) || (!ddl && name.startsWith("sqlite_"))) refuse(`the function ${shown(name)} is not one a plugin may call`);
     }
-    if (!ddl && typeof op.p4 === "string" && op.p4.startsWith("vtab:")) {
+    // A schema change too: the only virtual tables one of the plugin's own reaches are its own.
+    if (typeof op.p4 === "string" && op.p4.startsWith("vtab:")) {
       virtual ??= ownVirtualTables(read, scope);
       if (!virtual.has(op.p4)) refuse("it reaches a virtual table that is not its own (only its own FTS and R*Tree tables, json_each and json_tree)");
     }
@@ -554,6 +607,9 @@ function inspectSchemaChange(read: SqlReader, before: Map<string, SchemaRow>, sc
     const row = (now ?? was)!;
     const own = row.name.toLowerCase().startsWith("sqlite_autoindex_") ? scope.own(row.tbl) : scope.own(row.name) && scope.own(row.tbl);
     if (!own) throw new PluginSqlRefused(`plugin ${scope.label}'s SQL: it changed ${shown(row.name)}, which is not its own: its tables are named ${scope.prefix}…`);
+    // A virtual table or trigger it made or rewrote: its stored definition checked again (module, options, body), so
+    // what it holds never rests on how the statement that made it was read.
+    if (now?.sql && (now.type === "trigger" || /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(now.sql))) checkPluginSql(now.sql, scope, new Set());
     if (now?.type === "view") inspectCompiled(read, `SELECT * FROM ${now.db === 1 ? "temp" : "main"}."${now.name.replaceAll('"', '""')}"`, scope, false);
   }
 }

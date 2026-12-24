@@ -104,8 +104,9 @@ bot's data stays off with why. You can then choose to delete that data without a
 confirm. Household records your choice for those bots only (a bot deleted after you looked is not among them), and the
 plugin clears that data, unarchived, when it next starts. Nothing of it can be brought back.
 
-A new version of a plugin may no longer clear bots' data at all. Then finishing without the archive makes Household
-forget those pending deletions: what the plugin kept of those bots stays in its tables.
+A new version of a plugin may no longer clear bots' data at all. Then the only way out is to forget those pending
+deletions, with the plugin off: Household forgets them, but what the plugin kept of those bots is not deleted. It stays
+in the plugin's tables, and a new bot of the same name may see it once the plugin is on again.
 
 ## When a plugin goes wrong
 
