@@ -486,6 +486,9 @@ export class ApprovalService {
       }
       live.controller.abort();
     }
+    // Every expiry still scheduled goes too (one being decided or carried out as it stopped kept its timer): none fires
+    // into a stopped service, whose store may be closed by then.
+    for (const live of this.live.values()) live.cancelExpiry?.();
   }
 
   /**
@@ -673,6 +676,7 @@ export class ApprovalService {
     if (!live) return;
     const wait = Math.max(0, at - this.now());
     live.cancelExpiry = this.after(Math.min(wait, TIMER_MAX), () => {
+      if (this.stopped) return;
       if (this.now() < at) return this.expireAt(id, at);
       if (live.lockedAt !== undefined) { live.expiredLocked = true; return; }
       this.expire(id);

@@ -61,6 +61,21 @@ function setup() {
   return { store, time, lines, service, record, waiting };
 }
 
+test("stopped, the service keeps no timer: an expiry due later touches nothing (its store may be closed by then), whatever its records were doing", async () => {
+  const s = setup();
+  // One waiting, one being decided (its check held), one being carried out (its execution held).
+  s.waiting({}, { durable: false });
+  const deciding = s.waiting({ recheck: () => new Promise<void>(() => {}) });
+  void s.service.decide(deciding.id, "approve", { via: "admin", fingerprint: deciding.record.fingerprint });
+  const executing = s.waiting({ execute: () => new Promise(() => {}) });
+  void s.service.decide(executing.id, "approve", { via: "admin", fingerprint: executing.record.fingerprint });
+  await Bun.sleep(0);
+  s.service.stop();
+  s.store.close();
+  // Their expiry's time comes: nothing reads the closed store.
+  expect(() => s.time.tick(700_000)).not.toThrow();
+});
+
 test("an approval is claimed once: a second decision meanwhile is refused as being decided, one after it as decided elsewhere; it executes once", async () => {
   const s = setup();
   let release!: () => void;
