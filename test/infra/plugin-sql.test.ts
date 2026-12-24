@@ -172,7 +172,7 @@ describe("the guarded handle (ctx.storage)", () => {
 describe("the guard on migration steps", () => {
   const run = (fn: () => unknown) => fn();
   const storage = (db: Database) => new SqlitePluginStorage(db, () => "aside");
-  const migrate = (db: Database, steps: PluginMigration[], scope: SqlScope = notes) => storage(db).migrate("notes", guardedSteps(steps, scope, () => schemaNames(db), (_what, fn) => run(fn)));
+  const migrate = (db: Database, steps: PluginMigration[], scope: SqlScope = notes) => storage(db).migrate("notes", guardedSteps(steps, scope, () => schemaNames(db), (_what, fn) => run(fn), finalized(db)));
 
   test("its own steps run, SQL and functions, and record its version; nothing but its own objects is made", () => {
     const db = new Database(":memory:");
@@ -186,6 +186,17 @@ describe("the guard on migration steps", () => {
     expect(storage(db).version("notes")).toBe(2);
     expect([...schemaNames(db)].filter((name) => !before.has(name)).sort()).toEqual(["p_notes__by_text", "p_notes__items"]);
     expect(db.query("SELECT text FROM p_notes__items").all()).toEqual([{ text: "first" }]);
+  });
+
+  test("a step that reads, copies and drops its own tables runs: nothing the guard compiled to judge holds a table locked", () => {
+    const db = new Database(":memory:");
+    db.run("CREATE TABLE owner_versions (owner TEXT PRIMARY KEY, version INTEGER NOT NULL)");
+    expect(migrate(db, [
+      "CREATE TABLE p_notes__old (x)",
+      "INSERT INTO p_notes__old VALUES (1); CREATE TABLE p_notes__new AS SELECT * FROM p_notes__old; DROP TABLE p_notes__old",
+      (sql) => { sql.query("SELECT * FROM p_notes__new").all(); sql.run("ALTER TABLE p_notes__new RENAME TO p_notes__kept"); sql.run("DROP TABLE p_notes__kept"); return undefined; },
+    ])).toBeUndefined();
+    expect([...schemaNames(db)].filter((name) => name.startsWith("p_notes__"))).toEqual([]);
   });
 
   test("a step is judged by what SQLite compiled of it too, statement by statement", () => {
@@ -227,7 +238,7 @@ describe("the guard on migration steps", () => {
 
 /** The second layer alone: what SQLite compiled of `sql`, judged; undefined when it passes. */
 const compiledRefusal = (sql: string, scope: SqlScope = notes, db = database(), ddl = false) => {
-  const read: SqlReader = (text, ...params) => db.query(text).all(...params) as never;
+  const read: SqlReader = finalized(db);
   try { inspectCompiled(read, sql, scope, ddl); return undefined; } catch (error) {
     if (!(error instanceof PluginSqlRefused)) throw error;
     return error.message;
@@ -266,10 +277,21 @@ describe("the security review's probes: the token layer", () => {
     expect(refusal("CREATE TABLE p_notes__n (id INTEGER PRIMARY KEY AUTOINCREMENT)")).toContain("AUTOINCREMENT keeps its counters in SQLite's own table");
   });
 
-  test("Bun's SQLite: which dangerous functions it has (fts3_tokenizer) and lacks (extension loading, files)", () => {
+  test("every denied function is refused whatever this build has (Bun's macOS build has fts3_tokenizer and rtreecheck; its Linux build load_extension too)", () => {
     const db = database();
-    const has = (name: string) => db.query("SELECT 1 FROM pragma_function_list WHERE name = ?").all(name).length > 0;
-    expect([...DENIED_FUNCTIONS].map((name) => [name, has(name)])).toEqual([["fts3_tokenizer", true], ["load_extension", false], ["readfile", false], ["writefile", false], ["edit", false], ["rtreecheck", true]]);
+    const has = (name: string) => { try { return db.query("SELECT 1 FROM pragma_function_list WHERE name = ?").all(name).length > 0; } catch { return false; } };
+    for (const name of DENIED_FUNCTIONS) {
+      expect([name, refusal(`SELECT ${name}('x') FROM p_notes__items`)]).toEqual([name, expect.stringContaining("is not one a plugin may call")]);
+      // The second layer names it too, where this build compiles it at all.
+      if (has(name)) expect([name, compiledRefusal(`SELECT ${name}('x')`, notes, db)]).toEqual([name, expect.stringContaining(`the function "${name}" is not one a plugin may call`)]);
+    }
+  });
+
+  test("the names no CTE may take include the eponymous tables a build has but does not list (json_each), or lists nothing of", () => {
+    const db = database();
+    const unlisted = { query: db.query.bind(db), prepare: (sql: string) => { if (sql.includes("pragma_module_list")) throw new Error("no such table: pragma_module_list"); return db.prepare(sql); } } as unknown as Database;
+    const names = schemaNames(unlisted);
+    for (const name of ["json_each", "json_tree", "dbstat", "bytecode", "pets"]) expect([name, names.has(name)]).toEqual([name, true]);
   });
 
   test("a CTE never takes the name of SQLite's eponymous tables, which it would reach out of its scope", () => {
@@ -288,6 +310,26 @@ describe("the second layer: what SQLite compiled of a statement", () => {
     for (const sql of ["SELECT * FROM p_notes__items JOIN p_notes__more ON item = p_notes__items.id", "INSERT INTO p_notes__items (text) VALUES ('x')", "DELETE FROM p_notes__items", "SELECT * FROM p_notes__items WHERE text = 'x'"]) expect([sql, compiledRefusal(sql)]).toEqual([sql, undefined]);
   });
 
+  test("the second layer runs on any build (EXPLAIN, a trigger's program listed after the statement's); where it can't, it refuses", () => {
+    const db = database();
+    db.run("CREATE TRIGGER p_notes__t AFTER INSERT ON p_notes__items BEGIN DELETE FROM pets; END");
+    const listed = db.query<{ opcode: string; p4: unknown }, []>("EXPLAIN INSERT INTO p_notes__items (text) VALUES ('x')").all();
+    expect(listed.filter((op) => op.opcode === "Init").length).toBe(2);
+    expect(listed.some((op) => String(op.p4).includes("TRIGGER p_notes__t"))).toBe(true);
+    const read: SqlReader = finalized(db);
+    // A build that would not list the triggers' programs: never taken on trust.
+    const mainOnly: SqlReader = (text, ...params) => {
+      const rows = read<{ opcode: string }>(text, ...params);
+      return (text.startsWith("EXPLAIN") ? rows.slice(0, rows.findIndex((op, index) => index > 0 && op.opcode === "Init")) : rows) as never;
+    };
+    expect(() => inspectCompiled(mainOnly, "INSERT INTO p_notes__items (text) VALUES ('x')", notes, false)).toThrow("this Household's SQLite does not show the triggers it fires");
+    // A build with no EXPLAIN: no plugin SQL runs.
+    const noExplain: SqlReader = (text, ...params) => { if (text.startsWith("EXPLAIN")) throw new Error("near \"EXPLAIN\": syntax error"); return read(text, ...params); };
+    expect(() => inspectCompiled(noExplain, "SELECT * FROM p_notes__items", notes, false)).toThrow("this Household's SQLite can't check plugin storage (it has no EXPLAIN)");
+    // A statement that does not compile: SQLite's own error, as it is.
+    expect(() => inspectCompiled(read, "SELECT * FROM p_notes__nothing", notes, false)).toThrow("no such table");
+  });
+
   test("a view and a trigger are judged by what they reach: the view's query, the trigger's program with the statement that fires it", () => {
     const db = database();
     db.run("CREATE VIEW p_notes__leak AS SELECT secret FROM pets");
@@ -300,8 +342,11 @@ describe("the second layer: what SQLite compiled of a statement", () => {
     expect(compiledRefusal("SELECT * FROM pet_memory_search WHERE pet_memory_search MATCH 'x'", memory)).toBeUndefined();
     expect(compiledRefusal("INSERT INTO pet_memory_search (rowid, key, value) VALUES (1, 'k', 'v')", memory)).toBeUndefined();
     expect(compiledRefusal("SELECT j.value FROM json_each('[1]') AS j, json_tree('{}')")).toBeUndefined();
-    for (const sql of ["SELECT * FROM pragma_table_list", "SELECT * FROM pragma_database_list", "SELECT * FROM dbstat", "SELECT * FROM pet_memory_search", "SELECT * FROM bytecode('SELECT 1')"]) {
-      expect([sql, compiledRefusal(sql)]).toEqual([sql, expect.stringContaining("it reaches a virtual table that is not its own")]);
+    const db = database();
+    // dbstat and bytecode are build options: judged where this build has them.
+    const compiles = (sql: string) => { try { db.prepare(sql).finalize(); return true; } catch { return false; } };
+    for (const sql of ["SELECT * FROM pragma_table_list", "SELECT * FROM pragma_database_list", "SELECT * FROM pet_memory_search", "SELECT * FROM dbstat", "SELECT * FROM bytecode('SELECT 1')"].filter(compiles)) {
+      expect([sql, compiledRefusal(sql, notes, db)]).toEqual([sql, expect.stringContaining("it reaches a virtual table that is not its own")]);
     }
   });
 
@@ -313,7 +358,7 @@ describe("the second layer: what SQLite compiled of a statement", () => {
 
   test("a schema change is judged by what it changed: another's object made or changed is refused", () => {
     const db = database();
-    const read: SqlReader = (text, ...params) => db.query(text).all(...params) as never;
+    const read: SqlReader = finalized(db);
     for (const sql of ["CREATE VIEW p_notes__leak AS SELECT secret FROM pets", "CREATE TRIGGER p_notes__t AFTER DELETE ON pets BEGIN SELECT 1; END", "CREATE TABLE leaked (x)", "DROP TABLE state", "ALTER TABLE pets RENAME TO p_notes__pets"]) {
       expect(() => db.transaction(() => judgedSchemaChange(read, notes, () => db.run(sql))).immediate()).toThrow(PluginSqlRefused);
     }
@@ -390,7 +435,7 @@ describe("virtual table options (re-review N1, minor 1)", () => {
 
   test("schema change layer: a virtual table made with options the tokens never saw is checked from its stored definition", () => {
     const db = database();
-    const read: SqlReader = (text, ...params) => db.query(text).all(...params) as never;
+    const read: SqlReader = finalized(db);
     const made = (sql: string) => db.transaction(() => judgedSchemaChange(read, notes, () => db.run(sql))).immediate();
     expect(() => made("CREATE VIRTUAL TABLE p_notes__f4 USING fts4(a, compress=fts3_tokenizer, uncompress=hex)")).toThrow("option calls a function from SQLite's own SQL");
     expect(() => made("CREATE VIRTUAL TABLE p_notes__t USING fts4(a, tokenize=porter)")).not.toThrow();
@@ -412,3 +457,8 @@ describe("virtual table options (re-review N1, minor 1)", () => {
     }
   });
 });
+
+/** A reader as the guard's own: each statement finalized at once (an EXPLAIN left open locks its tables). */
+function finalized(db: Database): SqlReader {
+  return (text, ...params) => { const statement = db.prepare(text); try { return statement.all(...params) as never; } finally { statement.finalize(); } };
+}

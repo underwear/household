@@ -864,7 +864,7 @@ export class PluginHost {
       }
     }
     const gen = entry.describeGen;
-    const steps = guardedSteps(migrations, this.scopeOf(entry), () => storage.schema(), (what, fn) => this.call(entry.id, gen, what, fn));
+    const steps = guardedSteps(migrations, this.scopeOf(entry), () => storage.schema(), (what, fn) => this.call(entry.id, gen, what, fn), storage.reader());
     let problem: OwnerProblem | undefined;
     try { problem = storage.migrate(entry.id, steps); } catch (error) {
       this.failRun(entry, `${this.failureWords(entry, "upgrading its data", error)}; its data is left as it was`);

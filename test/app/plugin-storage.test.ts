@@ -78,6 +78,16 @@ describe("a plugin's data at the start", () => {
     expect(lines).toContain("info plugin Notes: the database is copied aside to /backups/pre-migrate-notes before its data is upgraded (0 → 2)");
   });
 
+  test("a migration that copies and drops its own tables runs through the host's storage: nothing the guard compiled holds a lock", async () => {
+    const { host, storage } = setup([{ manifest: manifest("notes"), load: async () => ({
+      migrations: ["CREATE TABLE p_notes__old (x)", "INSERT INTO p_notes__old VALUES (1); CREATE TABLE p_notes__new AS SELECT * FROM p_notes__old; DROP TABLE p_notes__old"],
+      activate: () => undefined,
+    }) }]);
+    await start(host, on("notes"));
+    expect(view(host, "notes").state).toBe("active");
+    expect([...storage.schema()].filter((name) => name.startsWith("p_notes__"))).toEqual(["p_notes__new"]);
+  });
+
   test("up to date, nothing is copied aside; a plugin with no migrations records no version", async () => {
     const { host, storage, events } = setup([
       { manifest: manifest("notes"), load: async () => ({ migrations: ["CREATE TABLE p_notes__items (id INTEGER)"], activate: () => undefined }) },

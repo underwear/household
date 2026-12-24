@@ -68,10 +68,10 @@ const SCHEMA = new Set(["CREATE", "DROP", "ALTER"]);
 /** The words that end a FROM list at its own depth (not ON: a comma after a join's constraint joins again, `a JOIN b ON … , c`). */
 const FROM_ENDS = new Set(["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "RETURNING"]);
 /**
- * SQL functions no plugin may call: `fts3_tokenizer` (Bun's SQLite has it: it hands out a native pointer, and takes one
- * back), and those a SQLite build may carry that reach files or load code (`load_extension`, `readfile`, `writefile`,
- * `edit`: absent from Bun's 3.43 build, which omits extension loading, refused all the same), and `rtreecheck` (it
- * reads any R*Tree table it is named).
+ * SQL functions no plugin may call, whether this build has them or not: `fts3_tokenizer` (Bun's SQLite has it on macOS
+ * and Linux: it hands out a native pointer, and takes one back), those that reach files or load code
+ * (`load_extension`: in Bun's Linux build; `readfile`, `writefile`, `edit`: shell extensions), and `rtreecheck` (it reads
+ * any R*Tree table it is named).
  */
 export const DENIED_FUNCTIONS = new Set(["fts3_tokenizer", "load_extension", "readfile", "writefile", "edit", "rtreecheck"]);
 /** Functions that make a blob of a size they are given: only a literal size, at most this. */
@@ -483,18 +483,33 @@ export function checkPluginSql(sql: string, scope: SqlScope, schema: ReadonlySet
 }
 
 /**
- * The names no CTE may take, in lower case: the database's schema objects (main and temp) and SQLite's modules (the
- * eponymous ones, `dbstat`, `json_each`, `bytecode`, are tables of that name).
+ * The names no CTE may take, in lower case: the database's schema objects (main and temp), SQLite's modules as this
+ * build lists them (the eponymous ones are tables of that name), and the eponymous tables any build may have, listed or
+ * not (`json_each` is never listed; `bytecode` and `dbstat` are build options).
  */
-export function schemaNames(db: Pick<Database, "query">): Set<string> {
-  return new Set(db.query<{ name: string }, []>(SCHEMA_NAMES).all().map((row) => row.name));
+export function schemaNames(db: Pick<Database, "query" | "prepare">): Set<string> {
+  return namesVia(oneShot(db));
 }
 
-const SCHEMA_NAMES = "SELECT lower(name) AS name FROM sqlite_schema UNION SELECT lower(name) FROM sqlite_temp_schema UNION SELECT lower(name) FROM pragma_module_list";
+const EPONYMOUS = ["json_each", "json_tree", "dbstat", "bytecode", "tables_used", "sqlite_dbpage", "sqlite_stmt", "generate_series", "carray", "completion", "pragma_module_list"];
+
+function namesVia(read: SqlReader): Set<string> {
+  const names = new Set([...EPONYMOUS, ...read<{ name: string }>("SELECT lower(name) AS name FROM sqlite_schema UNION SELECT lower(name) FROM sqlite_temp_schema").map((row) => row.name)]);
+  try { for (const row of read<{ name: string }>("SELECT lower(name) AS name FROM pragma_module_list")) names.add(row.name); } catch { /* a build without the list: the known ones above */ }
+  return names;
+}
+
+/** Runs a query as Household's on `db`, prepared for the one call and finalized (never Bun's cache, which keeps every text). */
+function oneShot(db: Pick<Database, "prepare">): SqlReader {
+  return (sql, ...params) => {
+    const statement = db.prepare(sql);
+    try { return statement.all(...params) as never; } finally { statement.finalize(); }
+  };
+}
 
 /*
- * The second layer: what SQLite compiled of a statement (`bytecode(sql)`, the program `EXPLAIN` lists, its triggers'
- * programs with it), so a statement the tokens misread is still judged by what it does:
+ * The second layer: what SQLite compiled of a statement (the program `EXPLAIN <stmt>` lists, which every build has, its
+ * triggers' programs listed after it), so a statement the tokens misread is still judged by what it does:
  * - every b-tree it opens or clears (`OpenRead`, `OpenWrite`, `ReopenIdx`, `Clear`, `Destroy`, by root page and
  *   database) is one of the plugin's own tables or their indexes (`sqlite_schema`'s `tbl_name` its own): never
  *   SQLite's schema (page 1) outside a schema change, never another database;
@@ -542,9 +557,24 @@ function ownVirtualTables(read: SqlReader, scope: SqlScope): Set<string> {
   const own = read<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table' AND rootpage = 0 AND sql LIKE 'CREATE VIRTUAL TABLE%'").map((row) => row.name).filter((name) => scope.own(name));
   const pointers = new Set<string>();
   for (const sql of [...own.map((name) => `SELECT * FROM main."${name.replaceAll('"', '""')}"`), "SELECT * FROM json_each(NULL)", "SELECT * FROM json_tree(NULL)"]) {
-    try { for (const row of read<{ p4: string }>("SELECT p4 FROM bytecode(?) WHERE p4 LIKE 'vtab:%'", sql)) pointers.add(row.p4); } catch { /* one that does not compile reaches nothing */ }
+    try { for (const row of read<{ p4: unknown }>(`EXPLAIN ${sql}`)) if (typeof row.p4 === "string" && row.p4.startsWith("vtab:")) pointers.add(row.p4); } catch { /* one that does not compile reaches nothing */ }
   }
   return pointers;
+}
+
+/**
+ * The program SQLite compiles of `sql` (`EXPLAIN`). Should this SQLite have no EXPLAIN (a build without it), no plugin
+ * SQL runs: refused, never let through unjudged. A statement that does not compile throws SQLite's own error.
+ */
+function compiled(read: SqlReader, sql: string, refuse: (words: string) => never): CompiledOp[] {
+  try {
+    return read<CompiledOp>(`EXPLAIN ${sql}`);
+  } catch (error) {
+    let explains = true;
+    try { read("EXPLAIN SELECT 1"); } catch { explains = false; }
+    if (!explains) refuse("this Household's SQLite can't check plugin storage (it has no EXPLAIN)");
+    throw error;
+  }
 }
 
 /** The second layer for one statement (see above): throws a `PluginSqlRefused` for the first thing it reaches that is not the plugin's. */
@@ -554,7 +584,10 @@ export function inspectCompiled(read: SqlReader, sql: string, scope: SqlScope, d
   // it, so a CREATE that reads it (`CREATE TABLE … AS SELECT * FROM sqlite_schema`) would copy it into a table.
   const verb = sqlTokens(sql)[0]?.text.toUpperCase();
   const readsSchema = ddl && (verb === "ALTER" || verb === "DROP");
-  const ops = read<CompiledOp>("SELECT opcode, p1, p2, p3, p4, p5 FROM bytecode(?)", sql);
+  const ops = compiled(read, sql, refuse);
+  // A trigger it fires is a subprogram (`Program`), listed after the main program, each from an `Init`: one this
+  // SQLite would not list is never taken on trust.
+  if (ops.some((op) => op.opcode === "Program") && ops.filter((op) => op.opcode === "Init").length < 2) refuse("this Household's SQLite does not show the triggers it fires, so its storage can't be checked");
   let roots: Set<string> | undefined;
   let virtual: Set<string> | undefined;
   const root = (db: number, page: number, writes: boolean) => {
@@ -611,7 +644,7 @@ function inspectSchemaChange(read: SqlReader, before: Map<string, SchemaRow>, sc
     if (!own) throw new PluginSqlRefused(`plugin ${scope.label}'s SQL: it changed ${shown(row.name)}, which is not its own: its tables are named ${scope.prefix}…`);
     // A virtual table or trigger it made or rewrote: its stored definition checked again (module, options, body), so
     // what it holds never rests on how the statement that made it was read.
-    if (now?.sql && (now.type === "trigger" || /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(now.sql))) checkPluginSql(now.sql, scope, new Set(read<{ name: string }>(SCHEMA_NAMES).map((each) => each.name)));
+    if (now?.sql && (now.type === "trigger" || /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(now.sql))) checkPluginSql(now.sql, scope, namesVia(read));
     if (now?.type === "view") inspectCompiled(read, `SELECT * FROM ${now.db === 1 ? "temp" : "main"}."${now.name.replaceAll('"', '""')}"`, scope, false);
   }
 }
@@ -682,7 +715,7 @@ export function guardedSql(db: Database, scope: SqlScope, closed: () => string, 
   let live = true;
   const cache = new Map<string, Statement>();
   const alive = () => { if (!live) throw new HouseholdError(closed()); };
-  const read: SqlReader = (sql, ...params) => db.query(sql).all(...params) as never;
+  const read = oneShot(db);
   const drop = () => { for (const statement of cache.values()) { try { statement.finalize(); } catch { /* finalized already */ } } cache.clear(); };
   const statement = (sql: string): Statement => {
     const kept = cache.get(sql);
@@ -734,8 +767,7 @@ export function guardedSql(db: Database, scope: SqlScope, closed: () => string, 
 }
 
 /** A migration step's database for a plugin's steps: the same two layers, its transaction the owner's own. */
-function stepRunner(db: StepDatabase, scope: SqlScope): Runner {
-  const read: SqlReader = (sql, ...params) => db.query(sql).all(...params) as never;
+function stepRunner(db: StepDatabase, scope: SqlScope, read: SqlReader): Runner {
   return {
     read,
     statement: (sql) => { inspectCompiled(read, sql, scope, false); return db.prepare(sql); },
@@ -747,8 +779,8 @@ function stepRunner(db: StepDatabase, scope: SqlScope): Runner {
   };
 }
 
-function stepSql(db: StepDatabase, scope: SqlScope, schema: () => ReadonlySet<string>): PluginSql {
-  const runner = stepRunner(db, scope);
+function stepSql(db: StepDatabase, scope: SqlScope, schema: () => ReadonlySet<string>, read: SqlReader): PluginSql {
+  const runner = stepRunner(db, scope, read);
   return {
     run: (sql, params = []) => runAll(runner, scope, schema, sql, params as SQLQueryBindings[]),
     query: (sql) => {
@@ -770,15 +802,15 @@ function stepSql(db: StepDatabase, scope: SqlScope, schema: () => ReadonlySet<st
  * step is given the guarded step database. `call` runs a function step as the plugin's code (its failure attributed,
  * with a ref).
  */
-export function guardedSteps(steps: readonly PluginMigration[], scope: SqlScope, schema: () => ReadonlySet<string>, call: (what: string, fn: () => unknown) => unknown): OwnerMigration[] {
+export function guardedSteps(steps: readonly PluginMigration[], scope: SqlScope, schema: () => ReadonlySet<string>, call: (what: string, fn: () => unknown) => unknown, read: SqlReader): OwnerMigration[] {
   return steps.map((step, index): OwnerMigration => {
     if (typeof step === "string") {
       return (db) => {
-        runAll(stepRunner(db, scope), scope, schema, step, []);
+        runAll(stepRunner(db, scope, read), scope, schema, step, []);
         return undefined;
       };
     }
-    return (db) => call(`its migration step ${index + 1}`, () => step(stepSql(db, scope, schema))) as undefined;
+    return (db) => call(`its migration step ${index + 1}`, () => step(stepSql(db, scope, schema, read))) as undefined;
   });
 }
 
@@ -792,6 +824,11 @@ export interface PluginStorage {
   snapshot(owner: string): string;
   /** The schema objects' names now (lower case). */
   schema(): Set<string>;
+  /**
+   * What the guard reads as Household's (schema, compiled programs), each statement finalized at once: an EXPLAIN left
+   * open would hold its tables locked against a schema change. Used inside a migration step's transaction too.
+   */
+  reader(): SqlReader;
   /** A guarded handle for one plugin (`ctx.storage`). */
   open(scope: SqlScope, closed: () => string): GuardedSql;
 }
@@ -811,6 +848,8 @@ export class SqlitePluginStorage implements PluginStorage {
   snapshot(owner: string): string { return this.copyAside(owner); }
 
   schema(): Set<string> { return schemaNames(this.db); }
+
+  reader(): SqlReader { return oneShot(this.db); }
 
   open(scope: SqlScope, closed: () => string): GuardedSql { return guardedSql(this.db, scope, closed); }
 }
