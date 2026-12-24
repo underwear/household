@@ -62,6 +62,17 @@ test("features: a change says the running bots restart between their turns; http
   expect(FEATURES_USAGE).toContain("httpChannels=on|off");
 });
 
+test("features: a plugin's switch alone promises no restart: its tools come and go at once, its bots restart only if it adds to their instructions", async () => {
+  const { paths, said } = await daemon({
+    "GET /api/houses/work": { body: { features: { scouts: false, notes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, pets: [{ state: "running" }] } },
+    "GET /api/features": { body: [{ name: "scouts", label: "Scouts", description: "", default: false }, { name: "notes", label: "Notes", description: "", default: true, plugin: "notes" }] },
+  });
+  await runScouts(paths, "features", ["work", "notes=off"], {});
+  expect(said.slice(-2)).toEqual(["workspace 'work': scouts off, notes off", "a plugin's tools come and go at once; its running bots (1) restart, each once it is next idle, only if the plugin adds to their instructions"]);
+  await runScouts(paths, "features", ["work", "notes=off", "scouts=on"], {});
+  expect(said.at(-1)).toBe("its running bots (1) restart to be told, each once it is next idle (within 10 minutes)");
+});
+
 test("capability set keeps what is not given, its keys and owner; install from a file; test fails the command", async () => {
   const { paths, calls, dir } = await daemon({
     "GET /api/houses/work/capabilities/media": { body: { capability: { ...capability, owner: "breaker" }, history: [], drafts: [] } },
