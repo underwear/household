@@ -17,6 +17,7 @@ import { changedLook, type ChannelFacts, type ChatRecord, type ChatSender, type 
 import { coreMigrations, factsColumn, floorKey, migrate, mint } from "./sqlite-schema";
 import { MigrationRegistry, type OwnerProblem } from "./migration-registry";
 import { pluginHostMigrations, SqlitePluginRecords } from "./plugin-store";
+import { SqlitePluginStorage } from "./plugin-sql";
 import { MessageStatusListeners } from "./message-status";
 import { HouseholdError } from "../core/errors";
 
@@ -343,6 +344,14 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.agentRecords = new SqliteAgentRecords(this.db);
     this.approvals = new SqliteApprovalStore(this.db);
     this.plugins = new SqlitePluginRecords(this.db);
+  }
+
+  /**
+   * Plugins' data in this database (grant `storage`), on this connection: their owners' migrations and their guarded
+   * handles. `copyAside`: copies the database aside before a plugin's data is upgraded, and says where.
+   */
+  pluginStorage(copyAside: (owner: string) => string): SqlitePluginStorage {
+    return new SqlitePluginStorage(this.db, copyAside);
   }
 
   /**

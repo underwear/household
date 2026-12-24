@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { backfillIncarnations, backUpBeforeMigrating, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, restoreBackup, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
+import { backfillIncarnations, backUpBeforeMigrating, backUpDatabase, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, restoreBackup, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
 import { INBOX_RENAMES_KEY } from "../../src/app/house-inboxes";
 import { HIDDEN } from "../../src/app/inbox-masking";
 import { inboxSuppression } from "../../src/app/inbox-masking";
@@ -161,6 +161,23 @@ test("a database from a newer Household (its schema, or Household's own data) is
     expect((error as Error).message).toBe(`this database (${paths.database}) is from a newer Household (Household's own data at version ${CORE_MIGRATIONS.length + 1}); update Household`);
   }
   expect(refusal(() => new SqliteStore(paths.database))).toBeInstanceOf(HouseholdError);
+});
+
+test("before a plugin's data is upgraded, the database is copied aside as a migration backup, the owner's alone, restorable", () => {
+  const paths = household();
+  const store = new SqliteStore(paths.database);
+  store.set("before", "the plugin");
+  const at = new Date("2026-12-24T10:00:00Z");
+  const dir = backUpDatabase(paths, "plugin-notes", at);
+  const again = backUpDatabase(paths, "plugin-notes", at); // the same second: a folder of its own
+  store.close();
+  expect(dir).toEndWith("backups/pre-migrate-20261224T100000Z-plugin-notes");
+  expect(again).toEndWith("backups/pre-migrate-20261224T100000Z-plugin-notes-2");
+  expect(listBackups(paths).map((each) => [each.name, each.files])).toEqual([["pre-migrate-20261224T100000Z-plugin-notes-2", ["household.db"]], ["pre-migrate-20261224T100000Z-plugin-notes", ["household.db"]]]);
+  expect(statSync(join(dir, "household.db")).mode & 0o777).toBe(0o600);
+  const copy = new Database(join(dir, "household.db"), { readonly: true });
+  try { expect(copy.query("SELECT value FROM state WHERE key = 'before'").get()).toEqual({ value: "the plugin" }); } finally { copy.close(); }
+  expect(() => backUpDatabase(paths, "../elsewhere")).toThrow("invalid backup label");
 });
 
 test("before migrating, the config and the database are copied aside; nothing is kept when nothing is pending; a backup is restored", async () => {

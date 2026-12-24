@@ -336,6 +336,29 @@ export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "databas
 }
 
 /**
+ * Copies the database aside before a plugin's data is upgraded (`backups/pre-migrate-<time>-<label>`, mode 700, a
+ * consistent snapshot while the daemon writes it): restored as any migration backup (`house migrate restore`). Resolves
+ * to its directory.
+ */
+export function backUpDatabase(paths: Pick<Paths, "database" | "stateDir">, label: string, now = new Date()): string {
+  if (!/^[a-z][a-z0-9-]{0,60}$/.test(label)) throw new Error("invalid backup label");
+  const root = backupsDir(paths);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  chmodSync(root, 0o700);
+  let dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}-${label}`);
+  for (let n = 2; existsSync(dir); n++) dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}-${label}-${n}`);
+  mkdirSync(dir, { mode: 0o700 });
+  try {
+    snapshotDatabase(paths.database, join(dir, "household.db"));
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+  for (const old of listBackups(paths).slice(KEEP_BACKUPS)) rmSync(join(root, old.name), { recursive: true, force: true });
+  return dir;
+}
+
+/**
  * The backups an older Household kept (a database copied with the umask) made their owner's alone: each folder 0700,
  * each file in it 0600 (a link, in the backups or in one of them, is left as it is). One that can't be (another user's) stays as it is: a start never stops for it.
  */

@@ -10,11 +10,13 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
-import { ManifestError, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
+import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { ManifestError, ownTablePrefix, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { errorRef, type McpTool } from "../infra/mcp-server";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
 import type { PluginRecord, PluginRecords } from "../infra/plugin-store";
+import { guardedSteps, ownership, type PluginStorage, type SqlScope } from "../infra/plugin-sql";
+import type { OwnerProblem } from "../infra/migration-registry";
 import { parseManifestText } from "../core/plugin-manifest";
 import type { BundledPlugin } from "./plugins";
 import type { LocalLoad } from "./plugin-loader";
@@ -185,6 +187,17 @@ export function pluginLine(plugin: { id: string; label: string; state: string; r
   return `plugin ${plugin.label}${ports}`;
 }
 
+/** What a plugin keeps from before it was one (`LEGACY_GRANTS`): tables, other schema objects (triggers, indexes), features. */
+export interface LegacyGrant {
+  tables?: readonly string[];
+  objects?: readonly string[];
+  features?: readonly string[];
+}
+
+/** Why a plugin is failed when its data is newer than its code knows (B14 `newer`): left as it is. */
+export const newerDataWords = (problem: Pick<OwnerProblem, "version" | "known">) =>
+  `its data is version ${problem.version}, newer than this version of it knows (${problem.known}): its data is left as it is; update the plugin (or Household), or restore a backup from before`;
+
 /** Who the caller of a plugin's tool is, as core placed it (the relay's identity). */
 export interface CallerOf {
   (caller: { house: string; pet: string }): { bot: string; role: ToolCaller["role"] } | undefined;
@@ -194,7 +207,7 @@ export interface PluginHostDeps {
   stateDir: string;
   version: string;
   bundled: readonly BundledPlugin[];
-  legacy?: Readonly<Record<string, { tables?: readonly string[]; features?: readonly string[] }>>;
+  legacy?: Readonly<Record<string, LegacyGrant>>;
   /** The local plugins' records; refusing (its tables could not be made) leaves local plugins unknown this start. */
   records: PluginRecords;
   log: { info(line: string): void; warn(line: string): void; error(line: string): void };
@@ -208,6 +221,11 @@ export interface PluginHostDeps {
   houses(): readonly House[];
   ports: PortBook;
   marker: StartMarker;
+  /**
+   * Household's database for plugins' data (grant `storage`): their owners' migrations (B14), each with the database
+   * copied aside first, and `ctx.storage` through the guard. None: a plugin with migrations fails, and none has storage.
+   */
+  storage?: PluginStorage;
   /** Loads a local plugin's entry (app/plugin-loader.ts `loadLocalPlugin`). */
   loader(load: LocalLoad): Promise<unknown>;
   /** Core's own tools' full names: a plugin's may not be one. */
@@ -563,6 +581,8 @@ export class PluginHost {
       catch (error) { this.fail(entry, `its settings in household.yaml: ${(error as Error).message}`); continue; }
       await this.loadAndDescribe(entry);
     }
+    // Their data's owners (§3.2 step 9): each plugin described, in id order, its database copied aside first.
+    for (const entry of this.sorted()) if (entry.describeGen?.alive) this.migrateData(entry);
     // Their described functions run in the config's parse from here (§3.2 step 10).
     for (const entry of this.sorted()) if (entry.describeGen?.alive) this.deps.marker.enter(entry.id, "parse");
   }
@@ -758,6 +778,63 @@ export class PluginHost {
     return this.sorted().filter((entry) => entry.described && entry.describeGen?.alive).map((entry) => ({ id: entry.id, described: entry.described! }));
   }
 
+  // ---- its data ----------------------------------------------------------------------------------------------------
+
+  /**
+   * Whose schema objects `entry`'s SQL may name: its prefix's (`p_<id>_`, not a longer one another installed plugin has),
+   * and the legacy tables its manifest lists that its id's grant gives it, with the grant's other objects and those
+   * tables' FTS shadow tables.
+   */
+  private scopeOf(entry: Entry): SqlScope {
+    const prefix = ownTablePrefix(entry.id);
+    const grant = this.deps.legacy?.[entry.id];
+    const tables = (entry.manifest?.data?.tables ?? []).filter((table) => !table.startsWith(prefix) && grant?.tables?.includes(table));
+    const legacy = tables.length ? [...tables, ...(grant?.objects ?? [])] : [];
+    const others = this.installed().filter((manifest) => manifest.id !== entry.id).map((manifest) => ownTablePrefix(manifest.id));
+    return { label: entry.label, prefix, own: ownership(prefix, legacy, others) };
+  }
+
+  /**
+   * Brings the plugin's data (owner `<id>`, B14) to what its code knows (§3.2 step 9, §3.3), each step through the storage
+   * guard, the database copied aside first when a step is to run. A version newer than its code knows, a step that
+   * fails, or a copy that cannot be made fails the plugin, its data left as it was. Resolves to whether it may go on.
+   */
+  private migrateData(entry: Entry): boolean {
+    const migrations = entry.module?.migrations ?? [];
+    const storage = this.deps.storage;
+    if (!storage) {
+      if (migrations.length) { this.failRun(entry, "it keeps data, and this Household keeps no data for plugins"); return false; }
+      return true;
+    }
+    if (migrations.length && !entry.manifest!.grants.includes("storage")) { this.failRun(entry, "it has migrations without the grant storage"); return false; }
+    this.deps.marker.enter(entry.id, "migrate");
+    let version: number;
+    try { version = storage.version(entry.id); } catch (error) {
+      this.failRun(entry, this.failureWords(entry, "reading its data's version", error));
+      return false;
+    }
+    if (version === migrations.length) return true;
+    if (version < migrations.length) {
+      try {
+        const where = storage.snapshot(entry.id);
+        this.deps.log.info(`plugin ${entry.label}: the database is copied aside to ${where} before its data is upgraded (${version} → ${migrations.length})`);
+      } catch (error) {
+        this.failRun(entry, `its data is not upgraded: ${this.failureWords(entry, "copying the database aside first", error)}; its data is left as it is`);
+        return false;
+      }
+    }
+    const gen = entry.describeGen;
+    const steps = guardedSteps(migrations, this.scopeOf(entry), () => storage.schema(), (what, fn) => this.call(entry.id, gen, what, fn));
+    let problem: OwnerProblem | undefined;
+    try { problem = storage.migrate(entry.id, steps); } catch (error) {
+      this.failRun(entry, `${this.failureWords(entry, "upgrading its data", error)}; its data is left as it was`);
+      return false;
+    }
+    if (problem) { this.failRun(entry, problem.kind === "newer" ? newerDataWords(problem) : problem.error.message); return false; }
+    this.deps.log.info(`plugin ${entry.label}: its data upgraded to version ${migrations.length}`);
+    return true;
+  }
+
   // ---- activation --------------------------------------------------------------------------------------------------
 
   /** Activates every plugin on and described, in id order (§3.2 step 11), on the reload queue. */
@@ -898,9 +975,35 @@ export class PluginHost {
           return cancel;
         },
       },
+      ...(manifest.grants.includes("storage") && this.deps.storage ? { storage: this.storageOf(entry, activation) } : {}),
       ...(manifest.grants.includes("listen") ? { net: { listen: (bind: string, port: number, fetch: (request: Request) => Promise<Response>) => { live(); return this.listen(entry, activation, bind, port, fetch); } } } : {}),
     };
     return ctx;
+  }
+
+  /**
+   * `ctx.storage` (grant `storage`): Household's database through the guard (its own tables only), bound to the
+   * activation: every call, and every statement it made, refused once the generation ends (its statements finalized).
+   */
+  private storageOf(entry: Entry, activation: Activation): PluginSql {
+    const { gen } = activation;
+    const off = () => offWords(entry.label);
+    const live = () => { if (!gen.alive) throw new HouseholdError(off()); };
+    const handle = this.deps.storage!.open(this.scopeOf(entry), off);
+    gen.onEnd(() => handle.close());
+    return Object.freeze({
+      run: (sql: string, params?: unknown[]) => { live(); return handle.run(sql, params); },
+      query: <Row = unknown>(sql: string) => {
+        live();
+        const statement = handle.query<Row>(sql);
+        return Object.freeze({
+          get: (...params: unknown[]) => { live(); return statement.get(...params); },
+          all: (...params: unknown[]) => { live(); return statement.all(...params); },
+          run: (...params: unknown[]) => { live(); return statement.run(...params); },
+        });
+      },
+      transaction: <T>(fn: () => T): T => { live(); return handle.transaction(fn); },
+    });
   }
 
   /** Whether the plugin's workspace switch is on in `house` (its default where the workspace does not set it), for any role. */
@@ -1362,6 +1465,7 @@ export class PluginHost {
     try { entry.settings = pluginSettings(entry.manifest!, rawSettings); }
     catch (error) { this.fail(entry, `its settings in household.yaml: ${(error as Error).message}`); return false; }
     if (!(await this.loadAndDescribe(entry))) return false;
+    if (!this.migrateData(entry)) return false;
     await this.activate(entry);
     return entry.state === "active";
   }

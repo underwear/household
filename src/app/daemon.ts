@@ -135,7 +135,7 @@ import { WebAuth } from "./web-auth";
 import { webRoutes, type ApiHandler } from "./web-routes";
 import { Onboarding } from "./onboarding";
 import { readPetLog } from "./pet-logs";
-import { backUpBeforeMigrating, migrateHousehold } from "./migrations";
+import { backUpBeforeMigrating, backUpDatabase, migrateHousehold } from "./migrations";
 import { volumeRequestTool, withoutOverlappingVolumes } from "./volumes";
 import { protectedFolderList, protectedFolders } from "../infra/volume-folders";
 import { DenyFolding } from "./deny-folding";
@@ -150,6 +150,7 @@ import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, StartMarker } from "./plugin-breaker";
 import { pluginsDir } from "./plugin-host";
 import type { PluginRecords } from "../infra/plugin-store";
+import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
 import { HOUSE_FEATURES } from "../core/house-features";
 
@@ -249,7 +250,7 @@ export interface DaemonDeps {
    * `openChannels` asks; a new one when absent. The daemon attaches its plugin host to it.
    */
   channels?: ChannelRegistry;
-  plugins?: { bundled?: readonly BundledPlugin[]; records?: PluginRecords; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number } };
+  plugins?: { bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number } };
 }
 
 /** No local plugin records (a daemon given none: tests): nothing installed, and nothing can be. */
@@ -1179,6 +1180,7 @@ export async function startDaemon(deps: DaemonDeps) {
     coreNames: () => ({ kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys() }),
     houses: () => (appliedHousehold ?? lastRead ?? startRead)?.houses ?? [],
     ports, marker: pluginMarker, loader: deps.plugins?.loader ?? loadLocalPlugin,
+    ...(deps.plugins?.storage ? { storage: deps.plugins.storage } : {}),
     coreToolNames: () => coreToolNames,
     callerOf: (caller) => {
       const agent = placed.find((each) => each.house === caller.house && each.pet === caller.pet);
@@ -3172,7 +3174,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       sessions: store,
       webAssets: () => (COMPILED ? readWebBundle(join(releaseShare(), "web")) : buildWebBundle(WEB_ENTRY)),
       reservedPorts,
-      plugins: { bundled, records: store.plugins, marker, ports },
+      // Plugins' data in the database: the database copied aside before a plugin's data is upgraded.
+      plugins: { bundled, records: store.plugins, storage: store.pluginStorage((owner) => backUpDatabase(paths, `plugin-${owner}`)), marker, ports },
       dataProblems: store.dataProblems.map((problem) => problem.error.message),
       parked: parkedLines(paths.stateDir),
       strayErrors: () => strays?.handled() ?? 0,
