@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { EventEmitter } from "node:events";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
@@ -33,7 +34,9 @@ interface Entry {
 interface Exit { at: number; startedAt: number; attributed: string[]; local: string[] }
 interface Marker { version: 1; plugins: Record<string, Entry>; exits: Exit[] }
 
-const empty = (): Marker => ({ version: 1, plugins: {}, exits: [] });
+/** Plugins by id in a map with no prototype: an id such as `constructor` names no member of Object. */
+const byId = (): Record<string, Entry> => Object.create(null) as Record<string, Entry>;
+const empty = (): Marker => ({ version: 1, plugins: byId(), exits: [] });
 
 /** What the marker says of a plugin kept off by it: the words for the owner. */
 export interface Stopped { reason: string }
@@ -57,7 +60,7 @@ export class StartMarker {
       const value: unknown = JSON.parse(readFileSync(this.path, "utf8"));
       if (!value || typeof value !== "object" || (value as Marker).version !== 1) return empty();
       const marker = value as Marker;
-      const plugins: Record<string, Entry> = {};
+      const plugins = byId();
       for (const [id, entry] of Object.entries(marker.plugins ?? {})) {
         if (!entry || typeof entry !== "object" || typeof entry.deaths !== "number") continue;
         plugins[id] = { phase: typeof entry.phase === "string" ? entry.phase : "load", boot: Number(entry.boot) || 0, ...(typeof entry.pid === "number" ? { pid: entry.pid } : {}), deaths: entry.deaths, ...(typeof entry.reason === "string" ? { reason: entry.reason } : {}) };
@@ -123,6 +126,11 @@ export class StartMarker {
       const entry = marker.plugins[id];
       marker.plugins[id] = { phase, boot: this.boot, pid: this.pid, deaths: entry?.deaths ?? 0 };
     });
+  }
+
+  /** The plugin's code is no longer in a phase of this start (it waits for its turn): a death now is not its own. */
+  leave(id: string): void {
+    this.change((marker) => { const entry = marker.plugins[id]; if (entry?.pid === this.pid) delete entry.pid; });
   }
 
   /** The plugin is registered: its start went through, its deaths are forgotten. */
@@ -218,6 +226,8 @@ export interface PluginErrorGuard {
   failPlugin(id: string, error: unknown): void;
   /** After it has, for an error no plugin's frame names: what is kept of this exit (the quick-stop fallback). */
   exiting(error: unknown): void;
+  /** Text as the log may keep it (every secret Household knows taken out); may throw: the line then withholds it. */
+  redact(text: string): string;
   log(line: string): void;
   exit(code: number): void;
 }
@@ -230,12 +240,25 @@ export interface PluginErrorGuard {
  * installed: it asks `attribute` first). The listeners never throw.
  */
 export function guardPluginErrors(options: PluginErrorGuard): { remove(): void } {
+  /** The error as one line the log may keep: a ref, its redacted message and first stack frames (what Bun would have printed). */
+  const said = (error: unknown, what: string) => {
+    const ref = randomBytes(4).toString("hex");
+    let details: string;
+    try {
+      const message = error instanceof Error ? error.message : String(error);
+      const frames = error instanceof Error && typeof error.stack === "string" ? error.stack.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("at ")).slice(0, 6) : [];
+      details = options.redact(`${error instanceof Error ? error.name : "a value thrown"}: ${message}${frames.length ? ` (${frames.join(" < ")})` : ""}`).slice(0, 2000);
+    } catch {
+      details = "its details withheld: they could not be redacted";
+    }
+    try { options.log(`${what} (ref ${ref}): ${details}`); } catch { /* nowhere to say it */ }
+  };
   const handle = (error: unknown) => {
     let id: string | undefined;
     try { id = options.attribute(error); } catch { id = undefined; }
     if (!options.started()) {
       try { if (id) options.died(id); } catch { /* the marker cannot be written: the exit still happens */ }
-      try { options.log(`stopped while starting: an error nothing handled${id ? `, from plugin ${id}'s code` : ""}`); } catch { /* nowhere to say it */ }
+      said(error, `stopped while starting: an error nothing handled${id ? `, from plugin ${id}'s code` : ""}`);
       options.exit(1);
       return;
     }
@@ -244,6 +267,7 @@ export function guardPluginErrors(options: PluginErrorGuard): { remove(): void }
       return;
     }
     try { options.exiting(error); } catch { /* nothing kept of it */ }
+    said(error, "stopped: an error nothing handled");
     options.exit(1);
   };
   options.events.on("unhandledRejection", handle);

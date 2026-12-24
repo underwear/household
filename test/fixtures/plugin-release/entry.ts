@@ -32,6 +32,7 @@ guardPluginErrors({
   died: () => {},
   failPlugin: (id, error) => { lines.push(`attributed to ${id}: ${(error as Error).stack ?? ""}`); void host.strayError(id, error); },
   exiting: (error) => { lines.push(`unattributed: ${(error as Error)?.stack ?? String(error)}`); },
+  redact: (text) => text,
   log: (line) => lines.push(line),
   exit: (code) => { writeFileSync(reportFile, JSON.stringify({ exited: code, lines })); process.exit(code); },
 });

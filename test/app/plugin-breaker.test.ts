@@ -26,7 +26,8 @@ function guard(started: boolean, attribute: string | undefined) {
   const handle = guardPluginErrors({
     events, attribute: () => attribute, started: () => started,
     died: (id) => seen.push(`died ${id}`), failPlugin: (id) => seen.push(`failed ${id}`), exiting: () => seen.push("exiting"),
-    log: (line) => seen.push(`log ${line}`), exit: (code) => seen.push(`exit ${code}`),
+    redact: (text) => text.replaceAll("s3cret", "[redacted]"),
+    log: (line) => seen.push(`log ${line.replace(/\(ref [0-9a-f]{8}\)/, "(ref R)").replace(/ \(at .*\)$/, " (frames)")}`), exit: (code) => seen.push(`exit ${code}`),
   });
   return { events, seen, handle };
 }
@@ -34,10 +35,10 @@ function guard(started: boolean, attribute: string | undefined) {
 test("before the start finished: every error ends the process with 1, one a plugin threw recorded as its death first", () => {
   const named = guard(false, "notes");
   named.events.emit("uncaughtException", new Error("x"));
-  expect(named.seen).toEqual(["died notes", "log stopped while starting: an error nothing handled, from plugin notes's code", "exit 1"]);
+  expect(named.seen).toEqual(["died notes", "log stopped while starting: an error nothing handled, from plugin notes's code (ref R): Error: x (frames)", "exit 1"]);
   const other = guard(false, undefined);
-  other.events.emit("unhandledRejection", new Error("x"));
-  expect(other.seen).toEqual(["log stopped while starting: an error nothing handled", "exit 1"]);
+  other.events.emit("unhandledRejection", new Error("the s3cret is out"));
+  expect(other.seen).toEqual(["log stopped while starting: an error nothing handled (ref R): Error: the [redacted] is out (frames)", "exit 1"]);
 });
 
 test("after it: a plugin's error fails that plugin and Household runs on; any other is kept for the quick-stop fallback, then ends it", () => {
@@ -47,7 +48,7 @@ test("after it: a plugin's error fails that plugin and Household runs on; any ot
   expect(named.seen).toEqual(["failed notes", "failed notes"]);
   const other = guard(true, undefined);
   other.events.emit("uncaughtException", new Error("x"));
-  expect(other.seen).toEqual(["exiting", "exit 1"]);
+  expect(other.seen).toEqual(["exiting", "log stopped: an error nothing handled (ref R): Error: x (frames)", "exit 1"]);
   other.handle.remove();
   expect(other.events.listenerCount("uncaughtException")).toBe(0);
 });

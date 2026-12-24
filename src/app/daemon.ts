@@ -1147,6 +1147,8 @@ export async function startDaemon(deps: DaemonDeps) {
   let startRead: Household | undefined;
   /** The prefixes of core's own tools' names (`memory` of `memory_set`): no plugin may take one as its id. */
   let coreToolPrefixes: string[] = [];
+  /** Core's own tools' full names: no plugin tool may have one. */
+  let coreToolNames: string[] = [];
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: LEGACY_GRANTS,
     records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
@@ -1156,6 +1158,7 @@ export async function startDaemon(deps: DaemonDeps) {
     coreNames: () => ({ kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys() }),
     houses: () => (appliedHousehold ?? lastRead ?? startRead)?.houses ?? [],
     ports, marker: pluginMarker, loader: deps.plugins?.loader ?? loadLocalPlugin,
+    coreToolNames: () => coreToolNames,
     callerOf: (caller) => {
       const agent = placed.find((each) => each.house === caller.house && each.pet === caller.pet);
       return agent ? { bot: memoryOwnerIn(placed, caller.house, caller.pet), role: roleOf(agent) } : undefined;
@@ -2755,13 +2758,15 @@ export async function startDaemon(deps: DaemonDeps) {
         // The plugins' own (`<id>_*`), each bound to its activation: gone the moment it is turned off.
         { id: "plugins", label: "plugins' tools", tools: () => plugins.mcpTools() },
       ];
-      coreToolPrefixes = [...new Set(toolProviders.filter((provider) => provider.id !== "plugins").flatMap((provider) => {
-        try { return provider.tools().map((tool) => tool.name.split("_")[0]!.toLowerCase()); } catch { return []; }
+      coreToolNames = [...new Set(toolProviders.filter((provider) => provider.id !== "plugins").flatMap((provider) => {
+        try { return provider.tools().map((tool) => tool.name); } catch { return []; }
       }))];
+      coreToolPrefixes = [...new Set(coreToolNames.map((name) => name.split("_")[0]!.toLowerCase()))];
       // The plugins' start (p3-design.md §3.2): found and checked, then loaded and described, then activated in id
       // order, each within its time; one that fails is that plugin's alone.
       plugins.discover();
       await plugins.prepare(loaded.plugins);
+      plugins.parsed(); // the config was parsed above (P3.1 parses it with what the plugins described, between the two)
       await plugins.activateAll();
       agentHandle = agentRoutes({
         delivery,
@@ -3047,6 +3052,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   // Errors nothing handled, for what plugins do (app/plugin-breaker.ts): during the start every one ends the process
   // (with 1, as Bun's own default), recorded first as the death of the plugin whose frame it names; after it, one a
   // plugin's frame names fails that plugin alone and Household runs on.
+  // An edit that moves the web or agent port onto one a plugin holds now is refused (p3-design.md §4).
+  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents())(household), ...ports.problems(household.daemon, (id) => id)]);
   const pluginErrors = guardPluginErrors({
     events: process,
     attribute: (error) => pluginOfStack(error instanceof Error ? error.stack : undefined, { stateDir: paths.stateDir, known: (id) => running?.plugins.knows(id) ?? (bundledIds.has(id) || existsSync(join(pluginsDir(paths.stateDir), id))) }),
@@ -3054,6 +3061,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     died: (id) => marker.died(id),
     failPlugin: (id, error) => running?.plugins.strayError(id, error),
     exiting: () => marker.exited([], running?.plugins.activeLocal() ?? []),
+    // Redacted of the config's secrets (as it is now) and every credential shape.
+    redact: (text) => { let secrets: string[] = []; try { secrets = householdSecrets(config.loadSync(), knownChannelKinds()); } catch { /* the config cannot be read: shapes only */ } return redactSecrets(text, secrets); },
     log: (line) => events.error(line),
     exit: (code) => process.exit(code),
   });
@@ -3078,8 +3087,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   try {
     daemon = await startDaemon({
       paths,
-      // An edit that moves the web or agent port onto one a plugin holds now is refused (p3-design.md §4).
-      config: daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents())(household), ...ports.problems(household.daemon, (id) => id)]),
+      config,
       agents: knownAgents(),
       network,
       revocations,

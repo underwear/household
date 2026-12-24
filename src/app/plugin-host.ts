@@ -40,6 +40,8 @@ export const stagingDir = (stateDir: string) => join(pluginsDir(stateDir), ".sta
 /** A generation of a plugin's code: live until it ends, then everything bound to it refuses. */
 export class Generation {
   private live = true;
+  /** Calls into the plugin's code under this generation, still running. */
+  inFlight = 0;
   private readonly enders: (() => void)[] = [];
   readonly controller = new AbortController();
   constructor(readonly id: number) {}
@@ -52,6 +54,9 @@ export class Generation {
     for (const fn of this.enders.splice(0)) { try { fn(); } catch { /* a resource that will not close: nothing more to do */ } }
   }
 }
+
+/** Why a local plugin whose code changed in this run is not loaded again: Bun keeps the first code by its path. */
+export const RESTART_WORDS = "its code changed since Household loaded it: restart Household to load the new code";
 
 /** A plugin's failure as the owner or a bot is told it: its label and a ref to the log, never a stack or a path. */
 export class PluginFailure extends HouseholdError {
@@ -105,14 +110,10 @@ interface Entry {
   /** Wanted on by the config as last reconciled. */
   wanted: boolean;
   module?: HouseholdPlugin;
-  /** The digest its module was imported from this run (ESM cannot be unloaded). */
-  loadedDigest?: string;
   described?: Described;
   describeGen?: Generation;
   activation?: Activation;
   settings: Record<string, unknown>;
-  /** In-flight calls into its code. */
-  inFlight: number;
   timerFailures: number[];
 }
 
@@ -180,15 +181,21 @@ export interface PluginHostDeps {
   marker: StartMarker;
   /** Loads a local plugin's entry (app/plugin-loader.ts `loadLocalPlugin`). */
   loader(load: LocalLoad): Promise<unknown>;
+  /** Core's own tools' full names: a plugin's may not be one. */
+  coreToolNames?(): Iterable<string>;
   /** Who calls a tool: whose bot-scoped data, and the role. */
   callerOf?: CallerOf;
   timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number }>;
   now?: () => number;
 }
 
-const pluginLib = (): PluginLib => ({
+/**
+ * What every plugin is given as `lib`, frozen: no plugin can change it under another. (`z` is zod's module namespace,
+ * which no one can assign to; zod's own classes are not frozen, as zod changes them itself as it works.)
+ */
+const pluginLib = (): PluginLib => Object.freeze({
   z,
-  userError: (message: string, status?: number) => Object.assign(new HouseholdError(message), status === undefined ? {} : { status }),
+  userError: Object.freeze((message: string, status?: number) => Object.assign(new HouseholdError(message), status === undefined ? {} : { status })),
   QUEUED_UNAVAILABLE,
 });
 
@@ -206,6 +213,61 @@ function secretFieldValues(entry: { described?: Described }, config: { kind: str
   const keys = new Set(["token", ...(kind?.fields ?? []).filter((field) => field.secret).map((field) => field.key)]);
   const fields = config.fields && typeof config.fields === "object" ? config.fields as Record<string, unknown> : {};
   return [...keys].flatMap((key) => [config[key], fields[key]]).filter((value): value is string => typeof value === "string" && value.length > 0);
+}
+
+/**
+ * The names of an object's own string-keyed properties and of the methods its class chain adds (not Object's own):
+ * what a copy of a plugin's object takes.
+ */
+function propertyNames(value: object): string[] {
+  const names = new Set(Object.keys(value));
+  for (let proto = Object.getPrototypeOf(value); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+    for (const name of Object.getOwnPropertyNames(proto)) if (name !== "constructor") names.add(name);
+  }
+  return [...names];
+}
+
+/**
+ * A plugin server's `fetch` as Bun calls it: refused (404) once its generation has ended, whatever is still in flight;
+ * a plugin's failure is a 500 that says only its own words (a `lib.userError`), else "internal error".
+ */
+export function generationFetch(gen: Generation, run: (request: Request) => Promise<Response>): (request: Request) => Promise<Response> {
+  return async (request) => {
+    if (!gen.alive) return new Response("not found", { status: 404 });
+    try {
+      return await run(request);
+    } catch (error) {
+      return new Response(error instanceof HouseholdError && !(error instanceof PluginFailure) ? error.message : "internal error", { status: 500 });
+    }
+  };
+}
+
+/** `obj[name]` as a function bound to `obj` (its `this`), or the value as it is. */
+function bound(obj: unknown, name: string): unknown {
+  const value = obj && typeof obj === "object" ? (obj as Record<string, unknown>)[name] : undefined;
+  return typeof value === "function" ? (...args: unknown[]) => (value as (...a: unknown[]) => unknown).apply(obj, args) : value;
+}
+
+/**
+ * What `activate` gave, copied: each contribution's members read once (methods bound to their object), so what is
+ * checked is what is kept, and a getter runs only here. Unknown keys are kept as names, for the check to refuse.
+ */
+function copyContributions(raw: unknown): Contributions {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object") throw new HouseholdError("activate gave something that is not its contributions");
+  const out: Record<string, unknown> = {};
+  for (const key of propertyNames(raw)) {
+    const value: unknown = (raw as Record<string, unknown>)[key];
+    if (value === undefined) continue;
+    if (key === "tools") out.tools = { tools: bound(value, "tools") };
+    else if (key === "context") out.context = { read: bound(value, "read") };
+    else if (key === "botData") out.botData = { archive: bound(value, "archive"), purge: bound(value, "purge"), holds: bound(value, "holds") };
+    else if (key === "messenger") out.messenger = { reconcile: bound(value, "reconcile") };
+    else if (key === "prompt") out.prompt = Object.freeze({ title: bound(value, "title"), for: bound(value, "for"), text: bound(value, "text") });
+    else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle") })) : value;
+    else out[key] = value;
+  }
+  return out as Contributions;
 }
 
 /** Whether a JSON Schema names an identity property at any depth. */
@@ -237,8 +299,15 @@ const isChannelShaped = (value: unknown): value is object =>
 
 export class PluginHost {
   private readonly entries = new Map<string, Entry>();
+  /**
+   * The digest of each local plugin's code this run has tried to import, by id, set before the import (a load that
+   * failed halfway counts): never forgotten, a removal included, as Bun keeps a module by its path for the whole run.
+   */
+  private readonly attempted = new Map<string, string>();
   /** Whose each channel instance a plugin's messenger gave is: its plugin and its workspace, for good. */
   private readonly channelOwners = new WeakMap<object, { plugin: string; house: string }>();
+  /** The wrapper core holds of each such instance (`guardedChannel`): one per instance, for its identity. */
+  private readonly channelWrappers = new WeakMap<object, object>();
   private generations = 0;
   private readonly lib = pluginLib();
   private recordsProblem: string | undefined;
@@ -304,7 +373,7 @@ export class PluginHost {
   call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T): T {
     const entry = this.entries.get(id);
     if (!entry || !gen?.alive) throw new HouseholdError(offWords(entry?.label ?? id));
-    entry.inFlight++;
+    gen.inFlight++;
     let async = false;
     try {
       const result = fn();
@@ -313,13 +382,13 @@ export class PluginHost {
         return (result as unknown as Promise<unknown>).then(
           (value) => value,
           (error) => { throw this.callFailure(entry, what, error); },
-        ).finally(() => { entry.inFlight--; }) as T;
+        ).finally(() => { gen.inFlight--; }) as T;
       }
       return result;
     } catch (error) {
       throw this.callFailure(entry, what, error);
     } finally {
-      if (!async) entry.inFlight--;
+      if (!async) gen.inFlight--;
     }
   }
 
@@ -412,7 +481,7 @@ export class PluginHost {
   }
 
   private blank(id: string, source: "bundled" | "local"): Entry {
-    return { id, source, label: id, state: "disabled", wanted: false, settings: {}, inFlight: 0, timerFailures: [] };
+    return { id, source, label: id, state: "disabled", wanted: false, settings: {}, timerFailures: [] };
   }
 
   /** A local plugin's copy checked as discovery does: there, unchanged, scanned, its manifest valid. */
@@ -429,7 +498,8 @@ export class PluginHost {
       entry.label = entry.manifest.label;
       if (entry.state === "failed") { entry.state = "disabled"; delete entry.reason; }
     } catch (error) {
-      this.fail(entry, (error as Error).message);
+      // Its own words for a refusal; for anything else (a file that cannot be read) a phrase, never a path.
+      this.fail(entry, error instanceof HouseholdError ? error.message : "its copy in Household's state cannot be read: run `house plugin add` again");
     }
   }
 
@@ -438,7 +508,7 @@ export class PluginHost {
   /** Whether the config's sections want `entry` on: `plugins.<id>.enabled`, else its manifest's default (bundled only). */
   private wants(entry: Entry, sections: Readonly<Record<string, unknown>> | undefined): { on: boolean; settings?: unknown; problem?: string } {
     try {
-      const section = pluginSection(sections?.[entry.id]);
+      const section = pluginSection(sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined);
       return { on: section.enabled ?? entry.manifest?.defaultEnabled ?? false, ...(section.settings === undefined ? {} : { settings: section.settings }) };
     } catch (error) {
       return { on: false, problem: (error as Error).message };
@@ -467,6 +537,14 @@ export class PluginHost {
     }
     // Their described functions run in the config's parse from here (§3.2 step 10).
     for (const entry of this.sorted()) if (entry.describeGen?.alive) this.deps.marker.enter(entry.id, "parse");
+  }
+
+  /**
+   * The config's parse is done: the plugins that described themselves leave its phase, so a plugin waiting for its
+   * turn to activate is not blamed for another's death meanwhile (its deaths so far are kept).
+   */
+  parsed(): void {
+    for (const entry of this.sorted()) if (entry.describeGen?.alive && !entry.activation) this.deps.marker.leave(entry.id);
   }
 
   private sorted(): Entry[] {
@@ -501,19 +579,32 @@ export class PluginHost {
       this.failRun(entry, error instanceof TimedOut ? `describe did not finish within ${this.timeout("describe") / 1000} s` : reasonOf(error));
       return false;
     }
-    const problem = this.describedProblem(entry, described);
-    if (problem) { this.failRun(entry, problem); return false; }
-    entry.described = this.wrapDescribed(entry, gen, described);
+    // Copied (and wrapped) first, then the copy validated: what it gave is read once, inside a try (a getter that
+    // throws is the plugin's failure), and what is checked is what core keeps.
+    let copy: Described;
+    try {
+      copy = this.wrapDescribed(entry, gen, described);
+      const problem = this.describedProblem(entry, copy);
+      if (problem) { this.failRun(entry, problem); return false; }
+    } catch (error) {
+      this.failRun(entry, error instanceof HouseholdError ? error.message : this.failureWords(entry, "reading what describe gave", error));
+      return false;
+    }
+    entry.described = copy;
     return true;
   }
 
   /** Its module: a bundled plugin's registry thunk, a local one's loader (its digest checked again, ESM loaded once per run). */
   private async load(entry: Entry): Promise<HouseholdPlugin> {
+    if (entry.source === "local") {
+      const tried = this.attempted.get(entry.id);
+      if (tried !== undefined && tried !== entry.record!.digest) throw new HouseholdError(RESTART_WORDS);
+      this.attempted.set(entry.id, entry.record!.digest);
+    }
     if (entry.module) return entry.module;
     const raw = entry.source === "bundled"
       ? await entry.bundled!.load()
       : await this.deps.loader({ folder: join(pluginsDir(this.deps.stateDir), entry.id), digest: entry.record!.digest, entry: entry.manifest!.entry.daemon });
-    if (entry.source === "local") entry.loadedDigest = entry.record!.digest;
     if (!raw || typeof raw !== "object") throw new HouseholdError("its daemon entry is not a module");
     const module = raw as Record<string, unknown>;
     const plugin: HouseholdPlugin = {};
@@ -545,7 +636,7 @@ export class PluginHost {
     for (const kind of kinds) {
       if (kind.spec.builtin) return `its kind ${kind.spec.kind} may not be built in`;
       if (!(manifest.provides.platforms ?? []).includes(kind.spec.platform)) return `its kind ${kind.spec.kind} is on the platform ${kind.spec.platform}, which it does not provide`;
-      if (!kind.schema || typeof (kind.schema as { safeParse?: unknown }).safeParse !== "function") return `its kind ${kind.spec.kind} has no schema`;
+      if (!(kind.schema instanceof z.ZodType)) return `its kind ${kind.spec.kind} has no schema (made with lib.z)`;
     }
     for (const platform of platforms) if (platform.implicitOwner !== undefined) return `its platform ${platform.platform} may not have an implicit owner`;
     const featureNames = (features ?? []).map((feature) => feature?.name);
@@ -560,9 +651,9 @@ export class PluginHost {
    * plugin's failure, said with a ref, and makes it degraded; once the generation has ended each refuses.
    */
   private wrapDescribed(entry: Entry, gen: Generation, described: Described): Described {
-    const wrapFn = (what: string, fn: (...args: unknown[]) => unknown) => (...args: unknown[]) => {
+    const wrapFn = (what: string, fn: (...args: unknown[]) => unknown, self: object) => (...args: unknown[]) => {
       try {
-        const result = this.call(entry.id, gen, what, () => fn(...args));
+        const result = this.call(entry.id, gen, what, () => fn.apply(self, args));
         if (result && typeof (result as { then?: unknown }).then === "function") return (result as Promise<unknown>).catch((error) => { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; });
         return result;
       } catch (error) {
@@ -573,10 +664,12 @@ export class PluginHost {
     const wrapObject = <T>(value: T, what: string, depth = 0): T => {
       if (!value || typeof value !== "object" || depth > 8) return value;
       if (value instanceof z.ZodType) return this.wrapSchema(entry, gen, value, what) as T;
-      if (Array.isArray(value)) return value.map((each, index) => wrapObject(each, `${what}[${index}]`, depth + 1)) as T;
+      if (Array.isArray(value)) return [...value].map((each, index) => wrapObject(each, `${what}[${index}]`, depth + 1)) as T;
       const out: Record<string, unknown> = {};
-      for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
-        out[key] = typeof inner === "function" ? wrapFn(`${what}.${key}`, inner as (...args: unknown[]) => unknown) : wrapObject(inner, `${what}.${key}`, depth + 1);
+      // Its own properties and its class's methods (a check made as a class instance), each read once.
+      for (const key of propertyNames(value)) {
+        const inner: unknown = (value as Record<string, unknown>)[key];
+        out[key] = typeof inner === "function" ? wrapFn(`${what}.${key}`, inner as (...args: unknown[]) => unknown, value) : wrapObject(inner, `${what}.${key}`, depth + 1);
       }
       return out as T;
     };
@@ -642,9 +735,17 @@ export class PluginHost {
       this.failRun(entry, error instanceof TimedOut ? `activate did not finish within ${this.timeout("activate") / 1000} s` : reasonOf(error));
       return;
     }
-    const problem = this.contributionProblem(entry, contributions);
-    if (problem) { this.failRun(entry, problem); return; }
-    activation.contributions = contributions ?? {};
+    // Copied first (each read once, inside a try: a getter that throws is the plugin's failure), then the copy checked.
+    let copy: Contributions;
+    try {
+      copy = copyContributions(contributions);
+      const problem = this.contributionProblem(entry, copy);
+      if (problem) { this.failRun(entry, problem); return; }
+    } catch (error) {
+      this.failRun(entry, error instanceof HouseholdError ? error.message : this.failureWords(entry, "reading what activate gave", error));
+      return;
+    }
+    activation.contributions = copy;
     entry.state = "active";
     delete entry.reason;
     this.deps.marker.registered(entry.id);
@@ -663,6 +764,11 @@ export class PluginHost {
     if (given.context !== undefined && manifest.provides.contextTag === undefined) return "it contributes context without a context tag (provides.contextTag)";
     if (given.botData !== undefined && !manifest.provides.botData) return "it contributes bots' data without provides.botData";
     if (given.tools !== undefined && typeof given.tools?.tools !== "function") return "its tools contribution has no tools()";
+    if (given.context !== undefined && typeof given.context?.read !== "function") return "its context contribution has no read()";
+    if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
+    if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
+    if (given.prompt !== undefined && (typeof given.prompt?.title !== "string" || typeof given.prompt?.text !== "string" || !["bot", "bot-and-helpers"].includes(given.prompt?.for))) return "its prompt needs a title, a text and whom it is for (`bot` or `bot-and-helpers`)";
+    if (given.routes !== undefined && (!Array.isArray(given.routes) || given.routes.some((route) => typeof route?.handle !== "function" || typeof route?.path !== "string" || !["GET", "POST", "PUT", "DELETE"].includes(route?.method)))) return "its routes need a method, a path and handle()";
     return undefined;
   }
 
@@ -753,14 +859,7 @@ export class PluginHost {
     const server = Bun.serve({
       hostname: bind,
       port,
-      fetch: async (request) => {
-        if (!gen.alive) return new Response("not found", { status: 404 });
-        try {
-          return await this.call(entry.id, gen, "a request to its server", () => fetch(request));
-        } catch (error) {
-          return new Response(error instanceof HouseholdError && !(error instanceof PluginFailure) ? error.message : "internal error", { status: 500 });
-        }
-      },
+      fetch: generationFetch(gen, (request) => this.call(entry.id, gen, "a request to its server", () => fetch(request))),
     });
     const bound = server.port ?? port;
     if (ports.reserved.has(bound)) { void server.stop(true); throw new HouseholdError(`port ${bound} is Household's own`); }
@@ -811,9 +910,11 @@ export class PluginHost {
     if (!Array.isArray(tools)) return "its tools() gave no list";
     const prefix = `${entry.id.replaceAll("-", "_")}_`;
     const names = new Set<string>();
+    const core = new Set(this.deps.coreToolNames?.() ?? []);
     for (const tool of tools as PluginTool[]) {
       if (!tool || typeof tool.name !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(tool.name) || !tool.name.startsWith(prefix)) return `its tool names must start with ${prefix}`;
       if (names.has(tool.name)) return `it has two tools named ${tool.name}`;
+      if (core.has(tool.name)) return `its tool ${tool.name} has the name of one of Household's own`;
       names.add(tool.name);
       if (typeof tool.call !== "function" || typeof tool.description !== "string") return `its tool ${tool.name} has no call or description`;
       if (!tool.inputSchema || tool.inputSchema.type !== "object") return `its tool ${tool.name}'s input is not an object schema`;
@@ -888,7 +989,7 @@ export class PluginHost {
               continue;
             }
             this.channelOwners.set(instance, { plugin: entry.id, house });
-            out.set(channel.id, { channel: instance });
+            out.set(channel.id, { channel: this.guardedChannel(entry, activation.gen, instance) });
           }
           return out;
         },
@@ -909,8 +1010,60 @@ export class PluginHost {
   }
 
   /** What the plugins on contribute besides tools (for the seams later slices wire: context, prompt, bots' data, routes). */
-  contributions(): { id: string; contributions: Contributions }[] {
-    return this.sorted().filter((entry) => entry.activation?.gen.alive).map((entry) => ({ id: entry.id, contributions: entry.activation!.contributions }));
+  contributions(): { id: string; contributions: Omit<Contributions, "tools" | "messenger"> }[] {
+    return this.sorted().filter((entry) => entry.activation?.gen.alive).map((entry) => {
+      const { gen, contributions: given } = entry.activation!;
+      const guard = <A extends unknown[], R>(what: string, fn: ((...args: A) => R) | undefined) => (fn ? (...args: A): R => this.call(entry.id, gen, what, () => fn(...args)) : undefined);
+      const out: Omit<Contributions, "tools" | "messenger"> = {
+        ...(given.context ? { context: { read: guard("its context", given.context.read)! } } : {}),
+        ...(given.prompt ? { prompt: given.prompt } : {}),
+        ...(given.botData ? { botData: { ...(given.botData.archive ? { archive: guard("its bots' data (archive)", given.botData.archive)! } : {}), purge: guard("its bots' data (purge)", given.botData.purge)!, holds: guard("its bots' data (holds)", given.botData.holds)! } } : {}),
+        ...(given.routes ? { routes: given.routes.map((route) => ({ method: route.method, path: route.path, handle: guard(`its route ${route.method} ${route.path}`, route.handle)! })) } : {}),
+      };
+      return { id: entry.id, contributions: out };
+    });
+  }
+
+  /**
+   * A channel a plugin's messenger opened, as core holds it: the same wrapper for the same instance (core tells a
+   * channel that goes on from a new one by identity). Every method runs through `call` under its activation, refused
+   * once it ends (`stop` then does nothing more: its servers are closed with the generation). The `onMessage` core gives
+   * `start` is bound to the generation too: a call from an old channel after the plugin is off is dropped, said once.
+   */
+  private guardedChannel(entry: Entry, gen: Generation, instance: object): object {
+    const known = this.channelWrappers.get(instance);
+    if (known) return known;
+    const methods = new Map<PropertyKey, unknown>();
+    let said = false;
+    const guardedOnMessage = (onMessage: unknown) => (...args: unknown[]) => {
+      if (!gen.alive) {
+        if (!said) { said = true; this.deps.log.warn(`plugin ${entry.id}: a call after it was turned off (a message from its old channel), dropped`); }
+        return Promise.resolve();
+      }
+      return (onMessage as (...a: unknown[]) => unknown)(...args);
+    };
+    // Over an object of its own (no proxy invariant ties it to the instance's frozen members): reads go to the instance.
+    const target = instance;
+    const wrapper = new Proxy({}, {
+      get: (_own, property) => {
+        const value: unknown = Reflect.get(target, property, target);
+        if (typeof value !== "function") return value;
+        if (!methods.has(property)) {
+          methods.set(property, (...args: unknown[]) => {
+            if (property === "stop" && !gen.alive) return Promise.resolve();
+            const given = property === "start" && typeof args[0] === "function" ? [guardedOnMessage(args[0]), ...args.slice(1)] : args;
+            return this.call(entry.id, gen, `its channel's ${String(property)}`, () => (value as (...a: unknown[]) => unknown).apply(target, given));
+          });
+        }
+        return methods.get(property);
+      },
+      has: (_own, property) => Reflect.has(target, property),
+      set: () => false,
+      defineProperty: () => false,
+      deleteProperty: () => false,
+    });
+    this.channelWrappers.set(instance, wrapper);
+    return wrapper;
   }
 
   // ---- turning on and off while Household runs ---------------------------------------------------------------------
@@ -964,8 +1117,9 @@ export class PluginHost {
   private async enable(entry: Entry, rawSettings: unknown): Promise<boolean> {
     if (entry.source === "local") {
       try { entry.record = this.deps.records.get(entry.id) ?? entry.record; } catch { /* the records cannot be read: the one discovered */ }
-      if (entry.loadedDigest && entry.record && entry.loadedDigest !== entry.record.digest) {
-        this.fail(entry, "its code changed since Household loaded it: restart Household to load the new code");
+      const tried = this.attempted.get(entry.id);
+      if (tried !== undefined && entry.record && tried !== entry.record.digest) {
+        this.fail(entry, RESTART_WORDS);
         return false;
       }
       this.checkLocal(entry);
@@ -995,7 +1149,7 @@ export class PluginHost {
     own.describeGen?.end();
     if (hadActivation) {
       const until = this.now() + this.timeout("inFlight");
-      while (own.inFlight > 0 && this.now() < until) await Bun.sleep(20);
+      while (((activation?.gen.inFlight ?? 0) > 0 || (own.describeGen?.inFlight ?? 0) > 0) && this.now() < until) await Bun.sleep(20);
       const deactivate = own.module?.deactivate;
       if (deactivate) {
         try { await timed(Promise.resolve().then(() => deactivate()), this.timeout("deactivate"), "deactivate did not finish within its time"); }

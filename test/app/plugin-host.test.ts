@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { HouseholdError } from "../../src/core/errors";
 import type { House } from "../../src/core/household";
 import type { Contributions, Described, PluginContext, PluginLib } from "../../src/core/plugin";
-import { PluginHost, PortBook, PluginFailure, pluginsDir } from "../../src/app/plugin-host";
+import { Generation, generationFetch, PluginHost, PortBook, PluginFailure, pluginsDir, RESTART_WORDS } from "../../src/app/plugin-host";
 import { loadLocalPlugin, type LocalLoad } from "../../src/app/plugin-loader";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import type { BundledPlugin } from "../../src/app/plugins";
@@ -297,7 +297,7 @@ describe("ports (M4)", () => {
     let port = 0;
     const { host, ports } = setup({ bundled: [listener(() => port)] });
     await start(host, on("ears"));
-    const reconcile = host.contributions()[0]!.contributions.messenger!.reconcile;
+    const reconcile = host.messengers()[0]!.reconcile;
     expect(() => reconcile([], new Set())).toThrow("Household's own servers are not up yet");
     ports.reserve(54_321);
     ports.coreBound();
@@ -434,11 +434,31 @@ describe("a plugin's messenger, as core's openChannels takes it (P3.1 seam)", ()
     await start(host, on("chatty"));
     const [messenger] = host.messengers();
     answer = new Map([["work/x", { channel: shared }]]);
-    expect(messenger!.reconcile([wanted("work", "x")], new Set()).get("work/x")).toEqual({ channel: shared });
+    const first = (messenger!.reconcile([wanted("work", "x")], new Set()).get("work/x") as { channel: object }).channel;
+    expect((first as { inbox: string }).inbox).toBe("inbox");
+    expect((messenger!.reconcile([wanted("work", "x")], new Set()).get("work/x") as { channel: object }).channel).toBe(first);
     answer = new Map();
     expect(messenger!.reconcile([], new Set()).size).toBe(0);
     answer = new Map([["home/y", { channel: shared }]]);
     expect(messenger!.reconcile([wanted("home", "y")], new Set()).get("home/y")).toEqual({ problem: "plugin Chatty: it gave the channel it opened for workspace work for workspace home: it stays closed" });
+  });
+
+  test("its channel's methods run as the plugin's code; an old channel's onMessage after it is off is dropped (M7)", async () => {
+    let captured: ((message: unknown) => Promise<unknown>) | undefined;
+    const own = { ...channel(), start(onMessage: (message: unknown) => Promise<unknown>) { captured = onMessage; }, post: async function (this: { inbox: string }) { return [this.inbox]; } };
+    const { host, lines } = setup({ bundled: [bundled("chatty", { activate: () => ({ messenger: { reconcile: () => new Map([["work/x", { channel: own }]]) } }) }, { grants: ["messenger"] })] });
+    await start(host, on("chatty"));
+    const opened = (host.messengers()[0]!.reconcile([wanted("work", "x")], new Set()).get("work/x") as { channel: Record<string, (...args: unknown[]) => unknown> }).channel;
+    const delivered: unknown[] = [];
+    opened.start!(async (message: unknown) => { delivered.push(message); });
+    expect(await opened.post!({}, "hi")).toEqual(["inbox"]);
+    await captured!("first");
+    await host.reconcile({});
+    await captured!("after it is off");
+    expect(delivered).toEqual(["first"]);
+    expect(lines.filter((line) => line.includes("a call after it was turned off"))).toHaveLength(1);
+    await expect(Promise.resolve().then(() => opened.post!({}, "x"))).rejects.toThrow("plugin Chatty is turned off");
+    expect(await opened.stop!()).toBeUndefined();
   });
 
   test("its problems are redacted (Household's secrets, its channels' secret fields), cut short; a channel must look like one; once off it is refused", async () => {
@@ -464,5 +484,165 @@ describe("a plugin's messenger, as core's openChannels takes it (P3.1 seam)", ()
     expect(view(host, "chatty").state).toBe("degraded");
     await host.reconcile({});
     expect(() => messenger!.reconcile([], new Set())).toThrow("plugin Chatty is turned off");
+  });
+});
+
+describe("review fixes", () => {
+  test("remove, then add other code under the same id: Household asks for a restart rather than run the removed code (H2)", async () => {
+    const { host, stateDir, records } = setup();
+    const v1 = addLocal(stateDir, records, "notes", { "daemon.ts": "export const activate = () => undefined; // v1\n" });
+    await start(host, on("notes"));
+    await host.reconcile({});
+    records.markRemoved("notes", 2);
+    host.removedLocal("notes");
+    rmSync(v1, { recursive: true, force: true });
+    addLocal(stateDir, records, "notes", { "daemon.ts": "export const activate = () => undefined; // v2\n" });
+    host.installedLocal(records.get("notes")!);
+    await host.reconcile(on("notes"));
+    expect(view(host, "notes")).toMatchObject({ state: "failed", reason: RESTART_WORDS });
+  });
+
+  test("a load that failed halfway counts as loaded: other code under the id later asks for a restart too", async () => {
+    let calls = 0;
+    const { host, stateDir, records } = setup({ loader: async () => { calls++; throw new Error("half loaded"); } });
+    const folder = addLocal(stateDir, records, "notes", { "daemon.ts": "export const activate = () => undefined;\n" });
+    await start(host, on("notes"));
+    expect(view(host, "notes").state).toBe("failed");
+    await host.reconcile({});
+    writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined; // v2\n");
+    records.put({ ...records.get("notes")!, digest: digestPluginFolder(folder) });
+    host.retry("notes");
+    await host.reconcile(on("notes"));
+    expect(view(host, "notes")).toMatchObject({ state: "failed", reason: RESTART_WORDS });
+    expect(calls).toBe(1);
+  });
+
+  test("a getter that throws on what describe or activate gave fails that plugin only, and the copy is what is checked (M2)", async () => {
+    let reads = 0;
+    const tricky = {
+      get messenger() { throw new Error("getter exploded"); },
+    };
+    const flipping = {
+      messenger: {
+        platforms: [{ platform: "flip", label: "Flip", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "id" }, valid: () => true, get implicitOwner() { return reads++ === 0 ? undefined : "admin"; } }],
+        kinds: [],
+      },
+    };
+    const { host } = setup({ bundled: [
+      bundled("getter", { describe: () => tricky }, { grants: ["messenger"], provides: { platforms: ["chat"] } }),
+      bundled("flipper", { describe: () => flipping }, { grants: ["messenger"], provides: { platforms: ["flip"] } }),
+      bundled("giver", { activate: () => ({ get tools() { throw new Error("tools getter"); } }) }, { grants: ["bot-tools"] }),
+      bundled("calm", { activate: () => undefined }),
+    ] });
+    await start(host, on("getter", "flipper", "giver", "calm"));
+    expect(view(host, "getter").reason).toMatch(/^reading what describe gave failed \(ref [0-9a-f]{8}\)$/);
+    expect(view(host, "giver").reason).toMatch(/^reading what activate gave failed \(ref [0-9a-f]{8}\)$/);
+    expect(view(host, "calm").state).toBe("active");
+    // The platform's getter was read once, into the copy: what was checked is what core keeps, whatever it says later.
+    expect(view(host, "flipper").state).toBe("active");
+    const kept = host.described().find((each) => each.id === "flipper")!.described.messenger!.platforms[0]!;
+    expect(kept.implicitOwner).toBeUndefined();
+    expect(kept.implicitOwner).toBeUndefined();
+    expect(reads).toBe(1);
+  });
+
+  test("a described check keeps its this: an object's method and a class instance's (M3)", async () => {
+    class TokenCheck {
+      private readonly prefix = "tok-";
+      identityOf(value: string) { return value.startsWith(this.prefix) ? value : undefined; }
+      async accept(value: string) { return { value, identity: this.identityOf(value) ?? "", shown: value }; }
+      describe() { return null; }
+    }
+    const describe = (lib: PluginLib): Described => ({
+      messenger: {
+        platforms: [{ platform: "chat" as never, label: "Chat", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "id" }, digits: /^\d+$/, valid(id: string) { return (this as unknown as { digits: RegExp }).digits.test(id); } } as never],
+        kinds: [{ spec: { kind: "chat-room", platform: "chat", audience: "group", label: "Room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [] } as never, schema: lib.z.object({ chat: lib.z.string() }), checks: { token: new TokenCheck() } }],
+      },
+    });
+    const { host } = setup({ bundled: [bundled("chatty", { describe }, { grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] } })] });
+    await start(host, on("chatty"));
+    const { described } = host.described()[0]!;
+    expect(described.messenger!.platforms[0]!.valid("123")).toBe(true);
+    expect(described.messenger!.platforms[0]!.valid("abc")).toBe(false);
+    const check = described.messenger!.kinds[0]!.checks!.token!;
+    expect(check.identityOf("tok-1")).toBe("tok-1");
+    expect(await check.accept("tok-2")).toEqual({ value: "tok-2", identity: "tok-2", shown: "tok-2" });
+  });
+
+  test("what the seams get of its contributions runs as its code and is refused once it is off (M4)", async () => {
+    const { host } = setup({ bundled: [bundled("memo", { activate: () => ({
+      context: { secret: 7, read() { return { revision: 1, value: (this as unknown as { secret: number }).secret }; } },
+      botData: { purge: () => undefined, holds: () => ["sibling"] },
+      routes: [{ method: "GET", path: "/x", handle: async () => new Response("x") }],
+    }) }, { grants: ["bot-context", "storage", "owner-api"], provides: { contextTag: "household-memo", botData: true } })] });
+    await start(host, on("memo"));
+    const { contributions } = host.contributions()[0]!;
+    expect(contributions.context!.read({ house: "work", name: "sibling", title: "Sibling" })).toEqual({ revision: 1, value: 7 });
+    expect(contributions.botData!.holds("work")).toEqual(["sibling"]);
+    await host.reconcile({});
+    expect(() => contributions.context!.read({ house: "work", name: "sibling", title: "Sibling" })).toThrow("plugin Memo is turned off");
+    expect(() => contributions.routes![0]!.handle(new Request("http://x/x"), {})).toThrow("plugin Memo is turned off");
+  });
+
+  test("a plugin's tool named as one of Household's own is refused; a captured tool is unavailable once it is off", async () => {
+    const tool = (name: string) => ({ name, description: "d", inputSchema: { type: "object" as const }, call: async () => "ok" });
+    const stateDir = tempDir();
+    const options = setup({ stateDir, bundled: [bundled("notes", { activate: (): Contributions => ({ tools: { tools: () => [tool("notes_add")] } }) }, { grants: ["bot-tools"] })] });
+    const clash = new PluginHost({ ...(options.host as unknown as { deps: ConstructorParameters<typeof PluginHost>[0] }).deps, coreToolNames: () => ["notes_add"] });
+    await start(clash, on("notes"));
+    expect(clash.mcpTools()).toEqual([]);
+    expect(view(clash, "notes").reason).toContain("has the name of one of Household's own");
+    await start(options.host, on("notes"));
+    const [captured] = options.host.mcpTools();
+    expect(captured!.available!({ house: "work", pet: "sibling" })).toBe(true);
+    await options.host.reconcile({});
+    expect(captured!.available!({ house: "work", pet: "sibling" })).toBe(false);
+  });
+
+  test("a plugin server's fetch is refused once its generation ended", async () => {
+    const gen = new Generation(1);
+    const fetch = generationFetch(gen, async () => new Response("plugin"));
+    expect(await (await fetch(new Request("http://x/"))).text()).toBe("plugin");
+    gen.end();
+    expect((await fetch(new Request("http://x/"))).status).toBe(404);
+  });
+
+  test("lib is frozen; an id like constructor is reserved, and a section named so is no member of Object", async () => {
+    let lib!: PluginLib;
+    const { host } = setup({ bundled: [bundled("keeper", { describe: (given: PluginLib) => { lib = given; return {}; } })] });
+    await start(host, on("keeper"));
+    expect(Object.isFrozen(lib)).toBe(true);
+    expect(() => { (lib as { userError: unknown }).userError = () => new Error("mine"); }).toThrow();
+    expect(() => host.validate({ name: "x", version: "1.0.0", type: "module", engines: ENGINES, household: { id: "constructor", label: "C", description: "C", entry: { daemon: "./daemon.ts" }, grants: [] } }, true)).toThrow("the id constructor is reserved");
+    const marker = new StartMarker(markerPath(tempDir()), 1);
+    expect(marker.stopped("constructor")).toBeUndefined();
+    expect(marker.stopped("toString")).toBeUndefined();
+  });
+
+  test("a plugin waiting for its turn to activate is not blamed for another's death in activate", async () => {
+    const stateDir = tempDir();
+    for (const pid of [601, 602]) {
+      const earlier = new StartMarker(markerPath(stateDir), pid);
+      earlier.settle();
+      earlier.enter("alpha", "parse");
+      earlier.leave("alpha"); // the parse done
+      earlier.enter("beta", "activate"); // beta dies activating, alpha still waiting
+    }
+    const now = new StartMarker(markerPath(stateDir), 603);
+    now.settle();
+    expect(now.stopped("alpha")).toBeUndefined();
+    expect(now.stopped("beta")?.reason).toContain("during activate");
+  });
+
+  test("a local plugin's copy that cannot be read is said in a phrase, never a path", async () => {
+    const { host, stateDir, records } = setup();
+    const folder = addLocal(stateDir, records, "notes", { "daemon.ts": "export const activate = () => undefined;\n" });
+    chmodSync(folder, 0o000);
+    try {
+      await start(host, on("notes"));
+      expect(view(host, "notes").reason).toBe("its copy in Household's state cannot be read: run `house plugin add` again");
+    } finally {
+      chmodSync(folder, 0o700);
+    }
   });
 });

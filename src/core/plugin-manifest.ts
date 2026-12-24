@@ -15,7 +15,7 @@ export const MANIFEST_MAX_BYTES = 64 * 1024;
 export const PLUGIN_ID = /^[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
 
 /** Names no plugin may take, whatever else is reserved at run time (the features registry, core tools' prefixes). */
-export const RESERVED_PLUGIN_IDS: readonly string[] = ["core", "household", "house", "web", "plugins", "plugin-host"];
+export const RESERVED_PLUGIN_IDS: readonly string[] = ["core", "household", "house", "web", "plugins", "plugin-host", "constructor", "prototype"];
 
 /** Fields a later Household reads: refused here, so no plugin believes it got them. */
 const FUTURE_FIELDS = ["hosts", "mounts", "env", "guest"] as const;
