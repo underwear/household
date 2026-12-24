@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { attachBundled, describedMessengers, offBundled, readBundled } from "../../src/app/bundled-kinds";
-import { ChannelRegistry } from "../../src/app/kinds";
+import { ChannelRegistry, knownChannelKinds } from "../../src/app/kinds";
+import { ConfigStore } from "../../src/infra/config-store";
 import type { BundledPlugin } from "../../src/app/plugins";
 import type { PluginLib } from "../../src/core/plugin";
 import { tempDir } from "../helpers";
@@ -54,12 +55,16 @@ test("attachBundled gives a registry the kinds of the bundled plugins on, and sa
 const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
 const TOKEN = "s3cret-endpoint-token-0123";
 
-/** `house <args>` with no daemon, on household.yaml `yaml` (the real bundled plugins). */
-async function offline(yaml: string, ...args: string[]) {
+/**
+ * `house <args>` with no daemon, on household.yaml `yaml` (the real bundled plugins). `address(file)` may name what
+ * to pass last, read from the written file (a channel's id, as the admin shows it).
+ */
+async function offline(yaml: string, ...args: (string | ((file: string) => Promise<string>))[]) {
   const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
   const file = join(dirs.HOUSEHOLD_CONFIG_DIR, "household.yaml");
   writeFileSync(file, yaml, { mode: 0o600 });
-  const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, ...dirs }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  args = await Promise.all(args.map((arg) => (typeof arg === "string" ? arg : arg(file))));
+  const proc = Bun.spawn([process.execPath, cli, ...(args as string[])], { env: { ...process.env, ...dirs }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   return { code, out, err, text: () => readFileSync(file, "utf8") };
 }
@@ -90,4 +95,10 @@ test("offline, the CLI reads an HTTP endpoint as the daemon does: listed, remove
   expect(kept.code).toBe(1);
   expect(kept.err).toContain("workspace 'work' has no channel of chat 'homepod'");
   expect(kept.text()).toBe(yaml("plugins:\n  http-channel: {enabled: false}"));
+  // Nor by an id another process gave it (the admin's: ids are salted per process): out of date, kept with its owner.
+  const idOf = async (file: string) => { const store = new ConfigStore(file, knownChannelKinds); return store.channelRef(await store.load(), "work", 0); };
+  const byId = await offline(yaml("plugins:\n  http-channel: {enabled: false}"), "channel", "rm", "work", idOf);
+  expect(byId.code).toBe(1);
+  expect(byId.err).toContain("the page is out of date");
+  expect(byId.text()).toBe(yaml("plugins:\n  http-channel: {enabled: false}"));
 }, 30_000);

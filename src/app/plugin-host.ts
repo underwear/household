@@ -159,12 +159,8 @@ interface Activation {
   provider?: ToolProvider;
   /** Its context read failed: not read again until the next reload (`reconcile`). */
   contextFailed?: true;
-  /**
-   * Its log is closed: once the generation has ended and the disable protocol is over (its calls in flight waited for,
-   * `deactivate` done), or at once on a failure. Until then (its abort handlers, `deactivate`) it may still say what it
-   * has to say as it lets go: the one ctx call that outlives the generation.
-   */
-  logClosed?: true;
+  /** What it handed the log once its generation had ended (as it let go): waited for, within bounds, by `disable`. */
+  leaving: Promise<void>[];
 }
 
 /** Where the host's ports come from and go: the core's, reserved before any plugin runs, and those plugins hold. */
@@ -250,6 +246,14 @@ function timed<T>(promise: Promise<T>, ms: number, words: string): Promise<T> {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 class TimedOut extends Error {}
+
+/** Waits for `promises` to settle, for at most `ms` (none left: not at all); its timer holds nothing up. */
+async function settledWithin(promises: readonly Promise<unknown>[], ms: number): Promise<void> {
+  if (ms <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); timer.unref?.(); });
+  await Promise.race([Promise.allSettled(promises), late]).finally(() => clearTimeout(timer));
+}
 
 /** The values of a channel config's secret fields, by its kind as the plugin described it (its token among them). */
 function secretFieldValues(entry: { described?: Described }, config: { kind: string } & Record<string, unknown>): string[] {
@@ -370,7 +374,10 @@ export class PluginHost {
   /** The newest wrapper of each such object (`guardedChannel`): an older activation's no longer stops it. */
   private readonly latestWrapper = new WeakMap<object, object>();
   private generations = 0;
-  /** Activations whose disable protocol is under way: their log still writes (`Activation.logClosed`). */
+  /**
+   * Activations whose disable protocol is under way: their log, alone of ctx, still writes, so a plugin may say what it
+   * has to say as it lets go (its abort handlers, `deactivate`). Closed once the protocol is over, and at once on a failure.
+   */
   private readonly disabling = new Set<Activation>();
   private readonly lib = pluginLib();
   private recordsProblem: string | undefined;
@@ -408,9 +415,7 @@ export class PluginHost {
 
   /** The plugin is failed: its generations end, its resources close, and `reason` says why. */
   private fail(entry: Entry, reason: string): void {
-    const activation = entry.activation;
-    activation?.gen.end();
-    if (activation) activation.logClosed = true;
+    entry.activation?.gen.end();
     entry.describeGen?.end();
     entry.state = "failed";
     entry.reason = reason;
@@ -829,7 +834,7 @@ export class PluginHost {
     }
     const gen = new Generation(++this.generations);
     entry.describeGen!.onEnd(() => gen.end());
-    const activation: Activation = { gen, contributions: {}, servers: new Set(), listeners: [], wrappers: new WeakMap() };
+    const activation: Activation = { gen, contributions: {}, servers: new Set(), listeners: [], wrappers: new WeakMap(), leaving: [] };
     entry.activation = activation;
     gen.onEnd(() => { for (const server of activation.servers) void server.stop(); });
     this.deps.marker.enter(entry.id, "activate");
@@ -897,9 +902,9 @@ export class PluginHost {
     const { gen } = activation;
     const live = () => { if (!gen.alive) throw new HouseholdError(offWords(entry.label)); };
     const manifest = entry.manifest!;
-    // The log alone stays open past the generation's end, until the disable protocol is over (`Activation.logClosed`).
+    // The log alone stays open past the generation's end, while the disable protocol is under way (`disabling`).
     const lineOf = (message: string) => {
-      if (activation.logClosed || (!gen.alive && !this.disabling.has(activation))) throw new HouseholdError(offWords(entry.label));
+      if (!gen.alive && !this.disabling.has(activation)) throw new HouseholdError(offWords(entry.label));
       let line: string;
       try { line = this.deps.redact(String(message)).slice(0, 2000); } catch { line = "(a line withheld: it could not be redacted)"; }
       return `plugin ${entry.id}: ${line}`;
@@ -909,9 +914,11 @@ export class PluginHost {
     const later = (level: "info" | "error") => (message: string): Promise<void> => {
       const line = lineOf(message); // refused at once once it is off, as every ctx call
       const async = level === "info" ? this.deps.log.infoAsync : this.deps.log.errorAsync;
-      if (async) return async.call(this.deps.log, line);
-      this.deps.log[level](line);
-      return Promise.resolve();
+      if (!async) { this.deps.log[level](line); return Promise.resolve(); }
+      const written = async.call(this.deps.log, line);
+      // Said as it lets go: `disable` waits for it to land before the plugin is gone (and Household with it, at a stop).
+      if (!gen.alive) activation.leaving.push(written.catch(() => {}));
+      return written;
     };
     const timers = new Set<() => void>();
     gen.onEnd(() => { for (const cancel of timers) cancel(); timers.clear(); });
@@ -1477,8 +1484,10 @@ export class PluginHost {
         try { await timed(Promise.resolve().then(() => deactivate()), this.timeout("deactivate"), "deactivate did not finish within its time"); }
         catch (error) { this.failureWords(own, "deactivate", error); }
       }
+      // What it handed the log as it let go lands first, within what is left of the in-flight bound.
+      if (activation?.leaving.length) await settledWithin(activation.leaving, until - this.now());
     }
-    if (activation) { activation.logClosed = true; this.disabling.delete(activation); }
+    if (activation) this.disabling.delete(activation);
     own.activation = undefined;
     own.described = undefined;
     if (own.state !== "failed") { own.state = "disabled"; delete own.reason; }
@@ -1555,7 +1564,8 @@ export class PluginHost {
    */
   kindRefusal(kind: string): string | undefined {
     for (const entry of this.sorted()) {
-      if (!entry.manifest?.provides.channelKinds?.includes(kind) || entry.described) continue;
+      // One that claimed another's names reserves none of its own (H1), as `offOwner` reads them.
+      if (!entry.manifest?.provides.channelKinds?.includes(kind) || entry.described || entry.clashed) continue;
       return entry.state === "failed"
         ? `channel kind ${kind} is plugin ${entry.label}'s, which failed (\`house plugin ls\` says why): fix or try it again first`
         : `channel kind ${kind} is plugin ${entry.label}'s, which is off: turn it on first (Settings → Plugins, or \`house plugin enable ${entry.id}\`)`;

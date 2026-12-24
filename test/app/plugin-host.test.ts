@@ -44,6 +44,8 @@ interface Setup {
   stateDir?: string;
   records?: MemoryRecords;
   pid?: number;
+  /** The log's writes without holding up the caller take this long to land (`infoAsync`, `errorAsync`); none: no such writes. */
+  slowLog?: number;
 }
 
 function setup(options: Setup = {}) {
@@ -55,7 +57,13 @@ function setup(options: Setup = {}) {
   const marker = new StartMarker(markerPath(stateDir), options.pid);
   const host = new PluginHost({
     stateDir, version: VERSION, bundled: options.bundled ?? [], records,
-    log: { info: (line) => lines.push(`info ${line}`), warn: (line) => lines.push(`warn ${line}`), error: (line) => lines.push(`error ${line}`) },
+    log: {
+      info: (line) => lines.push(`info ${line}`), warn: (line) => lines.push(`warn ${line}`), error: (line) => lines.push(`error ${line}`),
+      ...(options.slowLog === undefined ? {} : {
+        infoAsync: async (line: string) => { await Bun.sleep(options.slowLog!); lines.push(`info (later) ${line}`); },
+        errorAsync: async (line: string) => { await Bun.sleep(options.slowLog!); lines.push(`error (later) ${line}`); },
+      }),
+    },
     redact: (text) => text.replaceAll("s3cret", "[redacted]"),
     reservedIds: () => ["scouts", "memoryx"],
     coreNames: () => ({ kinds: ["telegram-private", "web"], platforms: ["telegram", "web"] }),
@@ -1017,4 +1025,33 @@ test("a plugin's messenger is told a channel's own config and of its workspace o
   const said = JSON.stringify(given);
   for (const value of ["777:other-channels-bot-token", "ghp_secret_value_never_sent", "888:an-inbox-token", "/Users/someone/Photos", "100200300", "claude"]) expect(said).not.toContain(value);
   expect((given[0] as { config: unknown }).config).not.toBe(own); // a copy: the plugin cannot change core's config
+  // What it does to what it is told changes nothing of core's.
+  const told = given[0] as { house: { features: Record<string, boolean>; owners: unknown[] }; config: { chat: string; pets: string[] } };
+  told.house.features.httpChannels = false;
+  told.house.owners.length = 0;
+  told.config.chat = "elsewhere";
+  told.config.pets.push("intruder");
+  expect([house.features, house.people.owners.length, own.chat, own.pets]).toEqual([{ httpChannels: true }, 2, "lobby", ["sibling"]]);
+});
+
+test("what a plugin hands the log as it lets go (its abort handler) lands before its disable is over, within the in-flight bound", async () => {
+  const { host, lines } = setup({ slowLog: 100, bundled: [bundled("ears", { activate: (ctx: PluginContext) => {
+    ctx.signal.addEventListener("abort", () => { void ctx.log.infoAsync("its last counts"); });
+    return undefined;
+  } })] });
+  await start(host, on("ears"));
+  await host.reconcile({});
+  expect(lines).toContain("info (later) plugin ears: its last counts");
+});
+
+test("a channel kind's refusal names the plugin it is reserved for, never one that claimed it and failed for it (H1)", async () => {
+  const stateDir = tempDir();
+  const records = new MemoryRecords();
+  const provides = { platforms: ["room"], channelKinds: ["room-chat"] };
+  // A local plugin sorting first claims the bundled one's names: it fails for it, and reserves none.
+  addLocal(stateDir, records, "aaa-rooms", { "daemon.ts": "export function describe() { return {}; }\n" }, { grants: ["messenger"], provides });
+  const { host } = setup({ stateDir, records, bundled: [bundled("rooms", { describe: () => ({}) }, { grants: ["messenger"], provides })] });
+  await start(host, { "aaa-rooms": { enabled: true }, rooms: { enabled: false } });
+  expect(view(host, "aaa-rooms")).toMatchObject({ state: "failed" });
+  expect(host.kindRefusal("room-chat")).toBe("channel kind room-chat is plugin Rooms's, which is off: turn it on first (Settings → Plugins, or `house plugin enable rooms`)");
 });

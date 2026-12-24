@@ -553,7 +553,17 @@ async function main(argv: string[]): Promise<void> {
     say(await removeChannelLine(paths, async () => {
       // With no daemon: an HTTP endpoint read as the daemon reads it, so its callers' owner goes with it.
       await withPlugins();
-      const { removed, index, ownerRemoved } = await config.removeChannel(args[1]!, args[2]!, (removed) => callerOwner(registry.kinds(), removed));
+      // One of a bundled plugin's kind while it is off (or not working) is kept, as the API keeps it: who its callers'
+      // owner is (an endpoint's) is known only while it is on. Asked of the channel the removal resolved, before it writes.
+      let asked = false;
+      const { removed, index, ownerRemoved } = await config.removeChannel(args[1]!, args[2]!, (channel) => {
+        if (!asked) {
+          asked = true;
+          const plugin = registry.needs(channel.kind);
+          if (plugin) throw new HouseholdError(`channel kind ${shownKind(channel.kind)} is plugin ${plugin.label}'s, which is ${plugin.failed ? "not working (\`house plugin ls\` says why)" : "off"}: turn it on first (\`house plugin enable ${plugin.id}\`), then remove the channel: what it brings with it (an endpoint's callers' owner) is known only while it is on`);
+        }
+        return callerOwner(registry.kinds(), channel);
+      });
       // By its kind and place: a channel this build cannot read has as its chat only what the file holds there.
       return `channel ${index + 1} (${channelName(registry.kinds(), removed)}) removed from workspace '${args[1]}'${ownerRemoved ? `, and its caller's owner ${ownerRemoved.platform} ${ownerRemoved.id} with it` : ""}`;
     }, args[1]!, args[2]!));
