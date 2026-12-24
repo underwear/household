@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { HouseholdError } from "./errors";
 import { PLUGIN_GRANTS, type PluginGrant } from "./plugin";
+import { settingZod } from "./plugin-settings";
 import { CORE_TAGS } from "./tags";
 
 /*
@@ -112,7 +113,7 @@ const settingSchema = z.strictObject({
   if (setting.enum && setting.type !== "string") ctx.addIssue({ code: "custom", message: "enum is for string settings" });
   if ((setting.minimum !== undefined || setting.maximum !== undefined) && setting.type !== "integer") ctx.addIssue({ code: "custom", message: "minimum and maximum are for integer settings" });
   if (setting.maxLength !== undefined && setting.type !== "string") ctx.addIssue({ code: "custom", message: "maxLength is for string settings" });
-  if (setting.default !== undefined && settingProblem(setting as PluginSetting, setting.default) !== undefined) ctx.addIssue({ code: "custom", message: "its default is not one of its values" });
+  if (setting.default !== undefined && !settingZod(setting).safeParse(setting.default).success) ctx.addIssue({ code: "custom", message: "its default is not one of its values" });
 });
 export type PluginSetting = z.infer<typeof settingSchema>;
 
@@ -244,6 +245,16 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   if (household && typeof household === "object" && !Array.isArray(household)) {
     const future = FUTURE_FIELDS.find((field) => Object.hasOwn(household, field));
     if (future) throw new ManifestError(`household.${future} is not supported by this Household`);
+    // Settings are written in household.yaml as plain text, shown in the admin and by `house plugin settings`: no
+    // secret goes there. Said in a sentence, not as an unknown key.
+    const properties = (household as { settings?: { properties?: unknown } }).settings?.properties;
+    if (properties && typeof properties === "object") {
+      for (const [name, setting] of Object.entries(properties)) {
+        if (setting && typeof setting === "object" && ["secret", "writeOnly", "format"].some((key) => Object.hasOwn(setting, key))) {
+          throw new ManifestError(`household.settings.properties.${name.slice(0, 40)}: a plugin's settings can't be secret in this Household (they are kept in household.yaml as plain text and shown)`);
+        }
+      }
+    }
   }
   const parsed = packageSchema.safeParse(raw);
   if (!parsed.success) throw new ManifestError(issueWords(parsed.error));
@@ -289,45 +300,6 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
     defaultEnabled: context.bundled ? own.defaultEnabled ?? false : false,
     entry: own.entry, grants, provides, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), unstable,
   };
-}
-
-/** Why `value` is not one `setting` takes, or undefined. */
-export function settingProblem(setting: PluginSetting, value: unknown): string | undefined {
-  if (setting.type === "boolean") return typeof value === "boolean" ? undefined : "must be true or false";
-  if (setting.type === "integer") {
-    if (typeof value !== "number" || !Number.isSafeInteger(value)) return "must be a whole number";
-    if (setting.minimum !== undefined && value < setting.minimum) return `must be at least ${setting.minimum}`;
-    if (setting.maximum !== undefined && value > setting.maximum) return `must be at most ${setting.maximum}`;
-    return undefined;
-  }
-  if (typeof value !== "string") return "must be text";
-  if (setting.enum && !setting.enum.includes(value)) return `must be one of ${setting.enum.join(", ")}`;
-  if (value.length > (setting.maxLength ?? 1000)) return `must be at most ${setting.maxLength ?? 1000} characters`;
-  return undefined;
-}
-
-/**
- * A plugin's settings as household.yaml has them (`plugins.<id>.settings`), checked against its manifest: each known
- * one's value, its default where none is written. An unknown name, a wrong value or a missing required one is refused,
- * named by its setting.
- */
-export function pluginSettings(manifest: Pick<PluginManifest, "settings">, raw: unknown): Record<string, unknown> {
-  const declared = manifest.settings?.properties ?? {};
-  if (raw !== undefined && raw !== null && (typeof raw !== "object" || Array.isArray(raw))) throw new HouseholdError("its settings must be a map of names to values");
-  const given = (raw ?? {}) as Record<string, unknown>;
-  for (const name of Object.keys(given)) if (!Object.hasOwn(declared, name)) throw new HouseholdError(`it has no setting ${JSON.stringify(name.slice(0, 40))}`);
-  const out: Record<string, unknown> = {};
-  for (const [name, setting] of Object.entries(declared)) {
-    const value = Object.hasOwn(given, name) ? given[name] : setting.default;
-    if (value === undefined) {
-      if (manifest.settings?.required?.includes(name)) throw new HouseholdError(`its setting ${name} is required`);
-      continue;
-    }
-    const problem = settingProblem(setting, value);
-    if (problem) throw new HouseholdError(`its setting ${name} ${problem}`);
-    out[name] = value;
-  }
-  return out;
 }
 
 /**

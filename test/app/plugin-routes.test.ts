@@ -66,10 +66,10 @@ test("adding is the CLI's only; enable, settings and disable go through househol
 
   const on = await call<PluginToggleView>("POST", "/api/plugins/notes/enable", undefined, "admin");
   expect(on.body).toMatchObject({ done: "turned on", plugin: { state: "active", enabled: true } });
-  const set = await call<{ settings: unknown }>("PUT", "/api/plugins/notes/settings", { settings: { level: "3" }, merge: true }, "admin");
-  expect(set.body.settings).toEqual({ level: 3 });
-  expect((await call("PUT", "/api/plugins/notes/settings", { settings: { level: "9" }, merge: true })).body).toEqual({ error: "plugin Notes: its setting level must be at most 5" });
-  expect((await call("PUT", "/api/plugins/notes/settings", { settings: { loud: "true" }, merge: true })).status).toBe(200);
+  const set = await call<{ values: unknown }>("PUT", "/api/plugins/notes/settings", { settings: { level: 3 }, merge: true }, "admin");
+  expect(set.body.values).toEqual({ level: 3 });
+  expect((await call("PUT", "/api/plugins/notes/settings", { settings: { level: 9 }, merge: true })).body).toEqual({ error: "plugin Notes: level must be at most 5", field: "level" });
+  expect((await call("PUT", "/api/plugins/notes/settings", { settings: { loud: true }, merge: true })).status).toBe(200);
   const off = await call<PluginToggleView>("POST", "/api/plugins/notes/disable", undefined, "admin");
   expect(off.body).toMatchObject({ done: "turned off", plugin: { state: "disabled", enabled: false } });
   expect(readFileSync(configFile, "utf8")).toBe("# my household\nplugins:\n  other: { x: 1 } # someone else's\n  notes:\n    enabled: false\n    settings:\n      level: 3\n      loud: true\n");

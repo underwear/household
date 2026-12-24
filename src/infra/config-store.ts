@@ -395,7 +395,7 @@ export class ConfigStore {
       const current = doc.getIn(["plugins", id, "enabled"], true);
       if (enabled !== undefined && isScalar(current)) current.value = enabled;
       else if (enabled !== undefined) setIn(doc, ["plugins", id, "enabled"], doc.createNode(enabled));
-      if (settings !== undefined) setIn(doc, ["plugins", id, "settings"], doc.createNode(settings));
+      if (settings !== undefined) setPluginSettings(doc, ["plugins", id, "settings"], settings);
       return [["plugins", id]];
     });
   }
@@ -1339,6 +1339,25 @@ function setFields(doc: Document, path: (string | number)[], fields: object): vo
     }
     doc.setIn([...path, key], doc.createNode(typeof value === "string" ? value.trim() : value));
   }
+}
+
+/**
+ * A plugin's settings replace the ones written, each in place: a value changed on its own line keeps the comment on
+ * it, one not given any more is removed, a new one added; none left removes the map.
+ */
+function setPluginSettings(doc: Document, path: string[], settings: Record<string, unknown>): void {
+  if (!isMap(doc.getIn(path, true))) setIn(doc, path, doc.createNode({}));
+  unshared(doc, path);
+  const map = doc.getIn(path, true);
+  if (!isMap(map)) return;
+  map.items = map.items.filter((pair) => Object.hasOwn(settings, String(isScalar(pair.key) ? pair.key.value : pair.key)));
+  for (const [name, value] of Object.entries(settings)) {
+    unshared(doc, [...path, name]);
+    const node = doc.getIn([...path, name], true);
+    if (isScalar(node) && (value === null || typeof value !== "object")) node.value = value;
+    else setIn(doc, [...path, name], doc.createNode(value));
+  }
+  if (map.items.length === 0) doc.deleteIn(path);
 }
 
 /** A lifecycle replaces the one written whole (null removes it); a long message is written as a block. */
