@@ -690,9 +690,12 @@ export class PluginHost {
       try { entry.settings = pluginSettings(entry.manifest!, wanted.settings); }
       catch (error) { this.failSettings(entry, wanted.settings, error); continue; }
       await this.loadAndDescribe(entry);
+      // Its load and describe are over: a death while the next plugin loads or describes is not its own.
+      this.deps.marker.leave(entry.id);
     }
-    // Their data's owners (§3.2 step 9): each plugin described, in id order, its database copied aside first.
-    for (const entry of this.sorted()) if (entry.describeGen?.alive) this.migrateData(entry);
+    // Their data's owners (§3.2 step 9): each plugin described, in id order, its database copied aside first; each
+    // leaves the phase once its own step is over, as above.
+    for (const entry of this.sorted()) if (entry.describeGen?.alive) { this.migrateData(entry); this.deps.marker.leave(entry.id); }
     // Their described functions run in the config's parse from here (§3.2 step 10).
     for (const entry of this.sorted()) if (entry.describeGen?.alive) this.deps.marker.enter(entry.id, "parse");
   }

@@ -548,6 +548,24 @@ describe("the crash-loop breaker (M1)", () => {
     expect(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins).toEqual({});
   });
 
+  test("a plugin whose load and describe are over is not blamed for a death while the next one loads or describes", async () => {
+    const stateDir = tempDir();
+    // Where each plugin is in the marker as the last one's code runs (the process could die there).
+    const seen: Record<string, unknown>[] = [];
+    const look = () => { seen.push(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins); };
+    const { host } = setup({ stateDir, bundled: [
+      bundled("early", { describe: () => ({}) }),
+      bundled("late", { describe: () => { look(); return {}; } }),
+    ] });
+    const pid = (entry: unknown) => (entry as { pid?: number } | undefined)?.pid;
+    await start(host, on("early", "late"));
+    expect(seen).toHaveLength(1);
+    for (const plugins of seen) {
+      expect(pid((plugins as Record<string, unknown>).early)).toBeUndefined();
+      expect(pid((plugins as Record<string, unknown>).late)).toBe(process.pid);
+    }
+  });
+
   test("one death is not two; a registration forgets it; a failure that is no crash is no death", async () => {
     const stateDir = tempDir();
     const earlier = new StartMarker(markerPath(stateDir), 201);
