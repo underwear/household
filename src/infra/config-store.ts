@@ -391,7 +391,10 @@ export class ConfigStore {
       if (!isMap(doc.getIn(["plugins"], true))) setIn(doc, ["plugins"], doc.createNode({}));
       unshared(doc, ["plugins", id]);
       if (!isMap(doc.getIn(["plugins", id], true))) setIn(doc, ["plugins", id], doc.createNode({}));
-      if (enabled !== undefined) setIn(doc, ["plugins", id, "enabled"], doc.createNode(enabled));
+      // The switch changed in place: a comment on its line stays.
+      const current = doc.getIn(["plugins", id, "enabled"], true);
+      if (enabled !== undefined && isScalar(current)) current.value = enabled;
+      else if (enabled !== undefined) setIn(doc, ["plugins", id, "enabled"], doc.createNode(enabled));
       if (settings !== undefined) setIn(doc, ["plugins", id, "settings"], doc.createNode(settings));
       return [["plugins", id]];
     });

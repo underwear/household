@@ -1,0 +1,101 @@
+import { expect, test } from "bun:test";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { PluginHost, PortBook } from "../../src/app/plugin-host";
+import { PluginInstalls } from "../../src/app/plugin-installs";
+import { pluginRoutes, type PluginsView, type PluginToggleView } from "../../src/app/plugin-routes";
+import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
+import { loadLocalPlugin } from "../../src/app/plugin-loader";
+import { knownChannelKinds } from "../../src/app/kinds";
+import { ConfigStore } from "../../src/infra/config-store";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { resolvePaths } from "../../src/infra/paths";
+import { runPlugins } from "../../src/cli/plugins";
+import { tempDir } from "../helpers";
+
+/*
+ * The plugins' API (§8) as the admin and `house plugin` reach it: the list, adding (CLI only), on and off (a failed one
+ * tried again), settings, removing (CLI only); and `house plugin disable` with Household stopped.
+ */
+
+const manifest = (id: string, household: Record<string, unknown> = {}) => ({
+  name: `household-plugin-${id}`, version: "1.0.0", type: "module", engines: { household: ">=0.21.0 <0.22.0" },
+  household: { id, label: "Notes", description: "Keeps notes.", entry: { daemon: "./daemon.ts" }, grants: [], settings: { type: "object", properties: { level: { type: "integer", minimum: 1, maximum: 5, default: 1 }, loud: { type: "boolean" } } }, ...household },
+});
+
+function source(): string {
+  const root = join(tempDir(), "notes");
+  for (const [path, text] of Object.entries({ "package.json": JSON.stringify(manifest("notes")), "daemon.ts": "export const activate = () => undefined;\n" })) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+  return root;
+}
+
+function setup() {
+  const stateDir = tempDir();
+  const configFile = join(tempDir(), "household.yaml");
+  writeFileSync(configFile, "# my household\nplugins:\n  other: {x: 1} # someone else's\n");
+  const config = new ConfigStore(configFile, knownChannelKinds);
+  const store = new SqliteStore(":memory:");
+  const marker = new StartMarker(markerPath(stateDir));
+  const host = new PluginHost({
+    stateDir, version: "0.21.3", bundled: [], records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (text) => text,
+    reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }), houses: () => [], ports: new PortBook(), marker, loader: loadLocalPlugin,
+  });
+  host.discover();
+  const installs = new PluginInstalls({ stateDir, host, records: store.plugins, guarded: async () => [] });
+  const log: string[] = [];
+  const routes = pluginRoutes({ host, installs, config, apply: async () => host.reconcile((await config.load()).plugins), log: (line) => log.push(line) });
+  const call = async <T>(method: string, path: string, body?: unknown, surface: "admin" | "cli" = "cli") => {
+    const response = (await routes(new Request(`http://household${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }) }), surface))!;
+    return { status: response.status, body: await response.json() as T };
+  };
+  return { stateDir, configFile, config, host, call, marker, log };
+}
+
+test("adding is the CLI's only; enable, settings and disable go through household.yaml and the reload", async () => {
+  const { call, configFile } = setup();
+  expect((await call("POST", "/api/plugins", { folder: source() }, "admin"))).toEqual({ status: 403, body: { error: "a plugin is added on this computer, with `house plugin add <folder>`" } });
+  const preview = await call<{ preview: { nonce: string; digest: string } }>("POST", "/api/plugins", { folder: source() });
+  expect(preview.status).toBe(200);
+  const installed = await call("POST", "/api/plugins", { nonce: preview.body.preview.nonce, confirm: preview.body.preview.digest });
+  expect(installed.body).toEqual({ installed: { id: "notes", version: "1.0.0", digest: preview.body.preview.digest } });
+  expect((await call<PluginsView>("GET", "/api/plugins", undefined, "admin")).body.plugins.map(({ id, state, enabled }) => ({ id, state, enabled }))).toEqual([{ id: "notes", state: "disabled", enabled: false }]);
+
+  const on = await call<PluginToggleView>("POST", "/api/plugins/notes/enable", undefined, "admin");
+  expect(on.body).toMatchObject({ done: "turned on", plugin: { state: "active", enabled: true } });
+  const set = await call<{ settings: unknown }>("PUT", "/api/plugins/notes/settings", { settings: { level: "3" }, merge: true }, "admin");
+  expect(set.body.settings).toEqual({ level: 3 });
+  expect((await call("PUT", "/api/plugins/notes/settings", { settings: { level: "9" }, merge: true })).body).toEqual({ error: "plugin Notes: its setting level must be at most 5" });
+  expect((await call("PUT", "/api/plugins/notes/settings", { settings: { loud: "true" }, merge: true })).status).toBe(200);
+  const off = await call<PluginToggleView>("POST", "/api/plugins/notes/disable", undefined, "admin");
+  expect(off.body).toMatchObject({ done: "turned off", plugin: { state: "disabled", enabled: false } });
+  expect(readFileSync(configFile, "utf8")).toBe("# my household\nplugins:\n  other: { x: 1 } # someone else's\n  notes:\n    enabled: false\n    settings:\n      level: 3\n      loud: true\n");
+
+  expect((await call("DELETE", "/api/plugins/notes", undefined, "admin")).status).toBe(403);
+  expect((await call("DELETE", "/api/plugins/notes")).body).toEqual({ removed: "notes" });
+  expect((await call("POST", "/api/plugins/notes/enable")).status).toBe(404);
+});
+
+test("enable on a plugin the breaker keeps off clears its mark and tries it again, and says so", async () => {
+  const { call, host, marker, stateDir } = setup();
+  const preview = await call<{ preview: { nonce: string; digest: string } }>("POST", "/api/plugins", { folder: source() });
+  await call("POST", "/api/plugins", { nonce: preview.body.preview.nonce, confirm: preview.body.preview.digest });
+  for (const pid of [11, 12]) { const earlier = new StartMarker(markerPath(stateDir), pid); earlier.settle(); earlier.enter("notes", "activate"); }
+  marker.settle();
+  await host.reconcile({ notes: { enabled: true } });
+  expect(host.list()[0]).toMatchObject({ state: "failed", breaker: true });
+  const answer = await call<PluginToggleView>("POST", "/api/plugins/notes/enable", undefined, "admin");
+  expect(answer.body).toMatchObject({ done: "tried again", plugin: { state: "active" } });
+});
+
+test("house plugin disable with Household stopped turns it off in household.yaml, comments kept", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, "# mine\nplugins:\n  notes:\n    enabled: true # on for now\n");
+  const config = new ConfigStore(paths.configFile, knownChannelKinds);
+  expect(await runPlugins(paths, config, "plugin", ["disable", "notes"], {})).toBe(true);
+  expect(readFileSync(paths.configFile, "utf8")).toBe("# mine\nplugins:\n  notes:\n    enabled: false # on for now\n");
+  await expect(runPlugins(paths, config, "plugin", ["disable", "Bad Id"], {})).rejects.toThrow("is not a plugin's id");
+  await expect(runPlugins(paths, config, "plugin", ["enable", "notes"], {})).rejects.toThrow("daemon not running");
+});

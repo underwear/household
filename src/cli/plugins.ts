@@ -1,0 +1,119 @@
+import { resolve } from "node:path";
+import { HouseholdError } from "../core/errors";
+import type { PluginView } from "../app/plugin-host";
+import type { PluginAddView, PluginsView, PluginToggleView } from "../app/plugin-routes";
+import type { ConfigStore } from "../infra/config-store";
+import { callControl } from "../infra/control-socket";
+import type { Paths } from "../infra/paths";
+import { api } from "./commands";
+import { inline, say, sayJson, write } from "./print";
+import { noSuchForm, UsageError } from "./usage";
+
+/*
+ * `house plugin …` (p3-design.md §8): through the daemon's own routes (`/api/plugins…`, over the control socket). Adding
+ * a plugin and removing its code are the control socket's only. `disable` works with Household stopped too: it sets
+ * `plugins.<id>.enabled: false` in household.yaml itself, for the plugin that keeps Household from starting.
+ */
+
+export const PLUGIN_USAGE = `  house plugin ls [--json]       the plugins: built in and local, on or off, why one is not working, what each may do
+  house plugin add <folder> [--override] [--yes]
+                                 add a local plugin: its folder is copied once, shown (what it may do, its digest),
+                                 and installed off once you confirm; --override replaces a built-in one of its id
+  house plugin enable <id>       turn a plugin on (one that failed, or that the crash-loop breaker keeps off: try again)
+  house plugin disable <id>      turn a plugin off (with Household stopped too: household.yaml is edited)
+  house plugin set <id> <name>=<value>...
+                                 change a plugin's settings
+  house plugin remove <id>       remove a local plugin's code (it must be off): its data stays`;
+
+const enc = encodeURIComponent;
+const pluginPath = (id: string) => `/api/plugins/${enc(id)}`;
+
+/** A plugin as `house plugin ls` shows it: one line, then what it may do. */
+export function pluginLines(view: PluginView): string[] {
+  const where = view.source === "bundled" ? "built in" : view.override ? "local, replaces the built-in one" : "local";
+  const state = view.state === "active" ? "on" : view.state === "disabled" ? (view.enabled ? "off (turning on)" : "off") : `${view.state}: ${view.reason ?? "see the log"}`;
+  return [
+    `${view.id}  ${inline(view.label)} ${view.version} (${where})  ${state}${view.breaker ? ` — \`house plugin enable ${view.id}\` tries it again` : ""}`,
+    ...(view.grants.length ? [`  may: ${view.grants.map((grant) => grant.words).join("; ")}`] : []),
+    ...(view.ports.length ? [`  listens on: ${view.ports.join(", ")}`] : []),
+    ...(view.unstable ? ["  its contract is not frozen yet (a messenger): it works with this minor version of Household only"] : []),
+  ];
+}
+
+/** A question answered at the terminal: yes only on `y`; no terminal, no. */
+async function askYes(question: string): Promise<boolean> {
+  if (!process.stdin.isTTY) return false;
+  write(question);
+  for await (const line of console) return /^y(es)?$/i.test(String(line).trim());
+  return false;
+}
+
+/** A setting's value as typed: the plugin's declared type decides (the daemon reads it so). */
+function settingsOf(pairs: string[]): Record<string, string> {
+  const settings: Record<string, string> = {};
+  for (const pair of pairs) {
+    const at = pair.indexOf("=");
+    if (at <= 0) throw new UsageError(`${inline(pair)}: a setting is <name>=<value>`);
+    settings[pair.slice(0, at)] = pair.slice(at + 1);
+  }
+  return settings;
+}
+
+/** Runs one of these commands; false when `command` is none of them. */
+export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlugin">, command: string | undefined, args: string[], values: { json?: boolean; yes?: boolean; override?: boolean }, confirm: (question: string) => Promise<boolean> = askYes): Promise<boolean> {
+  if (command !== "plugin") return false;
+  const [verb, id, ...rest] = args;
+  if (verb === "ls" && id === undefined) {
+    const view = await api<PluginsView>(paths, "GET", "/api/plugins");
+    if (values.json) { sayJson(view); return true; }
+    if (view.plugins.length === 0) say("no plugins: `house plugin add <folder>` adds a local one");
+    for (const plugin of view.plugins) for (const line of pluginLines(plugin)) say(line);
+    if (view.unknownLocal) say(`local plugins: ${view.unknownLocal}`);
+    return true;
+  }
+  if (verb === "add" && id && rest.length === 0) {
+    const folder = resolve(id);
+    const added = await api<PluginAddView>(paths, "POST", "/api/plugins", { folder, ...(values.override ? { override: true } : {}) });
+    if (!("preview" in added)) throw new HouseholdError("the daemon did not show the plugin");
+    const { preview } = added;
+    say(`${inline(preview.manifest.label)} (${preview.manifest.id} ${preview.manifest.version}): ${inline(preview.manifest.description)}`);
+    say(`made for Household ${inline(preview.manifest.engines)}`);
+    say(preview.grants.length ? "it may:" : "it asks for nothing beyond running in Household");
+    for (const grant of preview.grants) say(`  ${grant.words} (${grant.grant})`);
+    if (preview.replaces) {
+      say(`it replaces the local plugin of its id: ${preview.replaces.version} → ${preview.manifest.version}; ${preview.replaces.digest === preview.digest ? "the same code" : "new code"}`);
+      const added = preview.grants.map((grant) => grant.grant).filter((grant) => !preview.replaces!.grants.includes(grant));
+      if (added.length) say(`  new grants: ${added.join(", ")}`);
+    }
+    for (const warning of preview.warnings) say(`warning: ${warning}`);
+    say(`digest: ${preview.digest}`);
+    if (!values.yes && !(await confirm("Add it (it starts off)? [y/N] "))) throw new HouseholdError("not added (add --yes to add without being asked)");
+    const installed = await api<PluginAddView>(paths, "POST", "/api/plugins", { nonce: preview.nonce, confirm: preview.digest });
+    if (!("installed" in installed)) throw new HouseholdError("the daemon did not install the plugin");
+    say(`plugin ${installed.installed.id} ${installed.installed.version} added, off: \`house plugin enable ${installed.installed.id}\` turns it on`);
+    return true;
+  }
+  if ((verb === "enable" || verb === "disable") && id && rest.length === 0) {
+    if (verb === "disable" && (await callControl(paths.socket, "/status").catch(() => undefined)) === undefined) {
+      // Household is stopped (maybe this plugin keeps it from starting): the config itself, under its lock.
+      await config.setPlugin(id, { enabled: false });
+      say(`Household is not running: household.yaml now says plugins.${id}.enabled: false, so the plugin stays off when Household starts`);
+      return true;
+    }
+    const answer = await api<PluginToggleView>(paths, "POST", `${pluginPath(id)}/${verb}`);
+    const now = answer.plugin.state === "active" ? "on" : answer.plugin.state === "disabled" ? "off" : `${answer.plugin.state}: ${answer.plugin.reason ?? "see the log"}`;
+    say(`plugin ${inline(answer.plugin.label)}: ${answer.done}; now ${now}${answer.applying ? " (still applying: house status shows when it is done)" : ""}`);
+    return true;
+  }
+  if (verb === "set" && id && rest.length > 0) {
+    const answer = await api<{ settings: Record<string, unknown>; applying?: true }>(paths, "PUT", `${pluginPath(id)}/settings`, { settings: settingsOf(rest), merge: true });
+    say(`plugin ${id}: settings now ${Object.entries(answer.settings).map(([name, value]) => `${name}=${inline(String(value))}`).join(", ") || "none"}`);
+    return true;
+  }
+  if (verb === "remove" && id && rest.length === 0) {
+    await api(paths, "DELETE", pluginPath(id));
+    say(`plugin ${id}: its code removed; its data stays`);
+    return true;
+  }
+  throw noSuchForm("plugin", args, PLUGIN_USAGE);
+}

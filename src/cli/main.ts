@@ -46,6 +46,7 @@ import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
 import { CONNECTOR_USAGE, runConnectors } from "./connectors";
 import { APPROVALS_USAGE, runApprovals } from "./approvals";
+import { PLUGIN_USAGE, runPlugins } from "./plugins";
 import { INBOX_USAGE, runInboxes } from "./inboxes";
 import { formatHosts } from "../core/secrets";
 import { credentialWords } from "../core/credentials";
@@ -136,6 +137,7 @@ ${MORE_USAGE}
 ${ENDPOINT_USAGE}
 ${CONNECTOR_USAGE}
 ${APPROVALS_USAGE}
+${PLUGIN_USAGE}
 ${INBOX_USAGE}
 ${VOLUME_USAGE}
 ${FEATURES_USAGE}
@@ -598,6 +600,7 @@ async function main(argv: string[]): Promise<void> {
   if (await runEndpoints(paths, command, args, values)) return;
   if (await runConnectors(paths, command, args, values)) return;
   if (await runApprovals(paths, command, args, values)) return;
+  if (await runPlugins(paths, config, command, args, values)) return;
   if (await runInboxes(paths, command, args)) return;
   if (await runScouts(paths, command, args, values)) return;
   if (await runMigrate(paths, command, args, values)) return;

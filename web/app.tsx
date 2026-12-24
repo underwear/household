@@ -2,6 +2,7 @@ import { ScoutDetailPage } from "./components/scouts";
 import { ScoutDraftPage } from "./components/scout-drafts";
 import { CapabilityPage } from "./components/capabilities";
 import { TimezoneSettings } from "./components/timezone-settings";
+import { PluginsSection } from "./components/plugins";
 import { BackupPage } from "./components/backup";
 import { ApprovalsPage, useApprovalsWaiting } from "./components/approvals";
 import { useCallback, useEffect, useState } from "react";
@@ -129,6 +130,7 @@ export function App() {
           <Page title="Settings">
             <TimezoneSettings />
             <KeysSection keys={keys} houses={houses.map((each) => each.name)} providers={me.providers} noteMax={me.noteMax} refresh={refresh} notify={notify} />
+            <PluginsSection notify={notify} />
           </Page>
         )}
         {route.page === "backup" && <BackupPage notify={notify} />}

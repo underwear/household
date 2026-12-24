@@ -50,6 +50,8 @@ export type { ChatWatchStartView, ChatWatchView };
 import type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView } from "../src/core/chat-view";
 import type { ApprovalView } from "../src/core/approval-records";
 import type { ApprovalsView, DecisionView } from "../src/app/approval-routes";
+import type { PluginsView, PluginToggleView } from "../src/app/plugin-routes";
+export type { PluginView } from "../src/app/plugin-host";
 export type { ApprovalView, ApprovalsView, DecisionView };
 export type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView };
 export type { HarnessModelsView, HarnessView, AllowView, ChannelKindView, ChannelView, ClaudeSigninProgressView, ClaudeSigninView, WorkspaceView, KeysView, KeyView, MeView, OwnerView, BotView, PlatformView, SecretView, SigninView, WriteView };
@@ -197,6 +199,8 @@ export interface ParkedList { entries: ParkedView[]; unreadable: string[] }
 const parkedPath = (id: string) => `/api/parked/${id.split("/").map(encodeURIComponent).join("/")}`;
 
 export const api = {
+  plugins: () => call<PluginsView>("GET", "/api/plugins"),
+  togglePlugin: (id: string, on: boolean) => call<PluginToggleView>("POST", `/api/plugins/${encodeURIComponent(id)}/${on ? "enable" : "disable"}`, {}),
   parked: () => call<ParkedList>("GET", "/api/parked"),
   restoreParked: (id: string) => call<{ written: string[] }>("POST", `${parkedPath(id)}/restore`, {}),
   removeParked: (id: string) => call<{ removed: string }>("DELETE", parkedPath(id)),

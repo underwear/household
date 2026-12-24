@@ -83,4 +83,5 @@ export const OPTIONS = {
   incarnation: { type: "string" },
   all: { type: "boolean" },
   fingerprint: { type: "string" },
+  override: { type: "boolean" },
 } as const;

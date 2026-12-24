@@ -1,0 +1,153 @@
+import { z } from "zod";
+import { HouseholdError } from "../core/errors";
+import { pluginSettings, type PluginManifest } from "../core/plugin-manifest";
+import type { ConfigStore } from "../infra/config-store";
+import type { PluginRecord } from "../infra/plugin-store";
+import type { PluginHost, PluginView } from "./plugin-host";
+import type { PluginInstalls, PluginPreview } from "./plugin-installs";
+import { tabled, type RouteEntry } from "./route-table";
+
+/*
+ * The plugins' API (p3-design.md §8), for the admin and `house plugin` alike: the list, turning one on and off, its
+ * settings; adding a local plugin and removing its code only from the CLI, over the control socket (`surface: "cli"`):
+ * the admin shows the command. One implementation; the CLI reaches it over the control socket.
+ */
+
+export const PLUGIN_ROUTES: readonly RouteEntry[] = [
+  { method: "GET", pattern: /^\/api\/plugins$/ },
+  { method: "POST", pattern: /^\/api\/plugins$/ },
+  { method: "POST", pattern: /^\/api\/plugins\/[^/]+\/(?:enable|disable)$/ },
+  { method: "PUT", pattern: /^\/api\/plugins\/[^/]+\/settings$/ },
+  { method: "DELETE", pattern: /^\/api\/plugins\/[^/]+$/ },
+];
+
+/** The list as the API gives it. */
+export interface PluginsView {
+  plugins: PluginView[];
+  /** Why local plugins are unknown now (their records cannot be read), if they are. */
+  unknownLocal?: string;
+}
+
+/** What turning a plugin on or off came to: it on its own row, and what was done ("tried again": the breaker's mark cleared). */
+export interface PluginToggleView {
+  plugin: PluginView;
+  done: "turned on" | "tried again" | "turned off";
+  /** The reload goes on past the wait (it starts bots): its result is the log's. */
+  applying?: true;
+}
+
+/** What adding gave: a preview to confirm, or the plugin installed (off). */
+export type PluginAddView = { preview: PluginPreview } | { installed: Pick<PluginRecord, "id" | "version" | "digest"> };
+
+export const ADD_COMMAND = "house plugin add <folder>";
+
+const addBody = z.union([
+  z.strictObject({ folder: z.string().min(1).max(4096), override: z.boolean().optional() }),
+  z.strictObject({ nonce: z.string().max(64), confirm: z.string().max(100) }),
+]);
+const settingsBody = z.strictObject({ settings: z.record(z.string(), z.unknown()), merge: z.boolean().optional() });
+
+/** Values typed as text (`house plugin set n=3`) read as the setting's declared type: a whole number, true or false. */
+function typed(manifest: PluginManifest, given: Record<string, unknown>): Record<string, unknown> {
+  const declared = manifest.settings?.properties ?? {};
+  return Object.fromEntries(Object.entries(given).map(([name, value]) => {
+    const type = Object.hasOwn(declared, name) ? declared[name]!.type : undefined;
+    if (typeof value === "string" && type === "integer" && /^-?\d{1,15}$/.test(value.trim())) return [name, Number(value.trim())];
+    if (typeof value === "string" && type === "boolean" && /^(true|false)$/.test(value.trim())) return [name, value.trim() === "true"];
+    return [name, value];
+  }));
+}
+
+export interface PluginRoutesDeps {
+  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf">;
+  installs: Pick<PluginInstalls, "preview" | "confirm" | "remove">;
+  config: Pick<ConfigStore, "setPlugin" | "load">;
+  /** The reload that applies a change (on the queue); waited for `applyWaitMs` at most. */
+  apply(): Promise<unknown>;
+  applyWaitMs?: number;
+  log(line: string): void;
+}
+
+export function pluginRoutes(deps: PluginRoutesDeps) {
+  const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
+  const viewOf = (id: string) => deps.host.list().find((each) => each.id === id);
+  /** The reload, waited for a few seconds (a reload that starts bots takes minutes): past that it goes on, "applying". */
+  const applied = async (): Promise<{ applying?: true }> => {
+    const run = deps.apply().then(() => ({}));
+    run.catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<{ applying: true }>((resolve) => { timer = setTimeout(() => resolve({ applying: true }), deps.applyWaitMs ?? 5000); });
+    try { return await Promise.race([run, waited]); } finally { clearTimeout(timer); }
+  };
+  const known = (rawId: string): string => {
+    let id: string;
+    try { id = decodeURIComponent(rawId); } catch { throw new NotFound(); }
+    if (!deps.host.knows(id)) throw new NotFound(id);
+    return id;
+  };
+  const answer = (surface: "admin" | "cli") => tabled(PLUGIN_ROUTES, async (request: Request): Promise<Response | undefined> => {
+    try {
+      const [, , , rawId, action] = new URL(request.url).pathname.split("/");
+      if (rawId === undefined) {
+        if (request.method === "GET") {
+          const unknown = deps.host.unknownLocal();
+          return json({ plugins: deps.host.list(), ...(unknown ? { unknownLocal: unknown } : {}) } satisfies PluginsView);
+        }
+        if (surface !== "cli") return json({ error: `a plugin is added on this computer, with \`${ADD_COMMAND}\`` }, 403);
+        const body = addBody.safeParse(await request.json().catch(() => undefined));
+        if (!body.success) return json({ error: "give the plugin's folder (and override), or the preview's nonce and the digest you confirm" }, 400);
+        if ("folder" in body.data) return json({ preview: await deps.installs.preview(body.data.folder, body.data.override ?? false) } satisfies PluginAddView);
+        const record = deps.installs.confirm(body.data.nonce, body.data.confirm);
+        deps.log(`plugin ${record.id} ${record.version} added (${record.digest}), off`);
+        return json({ installed: { id: record.id, version: record.version, digest: record.digest } } satisfies PluginAddView);
+      }
+      const id = known(rawId);
+      if (request.method === "DELETE") {
+        if (surface !== "cli") return json({ error: `a plugin's code is removed on this computer, with \`house plugin remove ${id}\`` }, 403);
+        deps.installs.remove(id);
+        deps.log(`plugin ${id}: its code removed (its data and record kept)`);
+        return json({ removed: id });
+      }
+      if (action === "settings") {
+        const body = settingsBody.safeParse(await request.json().catch(() => undefined));
+        if (!body.success) return json({ error: "give the settings as a map of names to values" }, 400);
+        const manifest: PluginManifest | undefined = deps.host.manifestOf(id);
+        if (!manifest) return json({ error: `plugin ${deps.host.label(id)} cannot be read: see why in \`house plugin ls\`` }, 409);
+        // Merged into the ones written (`house plugin set` names only those it changes), or all of them (a form).
+        const section = (await deps.config.load()).plugins?.[id];
+        const written = section && typeof section === "object" && !Array.isArray(section) ? (section as { settings?: unknown }).settings : undefined;
+        const base = body.data.merge && written && typeof written === "object" && !Array.isArray(written) ? written as Record<string, unknown> : {};
+        const wanted = { ...base, ...typed(manifest, body.data.settings) };
+        let settings: Record<string, unknown>;
+        try { settings = pluginSettings(manifest, wanted); } catch (error) { return json({ error: `plugin ${manifest.label}: ${(error as Error).message}` }, 400); }
+        await deps.config.setPlugin(id, { settings: wanted });
+        const state = await applied();
+        deps.log(`plugin ${id}: settings changed`);
+        return json({ plugin: viewOf(id), settings, ...state });
+      }
+      if (action === "enable") {
+        // On a plugin that failed (the breaker's, or its start's), turning it on means trying it again.
+        const failed = viewOf(id)?.state === "failed";
+        const breaker = deps.host.retry(id);
+        await deps.config.setPlugin(id, { enabled: true });
+        const state = await applied();
+        deps.log(`plugin ${id}: turned on${failed ? " (tried again)" : ""}`);
+        return json({ plugin: viewOf(id)!, done: failed || breaker ? "tried again" : "turned on", ...state } satisfies PluginToggleView);
+      }
+      await deps.config.setPlugin(id, { enabled: false });
+      const state = await applied();
+      deps.log(`plugin ${id}: turned off`);
+      return json({ plugin: viewOf(id)!, done: "turned off", ...state } satisfies PluginToggleView);
+    } catch (error) {
+      if (error instanceof NotFound) return json({ error: error.message }, 404);
+      if (error instanceof HouseholdError) return json({ error: error.message }, 400);
+      throw error;
+    }
+  });
+  const routers = { admin: answer("admin"), cli: answer("cli") };
+  return Object.assign((request: Request, surface: "admin" | "cli" = "admin") => routers[surface](request), { routes: PLUGIN_ROUTES });
+}
+
+class NotFound extends Error {
+  constructor(id?: string) { super(id === undefined ? "no such plugin" : `no plugin ${id}: \`house plugin ls\` lists them`); }
+}

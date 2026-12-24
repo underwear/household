@@ -984,6 +984,9 @@ export class PluginHost {
     return this.sorted().filter((entry) => entry.manifest && entry.state !== "failed").map((entry) => entry.manifest!);
   }
 
+  /** The manifest of `id`, when it could be read. */
+  manifestOf(id: string): PluginManifest | undefined { return this.entries.get(id)?.manifest; }
+
   /** Whether `id`'s code runs now. */
   isOn(id: string): boolean { return !!this.entries.get(id)?.describeGen?.alive; }
 

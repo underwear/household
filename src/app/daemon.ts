@@ -141,6 +141,8 @@ import { activity, deletionView, Deletions, heldForDeletion, StaleRemovalError, 
 import { homeFolderToRead, homeGone, HomeAccess, homesRoot, homeVolume, scoutInbox } from "./homes"; // home-paths: the names it may use, each marked where used
 import { Revocations } from "./revocations";
 import { PluginHost, PortBook } from "./plugin-host";
+import { PluginInstalls } from "./plugin-installs";
+import { pluginRoutes } from "./plugin-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { guardPluginErrors, markerPath, pluginOfStack, StartMarker } from "./plugin-breaker";
@@ -1160,6 +1162,19 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     ...(deps.plugins?.timeouts ? { timeouts: deps.plugins.timeouts } : {}),
   });
+  // Adding a local plugin (from the CLI only): never from a folder a bot can write, bots' homes or Household's own.
+  const pluginInstalls = new PluginInstalls({
+    stateDir: paths.stateDir, host: plugins, records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
+    guarded: async () => [
+      ...((lastRead ?? appliedHousehold ?? startRead)?.houses ?? []).flatMap((house) => (house.volumes ?? []).filter((volume) => volume.access === "write")
+        .map((volume) => ({ path: volume.path, refusal: "a bot can write this folder: copy the plugin somewhere only you can write" }))),
+      { path: homesRoot(paths), refusal: "that folder holds bots' homes: copy the plugin somewhere only you can write" }, // home-paths: a plugin's source may not overlap bots' homes
+      ...protectedFolderList(paths).map((folder) => ({ path: folder.path, refusal: `that folder is ${folder.what}: copy the plugin somewhere else` })),
+    ],
+  });
+  const pluginRouter = pluginRoutes({
+    host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`),
+  });
   // Pets reach the agent API only through the gateway relay, which presents this run's secret.
   const secret = randomBytes(32).toString("hex");
   let access: AgentApiAccess;
@@ -2065,7 +2080,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // no harness takes, a feature it does not have): it pauses nothing; said in the log once, and in each reload's warnings.
       // The plugins as the config wants them now: turned off, turned on, their settings (p3-design.md §3.3).
       for (const line of await plugins.reconcile(written.plugins)) events.info(line);
-      const unused = [...configWarnings(knownPlatforms(), agents, written), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
+      const unused = [...configWarnings(knownPlatforms(), agents, { ...written, pluginSections: written.pluginSections?.filter((id) => !plugins.knows(id)) }), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
       for (const warning of unused) if (!keptUnused.has(warning)) events.warn(warning);
       keptUnused = new Set(unused);
       // Until it completes, this config is one a reload failed on: one that throws leaves it so.
@@ -2475,6 +2490,7 @@ export async function startDaemon(deps: DaemonDeps) {
         heldWorkspace: (house) => heldHouses.get(house),
         pausedBy: (house, household) => workspaceVerdict(house, household),
         approvalRoutes: (request, surface) => approvalRouter(request, surface),
+        pluginRoutes: (request, surface) => pluginRouter(request, surface),
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,
           house: (name) => appliedHousehold?.houses.find((house) => house.name === name),
