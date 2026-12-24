@@ -1,5 +1,10 @@
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
-import { statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { isHouseFeature } from "../core/house-features";
+import { parseManifestText, PLUGIN_ID, pluginSection } from "../core/plugin-manifest";
+import { readPluginManifest } from "../infra/plugin-sources";
+import { bundledPlugins, type BundledPlugin } from "./plugins";
 import { channelName, platformOf } from "../core/channels";
 import { sameOwner, type Household } from "../core/household";
 import type { ConfigStore } from "../infra/config-store";
@@ -13,7 +18,7 @@ import { budgetProblems } from "../core/resources";
 import { workspaceProblems } from "../core/workspace-problems";
 import { pausedWords } from "../core/resource-state";
 import type { StatusReport } from "./daemon";
-import { pluginLine } from "./plugin-host";
+import { pluginLine, pluginsDir } from "./plugin-host";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine } from "./deletions";
 import { unreadableAgentsLine } from "./agent-records";
 import { unreadableApprovalsLine } from "./approval-routes";
@@ -52,6 +57,33 @@ export interface DoctorDeps {
   microsandbox?: MicrosandboxPathOptions & { env?: Record<string, string | undefined> };
   /** The system's temporary folder, where an earlier Household's export or import staged its working copy: looked in for one left. */
   systemTmp?: string;
+  /** The bundled plugins (the registry's unless a test says): whose switches a workspace's features may name. */
+  bundled?: readonly BundledPlugin[];
+}
+
+/**
+ * The workspace switches of the plugins installed (the bundled ones, and the local copies in the state dir, read as
+ * their manifests: no code runs), by id, each with whether the config wants its plugin on. What `house doctor`, with no
+ * daemon to ask, knows of a feature name that is no switch of Household's own.
+ */
+function installedSwitches(stateDir: string, bundled: readonly BundledPlugin[], sections: Readonly<Record<string, unknown>> | undefined): Map<string, { label: string; on: boolean }> {
+  const out = new Map<string, { label: string; on: boolean }>();
+  const take = (raw: unknown, isBundled: boolean) => {
+    const own = raw && typeof raw === "object" ? (raw as { household?: unknown }).household : undefined;
+    if (!own || typeof own !== "object") return;
+    const { id, label, provides, defaultEnabled } = own as { id?: unknown; label?: unknown; provides?: { switch?: unknown }; defaultEnabled?: unknown };
+    if (typeof id !== "string" || !PLUGIN_ID.test(id) || !provides?.switch) return;
+    let wanted: boolean | undefined;
+    try { wanted = pluginSection(sections && Object.hasOwn(sections, id) ? sections[id] : undefined).enabled; } catch { wanted = false; }
+    out.set(id, { label: typeof label === "string" ? label : id, on: wanted ?? (isBundled && defaultEnabled === true) });
+  };
+  for (const each of bundled) take(each.manifest, true);
+  const dir = pluginsDir(stateDir);
+  for (const name of existsSync(dir) ? readdirSync(dir) : []) {
+    if (!PLUGIN_ID.test(name)) continue;
+    try { take(parseManifestText(readPluginManifest(join(dir, name))), false); } catch { /* not readable: no switch known */ }
+  }
+  return out;
 }
 
 const firstLine = (text: string) => text.split("\n")[0]!.trim();
@@ -60,7 +92,7 @@ const firstLine = (text: string) => text.split("\n")[0]!.trim();
  * Checks what Household needs, in plain words: Docker (only to build images the release does not publish), openssl, the config (only its owner may read it: it holds
  * the keys and bot tokens; each pet has a key), each configured bot with its messenger (the only network calls), the daemon.
  */
-export async function doctor({ paths, config, agents, run, messengers, released, microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp }: DoctorDeps): Promise<Finding[]> {
+export async function doctor({ paths, config, agents, run, messengers, released, microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins() }: DoctorDeps): Promise<Finding[]> {
   const findings: Finding[] = [];
   const built: string[] = [];
   for (const agent of agents.values()) if (!(await released?.(agentImage(agent), agent.imageContext))) built.push(agent.name);
@@ -119,7 +151,9 @@ export async function doctor({ paths, config, agents, run, messengers, released,
       findings.push({ ok: false, text: `${unavailableBot(house, pet)}${state.needs}: ${state.reason} (one that has run since Household last started keeps its last working model or effort if only those are wrong; otherwise it is stopped, everything of it kept, until this is fixed)` });
     }
     // What this build keeps as written and does not use (pauses nothing): said as the daemon says it.
-    for (const text of configWarnings(knownPlatforms(), agents, household)) findings.push({ ok: true, warning: true, text });
+    const switches = installedSwitches(paths.stateDir, bundled, household.plugins);
+    const features = { known: (name: string) => isHouseFeature(name) || switches.get(name)?.on === true, switchOf: (name: string) => { const found = switches.get(name); return found && !found.on ? { label: found.label } : undefined; } };
+    for (const text of configWarnings(knownPlatforms(), agents, household, features)) findings.push({ ok: true, warning: true, text });
     for (const house of household.houses) {
       for (const channel of house.channels) {
         // One this build cannot read: said as the daemon says it (its fields' problem is the workspace's, above).

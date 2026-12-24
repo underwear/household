@@ -739,6 +739,16 @@ export class PluginHost {
     });
   }
 
+  /**
+   * The installed plugin whose workspace switch `name` is (named by its id), when it is not on now: its label, and whether
+   * it failed. Undefined for any other name, and for a plugin on (its switch is the features registry's then).
+   */
+  switchOf(name: string): { label: string; failed?: true } | undefined {
+    const entry = this.entries.get(name);
+    if (!entry?.manifest?.provides.switch || entry.clashed || entry.describeGen?.alive) return undefined;
+    return { label: entry.label, ...(entry.state === "failed" ? { failed: true as const } : {}) };
+  }
+
   /** What the plugins on now describe (wrapped): for the config's parse and the registries (P3.1). */
   described(): { id: string; described: Described }[] {
     return this.sorted().filter((entry) => entry.described && entry.describeGen?.alive).map((entry) => ({ id: entry.id, described: entry.described! }));

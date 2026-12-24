@@ -168,6 +168,9 @@ test("a plugin's switch, tool, context, prompt section, route and bots' data: ea
     expect(await tools(f, FIXTURE.worker)).not.toContain("notes_add");
     await relaunchedWith(f, false);
     expect((await f.api("GET", route))!.status).toBe(409);
+    // Its switch, written in the workspace, is said to be its switch while it is off; never a feature Household lacks.
+    expect(f.lines.some((line) => line.includes("feature 'notes' is plugin Notes's switch; the plugin is off"))).toBe(true);
+    expect(f.lines.some((line) => line.includes("feature 'notes' is none this Household has"))).toBe(false);
     // On again: all of it back, the tool listed at once.
     expect((await f.api("POST", "/api/plugins/notes/enable", {}))!.status).toBe(200);
     expect(await tools(f, FIXTURE.bot)).toContain("notes_add");
