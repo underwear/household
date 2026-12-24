@@ -69,6 +69,45 @@ first.
 
 Removing a local plugin (`house plugin remove <id>`, with the plugin off) deletes its code. Its data stays.
 
+## A plugin's data
+
+A plugin that keeps data keeps it in Household's own database, in tables of its own. Household lets a plugin's
+database statements name only its own tables, which catches a plugin's mistakes before they touch anything else; like
+the rest of what a plugin may do, it is no wall against code you added.
+
+When a new version of a plugin changes how its data is laid out, Household first copies its database aside, among the
+backups `house migrate backups` lists, then upgrades the plugin's data. If the upgrade fails, the plugin stays off
+with why, and its data stays as it was. A plugin whose data was written by a newer version of it (after restoring a
+backup into an older Household, say) stays off and leaves that data untouched until you update the plugin or
+Household.
+
+Turning a plugin off, or removing a local plugin's code, keeps its data.
+
+### When a bot is deleted
+
+A plugin may keep data of each bot (notes it took, for example). When you delete a bot, each plugin that is on
+archives what it kept of it, next to the bot's other files when you keep them, and then clears it, so a new bot of the
+same name starts empty.
+
+A plugin that is off can't do that then, nor can one that can't run now (its code missing after a restore on another
+computer, changed, or removed). Household notes that it still keeps data of the deleted bot (a pending deletion), and
+says so when you delete the bot; the plugin archives and clears that data the next time it is turned on (or added
+again), before it does anything else, so a new bot of the same name never finds it. A plugin
+that keeps failing to clear a deleted bot's data while it is on tries again at each reload; meanwhile no new bot can
+take that name. If the archive the data belongs in was moved or deleted in the meantime, Household makes a new one for
+it.
+
+`house plugin pending <id>`, and the plugin's entry under **Settings → Plugins**, list what is pending. When the
+archive itself keeps failing (no space left, a folder Household can't write), a plugin that can't finish a deleted
+bot's data stays off with why. You can then choose to delete that data without archiving it: `house plugin pending
+<id> --finish-without-archive`, or **Delete without archive** in the admin, both naming the bots and asking you to
+confirm. Household records your choice for those bots only (a bot deleted after you looked is not among them), and the
+plugin clears that data, unarchived, when it next starts. Nothing of it can be brought back.
+
+A new version of a plugin may no longer clear bots' data at all. Then the only way out is to forget those pending
+deletions, with the plugin off: Household forgets them, but what the plugin kept of those bots is not deleted. It stays
+in the plugin's tables, and a new bot of the same name may see it once the plugin is on again.
+
 ## When a plugin goes wrong
 
 - **A plugin that fails** (it doesn't start in time, its code throws, it isn't what its description says) is marked
@@ -96,3 +135,5 @@ plugin's code. After a restore, a local plugin that was on shows "code missing":
 - `house plugin enable <id>` and `house plugin disable <id>`: turn one on or off.
 - `house plugin set <id> <name>=<value>…`: change a plugin's settings.
 - `house plugin remove <id>`: remove a local plugin's code; its data stays.
+- `house plugin pending <id> [--finish-without-archive] [--yes]`: what deleted bots' data a plugin still keeps; with
+  `--finish-without-archive`, delete it without its archive after you confirm.

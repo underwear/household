@@ -205,9 +205,21 @@ function stillInTransaction(db: Database): void {
   if (!db.inTransaction) throw new Error("the owner's transaction ended under its steps (SQLite rolled it back): nothing more is written, and its version is not recorded");
 }
 
-/** SQL split into what it says: words, quoted text (exactly as written), other characters; no whitespace, no comments. */
-export function sqlTokens(sql: string): { kind: "word" | "quoted" | "other"; text: string }[] {
-  const tokens: { kind: "word" | "quoted" | "other"; text: string }[] = [];
+/** A token of SQL: a word (a keyword, a name, a parameter), quoted text exactly as written, a number, any other character. */
+export interface SqlToken {
+  kind: "word" | "quoted" | "number" | "other";
+  text: string;
+  /** Where it starts in the text. */
+  at: number;
+}
+
+/**
+ * SQL split into what it says, as SQLite's tokenizer reads it: words, quoted text (exactly as written), numbers (`1`,
+ * `1.`, `.5`, `1e5`, `0x1f`: one token, so `1.` never makes the next word look like a column; a number running into
+ * a word is one token, which SQLite refuses as unrecognized), other characters; no whitespace, no comments.
+ */
+export function sqlTokens(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = [];
   let at = 0;
   while (at < sql.length) {
     const char = sql[at]!;
@@ -216,7 +228,7 @@ export function sqlTokens(sql: string): { kind: "word" | "quoted" | "other"; tex
       let end = at + 1;
       // A quote doubled inside its quotes is the quote itself ('it''s').
       while (end < sql.length && !(sql[end] === close && (close === "]" || sql[end + 1] !== close))) end += sql[end] === close ? 2 : 1;
-      tokens.push({ kind: "quoted", text: sql.slice(at, end + 1) });
+      tokens.push({ kind: "quoted", text: sql.slice(at, end + 1), at });
       at = end + 1;
     } else if (sql.startsWith("--", at)) {
       const end = sql.indexOf("\n", at);
@@ -226,12 +238,16 @@ export function sqlTokens(sql: string): { kind: "word" | "quoted" | "other"; tex
       at = end < 0 ? sql.length : end + 2;
     } else if (/\s/.test(char)) {
       at++;
+    } else if (/\d/.test(char) || (char === "." && /\d/.test(sql[at + 1] ?? ""))) {
+      const number = /^(?:0[xX][0-9a-fA-F]*|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[\w$]*/.exec(sql.slice(at))![0];
+      tokens.push({ kind: "number", text: number, at });
+      at += number.length;
     } else if (/[\w$]/.test(char)) {
       const word = /^[\w$]+/.exec(sql.slice(at))![0];
-      tokens.push({ kind: "word", text: word });
+      tokens.push({ kind: "word", text: word, at });
       at += word.length;
     } else {
-      tokens.push({ kind: "other", text: char });
+      tokens.push({ kind: "other", text: char, at });
       at++;
     }
   }

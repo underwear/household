@@ -337,6 +337,11 @@ export interface WriteView {
   /** Waiting behind a reload under way: the removal runs after it (HTTP 202). */
   queued?: true;
   /**
+   * The plugins (by label) that keep bots' data and are off: what each keeps of the deleted bots is archived and cleared
+   * when it is next on (p3-design.md §6.5).
+   */
+  later?: string[];
+  /**
    * Saved, and the workspace's config as written still pauses it (a problem the write did not add, typed in by hand):
    * why. Its bots wait until that is fixed.
    */

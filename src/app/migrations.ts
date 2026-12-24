@@ -302,8 +302,10 @@ export const backupStamp = (at: Date): string => at.toISOString().replace(/[-:]/
 
 export const backupsDir = (paths: Pick<Paths, "stateDir">) => join(paths.stateDir, "backups");
 const BACKUP_PREFIX = "pre-migrate-";
-/** How many migration backups are kept: the oldest go. */
+/** How many migration backups are kept, of Household's own and of plugins' each: the oldest go. */
 const KEEP_BACKUPS = 5;
+/** Whether a migration backup is one taken before a plugin's data was upgraded (`backUpDatabase` with `plugin-<id>`). */
+const pluginBackup = (name: string) => /^pre-migrate-\d{8}T\d{6}Z-plugin-/.test(name);
 
 /**
  * Copies the config and the database aside when something is to be migrated (`backups/pre-migrate-<time>`, mode
@@ -327,12 +329,36 @@ export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "databas
       copyFileSync(paths.configFile, join(dir, "household.yaml"));
       chmodSync(join(dir, "household.yaml"), 0o600);
     }
-    for (const old of listBackups(paths).slice(KEEP_BACKUPS)) rmSync(join(root, old.name), { recursive: true, force: true });
+    for (const old of listBackups(paths).filter((each) => !pluginBackup(each.name)).slice(KEEP_BACKUPS)) rmSync(join(root, old.name), { recursive: true, force: true });
     return { dir, report };
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
     throw error;
   }
+}
+
+/**
+ * Copies the database aside before a plugin's data is upgraded (`backups/pre-migrate-<time>-<label>`, mode 700, a
+ * consistent snapshot while the daemon writes it): restored as any migration backup (`house migrate restore`). Resolves
+ * to its directory.
+ */
+export function backUpDatabase(paths: Pick<Paths, "database" | "stateDir">, label: string, now = new Date()): string {
+  if (!/^[a-z][a-z0-9-]{0,60}$/.test(label)) throw new Error("invalid backup label");
+  const root = backupsDir(paths);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  chmodSync(root, 0o700);
+  let dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}-${label}`);
+  for (let n = 2; existsSync(dir); n++) dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}-${label}-${n}`);
+  mkdirSync(dir, { mode: 0o700 });
+  try {
+    snapshotDatabase(paths.database, join(dir, "household.db"));
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+  // Only plugins' copies count against each other: Household's own pre-migrate copies are never pruned by them.
+  for (const old of listBackups(paths).filter((each) => pluginBackup(each.name)).slice(KEEP_BACKUPS)) rmSync(join(root, old.name), { recursive: true, force: true });
+  return dir;
 }
 
 /**

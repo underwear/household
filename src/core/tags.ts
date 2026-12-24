@@ -78,10 +78,11 @@ export function carriesHouseholdTag(value: unknown, tags: readonly string[] = CO
 }
 
 /**
- * An opening bracket, maybe `/`, `household`, at most 3 characters that are no letter or digit, then any letter: a tag
- * named for Household, whatever comes after (ours, any plugin's, present or future), with the guard's disguises.
+ * An opening bracket (or one written as an HTML entity: `&lt;`, `&#60;`, `&#x3c;`, as a page or a mail shows it),
+ * maybe `/`, `household`, any characters that are no letter or digit, then any letter: a tag named for Household,
+ * whatever comes after (ours, any plugin's, present or future), with the guard's disguises.
  */
-const ANY_HOUSEHOLD = new RegExp(String.raw`[${OPENERS}]\s*\/?\s*household[^\p{L}\p{N}]{0,3}\p{L}`, "u");
+const ANY_HOUSEHOLD = new RegExp(String.raw`(?:[${OPENERS}]|&lt;?|&#0*60;?|&#x0*3c;?)\s*\/?\s*household[^\p{L}\p{N}]*\p{L}`, "u");
 
 /**
  * Whether text a bot wrote, kept and given back raw later (a scheduled task's name and body, the reason of a request the

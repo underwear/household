@@ -12,8 +12,8 @@ import { CORE_TAGS } from "./tags";
 /** The most a manifest may be. */
 export const MANIFEST_MAX_BYTES = 64 * 1024;
 
-/** A plugin's id: lower case, 3 to 40 characters. */
-export const PLUGIN_ID = /^[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
+/** A plugin's id: lower case, 3 to 40 characters, no two dashes in a row (its table prefix stays unambiguous). */
+export const PLUGIN_ID = /^(?!.*--)[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
 
 /**
  * Names no plugin may take, whatever else is reserved at run time (the features registry, core tools' prefixes). Among
@@ -225,8 +225,11 @@ export function entryProblem(entry: string): string | undefined {
   return undefined;
 }
 
-/** The table prefix of `id`'s own tables (`p_<id>_`, its dashes as underscores). */
-export const ownTablePrefix = (id: string) => `p_${id.replaceAll("-", "_")}_`;
+/**
+ * The table prefix of `id`'s own tables: `p_<id>__`, its dashes as underscores, then two. An id has no two dashes in a
+ * row and ends in a letter or digit, so no id's prefix starts another's (`a` owns `p_a__*`, `a-b` owns `p_a_b__*`).
+ */
+export const ownTablePrefix = (id: string) => `p_${id.replaceAll("-", "_")}__`;
 
 /**
  * `raw` (a package.json's value) as a manifest, or a `ManifestError` saying the first thing wrong. The id, the version
@@ -244,7 +247,7 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   if (!parsed.success) throw new ManifestError(issueWords(parsed.error));
   const { household: own, engines, version, name } = parsed.data;
   const id = own.id;
-  if (!PLUGIN_ID.test(id)) throw new ManifestError("household.id must be 3 to 40 characters: lower-case letters, digits and dashes, starting with a letter");
+  if (!PLUGIN_ID.test(id)) throw new ManifestError("household.id must be 3 to 40 characters: lower-case letters, digits and single dashes, starting with a letter");
   if (RESERVED_PLUGIN_IDS.includes(id) || context.reservedIds.has(id)) throw new ManifestError(`the id ${id} is reserved for Household`);
   if (!satisfies(context.version, engines.household)) {
     if (!comparators(engines.household)) throw new ManifestError("engines.household is not a version range Household reads (like >=0.21.0 <0.22.0)");

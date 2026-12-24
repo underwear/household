@@ -67,6 +67,13 @@ export class HomeArchive {
   /** Where an archive is on the host, as the owner is told. */
   where(archive: string): string { return join(this.homesDir, ARCHIVED_HOMES, archive); }
 
+  /** Whether the archive is there, a plain folder (not moved or deleted since it was made). */
+  async archived(archive: string): Promise<boolean> {
+    if (!ARCHIVE_NAME.test(archive)) throw new Error("invalid Household archive name");
+    const root = await this.root();
+    return !!root && !!(await look(join(root, ARCHIVED_HOMES, archive)))?.isDirectory();
+  }
+
   /** The agents' homes there are (`household.<house>.<name>.home`, anything under such a name), by house and name. */
   async homes(): Promise<{ house: string; name: string }[]> {
     const root = await this.root();
