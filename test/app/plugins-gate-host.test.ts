@@ -7,7 +7,7 @@ import type { Contributions, PluginContext, PluginLib, PluginTool } from "../../
 import { waitFor } from "../helpers";
 import { FIXTURE } from "./household-fixture";
 import { FakeChannel, text } from "./fake-channel";
-import { A, B, GUEST, OWNER, VM_A, VM_B, baseline, bundledBut, configSnapshot, gateFixture, given, snapshot, unchanged, unspy, type Gate } from "./plugins-gate-fixture";
+import { A, B, GUEST, OWNER, VM_A, VM_B, baseline, bundledBut, configSnapshot, fixturePlugin, gateFixture, given, snapshot, unchanged, unspy, type Gate } from "./plugins-gate-fixture";
 
 /*
  * The step-3 gate (p3-design.md §10), the host's rows with fixture plugins beside the pilots, on the gate's seed
@@ -17,12 +17,6 @@ import { A, B, GUEST, OWNER, VM_A, VM_B, baseline, bundledBut, configSnapshot, g
  */
 
 afterEach(unspy);
-
-/** A bundled fixture plugin (a registry entry: its manifest, its module). */
-export const fixturePlugin = (id: string, module: Record<string, unknown>, household: Record<string, unknown> = {}): BundledPlugin => ({
-  manifest: { name: `household-plugin-${id}`, version: "1.0.0", type: "module", household: { id, label: `Fixture ${id}`, description: "A fixture.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: [], ...household } },
-  load: async () => module,
-});
 
 /** A and B each answer a word in the web chat, as they would with no plugin at all. */
 async function bothAnswer(g: Gate, words: string) {

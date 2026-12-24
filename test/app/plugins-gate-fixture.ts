@@ -168,6 +168,12 @@ export function localPlugin(id: string, daemon: string, household: Record<string
   return root;
 }
 
+/** A bundled fixture plugin (a registry entry: its manifest, its module). */
+export const fixturePlugin = (id: string, module: Record<string, unknown>, household: Record<string, unknown> = {}): BundledPlugin => ({
+  manifest: { name: `household-plugin-${id}`, version: "1.0.0", type: "module", household: { id, label: `Fixture ${id}`, description: "A fixture.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: [], ...household } },
+  load: async () => module,
+});
+
 /** A port nothing listens on now. */
 export async function freePort(): Promise<number> {
   const server = createServer();
