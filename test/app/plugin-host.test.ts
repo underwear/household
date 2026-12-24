@@ -364,6 +364,64 @@ describe("ports (M4)", () => {
     await expect(fetch(`http://127.0.0.1:${held}/`)).rejects.toThrow();
   });
 
+  test("a request is told where it comes from and may wait longer; a body past the plugin's bound never reaches it", async () => {
+    const seen: string[] = [];
+    let server: { port: number } | undefined;
+    const { host, ports } = setup({ bundled: [bundled("ears", { activate: (ctx: PluginContext) => ({ messenger: { reconcile: () => {
+      server ??= ctx.net!.listen("127.0.0.1", 0, async (request, connection) => {
+        connection.keepOpen(30);
+        seen.push(connection.address);
+        return new Response(`${(await request.text()).length}`);
+      }, { maxBodyBytes: 64, idleSeconds: 5 });
+      return new Map();
+    } } }) }, { grants: ["listen", "messenger"], provides: {} })] });
+    ports.coreBound();
+    await start(host, on("ears"));
+    host.messengers()[0]!.reconcile([], new Set());
+    const url = `http://127.0.0.1:${server!.port}/`;
+    expect(await (await fetch(url, { method: "POST", body: "x".repeat(64) })).text()).toBe("64");
+    expect(seen).toEqual(["127.0.0.1"]);
+    expect((await fetch(url, { method: "POST", body: "x".repeat(65) })).status).toBe(413);
+    expect(seen).toHaveLength(1);
+  });
+
+  test("turned off, its port is free at once, and a request under way is answered (its signal fired first), not cut", async () => {
+    let server: { port: number } | undefined;
+    const waiting: (() => void)[] = [];
+    const { host, ports } = setup({ bundled: [bundled("ears", { activate: (ctx: PluginContext) => {
+      // A request waits for an answer until the plugin is turned off: then it is answered with what it has.
+      ctx.signal.addEventListener("abort", () => { for (const finish of waiting.splice(0)) finish(); });
+      return { messenger: { reconcile: () => {
+        server ??= ctx.net!.listen("127.0.0.1", 0, () => new Promise<Response>((resolve) => waiting.push(() => resolve(new Response("answered as it closed")))));
+        return new Map();
+      } } };
+    } }, { grants: ["listen", "messenger"], provides: {} })] });
+    ports.coreBound();
+    await start(host, on("ears"));
+    host.messengers()[0]!.reconcile([], new Set());
+    const port = server!.port;
+    const answer = fetch(`http://127.0.0.1:${port}/`, { method: "POST", body: "hi" });
+    await waitFor(() => waiting.length === 1);
+    await host.reconcile({});
+    expect(await (await answer).text()).toBe("answered as it closed");
+    expect(view(host, "ears").ports).toEqual([]);
+    await expect(fetch(`http://127.0.0.1:${port}/`)).rejects.toThrow();
+    // The port is the plugin's no more: anyone may take it.
+    const again = Bun.serve({ hostname: "127.0.0.1", port, fetch: () => new Response("someone else") });
+    await again.stop(true);
+  });
+
+  test("its log written later is redacted and prefixed as the rest; once it is off, every line is refused", async () => {
+    let ctx: PluginContext | undefined;
+    const { host, lines } = setup({ bundled: [bundled("ears", { activate: (given: PluginContext) => { ctx = given; return undefined; } })] });
+    await start(host, on("ears"));
+    await ctx!.log.infoAsync("a refusal with s3cret in it");
+    await ctx!.log.errorAsync("a probe");
+    expect(lines.filter((line) => line.includes("plugin ears:"))).toEqual(["info plugin ears: a refusal with [redacted] in it", "error plugin ears: a probe"]);
+    await host.reconcile({});
+    expect(() => ctx!.log.infoAsync("late")).toThrow("plugin Ears is turned off");
+  });
+
   test("a plugin whose activate timed out has the server it opened closed", async () => {
     const { host, ports } = setup({ bundled: [bundled("stuck", { activate: (ctx: PluginContext) => { ctx.net!.listen("127.0.0.1", 0, async () => new Response("late")); return new Promise(() => {}); } }, { grants: ["listen"] })] });
     ports.coreBound();

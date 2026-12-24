@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import type { Server } from "bun";
 import { join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
@@ -10,7 +11,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { GRANT_WORDS, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { ManifestError, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { errorRef, type McpTool } from "../infra/mcp-server";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
@@ -197,7 +198,8 @@ export interface PluginHostDeps {
   legacy?: Readonly<Record<string, { tables?: readonly string[]; features?: readonly string[] }>>;
   /** The local plugins' records; refusing (its tables could not be made) leaves local plugins unknown this start. */
   records: PluginRecords;
-  log: { info(line: string): void; warn(line: string): void; error(line: string): void };
+  /** Where plugins' lines go; `infoAsync`/`errorAsync` write without holding up the caller (else as `info`/`error`). */
+  log: { info(line: string): void; warn(line: string): void; error(line: string): void; infoAsync?(line: string): Promise<void>; errorAsync?(line: string): Promise<void> };
   /** Text as the log may keep it: every secret Household knows taken out. */
   redact(text: string): string;
   /** Ids reserved at run time: the features registry's names, core tools' prefixes. */
@@ -260,11 +262,11 @@ function propertyNames(value: object): string[] {
  * A plugin server's `fetch` as Bun calls it: refused (404) once its generation has ended, whatever is still in flight;
  * a plugin's failure is a 500 that says only its own words (a `lib.userError`), else "internal error".
  */
-export function generationFetch(gen: Generation, run: (request: Request) => Promise<Response>): (request: Request) => Promise<Response> {
-  return async (request) => {
+export function generationFetch<S>(gen: Generation, run: (request: Request, server?: S) => Promise<Response>): (request: Request, server?: S) => Promise<Response> {
+  return async (request, server) => {
     if (!gen.alive) return new Response("not found", { status: 404 });
     try {
-      return await run(request);
+      return await run(request, server);
     } catch (error) {
       return new Response(error instanceof HouseholdError && !(error instanceof PluginFailure) ? error.message : "internal error", { status: 500 });
     }
@@ -845,11 +847,20 @@ export class PluginHost {
     const { gen } = activation;
     const live = () => { if (!gen.alive) throw new HouseholdError(offWords(entry.label)); };
     const manifest = entry.manifest!;
-    const say = (level: "info" | "warn" | "error") => (message: string) => {
+    const lineOf = (message: string) => {
       live();
       let line: string;
       try { line = this.deps.redact(String(message)).slice(0, 2000); } catch { line = "(a line withheld: it could not be redacted)"; }
-      this.deps.log[level](`plugin ${entry.id}: ${line}`);
+      return `plugin ${entry.id}: ${line}`;
+    };
+    const say = (level: "info" | "warn" | "error") => (message: string) => { this.deps.log[level](lineOf(message)); };
+    // Written without holding up the plugin, when the log can (a server's refusals, off its requests' path).
+    const later = (level: "info" | "error") => (message: string): Promise<void> => {
+      const line = lineOf(message); // refused at once once it is off, as every ctx call
+      const async = level === "info" ? this.deps.log.infoAsync : this.deps.log.errorAsync;
+      if (async) return async.call(this.deps.log, line);
+      this.deps.log[level](line);
+      return Promise.resolve();
     };
     const timers = new Set<() => void>();
     gen.onEnd(() => { for (const cancel of timers) cancel(); timers.clear(); });
@@ -865,7 +876,7 @@ export class PluginHost {
     const ctx: PluginContext = {
       plugin: { id: entry.id, version: manifest.version, generation: gen.id },
       signal: gen.controller.signal,
-      log: { info: say("info"), warn: say("warn"), error: say("error") },
+      log: { info: say("info"), warn: say("warn"), error: say("error"), infoAsync: later("info"), errorAsync: later("error") },
       lib: this.lib,
       settings: {
         get: () => { live(); return { ...entry.settings }; },
@@ -898,7 +909,7 @@ export class PluginHost {
           return cancel;
         },
       },
-      ...(manifest.grants.includes("listen") ? { net: { listen: (bind: string, port: number, fetch: (request: Request) => Promise<Response>) => { live(); return this.listen(entry, activation, bind, port, fetch); } } } : {}),
+      ...(manifest.grants.includes("listen") ? { net: { listen: (bind: string, port: number, fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options?: ListenOptions) => { live(); return this.listen(entry, activation, bind, port, fetch, options); } } } : {}),
     };
     return ctx;
   }
@@ -914,33 +925,57 @@ export class PluginHost {
 
   /**
    * `ctx.net.listen` (grant `listen`): refused on a port core reserves (web, agent, the gateway's proxy and relay) and
-   * before core's servers are bound; held by the plugin until it stops it or its generation ends.
+   * before core's servers are bound; held by the plugin until it stops it or its generation ends. Each request is given
+   * its connection (where it comes from; `keepOpen` to wait longer for its answer); a body larger than the plugin's
+   * bound (at most `LISTEN_BODY_MAX`) is refused before the plugin sees it. Closing (the plugin's `stop`, or its
+   * generation ending) frees the port at once and lets the requests under way finish for `LISTEN_CLOSE_GRACE_MS`
+   * (a request waiting for its answer is answered: the plugin's signal fires first), then cuts them.
    */
-  private listen(entry: Entry, activation: Activation, bind: string, port: number, fetch: (request: Request) => Promise<Response>): PluginServer {
+  private listen(entry: Entry, activation: Activation, bind: string, port: number, fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options: ListenOptions = {}): PluginServer {
     const { ports } = this.deps;
     if (!ports.isCoreBound) throw new HouseholdError("Household's own servers are not up yet: listen once the plugin is running (its messenger's reconcile)");
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new HouseholdError(`port ${String(port).slice(0, 20)} is not a port`);
     if (typeof bind !== "string" || !bind.trim()) throw new HouseholdError("listen needs an address to bind");
     if (port !== 0 && ports.reserved.has(port)) throw new HouseholdError(`port ${port} is Household's own`);
     if (port !== 0 && ports.holder(port) !== undefined) throw new HouseholdError(`port ${port} is held by plugin ${this.label(ports.holder(port)!)}`);
+    const whole = (value: unknown, min: number, max: number, missing: number) => (typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(Math.floor(value), min), max) : missing);
+    const maxBody = whole(options?.maxBodyBytes, 1, LISTEN_BODY_MAX, LISTEN_BODY_MAX);
+    const idle = whole(options?.idleSeconds, 1, LISTEN_IDLE_MAX_S, 10);
     const { gen } = activation;
     const server = Bun.serve({
       hostname: bind,
       port,
-      fetch: generationFetch(gen, (request) => this.call(entry.id, gen, "a request to its server", () => fetch(request))),
+      maxRequestBodySize: maxBody,
+      idleTimeout: idle,
+      fetch: generationFetch<Server<undefined>>(gen, (request, bun) => {
+        let address = "unknown";
+        try { address = bun?.requestIP(request)?.address ?? "unknown"; } catch { /* a connection already gone */ }
+        const connection: PluginConnection = Object.freeze({
+          address,
+          keepOpen: (seconds: number) => { try { bun?.timeout(request, whole(seconds, 1, LISTEN_IDLE_MAX_S, idle)); } catch { /* a connection already gone */ } },
+        });
+        return this.call(entry.id, gen, "a request to its server", () => fetch(request, connection));
+      }),
     });
     const bound = server.port ?? port;
     if (ports.reserved.has(bound)) { void server.stop(true); throw new HouseholdError(`port ${bound} is Household's own`); }
     ports.hold(bound, entry.id);
-    let stopped = false;
+    let stopping: Promise<void> | undefined;
     const handle: PluginServer = {
       port: bound,
-      stop: async () => {
-        if (stopped) return;
-        stopped = true;
-        activation.servers.delete(handle);
-        ports.release(bound);
-        await server.stop(true);
+      stop: () => {
+        stopping ??= (async () => {
+          activation.servers.delete(handle);
+          ports.release(bound);
+          // The port is free at once; what is under way gets its moment, then is cut.
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const cut = new Promise<void>((resolve) => { timer = setTimeout(resolve, LISTEN_CLOSE_GRACE_MS); timer.unref?.(); });
+          const graceful = server.stop().catch(() => {});
+          await Promise.race([graceful, cut]);
+          clearTimeout(timer);
+          await server.stop(true).catch(() => {});
+        })();
+        return stopping;
       },
     };
     activation.servers.add(handle);

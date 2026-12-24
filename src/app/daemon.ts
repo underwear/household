@@ -1173,7 +1173,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: LEGACY_GRANTS,
     records: pluginRecords,
-    log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line) },
+    log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
     reservedIds: () => [...Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()), ...coreToolPrefixes],
     coreNames: () => ({ kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys() }),
