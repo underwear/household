@@ -57,7 +57,7 @@ Then add the channel as **Slack Bot DM**. To revoke, remove the channel and dele
 
 ## HTTP endpoint (beta)
 
-Some callers cannot hold a chat: a Siri shortcut, a home automation, a script. An HTTP endpoint lets them send a bot text and get its words back. Whoever holds its token is an owner or a guest, as you choose when you add it. See [HTTP endpoints](../http-endpoints/).
+Some callers cannot hold a chat: a Siri shortcut, a home automation, a script. An HTTP endpoint lets them send a bot text and get its words back. Whoever holds its token is an owner or a guest, as you choose when you add it. Endpoints come with the built-in [HTTP channel plugin](../plugins/#built-in-plugins). See [HTTP endpoints](../http-endpoints/).
 
 ## Going further
 

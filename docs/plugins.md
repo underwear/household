@@ -21,6 +21,16 @@ itself.**
 Adding a plugin is done in the terminal on the computer Household runs on, never from the web admin. The web admin
 lists every plugin under **Settings**, says whether each one works and why not, and turns plugins on and off.
 
+## Built-in plugins
+
+- **HTTP channel** brings [HTTP endpoints](../http-endpoints/): a voice shortcut or a script sends a bot text with a
+  token and gets its answer back. It is on by default, so a household that had endpoints before keeps them, with the
+  same tokens; it listens on a port only for an endpoint of a workspace whose **HTTP channels** feature is on, and
+  never on one of Household's own ports. Turned off, its endpoints and their tokens stay in your configuration and its
+  ports close; each endpoint shows that it needs the plugin, an owner who calls through one (`http` in the owners) is
+  nobody's owner meanwhile, the **HTTP channels** switch is kept but not shown, and `house endpoint` says the plugin is
+  off. No other plugin may take its names (the `http` owners, the endpoint kind) while it is installed, on or off.
+
 ## What Household checks, and what it can't
 
 Household reads a local plugin's files before any of its code runs, at `house plugin add` (before you confirm) and

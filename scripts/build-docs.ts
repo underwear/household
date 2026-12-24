@@ -39,7 +39,7 @@ const groups: { title: string; pages: { slug: string; source: string; title: str
   { title: "Running Household", pages: [
     { slug: "resources", source: "docs/resources.md", title: "Resources", heading: "Resources", description: "How much CPU and memory each workspace and bot gets, and how scouts and sideworkers share it." },
     { slug: "backup", source: "docs/backup.md", title: "Back up and move", heading: "Back up and move", description: "Save every workspace and bot into one file, restore it, or move Household to another machine." },
-    { slug: "plugins", source: "docs/plugins.md", title: "Plugins", heading: "Plugins", description: "Built-in and local plugins: what one may do, what Household checks and what it can't, turning one off, and what to do when one goes wrong." },
+    { slug: "plugins", source: "docs/plugins.md", title: "Plugins", heading: "Plugins", description: "Built-in and local plugins (the HTTP channel among the built-in ones): what one may do, what Household checks and what it can't, turning one off, and what to do when one goes wrong." },
     { slug: "operating", source: "docs/operating.md", title: "Updates and troubleshooting", heading: "Updates and troubleshooting", description: "Update Household, check that it runs, read its logs, and fix the problems people meet most." },
   ] },
 ];
