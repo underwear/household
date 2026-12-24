@@ -27,6 +27,8 @@ export const PLUGIN_USAGE = `  house plugin ls [--json]       the plugins: built
                                  a plugin's settings: each one's value, what it takes, its default
   house plugin set <id> <name>=<value>...
                                  change a plugin's settings (checked as the admin's form checks them)
+  house plugin set <id> <name>... --reset
+                                 put settings back to their defaults (also one the plugin no longer has)
   house plugin remove <id>       remove a local plugin's code (it must be off): its data stays
   house plugin pending <id> [--finish-without-archive] [--yes]
                                  the deleted bots' data a plugin still keeps, archived and cleared when it is next on;
@@ -77,7 +79,7 @@ export function settingsOf(label: string, id: string, fields: readonly SettingFi
   const settings: Record<string, string | number | boolean> = {};
   for (const pair of pairs) {
     const at = pair.indexOf("=");
-    if (at <= 0) throw new UsageError(`${inline(pair)}: a setting is <name>=<value>`);
+    if (at <= 0) throw new UsageError(`${inline(pair)}: a setting is <name>=<value> (\`--reset\` puts named ones back to their defaults)`);
     const name = pair.slice(0, at);
     const field = fields.find((each) => each.name === name);
     if (!field) throw new HouseholdError(`plugin ${inline(label)} has no setting ${inline(JSON.stringify(name.slice(0, 40)))}: \`house plugin settings ${id}\` lists them`);
@@ -92,12 +94,25 @@ export function settingsOf(label: string, id: string, fields: readonly SettingFi
 /** A setting's value as the CLI shows it: text quoted, a number or a switch as it is, "not set" for none. */
 const valueWords = (value: unknown) => (value === undefined ? "not set" : typeof value === "string" ? JSON.stringify(value) : String(value));
 
+/** The value `values` has of its own for `name` (never one every object inherits, like `constructor`). */
+const own = (values: Record<string, unknown>, name: string) => (Object.hasOwn(values, name) ? values[name] : undefined);
+
+/** Names given to `house plugin set … --reset`: each sent as null, back to its default (any name: a stale one too). */
+export function resetsOf(pairs: string[]): Record<string, null> {
+  const names: Record<string, null> = {};
+  for (const name of pairs) {
+    if (name.includes("=")) throw new UsageError(`${inline(name)}: with --reset, give only the names of the settings to put back to their defaults`);
+    Object.defineProperty(names, name, { value: null, enumerable: true, writable: true, configurable: true });
+  }
+  return names;
+}
+
 /** A plugin's settings as `house plugin settings` shows them: each one's value, then what it takes and its default. */
 export function settingsLines(view: Pick<PluginSettingsView, "plugin" | "fields" | "values" | "problem">): string[] {
   if (view.fields.length === 0) return [`plugin ${inline(view.plugin.label)} has no settings`];
   return [
     ...view.fields.flatMap((field) => [
-      `${field.name} = ${inline(valueWords(view.values[field.name]))}`,
+      `${field.name} = ${inline(valueWords(own(view.values, field.name)))}`,
       `  ${inline(field.label)}: ${inline(field.hint)}${field.default === undefined ? "" : `; ${inline(valueWords(field.default))} if not set`}${field.required ? "; required" : ""}`,
       ...(field.description ? [`  ${inline(field.description)}`] : []),
     ]),
@@ -155,9 +170,10 @@ export async function addPluginChannel(paths: Paths, house: string, values: Plug
 }
 
 /** Runs one of these commands; false when `command` is none of them. */
-export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlugin">, command: string | undefined, args: string[], values: { json?: boolean; yes?: boolean; override?: boolean; "finish-without-archive"?: boolean }, confirm: (question: string) => Promise<boolean> = askYes, request: <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown) => Promise<T> = (method, path, body) => api(paths, method, path, body)): Promise<boolean> {
+export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlugin">, command: string | undefined, args: string[], values: { json?: boolean; yes?: boolean; override?: boolean; "finish-without-archive"?: boolean; reset?: boolean }, confirm: (question: string) => Promise<boolean> = askYes, request: <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown) => Promise<T> = (method, path, body) => api(paths, method, path, body)): Promise<boolean> {
   if (command !== "plugin") return false;
   const [verb, id, ...rest] = args;
+  if (verb !== "set" && values.reset) throw new UsageError("--reset is for house plugin set");
   if (verb === "ls" && id === undefined) {
     const view = await api<PluginsView>(paths, "GET", "/api/plugins");
     if (values.json) { sayJson(view); return true; }
@@ -209,9 +225,11 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
   if (verb === "set" && id && rest.length > 0) {
     // Checked here first, with the schema the daemon checks with again: a wrong value is refused before anything is sent.
     const view = await request<PluginSettingsView>("GET", `${pluginPath(id)}/settings`);
-    if (view.fields.length === 0) throw new HouseholdError(`plugin ${inline(view.plugin.label)} has no settings`);
-    const answer = await request<PluginSettingsView>("PUT", `${pluginPath(id)}/settings`, { settings: settingsOf(view.plugin.label, id, view.fields, rest), merge: true });
-    say(`plugin ${inline(answer.plugin.label)}: settings now ${answer.fields.map((field) => `${field.name}=${inline(valueWords(answer.values[field.name]))}`).join(", ")}${answer.applying ? " (still applying: house status shows when it is done)" : ""}`);
+    if (view.fields.length === 0 && !values.reset) throw new HouseholdError(`plugin ${inline(view.plugin.label)} has no settings`);
+    const settings = values.reset ? resetsOf(rest) : settingsOf(view.plugin.label, id, view.fields, rest);
+    const answer = await request<PluginSettingsView>("PUT", `${pluginPath(id)}/settings`, { settings, merge: true });
+    const now = answer.fields.map((field) => `${field.name}=${inline(valueWords(own(answer.values, field.name)))}`).join(", ");
+    say(`plugin ${inline(answer.plugin.label)}: ${now ? `settings now ${now}` : "no settings left"}${answer.applying ? " (still applying: house status shows when it is done)" : ""}`);
     return true;
   }
   if (verb === "pending" && id && rest.length === 0) {
