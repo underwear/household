@@ -31,6 +31,8 @@ export interface RestoreStage {
   target?: string;
   /** The restore it was part of (its record's suffix); undefined for a stage from before stages said. */
   restore?: string;
+  /** When it was made (epoch ms: its birth time, else its last status change). */
+  made: number;
   /** The bytes of the restore's own copy in it (`home.tar`, `home/`). */
   copyBytes: number;
   /** The live home it moved aside, still there: the owner's, never deleted here. */
@@ -58,12 +60,13 @@ export function restoreStages(root: string): RestoreStage[] {
   let names: string[];
   try { names = readdirSync(root).filter((name) => name.startsWith(RESTORE_STAGE)); } catch { return []; }
   const made = (path: string) => { const info = lstatSync(path, { throwIfNoEntry: false }); return info ? info.birthtimeMs || info.ctimeMs : 0; };
-  return names.map((name) => ({ name, made: made(join(root, name)) })).sort((a, b) => a.made - b.made).map(({ name }) => {
+  return names.map((name) => ({ name, made: made(join(root, name)) })).sort((a, b) => a.made - b.made).map(({ name, made }) => {
     const path = join(root, name);
     const stage = stageOf(name);
     const previous = join(path, "previous");
     return {
       path,
+      made,
       ...(stage ? { volume: stage.volume, target: join(root, stage.volume), ...(stage.restore !== undefined ? { restore: stage.restore } : {}) } : {}),
       copyBytes: STAGED_COPY.reduce((sum, part) => sum + treeBytes(join(path, part)), 0),
       ...(lstatSync(previous, { throwIfNoEntry: false })?.isDirectory() ? { previous } : {}),
@@ -81,11 +84,11 @@ export type Settled = { stage: RestoreStage; removedCopy: boolean; putBack?: tru
  * home is missing, else kept, never deleted (the owner decides: the name may be another bot's by now); the stage
  * removed once nothing is left in it.
  */
-export function settleRestoreStages(root: string, mayPutBack: (volume: string, restore: string | undefined) => boolean = () => false): Settled[] {
+export function settleRestoreStages(root: string, mayPutBack: (stage: RestoreStage) => boolean = () => false): Settled[] {
   return restoreStages(root).map((stage) => {
     for (const part of STAGED_COPY) rmSync(join(stage.path, part), { recursive: true, force: true });
     let putBack = false;
-    if (stage.previous && stage.target && stage.volume && mayPutBack(stage.volume, stage.restore) && !lstatSync(stage.target, { throwIfNoEntry: false })) {
+    if (stage.previous && stage.target && stage.volume && mayPutBack(stage) && !lstatSync(stage.target, { throwIfNoEntry: false })) {
       renameSync(stage.previous, stage.target);
       putBack = true;
     }
