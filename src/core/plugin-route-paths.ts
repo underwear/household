@@ -23,7 +23,7 @@ export function routeSegments(id: string, path: string): RouteSegment[] | string
   const own = ["api", "plugins", id];
   const bots = ["api", "houses", ":house", "pets", ":pet", "plugins", id];
   const prefix = parts.slice(1, 1 + own.length).join("/") === own.join("/") ? own : parts.slice(1, 1 + bots.length).join("/") === bots.join("/") ? bots : undefined;
-  if (!prefix) return `a route's path is under /api/plugins/${id}/ or /api/houses/:house/pets/:pet/plugins/${id}/`;
+  if (!prefix) return `a route's path is under /api/plugins/${id}/, or under plugins/${id}/ of a bot's own API path`;
   const rest = parts.slice(1 + prefix.length);
   if (rest.length === 0 || rest.some((part) => (!LITERAL.test(part) || /^\.+$/.test(part)) && !PARAM.test(part))) return "a route's path goes on past its place, in plain segments and :parameters";
   if (prefix === own && HOST_ACTIONS.has(rest[0]!)) return `a route's path may not start with ${rest[0]} (Household's own)`;

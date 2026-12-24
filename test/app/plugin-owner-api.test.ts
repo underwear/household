@@ -116,7 +116,7 @@ test("routes outside its place, or two of the same, fail the plugin at its activ
     bundled("hosty", () => [{ method: "PUT", path: "/api/plugins/hosty/settings", handle: async () => new Response("x") }]),
   ]);
   const reason = (id: string) => host.list().find((each) => each.id === id)!.reason;
-  expect(reason("squat")).toBe("its route GET /api/houses/:house/features: a route's path is under /api/plugins/squat/ or /api/houses/:house/pets/:pet/plugins/squat/");
+  expect(reason("squat")).toBe("its route GET /api/houses/:house/features: a route's path is under /api/plugins/squat/, or under plugins/squat/ of a bot's own API path");
   expect(reason("twice")).toBe("it has two routes GET /api/plugins/twice/:b");
   expect(reason("hosty")).toBe("its route PUT /api/plugins/hosty/settings: a route's path may not start with settings (Household's own)");
 });
