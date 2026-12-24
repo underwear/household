@@ -3,7 +3,8 @@ import { join } from "node:path";
 import type { AgentAdapter } from "../../src/core/agent";
 import { agentCheck, agentOf, knownAgents, placePets } from "../../src/app/agents";
 import type { Household } from "../../src/core/household";
-import { knownChannelKinds } from "../../src/app/kinds";
+
+import { withHttpKinds } from "../plugins/http-channel-kit";
 import { ConfigStore } from "../../src/infra/config-store";
 import { tempDir } from "../helpers";
 
@@ -27,7 +28,7 @@ test("an agent's own settings: each one it has, with one of its options; placed 
 
 test("the config keeps settings under the pet, checked by its agent; one is removed with null, all with null for the map, and an empty map goes", async () => {
   const file = join(tempDir(), "household.yaml");
-  const config = new ConfigStore(file, knownChannelKinds, agentCheck(agents));
+  const config = new ConfigStore(file, withHttpKinds, agentCheck(agents));
   await config.addKey("test", keys[0]!);
   await config.createHouse("work");
   await config.addPet("work", "pet", { agent: claude.name, key: "test", settings: { subagentModel: "haiku" } });
@@ -54,7 +55,7 @@ test("the config keeps settings under the pet, checked by its agent; one is remo
 
 test("a key's overage switch: off unless written, written only when on", async () => {
   const file = join(tempDir(), "household.yaml");
-  const config = new ConfigStore(file, knownChannelKinds, agentCheck(agents));
+  const config = new ConfigStore(file, withHttpKinds, agentCheck(agents));
   await config.addKey("test", keys[0]!);
   expect((await config.load()).keys[0]).not.toHaveProperty("allowOverage");
   await config.updateKey("test", { allowOverage: true });
@@ -80,7 +81,7 @@ test("a bot in a one-way channel (an HTTP endpoint) is told its closing words an
   const endpoint = { kind: "http-endpoint" as const, name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", port: 8790 };
   const household: Household = { daemon: {}, keys, houses: [{ name: "work", network: { kind: "allowlist", allow: [] }, pets: [pet, { ...pet, name: "other" }], people: { owners: [] }, channels: [{ ...endpoint, pets: ["pet"] }] }] };
   const line = "On a one-way channel (an HTTP endpoint), if you don't use your `reply` tool, your last message of the turn is sent to the caller as your answer.";
-  const [inEndpoint, notIn] = placePets(agents, household, knownChannelKinds()).placed;
+  const [inEndpoint, notIn] = placePets(agents, household, withHttpKinds()).placed;
   expect(inEndpoint!.instructions).toContain(line);
   expect(notIn!.instructions).not.toContain(line);
   expect(placePets(agents, household).placed[0]!.instructions).not.toContain(line); // no kinds known: none is one-way

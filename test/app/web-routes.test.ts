@@ -19,8 +19,8 @@ import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { channelChecks, fieldRefusal, messengerSetup } from "../../src/app/channel-fields";
 import { ConfigInvalid } from "../../src/infra/config-schema";
-import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
-import { http, httpEndpoint } from "../../src/channel-adapters/http";
+import { configCheck } from "../../src/app/kinds";
+import { http, httpEndpoint, httpFeatures, withHttpChecks, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
 import { slack, slackPrivate } from "../../src/channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../../src/channel-adapters/telegram";
 import { web, webChat } from "../../src/channel-adapters/web";
@@ -103,7 +103,8 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   let applyError: Error | undefined;
   let applyHold: Promise<void> | undefined;
   let statesError: Error | undefined;
-  const store = new ConfigStore(configFile, knownChannelKinds, configCheck(knownAgents(), HOST));
+  // The HTTP channel plugin on, as a daemon has it by default: its kind, platform, token check and kept switch.
+  const store = new ConfigStore(configFile, withHttpKinds, configCheck(knownAgents(), HOST, withHttpPlatforms));
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
   const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
@@ -136,9 +137,10 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       environment: environment?.(store),
       config: store,
       agents: knownAgents(),
-      channelKinds: knownChannelKinds(),
-      platforms: knownPlatforms(),
-      checks: channelChecks(telegram.url, slack.url),
+      channelKinds: withHttpKinds(),
+      platforms: withHttpPlatforms(),
+      checks: withHttpChecks(channelChecks(telegram.url, slack.url)),
+      features: httpFeatures(),
       messengers: messengerSetup(telegram.url, slack.url),
       apply: async () => {
         applied.push("reload");
@@ -283,8 +285,8 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
     agents: expect.arrayContaining([{ name: "claude-code-tmux", terminal: true, dynamicModels: false, modelOptions: expect.any(Array), models: ["opus", "sonnet", "haiku", "fable"], defaultModel: "opus", modes: [{ id: "auto", label: "Auto" }, { id: "manual", label: "Manual" }, { id: "acceptEdits", label: "Accept edits" }, { id: "plan", label: "Plan" }, { id: "bypassPermissions", label: "Bypass permissions" }, { id: "dontAsk", label: "Don't ask" }], defaultMode: "bypassPermissions", settings: [expect.objectContaining({ key: "claudeAiConnectors", checkbox: true, petOnly: true, defaultLabel: "disabled" }), { key: "subagentModel", label: "Subagent model", description: expect.any(String), options: [{ id: "opus", label: "opus" }, { id: "sonnet", label: "sonnet" }, { id: "haiku", label: "haiku" }, { id: "fable", label: "fable" }], defaultLabel: "the bot's own model" }], providers: ["anthropic"] }]),
     // The kinds, with their own fields, as their adapters describe them; the web chat's is built in (no form offers it).
     // Their own fields' schemas stay on the server: a form renders the fields as they are.
-    channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint, webChat].map(({ schema: _schema, ...spec }) => spec),
-    platforms: [telegram, slack, http, web].map(({ valid: _valid, botOf: _bot, ...spec }) => spec), // its checks stay on the server
+    channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, webChat, httpEndpoint].map(({ schema: _schema, ...spec }) => spec),
+    platforms: [telegram, slack, web, http].map(({ valid: _valid, botOf: _bot, ...spec }) => spec), // its checks stay on the server
     providers: ["anthropic", "openai"],
     noteMax: 200,
     host: HOST, // the most one pet may be given
@@ -1298,7 +1300,7 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect((await env.call("GET", "/api/features")).status).toBe(401);
   await env.signIn();
   const listed = await (await env.call("GET", "/api/features")).json() as { name: string; plugin?: string }[];
-  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "preview", "httpChannels", "notes"]);
+  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "preview", "notes"]);
   expect(listed.at(-1)).toEqual(contributed[0]!);
   const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
   expect((await house()).features).toMatchObject({ notes: true, sideworkers: true });
@@ -1699,7 +1701,7 @@ test("an HTTP endpoint is added only with its beta on; its caller is an owner wh
   const fields = { kind: "http-endpoint", chat: "homepod", name: "HomePod", token: TOKEN_VALUE, port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20", pets: ["sibling"], owner: true };
   const off = await call("POST", "/api/houses/work/channels", fields);
   expect(off.status).toBe(400);
-  expect(((await off.json()) as { error: string }).error).toContain("HTTP channels are off");
+  expect(((await off.json()) as { error: string }).error).toBe("HTTP endpoint channels are off in this workspace: turn on HTTP channels (beta) under Settings → Features.");
   expect((await call("PUT", "/api/houses/work/features", { features: { httpChannels: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
   expect(((await (await call("POST", "/api/houses/work/channels", { ...fields, token: "short" })).json()) as { error: string }).error).toContain("16 or more");
   const added = await call("POST", "/api/houses/work/channels", fields);
@@ -1710,7 +1712,8 @@ test("an HTTP endpoint is added only with its beta on; its caller is an owner wh
   expect(work.people.owners).toContainEqual({ platform: "http", id: "homepod" });
   expect(work.channels.at(-1)).toMatchObject({ kind: "http-endpoint", chat: "homepod", token: TOKEN_VALUE, fields: { port: 8790, waitSeconds: 20, replyText: "Got it." } });
   const view = ((await (await call("GET", "/api/houses/work")).json()) as HouseView).channels.find((channel) => channel.kind === "http-endpoint")!;
-  expect(view).toMatchObject({ platform: "http", fields: { token: "", port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20" }, shown: { token: "token set" } });
+  // A plugin kind's secret field shows nothing of its check (P3.4): that it is set is its `secrets` entry's to say.
+  expect(view).toMatchObject({ platform: "http", fields: { token: "", port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20" }, shown: { token: null }, secrets: { token: expect.any(Object) } });
   expect((await call("PATCH", "/api/houses/work/channels/homepod", { token: "", replyText: "On it.", waitSeconds: "0" })).status).toBe(200);
   expect((await store.load()).houses[0]!.channels.at(-1)).toMatchObject({ token: TOKEN_VALUE, fields: { replyText: "On it.", waitSeconds: 0 } });
   expect(((await (await call("PATCH", "/api/houses/work/channels/homepod", { waitSeconds: "121" })).json()) as { error: string }).error).toContain("waiting is 0 to 120");

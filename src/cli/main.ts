@@ -8,7 +8,8 @@ import { formatVersion, householdVersion } from "../app/version";
 import { DEFAULT_AGENT, keyKind, knownAgents, knownCredentialSources, typedKeyProblem } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
-import { configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
+import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
+import { attachBundled } from "../app/bundled-kinds";
 import { channelChecks, checkFields, messengerSetup } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
 import { releasedImageFor } from "../app/agent-images";
@@ -322,8 +323,8 @@ async function abandon(paths: Paths, yes: boolean): Promise<void> {
   }
 }
 
-async function list(paths: Paths): Promise<void> {
-  const household = await householdConfig(paths.configFile).load();
+async function list(paths: Paths, registry: ChannelRegistry): Promise<void> {
+  const household = await householdConfig(paths.configFile, undefined, undefined, registry.kinds).load();
   const { houses } = household;
   // When each was added and replaced: the running Household's (what the admin shows); none while it is stopped.
   const dates = await credentialDatesFor(paths, houses.filter((house) => house.secrets?.length).map((house) => house.name));
@@ -345,8 +346,8 @@ async function list(paths: Paths): Promise<void> {
       const first = defaultPet(channel);
       const placed = channel.pets.map((pet) => (pet === first && channel.pets.length > 1 ? `${pet} (default)` : pet)).join(", ");
       // One this build cannot read: nothing of what its fields hold (its chat included), only its kind and why.
-      const what = channel.unavailable ? `${shownKind(channel.kind)}  bots: ${placed || "-"}  ! ${unavailableWords(channel)}` : `${channel.kind}  chat ${channel.chat}  bots: ${placed || "-"}`;
-      say(`  ${index + 1}. ${channelName(knownChannelKinds(), channel)}  ${what}`);
+      const what = channel.unavailable ? `${shownKind(channel.kind)}  bots: ${placed || "-"}  ! ${unavailableWords(channel, registry.needs)}` : `${channel.kind}  chat ${channel.chat}  bots: ${placed || "-"}`;
+      say(`  ${index + 1}. ${channelName(registry.kinds(), channel)}  ${what}`);
     });
     for (const volume of house.volumes ?? []) say(`  volume ${volume.name}  ${volume.path} → /volumes/${volume.name}  ${volume.access === "write" ? "read-write" : "read-only"}  bots: ${volume.bots.join(", ") || "-"}`);
   }
@@ -406,7 +407,11 @@ async function main(argv: string[]): Promise<void> {
   }
   if (values.version) return say(`household ${formatVersion(await householdVersion())}`);
   const paths = resolvePaths();
-  const config = householdConfig(paths.configFile, configCheck(knownAgents()));
+  // The kinds this process reads household.yaml with: core's, and (`withPlugins`, for what reads channels with no daemon
+  // to ask) those of the bundled plugins the config wants on, as the daemon knows them.
+  const registry = new ChannelRegistry();
+  const config = householdConfig(paths.configFile, configCheck(knownAgents()), undefined, registry.kinds);
+  const withPlugins = () => attachBundled(registry, async () => (await householdConfig(paths.configFile).load()).plugins);
   // The credential sources, started once for this process: its one refresher of the logins Household keeps on the host
   // (a device sign-in renews an expired one).
   const sources = startCredentialSources(knownCredentialSources(), paths.configFile, () => ({ keys: configKeys(config) }));
@@ -499,7 +504,7 @@ async function main(argv: string[]): Promise<void> {
     say(`key '${args[1]}' removed`);
     return notifyDaemon(paths);
   }
-  if (command === "ls" && args.length === 0) return list(paths);
+  if (command === "ls" && args.length === 0) { await withPlugins(); return list(paths, registry); }
   if (command === "export" && args.length <= 1) return backUp(paths, args[0]);
   if (command === "import" && values.abandon && args.length === 0) return abandon(paths, values.yes ?? false);
   if (command === "import" && args.length === 1 && !values.abandon) return restore(paths, args[0]!, values.force ?? false);
@@ -518,7 +523,11 @@ async function main(argv: string[]): Promise<void> {
   if (command === "channel" && args[0] === "add" && args.length === 2 && values.kind && values.chat) {
     const pets = values.pets?.split(",").map((pet) => pet.trim()).filter(Boolean);
     const { kind, chat, default: first, name } = values;
-    if (kind === "http-endpoint") throw new UsageError("an HTTP endpoint (beta) has its own commands: house endpoint add");
+    // A kind whose callers may be owners (an HTTP endpoint, a bundled plugin's) is added by its own commands, which ask
+    // whom they speak as: said before anything is asked or sent, with or without a daemon.
+    await withPlugins();
+    const spec = registry.kinds().get(kind);
+    if (spec?.callerOwner !== undefined) throw new UsageError(`a channel of kind ${kind} (${spec.label}) has its own commands, which ask whom its callers speak as: house endpoint add`);
     // A kind a plugin brings is known only to the running Household: added through its API, its plugin's checks run
     // there (and a plugin that is off or failed is said so). Its fields are given with --setting <field>=<value>.
     if (!knownChannelKinds().has(kind)) {
@@ -542,9 +551,11 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "channel" && args[0] === "rm" && args.length === 3) {
     say(await removeChannelLine(paths, async () => {
-      const { removed, index, ownerRemoved } = await config.removeChannel(args[1]!, args[2]!, (removed) => callerOwner(knownChannelKinds(), removed));
+      // With no daemon: an HTTP endpoint read as the daemon reads it, so its callers' owner goes with it.
+      await withPlugins();
+      const { removed, index, ownerRemoved } = await config.removeChannel(args[1]!, args[2]!, (removed) => callerOwner(registry.kinds(), removed));
       // By its kind and place: a channel this build cannot read has as its chat only what the file holds there.
-      return `channel ${index + 1} (${channelName(knownChannelKinds(), removed)}) removed from workspace '${args[1]}'${ownerRemoved ? `, and its caller's owner ${ownerRemoved.platform} ${ownerRemoved.id} with it` : ""}`;
+      return `channel ${index + 1} (${channelName(registry.kinds(), removed)}) removed from workspace '${args[1]}'${ownerRemoved ? `, and its caller's owner ${ownerRemoved.platform} ${ownerRemoved.id} with it` : ""}`;
     }, args[1]!, args[2]!));
     return notifyDaemon(paths);
   }

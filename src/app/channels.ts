@@ -1,5 +1,4 @@
 import { profileOf, roleOf } from "../core/agent-profile";
-import { httpMessenger } from "../channel-adapters/http";
 import { SlackBot, SlackChannel, isSlackBotToken, isSlackAppToken, slackPrivate } from "../channel-adapters/slack";
 import { isBotToken, TelegramBot, TelegramChannel, telegramDm, telegramGroup, telegramPlainGroup, telegramPrivate } from "../channel-adapters/telegram";
 import { WEB_CHAT, WebChannel, webChat } from "../channel-adapters/web";
@@ -19,7 +18,7 @@ export interface ChannelDeps {
   events: EventLog;
   /** Bot API base URL; the real one when absent. */
   telegramApi?: string;
-  /** The daemon's own listening ports (its web UI, its agent API): an HTTP endpoint never takes one. */
+  /** The daemon's own listening ports (its web UI, its agent API, its gateway's): no channel of any messenger takes one. */
   reservedPorts?: () => Iterable<number>;
   /** The one lock per bot (`BotReservations`): a bot's poller takes it before it reads. None: nothing else reads bots. */
   reservations?: Pick<BotReservations, "hold">;
@@ -28,6 +27,8 @@ export interface ChannelDeps {
    * to call (what it opened is held as its own); a kind core's own messengers open stays theirs. None: core's only.
    */
   messengers?: () => ReadonlyMap<string, MessengerContribution>;
+  /** The plugin a kind no one knows now needs (installed, off or failed): what its unavailable channels are said with. */
+  needs?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
 }
 
 /** The built-in channels every house has (`ChannelKindSpec.builtin`), by kind and chat: the web chat. */
@@ -57,8 +58,11 @@ export function withBuiltinChannels(house: House): House {
  * Why a channel this build cannot read is closed, in the owner's words (its kind as the config names it; never its
  * fields): it stays in the config as it is, its places and history kept.
  */
-export function unavailableWords(config: Pick<ChannelConfig, "kind" | "unavailable">): string {
+export function unavailableWords(config: Pick<ChannelConfig, "kind" | "unavailable">, needs?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined): string {
   if (config.unavailable?.cause === "fields") return `its settings are not ones its kind takes (${config.unavailable.issues.map(fieldIssueWords).join("; ")}); its workspace is paused until they are fixed`;
+  // A kind of a plugin installed but not on (off, or failed): said by the plugin, and what brings it back.
+  const plugin = needs?.(config.kind);
+  if (plugin) return `unavailable: it needs plugin ${plugin.label}, which is ${plugin.failed ? "not working (`house plugin ls` says why)" : `off (Settings → Plugins, or \`house plugin enable ${plugin.id}\`)`}; it stays in the config as it is, its history kept, and opens once the plugin is on`;
   return `this Household has no messenger for its kind '${shownKind(config.kind)}' (one removed, or the config is from a newer Household): it is unavailable and stays in the config as it is, its history kept`;
 }
 
@@ -213,8 +217,8 @@ function webMessenger(): MessengerContribution {
 
 /**
  * Opens the channels the houses' configs list, by house and channel key, on every reload, each through the messenger
- * of its kind (`MessengerContribution`): core's own (Telegram's, Slack's, the web chat's and the HTTP endpoints'), then
- * any other `messengers` gives. Each messenger is asked once per call, of all its kinds' channels (none, too: it lets go
+ * of its kind (`MessengerContribution`): core's own (Telegram's, Slack's and the web chat's), then those `messengers`
+ * gives (the plugins' on: the HTTP endpoints'). Each messenger is asked once per call, of all its kinds' channels (none, too: it lets go
  * of what it held), and says of each the channel or why it cannot open; a channel whose connection is what it was (its
  * house, kind, chat and bot token) is the same instance as before; one that is new or changed (another bot, its token
  * rotated) is a new one, not started. A channel this build cannot read (`ChannelConfig.unavailable`: its kind unknown,
@@ -223,14 +227,12 @@ function webMessenger(): MessengerContribution {
  * ignored, and said; an instance it gives that is another channel's (given for another one now, or held by another
  * messenger or another workspace) opens nothing; one that throws leaves its channels closed, and the rest open.
  */
-export function openChannels({ state, events, telegramApi, reservedPorts, reservations, messengers }: ChannelDeps): OpenChannels {
+export function openChannels({ state, events, telegramApi, reservedPorts, reservations, messengers, needs }: ChannelDeps): OpenChannels {
   const telegram = telegramMessenger({ state, events, telegramApi, reservations });
   const core = new Map<string, MessengerContribution>([
     ...[telegramDm, telegramGroup, telegramPlainGroup, telegramPrivate].map(({ kind }) => [kind, telegram] as const),
     [slackPrivate.kind, slackMessenger({ state, events })],
     [webChat.kind, webMessenger()],
-    // The HTTP endpoints' is its adapter's, as a plugin's would be.
-    ["http-endpoint", httpMessenger(events)],
   ]);
   /** Problems already logged, by `house/key`: a reload logs only what is new. */
   let logged = new Map<string, string>();
@@ -248,7 +250,8 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
     const reserved = new Set(reservedPorts?.() ?? []);
     const wanted: WantedChannel[] = houses.flatMap((house) => house.channels.map((config) => {
       const key = channelKey(config);
-      return { id: `${house.name}/${key}`, house, key, config };
+      const main = defaultPet(config);
+      return { id: `${house.name}/${key}`, house, key, config, ...(main ? { mainPlace: petPlaceKey(main, key) } : {}) };
     }));
     // Every messenger is asked, of what is its to open (nothing, too).
     const asked = new Map<MessengerContribution, WantedChannel[]>([...new Set([...core.values(), ...contributed.values()])].map((messenger) => [messenger, []]));
@@ -289,8 +292,8 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
     for (const { id, house, key, config } of wanted) {
       const into = opened.get(house.name) ?? opened.set(house.name, new Map()).get(house.name)!;
       // A kind this build lists but no messenger opens: nothing to open.
-      const result: Opened = config.unavailable ? { problem: unavailableWords(config) }
-        : !messengerOf(config.kind) ? { problem: unavailableWords({ ...config, unavailable: { cause: "kind" } }) }
+      const result: Opened = config.unavailable ? { problem: unavailableWords(config, needs) }
+        : !messengerOf(config.kind) ? { problem: unavailableWords({ ...config, unavailable: { cause: "kind" } }, needs) }
           : results.get(id) ?? { problem: "its messenger did not open it" };
       into.set(key, result);
       if (result.problem === undefined) continue;

@@ -39,6 +39,8 @@ export interface WantedChannel {
   house: House;
   key: string;
   config: ChannelConfig;
+  /** Its default bot's own place in it (`pet:<bot>@<key>`), where what comes in goes; undefined when no bot is on it. */
+  mainPlace?: string;
 }
 
 /**

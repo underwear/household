@@ -1120,7 +1120,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(unavailable.length ? { unavailable: unavailable.map(asProblem) } : {}), ...(onLast.length ? { onLast: onLast.map(asProblem) } : {}),
       ...(heldHouses.size ? { workspacesHeld: [...heldHouses].map(([house, reason]) => ({ house, reason })) } : {}),
       ...(() => {
-        const closed = (lastRead?.houses ?? []).flatMap((house) => house.channels.flatMap((channel, index) => channel.unavailable ? [{ house: house.name, channel: index + 1, kind: shownKind(channel.kind), reason: unavailableWords(channel) }] : []));
+        const closed = (lastRead?.houses ?? []).flatMap((house) => house.channels.flatMap((channel, index) => channel.unavailable ? [{ house: house.name, channel: index + 1, kind: shownKind(channel.kind), reason: unavailableWords(channel, channelRegistry.needs) }] : []));
         return closed.length ? { channelsUnavailable: closed } : {};
       })(),
       web: webStatus(), ...(operations.length ? { operations } : {}), ...(!shown ? { petStatusUnavailable: true as const } : {}),
@@ -1190,7 +1190,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const features = new FeatureRegistry(() => plugins.switches());
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
   // their kinds' channels (`openChannels`, through this registry).
-  channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind) });
+  channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind), needs: (kind) => plugins.offOwner("kind", kind) });
   // Adding a local plugin (from the CLI only): never from a folder a bot can write, bots' homes or Household's own.
   const pluginInstalls = new PluginInstalls({
     stateDir: paths.stateDir, host: plugins, records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
@@ -2130,7 +2130,7 @@ export async function startDaemon(deps: DaemonDeps) {
         lastRead = written;
         seeConfig(written);
       }
-      const unused = [...configWarnings(channelRegistry.platforms(), agents, { ...written, pluginSections: written.pluginSections?.filter((id) => !plugins.knows(id)) }, { known: (name) => features.has(name), switchOf: (name) => plugins.switchOf(name) }), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
+      const unused = [...configWarnings(channelRegistry.platforms(), agents, { ...written, pluginSections: written.pluginSections?.filter((id) => !plugins.knows(id)) }, { known: (name) => features.has(name), switchOf: (name) => plugins.switchOf(name), platformOf: (name) => plugins.offOwner("platform", name) }), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
       for (const warning of unused) if (!keptUnused.has(warning)) events.warn(warning);
       keptUnused = new Set(unused);
       // Until it completes, this config is one a reload failed on: one that throws leaves it so.
@@ -2583,6 +2583,7 @@ export async function startDaemon(deps: DaemonDeps) {
         channelKinds: channelRegistry.liveKinds,
         checks: channelRegistry.liveChecks,
         kindRefusal: channelRegistry.refusal,
+        kindPlugin: channelRegistry.needs,
         messengers,
         platforms: channelRegistry.livePlatforms,
         apply: applyConfig,
@@ -3163,7 +3164,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       whatsapp: store.whatsapp,
       records: store,
       history,
-      openChannels: openChannels({ state: store, events, telegramApi, reservedPorts: () => reservedPorts, reservations, messengers: channelRegistry.messengers }),
+      openChannels: openChannels({ state: store, events, telegramApi, reservedPorts: () => reservedPorts, reservations, messengers: channelRegistry.messengers, needs: channelRegistry.needs }),
       channels: channelRegistry,
       reservations,
       writtenBots,

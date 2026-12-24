@@ -108,6 +108,13 @@ export interface PluginView {
   provides: string[];
 }
 
+/** An installed plugin that is not on now, as the owner is told a name of it needs it: its id, its label, whether it failed. */
+export interface OffPlugin {
+  id: string;
+  label: string;
+  failed?: true;
+}
+
 /** A plugin's owner route as the API dispatches it (`ownerRoutes`). */
 export interface OwnerRoute {
   method: string;
@@ -224,7 +231,7 @@ export interface PluginHostDeps {
  * What every plugin is given as `lib`, frozen: no plugin can change it under another. (`z` is zod's module namespace,
  * which no one can assign to; zod's own classes are not frozen, as zod changes them itself as it works.)
  */
-const pluginLib = (): PluginLib => Object.freeze({
+export const pluginLib = (): PluginLib => Object.freeze({
   z,
   userError: Object.freeze((message: string, status?: number) => Object.assign(new HouseholdError(message), status === undefined ? {} : { status })),
   QUEUED_UNAVAILABLE,
@@ -740,19 +747,33 @@ export class PluginHost {
    */
   switches(): RegisteredFeature[] {
     return this.sorted().flatMap((entry) => {
-      const own = entry.describeGen?.alive ? entry.manifest?.provides.switch : undefined;
-      return own ? [{ name: entry.id, label: own.label, description: own.description, default: own.default, plugin: entry.id }] : [];
+      if (!entry.describeGen?.alive) return [];
+      const own = entry.manifest?.provides.switch;
+      // The switches it keeps from before it was a plugin (legacy-granted, described): a bot's only, as before (D-71).
+      const kept = (entry.described?.features ?? []).map((feature) => ({ name: feature.name, label: feature.label, description: feature.description, default: feature.default, plugin: entry.id, botsOnly: true as const }));
+      return [...(own ? [{ name: entry.id, label: own.label, description: own.description, default: own.default, plugin: entry.id }] : []), ...kept];
     });
   }
 
   /**
-   * The installed plugin whose workspace switch `name` is (named by its id), when it is not on now: its label, and whether
-   * it failed. Undefined for any other name, and for a plugin on (its switch is the features registry's then).
+   * The installed plugin not on now (off, or failed) that a name of its kind is: a workspace switch (its own, named by
+   * its id, or one it keeps from before, `provides.features`), a channel kind or a platform it provides. Its label, and
+   * whether it failed. Undefined for any other name, and for a plugin on (its names are the registries' then).
    */
-  switchOf(name: string): { label: string; failed?: true } | undefined {
-    const entry = this.entries.get(name);
-    if (!entry?.manifest?.provides.switch || entry.clashed || entry.describeGen?.alive) return undefined;
-    return { label: entry.label, ...(entry.state === "failed" ? { failed: true as const } : {}) };
+  offOwner(what: "switch" | "kind" | "platform", name: string): OffPlugin | undefined {
+    for (const entry of this.sorted()) {
+      const provides = entry.manifest?.provides;
+      if (!provides || entry.clashed || entry.describeGen?.alive) continue;
+      const has = what === "switch" ? (entry.id === name && provides.switch !== undefined) || (provides.features ?? []).includes(name)
+        : what === "kind" ? (provides.channelKinds ?? []).includes(name) : (provides.platforms ?? []).includes(name);
+      if (has) return { id: entry.id, label: entry.label, ...(entry.state === "failed" ? { failed: true as const } : {}) };
+    }
+    return undefined;
+  }
+
+  /** The installed plugin whose workspace switch `name` is, when it is not on now (`offOwner`). */
+  switchOf(name: string): OffPlugin | undefined {
+    return this.offOwner("switch", name);
   }
 
   /** What the plugins on now describe (wrapped): for the config's parse and the registries (P3.1). */

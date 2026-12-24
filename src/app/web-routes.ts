@@ -138,6 +138,8 @@ export interface WebRoutesDeps {
   checks: ChannelChecks;
   /** Why a channel of a kind is refused now, when it is a plugin's that is off or failed (`ChannelRegistry.refusal`). */
   kindRefusal?: (kind: string) => string | undefined;
+  /** The plugin a kind no one knows now needs (installed, off or failed): what an unavailable channel of it is said with. */
+  kindPlugin?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
   /** Finds a workspace member's DM with a bot, for a channel to it. */
   messengers: Pick<MessengerSetup, "memberDm">;
   /** Their platforms (what an owner's id is). */
@@ -441,7 +443,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           pets: channel.pets.filter(name => { const pet = house.pets.find(pet => pet.name === name); return !pet || profileOf(pet).listedInChannel; }),
           default: defaultPet(channel) ?? null,
           forwardGeneral: channel.forwardGeneral === true,
-          problem: channel.unavailable ? unavailableWords(channel) : deps.channelProblem(house.name, channelKey(channel)) ?? null,
+          problem: channel.unavailable ? unavailableWords(channel, deps.kindPlugin) : deps.channelProblem(house.name, channelKey(channel)) ?? null,
           ...(channel.unavailable ? { unavailable: channel.unavailable.cause } : {}),
           ...(refused ? { issues: refused.issues.map((issue) => ({ field: issueField(issue) ?? null, message: fieldIssueMessage(issue) })) } : {}),
         }; }),
@@ -1091,10 +1093,14 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const household = await config.load();
       const house = findHouse(household, name!);
       if (!house) throw new NotFoundError(`unknown workspace '${name}'`); // before Telegram is asked
-      const endpoint = kind === "http-endpoint";
-      if (endpoint && !houseFeatures(house).httpChannels) throw new HouseholdError("HTTP channels are off in this workspace: turn on the beta under Settings → Features.");
-      // Owner trust for whoever holds the token is the owner's choice, said with the endpoint, never added unasked.
-      if (endpoint && callerOwns === undefined) throw new HouseholdError("Say whether whoever holds the endpoint's token speaks as an owner (owner: true) or as a guest (owner: false).");
+      const spec = deps.channelKinds.get(kind);
+      // A kind that needs a workspace switch (an HTTP endpoint: `httpChannels`) is added only where that is on.
+      const needs = spec?.feature === undefined ? undefined : featureRegistry.list().find((feature) => feature.name === spec.feature);
+      if (spec?.feature !== undefined && !featureRegistry.switches(house)[spec.feature]) throw new HouseholdError(`${spec.label} channels are off in this workspace: turn on ${needs?.label ?? shownName(spec.feature, "feature")} under Settings → Features.`);
+      // A kind whose caller may be an owner (an HTTP endpoint: whoever holds its token): that trust is the owner's
+      // choice, said with the channel, never added unasked.
+      const endpoint = spec?.callerOwner !== undefined;
+      if (endpoint && callerOwns === undefined) throw new HouseholdError("Say whether whoever holds the endpoint's token speaks as an owner (owner: true) or as a guest (owner: false); from the CLI, house endpoint add asks it with --owner or --guest.");
       if (!endpoint && callerOwns !== undefined) throw new HouseholdError("owner is only for an HTTP endpoint: add owners under Owners.");
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name!, ref });
       const destination = slackMember === undefined ? undefined : await deps.messengers.memberDm(kept.token!, slackMember);
@@ -1105,7 +1111,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // A guest endpoint never inherits an owner entry its path has (one an older Household left behind).
       const after = await config.addChannel(name!, channel, also, owner, callerOwns === false ? callerOwner(deps.channelKinds, { kind, chat }) : undefined).catch((error: unknown) => { throw fieldRefusal(deps.channelKinds.get(kind), name!, error); });
       if (kept.token) deps.onboarding?.release(kept.token); // a setup's wait on this bot would take the daemon's updates
-      return written(after, name!, `is in a ${kind} chat${endpoint ? (callerOwns ? `, its callers owner http ${chat.trim()}` : ", its callers guests") : ""}`, 201);
+      return written(after, name!, `is in a ${kind} chat${endpoint ? (owner ? `, its callers owner ${owner.platform} ${owner.id}` : ", its callers guests") : ""}`, 201);
     }],
     ["PATCH", at("/channels/([^/]+)"), async ({ request, params: [name, chat] }) => {
       const { chat: _, name: shown, note, pets, default: first, forwardGeneral, ...own } = await bodyOf(request, channelBody);

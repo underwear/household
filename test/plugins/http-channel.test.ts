@@ -1,7 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { HttpChannel, HttpListener, httpTokenCheck, type HttpEndpointOptions } from "../../src/channel-adapters/http";
-import { isHttpSlug } from "../../src/channel-adapters/http/kind";
-import { REFUSAL_FOLDING, RefusalFolding, sourceOf, type RefusalLine } from "../../src/channel-adapters/http/refusals";
+import { HttpChannel, HttpListener, type HttpEndpointOptions, type HttpLog } from "../../src/plugins/http-channel/channel.ts";
+import { httpTokenCheck as tokenCheckOf, isHttpSlug } from "../../src/plugins/http-channel/kind.ts";
+import { REFUSAL_FOLDING, RefusalFolding, sourceOf, type RefusalLine } from "../../src/plugins/http-channel/refusals.ts";
+import { pluginLib } from "../../src/app/plugin-host";
+import { testRuntime } from "./http-channel-kit";
+import type { PluginConnection } from "../../src/core/plugin";
 import { createHash } from "node:crypto";
 import { readLog } from "../../src/app/household-log";
 import { EventLog } from "../../src/infra/event-log";
@@ -10,7 +13,16 @@ import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { tempDir, waitFor } from "../helpers";
 
+/*
+ * The HTTP channel plugin's endpoints (p3-design.md §5), on a runtime as its ctx gives it (`testRuntime`: a server on a
+ * free port, timers, a log): requests, tokens, turns, the refusals' log. The plugin's life in the host (its ports close
+ * when it is off, the port rules) is http-channel-plugin.test.ts's.
+ */
+
 const TOKEN = "s3cret-token-of-the-endpoint";
+const httpTokenCheck = tokenCheckOf(pluginLib());
+/** A listener on a free port of this computer, its runtime the test's with `log`. */
+const listenerOn = (log: HttpLog, now?: () => number, idleSeconds?: number, refusalLog?: ReturnType<typeof options>) => new HttpListener("127.0.0.1", 0, testRuntime(log), now, idleSeconds, refusalLog);
 /** How the listener's options are given in a test: the defaults, with some changed. */
 const options = (changed: Partial<typeof REFUSAL_FOLDING & { flushMs: number; backlog: number; problems: number; sweepMs: number; drainMs: number }>) =>
   ({ flushMs: 20, backlog: 1000, problems: 100, sweepMs: 60_000, drainMs: 2000, ...REFUSAL_FOLDING, ...changed });
@@ -34,9 +46,9 @@ const logInto = (lines: string[]) => ({
 function setup(options: Partial<HttpEndpointOptions> = {}, listener?: HttpListener) {
   const lines: string[] = [];
   const log = logInto(lines);
-  const server = listener ?? new HttpListener("127.0.0.1", 0, log);
+  const server = listener ?? listenerOn(log);
   if (!listener) stops.push(() => server.close());
-  const channel = new HttpChannel(server, { slug: "homepod", authHeader: "Authorization", token: TOKEN, replyText: "Got it.", waitSeconds: 5, log, ...options });
+  const channel = new HttpChannel(server, { slug: "homepod", authHeader: "Authorization", token: TOKEN, replyText: "Got it.", waitSeconds: 5, ...options });
   channel.setMainPlace(place.id);
   const received: InboundMessage[] = [];
   channel.start(async (message) => void received.push(message));
@@ -268,7 +280,7 @@ test("a token is long enough and never shown; a path starts with a letter", asyn
 
 test("a request with the token outlasts the server's idle timeout while its bot works; one without it does not get to wait", async () => {
   const lines: string[] = [];
-  const listener = new HttpListener("127.0.0.1", 0, logInto(lines), Date.now, 1); // Bun checks idle connections every few seconds
+  const listener = listenerOn(logInto(lines), Date.now, 1); // Bun checks idle connections every few seconds
   stops.push(() => listener.close());
   const { ask, received, turn } = setup({ waitSeconds: 10 }, listener);
   const answer = ask();
@@ -283,7 +295,7 @@ test("a request with the token outlasts the server's idle timeout while its bot 
 test("a path that is no endpoint's is answered as a known one without its token: probing finds no names", async () => {
   let clock = 0;
   const lines: string[] = [];
-  const listener = new HttpListener("127.0.0.1", 0, logInto(lines), () => clock);
+  const listener = listenerOn(logInto(lines), () => clock);
   stops.push(() => listener.close());
   const { url } = setup({ waitSeconds: 0 }, listener);
   const base = url.replace(/\/homepod$/, "");
@@ -407,7 +419,7 @@ test("a slow log: one write at a time, a bounded backlog, and one line for the r
   };
   const log = { info: () => {}, error: (line: string) => void written.push(`(sync) ${line}`), infoAsync: slowly, errorAsync: slowly };
   // Each refusal in a window of its own: none folded, all for the backlog.
-  const listener = new HttpListener("127.0.0.1", 0, log, Date.now, 10, options({ flushMs: 1, backlog: 3, windowMs: 0, alarm: 1000, spread: 1000 }));
+  const listener = listenerOn(log, Date.now, 10, options({ flushMs: 1, backlog: 3, windowMs: 0, alarm: 1000, spread: 1000 }));
   stops.push(() => listener.close());
   const { url } = setup({ waitSeconds: 0 }, listener);
   for (let i = 0; i < 8; i++) expect((await fetch(`${url}-probe-${i}`, { method: "POST", body: "hi" })).status).toBe(401);
@@ -434,7 +446,7 @@ test("a slow log: one write at a time, a bounded backlog, and one line for the r
 
 test("a stranger probing the endpoint: its refusals are information, folded; one problem line once it keeps on", async () => {
   const events = join(tempDir(), "events.jsonl");
-  const listener = new HttpListener("127.0.0.1", 0, new EventLog(events, () => {}), () => 0);
+  const listener = listenerOn(new EventLog(events, () => {}), () => 0);
   stops.push(() => listener.close());
   const { url } = setup({ waitSeconds: 0 }, listener);
   const kinds: RequestInit[] = [{ headers: {} }, { headers: { authorization: "Bearer a-wrong-token-0123456789" } }];
@@ -460,7 +472,7 @@ test("a stranger probing the endpoint: its refusals are information, folded; one
 test("an address's window ends: its count is said, and the next refusal is said as it comes", async () => {
   let clock = 0;
   const lines: string[] = [];
-  const listener = new HttpListener("127.0.0.1", 0, logInto(lines), () => clock);
+  const listener = listenerOn(logInto(lines), () => clock);
   stops.push(() => listener.close());
   const { ask } = setup({ waitSeconds: 0 }, listener);
   for (let i = 0; i < 3; i++) expect((await ask({ text: "hi" }, {})).status).toBe(401);
@@ -622,7 +634,7 @@ test("a full backlog is a flood from however many addresses: a problem line, onc
     written.push(`(${level}) ${line}`);
   };
   const log = { info: () => {}, error: () => {}, infoAsync: slowly("info"), errorAsync: slowly("error") };
-  const listener = new HttpListener("127.0.0.1", 0, log, () => clock, 10, options({ flushMs: 1, backlog: 1, alarm: 1000 }));
+  const listener = listenerOn(log, () => clock, 10, options({ flushMs: 1, backlog: 1, alarm: 1000 }));
   stops.push(() => listener.close());
   const { url } = setup({ waitSeconds: 0 }, listener);
   const a = setup({ slug: "a", waitSeconds: 0 }, listener);
@@ -670,7 +682,7 @@ test("a stalled log: problem lines wait apart, bounded, and are written ahead of
   };
   const log = { info: () => {}, error: () => {}, infoAsync: slowly("info"), errorAsync: slowly("error") };
   // Every refusal its own window, and each a problem: more problems than wait, more information too.
-  const listener = new HttpListener("127.0.0.1", 0, log, Date.now, 10, options({ flushMs: 1, backlog: 2, problems: 2, windowMs: 0, alarm: 1, spread: 1000 }));
+  const listener = listenerOn(log, Date.now, 10, options({ flushMs: 1, backlog: 2, problems: 2, windowMs: 0, alarm: 1, spread: 1000 }));
   stops.push(() => listener.close());
   const { url } = setup({ waitSeconds: 0 }, listener);
   for (let i = 0; i < 8; i++) expect((await fetch(`${url}-probe-${i}`, { method: "POST", body: "hi" })).status).toBe(401);
@@ -689,7 +701,7 @@ test("a stalled log: problem lines wait apart, bounded, and are written ahead of
 test("closing waits for the log: the counts not said yet are written before the last endpoint's stop resolves; never past drainMs", async () => {
   const written: string[] = [];
   const slow = { info: () => {}, error: () => {}, infoAsync: async (line: string) => { await Bun.sleep(30); written.push(line); }, errorAsync: async (line: string) => void written.push(line) };
-  const listener = new HttpListener("127.0.0.1", 0, slow, Date.now, 10, options({ flushMs: 1 }));
+  const listener = listenerOn(slow, Date.now, 10, options({ flushMs: 1 }));
   const { ask, channel } = setup({ waitSeconds: 0 }, listener);
   for (let i = 0; i < 3; i++) expect((await ask({ text: "hi" }, {})).status).toBe(401);
   await channel.stop(); // the last endpoint: the listener closes, and its log is written first
@@ -699,7 +711,7 @@ test("closing waits for the log: the counts not said yet are written before the 
   ]);
   // A stuck log holds a shutdown up for drainMs at most.
   const stuck = { info: () => {}, error: () => {}, infoAsync: () => new Promise<void>(() => {}), errorAsync: () => new Promise<void>(() => {}) };
-  const stalled = new HttpListener("127.0.0.1", 0, stuck, Date.now, 10, options({ flushMs: 1, drainMs: 50 }));
+  const stalled = listenerOn(stuck, Date.now, 10, options({ flushMs: 1, drainMs: 50 }));
   const other = setup({ waitSeconds: 0 }, stalled);
   expect((await other.ask({ text: "hi" }, {})).status).toBe(401);
   const started = Date.now();
@@ -709,11 +721,11 @@ test("closing waits for the log: the counts not said yet are written before the 
 
 test("a request handled once the listener is closed is not counted: its counts are said already", async () => {
   const lines: string[] = [];
-  const listener = new HttpListener("127.0.0.1", 0, logInto(lines), Date.now, 10, options({ flushMs: 1 }));
+  const listener = listenerOn(logInto(lines), Date.now, 10, options({ flushMs: 1 }));
   const { url } = setup({ waitSeconds: 0 }, listener);
   await listener.close();
-  const take = (listener as unknown as { take(request: Request, server: { requestIP(): { address: string }; timeout(): void }): Promise<Response> }).take.bind(listener);
-  const response = await take(new Request(`${url}-late`, { method: "POST", body: "hi" }), { requestIP: () => ({ address: "192.0.2.1" }), timeout: () => {} });
+  const take = (listener as unknown as { take(request: Request, connection: PluginConnection): Promise<Response> }).take.bind(listener);
+  const response = await take(new Request(`${url}-late`, { method: "POST", body: "hi" }), { address: "192.0.2.1", keepOpen: () => {} });
   expect(response.status).toBe(401);
   await Bun.sleep(30);
   expect(lines).toEqual([]);
@@ -730,7 +742,7 @@ test("an unknown path is logged by its length and a digest, never as sent: it ma
 
 test("an idle listener's sweep says the counts once their window is over, with no request and no close", async () => {
   const lines: string[] = [];
-  const listener = new HttpListener("127.0.0.1", 0, logInto(lines), Date.now, 10, options({ flushMs: 1, windowMs: 100, sweepMs: 20 }));
+  const listener = listenerOn(logInto(lines), Date.now, 10, options({ flushMs: 1, windowMs: 100, sweepMs: 20 }));
   stops.push(() => listener.close());
   const { ask } = setup({ waitSeconds: 0 }, listener);
   for (let i = 0; i < 3; i++) expect((await ask({ text: "hi" }, {})).status).toBe(401);

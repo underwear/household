@@ -1,12 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import type { Server } from "bun";
-import { QUEUED_UNAVAILABLE, type Channel, type Choices, type InboundMessage, type MessageRef, type Place, type PostRef, type ReplyMode, type SenderRef } from "../../core/channel";
-import { HTTP_WAIT_MAX_S, isHttpSlug } from "./kind";
-import { HouseholdError } from "../../core/errors";
-import { REFUSAL_FOLDING, RefusalFolding, sourceOf, type RefusalLine } from "./refusals";
-
-export { httpMessenger } from "./messenger";
-export { endpointSettings, httpDescription, http, httpEndpoint, httpTokenCheck, isHttpSlug, isHttpToken, HTTP_TOKEN_MIN, HTTP_WAIT_MAX_S } from "./kind";
+import type { Cancel, Channel, Choices, InboundMessage, ListenOptions, MessageRef, Place, PluginConnection, PluginServer, PostRef, ReplyMode, SenderRef } from "../../plugin-api/index.ts";
+import { HTTP_WAIT_MAX_S, isHttpSlug } from "./kind.ts";
+import { REFUSAL_FOLDING, RefusalFolding, sourceOf, type RefusalLine } from "./refusals.ts";
 
 /** The most a request may carry: dictated text, not files. */
 const BODY_MAX = 16 * 1024;
@@ -21,13 +16,33 @@ const FAILURES = { max: 10, windowMs: 10 * 60_000, addresses: 1000 };
  */
 const REFUSALS = { flushMs: 20, backlog: 1000, problems: 100, sweepMs: 60_000, drainMs: 2000, ...REFUSAL_FOLDING };
 
-/** Where an endpoint's server writes what it refuses and what goes wrong (the event log). */
+/** Where an endpoint's server writes what it refuses and what goes wrong (the plugin's log: the event log). */
 export interface HttpLog {
   info(message: string): void;
   error(message: string): void;
   /** As `info` and `error`, written without holding up the serving loop (refusals). */
   infoAsync(message: string): Promise<void>;
   errorAsync(message: string): Promise<void>;
+}
+
+/**
+ * What the endpoints run on, as the plugin's `ctx` and `lib` give it: a server on an address and port
+ * (`ctx.net.listen`), timers (`ctx.timers`), a log, the owner's error and the outcome of a message kept queued. Each of
+ * the plugin's refuses once it is turned off: what waits on a timer then does without one (`later`).
+ */
+export interface HttpRuntime {
+  listen(bind: string, port: number, fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options: ListenOptions): PluginServer;
+  timers: { timeout(fn: () => void, ms: number): Cancel; interval(fn: () => void, ms: number): Cancel };
+  log: HttpLog;
+  /** An error whose words a bot or the owner reads as they are (`lib.userError`). */
+  userError(message: string): Error;
+  /** What a message handler answers for a message it keeps queued because its bot cannot run now (`lib.QUEUED_UNAVAILABLE`). */
+  queuedUnavailable: string;
+}
+
+/** A timer, or none once the plugin is off (its timers refuse then): whoever waits on it does without. */
+function later(timers: HttpRuntime["timers"], fn: () => void, ms: number): Cancel | undefined {
+  try { return timers.timeout(fn, ms); } catch { return undefined; }
 }
 
 /**
@@ -42,7 +57,6 @@ export interface HttpEndpointOptions {
   replyText: string;
   /** 0: the request is answered at once with `replyText`; more: up to that long for the bot's turn to end. */
   waitSeconds: number;
-  log: HttpLog;
   /**
    * How long a request answered without waiting for a turn (`waitSeconds` 0, or one behind a waiting request) waits
    * for its message to be taken, to say whether its bot can run now (2 s unless given).
@@ -116,7 +130,7 @@ export class HttpListener {
   private readonly decoy = digest(randomUUID());
   /** Every header the endpoints here take their tokens in, lower case, in a fixed order: each request reads them all. */
   private tokenHeaders: string[] = ["authorization"];
-  private readonly server: Server<undefined>;
+  private readonly server: PluginServer;
   /** Lines waiting to be logged, problems apart, how many of each found their backlog full, and the write under way. */
   private refusals: string[] = [];
   private problems: string[] = [];
@@ -124,24 +138,18 @@ export class HttpListener {
   private unloggedProblems = 0;
   /** When the backlog last left refusals out as a problem line: one such line per window, the rest information. */
   private backlogProblemAt?: number;
-  private flush?: ReturnType<typeof setTimeout>;
+  private flush?: Cancel;
   private writer?: Promise<void>;
   private readonly folding: RefusalFolding;
-  private readonly sweep: ReturnType<typeof setInterval>;
+  private readonly sweep: Cancel;
   /** The port it listens on, kept: lines said once the server has stopped still name it. */
   private readonly boundPort: number;
   closed = false;
 
   /** `idleSeconds`: how long a connection may sit silent before it is authorized (Bun's own default; tests shorten it). */
-  constructor(readonly bindAddress: string, port: number, private readonly log: HttpLog, private readonly now = Date.now, idleSeconds = 10, private readonly refusalLog = REFUSALS) {
-    this.server = Bun.serve({
-      hostname: bindAddress,
-      port,
-      maxRequestBodySize: BODY_MAX,
-      idleTimeout: idleSeconds,
-      fetch: (request, server) => this.take(request, server),
-    });
-    this.boundPort = this.server.port!;
+  constructor(readonly bindAddress: string, port: number, readonly runtime: HttpRuntime, private readonly now = Date.now, idleSeconds = 10, private readonly refusalLog = REFUSALS) {
+    this.server = runtime.listen(bindAddress, port, (request, connection) => this.take(request, connection), { maxBodyBytes: BODY_MAX, idleSeconds });
+    this.boundPort = this.server.port;
     const at = `HTTP endpoints on port ${this.boundPort}`;
     const within = `within ${Math.round(refusalLog.windowMs / 60_000)} min`;
     this.folding = new RefusalFolding((line) => this.refused(line), {
@@ -149,8 +157,11 @@ export class HttpListener {
       spread: (count) => `${at}: ${count} requests were refused ${within}, from however many addresses: someone may be probing for endpoints or guessing a token`,
       others: (count, sources, span) => `${at}: ${count} more requests from ${sources} other addresses (too many to count one by one) were refused ${span}`,
     }, now, refusalLog);
-    this.sweep = setInterval(() => this.folding.expire(), refusalLog.sweepMs);
-    this.sweep.unref?.();
+    this.sweep = runtime.timers.interval(() => this.folding.expire(), refusalLog.sweepMs);
+  }
+
+  private get log(): HttpLog {
+    return this.runtime.log;
   }
 
   get port(): number {
@@ -189,23 +200,23 @@ export class HttpListener {
     if (!this.closed) {
       this.closed = true;
       void this.server.stop();
-      clearInterval(this.sweep);
+      this.sweep();
       this.folding.stop();
       this.logRefusals();
     }
     const writer = this.writer;
     if (!writer) return Promise.resolve();
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancel: Cancel | undefined;
     const late = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, this.refusalLog.drainMs);
-      timer.unref?.();
+      cancel = later(this.runtime.timers, resolve, this.refusalLog.drainMs);
+      if (!cancel) resolve(); // the plugin is off: nothing to wait for that could still be written
     });
-    return Promise.race([writer, late]).finally(() => clearTimeout(timer));
+    return Promise.race([writer, late]).finally(() => cancel?.());
   }
 
-  private async take(request: Request, server: Server<undefined>): Promise<Response> {
+  private async take(request: Request, connection: PluginConnection): Promise<Response> {
     // Counted by its source: an IPv6 address by its /64.
-    const source = sourceOf(server.requestIP(request)?.address ?? "unknown");
+    const source = sourceOf(connection.address);
     const slug = new URL(request.url).pathname.replace(/^\/+|\/+$/g, "");
     const channel = isHttpSlug(slug) ? this.routes.get(slug) : undefined;
     // A path that is no endpoint's is answered as a known one without its token, after the same work: probing
@@ -224,7 +235,7 @@ export class HttpListener {
     if (request.method !== "POST") return status(405, "Use POST", { allow: "POST" });
     // Bun closes a connection silent for its idle timeout, a request waiting for its bot too: one with the token
     // may wait as long as an endpoint ever does.
-    server.timeout(request, HTTP_WAIT_MAX_S + 10);
+    connection.keepOpen(HTTP_WAIT_MAX_S + 10);
     return channel.take(request);
   }
 
@@ -267,7 +278,7 @@ export class HttpListener {
     if (queue.length < bound) queue.push(line.text);
     else if (line.level === "error") this.unloggedProblems++;
     else this.unlogged++;
-    if (!this.writer) this.flush ??= setTimeout(() => this.logRefusals(), this.refusalLog.flushMs);
+    if (!this.writer) this.flush ??= later(this.runtime.timers, () => this.logRefusals(), this.refusalLog.flushMs);
   }
 
   /**
@@ -275,15 +286,15 @@ export class HttpListener {
    * problems first, then the line for those a full backlog left out (`backlogLine`), then information.
    */
   private logRefusals(): void {
-    clearTimeout(this.flush);
+    this.flush?.();
     this.flush = undefined;
     if (this.writer) return;
     this.writer = (async () => {
       for (;;) {
         const next = this.nextLine();
         if (!next) break;
-        // A log that cannot be written is no request's business.
-        await (next.level === "error" ? this.log.errorAsync(next.text) : this.log.infoAsync(next.text)).catch(() => {});
+        // A log that cannot be written (the plugin off) is no request's business.
+        await Promise.resolve().then(() => (next.level === "error" ? this.log.errorAsync(next.text) : this.log.infoAsync(next.text))).catch(() => {});
       }
       this.writer = undefined;
     })();
@@ -361,6 +372,11 @@ export class HttpChannel implements Channel {
     listener.route(options.slug, this);
   }
 
+  /** The plugin is turned off: a request still waiting is answered at once, with what it has (its listener closes). */
+  answerNow(): void {
+    this.waiter?.finish();
+  }
+
   /** Where requests go: the endpoint's bot's own place (undefined: it has none, and requests reach nobody). */
   setMainPlace(id: string | undefined): void {
     this.mainPlace = id;
@@ -409,8 +425,9 @@ export class HttpChannel implements Channel {
       external: {},
       text,
     };
+    const { runtime } = this.listener;
     const deliver = () => handler(message).catch((error) => {
-      this.options.log.error(`HTTP endpoint /${this.options.slug}: a request was not passed on (${(error as Error).message})`);
+      try { runtime.log.error(`HTTP endpoint /${this.options.slug}: a request was not passed on (${(error as Error).message})`); } catch { /* the plugin is off */ }
       throw error;
     });
     // No bot on the endpoint: it goes to nobody (and is logged so), and the caller is told nothing was delivered.
@@ -423,24 +440,27 @@ export class HttpChannel implements Channel {
     if (this.waitSeconds === 0 || this.waiter) {
       const delivering = deliver();
       delivering.catch(() => {});
-      return (await this.admitted(delivering)) === QUEUED_UNAVAILABLE ? this.queuedUnavailable(json) : this.respond([], json);
+      return (await this.admitted(delivering)) === runtime.queuedUnavailable ? this.queuedUnavailable(json) : this.respond([], json);
     }
     const { promise, resolve } = Promise.withResolvers<string[]>();
+    let cancel: Cancel | undefined;
     const waiter: Waiter = {
       ref: message.ref,
       texts: [],
       finish: () => {
         if (this.waiter === waiter) this.waiter = undefined;
-        clearTimeout(timer);
+        cancel?.();
         resolve(waiter.texts);
       },
     };
-    const timer = setTimeout(waiter.finish, this.waitSeconds * 1000);
     this.waiter = waiter;
+    cancel = later(runtime.timers, waiter.finish, this.waitSeconds * 1000);
+    // The plugin turned off meanwhile: no turn is waited for, the request is answered with the reply text.
+    if (!cancel) waiter.finish();
     // A caller that hangs up is waited for no more: what the bot says next reaches nobody.
     request.signal.addEventListener("abort", waiter.finish, { once: true });
     void deliver().then((outcome) => {
-      if (outcome !== QUEUED_UNAVAILABLE) return;
+      if (outcome !== runtime.queuedUnavailable) return;
       waiter.unavailable = true;
       waiter.finish();
     }, waiter.finish);
@@ -450,12 +470,15 @@ export class HttpChannel implements Channel {
 
   /** What the handler made of a message, waited for at most `admissionMs`: undefined if it failed or takes longer. */
   private async admitted(delivering: Promise<string | void>): Promise<string | void> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), this.options.admissionMs ?? 2000); });
+    let cancel: Cancel | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      cancel = later(this.listener.runtime.timers, () => resolve(undefined), this.options.admissionMs ?? 2000);
+      if (!cancel) resolve(undefined); // the plugin is off: not waited for
+    });
     try {
       return await Promise.race([delivering.catch(() => undefined), late]);
     } finally {
-      clearTimeout(timer);
+      cancel?.();
     }
   }
 
@@ -489,9 +512,9 @@ export class HttpChannel implements Channel {
 
   async post(_place: Place, text: string, choices?: Choices, _format?: ReplyMode, answers?: readonly MessageRef[]): Promise<PostRef[]> {
     // Buttons nobody can press would wait for a press forever: the bot learns, and asks in words.
-    if (choices?.length) throw new HouseholdError("an HTTP endpoint shows no buttons: ask in words, or send them in another channel");
+    if (choices?.length) throw this.listener.runtime.userError("an HTTP endpoint shows no buttons: ask in words, or send them in another channel");
     const waiter = this.answering(answers ?? []);
-    if (!waiter) throw new HouseholdError("no request waits on this HTTP endpoint for this turn: this reply reached nobody (send it in another channel if it matters)");
+    if (!waiter) throw this.listener.runtime.userError("no request waits on this HTTP endpoint for this turn: this reply reached nobody (send it in another channel if it matters)");
     waiter.texts.push(text);
     return [this.ref()];
   }
@@ -508,7 +531,7 @@ export class HttpChannel implements Channel {
    * cannot be shown, so it fails.
    */
   async notice(_place: Place, text: string, choices?: Choices, format?: "plain" | "html", about?: readonly MessageRef[]): Promise<PostRef[]> {
-    if (choices?.length) throw new HouseholdError("an HTTP endpoint shows no choices");
+    if (choices?.length) throw this.listener.runtime.userError("an HTTP endpoint shows no choices");
     const waiter = this.waiter;
     if (waiter && about?.includes(waiter.ref)) waiter.texts.push(format === "html" ? plainText(text) : text);
     return [this.ref()];

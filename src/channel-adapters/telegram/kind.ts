@@ -43,6 +43,7 @@ const groupChat = (pattern: RegExp, message: string) => z.union([z.string(), z.n
 /** `telegram-private`: a private chat of the owner with the house's bot, in Threaded Mode. */
 export const telegramPrivate: ChannelKindSpec = {
   kind: "telegram-private",
+  beta: true,
   replyFormat: {
     name: "telegram-html",
     instructions: 'reply text uses Telegram HTML by default, not Markdown. Use <b>bold</b>, <i>italic</i>, <code>inline code</code>, <pre>multiline code or keys</pre>, <a href="https://example.com">link</a>, <blockquote>quote</blockquote>. Escape literal & as &amp;, < as &lt;, > as &gt;, including inside code/pre. Use newlines, not <br>; no Markdown fences, headings, tables or paragraph tags. Buttons and send_file captions are plain text.',

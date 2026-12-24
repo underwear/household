@@ -133,4 +133,8 @@ test("house channel add for a plugin's kind: its secret fields never on the comm
   await expect(addPluginChannel(paths, "work", { kind: "other-room", chat: "lobby", setting: ["token=room-9"] }, deps)).rejects.toThrow("channel kind other-room is not one Household knows now: if a plugin brings it, turn the plugin on first");
   expect(calls.slice(before).filter((call) => call.method === "POST")).toEqual([]);
   expect(asked).toEqual([["token"]]);
+  // A kind whose callers may be owners (an HTTP endpoint): its own commands ask whom they speak as; nothing asked here.
+  const endpoint = { ...deps, api: async <T>(method: "GET" | "POST"): Promise<T> => (method === "GET" ? { channelKinds: [{ kind: "http-endpoint", label: "HTTP endpoint", callerOwner: "chat", chat: { key: "chat", label: "Path" }, fields: [{ key: "token", label: "Token", secret: true }] }] } : {}) as T };
+  await expect(addPluginChannel(paths, "work", { kind: "http-endpoint", chat: "homepod" }, endpoint)).rejects.toThrow("a channel of kind http-endpoint (HTTP endpoint) has its own commands, which ask whom its callers speak as: house endpoint add");
+  expect(asked).toEqual([["token"]]);
 });

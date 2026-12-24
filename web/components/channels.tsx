@@ -1,7 +1,6 @@
 import { SlackSetup, slackUrl } from "./slack-setup";
 import { ChannelIssues, chatIssue, issueText } from "./channel-issues";
 import { Fragment, useState } from "react";
-import { houseFeatures } from "../../src/core/house-features";
 import { credentialWords } from "../../src/core/credentials";
 import { api, type ChannelFields, type ChannelKindView, type ChannelView, type WorkspaceView, type PlatformView } from "../api";
 import { ChatPicker, chatFieldAfter, type ChatField } from "./chat-picker";
@@ -32,16 +31,20 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
   /** The channel being edited, or "new". */
   const [editing, setEditing] = useState<ChannelView | "new">();
   const petsByName = new Map(house.pets.map((pet) => [pet.name, pet]));
-  const remove = (channel: ChannelView) =>
+  const remove = (channel: ChannelView) => {
+    // An endpoint's callers' owner (whoever holds its token) goes with it.
+    const caller = callerOwnerOf(kinds, channel);
+    const owned = caller && house.owners.some((owner) => owner.platform === caller.platform && owner.id === caller.id);
     ask({
       title: `Remove ${channelLabel(channel)}?`,
-      body: channel.kind === "http-endpoint"
-        ? `The endpoint stops answering${house.owners.some((owner) => owner.platform === "http" && owner.id === channel.chat) ? `, and its callers' owner http ${channel.chat} goes with it` : ""}.`
+      body: caller
+        ? `The endpoint stops answering${owned ? `, and its callers' owner ${caller.platform} ${caller.id} goes with it` : ""}.`
         : `${house.name} leaves this chat.`,
       confirmLabel: "Remove",
       danger: true,
       onConfirm: () => save(api.removeChannel(house.name, channel.id), `Channel ${channel.name} removed`),
     });
+  };
   // Owners on the platforms some kind of channel offered is on, or some owner already is.
   const used = platforms.filter((platform) => offeredKinds(house, kinds).some((kind) => kind.platform === platform.platform) || house.owners.some((owner) => owner.platform === platform.platform));
   return (
@@ -81,6 +84,7 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
                     {/* One whose kind refuses its settings shows none of them, only that they need fixing (and why, below). */}
                     {channel.unavailable === "fields"
                       ? "Settings need fixing"
+                      // plugin-ids: the HTTP endpoint's own summary, kept in web/ until plugins bring their views (p3-design.md §1)
                       : channel.kind === "http-endpoint"
                       ? endpointSummary(channel)
                       : [...Object.entries(channel.fields).map(([key, value]) => (key in channel.shown ? (channel.shown[key] ?? "") : value)).filter(Boolean), ...(channel.kind === "slack-private" ? [] : [`chat ${channel.chat}`]), ...(channel.forwardGeneral ? ["General → default bot"] : [])].join(" · ")}
@@ -139,19 +143,30 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
   );
 }
 
-/** The kinds a new channel may be: an HTTP endpoint only while its beta is on in the workspace; never a built-in one (every workspace has it). */
-const offeredKinds = (house: WorkspaceView, kinds: ChannelKindView[]) => kinds.filter((kind) => !kind.builtin && (kind.kind !== "http-endpoint" || houseFeatures(house).httpChannels));
+/**
+ * The kinds a new channel may be: one that needs a workspace switch (an HTTP endpoint: its beta) only while that is on
+ * in the workspace; never a built-in one (every workspace has it).
+ */
+const offeredKinds = (house: WorkspaceView, kinds: ChannelKindView[]) => kinds.filter((kind) => !kind.builtin && (kind.feature === undefined || house.features?.[kind.feature] === true));
 
-/** Kinds in beta: tagged so where they are chosen and set up. */
-const BETA = new Set(["telegram-private", "http-endpoint"]);
+/** Kinds in beta (`ChannelKindSpec.beta`) are tagged so where they are chosen and set up. */
 const betaTag = <span className="tag busy">Beta</span>;
+
+/**
+ * The owner a channel's caller is, by its kind (`ChannelKindSpec.callerOwner`: an HTTP endpoint's, named by its path),
+ * as core's `callerOwner` has it; none for a chat, whose people are owners of their own.
+ */
+function callerOwnerOf(kinds: readonly ChannelKindView[], channel: { kind: string; chat: string }): { platform: string; id: string } | undefined {
+  const spec = kinds.find((each) => each.kind === channel.kind);
+  return spec?.callerOwner === "chat" ? { platform: spec.platform, id: channel.chat.trim() } : undefined;
+}
 
 /** An HTTP endpoint at a glance: where requests go, the header they carry the token in, and how long it waits. */
 function endpointSummary(channel: ChannelView): string {
   const { bindAddress, port, authHeader, waitSeconds } = channel.fields;
   const host = bindAddress?.includes(":") ? `[${bindAddress}]` : bindAddress;
   const waits = waitSeconds === "0" ? "answers at once" : `waits ${waitSeconds} s`;
-  return [`POST http://${host}:${port}/${channel.chat}`, authHeader, channel.shown.token ?? "", waits].filter(Boolean).join(" · ");
+  return [`POST http://${host}:${port}/${channel.chat}`, authHeader, channel.secrets.token ? "token set" : "", waits].filter(Boolean).join(" · ");
 }
 
 
@@ -273,7 +288,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
               label="Kind"
               value={choice}
               onChange={setChoice}
-              options={offeredKinds(house, kinds).map((each) => ({ value: each.kind, label: BETA.has(each.kind) ? <span className="cluster gap-2">{each.label}{betaTag}</span> : each.label, description: each.description, icon: <PlatformIcon platforms={platforms} platform={each.platform} small /> }))}
+              options={offeredKinds(house, kinds).map((each) => ({ value: each.kind, label: each.beta ? <span className="cluster gap-2">{each.label}{betaTag}</span> : each.label, description: each.description, icon: <PlatformIcon platforms={platforms} platform={each.platform} small /> }))}
             />
           ),
         }}
@@ -289,7 +304,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
         step: "fields",
         confirmLabel: channel ? "Save" : "Add channel",
         // A new endpoint is added once its callers' trust is chosen.
-        confirmDisabled: !channel && spec.kind === "http-endpoint" && callerOwns === undefined,
+        confirmDisabled: !channel && spec.callerOwner !== undefined && callerOwns === undefined,
         ...(channel ? {} : { back: () => setKind(undefined) }),
         onConfirm: () =>
           save(spec.kind, {
@@ -302,7 +317,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
             // Only with two bots or more: one is the default anyway.
             default: chosen.length > 1 && pets.includes(first) ? first : null,
             ...forwardingSent(spec, channel, forwardGeneral),
-            ...(!channel && spec.kind === "http-endpoint" && callerOwns !== undefined ? { owner: callerOwns } : {}),
+            ...(!channel && spec.callerOwner !== undefined && callerOwns !== undefined ? { owner: callerOwns } : {}),
           }),
         children: (
           <>
@@ -310,8 +325,8 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
               <p className="hint">You can add an owner later under Owners. Until then, everyone on this platform is a guest.</p>
             )}
             {spec.kind === "telegram-private" && <p className="hint">{betaTag}{" "}Threaded Mode is in beta. Topic behavior may vary between Telegram clients.</p>}
-            {spec.kind === "http-endpoint" && <p className="hint">{betaTag}{" "}Keep the endpoint on your network, or behind HTTPS at your router.</p>}
-            {spec.kind === "http-endpoint" && !channel && <EndpointCaller owner={callerOwns} onChange={setCallerOwns} path={chat.trim()} />}
+            {spec.kind === "http-endpoint" /* plugin-ids: the endpoint's own advice, in web/ until plugins bring views */ && <p className="hint">{betaTag}{" "}Keep the endpoint on your network, or behind HTTPS at your router.</p>}
+            {spec.callerOwner !== undefined && !channel && <EndpointCaller owner={callerOwns} onChange={setCallerOwns} path={chat.trim()} />}
             <ChannelIssues channel={channel} shown={[spec.chat.key, ...spec.fields.map((field) => field.key)]} />
             {spec.fields
               .filter((field) => field.wide)
@@ -332,8 +347,8 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
                       setOwn({ ...own, [field.key]: value });
                     }}
                   />
-                  {spec.kind === "http-endpoint" && field.key === "token" && (
-                    <EndpointTokenActions token={own[field.key] ?? ""} generate={() => void api.endpointToken().then(({ token }) => { setGenerated(token); setOwn({ ...own, token }); })} />
+                  {field.generated && (
+                    <EndpointTokenActions token={own[field.key] ?? ""} generate={() => void api.endpointToken().then(({ token }) => { setGenerated(token); setOwn({ ...own, [field.key]: token }); })} />
                   )}
                 </Fragment>
               ))}
@@ -363,7 +378,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
                 </FormGrid>
               );
             })()}
-            <TextField label="Name" value={name} onChange={setName} placeholder={spec.label} hint={spec.kind === "http-endpoint" ? "The bot sees it with every request: say what calls it (HomePod, a script)." : undefined} />
+            <TextField label="Name" value={name} onChange={setName} placeholder={spec.label} hint={spec.kind === "http-endpoint" /* plugin-ids: the endpoint's own hint, in web/ until plugins bring views */ ? "The bot sees it with every request: say what calls it (HomePod, a script)." : undefined} />
             <CheckList
               label="Bots"
               options={house.pets.filter(pet => !pet.sideworker).map((pet) => ({
