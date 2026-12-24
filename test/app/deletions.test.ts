@@ -724,8 +724,8 @@ test("what each removal says, resource by resource: never both gone unless both 
     "work/c: its VM was gone already, its Docker disk kept",
     "work/d: its VM was not deleted (its VM was replaced since it was asked); nothing of it was removed",
     "work/e: its VM is not deleted yet (runtime busy); each reload tries again (`house kept` shows how it goes)",
-    "work/f: its VM was deleted, its Docker disk deleted; its home folder and memory are archived in /state/homes/archived/work/f-20261219T084218Z, and its memory, scheduled tasks and queued messages cleared",
-    "work/g: its VM was gone already, its Docker disk kept; its home folder deleted, and its memory, scheduled tasks and queued messages cleared",
+    "work/f: its VM was deleted, its Docker disk deleted; its home folder is archived in /state/homes/archived/work/f-20261219T084218Z with what the plugins on export of it, and its scheduled tasks, queued messages and the data of the plugins on cleared",
+    "work/g: its VM was gone already, its Docker disk kept; its home folder deleted, and its scheduled tasks, queued messages and the data of the plugins on cleared",
     "work/h: its VM was deleted, its Docker disk deleted; its files not yet (its home is still mounted by the VMs of its sideworkers sw-a): each reload tries again (`house kept` shows how it goes)",
     // Its VM not gone yet: nothing of its files was touched, and the line says so first.
     "work/i: its VM is not deleted yet (runtime busy); each reload tries again (`house kept` shows how it goes)",
@@ -733,7 +733,7 @@ test("what each removal says, resource by resource: never both gone unless both 
   expect(removalLines("bot 'a' removed", "work", { outcomes: [{ pet: "a", vm: "deleted", disk: "kept" }] })).toEqual(["bot 'a' removed", "work/a: its VM was deleted, its Docker disk kept"]);
   expect(removalLines("bot 'a' removed", "work", { queued: true })).toEqual(["waiting for the reload under way: the removal runs right after it (`house kept` and `house logs` say how it went)"]);
   // The plugins that are off and keep bots' data: named, what they keep finished when each is next on (§6.5).
-  expect(removalLines("bot 'a' removed", "work", { outcomes: [{ pet: "a", vm: "deleted", disk: "deleted", files: "deleted" }], later: ["Notes"] })).toEqual(["bot 'a' removed", "work/a: its VM was deleted, its Docker disk deleted; its home folder deleted, and its memory, scheduled tasks and queued messages cleared", "plugin Notes is off: what it keeps of the deleted bot is archived and cleared when it is next on (`house plugin pending <id>`)"]);
+  expect(removalLines("bot 'a' removed", "work", { outcomes: [{ pet: "a", vm: "deleted", disk: "deleted", files: "deleted" }], later: ["Notes"] })).toEqual(["bot 'a' removed", "work/a: its VM was deleted, its Docker disk deleted; its home folder deleted, and its scheduled tasks, queued messages and the data of the plugins on cleared", "plugin Notes is off: what it keeps of the deleted bot is archived and cleared when it is next on (`house plugin pending <id>`)"]);
 });
 
 test("the API says what became of the VM and of the disk: both deleted for a new VM's scoped disk", async () => {

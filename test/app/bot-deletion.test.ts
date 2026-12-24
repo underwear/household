@@ -636,7 +636,7 @@ test("`house bot remove` of a bot taken out by hand whose VM is gone still delet
     const [out, code] = await Promise.all([new Response(cli.stdout).text(), cli.exited]);
     expect(code).toBe(0);
     // Its disk went with its kept VM: said gone already, never deleted again.
-    expect(out).toContain(`${FIXTURE.house}/${FIXTURE.bot}: its VM was gone already, its Docker disk was gone already; its home folder and memory are archived in`);
+    expect(out).toContain(`${FIXTURE.house}/${FIXTURE.bot}: its VM was gone already, its Docker disk was gone already; its home folder is archived in`);
     expectArchive(f);
     expect(held(f)).toEqual(NOTHING);
     expect(intents(f)).toEqual([]);

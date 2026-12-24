@@ -183,8 +183,10 @@ export function outcomeLine(house: string, outcome: DeletionOutcome): string {
  * are not gone yet is the outcome's note, unless that is its disk's.
  */
 function filesText({ files, archive, disk, note }: DeletionOutcome): string {
-  if (files === "archived") return `; its home folder and memory are archived in ${archive ?? "Household's archive of homes"}, and its memory, scheduled tasks and queued messages cleared`;
-  if (files === "deleted") return "; its home folder deleted, and its memory, scheduled tasks and queued messages cleared";
+  // What a plugin keeps of it (its memory, when memory is on) is the plugins': those on export and clear it with this,
+  // one off later (the removal's `later` line says so).
+  if (files === "archived") return `; its home folder is archived in ${archive ?? "Household's archive of homes"} with what the plugins on export of it, and its scheduled tasks, queued messages and the data of the plugins on cleared`;
+  if (files === "deleted") return "; its home folder deleted, and its scheduled tasks, queued messages and the data of the plugins on cleared";
   if (files === "pending") return `; its files not yet${note && disk !== "kept" ? ` (${note})` : ""}: each reload tries again (\`house kept\` shows how it goes)`;
   return "";
 }

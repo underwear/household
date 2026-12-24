@@ -261,6 +261,10 @@ export function gateRows(source: Source): void {
         expect([removed.status, (removed.body as { later?: string[] }).later]).toEqual([200, ["Memory"]]);
         await waitFor(() => !deleting(g, pet), 10_000);
         expect(g.lines.some((line) => line.includes(`bot ${FIXTURE.house}/${pet}: its data in plugin Memory is archived and cleared when that plugin is next on`))).toBe(true);
+        // The deletion's own line claims nothing of memory's: it is the plugin's to clear, later.
+        const removedLine = g.lines.findLast((line) => line.includes(`removed household.${FIXTURE.house}.${pet} and its Docker disk, as asked`))!;
+        expect(removedLine).toContain("; its home archived in ");
+        expect(removedLine).not.toContain("memory");
         const row = g.read((store) => store.plugins.pendingOf("memory")).find((each) => each.pet === pet)!;
         expect(existsSync(join(archived, row.archive!, "home", "notes.md"))).toBe(true); // its home, archived
         return row;

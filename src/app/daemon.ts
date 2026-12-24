@@ -2002,7 +2002,10 @@ export async function startDaemon(deps: DaemonDeps) {
         events.error(`${what}: its VM was deleted; its Docker disk ${teardown.diskKept} is kept, as nothing proves whose it is any more`);
       } else deletions.done(intent.id);
       carriedOut.push(intent);
-      const filesText = !files ? " (its home volume stays)" : files.files === "archived" ? `; its home and memory archived in ${files.archive}, its memory, scheduled tasks and queue cleared` : "; its home deleted, its memory, scheduled tasks and queue cleared";
+      // What the plugins keep of it is theirs to say: those on export and clear it with this (memory's memory.md among
+      // them), one off says it waits for it (`pending`, logged then).
+      const cleared = "its scheduled tasks, queue and the data of the plugins on cleared";
+      const filesText = !files ? " (its home volume stays)" : files.files === "archived" ? `; its home archived in ${files.archive} with what the plugins on export of it, ${cleared}` : `; its home deleted, ${cleared}`;
       if (teardown.vm === "deleted" && teardown.disk === "deleted") events.info(`removed ${petContainer(intent.house, intent.pet)} and its Docker disk, as asked${filesText}`);
       else if (!teardown.diskKept) events.info(`${what}: its VM ${teardown.vm === "deleted" ? "was deleted" : "was gone already"}; its Docker disk ${teardown.disk === "deleted" ? "deleted" : teardown.disk === "absent" ? "was gone already" : "kept: not proven its"}${files ? filesText : ""}`);
       else if (files) events.info(`${what}${filesText}`);
