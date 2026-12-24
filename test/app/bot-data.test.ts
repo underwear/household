@@ -227,6 +227,29 @@ test("a plugin off as the deletion starts and on before its end archives the bot
   } finally { store.close(); }
 });
 
+test("a plugin on as the deletion archives and off by its end: its row names the archive, and as it comes back it archives, then clears", async () => {
+  const homes = tempDir();
+  const calls: string[] = [];
+  const rows: PendingRow[] = [];
+  const notes = keeper("notes", calls);
+  let hooks: BotDataHook[] = [notes];
+  const { deletions, deps, store } = deletionOf(homes, () => hooks, {
+    pending: (plugin, intent) => { rows.push({ id: rows.length + 1, plugin, house: intent.house, pet: intent.pet, ...(intent.archive ? { archive: intent.archive } : {}), createdAt: 1 }); },
+    forget: async () => { hooks = []; }, // turned off between the archive and the end
+  });
+  try {
+    const id = deletions.requestFiles("work", "sibling", "keep", "first");
+    const outcome = await purgeBotData(deps, id);
+    expect(calls).toEqual(["archive notes work/sibling"]);
+    expect(rows.map((row) => row.archive)).toEqual([deletions.all().find((each) => each.id === id)!.archive]);
+    // Back on: its rows drain first (the host does this before anything of it registers), into that archive.
+    await drainPending({ ...rowsOf(rows), homes: new HomeArchive(homes), inForce: () => false, log: () => {}, now: Date.now }, notes);
+    expect(calls).toEqual(["archive notes work/sibling", "archive notes work/sibling", "purge notes work/sibling"]);
+    expect(readFileSync(join((outcome as { archive: string }).archive, "notes.json"), "utf8")).toBe('{"of":"notes"}');
+    expect(rows).toEqual([]);
+  } finally { store.close(); }
+});
+
 describe("draining a plugin's pending rows", () => {
   const drainDeps = (homes: string, rows: PendingRow[], extra: Partial<DrainDeps> = {}) => {
     const lines: string[] = [];
