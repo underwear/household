@@ -72,6 +72,9 @@ export class Generation {
 }
 
 /** Why a local plugin whose code changed in this run is not loaded again: Bun keeps the first code by its path. */
+/** What `describe` gives that answers with a promise, by its path: a field check's `accept` and `identify`. */
+const ASYNC_CHECK = /\.checks\.[^.]+\.(?:accept|identify)$/;
+
 export const RESTART_WORDS = "its code changed since Household loaded it: restart Household to load the new code";
 
 /** A plugin's failure as the owner or a bot is told it: its label and a ref to the log, never a stack or a path. */
@@ -818,6 +821,9 @@ export class PluginHost {
    */
   private wrapDescribed(entry: Entry, gen: Generation, described: Described): Described {
     const wrapFn = (what: string, fn: (...args: unknown[]) => unknown, self: object) => (...args: unknown[]) => {
+      // A field check's accept and identify answer with a promise (`FieldCheck`): a refusal (the plugin off) or a throw
+      // is a rejected one then, never thrown where the caller waits for a promise.
+      if (ASYNC_CHECK.test(what)) return Promise.resolve().then(() => this.call(entry.id, gen, what, () => fn.apply(self, args))).catch((error: unknown) => { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; });
       try {
         const result = this.call(entry.id, gen, what, () => fn.apply(self, args));
         if (result && typeof (result as { then?: unknown }).then === "function") return (result as Promise<unknown>).catch((error) => { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; });

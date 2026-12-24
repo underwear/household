@@ -222,6 +222,10 @@ describe("describe (§3.2 step 8, describe callbacks)", () => {
     await host.reconcile({});
     expect(view(host, "chatty").state).toBe("disabled");
     expect(() => valid("1")).toThrow("plugin Chatty is turned off");
+    // A check that answers with a promise refuses with a rejected one, never a throw where a promise is waited for.
+    const accepted = described.messenger!.kinds[0]!.checks!.token!.accept("1");
+    expect(accepted).toBeInstanceOf(Promise);
+    await expect(accepted).rejects.toThrow("plugin Chatty is turned off");
     expect(described.messenger!.kinds[0]!.schema.safeParse({ chat: "1" }).error!.issues[0]!.message).toBe("plugin Chatty is turned off");
     expect(host.described()).toEqual([]);
   });

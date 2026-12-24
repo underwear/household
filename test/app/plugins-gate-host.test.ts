@@ -178,7 +178,7 @@ test("describe callbacks and sender trust (H1): a messenger whose channels call 
     const check = g.registry.checks().get("chat-room")!.get("token")!;
     const old = state.opened.findLast((channel) => channel.given !== undefined)!;
     expect((await g.api("POST", "/api/plugins/rooms/disable", {}))!.status).toBe(200);
-    await expect(Promise.resolve().then(() => check.accept("room-2"))).rejects.toThrow("plugin Fixture rooms is turned off");
+    await expect(check.accept("room-2")).rejects.toThrow("plugin Fixture rooms is turned off");
     const queuedBefore = snapshot(g).messages.length;
     await old.given!(text("through an old channel", { from: { ref: "chat.user.boss" as SenderRef, name: "Boss" } }));
     expect(snapshot(g).messages.length).toBe(queuedBefore);
@@ -212,7 +212,7 @@ test("disable without activate: a describe-only plugin turned off has its kinds 
     expect(await check.accept("round")).toMatchObject({ value: "round" });
     expect((await g.api("POST", "/api/plugins/shapes/disable", {}))!.status).toBe(200);
     expect(await square()).toMatch(/^unavailable: it needs plugin Fixture shapes, which is off/);
-    await expect(Promise.resolve().then(() => check.accept("round"))).rejects.toThrow("plugin Fixture shapes is turned off");
+    await expect(check.accept("round")).rejects.toThrow("plugin Fixture shapes is turned off");
     // Turned on while Household runs (its servers bound, so it may listen), its activate never finishes.
     await g.api("POST", "/api/plugins/stuck/enable", {});
     expect((await g.plugins()).stuck).toBe("failed: activate did not finish within 2 s");
