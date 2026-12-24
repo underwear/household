@@ -69,6 +69,15 @@ export function MemoryTree({ nodes, selected, collapsed, toggle, select, depth =
 }
 
 /**
+ * The Memory tab's frame: when the notes could not be listed (`listError`: memory off, or not working), that alone, in
+ * its words; never a list that looks empty beside it ("Not written yet", "No other notes yet") nor a "New note".
+ */
+export function MemoryPanel({ listError, children }: { listError: string; children: React.ReactNode }) {
+  if (listError) return <Section width="wide"><p className="memory-doc-error error">{listError}</p></Section>;
+  return <>{children}</>;
+}
+
+/**
  * A bot's memory: its notes by key (dot segments make the tree; `core`, pinned, is what the bot loads at the start
  * of each session), searched as you type; the open note on the right, to edit, read, or go back through its versions.
  */
@@ -84,6 +93,8 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
   const [entry, setEntry] = useState<MemoryEntry>();
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
+  /** Why the notes could not be listed (memory off, or not working): then that alone is shown, nothing of a list. */
+  const [listError, setListError] = useState("");
   const listSeq = useRef(0);
   const readSeq = useRef(0);
 
@@ -96,8 +107,9 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
       setEntries((old) => (after ? [...old, ...page.entries] : page.entries));
       setNext(page.next);
       setError("");
+      setListError("");
     } catch (e) {
-      if (seq === listSeq.current) setError((e as Error).message);
+      if (seq === listSeq.current) { setError((e as Error).message); setListError((e as Error).message); }
     } finally {
       if (seq === listSeq.current) setLoaded(true);
     }
@@ -143,6 +155,7 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
     });
   const group = entry && entry.key !== "core" ? entry.key.split(".").slice(0, -1).join(".") : "";
   return (
+    <MemoryPanel listError={listError}>
     <Section width="wide" hint="Private to this bot. core loads every session; other notes on demand.">
       <div className="memory">
         <nav className="memory-side" aria-label="Memory notes" inert={locked}>
@@ -207,6 +220,7 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
         />
       )}
     </Section>
+    </MemoryPanel>
   );
 }
 
