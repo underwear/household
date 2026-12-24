@@ -40,13 +40,16 @@
 //     where the code says that is what they are: the value of a property, variable, parameter or JSX attribute named
 //     for that sort of name (the name ends in kind(s), platform(s), feature(s), plugin(s) or pluginId(s), any case:
 //     `kind`, `channelKinds`, `PLATFORMS`, `HOUSE_FEATURES`), a comparison with or an assignment to one
-//     (`owner.platform === "http"`), a `case` of a switch on one, an index into one (`features["memory"]`), through
-//     arrays, `as`, `satisfies`, `?:`, `||`/`??` and literal types (`platform: "http" | "web"`). A channel kind counts
-//     where a kind is named, a platform where a platform is, a feature where a feature is; the id where any of them is
-//     (a feature plugin's switch is named by its id). So an inbox's `source.kind === "http"` is not the platform
+//     (`owner.platform === "http"`), a `case` of a switch on one, an index into one (`features["memory"]`), a list
+//     asked whether it holds one (`["http-endpoint"].includes(channel.kind)`, `.has`), through arrays, `new Set(…)`
+//     and `new Map(…)`, `as`, `satisfies`, `?:`, `||`/`??` and literal types (`platform: "http" | "web"`). A channel
+//     kind counts where a kind is named, a platform where a platform is, a feature where a feature is; the id where
+//     any of them is (a feature plugin's switch is named by its id). So an inbox's `source.kind === "http"` is not the platform
 //     "http", and a VM's memory backing ("memory" as `root`, `backing`) is not the plugin memory. A name elsewhere (a
 //     call's argument, a list in a variable named otherwise) is not counted: the price of keeping common words out of
-//     the debt.
+//     the debt. Patterns that hide a plugin's name from it, so don't write them: a one-letter parameter or variable
+//     (`(k) => k === "http-endpoint"`), an id under a generic key (`{ id: "memory" }`), and a constant declared
+//     under an unrelated name first and compared later (`const ENDPOINT = "http-endpoint"; … kind === ENDPOINT`).
 //   - A line that says why it names a plugin (a `plugin-ids: <reason>` comment on the line, or on a comment line just
 //     before) is not counted.
 //   - The frozen migration histories (FROZEN_HISTORIES) are not counted: what a past step wrote stays as it was.
@@ -489,6 +492,10 @@ function nameRead(node: AstNode | null | undefined): string | undefined {
 const keyOf = (node: AstNode) => (node.computed ? staticString(node.key) : node.key?.type === "Identifier" ? node.key.name : staticString(node.key));
 
 /** Nodes a name passes through on its way to what names it: arrays, casts, `?:` and `||`, literal and union types. */
+/** The collections whose constructor's argument a name passes through (`new Set(["http-endpoint"])`). */
+const COLLECTION_CLASSES = new Set(["Set", "Map"]);
+/** The methods that ask a list or collection whether it holds a value. */
+const MEMBERSHIP = new Set(["includes", "has"]);
 const TRANSPARENT = new Set(["ArrayExpression", "TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "ParenthesizedExpression", "LogicalExpression", "TSLiteralType", "TSUnionType", "TSTupleType", "TSTypeAnnotation"]);
 
 /**
@@ -499,7 +506,8 @@ function namedBy(path: readonly AstNode[]): string | undefined {
   let child = path.at(-1)!;
   for (let i = path.length - 2; i >= 0; i--) {
     const parent = path[i]!;
-    if (TRANSPARENT.has(parent.type) || (parent.type === "ConditionalExpression" && parent.test !== child)) {
+    const collection = (parent.type === "NewExpression" && parent.callee.type === "Identifier" && COLLECTION_CLASSES.has(parent.callee.name) && parent.arguments.includes(child));
+    if (TRANSPARENT.has(parent.type) || collection || (parent.type === "ConditionalExpression" && parent.test !== child)) {
       child = parent;
       continue;
     }
@@ -514,7 +522,13 @@ function namedBy(path: readonly AstNode[]): string | undefined {
       case "AssignmentExpression": return parent.right === child ? nameRead(parent.left) : undefined;
       case "BinaryExpression": return ["===", "!==", "==", "!="].includes(parent.operator) ? nameRead(parent.left === child ? parent.right : parent.left) : undefined;
       case "SwitchCase": return parent.test === child ? nameRead(path[i - 1]?.discriminant) : undefined;
-      case "MemberExpression": return parent.computed && parent.property === child ? nameRead(parent.object) : undefined;
+      case "MemberExpression": {
+        if (parent.computed && parent.property === child) return nameRead(parent.object);
+        // A list asked whether it holds one: `[…].includes(channel.kind)`, `new Set([…]).has(platform)`.
+        const call = path[i - 1];
+        const asks = parent.object === child && MEMBERSHIP.has(memberName(parent) ?? "") && call?.type === "CallExpression" && call.callee === parent;
+        return asks ? nameRead(call.arguments[0]) : undefined;
+      }
       case "JSXAttribute": return parent.value === child && parent.name?.type === "JSXIdentifier" ? parent.name.name : undefined;
       default: return undefined;
     }

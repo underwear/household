@@ -279,6 +279,11 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
       'export const pe = process["exit"];',
       "const { argv, process: gp } = globalThis;",
       "exports.x = 1;",
+      'export const outside = Function("return this")();',
+      'export const e = eval("globalThis");',
+      "export const F = Function;",
+      "export const cast = fetch as unknown;",
+      "export const sure = setTimeout!;",
       "export { f, B, me, fx, structuredClone, hash, rest, argv, gp };",
       "",
     ].join("\n"),
@@ -299,6 +304,11 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
       "export function inner(self: { fetch(): void }, Worker: string, fetch: () => void) { self.fetch(); fetch(); return Worker; }",
       "export function stop(process: { exit(code: number): void }, exports: Record<string, number>) { process.exit(0); return exports.x; }",
       "export const shown = { process: 1, exports: 2 };",
+      "export function start(x: Worker, channels: { w?: Worker; b: BroadcastChannel[] }): BroadcastChannel { return channels.b[0] ?? (x as unknown as BroadcastChannel); }",
+      "export interface Sockets { ws: WebSocket; open(url: string): EventSource; run: Function; timer: ReturnType<typeof setTimeout> }",
+      "export type Pool = Map<string, Worker> | Array<SharedWorker> | { [key: string]: XMLHttpRequest };",
+      "export class Holder implements Partial<Worker> { w: Worker | undefined; f?: typeof fetch; g = <T extends Worker>(t: T): T => t; }",
+      "export const cast = (o: unknown) => o as Worker satisfies Worker;",
       "export type { Fetch, Serve };",
       "export { hash, escapeHTML };",
       "",
@@ -391,7 +401,7 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
 
   test("plugin-ctx-only: any reference to them, copied, passed, through a global object; every member of Bun but its pure helpers; process and exports whole", () => {
     expect(at("src/plugins/demo/reached.ts", "house/plugin-ctx-only")).toEqual(
-      [1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41]
+      [1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46]
         .map((line) => `house/plugin-ctx-only ${line}`),
     );
     const detail = (line: number) => hits.find((h) => h.file === "src/plugins/demo/reached.ts" && h.rule === "house/plugin-ctx-only" && h.line === line)!.detail;
@@ -410,6 +420,10 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
     expect(detail(40)).toStartWith("globalThis.process in a plugin");
     expect(detail(41)).toStartWith("exports.x in a plugin");
     expect(detail(1)).toContain("nothing of process is");
+    expect(detail(42)).toStartWith("Function in a plugin");
+    expect(detail(43)).toStartWith("eval in a plugin");
+    expect(detail(45)).toStartWith("fetch in a plugin");
+    expect(detail(1)).toContain("Nor does a plugin build code at run time (eval, Function)");
   });
 
   test("plugin-ctx-only: Bun's pure helpers, a global object's other members, types, shadowing names and property names don't count", () => {

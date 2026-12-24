@@ -286,10 +286,12 @@ const noTsDirective = {
   },
 };
 
-/** Globals a plugin reaches the host with only through ctx (house/plugin-ctx-only): network, timers, workers. */
+/** Globals a plugin reaches the host with only through ctx (house/plugin-ctx-only): network, timers, workers, eval. */
 const PLUGIN_GLOBALS = new Set([
   "fetch", "setTimeout", "setInterval", "setImmediate",
   "WebSocket", "XMLHttpRequest", "EventSource", "Worker", "SharedWorker", "BroadcastChannel",
+  // Code built at run time, which no rule reads: `Function("return this")()` is the global object.
+  "Function", "eval",
 ]);
 /**
  * The members of `Bun` a plugin may read: pure helpers that reach nothing outside the plugin (hashing, escaping,
@@ -311,9 +313,24 @@ const GLOBAL_OBJECTS = new Set(["globalThis", "self", "window"]);
 const PLUGIN_HOST_OBJECTS = new Set(["process", "exports"]);
 const PLUGIN_WATCHED = new Set([...PLUGIN_GLOBALS, ...GLOBAL_OBJECTS, ...PLUGIN_HOST_OBJECTS, "Bun"]);
 
+/** TypeScript nodes whose child may be a value (`fetch as F`, `fetch!`, `<F>fetch`, an enum member's initializer). */
+const TS_VALUE_HOLDERS = new Set(["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "TSTypeAssertion", "TSInstantiationExpression", "TSEnumMember", "TSExportAssignment", "TSParameterProperty"]);
+
 /**
- * Every reference to a global, not shadowed by a binding of the file, whose name `names` has: its identifier. Type
- * positions (`typeof fetch` in a type) are not references to the value.
+ * `id` stands in a type (`x: Worker`, `{ w?: Worker }`, a return type, `typeof fetch` in a type, an interface or a
+ * type alias): the first TypeScript node above it, past those that hold values, is a type.
+ */
+function inType(id) {
+  for (let node = id.parent; node; node = node.parent) {
+    if (TS_VALUE_HOLDERS.has(node.type)) continue;
+    return node.type.startsWith("TS");
+  }
+  return false;
+}
+
+/**
+ * Every reference to a global, not shadowed by a binding of the file, whose name `names` has: its identifier. A type
+ * (`x: Worker`, `typeof fetch` in a type) is not a reference to the value.
  */
 function globalReferences(context, names) {
   const found = [];
@@ -321,7 +338,7 @@ function globalReferences(context, names) {
     for (const ref of scope.references) {
       const id = ref.identifier;
       if (!names.has(id.name) || (ref.resolved && ref.resolved.defs.length > 0)) continue;
-      if (id.parent?.type === "TSTypeQuery" || id.parent?.type === "TSQualifiedName") continue;
+      if (!ref.isValueReference || inType(id)) continue;
       found.push(id);
     }
   }
@@ -336,7 +353,7 @@ const pluginCtxOnly = {
   create(context) {
     const report = (node, name) => context.report({
       node,
-      message: `${name} in a plugin goes around what Household tracks for it: what it opens is not closed when the plugin is turned off, and its traffic and files are nobody's to account for. Use ctx: ctx.timers for timers, ctx.net.listen for a listening port. A plugin has no outbound network, files or processes of its own (there is no ctx.http: where traffic may go is the gateway's call). Of Bun, only its pure helpers (Bun.hash, Bun.CryptoHasher, Bun.escapeHTML, Bun.deepEquals, …) are a plugin's; nothing of process is: the daemon's process is not a plugin's to exit, signal or hook (AGENTS.md, Layers).`,
+      message: `${name} in a plugin goes around what Household tracks for it: what it opens is not closed when the plugin is turned off, and its traffic and files are nobody's to account for. Use ctx: ctx.timers for timers, ctx.net.listen for a listening port. A plugin has no outbound network, files or processes of its own (there is no ctx.http: where traffic may go is the gateway's call). Of Bun, only its pure helpers (Bun.hash, Bun.CryptoHasher, Bun.escapeHTML, Bun.deepEquals, …) are a plugin's; nothing of process is: the daemon's process is not a plugin's to exit, signal or hook. Nor does a plugin build code at run time (eval, Function): its code is what review and these rules read (AGENTS.md, Layers).`,
     });
     /**
      * What `name`, the global that `node` evaluates to, is used for; reports it when that reaches the host. A member

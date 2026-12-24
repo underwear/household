@@ -309,6 +309,9 @@ describe("plugins", () => {
         'export const pluginId = flag ? "http-channel" : undefined;',
         'export const kinds = ["http-endpoint" satisfies string];',
         'export const by = { plugin: "memory" };',
+        'export const ENDPOINT_KINDS = new Set(["http-endpoint"]);',
+        'export const isOwner = (o: { platform: string }) => ["http", "web"].includes(o.platform);',
+        'export const known = (feature: string) => new Set(["memory"]).has(feature);',
         "",
       ].join("\n"),
       "web/owner.tsx": 'export const o = <Owner platform="http" />;\n',
@@ -334,6 +337,9 @@ describe("plugins", () => {
       'src/core/places.ts:16  "http-channel": plugin http-channel\'s',
       'src/core/places.ts:17  "http-endpoint": plugin http-channel\'s',
       'src/core/places.ts:18  "memory": plugin memory\'s',
+      'src/core/places.ts:19  "http-endpoint": plugin http-channel\'s',
+      'src/core/places.ts:20  "http": plugin http-channel\'s',
+      'src/core/places.ts:21  "memory": plugin memory\'s',
       'web/owner.tsx:1  "http": plugin http-channel\'s',
     ]);
     expect(output).toContain("plugin-ids: Core code names no plugin");
@@ -354,6 +360,12 @@ describe("plugins", () => {
       "web/inboxes.tsx": 'export const kinds = [{ value: "http", label: "Custom HTTP" }];\nexport const hint = (kind: string) => kind === "http" ? "GET" : "";\n',
       "src/cli/commands.ts": 'export const isMemory = (verb: string) => verb === "memory";\nexport const budget = { cpus: 2, memory: "4G" };\n',
       "web/router.ts": 'export const BOT_TABS = ["overview", "memory"] as const;\n',
+      "src/core/backing.ts": [
+        'export const inMemory = (backing: string) => ["memory", "tmpfs"].includes(backing);',
+        'export const polled = (source: { kind: string }) => new Set(["http", "imap"]).has(source.kind);',
+        'export const SIZES = new Map([["memory", 1024]]);',
+        "",
+      ].join("\n"),
     })).toEqual([]);
   });
 
