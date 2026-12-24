@@ -148,9 +148,11 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         if (!body.success || step !== "finish") return json({ error: "confirm deleting their data without the archive, naming the ones you were shown: { withoutArchive: true, rows: [ids] }" }, 400);
         // A plugin that gives no way to clear a bot's data: its rows can only be forgotten, the data left in its tables,
         // and only while it is off (on, it would serve that data to a bot of the same name at once).
-        const unclearable = viewOf(id)?.pendingUnclearable === true;
-        if (unclearable && deps.host.isOn(id)) return json({ error: `plugin ${deps.host.label(id)} gives no way to clear a bot's data: turn it off first; finishing then forgets those deletions, and what it kept stays in its tables` }, 409);
-        const recorded = await (deps.queued ?? ((job) => job()))(async () => {
+        // Read on the reload queue, where the drains run: what the plugin is then decides.
+        let unclearable = false;
+        const recorded = await (deps.queued ?? ((job) => job()))(async (): Promise<number | "on"> => {
+          unclearable = viewOf(id)?.pendingUnclearable === true;
+          if (unclearable && deps.host.isOn(id)) return "on";
           const shown = new Set(body.data.rows);
           const chosen = deps.host.pending(id).filter((row) => shown.has(row.id) && (unclearable || !row.withoutArchive));
           if (chosen.length === 0) return 0;
@@ -162,6 +164,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
           deps.host.pendingDecided(id);
           return count;
         });
+        if (recorded === "on") return json({ error: `plugin ${deps.host.label(id)} gives no way to clear a bot's data: turn it off first; finishing then forgets those deletions, and what it kept stays in its tables` }, 409);
         if (recorded === 0) return json({ error: `none of those is waiting for plugin ${deps.host.label(id)} any more: \`house plugin pending ${id}\` shows what is` }, 409);
         deps.log(unclearable
           ? `plugin ${id}: the owner chose to forget ${recorded} pending deletion(s); what the plugin kept of those bots stays in its tables (${surface})`

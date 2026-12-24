@@ -487,8 +487,10 @@ export function checkPluginSql(sql: string, scope: SqlScope, schema: ReadonlySet
  * eponymous ones, `dbstat`, `json_each`, `bytecode`, are tables of that name).
  */
 export function schemaNames(db: Pick<Database, "query">): Set<string> {
-  return new Set(db.query<{ name: string }, []>("SELECT lower(name) AS name FROM sqlite_schema UNION SELECT lower(name) FROM sqlite_temp_schema UNION SELECT lower(name) FROM pragma_module_list").all().map((row) => row.name));
+  return new Set(db.query<{ name: string }, []>(SCHEMA_NAMES).all().map((row) => row.name));
 }
+
+const SCHEMA_NAMES = "SELECT lower(name) AS name FROM sqlite_schema UNION SELECT lower(name) FROM sqlite_temp_schema UNION SELECT lower(name) FROM pragma_module_list";
 
 /*
  * The second layer: what SQLite compiled of a statement (`bytecode(sql)`, the program `EXPLAIN` lists, its triggers'
@@ -609,7 +611,7 @@ function inspectSchemaChange(read: SqlReader, before: Map<string, SchemaRow>, sc
     if (!own) throw new PluginSqlRefused(`plugin ${scope.label}'s SQL: it changed ${shown(row.name)}, which is not its own: its tables are named ${scope.prefix}…`);
     // A virtual table or trigger it made or rewrote: its stored definition checked again (module, options, body), so
     // what it holds never rests on how the statement that made it was read.
-    if (now?.sql && (now.type === "trigger" || /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(now.sql))) checkPluginSql(now.sql, scope, new Set());
+    if (now?.sql && (now.type === "trigger" || /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(now.sql))) checkPluginSql(now.sql, scope, new Set(read<{ name: string }>(SCHEMA_NAMES).map((each) => each.name)));
     if (now?.type === "view") inspectCompiled(read, `SELECT * FROM ${now.db === 1 ? "temp" : "main"}."${now.name.replaceAll('"', '""')}"`, scope, false);
   }
 }

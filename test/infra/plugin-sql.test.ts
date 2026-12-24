@@ -394,6 +394,9 @@ describe("virtual table options (re-review N1, minor 1)", () => {
     const made = (sql: string) => db.transaction(() => judgedSchemaChange(read, notes, () => db.run(sql))).immediate();
     expect(() => made("CREATE VIRTUAL TABLE p_notes__f4 USING fts4(a, compress=fts3_tokenizer, uncompress=hex)")).toThrow("option calls a function from SQLite's own SQL");
     expect(() => made("CREATE VIRTUAL TABLE p_notes__t USING fts4(a, tokenize=porter)")).not.toThrow();
+    // The stored definition is checked against the names there are now: a CTE named like another plugin's table too.
+    db.run("CREATE TABLE p_other__x (a)");
+    expect(() => made("CREATE TRIGGER p_notes__w AFTER INSERT ON p_notes__items BEGIN SELECT (WITH p_other__x AS (SELECT 1) SELECT * FROM p_other__x); END")).toThrow(`its WITH clause names "p_other__x"`);
     expect(schemaNames(db).has("p_notes__f4")).toBe(false);
   });
 

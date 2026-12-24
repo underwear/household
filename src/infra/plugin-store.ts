@@ -22,6 +22,9 @@ export const PLUGIN_HOST_MIGRATIONS: readonly string[] = [
   // a deleted bot's data it keeps is left pending for it even when its copy is missing, changed or removed. NULL: added
   // before this was recorded.
   `ALTER TABLE plugins ADD COLUMN bot_data INTEGER;`,
+  // The plugin's code gave no way to clear these rows (no botData) the last time it tried: after a restart, a plugin that
+  // is off offers its owner the way out (forgetting them) at once.
+  `ALTER TABLE plugin_pending ADD COLUMN no_hook INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 export const pluginHostMigrations = (): OwnerMigrations => ({ owner: PLUGIN_HOST_OWNER, migrations: PLUGIN_HOST_MIGRATIONS });
@@ -69,6 +72,8 @@ export interface PluginRecords {
    * Resolves to how many rows it recorded the choice on (one decided before keeps its first choice).
    */
   finishWithoutArchive?(plugin: string, ids: readonly number[], by: string, at: number): number;
+  /** Whether `plugin`'s code gave a way to clear its rows the last time it drained them (`noHook` on each). */
+  markUnclearable?(plugin: string, unclearable: boolean): void;
   /** The rows of a workspace (its deleted bots' names, by plugin). */
   pendingIn?(house: string): { plugin: string; pet: string }[];
 }
@@ -89,13 +94,16 @@ export interface PendingRow extends PendingBotData {
   createdAt: number;
   /** The owner chose to finish it without its archive: who (the admin or the CLI) and when. */
   withoutArchive?: { by: string; at: number };
+  /** Its plugin gave no way to clear it (no botData) the last time it tried. */
+  noHook?: true;
 }
 
-interface PendingTableRow { id: number; plugin: string; house: string; pet: string; incarnation: string | null; archive: string | null; skip_archive: number; skip_decided_by: string | null; skip_decided_at: number | null; created_at: number }
+interface PendingTableRow { id: number; plugin: string; house: string; pet: string; incarnation: string | null; archive: string | null; skip_archive: number; skip_decided_by: string | null; skip_decided_at: number | null; created_at: number; no_hook?: number }
 
 const pendingOf = (row: PendingTableRow): PendingRow => ({
   id: row.id, plugin: row.plugin, house: row.house, pet: row.pet, ...(row.incarnation === null ? {} : { incarnation: row.incarnation }), ...(row.archive === null ? {} : { archive: row.archive }), createdAt: row.created_at,
   ...(row.skip_archive === 1 ? { withoutArchive: { by: row.skip_decided_by ?? "the owner", at: row.skip_decided_at ?? 0 } } : {}),
+  ...(row.no_hook === 1 ? { noHook: true as const } : {}),
 });
 
 interface Row { id: string; version: string; digest: string; grants: string; override: number; added_at: number; removed_at: number | null; bot_data?: number | null }
@@ -175,6 +183,11 @@ export class SqlitePluginRecords implements PluginRecords {
     const wanted = [...new Set(ids)].filter((id) => Number.isSafeInteger(id));
     if (wanted.length === 0) return 0;
     return this.db.run(`UPDATE plugin_pending SET skip_archive = 1, skip_decided_by = ?, skip_decided_at = ? WHERE plugin = ? AND kind = 'bot-data' AND skip_archive = 0 AND id IN (${wanted.map(() => "?").join(", ")})`, [by, at, plugin, ...wanted]).changes;
+  }
+
+  markUnclearable(plugin: string, unclearable: boolean): void {
+    this.ready();
+    this.db.run("UPDATE plugin_pending SET no_hook = ? WHERE plugin = ? AND kind = 'bot-data'", [unclearable ? 1 : 0, plugin]);
   }
 
   pendingIn(house: string): { plugin: string; pet: string }[] {

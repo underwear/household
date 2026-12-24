@@ -368,13 +368,13 @@ describe("plugins that keep bots' data but can't run now still get their pending
 
 describe("a plugin that no longer clears bots' data, with rows waiting (review M3, re-review N2)", () => {
   /** Such a plugin, failed on its rows, with the routes over it. */
-  async function noHook() {
+  async function noHook(before?: () => Promise<unknown>) {
     const made = setup([{ manifest: manifest("notes"), load: async () => ({ activate: () => ({ tools: { tools: () => [] } }) }) }]);
     const { host, records } = made;
     records.addPending({ plugin: "notes", house: "work", pet: "old", incarnation: "i1" });
     await start(host, { notes: { enabled: true } });
     const log: string[] = [];
-    const routes = pluginRoutes({ host, installs: { preview: async () => { throw new Error("no"); }, confirm: () => { throw new Error("no"); }, remove: () => {} }, config: { setPlugin: async () => {}, load: async () => ({ plugins: { notes: { enabled: true } } }) } as never, records, apply: async () => host.reconcile({ notes: { enabled: true } }), log: (line) => log.push(line) });
+    const routes = pluginRoutes({ host, installs: { preview: async () => { throw new Error("no"); }, confirm: () => { throw new Error("no"); }, remove: () => {} }, config: { setPlugin: async () => {}, load: async () => ({ plugins: { notes: { enabled: true } } }) } as never, records, queued: async (job) => { await before?.(); return job(); }, apply: async () => host.reconcile({ notes: { enabled: true } }), log: (line) => log.push(line) });
     const finish = async (rows: number[]) => {
       const response = (await routes(new Request("http://household/api/plugins/notes/pending/finish", { method: "POST", body: JSON.stringify({ withoutArchive: true, rows }) }), "cli"))!;
       return { status: response.status, body: await response.json() as PluginFinishView & { error?: string } };
@@ -415,6 +415,30 @@ describe("a plugin that no longer clears bots' data, with rows waiting (review M
     const refused = await finishing(rows.pendingOf("notes").map((each) => each.id));
     expect([refused.status, refused.body.error]).toEqual([409, "plugin Notes gives no way to clear a bot's data: turn it off first; finishing then forgets those deletions, and what it kept stays in its tables"]);
     expect(rows.pendingOf("notes")).toHaveLength(1);
+  });
+
+  test("after a restart, the plugin off: its rows still say it gave no way to clear them, so the way out is offered at once", async () => {
+    const { records } = await noHook();
+    expect(records.pendingOf("notes").map((row) => row.noHook)).toEqual([true]);
+    const restarted = setup([{ manifest: manifest("notes"), load: async () => ({ activate: () => ({ tools: { tools: () => [] } }) }) }], { records });
+    await start(restarted.host, {});
+    expect(view(restarted.host, "notes")).toMatchObject({ state: "disabled", pendingUnclearable: true });
+    expect(view(restarted.host, "notes").pendingFailing).toBeUndefined();
+  });
+
+  test("what the plugin is when the choice is recorded decides, read on the reload queue: turned off meanwhile, its rows are forgotten", async () => {
+    let made: Awaited<ReturnType<typeof noHook>> | undefined;
+    made = await noHook(async () => { await made!.host.reconcile({ notes: { enabled: false } }); });
+    const { host, records, finish } = made;
+    records.removePending(records.pendingOf("notes")[0]!.id);
+    host.retry("notes");
+    await host.reconcile({ notes: { enabled: true } });
+    records.addPending({ plugin: "notes", house: "work", pet: "later", incarnation: "i2" });
+    await host.reconcile({ notes: { enabled: true } });
+    expect(view(host, "notes")).toMatchObject({ state: "degraded", pendingUnclearable: true });
+    const done = await finish(records.pendingOf("notes").map((row) => row.id));
+    expect([done.status, done.body.forgotten]).toEqual([200, true]);
+    expect(records.pendingOf("notes")).toEqual([]);
   });
 
   test("CLI: the prompt says the deletions are forgotten and the data stays, where a new bot of the name may see it", async () => {

@@ -1394,6 +1394,11 @@ export class PluginHost {
     return [...ids].sort();
   }
 
+  /** Whether `id`'s rows say its code gave no way to clear them when it last tried (kept across restarts). */
+  private unclearableRows(id: string): boolean {
+    try { return (this.deps.records.pendingOf?.(id) ?? []).some((row) => row.noHook); } catch { return false; }
+  }
+
   /** The deleted bots' data `id` still keeps, oldest first (none when the records cannot be read). */
   pending(id: string): PendingView[] {
     let rows: PendingRow[] = [];
@@ -1576,6 +1581,8 @@ export class PluginHost {
       delete entry.drainNoHook;
     } catch (error) {
       if (hook) delete entry.drainNoHook; else entry.drainNoHook = true;
+      // Kept on its rows too: after a restart, the plugin off, its owner is offered the way out at once.
+      try { this.deps.records.markUnclearable?.(entry.id, !hook); } catch { /* the records cannot be written: known until the restart */ }
       throw error;
     }
   }
@@ -1697,7 +1704,7 @@ export class PluginHost {
         ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
         ...(pending.length ? { pending } : {}),
         ...(entry.drainFailed || entry.drainFailing ? { pendingFailing: true as const } : {}),
-        ...((entry.drainFailed || entry.drainFailing) && entry.drainNoHook ? { pendingUnclearable: true as const } : {}),
+        ...(((entry.drainFailed || entry.drainFailing) && entry.drainNoHook) || (!entry.activation?.gen.alive && this.unclearableRows(entry.id)) ? { pendingUnclearable: true as const } : {}),
       };
     });
   }
