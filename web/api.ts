@@ -183,6 +183,8 @@ export async function call<T>(method: string, path: string, body?: unknown, sign
 
 const housePath = (name: string) => `/api/houses/${encodeURIComponent(name)}`;
 const under = (house: string, what: string, id: string) => `${housePath(house)}/${what}/${encodeURIComponent(id)}`;
+/** A bot's memory in the API: the memory plugin's notes, under the bot's own path. */
+const memoryPath = (house: string, pet: string) => `${under(house, "pets", pet)}/plugins/memory/entries`;
 const chatPath = (house: string, pet: string) => `${under(house, "pets", pet)}/chat`;
 
 /**
@@ -225,14 +227,15 @@ export const api = {
   saveInstructions: (house: string, pet: string, content: string, revision: string) => call<InstructionFile>("PUT", `${under(house, "pets", pet)}/instructions`, {content, revision}),
   timezone: () => call<{timezone:string}>("GET", "/api/timezone"),
   setTimezone: (timezone:string) => call<{timezone:string}>("PUT", "/api/timezone",{timezone}),
+  // A bot's memory: the memory plugin's routes (its old paths answer too, for one release).
   memories: (house: string, pet: string, options: {query?:string;deleted?:boolean;after?:string} = {}) => {
     const q=new URLSearchParams(); if(options.query)q.set("query",options.query); if(options.deleted)q.set("deleted","true"); if(options.after)q.set("after",options.after);
-    return call<MemoryPage>("GET", `${under(house,"pets",pet)}/memory?${q}`);
+    return call<MemoryPage>("GET", `${memoryPath(house,pet)}?${q}`);
   },
-  memory: (house:string,pet:string,key:string)=>call<MemoryEntry>("GET",`${under(house,"pets",pet)}/memory/${encodeURIComponent(key)}`),
-  saveMemory: (house:string,pet:string,key:string,value:string,revision:number)=>call<MemoryEntry>("PUT",`${under(house,"pets",pet)}/memory`,{key,value,revision}),
-  deleteMemory: (house:string,pet:string,key:string,revision:number)=>call<MemoryEntry>("DELETE",`${under(house,"pets",pet)}/memory`,{key,revision}),
-  memoryHistory: (house:string,pet:string,key:string,before?:number)=>call<MemoryEntry[]>("GET",`${under(house,"pets",pet)}/memory/${encodeURIComponent(key)}/history${before===undefined?"":`?before=${before}`}`),
+  memory: (house:string,pet:string,key:string)=>call<MemoryEntry>("GET",`${memoryPath(house,pet)}/${encodeURIComponent(key)}`),
+  saveMemory: (house:string,pet:string,key:string,value:string,revision:number)=>call<MemoryEntry>("PUT",memoryPath(house,pet),{key,value,revision}),
+  deleteMemory: (house:string,pet:string,key:string,revision:number)=>call<MemoryEntry>("DELETE",memoryPath(house,pet),{key,revision}),
+  memoryHistory: (house:string,pet:string,key:string,before?:number)=>call<MemoryEntry[]>("GET",`${memoryPath(house,pet)}/${encodeURIComponent(key)}/history${before===undefined?"":`?before=${before}`}`),
   crons: (house: string, pet: string) => call<CronView>("GET", `${under(house, "pets", pet)}/crons`),
   createCron: (house: string, pet: string, fields: CronFields) => call<CronJob>("POST", `${under(house, "pets", pet)}/crons`, fields),
   updateCron: (house: string, pet: string, id: string, revision: number, fields: CronFields) => call<CronJob>("PUT", `${under(house, "pets", pet)}/crons/${encodeURIComponent(id)}`, {...fields, revision}),

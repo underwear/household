@@ -352,9 +352,12 @@ async function showTasks(paths: Paths, house: string, pet: string): Promise<void
   for (const run of view.runs.slice(0, 10)) say(`  ${timeIn(run.queued, view.timezone)}  ${runOutcome(run).label.padEnd(19)}  ${run.name}${run.error ? `  (${run.error})` : ""}`);
 }
 
+/** A bot's memory under its API path: the memory plugin's notes. */
+const memoryAt = (bot: string) => `${bot}/plugins/memory/entries`;
+
 async function memoryEntry(paths: Paths, house: string, pet: string, key: string): Promise<MemoryEntry | undefined> {
   try {
-    return await api<MemoryEntry>(paths, "GET", `${petPath(house, pet)}/memory/${enc(key)}`);
+    return await api<MemoryEntry>(paths, "GET", `${memoryAt(petPath(house, pet))}/${enc(key)}`);
   } catch (error) {
     if (/not found|no such|unknown/i.test((error as Error).message)) return undefined;
     throw error;
@@ -619,7 +622,7 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
   }
   if (verb === "memory" && rest.length === 0) {
     const query = new URLSearchParams({ ...(values.grep ? { query: values.grep } : {}), ...(values.deleted ? { deleted: "true" } : {}) });
-    const page = await api<MemoryPage>(paths, "GET", `${at}/memory?${query}`);
+    const page = await api<MemoryPage>(paths, "GET", `${memoryAt(at)}?${query}`);
     if (page.entries.length === 0) say("no memory entries");
     for (const entry of page.entries) say(`${entry.key}${entry.deleted ? " (deleted)" : ""}  ${entry.excerpt}`);
     if (page.next) say("… more: narrow it with --grep");
@@ -634,12 +637,12 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
       return true;
     }
     if (sub === "set") {
-      await api(paths, "PUT", `${subAt}/memory`, { key, value: values.value ?? (await textFrom(undefined)), revision: entry?.revision ?? 0 });
+      await api(paths, "PUT", memoryAt(subAt), { key, value: values.value ?? (await textFrom(undefined)), revision: entry?.revision ?? 0 });
       say(`memory '${key}' saved`);
       return true;
     }
     if (!entry || entry.value === null) throw new HouseholdError(`no memory entry '${key}'`);
-    await api(paths, "DELETE", `${subAt}/memory`, { key, revision: entry.revision });
+    await api(paths, "DELETE", memoryAt(subAt), { key, revision: entry.revision });
     say(`memory '${key}' deleted`);
     return true;
   }
