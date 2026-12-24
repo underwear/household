@@ -36,6 +36,10 @@ describe("the import scan (H2)", () => {
     })).toEqual([]);
   });
 
+  test("a plugin written to the repo's rules passes as a local copy: its type-only import of Household is erased, never scanned", () => {
+    expect(scanPluginFolder(join(import.meta.dir, "../fixtures/plugin-release/src/plugins/ticker"))).toEqual([]);
+  });
+
   test.each([
     ["a bare import", 'import left from "left-pad";\n', 'daemon.ts:1: "left-pad": a package import is not allowed'],
     ["a scoped package", 'export * from "@scope/pkg";\n', 'daemon.ts:1: "@scope/pkg": a package import is not allowed'],
