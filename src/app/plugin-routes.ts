@@ -3,7 +3,8 @@ import { HouseholdError } from "../core/errors";
 import { pluginSettings, type PluginManifest } from "../core/plugin-manifest";
 import type { ConfigStore } from "../infra/config-store";
 import type { PluginRecord } from "../infra/plugin-store";
-import type { PluginHost, PluginView } from "./plugin-host";
+import { PluginFailure, type PluginHost, type PluginView } from "./plugin-host";
+import { matchSegments, routePlace } from "../core/plugin-route-paths";
 import type { PluginInstalls, PluginPreview } from "./plugin-installs";
 import { tabled, type RouteEntry } from "./route-table";
 import { withoutPaths } from "./web-routes";
@@ -151,4 +152,57 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
 
 class NotFound extends Error {
   constructor(id?: string) { super(id === undefined ? "no such plugin" : `no plugin ${id}: \`house plugin ls\` lists them`); }
+}
+
+export interface PluginOwnerApiDeps {
+  host: Pick<PluginHost, "ownerRoutes" | "label">;
+  config: Pick<ConfigStore, "load">;
+}
+
+/** Headers of the owner's request a plugin's route is not handed: the sign-in's (its session) and any credential. */
+const WITHHELD_HEADERS = ["cookie", "authorization", "proxy-authorization"];
+
+/**
+ * The plugins' owner routes (`Contributions.routes`, p3-design.md §4), dispatched under each one's own place
+ * (core/plugin-route-paths.ts), after the API's sign-in like every `/api/` path: a request no plugin's place has is not
+ * theirs (undefined: the API's). A plugin installed but off answers 409, a bot's route of a bot the config does not have
+ * 404, a path or method it has no route for 404 or 405. Its handler runs as its code (`ownerRoutes`), handed a copy of the
+ * request without the sign-in's headers: its answer as it gives it, its `lib.userError` as a refusal, anything else
+ * as "internal error" with a ref.
+ */
+export function pluginOwnerApi(deps: PluginOwnerApiDeps) {
+  const json = (value: unknown, status: number) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
+  return async (request: Request): Promise<Response | undefined> => {
+    const { pathname } = new URL(request.url);
+    const place = routePlace(pathname);
+    if (!place) return undefined;
+    const routes = deps.host.ownerRoutes(place.id);
+    if (routes === undefined) return undefined;
+    if (routes === "off") return json({ error: `plugin ${deps.host.label(place.id)} is off: turn it on first (Settings → Plugins, or \`house plugin enable ${place.id}\`)` }, 409);
+    if (place.house !== undefined) {
+      const house = (await deps.config.load()).houses.find((each) => each.name === place.house);
+      if (!house) return json({ error: `unknown workspace '${place.house}'` }, 404);
+      if (!house.pets.some((pet) => pet.name === place.pet)) return json({ error: `workspace '${place.house}' has no bot '${place.pet}'` }, 404);
+    }
+    const matching = routes.flatMap((route) => { const params = matchSegments(route.segments, pathname); return params ? [{ route, params }] : []; });
+    if (matching.length === 0) return json({ error: "not found" }, 404);
+    const found = matching.find(({ route }) => route.method === request.method);
+    if (!found) return json({ error: "method not allowed" }, 405);
+    const headers = new Headers(request.headers);
+    for (const name of WITHHELD_HEADERS) headers.delete(name);
+    const body = request.method === "GET" || request.method === "DELETE" ? undefined : await request.arrayBuffer();
+    const handed = new Request(request.url, { method: request.method, headers, ...(body === undefined ? {} : { body }) });
+    try {
+      const answer: unknown = await found.route.handle(handed, found.params);
+      if (!(answer instanceof Response)) return json({ error: `plugin ${deps.host.label(place.id)}: its route gave no answer` }, 500);
+      return answer;
+    } catch (error) {
+      if (error instanceof PluginFailure) return json({ error: error.message }, 500);
+      if (error instanceof HouseholdError) {
+        const status = (error as { status?: unknown }).status;
+        return json({ error: withoutPaths(error.message) }, typeof status === "number" && status >= 400 && status < 500 ? status : 400);
+      }
+      return json({ error: "internal error" }, 500);
+    }
+  };
 }

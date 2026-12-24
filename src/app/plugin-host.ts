@@ -8,6 +8,7 @@ import type { House } from "../core/household";
 import type { RegisteredFeature } from "../core/house-features";
 import type { ContextBlock } from "../core/context";
 import type { ContributedSection } from "../core/prompts";
+import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, tagFreeJson } from "../core/tags";
 import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { ManifestError, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
@@ -104,6 +105,13 @@ export interface PluginView {
   breaker?: true;
   /** What it provides, by name (kinds, platforms, its switch, its context tag): reserved for it while it is installed. */
   provides: string[];
+}
+
+/** A plugin's owner route as the API dispatches it (`ownerRoutes`). */
+export interface OwnerRoute {
+  method: string;
+  segments: RouteSegment[];
+  handle(request: Request, params: Record<string, string>): Promise<Response>;
 }
 
 /** One plugin the host knows. */
@@ -794,6 +802,17 @@ export class PluginHost {
     if (given.prompt !== undefined && (typeof given.prompt?.title !== "string" || typeof given.prompt?.text !== "string" || !["bot", "bot-and-helpers"].includes(given.prompt?.for))) return "its prompt needs a title, a text and whom it is for (`bot` or `bot-and-helpers`)";
     if (given.prompt !== undefined && (!/^[^\p{Cc}\p{Cf}]{1,80}$/u.test(given.prompt.title) || !given.prompt.text.trim() || given.prompt.text.length > PROMPT_MAX_CHARS || given.prompt.text.includes("\n\n"))) return `its prompt needs a title of one short line, and a text of at most ${PROMPT_MAX_CHARS} characters with no blank line`;
     if (given.routes !== undefined && (!Array.isArray(given.routes) || given.routes.some((route) => typeof route?.handle !== "function" || typeof route?.path !== "string" || !["GET", "POST", "PUT", "DELETE"].includes(route?.method)))) return "its routes need a method, a path and handle()";
+    if (given.routes !== undefined) {
+      if (given.routes.length > 100) return "it has more than 100 routes";
+      const seen = new Set<string>();
+      for (const route of given.routes) {
+        const segments = routeSegments(entry.id, route.path);
+        if (typeof segments === "string") return `its route ${route.method} ${route.path.slice(0, 80)}: ${segments}`;
+        const shape = `${route.method} ${segments.map((segment) => ("param" in segment ? ":" : segment.literal)).join("/")}`;
+        if (seen.has(shape)) return `it has two routes ${route.method} ${route.path.slice(0, 80)}`;
+        seen.add(shape);
+      }
+    }
     return undefined;
   }
 
@@ -1160,6 +1179,23 @@ export class PluginHost {
         },
       }];
     });
+  }
+
+  /**
+   * The owner routes of plugin `id` (`Contributions.routes`), each with its path's segments and its handler run as the
+   * plugin's code under its activation (refused once it ends). "off": a plugin installed but not on now (its routes
+   * answer 409); undefined: no plugin of that id.
+   */
+  ownerRoutes(id: string): OwnerRoute[] | "off" | undefined {
+    const entry = this.entries.get(id);
+    if (!entry) return undefined;
+    const activation = entry.activation;
+    if (!activation?.gen.alive) return "off";
+    return (activation.contributions.routes ?? []).map((route) => ({
+      method: route.method,
+      segments: routeSegments(entry.id, route.path) as RouteSegment[],
+      handle: (request, params) => this.call(entry.id, activation.gen, `its route ${route.method} ${route.path}`, () => route.handle(request, params)),
+    }));
   }
 
   /** What a plugin's `context.read` gave, checked: a revision and a value core can render, within its bound. */

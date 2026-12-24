@@ -144,7 +144,7 @@ import { homeFolderToRead, homeGone, HomeAccess, homesRoot, homeVolume, scoutInb
 import { Revocations } from "./revocations";
 import { PluginHost, PortBook } from "./plugin-host";
 import { PluginInstalls } from "./plugin-installs";
-import { pluginRoutes } from "./plugin-routes";
+import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, StartMarker } from "./plugin-breaker";
@@ -2528,6 +2528,7 @@ export async function startDaemon(deps: DaemonDeps) {
         pausedBy: (house, household) => workspaceVerdict(house, household),
         approvalRoutes: (request, surface) => approvalRouter(request, surface),
         pluginRoutes: (request, surface) => pluginRouter(request, surface),
+        pluginOwnerApi: pluginOwnerApi({ host: plugins, config }),
         features,
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,
