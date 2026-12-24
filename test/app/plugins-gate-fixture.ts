@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
@@ -10,6 +10,7 @@ import { exportHousehold } from "../../src/app/export";
 import { ChannelRegistry } from "../../src/app/kinds";
 import { instanceId } from "../../src/app/pet-plane";
 import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
+import { VERSION } from "../../src/app/version";
 import { basisOf } from "../../src/core/approval-records";
 import type { SenderRef } from "../../src/core/channel";
 import { approvalRunFile } from "../../src/infra/approval-store";
@@ -61,61 +62,99 @@ export interface Spied {
   memory: { ctx: PluginContext; contributions: Contributions; rowsAtFirstTools?: number }[];
 }
 
+/** What the spy does with an activation's contributions, by the plugin's id (`spiedPlugins`). */
+type Spy = (id: string, ctx: PluginContext, contributions: Contributions | undefined) => Contributions | undefined;
+/** Where a pilot's local copy finds the spy (its `daemon.ts`, `pilotCopy`): a test's own global, set while it runs. */
+const SPY = "householdGateSpy";
+/** The spy taken away (after each test). */
+export const unspy = () => { delete (globalThis as Record<string, unknown>)[SPY]; };
+
 /**
- * The bundled pilots, their activations spied on (`Spied`); memory's archive of a deleted bot throwing while
- * `archiveFails()` says so (a drain that keeps failing).
+ * The pilots, their activations spied on (`Spied`), as Household ships them (`bundled`) and as their local copies run
+ * (`pilotCopy` asks the spy too); memory's archive of a deleted bot throwing while `archiveFails()` says so (a drain
+ * that keeps failing).
  */
 export function spiedPlugins(options: { archiveFails?: () => boolean } = {}): { bundled: BundledPlugin[]; spied: Spied } {
   const spied: Spied = { http: [], memory: [] };
+  const spy: Spy = (id, ctx, contributions) => {
+    if (!contributions) return contributions;
+    if (id === "memory") {
+      const generation: Spied["memory"][number] = { ctx, contributions };
+      spied.memory.push(generation);
+      // How many rows A has when its tools are first asked for: a deleted bot's are cleared before that.
+      const tools = contributions.tools!;
+      contributions.tools = { tools: () => {
+        generation.rowsAtFirstTools ??= (ctx.storage!.query("SELECT count(*) AS n FROM pet_memory WHERE house = ? AND pet = ?").get(FIXTURE.house, A) as { n: number }).n;
+        return tools.tools();
+      } };
+      const data = contributions.botData!;
+      const archive = data.archive!.bind(data);
+      contributions.botData = { ...data, archive: (bot) => { if (options.archiveFails?.()) throw new Error("the archive could not be written"); return archive(bot); } };
+    }
+    if (id === "http-channel") {
+      const generation = { ctx, takes: 0 };
+      spied.http.push(generation);
+      const messenger = contributions.messenger!;
+      const patched = new WeakSet<object>();
+      const reconcile = messenger.reconcile.bind(messenger);
+      contributions.messenger = {
+        reconcile: (wanted, reserved) => {
+          const opened = reconcile(wanted, reserved);
+          for (const result of opened.values()) {
+            const channel = (result as { channel?: { take(request: Request): Promise<Response> } }).channel;
+            if (!channel || patched.has(channel)) continue;
+            patched.add(channel);
+            const take = channel.take.bind(channel);
+            channel.take = (request) => { generation.takes++; return take(request); };
+          }
+          return opened;
+        },
+      };
+    }
+    return contributions;
+  };
+  (globalThis as Record<string, unknown>)[SPY] = spy;
   const bundled = bundledPlugins().map((plugin): BundledPlugin => {
     const id = (plugin.manifest as { household: { id: string } }).household.id;
     return {
       manifest: plugin.manifest,
       load: async () => {
         const module = await plugin.load() as HouseholdPlugin;
-        const activate = async (ctx: PluginContext): Promise<Contributions | undefined> => {
-          const contributions = await module.activate!(ctx);
-          if (!contributions) return contributions;
-          if (id === "memory") {
-            const generation: Spied["memory"][number] = { ctx, contributions };
-            spied.memory.push(generation);
-            // How many rows A has when its tools are first asked for: a deleted bot's are cleared before that.
-            const tools = contributions.tools!;
-            contributions.tools = { tools: () => {
-              generation.rowsAtFirstTools ??= (ctx.storage!.query("SELECT count(*) AS n FROM pet_memory WHERE house = ? AND pet = ?").get(FIXTURE.house, A) as { n: number }).n;
-              return tools.tools();
-            } };
-            const data = contributions.botData!;
-            const archive = data.archive!.bind(data);
-            contributions.botData = { ...data, archive: (bot) => { if (options.archiveFails?.()) throw new Error("the archive could not be written"); return archive(bot); } };
-          }
-          if (id === "http-channel") {
-            const generation = { ctx, takes: 0 };
-            spied.http.push(generation);
-            const messenger = contributions.messenger!;
-            const patched = new WeakSet<object>();
-            const reconcile = messenger.reconcile.bind(messenger);
-            contributions.messenger = {
-              reconcile: (wanted, reserved) => {
-                const opened = reconcile(wanted, reserved);
-                for (const result of opened.values()) {
-                  const channel = (result as { channel?: { take(request: Request): Promise<Response> } }).channel;
-                  if (!channel || patched.has(channel)) continue;
-                  patched.add(channel);
-                  const take = channel.take.bind(channel);
-                  channel.take = (request) => { generation.takes++; return take(request); };
-                }
-                return opened;
-              },
-            };
-          }
-          return contributions;
-        };
-        return { ...module, activate };
+        return { ...module, activate: async (ctx: PluginContext) => spy(id, ctx, await module.activate!(ctx)) };
       },
     };
   });
   return { bundled, spied };
+}
+
+/** Where the pilots are in Household's source. */
+const PILOTS = join(import.meta.dir, "..", "..", "src", "plugins");
+
+/**
+ * A local copy of the pilot `id` (src/plugins/<id>), as an owner would add it with --override: the same files, its
+ * manifest saying which Household it runs on (a local plugin must; a bundled one ships with Household), and its entry
+ * a wrapper that hands its activation's contributions to the gate's spy when a test has one (`spiedPlugins`).
+ */
+export function pilotCopy(id: "http-channel" | "memory"): string {
+  const root = join(tempDir(), id);
+  cpSync(join(PILOTS, id), root, { recursive: true });
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as Record<string, unknown>;
+  const [major, minor] = VERSION.split(".").map(Number) as [number, number];
+  writeFileSync(join(root, "package.json"), JSON.stringify({ ...manifest, engines: { household: `>=${major}.${minor}.0 <${major}.${minor + 1}.0` } }, null, 2));
+  renameSync(join(root, "daemon.ts"), join(root, "pilot.ts"));
+  writeFileSync(join(root, "daemon.ts"), [
+    "// The pilot's own entry (pilot.ts), its activation handed to the step-3 gate's spy when a test has one.",
+    'import * as pilot from "./pilot.ts";',
+    "export const describe = pilot.describe;",
+    "export const migrations = pilot.migrations;",
+    "export async function activate(ctx) {",
+    "  const given = await pilot.activate(ctx);",
+    `  const spy = globalThis.${SPY};`,
+    `  return typeof spy === "function" ? spy(${JSON.stringify(id)}, ctx, given) : given;`,
+    "}",
+    "",
+  ].join("\n"));
+  return root;
 }
 
 /** A local plugin's folder (`daemon.ts` its entry, `files` more of it), as `house plugin add` is given it. */
@@ -139,13 +178,16 @@ export async function freePort(): Promise<number> {
 }
 
 export type Gate = Awaited<ReturnType<typeof gateFixture>>;
+/** Where the pilots come from: Household's own (bundled), or local copies of them added with --override. */
+export type Source = "bundled" | "local";
 
 /**
  * The seeded fixture, its daemon stopped: `start()` starts it (every bot ready); the helpers below reach it as a bot,
  * the owner, the endpoint's caller and the chat's guest would.
  */
-export async function gateFixture() {
-  const f = await householdFixture({ database: FROM_MAIN, channels: new ChannelRegistry() });
+export async function gateFixture(options: { source?: Source } = {}) {
+  const registry = new ChannelRegistry();
+  const f = await householdFixture({ database: FROM_MAIN, channels: registry, gatewayPorts: true });
   const port = await freePort();
   // Its harness says what its agent does as the test tells it (`answer`): a prompt taken, a turn finished.
   f.agents.set(FAKE_HARNESS, { ...fakeHarness(), translate: (payload) => (payload as { events?: AgentEvent[] }).events ?? [] });
@@ -171,6 +213,19 @@ export async function gateFixture() {
     // A caller that hangs up soon: its message stays queued for A, which is not ready.
     await post(port, QUEUED_THROUGH_ENDPOINT, ENDPOINT_TOKEN, AbortSignal.timeout(300));
     await waitFor(() => queued(f, A).some((each) => each.text.includes(QUEUED_THROUGH_ENDPOINT)), 5000);
+    // The pilots as local copies: Household's own turned off (an id that is on is never added over), the copies added
+    // with --override (`house plugin add`, over the control socket) and on; they replace Household's own from the next
+    // start.
+    if (options.source === "local") {
+      for (const id of ["http-channel", "memory"] as const) {
+        expect((await f.api("POST", `/api/plugins/${id}/disable`, {}))!.status).toBe(200);
+        const preview = (await f.api("POST", "/api/plugins", { folder: pilotCopy(id), override: true }))!;
+        expect([preview.status, preview.body]).toEqual([200, expect.anything()]);
+        const { nonce, digest } = (preview.body as { preview: { nonce: string; digest: string } }).preview;
+        expect((await f.api("POST", "/api/plugins", { nonce, confirm: digest }))!.status).toBe(200);
+        await f.config.setPlugin(id, { enabled: true });
+      }
+    }
   } finally {
     await daemon.stop();
   }
@@ -196,9 +251,15 @@ export async function gateFixture() {
   // The fixture itself, with more: its getters (the running daemon's gateway, its channel) stay live.
   const gate = Object.assign(f, {
     port, archive,
+    /** The kinds, platforms and their checks the daemon knows now (core's and the plugins' on), as the config reads them. */
+    registry,
     /** Starts the daemon, every bot ready once its VM is there; waits for A, B and S to have their tokens. */
     start: async (extra: Parameters<HouseholdFixture["start"]>[0] = {}) => {
       daemon = await startFixture(extra);
+      if (options.source === "local" && !extra.plugins?.loader) {
+        const sources = Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; source: string; override?: true }[] }).plugins).map(({ id, source, override }) => [id, `${source}${override ? " (override)" : ""}`]));
+        expect(sources).toMatchObject({ "http-channel": "local (override)", memory: "local (override)" });
+      }
       await waitFor(() => [A, B, S].every((pet) => f.gateway.policy.tokens.some((entry) => entry.pet === pet)), 10_000);
       return daemon;
     },
@@ -352,5 +413,24 @@ function rows(path: string) {
   } finally { db.close(); }
 }
 
-/** Asserts the snapshot now is `before`'s. */
-export const sameAs = (f: Gate, before: ReturnType<typeof snapshot>) => expect(snapshot(f)).toEqual(before);
+/** The gate's daemon started with both pilots on, what the seed queued answered: the snapshot then. */
+export async function baseline(g: Gate, extra: Parameters<Gate["start"]>[0] = {}) {
+  const daemon = await g.start(extra);
+  await g.answer(A, "queued before the start", "Done.");
+  await g.answer(A, QUEUED_THROUGH_ENDPOINT, "Done too.");
+  expect(await g.plugins()).toMatchObject({ "http-channel": "active", memory: "active" });
+  return { daemon, before: snapshot(g) };
+}
+
+/** The snapshot now is `before`'s: every message `before` had still kept (more may have come). */
+export function unchanged(g: Gate, before: ReturnType<typeof snapshot>) {
+  const now = snapshot(g);
+  expect(now.messages.slice(0, before.messages.length)).toEqual(before.messages);
+  expect({ ...now, messages: [] }).toEqual({ ...before, messages: [] });
+}
+
+/** Why the endpoint is not open, as the admin shows it (null: it is). */
+export const endpointProblem = async (g: Gate) => (((await g.api("GET", `/api/houses/${FIXTURE.house}`))!.body as { channels: { kind: string; problem: string | null }[] }).channels.find((channel) => channel.kind === "http-endpoint"))?.problem ?? null;
+
+/** The words `vm`'s agent was last given with `words` in them. */
+export const given = (g: Gate, vm: string, words: string) => g.sentTo(vm).findLast((exec) => exec.includes(words));
