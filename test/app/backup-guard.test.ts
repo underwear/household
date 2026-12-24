@@ -460,6 +460,31 @@ test("a restore killed between its two renames: its old home is put back by --ab
   expect(readdirSync(join(root, stage!))).toEqual(["previous"]);
 });
 
+test("two cut-off restores of one home: its --abandon puts back the home its own restore moved aside (its stage named for it), never an older restore's", async () => {
+  const { stateDir, root, home, tar } = await homeToRestore("a newer home");
+  // An older restore's stage, given up on another way: the home it moved aside kept there, for the owner.
+  const older = join(root, `.household-home-restore-${VOLUME}+20261101T090000Z.ab12cd`);
+  mkdirSync(join(older, "previous"), { recursive: true });
+  writeFileSync(join(older, "previous", "memory.md"), "the oldest home");
+  // This restore (its record's suffix "S"), killed between its two renames: the live home is in its own stage.
+  const killed = Bun.spawn(["bun", join(import.meta.dir, "home-restore-killed.ts"), root, VOLUME, tar, "S"], { stdout: "pipe", stderr: "pipe" });
+  expect(await killed.exited).toBe(9);
+  expect(existsSync(home)).toBe(false);
+  const mine = stagesIn(root).filter((name) => join(root, name) !== older);
+  expect(mine).toHaveLength(1);
+  expect(mine[0]).toStartWith(`.household-home-restore-${VOLUME}+S.`);
+  cutOff(stateDir, [VOLUME]);
+  const said = backupFindings(stateDir, T0, dead).map(({ text }) => text);
+  expect(said).toContain(`backup: your previous home of ${VOLUME} is at ${join(root, mine[0]!, "previous")}, moved aside by a restore that stopped: \`house import --abandon\` puts it back`);
+  expect(said).toContain(`backup: your previous home of ${VOLUME}, kept by a restore that stopped, is at ${join(older, "previous")}: move it back to ${home}, or delete it`);
+  const lines: string[] = [];
+  abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive });
+  expect(readFileSync(join(home, "memory.md"), "utf8")).toBe("a newer home");
+  expect(readFileSync(join(older, "previous", "memory.md"), "utf8")).toBe("the oldest home");
+  expect(lines).toContain(`put back the home a cut-off restore had moved aside: ${join(root, mine[0]!, "previous")} → ${home}`);
+  expect(lines).toContain(`kept: your previous home of ${VOLUME}, kept by a restore that stopped, is at ${join(older, "previous")}: move it back to ${home}, or delete it`);
+});
+
 test("an old home kept beside one restored in its place is never deleted: doctor says it, the owner decides", async () => {
   const { stateDir, root, home } = await homeToRestore("the restored home");
   // As a restore killed after both renames leaves it: the restored home in place, the old one in the stage.

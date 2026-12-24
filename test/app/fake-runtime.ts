@@ -173,8 +173,8 @@ export class FakeRuntime implements ContainerRuntime {
     writeFileSync(file, JSON.stringify(this.volumes.get(volume) ?? {}));
   }
 
-  /** Like the real one, a failure leaves the old files. */
-  async loadVolume(volume: string, file: string): Promise<void> {
+  /** Like the real one, a failure leaves the old files. `_restore`: the restore it is part of (the real one names its stage for it). */
+  async loadVolume(volume: string, file: string, _restore?: string): Promise<void> {
     this.calls.push(`load ${volume}`);
     if (this.fail.has("load")) throw new Error(`restoring volume ${volume} failed`);
     this.volumes.set(volume, JSON.parse(readFileSync(file, "utf8")));

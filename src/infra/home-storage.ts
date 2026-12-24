@@ -12,11 +12,14 @@ const validVolume = (name: string) => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/.test(
 
 /** Host homes retain the existing volume names and plain-tar backup format. */
 /**
- * A home being restored is extracted beside the homes first, in its stage `<root>/.household-home-restore-<home>.<6>`:
- * the archive (`home.tar`) and what it holds (`home/`), then the live home moved in as `previous/` while the restored one
- * takes its place. A stage from before stages were named for their home has no `<home>.` in its name.
+ * A home being restored is extracted beside the homes first, in its stage `<root>/.household-home-restore-<home>+<restore>.<6>`
+ * (`<restore>`: the restore's own id, its record's suffix): the archive (`home.tar`) and what it holds (`home/`), then
+ * the live home moved in as `previous/` while the restored one takes its place. A stage from before stages were named
+ * for their restore has no `+<restore>` in its name; one from before they were named for their home, no `<home>.` either.
  */
 const RESTORE_STAGE = ".household-home-restore-";
+/** A restore's id as a stage's name carries it: no `+` or `.` (a home's name never has a `+`). */
+const validRestore = (id: string) => /^[A-Za-z0-9-]{1,64}$/.test(id);
 /** What of a stage is the restore's own copy (half made when it was cut off): never the owner's. */
 const STAGED_COPY = ["home.tar", "home"];
 
@@ -26,31 +29,42 @@ export interface RestoreStage {
   /** The home it restored, and where that home lives; undefined for a stage that does not say. */
   volume?: string;
   target?: string;
+  /** The restore it was part of (its record's suffix); undefined for a stage from before stages said. */
+  restore?: string;
   /** The bytes of the restore's own copy in it (`home.tar`, `home/`). */
   copyBytes: number;
   /** The live home it moved aside, still there: the owner's, never deleted here. */
   previous?: string;
 }
 
-/** The home a stage's name says it restored (`.household-home-restore-<home>.<6 chars>`), if it is a valid one. */
-function stageVolume(name: string): string | undefined {
+/**
+ * The home a stage's name says it restored, and in which restore (`.household-home-restore-<home>+<restore>.<6 chars>`,
+ * or `<home>.<6 chars>` from before), if they are valid.
+ */
+function stageOf(name: string): { volume: string; restore?: string } | undefined {
   const rest = name.slice(RESTORE_STAGE.length);
   if (rest.length < 8 || rest.at(-7) !== ".") return undefined;
-  const volume = rest.slice(0, -7);
-  return validVolume(volume) ? volume : undefined;
+  const named = rest.slice(0, -7), plus = named.lastIndexOf("+");
+  const volume = plus < 0 ? named : named.slice(0, plus), restore = plus < 0 ? undefined : named.slice(plus + 1);
+  if (!validVolume(volume) || (restore !== undefined && !validRestore(restore))) return undefined;
+  return { volume, ...(restore !== undefined ? { restore } : {}) };
 }
 
-/** The restore stages in `root` (each a home being restored, or what one a restore cut off left). */
+/**
+ * The restore stages in `root` (each a home being restored, or what one a restore cut off left), the oldest first: of
+ * two a restore run again left for one home, the first kept the home it replaced.
+ */
 export function restoreStages(root: string): RestoreStage[] {
   let names: string[];
   try { names = readdirSync(root).filter((name) => name.startsWith(RESTORE_STAGE)); } catch { return []; }
-  return names.map((name) => {
+  const made = (path: string) => { const info = lstatSync(path, { throwIfNoEntry: false }); return info ? info.birthtimeMs || info.ctimeMs : 0; };
+  return names.map((name) => ({ name, made: made(join(root, name)) })).sort((a, b) => a.made - b.made).map(({ name }) => {
     const path = join(root, name);
-    const volume = stageVolume(name);
+    const stage = stageOf(name);
     const previous = join(path, "previous");
     return {
       path,
-      ...(volume ? { volume, target: join(root, volume) } : {}),
+      ...(stage ? { volume: stage.volume, target: join(root, stage.volume), ...(stage.restore !== undefined ? { restore: stage.restore } : {}) } : {}),
       copyBytes: STAGED_COPY.reduce((sum, part) => sum + treeBytes(join(path, part)), 0),
       ...(lstatSync(previous, { throwIfNoEntry: false })?.isDirectory() ? { previous } : {}),
     };
@@ -63,14 +77,15 @@ export type Settled = { stage: RestoreStage; removedCopy: boolean; putBack?: tru
 /**
  * Settles what restores cut off left in `root`, only while no restore runs (under the backup lock, or at a daemon's
  * start): the restore's own copy removed; the old home it moved aside put back only when `mayPutBack` says the home is
- * still that restore's to recover (its own `--abandon`) and the home is missing, else kept, never deleted (the owner
- * decides: the name may be another bot's by now); the stage removed once nothing is left in it.
+ * still that restore's to recover (its own `--abandon`: the home its record names, in a stage of that restore) and the
+ * home is missing, else kept, never deleted (the owner decides: the name may be another bot's by now); the stage
+ * removed once nothing is left in it.
  */
-export function settleRestoreStages(root: string, mayPutBack: (volume: string) => boolean = () => false): Settled[] {
+export function settleRestoreStages(root: string, mayPutBack: (volume: string, restore: string | undefined) => boolean = () => false): Settled[] {
   return restoreStages(root).map((stage) => {
     for (const part of STAGED_COPY) rmSync(join(stage.path, part), { recursive: true, force: true });
     let putBack = false;
-    if (stage.previous && stage.target && stage.volume && mayPutBack(stage.volume) && !lstatSync(stage.target, { throwIfNoEntry: false })) {
+    if (stage.previous && stage.target && stage.volume && mayPutBack(stage.volume, stage.restore) && !lstatSync(stage.target, { throwIfNoEntry: false })) {
       renameSync(stage.previous, stage.target);
       putBack = true;
     }
@@ -153,14 +168,19 @@ export class HostHomeStorage implements StorageRuntime {
     }
   }
 
-  /** Extract privately, validate completely, then replace by rename; an extraction failure changes no old files. */
-  async loadVolume(volume: string, file: string): Promise<void> {
+  /**
+   * Extract privately, validate completely, then replace by rename; an extraction failure changes no old files.
+   * `restore`: the restore it is part of (its record's suffix), named in its stage, so only that restore's `--abandon`
+   * puts back the home it moved aside.
+   */
+  async loadVolume(volume: string, file: string, restore?: string): Promise<void> {
+    if (restore !== undefined && !validRestore(restore)) throw new Error("invalid restore id");
     const signal = this.running.signal;
     const target = (await this.path(volume, true))!;
     const source = await lstat(file);
     if (!source.isFile() || source.size > MAX_HOME) throw new Error("invalid or oversized Household home archive");
     // Named for its home: a restore cut off between its renames leaves the old home in it, put back from there.
-    const stage = await mkdtemp(join(dirname(target), `${RESTORE_STAGE}${volume}.`));
+    const stage = await mkdtemp(join(dirname(target), `${RESTORE_STAGE}${volume}${restore !== undefined ? `+${restore}` : ""}.`));
     const saved = join(stage, "previous");
     const incoming = join(stage, "home");
     let moved = false;

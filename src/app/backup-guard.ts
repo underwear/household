@@ -75,7 +75,7 @@ const previousWords = (stage: RestoreStage) => stage.target
  * `--abandon`; or a daemon's start, which no import runs beside). Nothing else puts one back: by then the name may be
  * another bot's.
  */
-function sweepRestores(stateDir: string, log: (line: string) => void, mayPutBack?: (volume: string) => boolean): void {
+function sweepRestores(stateDir: string, log: (line: string) => void, mayPutBack?: (volume: string, restore: string | undefined) => boolean): void {
   for (const { stage, removedCopy, putBack, kept } of [...settleHomeRestores(stateDir, mayPutBack), ...settleRestoreStages(houseSkillsRoot(stateDir))]) {
     if (removedCopy) log(`removed what a cut-off restore left of a home: ${stage.path}`);
     if (putBack) log(`put back the home a cut-off restore had moved aside: ${stage.previous} → ${stage.target}`);
@@ -356,7 +356,8 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
       if (!stage.previous) continue;
       // Its restore's record still names it, its home missing: that restore's `--abandon` puts it back; else the owner.
       const missing = stage.target !== undefined && !lstatSync(stage.target, { throwIfNoEntry: false });
-      const recovers = there && "state" in there && there.state.phase?.name === "committing" && there.state.phase.homes.some(({ path }) => path === `volume ${stage.volume}`);
+      const cut = there && "state" in there && there.state.phase?.name === "committing" ? there.state.phase : undefined;
+      const recovers = cut !== undefined && (stage.restore === undefined || stage.restore === cut.suffix) && cut.homes.some(({ path }) => path === `volume ${stage.volume}`);
       findings.push({ ok: false, text: missing && recovers
         ? `backup: your previous home of ${stage.volume} is at ${stage.previous}, moved aside by a restore that stopped: \`house import --abandon\` puts it back`
         : `backup: ${previousWords(stage)}` });
@@ -409,8 +410,10 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
   let phase = previous.phase;
   // What the restore left half-extracted beside the homes: of no use, removed (no restore runs: this holds the lock); an
   // old home it had moved aside, of a home its record names and still missing, put back.
+  // Of its own stages only (named for its suffix): another restore's of the same home kept an older one. A stage from
+  // before stages were named for their restore goes by its home alone, as it did.
   const named = new Set(phase.homes.map(({ path }) => path));
-  sweepRestores(stateDir, log, (volume) => named.has(`volume ${volume}`));
+  sweepRestores(stateDir, log, (volume, restore) => named.has(`volume ${volume}`) && (restore === undefined || restore === phase.suffix));
   // And its working copy (the archive it unpacked, every secret): no holder is left to use it, as doctor said.
   if (stagingLeft(stateDir, lock.nonce).length) {
     sweepStaging(stateDir, lock.nonce);

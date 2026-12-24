@@ -18,7 +18,7 @@ export const homesRoot = (paths: { stateDir: string }) => join(paths.stateDir, "
 export const homeRestoresLeft = (stateDir: string) => restoreStages(homesRoot({ stateDir }));
 
 /** Settles those (`settleRestoreStages`): only where no restore runs (app/backup-guard.ts). */
-export const settleHomeRestores = (stateDir: string, mayPutBack?: (volume: string) => boolean) => settleRestoreStages(homesRoot({ stateDir }), mayPutBack);
+export const settleHomeRestores = (stateDir: string, mayPutBack?: (volume: string, restore: string | undefined) => boolean) => settleRestoreStages(homesRoot({ stateDir }), mayPutBack);
 
 /** The folder of a bot's home, to read it whole (a backup's copy, app/backup-holds.ts); never to write into. */
 export const homeFolderToRead = (paths: { stateDir: string }, house: string, pet: string) => join(homesRoot(paths), petVolume(house, pet));
