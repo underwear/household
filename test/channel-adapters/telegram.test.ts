@@ -4,6 +4,7 @@ import { TelegramBot, TelegramChannel, type TelegramBotOptions } from "../../src
 import { BotApi, TelegramError } from "../../src/channel-adapters/telegram/bot-api";
 import { splitText } from "../../src/channel-adapters/telegram/split";
 import { renderStatus } from "../../src/channel-adapters/telegram/status";
+import { pause } from "../../src/channel-adapters/telegram/pause";
 import type { Update } from "../../src/channel-adapters/telegram/updates";
 import type { FileRef } from "../../src/core/attachment";
 import { DownloadRefused, RateLimited, StatusGone, type External, type InboundMessage, type MessageRef, type PostRef, type SenderRef } from "../../src/core/channel";
@@ -851,6 +852,26 @@ test("status calls are never waited out: a 429 says how long to wait; a message 
     expect(passing).not.toBeInstanceOf(StatusGone);
     expect(passing).not.toBeInstanceOf(RateLimited);
   }
+});
+
+test("a wait Telegram asks for (retry_after) never overflows a timer into an at-once retry; one unreadable is none", async () => {
+  // Past what a timer takes (2^31 - 1 ms): it waits that long at most, so it is still waiting here, until stopped.
+  const stop = new AbortController();
+  let done = false;
+  const long = pause(1e10 * 1000, stop.signal).then(() => { done = true; });
+  await Bun.sleep(50);
+  expect(done).toBe(false);
+  stop.abort();
+  await long;
+  expect(done).toBe(true);
+  const started = Date.now();
+  await pause(Number.NaN);
+  expect(Date.now() - started).toBeLessThan(1000);
+  // A rate limit's wait, as said and as kept: capped, and none for one that is no number.
+  expect(new RateLimited(1e15).retryAfterMs).toBe(2 ** 31 - 1);
+  const odd = new RateLimited(Number.NaN);
+  expect([odd.retryAfterMs, odd.message]).toEqual([0, "rate limited: retry after 0 s"]);
+  expect(new RateLimited(-5).retryAfterMs).toBe(0);
 });
 
 test("a status line never carries a cut emoji, a control or a bidi character, and fits Telegram", () => {
