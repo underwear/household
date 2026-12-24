@@ -7,13 +7,14 @@ import { readPluginManifest } from "../infra/plugin-sources";
 import { bundledPlugins, type BundledPlugin } from "./plugins";
 import { channelName, platformOf } from "../core/channels";
 import { sameOwner, type Household } from "../core/household";
-import type { ConfigStore } from "../infra/config-store";
+import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { placePets, signedOutLine, type Agents, type PlacedPet } from "./agents";
 import type { MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
-import { configWarnings, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
+import { ChannelRegistry, configWarnings, workspaceOwnerProblems } from "./kinds";
+import { readBundled, describedMessengers, offBundled, type BundledRead } from "./bundled-kinds";
 import { budgetProblems } from "../core/resources";
 import { workspaceProblems } from "../core/workspace-problems";
 import { pausedWords } from "../core/resource-state";
@@ -57,31 +58,31 @@ export interface DoctorDeps {
   microsandbox?: MicrosandboxPathOptions & { env?: Record<string, string | undefined> };
   /** The system's temporary folder, where an earlier Household's export or import staged its working copy: looked in for one left. */
   systemTmp?: string;
-  /** The bundled plugins (the registry's unless a test says): whose switches a workspace's features may name. */
+  /** The bundled plugins (the registry's unless a test says): whose switches, kinds and platforms the config may name. */
   bundled?: readonly BundledPlugin[];
 }
 
 /**
- * The workspace switches of the plugins installed (the bundled ones, and the local copies in the state dir, read as
- * their manifests: no code runs), by id, each with whether the config wants its plugin on. What `house doctor`, with no
- * daemon to ask, knows of a feature name that is no switch of Household's own.
+ * The names of the plugins installed (the bundled ones as `readBundled` reads them, and the local copies in the state dir,
+ * read as their manifests: no code of theirs runs), each with whether the config wants its plugin on: their workspace
+ * switches (their own, by id, and those kept from before, `provides.features`), kinds and platforms. What `house doctor`,
+ * with no daemon to ask, knows of a name that is none of Household's own.
  */
-function installedSwitches(stateDir: string, bundled: readonly BundledPlugin[], sections: Readonly<Record<string, unknown>> | undefined): Map<string, { label: string; on: boolean }> {
-  const out = new Map<string, { label: string; on: boolean }>();
-  const take = (raw: unknown, isBundled: boolean) => {
-    const own = raw && typeof raw === "object" ? (raw as { household?: unknown }).household : undefined;
-    if (!own || typeof own !== "object") return;
-    const { id, label, provides, defaultEnabled } = own as { id?: unknown; label?: unknown; provides?: { switch?: unknown }; defaultEnabled?: unknown };
-    if (typeof id !== "string" || !PLUGIN_ID.test(id) || !provides?.switch) return;
-    let wanted: boolean | undefined;
-    try { wanted = pluginSection(sections && Object.hasOwn(sections, id) ? sections[id] : undefined).enabled; } catch { wanted = false; }
-    out.set(id, { label: typeof label === "string" ? label : id, on: wanted ?? (isBundled && defaultEnabled === true) });
-  };
-  for (const each of bundled) take(each.manifest, true);
+function installedLocal(stateDir: string, sections: Readonly<Record<string, unknown>> | undefined): BundledRead[] {
+  const out: BundledRead[] = [];
   const dir = pluginsDir(stateDir);
   for (const name of existsSync(dir) ? readdirSync(dir) : []) {
     if (!PLUGIN_ID.test(name)) continue;
-    try { take(parseManifestText(readPluginManifest(join(dir, name))), false); } catch { /* not readable: no switch known */ }
+    try {
+      const own = (parseManifestText(readPluginManifest(join(dir, name))) as { household?: unknown }).household;
+      if (!own || typeof own !== "object") continue;
+      const { id, label, provides } = own as { id?: unknown; label?: unknown; provides?: { switch?: unknown; features?: unknown; channelKinds?: unknown; platforms?: unknown } };
+      if (typeof id !== "string" || !PLUGIN_ID.test(id)) continue;
+      const names = (value: unknown) => (Array.isArray(value) ? value.filter((each): each is string => typeof each === "string") : []);
+      let wanted: boolean | undefined;
+      try { wanted = pluginSection(sections && Object.hasOwn(sections, id) ? sections[id] : undefined).enabled; } catch { wanted = false; }
+      out.push({ id, label: typeof label === "string" ? label : id, on: wanted === true, kinds: names(provides?.channelKinds), platforms: names(provides?.platforms), switches: [...(provides?.switch ? [id] : []), ...names(provides?.features)] });
+    } catch { /* not readable: none of its names known */ }
   }
   return out;
 }
@@ -132,14 +133,23 @@ export async function doctor({ paths, config, agents, run, messengers, released,
   const cannot = new Map<string, { reason: string; instead?: string }[]>();
   try {
     household = await config.load();
-    const { placed: pets, unavailable } = placePets(agents, household, knownChannelKinds());
+    // The kinds and platforms the daemon would read it with: core's, and those of the bundled plugins it wants on.
+    const bundledRead = await readBundled(household.plugins, bundled);
+    const installed = [...bundledRead, ...installedLocal(paths.stateDir, household.plugins)];
+    const registry = new ChannelRegistry();
+    const describedHere = describedMessengers(bundledRead);
+    registry.attach({ described: () => describedHere, messengers: () => new Map(), needs: (kind) => offBundled(installed, "kind", kind) });
+    const kinds = registry.kinds(), platforms = registry.platforms();
+    // Read again with them, as the daemon reads it: an HTTP endpoint's fields are checked too, not kept unread.
+    if (describedHere.length) household = await new ConfigStore(paths.configFile, () => kinds).load().catch(() => household!);
+    const { placed: pets, unavailable } = placePets(agents, household, kinds);
     const houses = household.houses.map((house) => house.name).join(", ") || "none";
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });
     // A workspace whose config cannot apply holds up no other: said on its own (what the daemon did with it, below,
     // replaces this when it runs).
-    const problems = workspaceProblems(household.houses, knownChannelKinds());
+    const problems = workspaceProblems(household.houses, kinds);
     for (const house of household.houses) {
-      const own = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house)].map((reason) => ({ reason }));
+      const own = [...workspaceOwnerProblems(platforms, house), ...budgetProblems(house)].map((reason) => ({ reason }));
       const found = problems.filter((problem) => problem.house === house.name).map(({ reason, shared }) => ({ reason, ...(shared ? { instead: shared.house } : {}) }));
       const lines = [...own, ...found.filter((each, index) => found.findIndex((other) => other.reason === each.reason) === index)];
       if (!lines.length) continue;
@@ -151,17 +161,26 @@ export async function doctor({ paths, config, agents, run, messengers, released,
       findings.push({ ok: false, text: `${unavailableBot(house, pet)}${state.needs}: ${state.reason} (one that has run since Household last started keeps its last working model or effort if only those are wrong; otherwise it is stopped, everything of it kept, until this is fixed)` });
     }
     // What this build keeps as written and does not use (pauses nothing): said as the daemon says it.
-    const switches = installedSwitches(paths.stateDir, bundled, household.plugins);
-    const features = { known: (name: string) => isHouseFeature(name) || switches.get(name)?.on === true, switchOf: (name: string) => { const found = switches.get(name); return found && !found.on ? { label: found.label } : undefined; } };
-    for (const text of configWarnings(knownPlatforms(), agents, household, features)) findings.push({ ok: true, warning: true, text });
+    const features = {
+      known: (name: string) => isHouseFeature(name) || installed.some((each) => each.on && each.switches.includes(name)),
+      switchOf: (name: string) => offBundled(installed, "switch", name),
+      platformOf: (name: string) => offBundled(installed, "platform", name),
+    };
+    // A platform of a local plugin on is known to the daemon (its code is not run here): no warning for its owners.
+    const known = new Set([...platforms.keys(), ...installed.filter((each) => each.on).flatMap((each) => each.platforms)]);
+    // A plugin's own section (`plugins.<id>`) is read by the host, as the daemon says: only the others are kept unread.
+    const sections = household.pluginSections?.filter((id) => !installed.some((each) => each.id === id));
+    for (const text of configWarnings(known, agents, { ...household, pluginSections: sections }, features)) findings.push({ ok: true, warning: true, text });
     for (const house of household.houses) {
       for (const channel of house.channels) {
-        // One this build cannot read: said as the daemon says it (its fields' problem is the workspace's, above).
-        if (channel.unavailable?.cause === "kind") findings.push({ ok: true, warning: true, text: `channel ${channelName(knownChannelKinds(), channel)} of workspace ${house.name}: ${unavailableWords(channel)}` });
+        // One this build cannot read: said as the daemon says it (its fields' problem is the workspace's, above). One of a
+        // kind a local plugin on brings is the daemon's to read (its code is not run here).
+        const local = installed.some((each) => each.on && each.kinds.includes(channel.kind));
+        if (channel.unavailable?.cause === "kind" && !local) findings.push({ ok: true, warning: true, text: `channel ${channelName(kinds, channel)} of workspace ${house.name}: ${unavailableWords(channel, registry.needs)}` });
         if (channel.unavailable) continue;
-        const platform = platformOf(knownChannelKinds(), channel.kind);
+        const platform = platformOf(kinds, channel.kind);
         if ((channel.kind !== "telegram-private" && channel.kind !== "telegram-dm") || !platform || house.people.owners.some((owner) => sameOwner(owner, { platform, id: channel.chat }))) continue;
-        const text = `channel ${channelName(knownChannelKinds(), channel)} of workspace ${house.name}: its chat ${channel.chat} is not among the owners, so its person is a guest there (\`house owner add ${house.name} ${platform} ${channel.chat}\` if they are yours)`;
+        const text = `channel ${channelName(kinds, channel)} of workspace ${house.name}: its chat ${channel.chat} is not among the owners, so its person is a guest there (\`house owner add ${house.name} ${platform} ${channel.chat}\` if they are yours)`;
         findings.push({ ok: true, warning: true, text });
       }
     }

@@ -338,7 +338,7 @@ test("a feature that is an installed plugin's switch: known while the config wan
   const { paths, config } = await setup(healthy);
   await house(config);
   await config.setHouseFeatures("work", { features: { notes: true, mail: true, teleport: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }, ["notes", "mail", "teleport"]);
-  const own = (id: string, label: string, extra: Record<string, unknown> = {}) => ({ name: `household-plugin-${id}`, version: "1.0.0", type: "module", household: { id, label, description: label, entry: { daemon: "./daemon.ts" }, grants: [], provides: { switch: { label, description: label, default: true } }, ...extra } });
+  const own = (id: string, label: string, extra: Record<string, unknown> = {}) => ({ name: `household-plugin-${id}`, version: "1.0.0", type: "module", engines: { household: ">=0.0.0" }, household: { id, label, description: label, entry: { daemon: "./daemon.ts" }, grants: [], provides: { switch: { label, description: label, default: true } }, ...extra } });
   // A local plugin's copy in the state dir (its manifest read, no code run), off; a bundled one, on by default.
   mkdirSync(join(paths.stateDir, "plugins", "notes"), { recursive: true });
   writeFileSync(join(paths.stateDir, "plugins", "notes", "package.json"), JSON.stringify(own("notes", "Notes")));
@@ -348,5 +348,25 @@ test("a feature that is an installed plugin's switch: known while the config wan
   expect(features).toEqual([
     "workspace work: feature 'notes' is plugin Notes's switch; the plugin is off: it is kept as written, and applies once the plugin is on",
     "workspace work: feature 'teleport' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored",
+  ]);
+});
+
+test("an HTTP endpoint with no daemon to ask: read as the bundled HTTP channel plugin reads it while the config wants it on; off, it and its owner are said to need it", async () => {
+  const { paths, config, check } = await setup(healthy);
+  await house(config);
+  const endpoint = `      - {kind: http-endpoint, name: HomePod, token: "s3cret-endpoint-token-0123", chat: homepod, port: 8790, replyText: "Got it.", pets: [sibling]}\n`;
+  const written = (await Bun.file(paths.configFile).text()).replace("    channels:\n", `    channels:\n${endpoint}`).replace("        telegram:", "        http: [homepod]\n        telegram:");
+  writeFileSync(paths.configFile, written);
+  chmodSync(paths.configFile, 0o600);
+  const warnings = async () => (await check()).filter((finding) => finding.warning || !finding.ok).map((finding) => finding.text).filter((text) => !text.startsWith("daemon:"));
+  // On by default (no plugins section): its kind and platform are known, so nothing to say of them.
+  expect(await warnings()).toEqual([]);
+  // Read with its kind, its fields are checked as the daemon checks them: a port it refuses pauses the workspace.
+  writeFileSync(paths.configFile, written.replace("port: 8790", "port: 99999"));
+  expect((await warnings()).join("\n")).toContain("a port is 1 to 65535");
+  writeFileSync(paths.configFile, `${written}plugins:\n  http-channel: {enabled: false}\n`);
+  expect(await warnings()).toEqual([
+    "workspace work: owner 1 is on platform 'http' of plugin HTTP channel, which is off: it is kept as written, and makes nobody an owner until the plugin is on",
+    "channel HomePod of workspace work: unavailable: it needs plugin HTTP channel, which is off (Settings → Plugins, or `house plugin enable http-channel`); it stays in the config as it is, its history kept, and opens once the plugin is on",
   ]);
 });
