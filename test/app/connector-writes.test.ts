@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
-import { ConnectorWrites, connectorWriteCard, connectorWriteResult, type ConnectorWriteApproval } from "../../src/app/connector-writes";
+import { ConnectorWrites, connectorWriteCard, connectorWriteResult, type ConnectorProvider, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { APPROVAL_CAPS, ApprovalService } from "../../src/app/approvals";
 import { HouseholdError } from "../../src/core/errors";
 import { createHash } from "node:crypto";
 import { connectorWriteTools } from "../../src/app/connector-write-tools";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
-import { listenerCount, tempDir } from "../helpers";
+import { listenerCount, tempDir, waitFor } from "../helpers";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { APPROVAL_RETENTION, EXPORTED_DETAIL, scrubExportedApprovals, type RunLineage } from "../../src/infra/approval-store";
@@ -36,6 +36,19 @@ test("approval executes once, joins pending duplicates and replays the durable r
   expect(await restarted.run(s.input)).toEqual({ sent: "123.456" });
   expect(s.executions()).toBe(1);
   expect(() => restarted.run({ ...s.input, params: { text: "different" } })).toThrow("different parameters");
+});
+
+test("a connection removed cancels only what waits on it: never a change on the same connection id in another workspace, or of another connector", async () => {
+  const s = setup({ ask: async () => new Promise(() => {}) });
+  const ask = (over: Partial<Omit<typeof s.input, "provider">> & { provider?: ConnectorProvider }, key: string) => void s.writes.run({ ...s.input, ...over, clientRequestId: key }).catch(() => {});
+  ask({}, "this-one");
+  ask({ caller: { house: "elsewhere", pet: "alice" } }, "another-workspace");
+  ask({ provider: "google" }, "another-connector");
+  ask({ connection: "another-account" }, "another-connection");
+  await waitFor(() => s.store.approvals.list().filter((record) => record.state === "pending").length === 4);
+  s.writes.connectionRemoved("slack", "home", "account", "Slack");
+  const states = Object.fromEntries(s.store.approvals.list().map((record) => [`${record.house} ${record.provider} ${record.connection}`, record.state]));
+  expect(states).toEqual({ "home connector:slack account": "cancelled", "elsewhere connector:slack account": "pending", "home connector:google account": "pending", "home connector:slack another-account": "pending" });
 });
 
 test("denial, cancellation, expiry and shutdown fail closed, including late approvals", async () => {

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { abandonImport, backupAtDaemonStart, backupFindings, cleanUpAfter, Freezer, refuseStartForBackup, stagedContents, takeBackupLock } from "../../src/app/backup-guard";
 import { withFileLock } from "../../src/infra/file-lock";
@@ -405,10 +405,13 @@ async function homeToRestore(memory = "the old home", restored = "the restored h
 
 const stagesIn = (root: string) => readdirSync(root).filter((name) => name.startsWith(".household-home-restore-"));
 
-/** A restore cut off midway, its record naming `homes` (the lock it leaves, failed, as committing). */
-function cutOff(stateDir: string, homes: string[]) {
+/**
+ * A restore cut off midway, its record naming `homes` (the lock it leaves, failed, as committing), begun at `at` (by
+ * default an hour ago: before any stage a test made, as a restore that made them would have begun).
+ */
+function cutOff(stateDir: string, homes: string[], at = new Date(Date.now() - 3_600_000).toISOString()) {
   const cut = BackupLock.acquire(stateDir, "import", "standalone", { now: () => T0, alive }).lock;
-  cut.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [], written: [], homes: homes.map((volume) => ({ path: `volume ${volume}` })) } });
+  cut.update({ phase: { name: "committing", suffix: "S", at, moved: [], written: [], homes: homes.map((volume) => ({ path: `volume ${volume}` })) } });
   cut.fail();
 }
 
@@ -458,6 +461,111 @@ test("a restore killed between its two renames: its old home is put back by --ab
   const [stage] = stagesIn(root);
   expect(readFileSync(join(root, stage!, "previous", "memory.md"), "utf8")).toBe("the old home");
   expect(readdirSync(join(root, stage!))).toEqual(["previous"]);
+});
+
+test("two cut-off restores of one home: its --abandon puts back the home its own restore moved aside (its stage named for it), never an older restore's", async () => {
+  const { stateDir, root, home, tar } = await homeToRestore("a newer home");
+  // An older restore's stage, given up on another way: the home it moved aside kept there, for the owner.
+  const older = join(root, `.household-home-restore-${VOLUME}+20261101T090000Z.ab12cd`);
+  mkdirSync(join(older, "previous"), { recursive: true });
+  writeFileSync(join(older, "previous", "memory.md"), "the oldest home");
+  // This restore (its record's suffix "S"), killed between its two renames: the live home is in its own stage.
+  const killed = Bun.spawn(["bun", join(import.meta.dir, "home-restore-killed.ts"), root, VOLUME, tar, "S"], { stdout: "pipe", stderr: "pipe" });
+  expect(await killed.exited).toBe(9);
+  expect(existsSync(home)).toBe(false);
+  const mine = stagesIn(root).filter((name) => join(root, name) !== older);
+  expect(mine).toHaveLength(1);
+  expect(mine[0]).toStartWith(`.household-home-restore-${VOLUME}+S.`);
+  cutOff(stateDir, [VOLUME]);
+  const said = backupFindings(stateDir, T0, dead).map(({ text }) => text);
+  expect(said).toContain(`backup: your previous home of ${VOLUME} is at ${join(root, mine[0]!, "previous")}, moved aside by a restore that stopped: \`house import --abandon\` puts it back`);
+  expect(said).toContain(`backup: your previous home of ${VOLUME}, kept by a restore that stopped, is at ${join(older, "previous")}: move it back to ${home}, or delete it`);
+  const lines: string[] = [];
+  abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive });
+  expect(readFileSync(join(home, "memory.md"), "utf8")).toBe("a newer home");
+  expect(readFileSync(join(older, "previous", "memory.md"), "utf8")).toBe("the oldest home");
+  expect(lines).toContain(`put back the home a cut-off restore had moved aside: ${join(root, mine[0]!, "previous")} → ${home}`);
+  expect(lines).toContain(`kept: your previous home of ${VOLUME}, kept by a restore that stopped, is at ${join(older, "previous")}: move it back to ${home}, or delete it`);
+});
+
+/** A stage beside the homes, as a restore left it: the home it moved aside (`previous`, holding `memory`). */
+function stageWith(root: string, name: string, memory: string): string {
+  const stage = join(root, name);
+  mkdirSync(join(stage, "previous"), { recursive: true });
+  writeFileSync(join(stage, "previous", "memory.md"), memory);
+  return stage;
+}
+
+test("an upgrade between two cut-off restores of one home: --abandon puts back what its own restore moved aside, never an older restore's from before stages were named for their restore", async () => {
+  const { stateDir, root, home, tar } = await homeToRestore("the latest home");
+  // From before the upgrade: a restore cut off, given up on another way; the home it moved aside kept in its stage.
+  const older = stageWith(root, `.household-home-restore-${VOLUME}.ab12cd`, "an older home");
+  await Bun.sleep(20);
+  const began = new Date().toISOString();
+  await Bun.sleep(20);
+  // This restore (suffix "S"), killed between its renames: the latest home is in its own stage, the home missing.
+  const killed = Bun.spawn(["bun", join(import.meta.dir, "home-restore-killed.ts"), root, VOLUME, tar, "S"], { stdout: "pipe", stderr: "pipe" });
+  expect(await killed.exited).toBe(9);
+  expect(existsSync(home)).toBe(false);
+  const mine = join(root, stagesIn(root).find((name) => name.includes("+S."))!);
+  cutOff(stateDir, [VOLUME], began);
+  const said = backupFindings(stateDir, T0, dead).map(({ text }) => text);
+  expect(said).toContain(`backup: your previous home of ${VOLUME} is at ${join(mine, "previous")}, moved aside by a restore that stopped: \`house import --abandon\` puts it back`);
+  expect(said).toContain(`backup: your previous home of ${VOLUME}, kept by a restore that stopped, is at ${join(older, "previous")}: move it back to ${home}, or delete it`);
+  abandonImport(stateDir, () => {}, { now: T0, alive });
+  expect(readFileSync(join(home, "memory.md"), "utf8")).toBe("the latest home");
+  expect(readFileSync(join(older, "previous", "memory.md"), "utf8")).toBe("an older home");
+});
+
+test("a stage from before stages were named for their restore, made before the cut-off restore began, is never that restore's: kept, not put back", async () => {
+  const { stateDir, root, home } = await homeToRestore();
+  rmSync(home, { recursive: true });
+  const older = stageWith(root, `.household-home-restore-${VOLUME}.ab12cd`, "an older home");
+  await Bun.sleep(20);
+  cutOff(stateDir, [VOLUME], new Date().toISOString());
+  expect(backupFindings(stateDir, T0, dead).map(({ text }) => text)).toContain(`backup: your previous home of ${VOLUME}, kept by a restore that stopped, is at ${join(older, "previous")}: move it back to ${home}, or delete it`);
+  abandonImport(stateDir, () => {}, { now: T0, alive });
+  expect(existsSync(home)).toBe(false);
+  expect(readFileSync(join(older, "previous", "memory.md"), "utf8")).toBe("an older home");
+});
+
+test("a restore run again over one cut off, cut off again: of its two stages of one home, --abandon puts back the older, which holds the home it replaced", async () => {
+  const { stateDir, root, home } = await homeToRestore();
+  rmSync(home, { recursive: true });
+  // The first run moved the original home aside; the second (the same restore, its record merged) moved aside what
+  // the first had restored. Named so that the newer sorts first by name: the order is their age, never their names.
+  const original = stageWith(root, `.household-home-restore-${VOLUME}+S.zz9999`, "the original home");
+  await Bun.sleep(20);
+  const restored = stageWith(root, `.household-home-restore-${VOLUME}+S.aa0000`, "the first run's restored home");
+  cutOff(stateDir, [VOLUME]);
+  const said = backupFindings(stateDir, T0, dead).map(({ text }) => text);
+  expect(said.filter((text) => text.endsWith("`house import --abandon` puts it back"))).toEqual([`backup: your previous home of ${VOLUME} is at ${join(original, "previous")}, moved aside by a restore that stopped: \`house import --abandon\` puts it back`]);
+  abandonImport(stateDir, () => {}, { now: T0, alive });
+  expect(readFileSync(join(home, "memory.md"), "utf8")).toBe("the original home");
+  expect(readFileSync(join(restored, "previous", "memory.md"), "utf8")).toBe("the first run's restored home");
+});
+
+test("a restore begun before an update, run again after it and cut off again: --abandon puts back the original home from its first run's stage, whatever the rerun left", async () => {
+  for (const rerun of ["moved aside the first run's copy", "cut off while extracting"] as const) {
+    const { stateDir, root, home } = await homeToRestore();
+    rmSync(home, { recursive: true });
+    const began = new Date().toISOString();
+    await Bun.sleep(20);
+    // Its first run, by the version before the update, cut off between its renames: the original home in its stage.
+    const first = stageWith(root, `.household-home-restore-${VOLUME}.ab12cd`, "the original home");
+    await Bun.sleep(20);
+    // Its rerun after the update (the record merged: the same suffix, the same start), cut off again.
+    const second = rerun === "moved aside the first run's copy"
+      ? stageWith(root, `.household-home-restore-${VOLUME}+S.cd34ef`, "the first run's restored home")
+      : join(root, `.household-home-restore-${VOLUME}+S.cd34ef`);
+    if (rerun === "cut off while extracting") { mkdirSync(second); writeFileSync(join(second, "home.tar"), "half a tar"); }
+    cutOff(stateDir, [VOLUME], began);
+    const said = backupFindings(stateDir, T0, dead).map(({ text }) => text);
+    expect([rerun, said.filter((text) => text.endsWith("`house import --abandon` puts it back"))]).toEqual([rerun, [`backup: your previous home of ${VOLUME} is at ${join(first, "previous")}, moved aside by a restore that stopped: \`house import --abandon\` puts it back`]]);
+    abandonImport(stateDir, () => {}, { now: T0, alive });
+    expect([rerun, readFileSync(join(home, "memory.md"), "utf8")]).toEqual([rerun, "the original home"]);
+    if (rerun === "moved aside the first run's copy") expect(readFileSync(join(second, "previous", "memory.md"), "utf8")).toBe("the first run's restored home");
+  }
 });
 
 test("an old home kept beside one restored in its place is never deleted: doctor says it, the owner decides", async () => {

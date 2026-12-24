@@ -10,6 +10,9 @@ export interface Clock {
  */
 export const MAX_TIMER_MS = 2 ** 31 - 1;
 
+/** A wait as a timer can take it: at most `MAX_TIMER_MS`; none for a negative or unreadable (NaN) one. */
+export const timerMs = (ms: number): number => (Number.isNaN(ms) ? 0 : Math.min(MAX_TIMER_MS, Math.max(0, ms)));
+
 export const CLOCK: Clock = {
   now: () => Date.now(),
   after: (ms, run) => {

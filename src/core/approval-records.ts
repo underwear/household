@@ -263,7 +263,7 @@ export const RESTART_DETAIL: Readonly<Record<RestartReason, string>> = {
   "not-durable": "Household restarted before you decided; nothing was done.",
   "no-incarnation": "Household restarted and can't tell which bot asked for this; nothing was done.",
   "no-provider": "What would carry it out is not available any more, so it was cancelled; nothing was done.",
-  "no-operation": "Household was updated and no longer runs this change as it was asked; nothing was done. Ask again.",
+  "no-operation": "A different version of Household runs now, and it does not run this change as it was asked; nothing was done. Ask again.",
   "no-blob": "Household restarted and lost what this change carries; nothing was done.",
 };
 
@@ -276,6 +276,19 @@ const ended = (state: "cancelled" | "expired" | "unknown", reason: RestartReason
 export function noProviderDetail(data: unknown): string {
   const label = typeof data === "object" && data !== null ? (data as { label?: unknown }).label : undefined;
   return typeof label === "string" && /^[\p{L}\p{N}][\p{L}\p{N} .&'-]{0,59}$/u.test(label) ? `${label} is not available, so this change was cancelled; nothing was done.` : RESTART_DETAIL["no-provider"];
+}
+
+/**
+ * Why a change was cancelled when the connection it was asked on went: disconnected (while it waited, or while
+ * Household was stopped), or connected again (a new connection in its place: what it was asked on is gone). `label`:
+ * its connector's name for the owner, as in a sentence («Google», «email»); `what`: an email sent, or any other change.
+ * Lower-case: a card puts it after «Not sent: ».
+ */
+export function connectionRemovedDetail(label: string, how: "disconnected" | "reconnected" = "disconnected", what: "change" | "email" = "change"): string {
+  const done = what === "email" ? "sent" : "done";
+  return how === "disconnected"
+    ? `its ${label} account was disconnected, so this ${what} was cancelled; nothing was ${done}.`
+    : `its ${label} account was connected again, so this ${what} was cancelled; nothing was ${done}. Ask again.`;
 }
 
 /**

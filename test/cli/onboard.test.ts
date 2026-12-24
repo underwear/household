@@ -253,6 +253,13 @@ test("Claude Code here: the wizard offers claude setup-token, then takes the tok
   expect((await config.load()).keys).toMatchObject([{ name: "claude", value: "sk-ant-oat01-made-here" }]);
 });
 
+test("a pasted value only Household writes (a bot's placeholder, in a token's shape) is refused, and asked for again", async () => {
+  const { config, run } = setup();
+  const io = await run(["", "2", `sk-ant-oat01-household-placeholder-${"x".repeat(71)}AA`, "sk-ant-oat01-onboard-test", ...FIRST.slice(3)]);
+  expect(io.said()).toContain("that value is the placeholder Household gives bots in place of a key, not a key: give the key itself");
+  expect((await config.load()).keys).toMatchObject([{ name: "claude", value: "sk-ant-oat01-onboard-test" }]);
+});
+
 test("a bot Household runs already is not watched (the daemon reads it): the owner's id is asked for", async () => {
   let watched = 0;
   const { run, house } = setup({ async watch(_token, { group, onContact, onGroup }) { watched++; onContact({ id: "777", name: "Igor" }); if (group) onGroup({ id: GROUP, title: "Home", problems: [] }); return "done"; } });

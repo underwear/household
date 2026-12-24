@@ -211,6 +211,19 @@ test("isolates houses/bots, inherits parent grants and revokes disabled bots", a
   expect(s.service.accounts({ ...caller, pet: "worker" })).toEqual([]);
 });
 
+test("connecting the same Microsoft account again cancels what waits on the connection it replaces, saying so; nothing is changed", async () => {
+  const s = setup({ ask: async () => new Promise(() => {}) }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  const count = s.calls.length;
+  const pending = s.service.request(caller, id, "todo.lists.create", { displayName: "New list" }, undefined, "again-1").catch((error: Error) => error);
+  await waitFor(() => s.store.approvals.list().some((record) => record.state === "pending"));
+  await s.connect(true);
+  const AGAIN = "its Microsoft To Do account was connected again, so this change was cancelled; nothing was done. Ask again.";
+  expect(String(await pending)).toContain(AGAIN);
+  expect(s.store.approvals.list()[0]).toMatchObject({ state: "cancelled", detail: AGAIN, connection: id });
+  expect(s.calls.slice(count).filter((call) => call.url.includes("/todo/lists") && call.init?.method === "POST")).toEqual([]);
+});
+
 test("Reconnect keeps a bound bot that is disabled or held back now; a new connection still can't bind one", async () => {
   const s = setup();
   await s.connect();

@@ -581,13 +581,13 @@ async function importHeld(
       }
       for (const {house, tar} of skillArchives) {
         signal?.throwIfAborted();
-        await skillStorage.loadVolume(house, tar);
+        await skillStorage.loadVolume(house, tar, phase.suffix);
         done("written", join(skillsRoot, house));
         restored.push(`workspace ${house}'s shared skills`);
       }
       for (const { volume, tar } of restore) {
         signal?.throwIfAborted();
-        await runtime.loadVolume(volume, tar);
+        await runtime.loadVolume(volume, tar, phase.suffix);
         done("homes", `volume ${volume}`);
         restored.push(`volume ${volume}`);
         log(`volume ${volume}: ${used.includes(volume) ? "replaced" : "restored"}`);

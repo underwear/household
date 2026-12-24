@@ -280,6 +280,18 @@ async function budget(paths: Paths, house: string, values: Pick<MoreValues, "cpu
 const down = (sample: MetricSample) =>
   [sample.services?.docker === "down" ? "  Docker down" : "", sample.services?.proxy === "down" ? "  Docker proxy down" : ""].join("");
 
+/**
+ * What a restart or a stop with notice (not `now`) is about to do, said before it waits: ask the bot's harness to save
+ * its work, only while it runs; one gone is not asked (the daemon goes on at once), and that is said instead.
+ */
+async function sayNotice(paths: Paths, at: string, now: boolean | undefined, done: "restarted" | "stopped"): Promise<void> {
+  if (now) return;
+  // A daemon that cannot say (an older one without the route, or one that fails to look): said as before, and the
+  // restart or stop goes on; the daemon decides whether it waits.
+  const running = await api<{ running?: unknown }>(paths, "GET", `${at}/harness`).then((answer) => answer.running !== false, () => true);
+  say(running ? "asking the harness to save its work (up to three minutes)…" : `its harness is not running, so it is ${done} without waiting for it to save its work`);
+}
+
 async function showPet(paths: Paths, house: string, name: string): Promise<void> {
   const [view, metrics] = await Promise.all([api<HouseView>(paths, "GET", housePath(house)), api<Record<string, MetricSample | null>>(paths, "GET", `${housePath(house)}/metrics`)]);
   const pet = view.pets.find((each) => each.name === name);
@@ -533,13 +545,13 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
     return true;
   }
   if (verb === "disable" && rest.length === 0) {
-    if (!values.now) say("asking the harness to save its work (up to three minutes)…");
+    await sayNotice(paths, at, values.now, "stopped");
     await api(paths, "POST", `${at}/disable`, { mode: values.now ? "now" : "notify" });
     say(`bot '${pet}' of workspace '${house}' disabled: its VM is stopped, its files and memory stay`);
     return true;
   }
   if (verb === "restart" && rest.length === 0) {
-    if (!values.now) say("asking the harness to save its work (up to three minutes)…");
+    await sayNotice(paths, at, values.now, "restarted");
     await api(paths, "POST", `${at}/environment/restart`, { mode: values.now ? "now" : "notify" });
     say(`bot '${pet}' of workspace '${house}' restarted`);
     return true;

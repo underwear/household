@@ -23,6 +23,11 @@ export interface PetEnvironment {
   restartEnvironment(house: string, pet: string, mode?: "now" | "notify", notice?: RestartNotice): Promise<EnvironmentView>;
   /** A restart of the bot is under way (its harness saving its work first, or its VM restarting). */
   isRestarting?(house: string, pet: string): boolean;
+  /**
+   * Whether its harness runs now, so that a restart or a stop with notice asks it to save its work first; one known
+   * gone (its VM's main job exited) is not asked, and nothing waits for it.
+   */
+  harnessRunning?(house: string, pet: string): Promise<boolean>;
 }
 
 export function petEnvironment(config: ConfigStore, runtime: {

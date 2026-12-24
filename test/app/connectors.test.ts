@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
-import { buildConnectors, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions, type ConnectorService } from "../../src/app/connectors";
+import { buildConnectors, connectionGone, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions, type ConnectorService } from "../../src/app/connectors";
 import { ConnectorWrites, type ConnectorProvider } from "../../src/app/connector-writes";
-import { ProviderHealth } from "../../src/app/provider-health";
+import { connectorKey, ProviderHealth } from "../../src/app/provider-health";
 import { BotScopes } from "../../src/app/bot-scoped";
 import { GoogleConnectors } from "../../src/app/google-connectors";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
 import type { ConnectorSummary } from "../../src/core/connectors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { spyOn } from "bun:test";
 import type { House } from "../../src/core/household";
 
 function options(withWhatsApp: boolean): ConnectorOptions {
@@ -259,4 +260,66 @@ test("a connector's own approvals' fresh cards and closing lines reach it while 
   await connector!.repost!(["a-1"]);
   expect(connector!.closing!(record)).toBeUndefined();
   connector!.stop();
+});
+
+test("disconnecting any kind's connection cancels what waits for approval on it (a change, an email), saying which connector; another connection's change waits on", async () => {
+  // Slack's disconnect revokes its token at Slack, best effort: answered here, never sent anywhere.
+  const fetched = spyOn(globalThis, "fetch").mockImplementation((async () => Response.json({ ok: true })) as unknown as typeof fetch);
+  const base = options(true);
+  const store = base.store as SqliteStore;
+  const connectors = buildConnectors(base);
+  try {
+    for (const connector of connectors) connector.setHouses([HOUSE]);
+    const labels: Record<string, string> = { google: "Google", microsoft: "Microsoft To Do", mail: "email", slack: "Slack", whatsapp: "WhatsApp" };
+    const service = base.writes.service;
+    let made = 0;
+    /** A record waiting for approval on `connection` of `kind`, carried out by nothing here (never decided). */
+    const waiting = (kind: string, connection: string, keyNamespace: "writes" | "smtp" = "writes") => {
+      const id = `rec-${kind}-${++made}`;
+      service.create({
+        id, provider: `connector:${kind}`, operation: keyNamespace === "smtp" ? "messages.send" : "things.create", operationVersion: 1, house: "home", agent: "alice", incarnation: "life",
+        connection, accountId: "", account: "me", policy: "approval", durable: false, keyNamespace, idempotencyKey: `key-${made}`, requestHash: "hash", params: {}, fingerprint: "",
+        state: "preparing", cards: [], run: service.run, createdAt: Date.now(), updatedAt: Date.now(), expiresAt: Date.now() + 600_000, data: {},
+      }, { authorize: () => {}, execute: async () => ({}) });
+      expect(service.ask(id)).toBe(true);
+      return id;
+    };
+    for (const connector of connectors) {
+      const kind = connector.provider;
+      // Its connection, as its store keeps it (seeded after the reload: nothing is started for it).
+      store.set(`house.connectors.${kind}.v1`, JSON.stringify([{ id: `${kind}-1`, house: "home", pets: ["alice"], auth: "auth-1", token: "t" }, { id: `${kind}-2`, house: "home", pets: ["alice"], auth: "auth-2", token: "t" }]));
+      const gone = [waiting(kind, `${kind}-1`), ...(kind === "mail" ? [waiting(kind, `${kind}-1`, "smtp")] : [])];
+      const other = waiting(kind, `${kind}-2`);
+      const response = await connector.routes(new Request(`http://127.0.0.1/api/houses/home/connectors/${kind}/${kind}-1`, { method: "DELETE" }));
+      expect([kind, response?.status]).toEqual([kind, 200]);
+      for (const id of gone) {
+        const record = store.approvals.get(id)!;
+        const what = record.keyNamespace === "smtp" ? "this email was cancelled; nothing was sent" : "this change was cancelled; nothing was done";
+        expect([kind, record.state, record.detail, record.data.cause]).toEqual([kind, "cancelled", `its ${labels[kind]} account was disconnected, so ${what}.`, true]);
+      }
+      expect([kind, store.approvals.get(other)!.state]).toEqual([kind, "pending"]);
+      service.cancel(other, "done with it");
+    }
+  } finally {
+    for (const connector of connectors) connector.stop();
+    fetched.mockRestore();
+  }
+});
+
+test("the start's check of a change from before: its connection gone cancels it, naming its connector; a connector not working can't tell, so it waits on", () => {
+  const base = options(false);
+  const health = new ProviderHealth();
+  const connectors = buildConnectors({ ...base, health });
+  try {
+    for (const connector of connectors) connector.setHouses([HOUSE]);
+    base.store.set("house.connectors.slack.v1", JSON.stringify([{ id: "slack-1", house: "home", pets: ["alice"] }]));
+    const record = (connection: string) => ({ provider: "connector:slack", house: "home", connection, keyNamespace: "writes" as const });
+    expect(connectionGone(connectors, record("slack-1"))).toBeUndefined();
+    expect(connectionGone(connectors, record("slack-2"))).toBe("its Slack account was disconnected, so this change was cancelled; nothing was done.");
+    expect(connectionGone(connectors, { provider: "connector:whatsapp", house: "home", connection: "x", keyNamespace: "writes" })).toBeUndefined();
+    // An email: said as one, its connector in a sentence's words.
+    expect(connectionGone(connectors, { provider: "connector:mail", house: "home", connection: "mail-9", keyNamespace: "smtp" })).toBe("its email account was disconnected, so this email was cancelled; nothing was sent.");
+    health.degrade(connectorKey("slack"), "connector Slack", "it could not be started");
+    expect(connectionGone(connectors, record("slack-2"))).toBeUndefined();
+  } finally { for (const connector of connectors) connector.stop(); }
 });

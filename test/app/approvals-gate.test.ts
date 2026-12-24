@@ -335,6 +335,37 @@ test("a Slack message across a restart, through the real chat: a fresh card wher
   } finally { await daemon.stop(); }
 }, 30_000);
 
+test("a Slack change whose connection was disconnected while Household was stopped is cancelled at the start, saying so: its card closed with why, no fresh card, nothing posted", async () => {
+  const GONE = "its Slack account was disconnected, so this change was cancelled; nothing was done.";
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const received: Received[] = [];
+  const kinds = withSlack(received);
+  let daemon = await f.start({ connectorKinds: kinds });
+  try {
+    const connected = await f.api("POST", `/api/houses/${FIXTURE.house}/connectors/slack/connect`, { token: SLACK_TOKEN, pets: [FIXTURE.bot], writePolicy: "approval" });
+    const connection = (connected!.body as { id: string }).id;
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), WAIT);
+    void botCalls(f, "household_connectors_slack_request", { connection, operation: "chat.postMessage", clientRequestId: "gate-slack-gone", params: SLACK_WRITE_SAMPLES["chat.postMessage"]![1] });
+    await waitFor(() => records(f).some((each) => each.state === "pending" && each.cards.length === 1), WAIT);
+    const [asked] = records(f);
+    const first = asked!.cards[0]!;
+    await daemon.stop();
+    // Its connection dropped from the store while Household is stopped.
+    f.read((store) => store.set("house.connectors.slack.v1", JSON.stringify((JSON.parse(store.get("house.connectors.slack.v1")!) as { id: string }[]).filter((each) => each.id !== connection))));
+    const before = f.channel!.calls.length;
+    daemon = await f.start({ connectorKinds: kinds });
+    await waitFor(() => record(f, asked!.id).cards[0]!.closed === true, WAIT);
+    expect(record(f, asked!.id)).toMatchObject({ state: "cancelled", detail: GONE });
+    expect(record(f, asked!.id).cards).toHaveLength(1);
+    expect(shown(f, first.ref)).toEndWith(`Not sent: ${GONE}`);
+    await Bun.sleep(100);
+    expect(f.channel!.calls.slice(before).filter((each) => each.includes("{Send}"))).toEqual([]);
+    expect(await f.channel!.press(first.ref, 0, "Send")).toBe("No longer waiting");
+    expect(received).toEqual([]);
+  } finally { await daemon.stop(); }
+}, 30_000);
+
 /**
  * The workspace's every channel of a kind this build has no messenger for (B11), as a build without the messenger
  * plugins would see it (the registry of kinds is the build's: a kind no build knows stands in for one taken out), or

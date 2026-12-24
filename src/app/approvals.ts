@@ -393,6 +393,17 @@ export class ApprovalService {
     return this.end(id, ["preparing", "pending"], "cancelled", detail, undefined, error) !== undefined;
   }
 
+  /**
+   * Cancelled for a cause the owner should read on its card too (the connection it was asked on disconnected), as
+   * `cancel` cancels it: its record marked so (`data.cause`), its card saying `detail`, not that the request closed.
+   */
+  cancelFor(id: string, detail: string): boolean {
+    const live = this.live.get(id);
+    const record = this.store.get(id);
+    if (live?.lockedAt !== undefined || !record) return false;
+    return this.end(id, ["preparing", "pending"], "cancelled", detail, { data: { ...record.data, cause: true } }) !== undefined;
+  }
+
   /** Expired now if its time is over and nobody is deciding it (a card that closed unanswered at its end, say). */
   expireIfDue(id: string): void {
     const live = this.live.get(id);
@@ -752,6 +763,8 @@ export interface RestoredCheckDeps {
   /** Whether the bot's name is usable now (not being deleted). */
   active(house: string, agent: string): boolean;
   revoked(caller: { house: string; pet: string }): boolean;
+  /** Why it can't wait on for what it was asked through (the connection it was asked on gone), or nothing. */
+  connection?(record: StoredApproval): string | undefined;
 }
 
 /** Why a kept record is cancelled at the start's check, in the owner's words (`RESTORED_REFUSALS`). */
@@ -765,7 +778,7 @@ export const RESTORED_REFUSALS = {
 /**
  * The start's check of a record kept from the run before (`ApprovalService.adopt`), once the first reload placed the
  * bots (p2-design.md §4): it waits on only when the very life of the bot that asked is the one there now, placed and
- * enabled, its name not being deleted, and not revoked; else why not.
+ * enabled, its name not being deleted, not revoked, and what it was asked through still there (`connection`); else why not.
  */
 export function restoredCheck(deps: RestoredCheckDeps): (record: StoredApproval) => string | undefined {
   return (record) => {
@@ -773,6 +786,6 @@ export function restoredCheck(deps: RestoredCheckDeps): (record: StoredApproval)
     if (!deps.placed(record.house, record.agent)) return RESTORED_REFUSALS.notPlaced;
     if (!deps.active(record.house, record.agent)) return RESTORED_REFUSALS.notActive;
     if (deps.revoked({ house: record.house, pet: record.agent })) return RESTORED_REFUSALS.revoked;
-    return undefined;
+    return deps.connection?.(record);
   };
 }

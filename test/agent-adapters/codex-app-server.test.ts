@@ -28,6 +28,12 @@ test("API keys use an API-only placeholder and Terra is the economical default",
   expect(JSON.stringify(codexAppServer.useKey("openai", "sk-proj-real-test-key"))).not.toContain("real-test-key");
 });
 
+test("a value that is no OpenAI key points to the ChatGPT sign-in through Household, never to typing a subscription reference (refused when typed)", () => {
+  for (const value of ["hunter2", "codex-chatgpt:not valid!"]) {
+    expect(codexAppServer.useKey("openai", value)).toEqual({ problem: "not an OpenAI key: an OpenAI API key (sk-…), or a ChatGPT subscription signed in through Household (`house key codex <name>`, or Sign in on the admin's Keys page)" });
+  }
+});
+
 test("native permission modes keep approval policy, sandbox and reviewer independent; manual remains an alias", () => {
   expect(CODEX_MODES.options.map(option => option.id)).toEqual(["bypassPermissions", "autoReview", "readOnly"]);
   expect(CODEX_MODES.default).toBe("bypassPermissions");

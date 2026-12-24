@@ -74,6 +74,16 @@ test("restarting asks how: let the harness save its work first (the default), or
   expect(html).toContain('checked="" value="notify"');
   expect(html).toContain(">Restart</button>");
   expect(html.match(/<button/g)).toHaveLength(2); // Cancel and Restart: one way out, one way on
+  expect(html).toContain("Asks the harness to wrap up; restarts when done or after 3 min.");
+});
+
+test("restarting or disabling a bot whose harness is not running says nothing is asked or waited for, as the CLI does", async () => {
+  const { RestartDialog, DisableDialog } = await import("./components/bots");
+  const restart = renderToStaticMarkup(<RestartDialog house="work" pet={owl} onClose={() => {}} onRestarted={() => {}} running={false} />);
+  expect(restart).toContain("Its harness is not running, so nothing is asked and nothing waits: it restarts at once.");
+  expect(restart).not.toContain("Asks the harness to wrap up");
+  const disable = renderToStaticMarkup(<DisableDialog house="work" pet={owl} onClose={() => {}} onDisabled={() => {}} running={false} />);
+  expect(disable).toContain("Its harness is not running, so nothing is asked and nothing waits: it stops at once.");
 });
 
 test("a bot's Skills tab: its personal ones to edit, and a line to the workspace's and Household's", () => {

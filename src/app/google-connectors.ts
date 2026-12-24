@@ -211,7 +211,8 @@ export class GoogleConnectors {
       const items = this.read();
       const old = items.find(c => c.house === p.house && c.subject === identity.sub);
       // Reconnecting replaces this account's grants and services; no accumulated hidden permissions.
-      if (old) this.abort(old.id);
+      // A new connection in its place: what waits for approval on the old one is cancelled, saying so (its card, its bot).
+      if (old) { this.writes?.connectionRemoved("google", p.house, old.id, "Google", "reconnected"); this.abort(old.id); }
       const c: Connection = { id: randomUUID(), house: p.house, subject: identity.sub, email: identity.email, services, writable, pets, writePolicy: p.writePolicy, connectedAt: new Date(this.now()).toISOString(), accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt: this.expiry(tokens.expires_in), needsReconnect: false };
       this.write([...items.filter(i => i !== old), c]);
       return p.house;
@@ -239,10 +240,14 @@ export class GoogleConnectors {
     this.house(house);
     const items = this.read();
     if (!items.some(c => c.house === house && c.id === id)) throw new HouseholdError("Connection not found");
+    // What waits for approval on it is cancelled first, saying why (its card, its record, its bot).
+    this.writes?.connectionRemoved("google", house, id, "Google");
     this.abort(id); this.write(items.filter(c => c.house !== house || c.id !== id));
     // Google revocation affects the entire shared client grant, including other houses/installations.
     // Disconnect deletes this local connection only; the UI links to Google's account-wide revocation.
   }
+  /** Whether its connection `id` of workspace `house` is kept now (the start's check of what waited: `connectionGone`). */
+  connected(house: string, id: string) { return this.read().some(c => c.house === house && c.id === id); }
   available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
   private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }

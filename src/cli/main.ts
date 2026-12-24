@@ -5,7 +5,7 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, keyKind, knownAgents, knownCredentialSources } from "../app/agents";
+import { DEFAULT_AGENT, keyKind, knownAgents, knownCredentialSources, typedKeyProblem } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
@@ -422,7 +422,11 @@ async function main(argv: string[]): Promise<void> {
   if (command === "secret" && args.length > 0 && !["add", "set", "rm"].includes(args[0]!)) throw new UsageError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token goes with `house channel add`");
   if (command === "key" && args[0] === "add" && args.length === 2 && values.provider) {
     const houses = keyWorkspaces(values.houses);
-    const after = await config.addKey(args[1]!, { provider: values.provider, value: await keyValue(values.value), note: values.note, houses });
+    const value = await keyValue(values.value);
+    // A value only Household writes (a sign-in's reference, a bot's placeholder): refused now, never failing later.
+    const problem = typedKeyProblem(knownAgents(), value);
+    if (problem) throw new HouseholdError(problem);
+    const after = await config.addKey(args[1]!, { provider: values.provider, value, note: values.note, houses });
     // Said every time: a key for every workspace is easy to put a bot of the wrong account on.
     say(`key '${args[1]}' added: ${houses ? `only bots in ${houses.join(", ")} may run on it` : after.houses.length > 1 ? `every workspace's bots may run on it (${after.houses.map(({ name }) => name).join(", ")}); limit it with --workspaces a,b` : "every workspace's bots may run on it"}`);
     return notifyDaemon(paths);

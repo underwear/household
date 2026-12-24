@@ -5,7 +5,7 @@ import type { MailSendState, MailSendView } from "../core/mail-connectors";
 import { basisBlobs, basisPreview, type StoredApproval } from "../infra/approval-store";
 import { MAIL_APPROVAL_OPERATIONS, MAIL_PROVIDER, mailSendFields, type MailSendContent } from "../infra/mail/operations";
 import type { OwnerCard, PostedCard } from "./chat";
-import { closingCard, connectorWriteCard, connectorWriteResult, type ApprovalCardHooks, type ConnectorWriteView } from "./connector-writes";
+import { causeOf, closingCard, connectorWriteCard, connectorWriteResult, type ApprovalCardHooks, type ConnectorWriteView } from "./connector-writes";
 
 /*
  * An email sent through an Email connection is a stored approval (`approvals`, key space `smtp`). What anyone is shown
@@ -32,6 +32,8 @@ export interface MailCardView {
   decidedIn?: "admin" | "cli";
   /** Sent, its copy in Sent not saved or not confirmed: said after «Sent ✓» (`sentCopyNote`). */
   note?: string;
+  /** Cancelled for a cause of its own (its connection disconnected): what its card says. */
+  cause?: string;
 }
 
 /** An email's state as a card's end reads it (the one card builder's, as a connector's change). */
@@ -42,6 +44,7 @@ const asCard = (send: MailCardView): ConnectorWriteView => ({
   id: send.id, provider: "mail", connection: send.connection, account: send.account, operation: "messages.send", params: {}, state: CARD_STATE[send.state],
   expiresAt: send.expiresAt, preview: send.preview, ...(send.detail !== undefined ? { detail: send.detail } : {}), ...(send.approved ? { approved: true as const } : {}),
   ...(send.restarted ? { restarted: true as const } : {}), ...(send.decidedIn ? { decidedIn: send.decidedIn } : {}), ...(send.note !== undefined ? { note: send.note } : {}),
+  ...(send.cause !== undefined ? { cause: send.cause } : {}),
 });
 
 /**
@@ -133,6 +136,7 @@ export function mailCardOf(record: StoredApproval): MailCardView | undefined {
     id: record.id, connection: send.connection, account: record.account, preview, expiresAt: send.expiresAt, state: send.state,
     ...(send.detail !== undefined ? { detail: send.detail } : {}), ...(approved ? { approved: true as const } : {}),
     ...(record.endReason !== undefined && record.state === "cancelled" ? { restarted: true as const } : {}),
+    ...causeOf(record),
     ...(record.decidedBy?.via === "admin" || record.decidedBy?.via === "cli" ? { decidedIn: record.decidedBy.via } : {}),
     ...(note !== undefined ? { note } : {}),
   };

@@ -248,12 +248,14 @@ test("house approvals over the control socket: listed with its workspace and bot
     expect(said).toContain(`Send: house approvals approve a1b2c3d4 --fingerprint ${fingerprint.slice(0, 16)}`);
     await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], {})).rejects.toThrow("approving takes the fingerprint of what you were shown");
     await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: "0123456789abcdef" })).rejects.toThrow("it changed since you saw it");
-    // The 16 characters shown, exactly: fewer (a prefix of it) or more are not what was shown.
-    for (const given of [fingerprint.slice(0, 8), fingerprint.slice(0, 15), fingerprint.slice(0, 17), fingerprint]) {
-      await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: given })).rejects.toThrow("the 16 characters");
+    // The 16 characters shown, or the whole 64 the API returns, exactly: fewer (a prefix of it) or more are not what was shown.
+    for (const given of [fingerprint.slice(0, 8), fingerprint.slice(0, 15), fingerprint.slice(0, 17), fingerprint.slice(0, 63), `${fingerprint}0`]) {
+      for (const verb of ["approve", "deny"]) await expect(runApprovals(paths, "approvals", [verb, "a1b2c3d4"], { fingerprint: given })).rejects.toThrow("the 16 characters house approvals show a1b2c3d4 printed, or the full 64 the API returns");
     }
-    // Nothing of this run carries it out (it was not asked for through a connector here): refused, saying so.
-    await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: fingerprint.slice(0, 16) })).rejects.toThrow("Nothing here can carry it out now");
+    // A whole fingerprint is compared whole: one that differs past the 16 shown is not it.
+    for (const verb of ["approve", "deny"]) await expect(runApprovals(paths, "approvals", [verb, "a1b2c3d4"], { fingerprint: `${fingerprint.slice(0, 63)}${fingerprint.endsWith("0") ? "1" : "0"}` })).rejects.toThrow("it changed since you saw it");
+    // Nothing of this run carries it out (it was not asked for through a connector here): refused, saying so; the short and the whole one alike.
+    for (const given of [fingerprint.slice(0, 16), fingerprint, fingerprint.toUpperCase()]) await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: given })).rejects.toThrow("Nothing here can carry it out now");
     expect(deps.records.approvals.get("a1b2c3d4-0000-4000-8000-000000000001")!.state).toBe("pending");
     expect((await status(paths.socket))!.approvals).toEqual({ waiting: 1, unreadable: 0 });
   } finally {
@@ -2421,11 +2423,16 @@ async function busyBot(relaunchClock?: ReturnType<typeof fakeClock>, extra: (run
   const typed = (text: string) => runtime.execs.some((exec) => exec.includes(text));
   /** What Household typed that holds `text`, as the harness's prompt hook gives it back. */
   const prompt = (text: string) => runtime.execs.find((exec) => exec.includes("load-buffer") && exec.includes(text))!.split(" < ").slice(1).join(" < ");
+  /** Whether Household submitted what it typed that holds `text` (Enter pressed after its paste): what a harness takes as a prompt. */
+  const submitted = (text: string) => {
+    const pasted = runtime.execs.findIndex((exec) => exec.includes("load-buffer") && exec.includes(text));
+    return pasted >= 0 && runtime.execs.slice(pasted + 1).some((exec) => exec.includes("send-keys") && exec.endsWith(" Enter"));
+  };
   await postEvent(paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: "long work" }); // mid-turn
   runtime.calls = [];
   runtime.execs = [];
   const toggle = () => api("PUT", "/api/houses/work/features", { features: { preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
-  return { paths, lines, daemon, api, state, vmCalls, typed, prompt, toggle, runtime, config };
+  return { paths, lines, daemon, api, state, vmCalls, typed, prompt, submitted, toggle, runtime, config };
 }
 const RELAUNCHED = ["stop household.work.sibling", "launch household.work.sibling", "start household.work.sibling"];
 
@@ -2476,7 +2483,10 @@ test("after a restart with notice or Restart now, the next feature toggle mid-tu
       await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply its changed permission mode, saving its work first")));
       if (how === "notice") {
         await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
-        await waitFor(() => bot.typed("Save your work"));
+        // The harness takes the notice as a real one does: once Household submitted it (Enter after its paste). Taken
+        // before, its turn would end while the send still waits to press Enter, and that send would end later, at any
+        // point of what follows, logging its submission as uncertain.
+        await waitFor(() => bot.submitted("Save your work"), 5000);
         await postEvent(bot.paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: bot.prompt("Save your work") });
         await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
       } else expect((await bot.api("POST", "/api/houses/work/pets/sibling/environment/restart", { mode: "now" }))!.status).toBe(200);
@@ -2489,6 +2499,8 @@ test("after a restart with notice or Restart now, the next feature toggle mid-tu
       await waitFor(() => bot.lines.slice(logged).some((line) => line.includes("bot work/sibling: restarts")));
       expect([how, bot.lines.slice(logged).filter((line) => line.includes("bot work/sibling: restart"))]).toEqual([how, ["bot work/sibling: restarts to apply its changed instructions once it is idle"].map((text) => expect.stringContaining(text))]);
       expect(await bot.state()).toBe("restarting");
+      // The notice, when one was sent, was submitted once: nothing of its send is left to end later.
+      expect([how, bot.lines.filter((line) => line.includes("restart notification"))]).toEqual([how, []]);
     } finally { await bot.daemon.stop(); }
   }
 });
@@ -4640,6 +4652,32 @@ test("restarting or stopping a bot whose harness is known gone (its VM's main jo
       expect(lines.some((line) => line.includes("restart grace period expired"))).toBe(false);
     } finally { await daemon.stop(); }
   }
+}, 20_000);
+
+test("house bot restart and disable say they ask the harness to save its work only when it runs; one gone is not asked, and they say so", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  const daemon = await startDaemon({ ...deps, harnessClock: fakeClock() });
+  try {
+    const harness = async () => (await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "GET", path: "/api/houses/work/pets/sibling/harness" }))!.body;
+    expect(await harness()).toEqual({ running: true });
+    // A bot that is not there: not found, never "running".
+    expect(await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "GET", path: "/api/houses/work/pets/nobody/harness" })).toMatchObject({ status: 404, body: { error: "bot not found" } });
+    // Restart now asks nothing of it, and says nothing of saving.
+    const now = await said(() => runMore(paths, "pet", ["restart", "work", "sibling"], { now: true }));
+    expect(now).toEqual({ out: ["bot 'sibling' of workspace 'work' restarted"], err: [] });
+    // Its harness's process is over; its VM runs on.
+    runtime.containers.get("household.work.sibling")!.state = "exited";
+    expect(await harness()).toEqual({ running: false });
+    const restarted = await said(() => runMore(paths, "pet", ["restart", "work", "sibling"], {}));
+    expect(restarted).toEqual({ out: ["its harness is not running, so it is restarted without waiting for it to save its work", "bot 'sibling' of workspace 'work' restarted"], err: [] });
+    runtime.containers.get("household.work.sibling")!.state = "exited";
+    const stopped = await said(() => runMore(paths, "pet", ["disable", "work", "sibling"], {}));
+    expect(stopped).toEqual({ out: ["its harness is not running, so it is stopped without waiting for it to save its work", "bot 'sibling' of workspace 'work' disabled: its VM is stopped, its files and memory stay"], err: [] });
+    for (const out of [restarted.out, stopped.out]) expect(out.join("\n")).not.toContain("asking the harness");
+  } finally { await daemon.stop(); }
 }, 20_000);
 
 test("a disabled bot whose harness is gone is never started by the watch", async () => {

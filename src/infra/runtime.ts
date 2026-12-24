@@ -36,8 +36,9 @@ export interface ContainerRuntime {
   /**
    * Replaces the volume's files with those of tar `file` (modes and file times kept; owner: the pets' uid; the
    * volume's own dir as it is), creating it if missing. The old files go only once the new ones are all unpacked.
+   * `restore`: the restore it is part of (its record's suffix), so that only its own `--abandon` puts the old files back.
    */
-  loadVolume(volume: string, file: string): Promise<void>;
+  loadVolume(volume: string, file: string, restore?: string): Promise<void>;
   /** Kills the calls running now (an image build, say), so a shutdown does not wait for them; later calls run. */
   cancel(): void;
 }

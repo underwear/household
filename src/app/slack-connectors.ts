@@ -179,7 +179,8 @@ export class SlackConnectors {
     if (!/^T[A-Z0-9]+$/.test(teamId) || !/^[UW][A-Z0-9]+$/.test(userId) || data.bot_id) throw new HouseholdError("Use a user token, not a Slack bot token");
     if (!scopes.length || scopes.some(s => !([...SLACK_READ_SCOPES, ...SLACK_WRITE_SCOPES, "identify"] as string[]).includes(s))) throw new HouseholdError("Use a dedicated token with only the documented Slack connector scopes");
     const items = this.read(), old = items.find(c => c.house === house && c.teamId === teamId && c.userId === userId);
-    if (old) this.abort(old.id);
+    // A new connection in its place: what waits for approval on the old one is cancelled, saying so (its card, its bot).
+    if (old) { this.writes?.connectionRemoved("slack", house, old.id, "Slack", "reconnected"); this.abort(old.id); }
     const c: Connection = { id: randomUUID(), house, token, writePolicy, allowWrite: allowWrite && SLACK_WRITE_SCOPES.some(scope => scopes.includes(scope)), teamId, team: data.team ?? teamId, userId, user: data.user ?? userId, scopes, pets, connectedAt: new Date(this.now()).toISOString(), needsReconnect: false, ...rotation };
     this.write([...items.filter(i => i !== old), c]); return this.view(c);
   }
@@ -254,10 +255,14 @@ export class SlackConnectors {
     const items = this.read();
     const gone = items.find(c => c.house === house && c.id === id);
     if (!gone) throw new HouseholdError("Connection not found");
+    // What waits for approval on it is cancelled first, saying why (its card, its record, its bot).
+    this.writes?.connectionRemoved("slack", house, id, "Slack");
     this.abort(id); this.write(items.filter(c => c !== gone));
     // Revoked at Slack too, so the token is dead everywhere; best effort: offline, it is gone from here all the same.
     void slackRead(this.fetcher, gone.token, "auth.revoke").catch(() => {});
   }
+  /** Whether its connection `id` of workspace `house` is kept now (the start's check of what waited: `connectionGone`). */
+  connected(house: string, id: string) { return this.read().some(c => c.house === house && c.id === id); }
   available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
   private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
