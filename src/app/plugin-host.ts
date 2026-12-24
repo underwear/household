@@ -200,6 +200,14 @@ function timed<T>(promise: Promise<T>, ms: number, words: string): Promise<T> {
 }
 class TimedOut extends Error {}
 
+/** The values of a channel config's secret fields, by its kind as the plugin described it (its token among them). */
+function secretFieldValues(entry: { described?: Described }, config: { kind: string } & Record<string, unknown>): string[] {
+  const kind = entry.described?.messenger?.kinds.find((each) => each.spec.kind === config.kind)?.spec;
+  const keys = new Set(["token", ...(kind?.fields ?? []).filter((field) => field.secret).map((field) => field.key)]);
+  const fields = config.fields && typeof config.fields === "object" ? config.fields as Record<string, unknown> : {};
+  return [...keys].flatMap((key) => [config[key], fields[key]]).filter((value): value is string => typeof value === "string" && value.length > 0);
+}
+
 /** Whether a JSON Schema names an identity property at any depth. */
 function identityProperty(schema: unknown, depth = 0): string | undefined {
   if (!schema || typeof schema !== "object" || depth > 32) return undefined;
@@ -213,8 +221,24 @@ function identityProperty(schema: unknown, depth = 0): string | undefined {
   return undefined;
 }
 
+/** A channel the config wants open, as core asks a messenger of it (P3.1's `WantedChannel`, what the host reads of it). */
+export interface WantedByCore { id: string; house: { name: string }; config: { kind: string } & Record<string, unknown> }
+
+/** What a plugin's messenger opened, as core takes it (P3.1's `Opened`). */
+export type OpenedByPlugin = { channel: object; problem?: undefined } | { channel?: undefined; problem: string };
+
+/** The longest problem line a plugin's messenger may have logged and shown. */
+const MESSENGER_PROBLEM_MAX = 300;
+
+/** The members every `Channel` has (core/channel.ts): what a plugin's channel must have to be taken as one. */
+const CHANNEL_METHODS = ["isSender", "start", "stop", "post", "notice", "setChoices", "resolve", "delivered", "react"] as const;
+const isChannelShaped = (value: unknown): value is object =>
+  !!value && typeof value === "object" && typeof (value as { inbox?: unknown }).inbox === "string" && CHANNEL_METHODS.every((name) => typeof (value as Record<string, unknown>)[name] === "function");
+
 export class PluginHost {
   private readonly entries = new Map<string, Entry>();
+  /** Whose each channel instance a plugin's messenger gave is: its plugin and its workspace, for good. */
+  private readonly channelOwners = new WeakMap<object, { plugin: string; house: string }>();
   private generations = 0;
   private readonly lib = pluginLib();
   private recordsProblem: string | undefined;
@@ -822,6 +846,66 @@ export class PluginHost {
         }
       },
     };
+  }
+
+  /**
+   * The messengers of the plugins on (`Contributions.messenger`), each wrapped for core's `openChannels` (P3.1's
+   * `MessengerContribution`): refused once its activation ends, its throw the plugin's (degraded), and what it gives
+   * back taken only as far as it can be trusted. A channel must have a channel's shape. An instance it gave for one
+   * workspace is that workspace's for good (`channelOwners`, never cleared): given later for another, after a reload
+   * without it or not, it stays closed, so no workspace's posts go through another's channel. A problem it states is
+   * its own text: redacted of every secret Household knows and of its channels' own secret fields, and cut short.
+   */
+  messengers(): { id: string; reconcile(wanted: readonly WantedByCore[], reserved: ReadonlySet<number>): ReadonlyMap<string, OpenedByPlugin> }[] {
+    return this.sorted().filter((entry) => entry.activation?.gen.alive && entry.activation.contributions.messenger).map((entry) => {
+      const activation = entry.activation!;
+      const contribution = activation.contributions.messenger!;
+      return {
+        id: entry.id,
+        reconcile: (wanted, reserved) => {
+          let given: unknown;
+          try {
+            given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile([...wanted], reserved));
+            if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels");
+          } catch (error) {
+            if (error instanceof PluginFailure) this.degrade(entry, error.reason);
+            throw error;
+          }
+          const secrets = wanted.flatMap((channel) => secretFieldValues(entry, channel.config));
+          const said = (text: string) => this.messengerProblem(entry, text, secrets);
+          const out = new Map<string, OpenedByPlugin>();
+          for (const channel of wanted) {
+            if (!given.has(channel.id)) continue;
+            const opened: unknown = given.get(channel.id);
+            const problem = opened && typeof opened === "object" ? (opened as { problem?: unknown }).problem : undefined;
+            const instance = opened && typeof opened === "object" ? (opened as { channel?: unknown }).channel : undefined;
+            if (instance === undefined) { out.set(channel.id, { problem: said(typeof problem === "string" ? problem : "it gave nothing for this channel") }); continue; }
+            if (!isChannelShaped(instance)) { out.set(channel.id, { problem: said("it gave something that is not a channel") }); continue; }
+            const house = channel.house.name;
+            const owner = this.channelOwners.get(instance);
+            if (owner !== undefined && (owner.plugin !== entry.id || owner.house !== house)) {
+              out.set(channel.id, { problem: said(`it gave the channel it opened for workspace ${owner.house} for workspace ${house}: it stays closed`) });
+              continue;
+            }
+            this.channelOwners.set(instance, { plugin: entry.id, house });
+            out.set(channel.id, { channel: instance });
+          }
+          return out;
+        },
+      };
+    });
+  }
+
+  /** A problem a plugin's messenger states, as core may log and show it: its plugin named, redacted, at most 300 characters. */
+  private messengerProblem(entry: Entry, text: string, secrets: readonly string[]): string {
+    let words: string;
+    try {
+      words = this.deps.redact(String(text));
+      for (const secret of secrets) if (secret.length >= 4) words = words.split(secret).join("[redacted]");
+    } catch { words = "(its words withheld: they could not be redacted)"; }
+    words = words.replace(/[\p{Cc}\p{Cf}]+/gu, " ");
+    const line = `plugin ${entry.label}: ${words}`;
+    return line.length > MESSENGER_PROBLEM_MAX ? `${line.slice(0, MESSENGER_PROBLEM_MAX - 1)}…` : line;
   }
 
   /** What the plugins on contribute besides tools (for the seams later slices wire: context, prompt, bots' data, routes). */

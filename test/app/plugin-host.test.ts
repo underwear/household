@@ -421,3 +421,48 @@ describe("turning a local plugin on again while Household runs (§3.3)", () => {
   });
 });
 
+
+describe("a plugin's messenger, as core's openChannels takes it (P3.1 seam)", () => {
+  /** A channel's shape, enough for core to take it as one. */
+  const channel = () => ({ inbox: "inbox", isSender: () => false, start: () => {}, stop: async () => {}, post: async () => [], notice: async () => [], setChoices: async () => {}, resolve: async () => {}, delivered: async () => {}, react: async () => {} });
+  const wanted = (house: string, key: string, extra: Record<string, unknown> = {}) => ({ id: `${house}/${key}`, house: { name: house }, config: { kind: "chat-room", ...extra } });
+
+  test("an instance given for one workspace is that workspace's for good, even after a reload without it", async () => {
+    const shared = channel();
+    let answer: Map<string, unknown> = new Map();
+    const { host } = setup({ bundled: [bundled("chatty", { activate: () => ({ messenger: { reconcile: () => answer } }) }, { grants: ["messenger"] })] });
+    await start(host, on("chatty"));
+    const [messenger] = host.messengers();
+    answer = new Map([["work/x", { channel: shared }]]);
+    expect(messenger!.reconcile([wanted("work", "x")], new Set()).get("work/x")).toEqual({ channel: shared });
+    answer = new Map();
+    expect(messenger!.reconcile([], new Set()).size).toBe(0);
+    answer = new Map([["home/y", { channel: shared }]]);
+    expect(messenger!.reconcile([wanted("home", "y")], new Set()).get("home/y")).toEqual({ problem: "plugin Chatty: it gave the channel it opened for workspace work for workspace home: it stays closed" });
+  });
+
+  test("its problems are redacted (Household's secrets, its channels' secret fields), cut short; a channel must look like one; once off it is refused", async () => {
+    let answer: Map<string, unknown> = new Map();
+    const { host } = setup({ bundled: [bundled("chatty", { activate: () => ({ messenger: { reconcile: () => answer } }) }, { grants: ["messenger"] })] });
+    await start(host, on("chatty"));
+    const [messenger] = host.messengers();
+    answer = new Map([
+      ["work/a", { problem: `token tok-1234567 refused, s3cret too${"x".repeat(400)}` }],
+      ["work/b", { channel: { inbox: "x" } }],
+      ["work/c", {}],
+      ["work/other", { channel: channel() }],
+    ]);
+    const opened = messenger!.reconcile([wanted("work", "a", { token: "tok-1234567" }), wanted("work", "b"), wanted("work", "c")], new Set());
+    const problem = (opened.get("work/a") as { problem: string }).problem;
+    expect(problem.startsWith("plugin Chatty: token [redacted] refused, [redacted] too")).toBe(true);
+    expect(problem.length).toBe(300);
+    expect(opened.get("work/b")).toEqual({ problem: "plugin Chatty: it gave something that is not a channel" });
+    expect(opened.get("work/c")).toEqual({ problem: "plugin Chatty: it gave nothing for this channel" });
+    expect(opened.has("work/other")).toBe(false);
+    answer = "not a map" as never;
+    expect(() => messenger!.reconcile([], new Set())).toThrow("plugin Chatty: its messenger's reconcile gave no map of channels");
+    expect(view(host, "chatty").state).toBe("degraded");
+    await host.reconcile({});
+    expect(() => messenger!.reconcile([], new Set())).toThrow("plugin Chatty is turned off");
+  });
+});
