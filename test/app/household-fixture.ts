@@ -158,7 +158,7 @@ export async function householdFixture(options: { database?: string; channels?: 
       // Plugins' data in the database as `runDaemon` gives it (memory's among them), unless the test gives its own.
       const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...extra.plugins };
       const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra, plugins }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
-      return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes() };
+      return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes(), context: (house: string, pet: string) => daemon.context(house, pet) };
     },
     /** What the database holds now, read on a connection of its own. */
     read: <T>(look: (store: SqliteStore) => T): T => {

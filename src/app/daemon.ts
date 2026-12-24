@@ -842,12 +842,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // The context blocks, as a list: each plugin's on (memory's among them: its switch on in the workspace, read for the bot
     // whose data the agent uses: a sideworker's parent), then the house's scouts. Their revisions in one, so a change to
     // any sends them all again. None for a scout run (nor a probe: no bot of the config).
-    memoryContext: (house, pet) => {
-      if (scouts.isScout({house,pet})) return {revision:0,text:""};
-      // Only pets call scouts: a sideworker gets its memory without them.
-      const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find(each => each.name === house) ?? {}, pet);
-      return joinContext([...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
-    },
+    memoryContext: (house, pet) => contextOf(house, pet),
     attachments: new AttachmentFetcher((house, place, attachment, signal) => chat.download(house, place, attachment, signal), inboxes, events, () => timezone, undefined, (house, pet) => {
       // A scout's home is in its run's storage, not among the pets' homes.
       const scout = placed.find(p => p.house === house && p.pet === pet)?.scout;
@@ -1843,6 +1838,13 @@ export async function startDaemon(deps: DaemonDeps) {
    * (`BotScopes`): a bot placed again under its name, even in this reload, finds none of it. Every store and service
    * that keeps something of a bot by its name is registered here (test/app/bot-scoped.test.ts scans for one missing).
    */
+  /** The context blocks an agent is sent (see `memoryContext` below): read when its next message goes out. */
+  const contextOf = (house: string, pet: string) => {
+    if (scouts.isScout({ house, pet })) return { revision: 0, text: "" };
+    // Only pets call scouts: a sideworker gets its memory without them.
+    const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find((each) => each.name === house) ?? {}, pet);
+    return joinContext([...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
+  };
   const botScopes = new BotScopes({ scope: "records", forgetBot: (house, pet) => records.forgetBot(house, pet) }, [
     { scope: "mailbox", forgetBot: (house, pet) => delivery.forget(house, pet) },
     { scope: "chat places", forgetBot: (house, pet) => chat.forget(house, pet) },
@@ -3009,6 +3011,8 @@ export async function startDaemon(deps: DaemonDeps) {
   return {
     /** What a bot's deletion forgets the bot in (`BotScopes`), in order. */
     botScopes: () => botScopes.scopes(),
+    /** The context blocks `pet` would be sent with its next message now (the plugins' on, the scouts'). */
+    context: (house: string, pet: string) => contextOf(house, pet).text,
     /**
      * `text` as the owner's log may keep it: every secret Household holds now or has seen since the start taken out
      * (`loggedSecrets`), with every credential shape. Throws when one of them cannot be read.

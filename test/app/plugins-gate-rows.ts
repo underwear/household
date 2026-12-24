@@ -76,6 +76,8 @@ export function gateRows(source: Source): void {
           }
           // Nor for S, which A writes to.
           expect(await toWorker(g, `to the worker, ${variant}`)).not.toContain("household-memory");
+          // What each would be sent now, as the daemon makes it: no memory block.
+          expect([g.hasMemoryBlock(A), g.hasMemoryBlock(B), g.hasMemoryBlock(S)]).toEqual([false, false, false]);
         } finally {
           await running.stop();
         }
@@ -145,6 +147,7 @@ export function gateRows(source: Source): void {
         expect(await g.answer(B, "still here, B?", "Yes, B.")).toMatchObject({ place: `pet:${B}@c3` });
         expect(await g.call(A, "memory_get", { key: "core" })).toMatchObject({ value: CORE_A, revision: 2 });
         expect(given(g, VM_B, "still here, B?")).toContain("household-memory");
+        expect([g.hasMemoryBlock(A), g.hasMemoryBlock(B), g.hasMemoryBlock(S)]).toEqual([true, true, true]);
         before.lastPlaces = snapshot(g).lastPlaces; // B answered in the web chat
         unchanged(g, before);
       } finally {
@@ -185,6 +188,7 @@ export function gateRows(source: Source): void {
         expect(await g.answer(A, "what do you remember?", "Nothing now.")).toMatchObject({ place: expect.stringMatching(/^pet:sibling@/) });
         expect(await asked).toEqual({ status: 200, text: "Nothing now." });
         expect(given(g, VM_A, "what do you remember?")).not.toContain("household-memory");
+        expect([g.hasMemoryBlock(A), g.hasMemoryBlock(B), g.hasMemoryBlock(S)]).toEqual([false, false, false]);
         unchanged(g, before);
       } finally {
         await daemon.stop();
@@ -200,6 +204,7 @@ export function gateRows(source: Source): void {
         expect((await g.api("PUT", `/api/houses/${FIXTURE.house}/features`, features(false)))!.status).toBe(200);
         expect([await g.memoryTools(A), await g.memoryTools(S), await g.memoryTools(B)]).toEqual([[], [], []]);
         expect(await toWorker(g, "second, with the switch off")).not.toContain("household-memory");
+        expect([g.hasMemoryBlock(A), g.hasMemoryBlock(B), g.hasMemoryBlock(S)]).toEqual([false, false, false]);
         expect((await g.webWrite(A, "no notes now?"))!.status).toBe(200);
         await g.answer(A, "no notes now?", "None.");
         expect(given(g, VM_A, "no notes now?")).not.toContain("household-memory");
@@ -208,6 +213,7 @@ export function gateRows(source: Source): void {
         expect((await g.api("PUT", `/api/houses/${FIXTURE.house}/features`, features(true)))!.status).toBe(200);
         expect((await g.memoryTools(S)).length).toBe(6);
         expect(await toWorker(g, "third, with the switch on again")).toContain(`<household-memory>\n{"key":"core","revision":2,"value":${JSON.stringify(CORE_A)}`);
+        expect([g.hasMemoryBlock(A), g.hasMemoryBlock(B), g.hasMemoryBlock(S)]).toEqual([true, true, true]);
         // household.yaml as it was but for the switch, now written as on.
         expect(configSnapshot(g)).toBe(before.config.replace("      httpChannels: true\n", "      httpChannels: true\n      memory: true\n"));
         before.config = configSnapshot(g);

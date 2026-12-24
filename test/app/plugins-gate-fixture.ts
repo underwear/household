@@ -272,6 +272,13 @@ export async function gateFixture(options: { source?: Source } = {}) {
       await waitFor(() => [A, B, S].every((pet) => f.gateway.policy.tokens.some((entry) => entry.pet === pet)), 10_000);
       return daemon;
     },
+    /**
+     * The context blocks `pet` would be sent with its next message now, as the running daemon makes them (a block only
+     * goes again when it changes, so what an agent was last given proves nothing of what it would get).
+     */
+    context: (pet: string) => daemon.context(FIXTURE.house, pet),
+    /** Whether `pet` would be sent memory's block now. */
+    hasMemoryBlock: (pet: string) => daemon.context(FIXTURE.house, pet).includes("<household-memory>"),
     /** The database's file. */
     database: fixtureDatabase(f.paths.stateDir),
     /** A request to the endpoint: its status and text, or the error a closed port gives. */
