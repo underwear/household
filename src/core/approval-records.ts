@@ -263,7 +263,7 @@ export const RESTART_DETAIL: Readonly<Record<RestartReason, string>> = {
   "not-durable": "Household restarted before you decided; nothing was done.",
   "no-incarnation": "Household restarted and can't tell which bot asked for this; nothing was done.",
   "no-provider": "What would carry it out is not available any more, so it was cancelled; nothing was done.",
-  "no-operation": "Household was updated and no longer runs this change as it was asked; nothing was done. Ask again.",
+  "no-operation": "A different version of Household runs now, and it does not run this change as it was asked; nothing was done. Ask again.",
   "no-blob": "Household restarted and lost what this change carries; nothing was done.",
 };
 

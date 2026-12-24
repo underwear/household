@@ -26,8 +26,11 @@ const FILE_MAX = 64 * 1024 * 1024;
 const PAIRING_MS = 300_000;
 /** How long an approved change waits for WhatsApp to take it: a text or reaction, a file (its upload first). */
 const SEND_MS = 120_000, FILE_SEND_MS = 600_000;
-/** What a change carried out says of itself: sent by Household's linked device, its delivery not confirmed by WhatsApp. */
-export const SENT_FROM_DEVICE = "Sent from this device, its delivery not confirmed by WhatsApp.";
+/**
+ * What a change carried out says of itself: sent by Household's linked device, its delivery not confirmed by WhatsApp.
+ * Its card says it after «Sent ✓ 08:41; », so it never says «Sent» again.
+ */
+export const SENT_FROM_DEVICE = "WhatsApp has not confirmed its delivery (it went out from Household's linked device).";
 interface Connection {
   id: string; house: string; name?: string; phone: string; jid: string; account?: string;
   /** The pairing whose keys this connection runs on. */

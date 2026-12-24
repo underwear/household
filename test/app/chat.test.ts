@@ -4371,7 +4371,7 @@ test("an email's card closed after a restart says how it ended: no fresh card (u
     await after.mail.repost(after.service.adopt(() => undefined));
     expect({ why, cards: after.records.approvals.get(record!.id)!.cards.length }).toEqual({ why, cards: 1 });
     expect(await after.close()).toBe(1);
-    expect({ why, line: after.run.opened[0]!.replaced.at(-1)!.text.split("\n").at(-1) }).toEqual({ why, line: why === "little time" ? "Household restarted: decide in the admin (Approvals)" : "Not sent: Household was updated and no longer runs this change as it was asked; nothing was done. Ask again." });
+    expect({ why, line: after.run.opened[0]!.replaced.at(-1)!.text.split("\n").at(-1) }).toEqual({ why, line: why === "little time" ? "Household restarted: decide in the admin (Approvals)" : "Not sent: A different version of Household runs now, and it does not run this change as it was asked; nothing was done. Ask again." });
     expect(after.calls.filter((call) => call.op === "send")).toEqual([]);
     await after.run.chat.stop();
   }
