@@ -13,6 +13,7 @@ import { HouseholdError } from "../core/errors";
 import { mayUseTool, type AgentProfile } from "../core/agent-profile";
 import type { FailureLog } from "./bot-errors";
 import type { Fence } from "./revocations";
+import type { HouseFeature } from "../core/house-features";
 
 /**
  * One source of the tools Household's MCP server serves bots: the chat's, memory, crons, scouts, the connectors, and
@@ -31,12 +32,16 @@ export interface ToolProvider {
   id: string;
   /** What it is, in the owner's words, as status says it when it is not working; its `id` unless given. */
   label?: string;
-  /** The workspace switch that turns its tools on, if any: a feature of Household's own, or a plugin's (its id). */
-  feature?: string;
+  /** The workspace switch that turns its tools on, if any: a feature of Household's own, or a plugin's (its id, `pluginSwitch`). */
+  feature?: HouseFeature | PluginSwitch;
   /** The secret values it keeps, if any (a connector's tokens): what a log line on its failure is redacted of. */
   secrets?: () => readonly string[];
   tools(): McpTool<PetIdentity>[];
 }
+
+/** A plugin's workspace switch, named by its id: only `pluginSwitch` makes one, so a typo in a core provider's feature fails the build. */
+export type PluginSwitch = string & { readonly pluginSwitch: true };
+export const pluginSwitch = (id: string): PluginSwitch => id as PluginSwitch;
 
 /** What the agent API is built from: who a caller is, its tools by provider, and what wraps each call. */
 export interface AgentRoutesOptions {

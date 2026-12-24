@@ -2,7 +2,7 @@ import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, spyOn, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentRoutes, chatTools } from "../../src/app/agent-routes";
+import { agentRoutes, chatTools, pluginSwitch, type ToolProvider } from "../../src/app/agent-routes";
 import { UTILITY_SUBJECT } from "../../src/app/credential-sources";
 import { Scouts } from "../../src/app/scouts";
 import { Sideworkers } from "../../src/app/sideworkers";
@@ -600,3 +600,12 @@ test("a thread deletion approved while a reload placing a bot under the scout's 
     await daemon.stop();
   }
 }, 20_000);
+
+test("a provider's feature is one of Household's own or a plugin's switch: a typo in a core provider fails the build", () => {
+  const tools = () => [];
+  const own: ToolProvider = { id: "scouts", feature: "scouts", tools };
+  const plugin: ToolProvider = { id: "plugin:notes", feature: pluginSwitch("notes"), tools };
+  // @ts-expect-error a feature Household does not have, and no plugin's switch
+  const typo: ToolProvider = { id: "scouts", feature: "scoutz", tools };
+  expect([own.feature, plugin.feature, typo.feature] as unknown[]).toEqual(["scouts", "notes", "scoutz"]);
+});

@@ -88,6 +88,10 @@ test("a plugin's routes answer as its code while it is on: its parameters, a cop
   expect(await call("GET", "/api/houses/work/features")).toBeUndefined();
   await host.reconcile({ notes: { enabled: false } });
   expect(await call("GET", "/api/plugins/notes/items/a")).toEqual({ status: 409, body: JSON.stringify({ error: "plugin Notes is off: turn it on first (Settings → Plugins, or `house plugin enable notes`)" }) });
+  // Failed (here: an error nothing handled came from it), it says so, and where to look.
+  await host.reconcile({ notes: { enabled: true } });
+  await host.strayError("notes", "abcd1234");
+  expect(await call("GET", "/api/plugins/notes/items/a")).toEqual({ status: 409, body: JSON.stringify({ error: "plugin Notes failed: `house plugin ls` says why" }) });
 });
 
 test("a route that throws is its own plugin's: 500 with a ref (its words to the log), a lib.userError its refusal; other plugins answer", async () => {

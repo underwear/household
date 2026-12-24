@@ -179,6 +179,7 @@ export function pluginOwnerApi(deps: PluginOwnerApiDeps) {
     const routes = deps.host.ownerRoutes(place.id);
     if (routes === undefined) return undefined;
     if (routes === "off") return json({ error: `plugin ${deps.host.label(place.id)} is off: turn it on first (Settings → Plugins, or \`house plugin enable ${place.id}\`)` }, 409);
+    if (routes === "failed") return json({ error: `plugin ${deps.host.label(place.id)} failed: \`house plugin ls\` says why` }, 409);
     if (place.house !== undefined) {
       const house = (await deps.config.load()).houses.find((each) => each.name === place.house);
       if (!house) return json({ error: `unknown workspace '${place.house}'` }, 404);

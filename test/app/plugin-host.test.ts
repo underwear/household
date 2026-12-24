@@ -80,6 +80,8 @@ function addLocal(stateDir: string, records: MemoryRecords, id: string, files: R
   return folder;
 }
 
+/** The plugins' tools, every provider's together (each one that fails offering none). */
+const toolsOf = (host: PluginHost) => host.toolProviders().flatMap((provider) => { try { return provider.tools(); } catch { return []; } });
 const on = (...ids: string[]) => Object.fromEntries(ids.map((id) => [id, { enabled: true }]));
 const view = (host: PluginHost, id: string) => host.list().find((each) => each.id === id)!;
 
@@ -278,7 +280,7 @@ describe("activate, ctx and generations (M7)", () => {
       bundled("broken", { activate: (): Contributions => ({ tools: { tools: () => { throw new Error("tools broke"); } } }) }, { grants: ["bot-tools"] }),
     ] });
     await start(host, on("notes", "sneaky", "prefix", "broken"));
-    const tools = host.mcpTools();
+    const tools = toolsOf(host);
     expect(tools.map((each) => each.name)).toEqual(["notes_add"]);
     expect(view(host, "sneaky")).toMatchObject({ state: "degraded" });
     expect(view(host, "sneaky").reason).toContain('takes "house"');
@@ -294,7 +296,7 @@ describe("activate, ctx and generations (M7)", () => {
     await host.reconcile(on("sneaky", "prefix", "broken"));
     await expect(add!.call(caller, { text: "hi" })).rejects.toThrow("plugin Notes is turned off");
     expect(calls).toBe(3);
-    expect(host.mcpTools().map((each) => each.name)).toEqual([]);
+    expect(toolsOf(host).map((each) => each.name)).toEqual([]);
   });
 
   test("its timers stop with it; three failures in ten minutes make it degraded", async () => {
@@ -732,10 +734,10 @@ describe("review fixes", () => {
     const options = setup({ stateDir, bundled: [bundled("notes", { activate: (): Contributions => ({ tools: { tools: () => [tool("notes_add")] } }) }, { grants: ["bot-tools"] })] });
     const clash = new PluginHost({ ...(options.host as unknown as { deps: ConstructorParameters<typeof PluginHost>[0] }).deps, coreToolNames: () => ["notes_add"] });
     await start(clash, on("notes"));
-    expect(clash.mcpTools()).toEqual([]);
+    expect(toolsOf(clash)).toEqual([]);
     expect(view(clash, "notes").reason).toContain("has the name of one of Household's own");
     await start(options.host, on("notes"));
-    const [captured] = options.host.mcpTools();
+    const [captured] = toolsOf(options.host);
     expect(captured!.available!({ house: "work", pet: "sibling" })).toBe(true);
     await options.host.reconcile({});
     expect(captured!.available!({ house: "work", pet: "sibling" })).toBe(false);

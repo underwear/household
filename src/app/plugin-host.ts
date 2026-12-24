@@ -19,7 +19,7 @@ import { parseManifestText } from "../core/plugin-manifest";
 import type { BundledPlugin } from "./plugins";
 import type { LocalLoad } from "./plugin-loader";
 import type { StartMarker } from "./plugin-breaker";
-import type { ToolProvider } from "./agent-routes";
+import { pluginSwitch, type ToolProvider } from "./agent-routes";
 import type { BotDataHook } from "./bot-data";
 
 /*
@@ -963,16 +963,11 @@ export class PluginHost {
       activation.provider ??= {
         id: `plugin:${entry.id}`,
         label: `plugin ${entry.label}'s tools`,
-        ...(entry.manifest?.provides.switch ? { feature: entry.id } : {}),
+        ...(entry.manifest?.provides.switch ? { feature: pluginSwitch(entry.id) } : {}),
         tools: () => this.toolsOf(entry, activation),
       };
       return [activation.provider];
     });
-  }
-
-  /** The plugins' tools, every provider's together (each one that fails offering none): for a look at what there is. */
-  mcpTools(): McpTool<{ house: string; pet: string }>[] {
-    return this.toolProviders().flatMap((provider) => { try { return provider.tools(); } catch { return []; } });
   }
 
   /** One activation's tools, checked and wrapped; its failure the plugin's (degraded) and thrown on. */
@@ -1209,14 +1204,14 @@ export class PluginHost {
 
   /**
    * The owner routes of plugin `id` (`Contributions.routes`), each with its path's segments and its handler run as the
-   * plugin's code under its activation (refused once it ends). "off": a plugin installed but not on now (its routes
-   * answer 409); undefined: no plugin of that id.
+   * plugin's code under its activation (refused once it ends). "off" or "failed": a plugin installed but not on now (its
+   * routes answer 409, saying which); undefined: no plugin of that id.
    */
-  ownerRoutes(id: string): OwnerRoute[] | "off" | undefined {
+  ownerRoutes(id: string): OwnerRoute[] | "off" | "failed" | undefined {
     const entry = this.entries.get(id);
     if (!entry) return undefined;
     const activation = entry.activation;
-    if (!activation?.gen.alive) return "off";
+    if (!activation?.gen.alive) return entry.state === "failed" ? "failed" : "off";
     return (activation.contributions.routes ?? []).map((route) => ({
       method: route.method,
       segments: routeSegments(entry.id, route.path) as RouteSegment[],
