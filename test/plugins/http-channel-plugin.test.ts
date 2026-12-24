@@ -68,12 +68,12 @@ class MemoryRecords {
 }
 
 /** A host over the bundled plugins (the registry's, unless given), core's kinds and platforms, a registry attached to it. */
-function hostOf(options: { bundled?: readonly BundledPlugin[]; houses?: () => House[]; records?: MemoryRecords; stateDir?: string } = {}) {
+function hostOf(options: { bundled?: readonly BundledPlugin[]; houses?: () => House[]; records?: MemoryRecords; stateDir?: string; version?: string } = {}) {
   const stateDir = options.stateDir ?? tempDir();
   const ports = new PortBook();
   const lines: string[] = [];
   const host = new PluginHost({
-    stateDir, version: VERSION, bundled: options.bundled ?? bundledPlugins(), legacy: LEGACY_GRANTS, records: options.records ?? new MemoryRecords(),
+    stateDir, version: options.version ?? VERSION, bundled: options.bundled ?? bundledPlugins(), legacy: LEGACY_GRANTS, records: options.records ?? new MemoryRecords(),
     log: { info: (line) => lines.push(line), warn: (line) => lines.push(line), error: (line) => lines.push(line), infoAsync: async (line) => void lines.push(line), errorAsync: async (line) => void lines.push(line) },
     redact: (text) => text, reservedIds: () => Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()),
     coreNames: () => ({ kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys() }),
@@ -104,12 +104,7 @@ async function until(check: () => Promise<boolean>, ms = 5000): Promise<void> {
 }
 
 describe("the bundled HTTP channel", () => {
-  test("is on by default and made for this Household; it describes its kind, platform and the switch it keeps, which stays a bot's only (D-71)", async () => {
-    const [bundled] = bundledPlugins().filter((each) => (each.manifest as { household: { id: string } }).household.id === "http-channel");
-    // Its engines range is this Household's minor version (a messenger's contract is not frozen, D6): a release that
-    // moves the minor version moves it too, or the plugin would fail to load and every endpoint with it.
-    const manifest = validateManifest(bundled!.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, legacyFeatures: LEGACY_GRANTS["http-channel"]!.features! });
-    expect(manifest).toMatchObject({ id: "http-channel", label: "HTTP channel", defaultEnabled: true, grants: ["messenger", "listen"], unstable: true, provides: { platforms: ["http"], channelKinds: ["http-endpoint"], features: ["httpChannels"] } });
+  test("is on by default; it describes its kind, platform and the switch it keeps, which stays a bot's only (D-71)", async () => {
     const { host, registry } = hostOf();
     await start(host);
     expect(view(host, "http-channel")).toMatchObject({ state: "active", enabled: true, source: "bundled", unstable: true, ports: [] });
@@ -131,6 +126,29 @@ describe("the bundled HTTP channel", () => {
     expect(registry.refusal("http-endpoint")).toBe("channel kind http-endpoint is plugin HTTP channel's, which is off: turn it on first (Settings → Plugins, or `house plugin enable http-channel`)");
     expect(host.switches()).toEqual([]);
   });
+});
+
+test("a bundled plugin is this Household's own code: it loads whatever Household's version, while a local messenger plugin's range is still checked", async () => {
+  const [major, minor] = VERSION.split(".").map(Number) as [number, number];
+  const narrow = `>=${major}.${minor}.0 <${major}.${minor + 1}.0`;
+  const local = (engines: unknown) => ({ name: "household-plugin-rooms", version: "1.0.0", type: "module", ...(engines === undefined ? {} : { engines }), household: { id: "rooms", label: "Rooms", description: "Chat rooms.", entry: { daemon: "./daemon.ts" }, grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] } } });
+  for (const version of ["0.21.0", "1.0.0", VERSION]) {
+    // The bundled HTTP channel names no range: valid and on, as it ships, at any version.
+    const { host } = hostOf({ version });
+    await start(host);
+    expect([version, view(host, "http-channel").state]).toEqual([version, "active"]);
+    expect(host.manifestOf("http-channel")).toMatchObject({ id: "http-channel", label: "HTTP channel", defaultEnabled: true, grants: ["messenger", "listen"], unstable: true, provides: { platforms: ["http"], channelKinds: ["http-endpoint"], features: ["httpChannels"] } });
+    expect(host.manifestOf("http-channel")!.engines).toBeUndefined();
+    const context = { version, reservedIds: new Set<string>(), bundled: true };
+    // A bundled manifest that still names a range (even one this version is outside of) is not checked against it.
+    expect(validateManifest(local({ household: narrow }), context).engines).toBeUndefined();
+    // A local messenger plugin: its range must name this version, within one minor, and it must have one.
+    const ownMinor = (v: string) => { const [a, b] = v.split(".").map(Number) as [number, number]; return `>=${a}.${b}.0 <${a}.${b + 1}.0`; };
+    expect(validateManifest(local({ household: ownMinor(version) }), { ...context, bundled: false })).toMatchObject({ unstable: true, engines: { household: ownMinor(version) } });
+    expect(() => validateManifest(local({ household: ">=0.0.1 <0.0.2" }), { ...context, bundled: false })).toThrow(`it is made for Household >=0.0.1 <0.0.2, and this is ${version}`);
+    expect(() => validateManifest(local({ household: ">=0.0.0" }), { ...context, bundled: false })).toThrow("within one minor version");
+    expect(() => validateManifest(local(undefined), { ...context, bundled: false })).toThrow("engines.household");
+  }
 });
 
 describe("its endpoints in the host", () => {
