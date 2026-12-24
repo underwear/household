@@ -2423,11 +2423,16 @@ async function busyBot(relaunchClock?: ReturnType<typeof fakeClock>, extra: (run
   const typed = (text: string) => runtime.execs.some((exec) => exec.includes(text));
   /** What Household typed that holds `text`, as the harness's prompt hook gives it back. */
   const prompt = (text: string) => runtime.execs.find((exec) => exec.includes("load-buffer") && exec.includes(text))!.split(" < ").slice(1).join(" < ");
+  /** Whether Household submitted what it typed that holds `text` (Enter pressed after its paste): what a harness takes as a prompt. */
+  const submitted = (text: string) => {
+    const pasted = runtime.execs.findIndex((exec) => exec.includes("load-buffer") && exec.includes(text));
+    return pasted >= 0 && runtime.execs.slice(pasted + 1).some((exec) => exec.includes("send-keys") && exec.endsWith(" Enter"));
+  };
   await postEvent(paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: "long work" }); // mid-turn
   runtime.calls = [];
   runtime.execs = [];
   const toggle = () => api("PUT", "/api/houses/work/features", { features: { preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
-  return { paths, lines, daemon, api, state, vmCalls, typed, prompt, toggle, runtime, config };
+  return { paths, lines, daemon, api, state, vmCalls, typed, prompt, submitted, toggle, runtime, config };
 }
 const RELAUNCHED = ["stop household.work.sibling", "launch household.work.sibling", "start household.work.sibling"];
 
@@ -2478,7 +2483,10 @@ test("after a restart with notice or Restart now, the next feature toggle mid-tu
       await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply its changed permission mode, saving its work first")));
       if (how === "notice") {
         await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
-        await waitFor(() => bot.typed("Save your work"));
+        // The harness takes the notice as a real one does: once Household submitted it (Enter after its paste). Taken
+        // before, its turn would end while the send still waits to press Enter, and that send would end later, at any
+        // point of what follows, logging its submission as uncertain.
+        await waitFor(() => bot.submitted("Save your work"), 5000);
         await postEvent(bot.paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: bot.prompt("Save your work") });
         await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
       } else expect((await bot.api("POST", "/api/houses/work/pets/sibling/environment/restart", { mode: "now" }))!.status).toBe(200);
@@ -2491,6 +2499,8 @@ test("after a restart with notice or Restart now, the next feature toggle mid-tu
       await waitFor(() => bot.lines.slice(logged).some((line) => line.includes("bot work/sibling: restarts")));
       expect([how, bot.lines.slice(logged).filter((line) => line.includes("bot work/sibling: restart"))]).toEqual([how, ["bot work/sibling: restarts to apply its changed instructions once it is idle"].map((text) => expect.stringContaining(text))]);
       expect(await bot.state()).toBe("restarting");
+      // The notice, when one was sent, was submitted once: nothing of its send is left to end later.
+      expect([how, bot.lines.filter((line) => line.includes("restart notification"))]).toEqual([how, []]);
     } finally { await bot.daemon.stop(); }
   }
 });
