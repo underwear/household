@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { markerPath, pluginOfStack, QUICK_STOPS_LOCAL, StartMarker } from "../../src/app/plugin-breaker";
+import { markerPath, pluginOfStack, QUICK_STOP_MS, QUICK_STOPS_LOCAL, StartMarker } from "../../src/app/plugin-breaker";
 import { PluginFailure, pluginOfFailure } from "../../src/app/plugin-host";
 import { tempDir } from "../helpers";
 
@@ -112,4 +112,40 @@ test("a start a signal was stopping, then killed before it stopped, counts for n
   third.beginStart(["slow"]);
   expect(third.settle()).toEqual([]);
   expect(third.stopped("slow")).toBeUndefined();
+});
+
+test("a run that finished its start and ended within the quick-stop window, however, is an exit with no plugin named; a long run, one stopped in order, or one a plugin's phase accounts for is not (D-75)", () => {
+  let at = 1_000_000;
+  const clock = () => at;
+  const runOnce = (dir: string, pid: number, end: (marker: StartMarker) => void) => {
+    const marker = new StartMarker(markerPath(dir), pid, clock);
+    marker.beginStart(["later"]);
+    marker.settle();
+    marker.started();
+    end(marker);
+  };
+  // Twice ended a few seconds after its start finished (no trace): the third start keeps the local plugins off.
+  const quick = tempDir();
+  for (const pid of [81, 82]) { runOnce(quick, pid, () => {}); at += 5_000; }
+  const third = new StartMarker(markerPath(quick), 83, clock);
+  third.beginStart(["later"]);
+  expect(third.settle()).toEqual(["later"]);
+  // Ended after running past the window (power lost in a healthy run), stopped by a signal, or stopped cleanly: nothing.
+  for (const end of ["long", "signalled", "clean"] as const) {
+    const dir = tempDir();
+    for (const pid of [91, 92]) {
+      runOnce(dir, pid, (marker) => { if (end === "signalled") marker.signalled(); if (end === "clean") marker.stoppedCleanly(); });
+      at += end === "long" ? QUICK_STOP_MS + 1 : 5_000;
+    }
+    const next = new StartMarker(markerPath(dir), 93, clock);
+    next.beginStart(["later"]);
+    expect([end, next.settle()]).toEqual([end, []]);
+  }
+  // A plugin's phase holds its pid (turned on while it ran): that plugin's death, no exit with no plugin named.
+  const phase = tempDir();
+  for (const pid of [101, 102]) { runOnce(phase, pid, (marker) => marker.enter("later", "activate")); at += 5_000; }
+  const after = new StartMarker(markerPath(phase), 103, clock);
+  after.beginStart(["later"]);
+  expect(after.settle()).toEqual([]);
+  expect(after.stopped("later")?.reason).toContain("(during activate)");
 });

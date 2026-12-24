@@ -193,7 +193,7 @@ test("a local plugin whose owner-id check throws, with an owner on its platform 
 }, 30_000);
 
 const WITH_A_BOT = "keys:\n  claude: {provider: anthropic, value: sk-ant-oat01-gate}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude}\n";
-const marker = (stateDir: string) => JSON.parse(readFileSync(join(stateDir, "plugins", "starting.json"), "utf8")) as { start?: unknown; exits: unknown[]; plugins: Record<string, unknown> };
+const marker = (stateDir: string) => JSON.parse(readFileSync(join(stateDir, "plugins", "starting.json"), "utf8")) as { start?: unknown; running?: unknown; exits: unknown[]; plugins: Record<string, unknown> };
 
 test("a start stopped by a signal is no death: nothing of it is kept for the breaker", async () => {
   const { dirs, paths } = household("quiet", "export const activate = () => undefined;\n", {}, WITH_A_BOT);
@@ -264,3 +264,30 @@ test("a SIGKILL that follows a slow SIGTERM during a start, twice, counts for no
     await stop(third);
   }
 }, 60_000);
+
+test.each([
+  ["process.exit(0)", "process.exit(0)"],
+  ["SIGKILL to itself", "process.kill(process.pid, \"SIGKILL\")"],
+  ["abort()", "process.abort()"],
+])("a local plugin that ends Household with no trace of itself a few seconds after its start finished (%s), twice: the third start keeps the local plugins off (D-75)", async (_how, code) => {
+  const { dirs, paths } = household("later", `export const activate = (ctx) => { ctx.timers.timeout(() => ${code}, 2500); return undefined; };\n`);
+  for (let run = 0; run < 2; run++) {
+    const started = await start(dirs);
+    expect(started.running).toBe(true); // its start finished: the plugin ends it afterwards
+    expect(marker(paths.stateDir).running).toMatchObject({ pid: started.proc.pid, local: ["later"] });
+    const ended = await Promise.race([started.proc.exited.then(() => "ended"), Bun.sleep(15_000).then(() => "still running")]);
+    if (ended !== "ended") started.proc.kill();
+    expect(ended).toBe("ended");
+  }
+  const third = await start(dirs);
+  try {
+    expect(third.running).toBe(true);
+    expect((await callControl<StatusReport>(third.socket!, "/status"))!.plugins).toEqual([
+      { id: "later", label: "later", state: "failed", breaker: true, reason: "Household stopped twice soon after starting; local plugins are kept off until you turn them on again" },
+    ]);
+  } finally {
+    await stop(third);
+  }
+  // Stopped in order (SIGTERM): its run record goes with it, nothing kept for the next start.
+  expect(marker(paths.stateDir).running).toBeUndefined();
+}, 90_000);

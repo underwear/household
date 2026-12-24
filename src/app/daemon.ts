@@ -3253,7 +3253,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   }
   running = daemon;
   started = true;
-  try { marker.endStart(); } catch { /* the marker cannot be written: the next start counts this one as ended early */ }
+  try { marker.started(); } catch { /* the marker cannot be written: the next start counts this one as ended early */ }
   // A run past the quick-stop window: the exits before it are no loop any more (nor the fallback's).
   const settledRun = setTimeout(() => { try { marker.stoppedCleanly(); } catch { /* the marker cannot be written */ } }, QUICK_STOP_MS);
   settledRun.unref?.();
