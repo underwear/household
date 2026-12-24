@@ -10,8 +10,11 @@ const allowed = (house: WantedChannel["house"], config: ChannelConfig, reserved:
 /** The HTTP endpoints' messenger: its `reconcile` (`Contributions.messenger`), and what answers every waiting request now. */
 export interface HttpMessenger {
   reconcile(wanted: readonly WantedChannel[], reserved: ReadonlySet<number>): Map<string, Opened>;
-  /** The plugin is turned off: every request still waiting is answered at once, with what it has. */
-  answerAll(): void;
+  /**
+   * The plugin is turned off (or Household stops): every request still waiting is answered at once, with what it has,
+   * and every server closes, the refusals it has not said yet (its folded counts) handed to the log while it still writes.
+   */
+  closeAll(): void;
 }
 
 /**
@@ -62,8 +65,9 @@ export function httpMessenger(runtime: HttpRuntime): HttpMessenger {
       channels = nextChannels;
       return results;
     },
-    answerAll() {
+    closeAll() {
       for (const { channel } of channels.values()) channel.answerNow();
+      for (const listener of listeners.values()) listener.closeNow();
     },
   };
 }

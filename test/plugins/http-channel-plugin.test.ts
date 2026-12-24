@@ -271,11 +271,14 @@ describe("its names are its own while it is installed (H1)", () => {
   });
 });
 
-test("upgrade: a household.yaml from before the HTTP channel was a plugin (an endpoint, its owner, the beta on) works as it did: the same token, the same answers; off, it is kept and said to need the plugin", async () => {
+/**
+ * A daemon over household.yaml as an older Household wrote it: no plugins section (the plugin is on by default), the
+ * kind, fields, switch and owner under the names they always had; its bot on a fake harness, its channels opened by
+ * core's real openChannels over the plugins' messengers (as runDaemon opens them).
+ */
+async function endpointDaemon() {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   const port = freePort();
-  // As an older Household wrote it: no plugins section (the plugin is on by default), the kind, fields, switch and
-  // owner under the names they always had.
   const yaml = `daemon:\n  agentPort: 0 # any free port\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n${endpointYaml(port).replace("sibling: {title: Sibling, agent: claude-code-tmux}", `sibling: {title: Sibling, agent: ${FAKE_HARNESS}, key: fake}`).replace("waitSeconds: 10", "waitSeconds: 2")}`;
   writeFileSync(paths.configFile, yaml);
   const registry = new ChannelRegistry();
@@ -297,7 +300,14 @@ test("upgrade: a household.yaml from before the HTTP channel was a plugin (an en
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html>"), type: "text/html;charset=utf-8" }]]),
     reservedPorts: ports.reserved, plugins: { records: store.plugins, ports },
   });
-  stops.push(() => daemon.stop());
+  let stopped = false;
+  const stop = async () => { if (!stopped) { stopped = true; await daemon.stop(); } };
+  stops.push(stop);
+  return { paths, port, yaml, lines, runtime, stop };
+}
+
+test("upgrade: a household.yaml from before the HTTP channel was a plugin (an endpoint, its owner, the beta on) works as it did: the same token, the same answers; off, it is kept and said to need the plugin", async () => {
+  const { paths, port, yaml, lines, runtime } = await endpointDaemon();
   const url = `http://127.0.0.1:${port}/homepod`;
   const ask = (token: string) => fetch(url, { method: "POST", body: "turn on the lights", headers: { authorization: `Bearer ${token}`, "content-type": "text/plain" } });
   await waitFor(() => lines.some((line) => line.includes("plugin HTTP channel (http-channel 1.0.0) is on")), 5000);
@@ -343,4 +353,33 @@ test("upgrade: a household.yaml from before the HTTP channel was a plugin (an en
   const again = spyOn(console, "log").mockImplementation((text: string) => void listed.push(text));
   try { await runEndpoints(paths, "endpoint", ["ls", "work"], {}); } finally { again.mockRestore(); }
   expect(listed).toEqual([`homepod  POST http://127.0.0.1:${port}/homepod  bot: sibling  header Authorization  token set  waits 2 s  callers: owner`]);
+}, 40_000);
+
+test("the refusals an endpoint has not said yet (its folded counts) are logged when the plugin is turned off, and when Household stops", async () => {
+  const { paths, port, lines, stop } = await endpointDaemon();
+  const url = `http://127.0.0.1:${port}/homepod`;
+  const status = (headers: Record<string, string> = {}) => fetch(url, { method: "POST", body: "hi", headers }).then((response) => response.status, () => 0);
+  const control = (path: string) => callControl<{ status: number }>(paths.socket, "/api", { method: "POST", path });
+  const wrong = { authorization: "Bearer a-wrong-token-of-the-endpoint" };
+  const counted = "plugin http-channel: HTTP endpoint /homepod: 2 more requests from 127.0.0.1 with a wrong token were refused";
+  const said = () => lines.filter((line) => line.includes(counted)).length;
+  const probe = async () => {
+    const before = said();
+    const first = lines.filter((line) => line.includes("with a wrong token was refused")).length;
+    await until(async () => (await status()) === 401); // open (a request without a token: another reason)
+    for (let i = 0; i < 3; i++) expect(await status(wrong)).toBe(401);
+    // The first is said as it comes; the two after it are folded into a count said when its window ends.
+    await waitFor(() => lines.filter((line) => line.includes("with a wrong token was refused")).length > first, 5000);
+    expect(said()).toBe(before);
+  };
+  await probe();
+  expect((await control("/api/plugins/http-channel/disable"))!.status).toBe(200);
+  await waitFor(() => said() === 1, 5000);
+  // On again, the same; then Household stops: said before it is gone, and written to the log file.
+  expect((await control("/api/plugins/http-channel/enable"))!.status).toBe(200);
+  const before = said();
+  await probe();
+  await stop();
+  expect(said()).toBe(before + 1);
+  await until(async () => (await Bun.file(paths.eventLog).text()).split(counted).length - 1 === before + 1);
 }, 40_000);

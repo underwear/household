@@ -192,18 +192,28 @@ export class HttpListener {
   }
 
   /**
+   * The plugin is turned off (or Household stops): closed at once, and every line still waiting (the counts not said
+   * yet among them) handed to the log now, while it still writes, instead of one at a time. The log writes them in
+   * order; nothing here waits for it.
+   */
+  closeNow(): void {
+    // Shut without starting the one-at-a-time writer: its first line would be written a moment later, past the log.
+    this.shut();
+    this.flush?.();
+    this.flush = undefined;
+    for (let next = this.nextLine(); next; next = this.nextLine()) {
+      const line = next;
+      try { void (line.level === "error" ? this.log.errorAsync(line.text) : this.log.infoAsync(line.text)).catch(() => {}); } catch { /* the log is closed already */ }
+    }
+  }
+
+  /**
    * No more requests: requests under way finish (their endpoints answer them), the port is free at once. The counts
    * not said yet are said, and it resolves once everything is written, or after `drainMs` at most (a stuck log does
    * not hold up a shutdown).
    */
   close(): Promise<void> {
-    if (!this.closed) {
-      this.closed = true;
-      void this.server.stop();
-      this.sweep();
-      this.folding.stop();
-      this.logRefusals();
-    }
+    if (this.shut()) this.logRefusals();
     const writer = this.writer;
     if (!writer) return Promise.resolve();
     let cancel: Cancel | undefined;
@@ -212,6 +222,16 @@ export class HttpListener {
       if (!cancel) resolve(); // the plugin is off: nothing to wait for that could still be written
     });
     return Promise.race([writer, late]).finally(() => cancel?.());
+  }
+
+  /** No more requests, the port free, the counts not said yet queued to be said; false when it was closed already. */
+  private shut(): boolean {
+    if (this.closed) return false;
+    this.closed = true;
+    void this.server.stop();
+    this.sweep();
+    this.folding.stop();
+    return true;
   }
 
   private async take(request: Request, connection: PluginConnection): Promise<Response> {

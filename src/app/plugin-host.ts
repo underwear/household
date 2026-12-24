@@ -159,6 +159,12 @@ interface Activation {
   provider?: ToolProvider;
   /** Its context read failed: not read again until the next reload (`reconcile`). */
   contextFailed?: true;
+  /**
+   * Its log is closed: once the generation has ended and the disable protocol is over (its calls in flight waited for,
+   * `deactivate` done), or at once on a failure. Until then (its abort handlers, `deactivate`) it may still say what it
+   * has to say as it lets go: the one ctx call that outlives the generation.
+   */
+  logClosed?: true;
 }
 
 /** Where the host's ports come from and go: the core's, reserved before any plugin runs, and those plugins hold. */
@@ -345,6 +351,8 @@ export class PluginHost {
   /** The newest wrapper of each such object (`guardedChannel`): an older activation's no longer stops it. */
   private readonly latestWrapper = new WeakMap<object, object>();
   private generations = 0;
+  /** Activations whose disable protocol is under way: their log still writes (`Activation.logClosed`). */
+  private readonly disabling = new Set<Activation>();
   private readonly lib = pluginLib();
   private recordsProblem: string | undefined;
   private readonly now: () => number;
@@ -381,7 +389,9 @@ export class PluginHost {
 
   /** The plugin is failed: its generations end, its resources close, and `reason` says why. */
   private fail(entry: Entry, reason: string): void {
-    entry.activation?.gen.end();
+    const activation = entry.activation;
+    activation?.gen.end();
+    if (activation) activation.logClosed = true;
     entry.describeGen?.end();
     entry.state = "failed";
     entry.reason = reason;
@@ -868,8 +878,9 @@ export class PluginHost {
     const { gen } = activation;
     const live = () => { if (!gen.alive) throw new HouseholdError(offWords(entry.label)); };
     const manifest = entry.manifest!;
+    // The log alone stays open past the generation's end, until the disable protocol is over (`Activation.logClosed`).
     const lineOf = (message: string) => {
-      live();
+      if (activation.logClosed || (!gen.alive && !this.disabling.has(activation))) throw new HouseholdError(offWords(entry.label));
       let line: string;
       try { line = this.deps.redact(String(message)).slice(0, 2000); } catch { line = "(a line withheld: it could not be redacted)"; }
       return `plugin ${entry.id}: ${line}`;
@@ -1433,6 +1444,8 @@ export class PluginHost {
     if (!own) return;
     const activation = own.activation;
     const hadActivation = !!activation?.gen.alive;
+    // Its log stays open while it lets go (its abort handlers, deactivate), closed once this protocol is over.
+    if (hadActivation && activation) this.disabling.add(activation);
     activation?.gen.end();
     own.describeGen?.end();
     if (hadActivation) {
@@ -1444,6 +1457,7 @@ export class PluginHost {
         catch (error) { this.failureWords(own, "deactivate", error); }
       }
     }
+    if (activation) { activation.logClosed = true; this.disabling.delete(activation); }
     own.activation = undefined;
     own.described = undefined;
     if (own.state !== "failed") { own.state = "disabled"; delete own.reason; }

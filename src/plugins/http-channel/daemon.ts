@@ -27,7 +27,8 @@ export function activate(ctx: PluginContext): Contributions {
     userError: (message) => ctx.lib.userError(message),
     queuedUnavailable: ctx.lib.QUEUED_UNAVAILABLE,
   });
-  // Turned off: what waits is answered before the host closes the servers (it lets requests under way finish).
-  ctx.signal.addEventListener("abort", () => { try { messenger.answerAll(); } catch { /* nothing more to answer */ } }, { once: true });
+  // Turned off (or Household stops): what waits is answered before the host closes the servers (it lets requests under
+  // way finish), and the refusals not said yet are logged (the log is the one thing of ctx still open then).
+  ctx.signal.addEventListener("abort", () => { try { messenger.closeAll(); } catch { /* nothing more to let go of */ } }, { once: true });
   return { messenger: { reconcile: (wanted, reserved) => messenger.reconcile(wanted as Parameters<typeof messenger.reconcile>[0], reserved) } };
 }
