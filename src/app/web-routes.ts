@@ -27,7 +27,7 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, issueField, shownKind, type WatchChats } from "../core/channels";
+import { callerOwner, channelField, channelKey, channelName, defaultPet, homeChannel, homeKind, issueField, shownKind, type WatchChats } from "../core/channels";
 import { fieldIssueMessage } from "../core/workspace-problems";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
@@ -411,9 +411,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           ownName: channel.name ?? null,
           note: channel.note ?? null,
           // A secret field (a bot's or an endpoint's token) never goes back: what it is shows in `shown` and `secrets`.
-          fields: refused ? Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : refused.readable?.[key] ?? ""])) : !read ? {} : Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : String((channel as unknown as Record<string, unknown>)[key] ?? "")])),
+          fields: refused ? Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : refused.readable?.[key] ?? ""])) : !read ? {} : Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : String(channelField(channel, key) ?? "")])),
           secrets: !read ? {} : Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).flatMap(({ key, secret, issued }) => {
-            const value = (channel as unknown as Record<string, unknown>)[key];
+            const value = channelField(channel, key);
             if (!secret || typeof value !== "string" || !value) return [];
             // A typed token (an endpoint's, not one Household generated) may be guessable from any of it: that it is
             // set, and when, only; not even its length.
@@ -1078,9 +1078,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (destination && destination.chat !== chat) throw new HouseholdError("Slack destination changed. Go back and find your DM again.");
       const channel = { kind, chat, ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       // An endpoint's caller is an owner when the owner said so: whoever holds its token (it goes with the endpoint).
-      const owner = destination ? { platform: "slack", id: destination.owner } : callerOwns ? callerOwner({ kind, chat }) : undefined;
+      const owner = destination ? { platform: "slack", id: destination.owner } : callerOwns ? callerOwner(deps.channelKinds, { kind, chat }) : undefined;
       // A guest endpoint never inherits an owner entry its path has (one an older Household left behind).
-      const after = await config.addChannel(name!, channel, also, owner, callerOwns === false ? callerOwner({ kind, chat }) : undefined).catch((error: unknown) => { throw fieldRefusal(deps.channelKinds.get(kind), name!, error); });
+      const after = await config.addChannel(name!, channel, also, owner, callerOwns === false ? callerOwner(deps.channelKinds, { kind, chat }) : undefined).catch((error: unknown) => { throw fieldRefusal(deps.channelKinds.get(kind), name!, error); });
       if (kept.token) deps.onboarding?.release(kept.token); // a setup's wait on this bot would take the daemon's updates
       return written(after, name!, `is in a ${kind} chat${endpoint ? (callerOwns ? `, its callers owner http ${chat.trim()}` : ", its callers guests") : ""}`, 201);
     }],
@@ -1111,7 +1111,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // An endpoint's owner was given with it and goes with it: a later endpoint of the same path starts with no trust.
       // By its id (or the chat of the one channel this build reads there), resolved under the config's lock; said by its
       // kind and place, never by what the file holds.
-      const { household, removed, index, ownerRemoved } = await config.removeChannel(name!, chat!, callerOwner);
+      const { household, removed, index, ownerRemoved } = await config.removeChannel(name!, chat!, (removed) => callerOwner(deps.channelKinds, removed));
       return written(household, name!, `no longer has channel ${index + 1} (${deps.channelKinds.get(removed.kind)?.label ?? shownKind(removed.kind)})${ownerRemoved ? `, nor has owner ${ownerRemoved.platform} ${ownerRemoved.id}` : ""}`);
     }],
     ["POST", at("/owners"), async ({ request, params: [name] }) => {

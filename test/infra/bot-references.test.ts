@@ -86,7 +86,7 @@ houses:
     inboxes:
       - { name: feed, title: Releases, channel: "1", pets: [gone, stay], quiet: [gone], source: { kind: rss, url: "https://example.com/releases.atom" } }
 `);
-  const config = new ConfigStore(path, knownChannelKinds());
+  const config = new ConfigStore(path, knownChannelKinds);
   await config.load();
   const before = parse(readFileSync(path, "utf8"));
   // Each marked field holds the bot here: a new one must be filled in above, or this fails.
@@ -104,7 +104,7 @@ houses:
 test("a bot that alone gets an inbox's events silently is not deleted until the owner decides for that inbox", async () => {
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: { allow: [] }\n    features: { inboxes: true }\n    pets:\n      gone:\n    inboxes:\n      - { name: feed, title: Releases, channel: "1", pets: [gone], delivery: silent, source: { kind: rss, url: "https://example.com/releases.atom" } }\n`);
-  const config = new ConfigStore(path, knownChannelKinds());
+  const config = new ConfigStore(path, knownChannelKinds);
   await expect(config.removePet("work", "gone")).rejects.toThrow("the only bot of inbox feed, which delivers silently: subscribe another bot, have it announce, or remove the inbox, first");
   expect((await config.load()).houses[0]!.pets.map(({ name }) => name)).toEqual(["gone"]);
 });

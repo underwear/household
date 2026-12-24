@@ -19,7 +19,7 @@ import { Deletions } from "../../src/app/deletions";
 import { EventLog } from "../../src/infra/event-log";
 
 async function fixture() {
-  const root = tempDir(), config = new ConfigStore(join(root, "config.yaml"), knownChannelKinds());
+  const root = tempDir(), config = new ConfigStore(join(root, "config.yaml"), knownChannelKinds);
   await config.createHouse("work");
   const store = new SqliteStore(join(root, "state.db"));
   const runs: ScoutRun[] = [];
@@ -27,7 +27,7 @@ async function fixture() {
   let launched = 0;
   /** What the test VM's install log says (a script may echo its key). */
   let output = "installed";
-  const tests = new CapabilityTests({ store, secrets: () => householdSecrets(config.loadSync()), launch: async () => { launched++; return { result: async () => ({ ok: true, output }), close: async () => {} }; } });
+  const tests = new CapabilityTests({ store, secrets: () => householdSecrets(config.loadSync(), knownChannelKinds()), launch: async () => { launched++; return { result: async () => ({ ok: true, output }), close: async () => {} }; } });
   const routes = scoutRoutes({ config, storage: new ScoutStorage(root), capabilities, tests, scouts: { list: h => runs.filter(r => r.house === h), cancel: async (c, id) => { const r = runs.find(r => r.house === c.house && r.id === id)!; r.status = "cancelled"; return { status: r.status }; }, redact: (_h, _r, text) => text }, apply: async () => {}, applySecrets: async () => {} });
   const call = async (method: string, suffix: string, data?: unknown) => routes(new Request(`http://local/api/houses/work/${suffix}`, { method, ...(data === undefined ? {} : { body: JSON.stringify(data), headers: { "content-type": "application/json" } }) }));
   const json = async (method: string, suffix: string, data?: unknown) => (await call(method, suffix, data))!.json();
@@ -220,7 +220,7 @@ test("a special scout's own agent and resources: set, then back to the default s
 });
 
 test("scout runs: the owner starts one, reads it, its VM's logs and screen while it runs", async () => {
-  const root = tempDir(), config = new ConfigStore(join(root, "config.yaml"), knownChannelKinds());
+  const root = tempDir(), config = new ConfigStore(join(root, "config.yaml"), knownChannelKinds);
   await config.createHouse("work");
   const store = new SqliteStore(join(root, "state.db"));
   const run = { id: "scout-1", house: "work", scout: "breaker", blueprint: "breaker", number: 3, byOwner: true, parent: "sibling", task: "Look", report: "owner", status: "running", createdAt: 0, startedAt: 0, steps: 2,
@@ -300,7 +300,7 @@ test("routine through the admin: bots of the workspace only, exact hosts only, s
 });
 
 test("a scout route's unexpected failure answers a ref, never its text; the text, masked, is logged under the ref", async () => {
-  const root = tempDir(), config = new ConfigStore(join(root, "config.yaml"), knownChannelKinds());
+  const root = tempDir(), config = new ConfigStore(join(root, "config.yaml"), knownChannelKinds);
   await config.createHouse("work");
   const store = new SqliteStore(join(root, "state.db"));
   const SECRET = "ghp_scout-route-failure-0123456789abcd";

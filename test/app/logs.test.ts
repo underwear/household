@@ -226,7 +226,7 @@ function routes(petLog?: Parameters<typeof webRoutes>[0]["petLog"]) {
   const eventLog = logFile(daemon("house work created"), deny, request);
   return webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")),
-    config: new ConfigStore(configFile, knownChannelKinds(), configCheck(knownAgents())),
+    config: new ConfigStore(configFile, knownChannelKinds, configCheck(knownAgents())),
     agents: knownAgents(),
     channelKinds: knownChannelKinds(),
     platforms: knownPlatforms(),

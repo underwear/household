@@ -2,7 +2,7 @@ import { RateLimited } from "../../src/core/channel";
 import { MAX_TIMER_MS } from "../../src/core/clock";
 import { expect, test } from "bun:test";
 import { knownChannelKinds } from "../../src/app/kinds";
-import { CHAT_TITLE_CHARS, channelKey, channelName, channelProblems, defaultPet, joining, parsePlaceKey, petPlaceKey, inboxKey, shownChatTitle, type ChannelConfig } from "../../src/core/channels";
+import { CHAT_TITLE_CHARS, callerOwner, channelKey, kindPlatforms, ownerPlatformNames, type ChannelKindSpec, channelName, channelProblems, defaultPet, joining, parsePlaceKey, petPlaceKey, inboxKey, shownChatTitle, type ChannelConfig } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
 
 const dm: ChannelConfig = { kind: "telegram-private", token: "telegram-work", chat: "100200300", pets: ["sibling"] };
@@ -39,33 +39,56 @@ test("a pet joining a channel: one alone needs no default; joining one pet, that
   expect(joining({ pets: ["cat"] }, "owl")).toEqual({ pets: ["cat", "owl"], default: "cat" });
   expect(joining({ pets: ["cat", "dog"], default: "dog" }, "owl")).toEqual({ pets: ["cat", "dog", "owl"], default: "dog" });
   expect(joining({ pets: ["cat", "owl"], default: "cat" }, "owl")).toEqual({ pets: ["cat", "owl"], default: "cat" }); // in it already
-  expect(channelProblems(house([{ ...dm, ...joining(dm, "diet") }]))).toEqual([]); // what it gives keeps the config valid
+  expect(channelProblems(house([{ ...dm, ...joining(dm, "diet") }]), knownChannelKinds())).toEqual([]); // what it gives keeps the config valid
 });
 
 test("config checks: the default is required with two pets, pets must be the house's, one chat once, no two pets answering to one name", () => {
-  expect(channelProblems(house([dm]))).toEqual([]);
-  expect(channelProblems(house([{ ...dm, pets: ["sibling", "diet"], default: "sibling" }]))).toEqual([]);
-  expect(channelProblems(house([{ ...dm, pets: ["sibling", "diet"] }]))).toEqual([
+  expect(channelProblems(house([dm]), knownChannelKinds())).toEqual([]);
+  expect(channelProblems(house([{ ...dm, pets: ["sibling", "diet"], default: "sibling" }]), knownChannelKinds())).toEqual([]);
+  expect(channelProblems(house([{ ...dm, pets: ["sibling", "diet"] }]), knownChannelKinds())).toEqual([
     "houses.work.channels[0]: default is required when a channel has two bots or more (one of sibling, diet)",
   ]);
-  expect(channelProblems(house([{ ...dm, pets: ["sibling", "ghost", "sibling"], default: "diet" }]))).toEqual([
+  expect(channelProblems(house([{ ...dm, pets: ["sibling", "ghost", "sibling"], default: "diet" }]), knownChannelKinds())).toEqual([
     "houses.work.channels[0].pets: 'ghost' is not a bot of workspace work",
     "houses.work.channels[0].pets: 'sibling' is listed twice",
     "houses.work.channels[0].default: 'diet' is not one of the channel's bots",
   ]);
-  expect(channelProblems(house([dm, { ...dm, name: "again", token: "another-secret" }]))).toEqual([
+  expect(channelProblems(house([dm, { ...dm, name: "again", token: "another-secret" }]), knownChannelKinds())).toEqual([
     "houses.work.channels[1]: the same chat as an earlier channel (telegram-private, chat 100200300)",
   ]);
   // Names, titles and aliases of two pets of one channel, case aside; the same pets in different channels are fine.
   const pets = [{ name: "sibling", aliases: ["Síbling"] }, { name: "diet", title: "SÍBLING" }];
-  expect(channelProblems(house([{ ...dm, pets: ["sibling", "diet"], default: "sibling" }], pets))).toEqual(["houses.work.channels[0]: bots sibling and diet both answer to 'SÍBLING'"]);
-  expect(channelProblems(house([dm, { ...dm, chat: "1", pets: ["diet"] }], pets))).toEqual([]);
+  expect(channelProblems(house([{ ...dm, pets: ["sibling", "diet"], default: "sibling" }], pets), knownChannelKinds())).toEqual(["houses.work.channels[0]: bots sibling and diet both answer to 'SÍBLING'"]);
+  expect(channelProblems(house([dm, { ...dm, chat: "1", pets: ["diet"] }], pets), knownChannelKinds())).toEqual([]);
 });
 
 test("an HTTP endpoint answers for one bot at most; none is fine (it waits for one)", () => {
-  const endpoint: ChannelConfig = { kind: "http-endpoint", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
-  expect(channelProblems(house([dm, endpoint, { ...endpoint, chat: "kitchen", pets: [] }]))).toEqual([]);
-  expect(channelProblems(house([{ ...endpoint, pets: ["sibling", "diet"], default: "sibling" }]))).toEqual(["houses.work.channels[0]: an HTTP endpoint answers for one bot (it has sibling, diet)"]);
+  const endpoint: ChannelConfig = { kind: "http-endpoint", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
+  expect(channelProblems(house([dm, endpoint, { ...endpoint, chat: "kitchen", pets: [] }]), knownChannelKinds())).toEqual([]);
+  expect(channelProblems(house([{ ...endpoint, pets: ["sibling", "diet"], default: "sibling" }]), knownChannelKinds())).toEqual(["houses.work.channels[0]: HTTP endpoint answers for one bot (it has sibling, diet)"]);
+});
+
+test("kinds and platforms are names a messenger brings: what a kind says of its callers, bots and platform holds for one core has never heard of", () => {
+  const spec = (kind: string, platform: string, more: Partial<ChannelKindSpec> = {}): ChannelKindSpec =>
+    ({ kind, platform, audience: "private", label: `${kind} label`, description: "", chat: { key: "chat", label: "Chat" }, fields: [], ...more });
+  const kinds = new Map([
+    ["matrix-room", spec("matrix-room", "matrix")],
+    ["pager-hook", spec("pager-hook", "pager", { callerOwner: "chat", maxBots: 2, oneWay: true })],
+    ["own-chat", spec("own-chat", "own", { builtin: true })],
+    ["matrix-dm", spec("matrix-dm", "matrix")],
+  ]);
+  // A caller's owner is its kind's word: on its platform, named by the channel's chat; none for a chat or an unknown kind.
+  expect(callerOwner(kinds, { kind: "pager-hook", chat: " door " })).toEqual({ platform: "pager", id: "door" });
+  expect([callerOwner(kinds, { kind: "matrix-room", chat: "x" }), callerOwner(kinds, { kind: "nothing", chat: "x" })]).toEqual([undefined, undefined]);
+  expect(callerOwner(knownChannelKinds(), { kind: "http-endpoint", chat: "homepod" })).toEqual({ platform: "http", id: "homepod" });
+  // Platforms are the kinds', once each, in order; a config lists owners on those of kinds it lists.
+  expect(kindPlatforms(kinds)).toEqual(["matrix", "pager", "own"]);
+  expect(ownerPlatformNames(kinds)).toBe("matrix, pager");
+  // The most bots a kind takes.
+  const hook: ChannelConfig = { kind: "pager-hook", token: "t", chat: "door", pets: ["sibling", "diet"], default: "sibling" };
+  expect(channelProblems(house([hook]), kinds)).toEqual([]);
+  expect(channelProblems(house([{ ...hook, pets: ["sibling", "diet", "third"] }], [{ name: "sibling" }, { name: "diet" }, { name: "third" }]), kinds)).toEqual(["houses.work.channels[0]: pager-hook label answers for at most 2 bots (it has sibling, diet, third)"]);
+  expect(channelProblems(house([{ ...hook, kind: "matrix-room", pets: ["sibling", "diet"], default: "sibling" }]), kinds)).toEqual([]);
 });
 
 test("a seen chat's title is shown on one line, what hides or reorders text marked by its code, cut short never inside a code", () => {

@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { emojiOf } from "../../src/core/emoji";
 import { assertCanAddPet, assertCanCreateHouse, petDisplay, petPlace, trustOf, withoutPets, type House, type Household, type Owner, type People } from "../../src/core/household";
-import type { Platform } from "../../src/core/channels";
 
 const household: Household = {
   daemon: {},
@@ -51,7 +50,7 @@ test("a pet's emoji is exactly one, fully qualified: ZWJ sequences, skin tones, 
 
 test("trust comes from the config: an owner of the house, as a channel of their platform tells its senders apart, is the owner; anyone else a guest", () => {
   // WhatsApp: a platform to come (not in PLATFORMS yet).
-  const people: People = { owners: [{ platform: "telegram", id: "42" }, { platform: "whatsapp" as Platform, id: "+34600000000" }] };
+  const people: People = { owners: [{ platform: "telegram", id: "42" }, { platform: "whatsapp", id: "+34600000000" }] };
   // Only a Telegram channel is open: it knows Telegram's people, in its own terms.
   const from = (ref: string) => (owner: Owner) => owner.platform === "telegram" && ref === `t.user.${owner.id}`;
   expect(trustOf(people, from("t.user.42"))).toBe("owner");

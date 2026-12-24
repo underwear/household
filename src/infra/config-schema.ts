@@ -5,7 +5,7 @@ import { featureSwitchesSchema, previewSettingsSchema } from "../core/house-feat
 import { workspaceResourcesSchema, petCpuSchema, petMemorySchema } from "../core/resources";
 import { validTimezone } from "../core/timezone";
 import { z } from "zod";
-import { CHANNEL_KINDS, issueField, type ChannelConfig, type ChannelKinds } from "../core/channels";
+import { issueField, splitFields, type ChannelConfig, type ChannelKinds } from "../core/channels";
 import { CREDENTIAL_MAX, credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { emojiOf } from "../core/emoji";
 import { environmentSetupProblem } from "../core/environment";
@@ -393,9 +393,8 @@ export function problemsInvalid(source: string, problems: readonly WorkspaceProb
  * what an edit that writes one is refused with, as the schema said it before kinds were their adapters'.
  */
 export function unknownKindIssue(kinds: ChannelKinds, path: PropertyKey[]): ConfigIssue {
-  // In the order core lists the kinds it has always had, then any other.
-  const order = (kind: string) => { const at = (CHANNEL_KINDS as readonly string[]).indexOf(kind); return at < 0 ? CHANNEL_KINDS.length : at; };
-  const known = [...kinds.values()].filter((spec) => spec.schema).sort((a, b) => order(a.kind) - order(b.kind)).map((spec) => `'${spec.kind}'`);
+  // The kinds a config may list, in the registry's order.
+  const known = [...kinds.values()].filter((spec) => spec.schema).map((spec) => `'${spec.kind}'`);
   return { path: [...path, "kind"], message: `Invalid discriminator value. Expected ${known.join(" | ")}` };
 }
 
@@ -428,8 +427,8 @@ function readChannel(kinds: ChannelKinds, path: PropertyKey[], channel: { kind: 
     const forwarding = spec.forwardsGeneral && typeof own.forwardGeneral === "boolean" && !refused.has("forwardGeneral") ? { forwardGeneral: own.forwardGeneral } : {};
     return { ...common, ...identity, ...forwarding, unavailable: { cause: "fields", issues, ...(Object.keys(readable).length ? { readable } : {}) } };
   }
-  // Its token and chat as its kind read them (trimmed, a chat id as text).
-  return { ...read.data, ...common, token: asText(read.data.token), chat: asText(read.data.chat) };
+  // Its token and chat as its kind read them (trimmed, a chat id as text); what core does not name, as its `fields`.
+  return { ...common, ...splitFields(read.data) };
 }
 
 /** The names of a `plugins` map's sections, when it has any: nothing of what they hold. */

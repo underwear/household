@@ -6,37 +6,37 @@ import type { House, Pet } from "./household";
 import { petTitle } from "./household";
 import type { ConfigIssue } from "./workspace-problems";
 
-/**
+/*
  * The chats a house is in. Ordinary Telegram DMs and groups without topics share one conversation; threaded DMs and
  * forum groups give pets dedicated topics. Unaddressed messages there go to the default pet. An HTTP endpoint is no
  * chat: a request in, its answer out, for one bot (beta). The web chat is built in (`ChannelKindSpec.builtin`): every
- * workspace has it, and no config lists it.
+ * workspace has it, and no config lists it. Which kinds there are is the registry's (`ChannelKinds`): a kind is a name,
+ * and a messenger brings its own.
  */
-export const CHANNEL_KINDS = ["telegram-private", "telegram-dm", "telegram-group", "telegram-plain-group", "slack-private", "http-endpoint", "web"] as const;
 
 /**
- * The owner a channel's caller is when the owner says so as it is added, and who goes with it when it is removed: an
- * HTTP endpoint's (whoever holds its token, named by its path). None for a chat, whose people are owners of their own.
+ * The owner a channel's caller is when the owner says so as it is added, and who goes with it when it is removed, by
+ * its kind (`ChannelKindSpec.callerOwner`): an HTTP endpoint's (whoever holds its token, named by its path). None for a
+ * chat, whose people are owners of their own, nor for a kind `kinds` does not have.
  */
-export const callerOwner = (channel: { kind: string; chat: string }): { platform: string; id: string } | undefined =>
-  (channel.kind === "http-endpoint" ? { platform: "http", id: channel.chat.trim() } : undefined);
-export type ChannelKind = (typeof CHANNEL_KINDS)[number];
+export function callerOwner(kinds: ChannelKinds, channel: { kind: string; chat: string }): { platform: string; id: string } | undefined {
+  const spec = kinds.get(channel.kind);
+  return spec?.callerOwner === "chat" ? { platform: spec.platform, id: channel.chat.trim() } : undefined;
+}
 
 /**
- * The platforms people are on, as Household tells them apart: an owner is a platform's (one id serves every
- * channel of the platform, whatever its kind). A fixed set: a new one (WhatsApp) is one more name here and its
- * adapter's `PlatformSpec`.
+ * The platforms people are on, as Household tells them apart, for the kinds `kinds` has, in their order: an owner is a
+ * platform's (one id serves every channel of the platform, whatever its kind). A new one (WhatsApp) comes with its
+ * messenger's kinds and `PlatformSpec`.
  */
-export const PLATFORMS = ["telegram", "slack", "http", "web"] as const;
-export type Platform = (typeof PLATFORMS)[number];
+export const kindPlatforms = (kinds: ChannelKinds): string[] => [...new Set([...kinds.values()].map((spec) => spec.platform))];
 
 /**
- * The platforms whose one owner is built in (`PlatformSpec.implicitOwner`: the web chat's), so no config lists an owner
- * there; test/app/kinds.test.ts checks it against the registry. What an owner is told a config may name leaves them out.
+ * The platforms a config may list owners on, as people are told them: those of the kinds a config lists. A platform
+ * of built-in kinds only (the web chat's) has its one owner built in (`PlatformSpec.implicitOwner`).
  */
-export const BUILTIN_OWNER_PLATFORMS: readonly Platform[] = ["web"];
-/** The platforms a config may list owners on, as people are told them. */
-export const ownerPlatformNames = () => PLATFORMS.filter((platform) => !BUILTIN_OWNER_PLATFORMS.includes(platform)).join(", ");
+export const ownerPlatformNames = (kinds: ChannelKinds): string =>
+  [...new Set([...kinds.values()].filter((spec) => !spec.builtin).map((spec) => spec.platform))].join(", ");
 
 /** Steps that tell where a field's value comes from; a step's https:// address is a link. */
 export interface FieldHelp {
@@ -113,8 +113,8 @@ export const PLAIN_REPLY_FORMAT: ReplyFormat = { name: "plain-text", instruction
 export interface ChannelKindSpec {
   /** Adapter-owned contract for the text accepted by Channel.post. */
   replyFormat?: ReplyFormat;
-  kind: ChannelKind;
-  platform: Platform;
+  kind: string;
+  platform: string;
   audience: Audience;
   label: string;
   description: string;
@@ -141,6 +141,14 @@ export interface ChannelKindSpec {
    * are what an owner is told, at their place in the file. None: no config lists a channel of the kind (`builtin`).
    */
   schema?: z.ZodType<Record<string, unknown>>;
+  /**
+   * Who calls one of its channels may be made an owner as it is added, and goes with it when it is removed: `chat`, the
+   * owner of its platform named by the channel's chat (an HTTP endpoint's path: whoever holds its token). None: a chat,
+   * whose people are owners of their own (`callerOwner`).
+   */
+  callerOwner?: "chat";
+  /** The most bots one of its channels may list (an HTTP endpoint's request has one answer: one). None: any number. */
+  maxBots?: number;
 }
 
 /**
@@ -178,7 +186,7 @@ export type ChannelKinds = ReadonlyMap<string, ChannelKindSpec>;
  * (for a form) and whether a given one is one (the server's check).
  */
 export interface PlatformSpec {
-  platform: Platform;
+  platform: string;
   label: string;
   /** Its mark, on its channels and owners in the web UI. */
   icon: Icon;
@@ -197,7 +205,7 @@ export interface PlatformSpec {
 }
 
 /** A kind's platform; undefined for a kind the build does not know. */
-export const platformOf = (kinds: ChannelKinds, kind: string): Platform | undefined => kinds.get(kind)?.platform;
+export const platformOf = (kinds: ChannelKinds, kind: string): string | undefined => kinds.get(kind)?.platform;
 
 /** A kind's audience; `group` for a kind the build does not know (the safer guess). */
 export const audienceOf = (kinds: ChannelKinds, kind: string): Audience => kinds.get(kind)?.audience ?? "group";
@@ -225,12 +233,11 @@ export interface ChannelConfig {
    * bot's own place and goes to that bot (or to the bot it addresses). Only kinds with `forwardsGeneral`.
    */
   forwardGeneral?: boolean;
-  /** An HTTP endpoint's own: where it listens, the header its token comes in, what it answers when no bot does, and how long it waits for one. */
-  port?: number;
-  bindAddress?: string;
-  authHeader?: string;
-  replyText?: string;
-  waitSeconds?: number;
+  /**
+   * Its kind's other fields, as its kind's schema read them (`ChannelKindSpec.schema`): what core does not name (an
+   * HTTP endpoint's port, the header its token comes in, …), its kind's alone to make sense of. None when it has none.
+   */
+  fields?: Readonly<Record<string, unknown>>;
   /**
    * Why this build cannot run the channel as household.yaml has it: it stays there as written (its block, its places,
    * its history), and closed. `kind`: its kind is none this build knows (its messenger removed, a config from a newer
@@ -241,6 +248,49 @@ export interface ChannelConfig {
    * rest; absent when there are none.
    */
   unavailable?: { cause: "kind" } | { cause: "fields"; issues: ConfigIssue[]; readable?: Record<string, string> };
+}
+
+/** The fields of a channel every kind's schema may read that `ChannelConfig` names itself; the rest are its `fields`. */
+const NAMED_FIELDS: ReadonlySet<string> = new Set(["token", "chat", "appToken", "forwardGeneral"]);
+
+/** A channel's own field by its key (a kind's `ChannelKindField.key`), as read: one `ChannelConfig` names, or one of its `fields`. */
+export function channelField(channel: ChannelConfig, key: string): unknown {
+  switch (key) {
+    case "token": return channel.token;
+    case "chat": return channel.chat;
+    case "appToken": return channel.appToken;
+    case "forwardGeneral": return channel.forwardGeneral;
+    default: return channel.fields?.[key];
+  }
+}
+
+/**
+ * A channel's secret values, by field key: its token always (what it holds, empty too), and, when set, its app token
+ * and every other field its kind marks secret (`ChannelKindField.secret`), wherever the channel keeps it (one of its
+ * `fields` too). Of a kind `kinds` does not have: its token and app token.
+ */
+export function channelSecrets(kinds: ChannelKinds, channel: ChannelConfig): [key: string, value: string][] {
+  const keys = new Set(["token", "appToken", ...(kinds.get(channel.kind)?.fields ?? []).filter(({ secret }) => secret).map(({ key }) => key)]);
+  return [...keys].flatMap((key): [string, string][] => {
+    const value = channelField(channel, key);
+    return typeof value === "string" && (key === "token" || value !== "") ? [[key, value]] : [];
+  });
+}
+
+/**
+ * A channel's own fields as its kind's schema read them, split as `ChannelConfig` holds them: those it names, and the
+ * rest as `fields`. `token` and `chat` as text (a chat id YAML keeps as a number).
+ */
+export function splitFields(read: Record<string, unknown>): Pick<ChannelConfig, "token" | "chat" | "appToken" | "forwardGeneral" | "fields"> {
+  const rest = Object.fromEntries(Object.entries(read).filter(([key]) => !NAMED_FIELDS.has(key)));
+  const text = (value: unknown) => (typeof value === "string" ? value : typeof value === "number" ? String(value) : "");
+  return {
+    token: text(read.token),
+    chat: text(read.chat),
+    ...(typeof read.appToken === "string" ? { appToken: read.appToken } : {}),
+    ...(typeof read.forwardGeneral === "boolean" ? { forwardGeneral: read.forwardGeneral } : {}),
+    ...(Object.keys(rest).length ? { fields: rest } : {}),
+  };
 }
 
 /**
@@ -374,7 +424,7 @@ export const petNames = (pet: Pet) => [...new Set([pet.name, petTitle(pet), ...(
  * is told it (`message`, with where and what it names) and as it pauses the house (`reason`: by the channel's place,
  * in this build's words, never a value of the config).
  */
-export function channelFindings(house: House): { channel: number; message: string; reason: string }[] {
+export function channelFindings(house: House, kinds: ChannelKinds): { channel: number; message: string; reason: string }[] {
   const found: { channel: number; message: string; reason: string }[] = [];
   const seen = new Set<string>();
   const telegramChats = new Map<string, string>();
@@ -401,8 +451,9 @@ export function channelFindings(house: House): { channel: number; message: strin
       if (listed.has(name)) problem(`${at}.pets: '${name}' is listed twice`, "lists a bot twice");
       listed.add(name);
     }
-    // A request has one answer: the bot it goes to.
-    if (channel.kind === "http-endpoint" && channel.pets.length > 1) problem(`${at}: an HTTP endpoint answers for one bot (it has ${channel.pets.join(", ")})`, "answers requests for one bot, and lists more");
+    // A kind may take few bots (a request has one answer: the bot it goes to).
+    const most = kinds.get(channel.kind)?.maxBots;
+    if (most !== undefined && channel.pets.length > most) problem(`${at}: ${kinds.get(channel.kind)!.label} answers for ${botsWord(most)} (it has ${channel.pets.join(", ")})`, `answers for ${botsWord(most)}, and lists more`);
     else if (channel.default === undefined && channel.pets.length > 1) problem(`${at}: default is required when a channel has two bots or more (one of ${channel.pets.join(", ")})`, "has two bots or more and no default one");
     if (channel.default !== undefined && !channel.pets.includes(channel.default)) problem(`${at}.default: '${channel.default}' is not one of the channel's bots`, "has a default bot that is not one of its bots");
     const owner = new Map<string, string>();
@@ -418,5 +469,8 @@ export function channelFindings(house: House): { channel: number; message: strin
   return found;
 }
 
+/** How many bots a kind takes at most, in words. */
+const botsWord = (most: number) => (most === 1 ? "one bot" : `at most ${most} bots`);
+
 /** `channelFindings`, as the owner is told them. */
-export const channelProblems = (house: House): string[] => channelFindings(house).map(({ message }) => message);
+export const channelProblems = (house: House, kinds: ChannelKinds): string[] => channelFindings(house, kinds).map(({ message }) => message);

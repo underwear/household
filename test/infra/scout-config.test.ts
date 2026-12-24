@@ -24,7 +24,7 @@ test("scout and capability defaults and validation", () => {
   expect(() => parseHousehold(config([definition(), definition()]), "test", knownChannelKinds())).toThrow("unique");
   // What keeps a workspace from applying is its workspace's (paused, an edit refused), not the config's.
   const missing = parseHousehold(config([definition({ capabilities: ["missing"] })]), "test", knownChannelKinds());
-  expect(workspaceProblems(missing.houses).map(({ issue, reason }) => [issue.message, reason])).toEqual([["scout 'work/breaker': unknown capability 'missing'", "scout blueprint 1's capability 1 is none this workspace has"]]);
+  expect(workspaceProblems(missing.houses, knownChannelKinds()).map(({ issue, reason }) => [issue.message, reason])).toEqual([["scout 'work/breaker': unknown capability 'missing'", "scout blueprint 1's capability 1 is none this workspace has"]]);
 });
 
 test("a scout's network: open unless a capability limits it, then only their hosts and the workspace's", () => {
@@ -83,7 +83,7 @@ test("capability keys never appear in pet placements; a scout gets only its capa
 test("a capability cannot take a house secret or another capability's", () => {
   const heroku = capability({ keys: [{ secret: "token", via: "gateway" }] });
   for (const fields of [{ onlyForCapabilities: undefined }, { onlyForCapabilities: ["other"] }]) {
-    expect(workspaceProblems(parseHousehold(config([], { token: secret(fields) }, [heroku]), "test", knownChannelKinds()).houses).map(({ issue }) => issue.message)).toEqual(["capability 'work/heroku' key 'token' must be a secret restricted to this capability and workspace"]);
+    expect(workspaceProblems(parseHousehold(config([], { token: secret(fields) }, [heroku]), "test", knownChannelKinds()).houses, knownChannelKinds()).map(({ issue }) => issue.message)).toEqual(["capability 'work/heroku' key 'token' must be a secret restricted to this capability and workspace"]);
   }
   expect(parseHousehold(config([], { token: secret({ houses: undefined }) }), "test", knownChannelKinds()).houses[0]!.secrets).toHaveLength(1);
 });
@@ -99,7 +99,7 @@ test("earlier scouts load as blueprints (their own keys, setup, agent and call d
 });
 
 test("config CRUD: capabilities keep scripts; a used capability and its keys stay protected", async () => {
-  const store = new ConfigStore(join(tempDir(), "config.yaml"), knownChannelKinds());
+  const store = new ConfigStore(join(tempDir(), "config.yaml"), knownChannelKinds);
   await store.createHouse("work");
   await store.addKey("claude", { provider: "anthropic", value: "synthetic" });
   await store.addSecret("work", "token", secret());
@@ -126,7 +126,7 @@ test("config CRUD: capabilities keep scripts; a used capability and its keys sta
 test("turning scouts on gives a house the General scout, made of the open tools", async () => {
   const path = join(await tempDir(), "household.yaml");
   await Bun.write(path, "houses:\n  work:\n    network: { allow: [] }\n    pets: {}\n    channels: []\n");
-  const store = new ConfigStore(path, knownChannelKinds());
+  const store = new ConfigStore(path, knownChannelKinds);
   const house = (await store.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).houses[0]!;
   expect(house.scouts).toEqual([expect.objectContaining({ name: "general", title: "General", capabilities: ["browser", "media", "dev"] })]);
   expect(house.capabilities?.map(capability => capability.name)).toEqual(["browser", "media", "dev"]);
@@ -136,7 +136,7 @@ test("a default scout from an earlier version becomes the General scout, with th
   const path = join(await tempDir(), "household.yaml");
   const capabilities = "    capabilities:\n      - { name: media }\n      - { name: browser }\n";
   await Bun.write(path, `houses:\n  work:\n    network: { allow: [] }\n${capabilities}    scouts:\n      - { name: qa, description: QA }\n    defaultScout: { capabilities: [media] }\n  home:\n    network: { allow: [] }\n${capabilities}    scouts:\n      - { name: general, description: Mine }\n    defaultScout: { capabilities: [browser] }\n`);
-  const store = new ConfigStore(path, knownChannelKinds());
+  const store = new ConfigStore(path, knownChannelKinds);
   expect((await store.load()).houses[0]!.scouts).toHaveLength(1); // read as it is until migrated
   await store.migrate();
   const [work, home] = (await store.load()).houses;
@@ -148,7 +148,7 @@ test("a default scout from an earlier version becomes the General scout, with th
 test("a maximum run time from an earlier version is read past and dropped from the config", async () => {
   const path = join(await tempDir(), "household.yaml");
   await Bun.write(path, "houses:\n  work:\n    network: { allow: [] }\n    scoutLimits: { maxScouts: 3, timeoutMinutes: 60 }\n    scouts:\n      - { name: qa, description: QA, resources: { cpus: 4, timeoutMinutes: 90 } }\n");
-  const store = new ConfigStore(path, knownChannelKinds());
+  const store = new ConfigStore(path, knownChannelKinds);
   const house = (await store.load()).houses[0]!;
   expect(house.scoutLimits).toEqual({});
   expect(house.scouts![0]!.resources).toEqual({ cpus: 4 });
@@ -174,7 +174,7 @@ test("a pet gets the house's scouts like skills, as a block of JSON lines: name,
 test("routine: only for bots of the workspace, only on a closed network; saving one that is open fails; a removed bot loses it", async () => {
   const path = join(await tempDir(), "household.yaml");
   await Bun.write(path, "houses:\n  work:\n    network: { allow: [] }\n    pets:\n      sibling:\n      helper:\n    capabilities:\n      - { name: meter, network: { any: false, allow: [meter.example.com] } }\n      - { name: browser }\n    scouts:\n      - { name: reader, description: Meter reading, capabilities: [meter], routine: [sibling, helper] }\n");
-  const store = new ConfigStore(path, knownChannelKinds());
+  const store = new ConfigStore(path, knownChannelKinds);
   expect((await store.load()).houses[0]!.scouts![0]!.routine).toEqual(["sibling", "helper"]);
   expect(() => definition({ routine: ["sibling", "sibling"] })).toThrow("listed twice");
   const reader = (await store.load()).houses[0]!.scouts![0]!;
@@ -216,7 +216,7 @@ test("routine needs exact hosts: a wildcard (*.github.io, *) disqualifies a scou
   expect(scoutsBlock({ features: { scouts: true }, scouts: [definition({ capabilities: ["sub"], routine: ["sibling"] })], capabilities: [sub] }, "sibling")).not.toContain('"routine"');
   const path = join(await tempDir(), "household.yaml");
   await Bun.write(path, "houses:\n  work:\n    network: { allow: [] }\n    pets:\n      sibling:\n    capabilities:\n      - { name: meter, network: { any: false, allow: [meter.example.com] } }\n      - { name: wild, network: { any: false, allow: ['*'] } }\n      - { name: sub, network: { any: false, allow: ['*.github.io'] } }\n    scouts:\n      - { name: reader, description: Meter reading, capabilities: [meter], routine: [sibling] }\n      - { name: pages, description: Pages, capabilities: [sub] }\n");
-  const store = new ConfigStore(path, knownChannelKinds());
+  const store = new ConfigStore(path, knownChannelKinds);
   const reader = (await store.load()).houses[0]!.scouts![0]!;
   await expect(store.updateScout("work", "reader", { ...reader, capabilities: ["wild"] })).rejects.toThrow("cannot be routine: reaches the open internet");
   await expect(store.updateScout("work", "reader", { ...reader, capabilities: ["meter", "sub"] })).rejects.toThrow("scout 'work/reader' cannot be routine: reaches *.github.io: routine needs exact hosts");
@@ -227,7 +227,7 @@ test("routine needs exact hosts: a wildcard (*.github.io, *) disqualifies a scou
 test("a routine scout limited only by its own capability is deleted with it, in one edit", async () => {
   const path = join(await tempDir(), "household.yaml");
   await Bun.write(path, "houses:\n  work:\n    network: { allow: [] }\n    pets:\n      sibling:\n    capabilities:\n      - { name: reader, owner: reader, network: { any: false, allow: [meter.example.com] } }\n    scouts:\n      - { name: reader, description: Meter reading, routine: [sibling] }\n");
-  const store = new ConfigStore(path, knownChannelKinds());
+  const store = new ConfigStore(path, knownChannelKinds);
   await store.removeScout("work", "reader");
   const house = (await store.load()).houses[0]!;
   expect(house.scouts ?? []).toEqual([]);

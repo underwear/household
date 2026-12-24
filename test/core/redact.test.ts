@@ -1,6 +1,8 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { chatSecrets, householdSecrets, redactProviderText, redactSecrets, redactValues, sanitizeDescription, valuesRedactor } from "../../src/core/redact";
 import type { Household } from "../../src/core/household";
+import type { ChannelKindSpec } from "../../src/core/channels";
 import { credentialName, credentialShaped } from "../../src/core/house-inboxes";
 
 test("known values go, longest first, from 3 characters on, also URL-encoded and in base64", () => {
@@ -54,7 +56,7 @@ test("household.yaml's credentials: keys, workspace secrets, channel tokens, wha
       ],
     }],
   } as unknown as Household;
-  expect(householdSecrets(household).sort()).toEqual([
+  expect(householdSecrets(household, knownChannelKinds()).sort()).toEqual([
     "123:inbox-token", "Bearer header-token", "bot-token", "header-token", "mail-password", "me:mail-password", "secret-value", "sk-key-value", "xapp-token", "xoxb-token",
   ].sort());
 });
@@ -87,7 +89,7 @@ test("a value with no URL encoding (a lone surrogate, as an inbox password may h
   const base64 = btoa(String.fromCharCode(...new TextEncoder().encode(value)));
   expect(redactSecrets(`login with ${value} (${base64}) failed`, [value])).toBe("login with [redacted] ([redacted]) failed");
   const household = { keys: [], houses: [{ name: "work", channels: [], inboxes: [{ source: { kind: "imap", username: "me", password: value } }] }] } as unknown as Household;
-  expect(redactSecrets(`as me:${value}`, householdSecrets(household))).toBe("as [redacted]");
+  expect(redactSecrets(`as me:${value}`, householdSecrets(household, knownChannelKinds()))).toBe("as [redacted]");
 });
 
 test("a value with lone surrogates is masked in its normalized form too, as is and URL-encoded", () => {
@@ -142,7 +144,7 @@ test("pieces come only from a stored value's credential part, letters and digits
     { source: { kind: "rss", url: "https://feed.example/rss?access_token=a8f3k2m9q7w1e5r4" } },
     { source: { kind: "imap", username: "support_team", password: "Xy7pQ2rT9wLm" } },
   ] }] } as unknown as Household;
-  const stored = householdSecrets(household);
+  const stored = householdSecrets(household, knownChannelKinds());
   for (const text of ["status 403: You do not have access to the model gpt-5. code model_not_found", "Model gpt-5-codex not supported", "user support_team has no seat"]) {
     expect(redactProviderText(text, stored)).toBe(text);
   }
@@ -172,13 +174,13 @@ test("what the web chat masks: credential-like values only, 8 characters or more
       inboxes: [{ source: { kind: "rss", url: "https://feed.example", headers: { "User-Agent": "Household", Accept: "application/json", "X-Api-Key": "header-key-123", Authorization: "Bearer header-token" } } }],
     }],
   } as unknown as Household;
-  expect(chatSecrets(household, ["scout-approved-value", "short"]).sort()).toEqual([
+  expect(chatSecrets(household, knownChannelKinds(), ["scout-approved-value", "short"]).sort()).toEqual([
     "123456:bot-token", "Bearer header-token", "header-key-123", "header-token", "scout-approved-value", "secret-value", "sk-key-value-123",
   ].sort());
   // The logs keep masking every header and every length.
-  expect(householdSecrets(household)).toEqual(expect.arrayContaining(["Household", "application/json", "1234", "the"]));
+  expect(householdSecrets(household, knownChannelKinds())).toEqual(expect.arrayContaining(["Household", "application/json", "1234", "the"]));
   // So ordinary words and numbers stay.
-  const redact = valuesRedactor(chatSecrets(household));
+  const redact = valuesRedactor(chatSecrets(household, knownChannelKinds()));
   for (const text of ["Order #12345 shipped", "Household is up", "Accept: application/json", "the end"]) expect(redact(text)).toBe(text);
   expect(redact("key sk-key-value-123")).toBe("key [redacted]");
 });
@@ -210,7 +212,7 @@ test("the web chat masks an inbox URL's credentials only: never a search, a sett
       ],
     }],
   } as unknown as Household;
-  const secrets = chatSecrets(household);
+  const secrets = chatSecrets(household, knownChannelKinds());
   expect(secrets.sort()).toEqual([
     "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "9f8e7d6c5b4a39281706f5e4d3c2b1a0", "AKIAIOSFODNN7EXAMPLE", "Zk81mQpL02xx", "a8f3k2m9q7x1z5w4v6b0",
     "feeduser:feedpass99", "feedpass99", "glft-Ab12Cd34Ef56Gh78", "nyT1meskey2024", "someone:A1B2C3D4E5F6A7B8C9D0",
@@ -235,8 +237,8 @@ test("an inbox header is a credential by its name, or by a token's shape; dates,
       } } }],
     }],
   } as unknown as Household;
-  expect(chatSecrets(household).sort()).toEqual(["Zq8Wv3Lx9Pk2Mn7Rt4", "a1b2c3d4e5f6a7b8", "eyJhbGciOiJIUzI1NiJ9.e30.abc12345", "pc-77881234", "session=s3ss10nvalue"].sort());
-  const redact = valuesRedactor(chatSecrets(household));
+  expect(chatSecrets(household, knownChannelKinds()).sort()).toEqual(["Zq8Wv3Lx9Pk2Mn7Rt4", "a1b2c3d4e5f6a7b8", "eyJhbGciOiJIUzI1NiJ9.e30.abc12345", "pc-77881234", "session=s3ss10nvalue"].sort());
+  const redact = valuesRedactor(chatSecrets(household, knownChannelKinds()));
   for (const text of ["Released on 2022-11-28 and 2022-06-28.", "Household is running", "Prefer return=representation", "household-feed-2024"]) expect(redact(text)).toBe(text);
 });
 
@@ -259,7 +261,7 @@ test("credential shapes and names, as the web chat reads them: settings, timesta
       ],
     }],
   } as unknown as Household;
-  const secrets = chatSecrets(household);
+  const secrets = chatSecrets(household, knownChannelKinds());
   expect(secrets.sort()).toEqual(["Bearer r3qu35t1d0000000", "Q7mZ2xP9kL4vT8nR", "cs_9f8e7d6c5b4a3921", "ghp_Ab12Cd34Ef56Gh78Ij90Kl12", "r3qu35t1d0000000", "sk_live_51Hx9Kd2Lm8Pq4Rs"].sort());
   const redact = valuesRedactor(secrets);
   for (const text of [
@@ -289,4 +291,16 @@ test("a credential's name, by its words", () => {
   for (const name of [
     "primary_key", "partition_key", "X-Cache-Key", "sort_key", "X-Monkey", "X-Auth-Email", "X-Session-Timezone", "country_code", "User-Agent", "Accept", "X-Author", "timezone", "q",
   ]) expect([name, credentialName(name)]).toEqual([name, false]);
+});
+
+test("a secret field of a kind core has never heard of is a credential too, wherever its channel keeps it: masked in logs and in the web chat", () => {
+  const spec: ChannelKindSpec = { kind: "pager-hook", platform: "pager", audience: "private", label: "Pager", description: "", chat: { key: "chat", label: "Hook" },
+    fields: [{ key: "token", label: "Token", secret: true }, { key: "signingKey", label: "Signing key", secret: true }, { key: "region", label: "Region" }] };
+  const kinds = new Map([...knownChannelKinds(), ["pager-hook", spec]]);
+  const household = { keys: [], houses: [{ name: "work", channels: [{ kind: "pager-hook", token: "pager-token-0123456789", chat: "door", pets: [], fields: { signingKey: "pager-signing-key-0123456789", region: "eu-west-somewhere" } }] }] } as unknown as Household;
+  expect(householdSecrets(household, kinds).sort()).toEqual(["pager-signing-key-0123456789", "pager-token-0123456789"]);
+  expect(chatSecrets(household, kinds).sort()).toEqual(["pager-signing-key-0123456789", "pager-token-0123456789"]);
+  expect(redactSecrets("signed with pager-signing-key-0123456789 in eu-west-somewhere", householdSecrets(household, kinds))).toBe("signed with [redacted] in eu-west-somewhere");
+  // A kind this build lacks: its token alone, as before.
+  expect(householdSecrets(household, knownChannelKinds())).toEqual(["pager-token-0123456789"]);
 });

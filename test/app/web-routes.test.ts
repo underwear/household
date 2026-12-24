@@ -102,7 +102,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   let applyError: Error | undefined;
   let applyHold: Promise<void> | undefined;
   let statesError: Error | undefined;
-  const store = new ConfigStore(configFile, knownChannelKinds(), configCheck(knownAgents(), HOST));
+  const store = new ConfigStore(configFile, knownChannelKinds, configCheck(knownAgents(), HOST));
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
   const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
@@ -1677,11 +1677,11 @@ test("an HTTP endpoint is added only with its beta on; its caller is an owner wh
   expect(text).not.toContain(TOKEN_VALUE);
   const work = (await store.load()).houses[0]!;
   expect(work.people.owners).toContainEqual({ platform: "http", id: "homepod" });
-  expect(work.channels.at(-1)).toMatchObject({ kind: "http-endpoint", chat: "homepod", token: TOKEN_VALUE, port: 8790, waitSeconds: 20, replyText: "Got it." });
+  expect(work.channels.at(-1)).toMatchObject({ kind: "http-endpoint", chat: "homepod", token: TOKEN_VALUE, fields: { port: 8790, waitSeconds: 20, replyText: "Got it." } });
   const view = ((await (await call("GET", "/api/houses/work")).json()) as HouseView).channels.find((channel) => channel.kind === "http-endpoint")!;
   expect(view).toMatchObject({ platform: "http", fields: { token: "", port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20" }, shown: { token: "token set" } });
   expect((await call("PATCH", "/api/houses/work/channels/homepod", { token: "", replyText: "On it.", waitSeconds: "0" })).status).toBe(200);
-  expect((await store.load()).houses[0]!.channels.at(-1)).toMatchObject({ token: TOKEN_VALUE, replyText: "On it.", waitSeconds: 0 });
+  expect((await store.load()).houses[0]!.channels.at(-1)).toMatchObject({ token: TOKEN_VALUE, fields: { replyText: "On it.", waitSeconds: 0 } });
   expect(((await (await call("PATCH", "/api/houses/work/channels/homepod", { waitSeconds: "121" })).json()) as { error: string }).error).toContain("waiting is 0 to 120");
 });
 
@@ -1713,7 +1713,7 @@ test("a channel whose settings its kind refuses (B11's fixtures) shows what is w
   expect(await text()).toBe(before);
   // Fixed: written, its token kept; the channel reads.
   expect(await patch(endpoint!.id, { ...form, port: "8790" })).toEqual([200, null]);
-  expect((await store.load()).houses[0]!.channels[1]).toMatchObject({ kind: "http-endpoint", chat: "hp", port: 8790, token: "a-token-of-twenty-chars", replyText: "ok" });
+  expect((await store.load()).houses[0]!.channels[1]).toMatchObject({ kind: "http-endpoint", chat: "hp", fields: { port: 8790, replyText: "ok" }, token: "a-token-of-twenty-chars" });
   const fixed = (await view())[1]!;
   expect(fixed.unavailable).toBeUndefined();
   expect(fixed.issues).toBeUndefined();

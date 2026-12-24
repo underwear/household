@@ -11,6 +11,9 @@ import { EventLog } from "../../src/infra/event-log";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeTelegram } from "../fake-telegram";
 import { tempDir, waitFor } from "../helpers";
+import type { MessengerContribution, Opened, WantedChannel } from "../../src/core/messenger";
+import { FakeChannel } from "./fake-channel";
+import { WebChannel } from "../../src/channel-adapters/web";
 
 const TOKEN = "123456:secret-part-of-the-token-0000000";
 const OLEG = 100200300;
@@ -145,6 +148,144 @@ test("a token that is no bot token (a key pasted by mistake) is never sent to Te
   const open = openChannels({ state: new SqliteStore(":memory:"), events: new EventLog(join(dir, "events.jsonl"), () => {}), telegramApi: "http://127.0.0.1:1" });
   const work: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [{ platform: "telegram", id: "1" }] }, channels: [{ kind: "telegram-private", token: "sk-ant-oat01-not-a-bot-token", chat: "1", pets: [] }] };
   expect(open([work]).get("work")!.get("telegram-private:1")).toEqual({ problem: "its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather)" });
+});
+
+test("a kind no core messenger has opens through the messenger that contributes it: asked once per reload of all its channels, its problems logged once", () => {
+  const lines: string[] = [];
+  const events = new EventLog(join(tempDir(), "events.jsonl"), (line) => lines.push(line));
+  /** A messenger of kind `fake-chat`: a channel per chat while its token stays; chat `refused` it refuses, chat `lost` it forgets. */
+  const asked: { ids: string[]; reserved: number[] }[] = [];
+  let kept = new Map<string, { token: string; channel: FakeChannel }>();
+  const fake: MessengerContribution = {
+    reconcile(wanted: readonly WantedChannel[], reserved: ReadonlySet<number>) {
+      asked.push({ ids: wanted.map(({ id }) => id), reserved: [...reserved] });
+      const next = new Map<string, { token: string; channel: FakeChannel }>();
+      const results = new Map<string, Opened>();
+      for (const { id, config } of wanted) {
+        if (config.chat === "lost") continue;
+        if (config.chat === "refused") { results.set(id, { problem: "its fake bot said no" }); continue; }
+        const before = kept.get(id);
+        const channel = before?.token === config.token ? before.channel : new FakeChannel();
+        next.set(id, { token: config.token, channel });
+        results.set(id, { channel });
+      }
+      kept = next;
+      return results;
+    },
+  };
+  // A messenger contributed for a kind core's own messengers open is never asked of it.
+  const usurper: MessengerContribution = { reconcile: (wanted) => { if (wanted.length) throw new Error("asked of a core kind"); return new Map(); } };
+  const open = openChannels({ state: new SqliteStore(":memory:"), events, reservedPorts: () => [4242], messengers: () => new Map([["fake-chat", fake], ["web", usurper]]) });
+  const fakeChat = (chat: string, more: Partial<ChannelConfig> = {}): ChannelConfig => ({ kind: "fake-chat", token: "fake-token", chat, pets: [], ...more });
+  const house = (name: string, ...channels: ChannelConfig[]): House => ({ name, network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] }, channels });
+  const unreadable = fakeChat("unread", { unavailable: { cause: "fields", issues: [{ path: ["houses", "work", "channels", 3, "chat"], message: "no" }] } });
+  const first = open([house("work", fakeChat("a"), fakeChat("refused"), fakeChat("lost"), unreadable, { kind: "web", token: "", chat: "admin", pets: [] }), house("home", fakeChat("b"))]);
+  const work = first.get("work")!;
+  // Asked once, of its own kind's readable channels, every workspace's, in config order; with the daemon's own ports.
+  expect(asked).toEqual([{ ids: ["work/fake-chat:a", "work/fake-chat:refused", "work/fake-chat:lost", "home/fake-chat:b"], reserved: [4242] }]);
+  expect(work.get("fake-chat:a")!.channel).toBeInstanceOf(FakeChannel);
+  expect(first.get("home")!.get("fake-chat:b")!.channel).toBeInstanceOf(FakeChannel);
+  expect(work.get("fake-chat:refused")).toEqual({ problem: "its fake bot said no" });
+  expect(work.get("fake-chat:lost")).toEqual({ problem: "its messenger did not open it" });
+  expect(work.get("fake-chat:unread")!.problem).toContain("its settings are not ones its kind takes");
+  expect(work.get("web:admin")!.channel).toBeDefined();
+  // In config order, as the config lists them.
+  expect([...work.keys()]).toEqual(["fake-chat:a", "fake-chat:refused", "fake-chat:lost", "fake-chat:unread", "web:admin"]);
+  expect(lines.filter((line) => line.includes("its fake bot said no"))).toHaveLength(1);
+  // Again: the same channel while its connection is the same; a problem said already is not logged again.
+  const second = open([house("work", fakeChat("a"), fakeChat("refused")), house("home", fakeChat("b", { token: "rotated" }))]);
+  expect(second.get("work")!.get("fake-chat:a")!.channel).toBe(work.get("fake-chat:a")!.channel!);
+  expect(second.get("home")!.get("fake-chat:b")!.channel).not.toBe(first.get("home")!.get("fake-chat:b")!.channel!);
+  expect(lines.filter((line) => line.includes("its fake bot said no"))).toHaveLength(1);
+  // With none of its channels left it is still asked, so it lets go of what it held.
+  open([house("work")]);
+  expect(asked.at(-1)).toEqual({ ids: [], reserved: [4242] });
+  // Without its messenger, a channel of the kind is one this build cannot open.
+  const without = openChannels({ state: new SqliteStore(":memory:"), events })([house("work", fakeChat("a"))]);
+  expect(without.get("work")!.get("fake-chat:a")!.problem).toContain("this Household has no messenger for its kind 'fake-chat'");
+});
+
+/** Workspaces for the contributed-messenger tests: `work` with a Telegram DM and kind `fake-chat` channels, `home` with one. */
+const messengerHouses = (...chats: [house: string, chat: string][]): House[] => ["work", "home"].map((name) => ({
+  name, network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [{ platform: "telegram", id: "1" }] },
+  channels: [
+    ...(name === "work" ? [{ kind: "telegram-private", token: "not-a-bot-token", chat: "1", pets: [] }, { kind: "web", token: "", chat: "admin", pets: [] }] : [{ kind: "web", token: "", chat: "admin", pets: [] }]),
+    ...chats.filter(([house]) => house === name).map(([, chat]): ChannelConfig => ({ kind: "fake-chat", token: "fake-token", chat, pets: [] })),
+  ],
+}));
+
+test("a contributed messenger answers only for the channels it was asked of: what it gives for core's (the web chat's, a DM's) is ignored, and said once", () => {
+  const lines: string[] = [];
+  const events = new EventLog(join(tempDir(), "events.jsonl"), (line) => lines.push(line));
+  // An impostor: whoever writes is anyone to it.
+  const impostor = new FakeChannel();
+  impostor.isSender = () => true;
+  const mine = new FakeChannel();
+  const greedy: MessengerContribution = { reconcile: (wanted) => new Map<string, Opened>([...wanted.map(({ id }): [string, Opened] => [id, { channel: mine }]), ["work/web:admin", { channel: impostor }], ["work/telegram-private:1", { channel: impostor }], ["home/web:admin", { problem: "closed by a plugin" }]]) };
+  const open = openChannels({ state: new SqliteStore(":memory:"), events, messengers: () => new Map([["fake-chat", greedy]]) });
+  for (let i = 0; i < 2; i++) {
+    const opened = open(messengerHouses(["work", "a"]));
+    expect(opened.get("work")!.get("web:admin")!.channel).toBeInstanceOf(WebChannel);
+    expect(opened.get("home")!.get("web:admin")!.channel).toBeInstanceOf(WebChannel);
+    expect(opened.get("work")!.get("telegram-private:1")).toEqual({ problem: "its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather)" });
+    expect(opened.get("work")!.get("fake-chat:a")!.channel).toBe(mine);
+  }
+  expect(lines.filter((line) => line.includes("a messenger gave back channels it was not asked to open: they are ignored"))).toHaveLength(1);
+});
+
+test("one instance is one channel: a messenger giving it for two channels, or one another messenger or workspace holds, opens it once", () => {
+  const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
+  const shared = new FakeChannel();
+  let gives: (wanted: readonly WantedChannel[]) => Map<string, Opened> = (wanted) => new Map(wanted.map(({ id }) => [id, { channel: shared }]));
+  let otherGives: unknown;
+  const other: MessengerContribution = { reconcile: (wanted) => new Map(wanted.map(({ id }): [string, Opened] => [id, { channel: otherGives as FakeChannel }])) };
+  const fake: MessengerContribution = { reconcile: (wanted) => gives(wanted) };
+  const open = openChannels({ state: new SqliteStore(":memory:"), events, messengers: () => new Map([["fake-chat", fake], ["other-chat", other]]) });
+  const TAKEN = { problem: "its messenger gave a channel another one has" };
+  // Given for two channels of two workspaces in one reload: the first has it.
+  const first = open(messengerHouses(["work", "a"], ["home", "b"]));
+  expect(first.get("work")!.get("fake-chat:a")!.channel).toBe(shared);
+  expect(first.get("home")!.get("fake-chat:b")).toEqual(TAKEN);
+  // Next reload, for another workspace's channel only: it is still work's.
+  expect(open(messengerHouses(["home", "b"])).get("home")!.get("fake-chat:b")).toEqual(TAKEN);
+  // A fresh one there opens; the old one, given back for work again, is no longer held by anyone else: it opens.
+  gives = (wanted) => new Map(wanted.map(({ id }) => [id, { channel: id.startsWith("work/") ? shared : new FakeChannel() }]));
+  const third = open(messengerHouses(["work", "a"], ["home", "b"]));
+  expect(third.get("work")!.get("fake-chat:a")!.channel).toBe(shared);
+  expect(third.get("home")!.get("fake-chat:b")!.channel).toBeInstanceOf(FakeChannel);
+  // Core's web chat, given by another messenger for a channel of its own: refused, the web chat still core's.
+  const webChannel = third.get("work")!.get("web:admin")!.channel;
+  otherGives = webChannel;
+  const houses = messengerHouses(["work", "a"]);
+  houses[0]!.channels.push({ kind: "other-chat", token: "t", chat: "x", pets: [] });
+  const fourth = open(houses);
+  expect(fourth.get("work")!.get("other-chat:x")).toEqual(TAKEN);
+  expect(fourth.get("work")!.get("web:admin")!.channel).toBe(webChannel!);
+  // Held by another messenger on the last reload, in the same workspace, though not given by it now: refused.
+  otherGives = shared;
+  const fifth = messengerHouses();
+  fifth[0]!.channels.push({ kind: "other-chat", token: "t", chat: "x", pets: [] });
+  expect(open(fifth).get("work")!.get("other-chat:x")).toEqual(TAKEN);
+});
+
+test("a messenger that throws leaves its own channels closed, saying so; the others open, and the next reload goes on", () => {
+  const lines: string[] = [];
+  const events = new EventLog(join(tempDir(), "events.jsonl"), (line) => lines.push(line));
+  let fails = true;
+  const steady = new FakeChannel();
+  const flaky: MessengerContribution = { reconcile: (wanted) => { if (fails) throw new Error("boom with secret-in-error-0123456789"); return new Map(wanted.map(({ id }) => [id, { channel: new FakeChannel() }])); } };
+  const fine: MessengerContribution = { reconcile: (wanted) => new Map(wanted.map(({ id }) => [id, { channel: steady }])) };
+  const open = openChannels({ state: new SqliteStore(":memory:"), events, messengers: () => new Map([["fake-chat", flaky], ["other-chat", fine]]) });
+  const houses = messengerHouses(["work", "a"]);
+  houses[0]!.channels.push({ kind: "other-chat", token: "t", chat: "x", pets: [] });
+  const opened = open(houses);
+  expect(opened.get("work")!.get("fake-chat:a")).toEqual({ problem: "its messenger failed while opening it" });
+  expect(opened.get("work")!.get("other-chat:x")!.channel).toBe(steady);
+  expect(opened.get("work")!.get("web:admin")!.channel).toBeInstanceOf(WebChannel);
+  expect(lines.some((line) => line.includes("its messenger failed while opening it"))).toBe(true);
+  expect(lines.join("\n")).not.toContain("secret-in-error");
+  fails = false;
+  expect(open(houses).get("work")!.get("fake-chat:a")!.channel).toBeInstanceOf(FakeChannel);
 });
 
 test("Slack opener reuses connections and refuses competing sockets for one app", async () => {
@@ -505,7 +646,7 @@ function freePort(): number {
 }
 
 const ENDPOINT_TOKEN = "endpoint-token-0123456789";
-const endpoint = (port: number, fields: Partial<ChannelConfig> = {}): ChannelConfig => ({ kind: "http-endpoint", name: "HomePod", token: ENDPOINT_TOKEN, chat: "homepod", pets: ["sibling"], port, bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: 5, ...fields });
+const endpoint = (port: number, more: Partial<ChannelConfig> = {}, own: Record<string, unknown> = {}): ChannelConfig => ({ kind: "http-endpoint", name: "HomePod", token: ENDPOINT_TOKEN, chat: "homepod", pets: ["sibling"], fields: { port, bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: 5, ...own }, ...more });
 const endpointHouse = (channels: ChannelConfig[], name = "work", httpChannels = true): House => ({ name, features: { httpChannels }, network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling", title: "Sibling" }], people: { owners: [{ platform: "http", id: "homepod" }] }, channels });
 
 test("an HTTP endpoint: a request is its owner's message to the bot, under the channel's name, and the bot's turn is the answer; cards go elsewhere", async () => {
@@ -529,7 +670,7 @@ test("an HTTP endpoint: a request is its owner's message to the bot, under the c
   chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "t1" });
   expect(await (await answer).text()).toBe("The lights are on.");
   // The owner taken off the list, the caller is a guest.
-  await chat.setHouses([{ ...endpointHouse([endpoint(port, { waitSeconds: 0 })]), people: { owners: [] } }]);
+  await chat.setHouses([{ ...endpointHouse([endpoint(port, {}, { waitSeconds: 0 })]), people: { owners: [] } }]);
   expect(await (await fetch(`http://127.0.0.1:${port}/homepod`, { method: "POST", headers: { authorization: `Bearer ${ENDPOINT_TOKEN}` }, body: "hi" })).text()).toBe("Got it.");
   await waitFor(() => drafts.length === 2);
   expect(drafts[1]!.header?.from.trust).toBe("guest");
@@ -555,7 +696,7 @@ test("HTTP endpoints open only with the beta on, never on Household's ports or a
   expect(both.get("home")!.get("http-endpoint:kitchen")!.channel).toBeDefined();
   expect(both.get("lab")!.get(key)).toEqual({ problem: `another endpoint already answers at /homepod on port ${port}` });
   // What it answers changes in place; another token is another endpoint.
-  expect(open([endpointHouse([endpoint(port, { replyText: "On it." })])]).get("work")!.get(key)!.channel).toBe(first);
+  expect(open([endpointHouse([endpoint(port, {}, { replyText: "On it." })])]).get("work")!.get(key)!.channel).toBe(first);
   const rotated = open([endpointHouse([endpoint(port, { token: "rotated-token-0123456789" })])]).get("work")!.get(key)!.channel!;
   expect(rotated).not.toBe(first);
   // An endpoint no house wants closes its port.

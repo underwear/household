@@ -27,7 +27,7 @@ test("an agent's own settings: each one it has, with one of its options; placed 
 
 test("the config keeps settings under the pet, checked by its agent; one is removed with null, all with null for the map, and an empty map goes", async () => {
   const file = join(tempDir(), "household.yaml");
-  const config = new ConfigStore(file, knownChannelKinds(), agentCheck(agents));
+  const config = new ConfigStore(file, knownChannelKinds, agentCheck(agents));
   await config.addKey("test", keys[0]!);
   await config.createHouse("work");
   await config.addPet("work", "pet", { agent: claude.name, key: "test", settings: { subagentModel: "haiku" } });
@@ -54,7 +54,7 @@ test("the config keeps settings under the pet, checked by its agent; one is remo
 
 test("a key's overage switch: off unless written, written only when on", async () => {
   const file = join(tempDir(), "household.yaml");
-  const config = new ConfigStore(file, knownChannelKinds(), agentCheck(agents));
+  const config = new ConfigStore(file, knownChannelKinds, agentCheck(agents));
   await config.addKey("test", keys[0]!);
   expect((await config.load()).keys[0]).not.toHaveProperty("allowOverage");
   await config.updateKey("test", { allowOverage: true });

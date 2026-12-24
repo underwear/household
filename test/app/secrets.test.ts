@@ -23,7 +23,7 @@ const CONFIG = `version: 4\nkeys:\n  claude: {provider: anthropic, value: ${KEY}
 function store(config = CONFIG) {
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, config);
-  return { config: new ConfigStore(path, knownChannelKinds(), configCheck(knownAgents())), text: () => readFileSync(path, "utf8") };
+  return { config: new ConfigStore(path, knownChannelKinds, configCheck(knownAgents())), text: () => readFileSync(path, "utf8") };
 }
 
 test("the placeholder is swapped where it stands, or inside Basic credentials; nowhere else", () => {
@@ -189,9 +189,9 @@ test("keys and secrets carry when they were added and last replaced, as Househol
   const { config } = store();
   let now = 1_000;
   const kv = new SqliteStore(":memory:");
-  const times = new CredentialTimes(kv, new Uint8Array(32).fill(1), () => now);
+  const times = new CredentialTimes(kv, new Uint8Array(32).fill(1), knownChannelKinds, () => now);
   // As the daemon does: noted at start and at every write, under the config's lock (never on a read).
-  await reconcileCredentials(config, times, new GeneratedTokens(kv, new Uint8Array(32).fill(1))).now();
+  await reconcileCredentials(config, times, new GeneratedTokens(kv, new Uint8Array(32).fill(1), knownChannelKinds)).now();
   const handler = webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
     checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
@@ -241,7 +241,7 @@ test("a slow write's answer never erases what a newer write noted: views only re
   const TYPED = "typed-endpoint-token-0123456789";
   const { config } = store(`version: ${CONFIG_VERSION}\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network: {allow: []}\n    features: {httpChannels: true}\n    pets:\n      sibling: {key: claude}\n    channels:\n      - {kind: http-endpoint, chat: homepod, token: ${TYPED}, port: 8790, replyText: "Got it.", pets: []}\n`);
   const kv = new SqliteStore(":memory:"), key = new Uint8Array(32).fill(2);
-  const times = new CredentialTimes(kv, key), tokens = new GeneratedTokens(kv, key);
+  const times = new CredentialTimes(kv, key, knownChannelKinds), tokens = new GeneratedTokens(kv, key, knownChannelKinds);
   await reconcileCredentials(config, times, tokens).now();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });

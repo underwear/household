@@ -1,8 +1,9 @@
-import { http, httpEndpoint } from "../channel-adapters/http";
+import { httpDescription } from "../channel-adapters/http";
 import { slack, slackPrivate } from "../channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../channel-adapters/telegram";
 import { web, webChat } from "../channel-adapters/web";
-import { channelName, type ChannelKinds, type ChannelKindSpec, type Platform, type PlatformSpec } from "../core/channels";
+import { channelName, type ChannelKinds, type ChannelKindSpec, type PlatformSpec } from "../core/channels";
+import { describedKinds } from "../core/messenger";
 import { unknownFeatures } from "../core/house-features";
 import { shownName } from "../core/names";
 import type { House, Household, Owner } from "../core/household";
@@ -15,10 +16,14 @@ export type { ChannelKinds };
 /** The platforms this build has, by name (a config may name any: `Owner.platform`). */
 export type Platforms = ReadonlyMap<string, PlatformSpec>;
 
-/** The kinds of channel this build knows, as their adapters describe them. A new kind is one more entry here (and a branch in `openChannels`). */
-const KINDS: ChannelKindSpec[] = [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint, webChat];
+/**
+ * The kinds of channel this build knows, as their adapters describe them: core's own, and the HTTP endpoint's as its
+ * messenger describes itself (`MessengerDescription`). A new kind is one more entry here (and its messenger in
+ * `openChannels`).
+ */
+const KINDS: ChannelKindSpec[] = [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, ...describedKinds(httpDescription), webChat];
 /** Their platforms' descriptions (what an owner's id is), one per platform, from the platform's adapter package. */
-const PLATFORM_SPECS: PlatformSpec[] = [telegram, slack, http, web];
+const PLATFORM_SPECS: PlatformSpec[] = [telegram, slack, ...httpDescription.platforms, web];
 
 /** Exactly one description for every platform a kind is on: checked once, when the build starts. */
 function registry(): { kinds: ChannelKinds; platforms: Platforms } {
@@ -40,13 +45,13 @@ export const knownPlatforms = (): Platforms => REGISTRY.platforms;
  * it does not know is kept, unavailable. `check`: the app's check beyond the schema (`configCheck`), for what edits it.
  * `allocations`: what runs besides the configured bots (`agentAllocations`), for an edit's budget and name checks.
  */
-export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[]) => new ConfigStore(path, knownChannelKinds(), check, allocations);
+export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[]) => new ConfigStore(path, knownChannelKinds, check, allocations);
 
 /** The inbox sources that read a messenger's bot themselves (its one reader), by source kind: that messenger. */
-const INBOX_BOT_PLATFORMS: ReadonlyMap<string, Platform> = new Map([["telegram-bot", "telegram"]]);
+const INBOX_BOT_PLATFORMS: ReadonlyMap<string, string> = new Map([["telegram-bot", "telegram"]]);
 
 /** A bot as Household tells bots apart, `<platform>:<bot>`, from a credential of `platform`; undefined when it cannot tell. */
-const botKey = (platform: Platform | undefined, credential: string): string | undefined => {
+const botKey = (platform: string | undefined, credential: string): string | undefined => {
   const bot = platform === undefined ? undefined : REGISTRY.platforms.get(platform)?.botOf?.(credential);
   return bot === undefined ? undefined : `${platform}:${bot}`;
 };
@@ -103,7 +108,7 @@ export function botKeyProblems(houses: House[]): string[] {
  * The owners every workspace has without any config, one per platform that has one (`PlatformSpec.implicitOwner`: the
  * web chat's admin). Each is an owner only through a built-in channel of its platform (`ChatChannels.trust`).
  */
-export const implicitOwners = (platforms: Platforms = knownPlatforms()): (Owner & { platform: Platform })[] =>
+export const implicitOwners = (platforms: Platforms = knownPlatforms()): Owner[] =>
   [...platforms.values()].flatMap((spec) => (spec.implicitOwner === undefined ? [] : [{ platform: spec.platform, id: spec.implicitOwner }]));
 
 /**

@@ -3,7 +3,7 @@ import type { HouseInbox } from "./house-inboxes";
 import type { CapabilityDefinition, ScoutAgent, ScoutDefinition, ScoutLimits } from "./scouts";
 import type { FeatureSwitches, PreviewSettings } from "./house-features";
 import type { Place } from "./channel";
-import type { ChannelConfig, Platform } from "./channels";
+import type { ChannelConfig } from "./channels";
 import type { PetEnvironment } from "./environment";
 import type { PetLifecycle } from "./lifecycle";
 import { DEFAULT_PET_EMOJI } from "./emoji";
@@ -63,7 +63,7 @@ export interface Pet {
  * removed, or the config from a newer Household) is kept as written and never matched, so it makes nobody an owner.
  */
 export interface Owner {
-  platform: Platform | (string & {});
+  platform: string;
   id: string;
   /** The owner's own words about it («my wife's phone»): for the web UI only, never told to a pet or a chat. */
   note?: string;

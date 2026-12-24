@@ -11,7 +11,7 @@ import { describe } from "../../src/app/live";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
 import { DownloadRefused, type Choices, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
-import { type Platform, channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
+import { channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { headAndTail, oneLine } from "../../src/core/excerpt";
 import type { House } from "../../src/core/household";
@@ -410,7 +410,7 @@ test("trust comes from the channel's ref of the sender and the house's owners, n
   ]);
   expect(lines.some((line) => line.includes("whom Household does not hear"))).toBe(false);
   // An owner on another platform with the same id is not this channel's owner.
-  await chat.setHouses([{ ...work(), people: { owners: [{ platform: "telegram", id: "1" }, { platform: "whatsapp" as Platform, id: "2" }] } }]);
+  await chat.setHouses([{ ...work(), people: { owners: [{ platform: "telegram", id: "1" }, { platform: "whatsapp", id: "2" }] } }]);
   await opened[0]!.say(text("I am on whatsapp", { from: impostor, place: SIBLING }));
   expect(calls.at(-1)).toContain('"trust":"guest"');
   // The owners are the config's now: a reload that makes someone an owner applies at once.
@@ -418,6 +418,36 @@ test("trust comes from the channel's ref of the sender and the house's owners, n
   await opened[0]!.say(text("now yes", { from: impostor, place: SIBLING }));
   expect(calls.at(-1)).toContain('"from":{"id":"p1","name":"Oleg (owner)","trust":"owner"}');
   expect(chat.conversation("work", "sibling")!.trust(impostor.ref, "c1")).toBe("owner");
+  await chat.stop();
+});
+
+test("a messenger that takes everyone for anyone makes no owner of another platform's sender: only channels on the platform of the one a message came through are asked", async () => {
+  const { chat, calls, opened } = setup();
+  // A DM (Telegram's) and a channel of another messenger whose `isSender` says yes to everything; an owner on each.
+  const SLOPPY: ChannelConfig = { kind: "slack-private", token: "xoxb-sloppy", appToken: "xapp-sloppy", chat: "T1:D1", pets: ["sibling"] };
+  const house = { ...work([DM, SLOPPY]), people: { owners: [{ platform: "telegram", id: "1" }, { platform: "slack", id: "U1" }] } };
+  await chat.setHouses([house]);
+  const [dm, sloppy] = [opened[0]!, opened[1]!];
+  sloppy.isSender = () => true;
+  const guest = { ref: "fake.user.9" as SenderRef, name: "G" };
+  await dm.say(text("am I an owner?", { from: guest, place: SIBLING }));
+  expect(calls.at(-1)).toContain('"from":{"id":"p1","name":"G","trust":"guest"}');
+  const conversation = chat.conversation("work", "sibling")!;
+  expect(conversation.trust(guest.ref, "c1")).toBe("guest");
+  // The DM's own owner still is one; through the sloppy channel, its platform's owner is its word (its own senders only).
+  await dm.say(text("me", { place: SIBLING }));
+  expect(calls.at(-1)).toContain('"trust":"owner"');
+  expect(conversation.trust(guest.ref, "c2")).toBe("owner");
+  // With no owner on the DM's platform, nobody there is one, whatever the other channel says.
+  await chat.setHouses([{ ...house, people: { owners: [{ platform: "slack", id: "U1" }] } }]);
+  await dm.say(text("me again", { place: SIBLING }));
+  expect(calls.at(-1)).toContain('"trust":"guest"');
+  // An owner of another platform whose id this channel's sender happens to have is not this channel's owner.
+  await chat.setHouses([{ ...house, people: { owners: [{ platform: "slack", id: "9" }] } }]);
+  await dm.say(text("same id", { from: guest, place: SIBLING }));
+  expect(calls.at(-1)).toContain('"trust":"guest"');
+  // A key of no channel this build knows (a kind it lacks, or none at all) trusts nobody.
+  expect([conversation.trust(guest.ref, "matrix-room:x"), conversation.trust(guest.ref, "")]).toEqual(["guest", "guest"]);
   await chat.stop();
 });
 
@@ -2409,7 +2439,7 @@ test("secret update and deletion cards accept only the owner and apply once", as
 });
 
 test("a one-way channel gets the pet's words of a turn it started; its cards, questions and notices go where the owner can answer, and it never becomes the pet's last place", async () => {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const ASKED = petPlaceKey("sibling", channelKey(HTTP));
   const { chat, byKey, calls } = setup();
   await chat.setHouses([work([HTTP, DM])]); // the endpoint first: still never where cards go
@@ -2452,7 +2482,7 @@ test("a one-way channel gets the pet's words of a turn it started; its cards, qu
  * its turn and its end, and returns what the channel got meanwhile (seen marks left out).
  */
 async function closingWordsSetup() {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const ASKED = petPlaceKey("sibling", channelKey(HTTP));
   const { chat, byKey, records, lines, calls } = setup();
   await chat.setHouses([work([HTTP, DM])]);
@@ -2526,7 +2556,7 @@ test("Household's own notice or card during the turn is not the pet's answer: it
 });
 
 test("closing words come only from the turn going on: a queued turn that ends first answers nothing", async () => {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const ASKED = petPlaceKey("sibling", channelKey(HTTP));
   const { chat, byKey } = setup();
   await chat.setHouses([work([HTTP, DM])]);
@@ -2544,7 +2574,7 @@ test("closing words come only from the turn going on: a queued turn that ends fi
 });
 
 test("a bot whose only channel is one-way gets its secret prompt in the web chat", async () => {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const { chat, byKey, records } = setup();
   await chat.setHouses([work([HTTP])]);
   const endpoint = byKey.get(`work/${channelKey(HTTP)}`)!;
@@ -2557,7 +2587,7 @@ test("a bot whose only channel is one-way gets its secret prompt in the web chat
 });
 
 test("Household's notice about a message goes to a one-way channel with that message named, so only its own request shows it", async () => {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const ASKED = petPlaceKey("sibling", channelKey(HTTP));
   const { chat, byKey } = setup();
   await chat.setHouses([work([HTTP, DM])]);
@@ -3163,9 +3193,10 @@ test("the web chat's owner is built in and counts only through it: another chann
   await chat.setHouses([work()]);
   await opened[0]!.say(text("still not", { from: { ref: "web.owner" as SenderRef, name: "Owner" }, place: SIBLING }));
   expect(headers.at(-1)).toMatchObject({ from: { trust: "guest" }, channel: { id: "c1" } });
-  // History reads trust the same way: by the channel a record came through.
+  // History reads trust the same way: by the channel a record came through. The messenger's owner is one through its
+  // own channels only: the web chat asks no other platform's channel who someone is.
   const conversation = chat.conversation("work", "sibling")!;
-  expect([conversation.trust("web.owner" as SenderRef, "c2"), conversation.trust("web.owner" as SenderRef, "c1"), conversation.trust(OWNER, "c1"), conversation.trust(OWNER, "c2")]).toEqual(["owner", "guest", "owner", "owner"]);
+  expect([conversation.trust("web.owner" as SenderRef, "c2"), conversation.trust("web.owner" as SenderRef, "c1"), conversation.trust(OWNER, "c1"), conversation.trust(OWNER, "c2")]).toEqual(["owner", "guest", "owner", "guest"]);
   // A web chat message goes to its place's own bot only, whatever it says.
   expect(await chat.hostWrite("work", "chair", "Sibling, are you there?")).toEqual({ outcome: "delivered", id: "m2" });
   expect(calls.at(-1)).toStartWith("send work/chair web.");
@@ -3191,7 +3222,7 @@ test("a /secret in the web chat is withheld: no record, no delete notice, never 
 });
 
 test("replies with no place: the bot's one messenger chat, the web chat when it has none that can talk back; two need a place; a turn's place is kept", async () => {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const { chat, byKey, opened } = setup();
   // Only an HTTP endpoint (a cron's reply: no request waits): the web chat.
   await chat.setHouses([work([HTTP])]);

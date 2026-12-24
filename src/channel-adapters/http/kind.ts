@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ChannelKindSpec, FieldCheck, PlatformSpec } from "../../core/channels";
+import type { MessengerDescription } from "../../core/messenger";
 import { credentialSchema } from "../../core/config-fields";
 import { HouseholdError } from "../../core/errors";
 
@@ -59,9 +60,11 @@ export const httpEndpoint: ChannelKindSpec = {
   platform: "http",
   audience: "private",
   oneWay: true,
+  // Whoever holds its token may speak as the owner its path names; a request has one answer: one bot.
+  callerOwner: "chat",
+  maxBots: 1,
   label: "HTTP endpoint",
   description: "A bot answers HTTP requests: a voice shortcut or a script posts text with a token and gets the bot's reply back.",
-  schema: endpointFields,
   replyFormat: { name: "plain-text", instructions: "Send plain text without markup, links or lists: your reply is the answer to an HTTP request and may be read aloud. Buttons and files cannot be shown here." },
   chat: { key: "chat", label: "Path", placeholder: "homepod", mono: true, hint: "Requests go to POST /<path>: lowercase letters, digits and -." },
   fields: [
@@ -74,6 +77,22 @@ export const httpEndpoint: ChannelKindSpec = {
   ],
 };
 
+/** What an endpoint is set to, from its own fields as its schema read them (`ChannelConfig.fields`). */
+export interface EndpointSettings {
+  port: number;
+  bindAddress: string;
+  authHeader: string;
+  replyText: string;
+  waitSeconds: number;
+}
+
+/** An endpoint's settings from its fields: each as its schema read it, or what one missing means. */
+export function endpointSettings(fields: Readonly<Record<string, unknown>> | undefined): EndpointSettings {
+  const text = (key: string, missing: string) => { const value = fields?.[key]; return typeof value === "string" ? value : missing; };
+  const whole = (key: string, missing: number) => { const value = fields?.[key]; return typeof value === "number" ? value : missing; };
+  return { port: whole("port", 0), bindAddress: text("bindAddress", "127.0.0.1"), authHeader: text("authHeader", "Authorization"), replyText: text("replyText", ""), waitSeconds: whole("waitSeconds", 0) };
+}
+
 /** An endpoint's token: its shape only (no service to ask), never shown back, whose it is known to nobody. */
 export const httpTokenCheck: FieldCheck = {
   async accept(raw) {
@@ -83,4 +102,10 @@ export const httpTokenCheck: FieldCheck = {
   },
   identityOf: () => undefined,
   describe: (value) => (isHttpToken(value) ? "token set" : null),
+};
+
+/** The HTTP endpoints' messenger as it is described (`MessengerDescription`): its platform, and its one kind with its schema and token check. */
+export const httpDescription: MessengerDescription = {
+  platforms: [http],
+  kinds: [{ spec: httpEndpoint, schema: endpointFields, checks: { token: httpTokenCheck } }],
 };

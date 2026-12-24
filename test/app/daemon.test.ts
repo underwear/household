@@ -77,7 +77,7 @@ const policyOf = (paths: ReturnType<typeof resolvePaths>) => planes.get(paths.st
 function setup() {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, `daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\n`);
-  const config = new ConfigStore(paths.configFile, knownChannelKinds());
+  const config = new ConfigStore(paths.configFile, knownChannelKinds);
   const runtime = new FakeRuntime();
   const agents = knownAgents();
   const store = new SqliteStore(":memory:");
@@ -2683,7 +2683,7 @@ test("the CLI's budget, HTTP endpoint, inbox and connector commands go through t
     said.length = 0;
     expect(await runEndpoints(paths, "endpoint", ["add", "work", "homepod"], { pet: "sibling", port: String(port), owner: true })).toBe(true);
     const endpoint = (await house()).channels.find((channel) => channel.chat === "homepod")!;
-    expect(endpoint).toMatchObject({ kind: "http-endpoint", port, bindAddress: "127.0.0.1", authHeader: "Authorization", waitSeconds: 20, replyText: "Got it.", pets: ["sibling"] });
+    expect(endpoint).toMatchObject({ kind: "http-endpoint", fields: { port, bindAddress: "127.0.0.1", authHeader: "Authorization", waitSeconds: 20, replyText: "Got it." }, pets: ["sibling"] });
     expect(said).toEqual([`endpoint homepod of workspace 'work' added: POST http://127.0.0.1:${port}/homepod, bot sibling; callers speak as an owner (owner http homepod)`, `token (shown once: copy it now): ${(endpoint as { token: string }).token}`]);
     expect((await house()).people.owners).toContainEqual({ platform: "http", id: "homepod" });
     await runEndpoints(paths, "endpoint", ["ls", "work"], {});

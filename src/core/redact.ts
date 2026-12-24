@@ -1,3 +1,4 @@
+import { channelSecrets, type ChannelKinds } from "./channels";
 import type { Household } from "./household";
 import { credentialName, credentialShaped, inboxUrlCredentials, inboxUrlUnits } from "./house-inboxes";
 
@@ -6,8 +7,8 @@ import { credentialName, credentialShaped, inboxUrlCredentials, inboxUrlUnits } 
  * with (an inbox's user and password also as the `user:password` of Basic authentication; its URL's credentials). A log line is checked
  * against them (`redactSecrets`) before it is written.
  */
-export function householdSecrets(household: Pick<Household, "keys" | "houses">): string[] {
-  return secretsOf(household, { header: () => true, url: (url) => { const units = inboxUrlUnits(url); return [...units.values, ...units.bounded.filter(({ query }) => query).map(({ unit }) => unit)]; } });
+export function householdSecrets(household: Pick<Household, "keys" | "houses">, kinds: ChannelKinds): string[] {
+  return secretsOf(household, kinds, { header: () => true, url: (url) => { const units = inboxUrlUnits(url); return [...units.values, ...units.bounded.filter(({ query }) => query).map(({ unit }) => unit)]; } });
 }
 
 /** The shortest value the web chat masks: shorter ones (`1234`, `the`) would garble ordinary words and numbers. */
@@ -26,16 +27,17 @@ const credentialHeader = (name: string, value: string) =>
  * or an `X-Api-Version: 2022-11-28` must not hide every "Household" and that date), an inbox URL's credentials only
  * (`inboxUrlCredentials`: never `q=…`, a slug or a fragment), and `more` (a scout's values, sign-in tokens).
  */
-export function chatSecrets(household: Pick<Household, "keys" | "houses">, more: Iterable<string> = []): string[] {
-  const values = secretsOf(household, { header: credentialHeader, url: inboxUrlCredentials });
+export function chatSecrets(household: Pick<Household, "keys" | "houses">, kinds: ChannelKinds, more: Iterable<string> = []): string[] {
+  const values = secretsOf(household, kinds, { header: credentialHeader, url: inboxUrlCredentials });
   return [...new Set([...values, ...more])].filter((value) => value.length >= MIN_CHAT_SECRET);
 }
 
-function secretsOf(household: Pick<Household, "keys" | "houses">, take: { header: (name: string, value: string) => boolean; url: (url: string) => string[] }): string[] {
+/** `kinds`: what tells a channel's secret fields (`channelSecrets`). */
+function secretsOf(household: Pick<Household, "keys" | "houses">, kinds: ChannelKinds, take: { header: (name: string, value: string) => boolean; url: (url: string) => string[] }): string[] {
   const values: string[] = household.keys.map((key) => key.value);
   for (const house of household.houses) {
     for (const secret of house.secrets ?? []) values.push(secret.value);
-    for (const channel of house.channels) values.push(channel.token, ...(channel.appToken ? [channel.appToken] : []));
+    for (const channel of house.channels) values.push(...channelSecrets(kinds, channel).map(([, value]) => value));
     for (const { source } of house.inboxes ?? []) {
       if ("token" in source) values.push(source.token);
       if ("password" in source) values.push(source.password, ...("username" in source ? [`${source.username}:${source.password}`] : []));

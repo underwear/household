@@ -5,6 +5,7 @@ import { channelScope, CredentialTimes, describeCredential, GeneratedTokens, key
 import { credentialLength, credentialWords } from "../../src/core/credentials";
 import { houseInboxSchema, inboxTarget, inboxUrlUnits, inboxUrlView, keepInboxCredentials, sourceCredentials, withoutCredentials } from "../../src/core/house-inboxes";
 import type { Household } from "../../src/core/household";
+import type { ChannelKindSpec } from "../../src/core/channels";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -27,7 +28,7 @@ test("a stored value described: a known token by its last four, length bucket an
 test("credential times: none for what was there at the first look; added and replaced as later looks see them; a removed one starts over", () => {
   const store = new SqliteStore(":memory:");
   let now = 1000;
-  const times = new CredentialTimes(store, new Uint8Array(32).fill(7), () => now);
+  const times = new CredentialTimes(store, new Uint8Array(32).fill(7), knownChannelKinds, () => now);
   const household = (keys: [string, string][], secrets: [string, string][] = []) =>
     ({ keys: keys.map(([name, value]) => ({ name, provider: "anthropic", value })), houses: [{ name: "work", channels: [], secrets: secrets.map(([name, value]) => ({ name, value })) }] }) as unknown as Household;
   times.observe(household([["claude", "a"]], [["github", "g"]]));
@@ -99,7 +100,7 @@ test("an inbox's kept credential is resolved under the config's lock, against th
   const { CONFIG_VERSION } = await import("../../src/infra/config-migrations");
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-private, chat: "100", token: "4242:${"A".repeat(35)}", pets: []}\n`);
-  const config = new ConfigStore(path, knownChannelKinds());
+  const config = new ConfigStore(path, knownChannelKinds);
   const inbox = (password: string) => houseInboxSchema.parse({ name: "mail", title: "Mail", channel: "100", pets: [], source: { kind: "imap", host: "imap.example.com", port: 993, username: "me@example.com", password } });
   await config.putInbox("work", inbox("old-password"), true);
   // The owner rotates it while holding the config's lock; an edit made from a form opened before (its password left
@@ -149,7 +150,7 @@ test("an inbox's URL is shown by its structure: host only, every path segment an
 test("a saved generated token keeps its provenance however many drafts follow; a pending one lasts a day; a channel removed takes its mark", () => {
   const store = new SqliteStore(":memory:");
   let now = 0;
-  const tokens = new GeneratedTokens(store, new Uint8Array(32).fill(9), () => now);
+  const tokens = new GeneratedTokens(store, new Uint8Array(32).fill(9), knownChannelKinds, () => now);
   const household = (token: string | undefined) => ({ houses: [{ name: "work", channels: token ? [{ kind: "http-endpoint", chat: "homepod", token }] : [] }] }) as unknown as Household;
   const scope = channelScope("work", "homepod", "token");
   const saved = tokens.mint();
@@ -170,4 +171,26 @@ test("a saved generated token keeps its provenance however many drafts follow; a
   expect(JSON.parse(store.get("credentials.generated.v2")!).saved).toEqual({});
   tokens.observe(household(saved));
   expect(tokens.generated(scope, saved)).toBe(false);
+});
+
+test("a secret field of a kind core has never heard of, kept in its channel's fields, gets its times and its generated mark like a token", () => {
+  const spec: ChannelKindSpec = { kind: "pager-hook", platform: "pager", audience: "private", label: "Pager", description: "", chat: { key: "chat", label: "Hook" },
+    fields: [{ key: "token", label: "Token", secret: true }, { key: "signingKey", label: "Signing key", secret: true }, { key: "region", label: "Region" }] };
+  const kinds = () => new Map([...knownChannelKinds(), ["pager-hook", spec]]);
+  const store = new SqliteStore(":memory:");
+  let now = 1000;
+  const times = new CredentialTimes(store, new Uint8Array(32).fill(7), kinds, () => now);
+  const tokens = new GeneratedTokens(store, new Uint8Array(32).fill(9), kinds, () => now);
+  const household = (signingKey?: string) => ({ keys: [], houses: [{ name: "work", channels: [{ kind: "pager-hook", chat: "door", token: "pager-token-0123456789", fields: { region: "eu", ...(signingKey ? { signingKey } : {}) } }] }] }) as unknown as Household;
+  const scope = channelScope("work", "door", "signingKey");
+  times.observe(household());
+  now = 2000;
+  const minted = tokens.mint();
+  times.observe(household(minted));
+  tokens.observe(household(minted));
+  expect(times.of(scope)).toEqual({ createdAt: 2000, updatedAt: 2000 });
+  expect(tokens.generated(scope, minted)).toBe(true);
+  // A field not marked secret is no credential.
+  expect(times.of(channelScope("work", "door", "region"))).toEqual({ createdAt: null, updatedAt: null });
+  expect(store.get("credentials.times")!).not.toContain("region");
 });

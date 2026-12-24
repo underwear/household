@@ -26,7 +26,7 @@ const meter = (extra: Record<string, unknown> = {}) => ({
 async function fixture(yaml = "", scouts = true, reload: () => Promise<unknown> = async () => {}) {
   const root = tempDir(), path = join(root, "config.yaml");
   await Bun.write(path, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: { allow: [] }\n    features: { scouts: ${scouts} }\n    pets:\n      sibling: {}\n      other: {}\n${yaml}  home:\n    network: { allow: [] }\n    features: { scouts: true }\n    pets:\n      stranger: {}\n`);
-  const config = new ConfigStore(path, knownChannelKinds()), store = new SqliteStore(join(root, "state.db"));
+  const config = new ConfigStore(path, knownChannelKinds), store = new SqliteStore(join(root, "state.db"));
   const capabilities = new Capabilities(config, store, async () => {});
   const notices: { pet: string; text: string; place: string }[] = [], rewrites: { place: string; text: string }[] = [], sent: { pet: string; text: string }[] = [];
   let applied = 0, clock = Date.parse("2026-11-25T10:00:00Z");
@@ -692,7 +692,7 @@ test("a deleted bot's drafts go, whatever the config says: a bot made again unde
 test("a draft's notice goes where the bot drafted it, taken as it drafts: a turn that starts while the draft is checked never moves it", async () => {
   const root = tempDir(), path = join(root, "config.yaml");
   await Bun.write(path, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: { allow: [] }\n    features: { scouts: true }\n    pets:\n      sibling: {}\n`);
-  const config = new ConfigStore(path, knownChannelKinds()), store = new SqliteStore(join(root, "state.db"));
+  const config = new ConfigStore(path, knownChannelKinds), store = new SqliteStore(join(root, "state.db"));
   let turn = "the DM";
   const announced: unknown[] = [];
   const drafts = new ScoutDrafts({ config, store, capabilities: new Capabilities(config, store, async () => {}), applied: async () => {},

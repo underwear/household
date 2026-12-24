@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
-import { checkFields } from "../../src/app/channel-fields";
+import { channelChecks, checkFields } from "../../src/app/channel-fields";
+import { httpDescription } from "../../src/channel-adapters/http";
+import { describedKinds } from "../../src/core/messenger";
 import { withBuiltinChannels } from "../../src/app/channels";
 import { botKeyProblems, channelBotKey, configCheck, configWarnings, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems, workspaceOwnerProblems } from "../../src/app/kinds";
 import { pausedWords } from "../../src/core/resource-state";
 import { isTelegramId } from "../../src/channel-adapters/telegram";
-import { audienceOf, BUILTIN_OWNER_PLATFORMS, ownerPlatformNames, platformOf, type ChannelConfig } from "../../src/core/channels";
+import { audienceOf, ownerPlatformNames, platformOf, type ChannelConfig } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -15,6 +17,16 @@ import { tempDir } from "../helpers";
 
 const dm: ChannelConfig = { kind: "telegram-private", token: "b", chat: "100200300", pets: [] };
 const house = (owners: House["people"]["owners"], channels = [dm]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners }, channels });
+
+test("the HTTP endpoint's messenger is described as a plugin's would be: the registry's platform, kind (its schema with it) and token check are its description's", () => {
+  const [kind] = httpDescription.kinds;
+  expect(describedKinds(httpDescription)).toEqual([{ ...kind!.spec, schema: kind!.schema }]);
+  expect(kind!.spec.schema).toBeUndefined(); // one source: the description's
+  expect(knownChannelKinds().get("http-endpoint")).toEqual({ ...kind!.spec, schema: kind!.schema });
+  expect(knownPlatforms().get("http")).toBe(httpDescription.platforms[0]!);
+  expect(channelChecks().get("http-endpoint")?.get("token")).toBe(kind!.checks.token!);
+  expect([...(channelChecks().get("http-endpoint")?.keys() ?? [])]).toEqual(Object.keys(kind!.checks));
+});
 
 test("the kinds' descriptors are the one source of a kind: its platform and audience; each platform a kind is on is described once", () => {
   const kinds = knownChannelKinds();
@@ -66,8 +78,8 @@ test("pets given more than the host has: a line per pet and resource, the defaul
 test("the web chat's owner is built in: every workspace has it, and a config that lists one is refused", () => {
   expect(implicitOwners()).toEqual([{ platform: "web", id: "admin" }]);
   // The config's own list of them (what an owner is told it may name) is the registry's.
-  expect(BUILTIN_OWNER_PLATFORMS).toEqual(implicitOwners().map(({ platform }) => platform));
-  expect(ownerPlatformNames()).toBe("telegram, slack, http");
+  expect([...knownChannelKinds().values()].filter((spec) => spec.builtin).map(({ platform }) => platform)).toEqual(implicitOwners().map(({ platform }) => platform));
+  expect(ownerPlatformNames(knownChannelKinds())).toBe("telegram, slack, http");
   const builtIn = "Web chat's owner is built in: whoever signs in to Household is it, and no config lists one";
   expect(ownerProblem(knownPlatforms(), { platform: "web", id: "admin" })).toBe(builtIn);
   expect(ownerProblems(knownPlatforms(), [house([{ platform: "web", id: "admin" }])])).toEqual([`houses.work.people.owners.web: ${builtIn}`]);
@@ -108,8 +120,8 @@ test("a config whose bot runs on two tokens (left so by an older Household) stil
   const dir = tempDir();
   const A = `4242:${"A".repeat(35)}`, B = `4242:${"B".repeat(35)}`, OTHER = `4343:${"C".repeat(35)}`;
   writeFileSync(join(dir, "household.yaml"), `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "${OTHER}", chat: 7, pets: []}\n      - {kind: telegram-dm, token: "${B}", chat: 100200300, pets: []}\n      - {kind: telegram-plain-group, token: "${A}", chat: -42, pets: []}\n`);
-  const store = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds(), configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }));
-  const { household } = await store.removeChannel("work", "7", callerOwner);
+  const store = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }));
+  const { household } = await store.removeChannel("work", "7", (removed) => callerOwner(knownChannelKinds(), removed));
   expect(household.houses[0]!.channels.map((channel) => channel.chat)).toEqual(["100200300", "-42"]);
   // ...while one that adds such a problem is refused.
   await expect(store.addChannel("work", { kind: "telegram-group", token: `4242:${"D".repeat(35)}`, chat: "-100123456789", pets: [] })).rejects.toThrow("another token of a bot this workspace already runs");
