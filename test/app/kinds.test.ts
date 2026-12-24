@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { channelChecks, checkFields } from "../../src/app/channel-fields";
-import { httpDescription } from "../../src/channel-adapters/http";
+import { httpDescription, httpRegistry } from "../plugins/http-channel-kit";
 import { describedKinds } from "../../src/core/messenger";
 import { withBuiltinChannels } from "../../src/app/channels";
 import { botKeyProblems, channelBotKey, configCheck, configWarnings, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems, workspaceOwnerProblems } from "../../src/app/kinds";
@@ -18,26 +18,31 @@ import { tempDir } from "../helpers";
 const dm: ChannelConfig = { kind: "telegram-private", token: "b", chat: "100200300", pets: [] };
 const house = (owners: House["people"]["owners"], channels = [dm]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners }, channels });
 
-test("the HTTP endpoint's messenger is described as a plugin's would be: the registry's platform, kind (its schema with it) and token check are its description's", () => {
+test("the HTTP endpoint is the HTTP channel plugin's: core knows none of it; with the plugin on, its platform, kind (its schema with it) and token check are what it describes", () => {
   const [kind] = httpDescription.kinds;
   expect(describedKinds(httpDescription)).toEqual([{ ...kind!.spec, schema: kind!.schema }]);
   expect(kind!.spec.schema).toBeUndefined(); // one source: the description's
-  expect(knownChannelKinds().get("http-endpoint")).toEqual({ ...kind!.spec, schema: kind!.schema });
-  expect(knownPlatforms().get("http")).toBe(httpDescription.platforms[0]!);
-  expect(channelChecks().get("http-endpoint")?.get("token")).toBe(kind!.checks.token!);
-  expect([...(channelChecks().get("http-endpoint")?.keys() ?? [])]).toEqual(Object.keys(kind!.checks));
+  expect(knownChannelKinds().has("http-endpoint")).toBe(false);
+  expect(knownPlatforms().has("http")).toBe(false);
+  expect(channelChecks().has("http-endpoint")).toBe(false);
+  const registry = httpRegistry();
+  expect(registry.kinds().get("http-endpoint")).toEqual({ ...kind!.spec, schema: kind!.schema });
+  expect(registry.platforms().get("http")).toBe(httpDescription.platforms[0]!);
+  expect(registry.checks().get("http-endpoint")?.get("token")).toBe(kind!.checks.token!);
+  expect([...(registry.checks().get("http-endpoint")?.keys() ?? [])]).toEqual(Object.keys(kind!.checks));
 });
 
 test("the kinds' descriptors are the one source of a kind: its platform and audience; each platform a kind is on is described once", () => {
-  const kinds = knownChannelKinds();
-  expect([...kinds.keys()]).toEqual(["telegram-dm", "telegram-group", "telegram-plain-group", "slack-private", "telegram-private", "http-endpoint", "web"]);
+  expect([...knownChannelKinds().keys()]).toEqual(["telegram-dm", "telegram-group", "telegram-plain-group", "slack-private", "telegram-private", "web"]);
+  const kinds = httpRegistry().kinds();
+  expect([...kinds.keys()]).toEqual(["telegram-dm", "telegram-group", "telegram-plain-group", "slack-private", "telegram-private", "web", "http-endpoint"]);
   expect(platformOf(kinds, "http-endpoint")).toBe("http");
   expect(audienceOf(kinds, "http-endpoint")).toBe("private");
   expect(audienceOf(kinds, "telegram-plain-group")).toBe("group");
   expect(platformOf(kinds, "telegram-private")).toBe("telegram");
   expect(audienceOf(kinds, "telegram-private")).toBe("private");
   expect(audienceOf(kinds, "telegram-group")).toBe("group"); // unknown: the safer guess
-  for (const kind of kinds.values()) expect(knownPlatforms().has(kind.platform)).toBe(true);
+  for (const kind of kinds.values()) expect(httpRegistry().platforms().has(kind.platform)).toBe(true);
 });
 
 test("a Telegram user id: digits up to 2^53 − 1, compared as written", () => {
@@ -79,12 +84,13 @@ test("the web chat's owner is built in: every workspace has it, and a config tha
   expect(implicitOwners()).toEqual([{ platform: "web", id: "admin" }]);
   // The config's own list of them (what an owner is told it may name) is the registry's.
   expect([...knownChannelKinds().values()].filter((spec) => spec.builtin).map(({ platform }) => platform)).toEqual(implicitOwners().map(({ platform }) => platform));
-  expect(ownerPlatformNames(knownChannelKinds())).toBe("telegram, slack, http");
+  expect(ownerPlatformNames(knownChannelKinds())).toBe("telegram, slack");
+  expect(ownerPlatformNames(httpRegistry().kinds())).toBe("telegram, slack, http");
   const builtIn = "Web chat's owner is built in: whoever signs in to Household is it, and no config lists one";
   expect(ownerProblem(knownPlatforms(), { platform: "web", id: "admin" })).toBe(builtIn);
   expect(ownerProblems(knownPlatforms(), [house([{ platform: "web", id: "admin" }])])).toEqual([`houses.work.people.owners.web: ${builtIn}`]);
   // An unknown platform's message lists the ones a config may name.
-  expect(ownerProblem(knownPlatforms(), { platform: "whatsapp" as never, id: "1" })).toBe("unknown platform 'whatsapp' (known: telegram, slack, http)");
+  expect(ownerProblem(knownPlatforms(), { platform: "whatsapp" as never, id: "1" })).toBe("unknown platform 'whatsapp' (known: telegram, slack)");
 });
 
 test("a built-in kind is never a channel an owner adds or changes: its fields are refused", async () => {
@@ -132,8 +138,8 @@ test("an owner on a platform this build doesn't have pauses nothing: kept, said 
   expect(workspaceOwnerProblems(knownPlatforms(), house(owners))).toEqual([]);
   // Saving one is refused as it always was (the app's check), its name shown only when plain.
   expect(ownerProblems(knownPlatforms(), [house(owners)])).toEqual([
-    "houses.work.people.owners.whatsapp: unknown platform 'whatsapp' (known: telegram, slack, http)",
-    "houses.work.people.owners.(a platform that is not a plain name): unknown platform '(a platform that is not a plain name)' (known: telegram, slack, http)",
+    "houses.work.people.owners.whatsapp: unknown platform 'whatsapp' (known: telegram, slack)",
+    "houses.work.people.owners.(a platform that is not a plain name): unknown platform '(a platform that is not a plain name)' (known: telegram, slack)",
   ]);
   // A wrong id on a platform this build has still pauses.
   expect(workspaceOwnerProblems(knownPlatforms(), house([...owners, { platform: "telegram", id: "@oleg" }]))).toEqual(["owner 4 (on Telegram) is not a valid Telegram user id (A number; @userinfobot tells yours)"]);

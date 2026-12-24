@@ -1,5 +1,6 @@
 import type { z, ZodType } from "zod";
 import type { ChannelKindSpec, FieldCheck, PlatformSpec } from "./channels";
+import type { PluginWantedChannel } from "./messenger";
 
 /*
  * The contract between Household and a plugin (p3-design.md §2–§4): what a plugin's daemon entry exports, what it is
@@ -60,15 +61,44 @@ export interface PluginLog {
   info(message: string): void;
   warn(message: string): void;
   error(message: string): void;
+  /** As `info` and `error`, written without holding up the caller (a server's burst of lines, off its requests' path). */
+  infoAsync(message: string): Promise<void>;
+  errorAsync(message: string): Promise<void>;
 }
 
 /** Cancels a timer `ctx.timers` made. */
 export type Cancel = () => void;
 
-/** A server `ctx.net.listen` opened: closed by the host when the plugin is turned off, or by the plugin. */
+/**
+ * A server `ctx.net.listen` opened: closed by the host when the plugin is turned off, or by the plugin. Closing frees its
+ * port at once; the requests under way are let finish for a moment (`LISTEN_CLOSE_GRACE_MS`), then cut.
+ */
 export interface PluginServer {
   readonly port: number;
   stop(): Promise<void>;
+}
+
+/** How long a server closing lets the requests under way finish before it cuts them. */
+export const LISTEN_CLOSE_GRACE_MS = 2_000;
+/** The longest a connection may stay silent (`ListenOptions.idleSeconds`, `PluginConnection.keepOpen`): Bun's bound. */
+export const LISTEN_IDLE_MAX_S = 255;
+/** The most a request's body may be (`ListenOptions.maxBodyBytes`), and what it is unless the plugin says less. */
+export const LISTEN_BODY_MAX = 1024 * 1024;
+
+/** How a server of a plugin takes requests (`ctx.net.listen`): each bounded, what it does not say the host's default. */
+export interface ListenOptions {
+  /** The most a request's body may be, in bytes (at most and by default `LISTEN_BODY_MAX`): a larger one is refused before the plugin sees it. */
+  maxBodyBytes?: number;
+  /** How long a connection may sit silent before it is closed, in seconds (1 to `LISTEN_IDLE_MAX_S`; 10 unless said). */
+  idleSeconds?: number;
+}
+
+/** A request's connection as a plugin's server is told it: where it comes from, and how long it may wait. */
+export interface PluginConnection {
+  /** The address it comes from, as the socket says (behind a proxy, the proxy's); "unknown" when it cannot be told. */
+  readonly address: string;
+  /** Lets this request's connection stay silent up to `seconds` (its answer is slow to come; at most `LISTEN_IDLE_MAX_S`). */
+  keepOpen(seconds: number): void;
 }
 
 /** A workspace as a plugin sees it: its name and its bots, nothing of its secrets or other plugins' sections. */
@@ -112,7 +142,7 @@ export interface PluginContext {
   /** Grant `storage`: Household's database, its own tables only; refused once this activation ends. */
   readonly storage?: PluginSql;
   /** Grant `listen`: never a core port, never before the core servers are bound. */
-  readonly net?: { listen(bind: string, port: number, fetch: (request: Request) => Promise<Response>): PluginServer };
+  readonly net?: { listen(bind: string, port: number, fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options?: ListenOptions): PluginServer };
 }
 
 /** Who calls a plugin's tool, as core resolved it from the relay token (never from the tool's arguments). */
@@ -148,7 +178,7 @@ export interface Contributions {
   botData?: { archive?(bot: BotRef): { file: string; text: string } | undefined; purge(bot: BotRef): void; holds(house: string): string[] };
   routes?: PluginRoute[];
   /** @unstable (D6): one call per messenger over all of its kinds' channels (P3.1's `MessengerContribution`). */
-  messenger?: { reconcile(wanted: unknown[], reserved: ReadonlySet<number>): Map<string, unknown> };
+  messenger?: { reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, unknown> };
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */

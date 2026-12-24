@@ -6,7 +6,8 @@ import { knownAgents, placePets } from "../../src/app/agents";
 import { channelChecks, messengerSetup } from "../../src/app/channel-fields";
 import { petKeys } from "../../src/app/keys";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "../../src/app/credentials";
-import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
+import { configCheck } from "../../src/app/kinds";
+import { httpFeatures, withHttpChecks, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
 import { WebAuth } from "../../src/app/web-auth";
 import { webRoutes } from "../../src/app/web-routes";
 import { envProblem, fillPlaceholder, secretHost } from "../../src/core/secrets";
@@ -23,7 +24,7 @@ const CONFIG = `version: 4\nkeys:\n  claude: {provider: anthropic, value: ${KEY}
 function store(config = CONFIG) {
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, config);
-  return { config: new ConfigStore(path, knownChannelKinds, configCheck(knownAgents())), text: () => readFileSync(path, "utf8") };
+  return { config: new ConfigStore(path, withHttpKinds, configCheck(knownAgents(), undefined, withHttpPlatforms)), text: () => readFileSync(path, "utf8") };
 }
 
 test("the placeholder is swapped where it stands, or inside Basic credentials; nowhere else", () => {
@@ -90,8 +91,8 @@ test("a house's pets get its secrets: a placeholder in their VM, a gateway rule 
 test("the web API lists, adds, changes and removes secrets; secret hosts do not appear as network grants", async () => {
   const { config } = store();
   const handler = webRoutes({
-    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
-    checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
+    checks: withHttpChecks(channelChecks("http://127.0.0.1:1")), features: httpFeatures(), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
   });
@@ -189,12 +190,12 @@ test("keys and secrets carry when they were added and last replaced, as Househol
   const { config } = store();
   let now = 1_000;
   const kv = new SqliteStore(":memory:");
-  const times = new CredentialTimes(kv, new Uint8Array(32).fill(1), knownChannelKinds, () => now);
+  const times = new CredentialTimes(kv, new Uint8Array(32).fill(1), withHttpKinds, () => now);
   // As the daemon does: noted at start and at every write, under the config's lock (never on a read).
-  await reconcileCredentials(config, times, new GeneratedTokens(kv, new Uint8Array(32).fill(1), knownChannelKinds)).now();
+  await reconcileCredentials(config, times, new GeneratedTokens(kv, new Uint8Array(32).fill(1), withHttpKinds)).now();
   const handler = webRoutes({
-    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
-    checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
+    checks: withHttpChecks(channelChecks("http://127.0.0.1:1")), features: httpFeatures(), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
     credentialTimes: times,
@@ -241,13 +242,13 @@ test("a slow write's answer never erases what a newer write noted: views only re
   const TYPED = "typed-endpoint-token-0123456789";
   const { config } = store(`version: ${CONFIG_VERSION}\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network: {allow: []}\n    features: {httpChannels: true}\n    pets:\n      sibling: {key: claude}\n    channels:\n      - {kind: http-endpoint, chat: homepod, token: ${TYPED}, port: 8790, replyText: "Got it.", pets: []}\n`);
   const kv = new SqliteStore(":memory:"), key = new Uint8Array(32).fill(2);
-  const times = new CredentialTimes(kv, key, knownChannelKinds), tokens = new GeneratedTokens(kv, key, knownChannelKinds);
+  const times = new CredentialTimes(kv, key, withHttpKinds), tokens = new GeneratedTokens(kv, key, withHttpKinds);
   await reconcileCredentials(config, times, tokens).now();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const handler = webRoutes({
-    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
-    checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: () => gate, applyWaitMs: 60_000, petStates: async () => [], channelProblem: () => undefined,
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
+    checks: withHttpChecks(channelChecks("http://127.0.0.1:1")), features: httpFeatures(), messengers: messengerSetup("http://127.0.0.1:1"), apply: () => gate, applyWaitMs: 60_000, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
     credentialTimes: times, generatedTokens: tokens,

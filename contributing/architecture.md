@@ -114,7 +114,7 @@ The daemon listens on:
 | Web server `127.0.0.1:<daemon.webPort>` (default 8780) | the admin | one-time sign-in link from `house dashboard`, session cookie, exact `Host`, same-origin checks |
 | Agent API `127.0.0.1:<daemon.agentPort>` (default 7341) | the relay only | a secret random per daemon start that only the gateway holds |
 | Proxy and relay, two ports chosen once in 20000–32000 (`infra/gateway-ports.ts`) | bots' VMs | a per-bot token |
-| HTTP endpoint channels (beta), each on its configured address and port | outside callers | the channel's own token; only when the workspace turns the feature on (`app/channels.ts`) |
+| HTTP endpoint channels (beta), each on its configured address and port | outside callers | the channel's own token; only when the workspace turns the feature on; opened by the bundled `http-channel` plugin through `ctx.net.listen` (never a core port), closed when it is off |
 
 `runDaemon` installs `guardStrayErrors` (`app/stray-errors.ts`) on `process` before the start, removed at stop: the one
 owner of what an error nothing handled does. Its stack is first matched to a plugin (`pluginOfStack`, a frame under
@@ -408,8 +408,16 @@ Kinds and platforms are names, not closed lists in core: what core asks of a kin
 names are its `fields`. The messenger seam (`core/messenger.ts`, unstable until Telegram moves) is a
 `MessengerDescription` (its platforms, and its kinds with their schemas and field checks: a plugin's `describe`) and a
 `MessengerContribution` (`reconcile`: every reload, it opens all the channels of its kinds the config wants, each the
-same instance while its connection is). The HTTP endpoints' messenger is shaped so, in its adapter folder
-(`httpDescription`, `httpMessenger`); Telegram's, Slack's and the web chat's are core's, in `app/channels.ts`.
+same instance while its connection is). The HTTP endpoints' messenger is the bundled plugin `src/plugins/http-channel/`
+(its `describe` gives the kind, platform and token check, and the `httpChannels` switch it keeps, legacy-granted and a
+bot's only as Household's own; its `activate` the messenger, listening through `ctx.net.listen`); Telegram's, Slack's
+and the web chat's are core's, in `app/channels.ts`. A plugin's messenger is told less than core's: each
+channel's own config (a copy) and of its workspace only its name, switches, bots and owners on the plugin's platforms
+(`PluginWantedChannel`, made by the host), never the workspace's secrets or other channels' tokens. A kind says what core asks of it (`feature`: the switch its
+channels need; `beta`; a field's `generated`), so core and the admin never name the plugin's kind. With the plugin off
+its channels read as of a kind no one knows, said to need it (`ChannelRegistry.needs`, `unavailableWords`). What reads
+household.yaml with no daemon to ask (the CLI's own reads, `house doctor`) describes the bundled plugins the config
+wants on itself (`app/bundled-kinds.ts`); a local plugin's code runs only in the daemon.
 Owner trust asks only the channels on the platform of the one a message came through (`ChatChannels.trust`).
 Registered in `KINDS` and `PLATFORM_SPECS` (`app/kinds.ts`), opened per config by the messengers `openChannels` holds (`app/channels.ts`),
 field checks (a bot token asked of its service) and `messengerSetup` (a new bot's first contact, a member's DM, `house doctor`'s look at the configured bots) in `app/channel-fields.ts`, config shape in `infra/config-schema.ts`.
@@ -431,7 +439,7 @@ Every reader lets the lock go itself, once its last read has settled; stopping i
 of a bot is ever under way, whatever reloads, failures and slow reads come in whatever order, and no reload waits on a
 lock. A reader that takes a bot over says the subscription it wants (`allowed_updates`): Telegram keeps the last one a
 reader gave. `house onboard` watches a new bot through the daemon's own setup wait when a daemon runs.
-Today: Telegram (several kinds), Slack, an HTTP endpoint, and the built-in web chat.
+Today: Telegram (several kinds), Slack, the built-in web chat, and the HTTP endpoint (a bundled plugin's).
 
 The flow of a message:
 

@@ -7,7 +7,6 @@ export const HOUSE_FEATURES = {
   preview: { label: "HTTP previews", description: "A bot can show you a web app from its VM by a link, for 15 minutes, once you approve it. Off closes open links.", default: false },
   sideworkers: { label: "Sideworkers", description: "A bot can start sideworkers: harnesses in VMs of their own. Off pauses the running ones.", default: true },
   inboxes: { label: "Inboxes", description: "Household watches mail, feeds, alerts and other sources, and brings new events to the bots you subscribe. Off stops checking; settings and undelivered events wait.", default: false },
-  httpChannels: { label: "HTTP channels (beta)", description: "A channel can be an HTTP endpoint: a voice shortcut or a script sends text with a token, and gets the bot's answer back. Off closes the endpoints; their settings stay.", default: false },
 } as const;
 export type HouseFeature = keyof typeof HOUSE_FEATURES;
 export type HouseFeatures = { -readonly [K in HouseFeature]: boolean };
@@ -38,7 +37,7 @@ export const previewSettings = (house: { preview?: PreviewSettings }): PreviewSe
 /** The features a save may set: `names`, each a switch; any other name is refused. */
 const switchesSchema = (names: readonly string[]) => z.strictObject(Object.fromEntries(names.map((name) => [name, z.boolean().optional()])) as Record<string, z.ZodOptional<z.ZodBoolean>>);
 /** The features a save sets: only those this build has, each a switch; any other name is refused (as it always was). */
-export const houseFeaturesSchema = z.strictObject({ scouts: z.boolean().optional(), preview: z.boolean().optional(), sideworkers: z.boolean().optional(), inboxes: z.boolean().optional(), httpChannels: z.boolean().optional() });
+export const houseFeaturesSchema = z.strictObject({ scouts: z.boolean().optional(), preview: z.boolean().optional(), sideworkers: z.boolean().optional(), inboxes: z.boolean().optional() });
 /** `features` as household.yaml has them (`FeatureSwitches`): any name, each a switch. */
 export const featureSwitchesSchema = z.record(z.string(), z.boolean());
 // Owner-selected hostname or IP only: no scheme, path, credentials or port. IPv6 is entered without brackets.
@@ -61,19 +60,26 @@ export interface RegisteredFeature {
   /** What it does, in the owner's words. */
   description: string;
   default: boolean;
-  /** The plugin that brings it, for a plugin's switch (`provides.switch`, named by its id). */
+  /** The plugin that brings it: its own switch (`provides.switch`, named by its id), or one it keeps from before (`features`). */
   plugin?: string;
+  /**
+   * On for a workspace's bots only, as Household's own switches are (`featureEnabled`): a switch a plugin keeps from
+   * before it was one keeps that rule (D-71, the HTTP channel's `httpChannels`). Without it a plugin's switch is on for
+   * every agent of the workspace (M3).
+   */
+  botsOnly?: true;
 }
 
 /** Household's own features in the order the owner sees them. */
-const SHOWN_ORDER: readonly HouseFeature[] = ["sideworkers", "scouts", "inboxes", "preview", "httpChannels"];
+const SHOWN_ORDER: readonly HouseFeature[] = ["sideworkers", "scouts", "inboxes", "preview"];
 
 /**
  * The workspace switches there are now (D5): Household's own (`HOUSE_FEATURES`), then those the plugins on contribute,
  * by plugin id, asked of `contributed` each time (a plugin turned on or off changes the list at once). A contributed name
  * that is one of Household's own is not taken. Whether a switch is on for a caller depends on whose it is: one of
- * Household's own is a bot's only (`featureEnabled`, as it always was); a plugin's is on for every agent of the
- * workspace (bots, sideworkers, scouts alike, as far as each one's profile allows its tools: M3).
+ * Household's own is a bot's only (`featureEnabled`, as it always was), and so is one a plugin keeps from before it was
+ * one (`botsOnly`: `httpChannels`, D-71); a plugin's own is on for every agent of the workspace (bots, sideworkers,
+ * scouts alike, as far as each one's profile allows its tools: M3).
  */
 export class FeatureRegistry {
   constructor(private readonly contributed: () => readonly RegisteredFeature[] = () => []) {}
@@ -111,7 +117,10 @@ export class FeatureRegistry {
     const feature = this.list().find((each) => each.name === name);
     if (!feature) return false;
     const house = houses?.find((each) => each.name === caller.house);
-    if (!house || !house.pets.some((pet) => pet.name === caller.pet)) return false;
+    const pet = house?.pets.find((each) => each.name === caller.pet);
+    if (!house || !pet) return false;
+    // A switch kept from before its plugin (D-71): a bot's only, as Household's own; never a helper's.
+    if (feature.botsOnly && roleOf(pet) !== "bot") return false;
     return (house.features && Object.hasOwn(house.features, name) ? house.features[name] : undefined) ?? feature.default;
   }
 

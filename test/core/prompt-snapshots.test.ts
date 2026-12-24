@@ -14,8 +14,8 @@ import { MEMORY_PROMPT } from "../../src/plugins/memory/prompt";
  */
 const SNAPSHOT = join(import.meta.dir, "fixtures", "prompts.json");
 
-const ALL: HouseFeatures = { scouts: true, preview: true, sideworkers: true, inboxes: true, httpChannels: true };
-const NONE: HouseFeatures = { scouts: false, preview: false, sideworkers: false, inboxes: false, httpChannels: false };
+const ALL: HouseFeatures = { scouts: true, preview: true, sideworkers: true, inboxes: true };
+const NONE: HouseFeatures = { scouts: false, preview: false, sideworkers: false, inboxes: false };
 const roles: Record<string, PromptRole> = {
   bot: { kind: "pet" },
   sideworker: { kind: "sideworker", name: "sibling-w1", parent: "sibling", house: "work", cwd: "/home/agent/projects/app", branch: "w1" },

@@ -1,4 +1,3 @@
-import { httpDescription } from "../channel-adapters/http";
 import { slack, slackPrivate } from "../channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../channel-adapters/telegram";
 import { web, webChat } from "../channel-adapters/web";
@@ -17,13 +16,13 @@ export type { ChannelKinds };
 export type Platforms = ReadonlyMap<string, PlatformSpec>;
 
 /**
- * The kinds of channel this build knows, as their adapters describe them: core's own, and the HTTP endpoint's as its
- * messenger describes itself (`MessengerDescription`). A new kind is one more entry here (and its messenger in
- * `openChannels`).
+ * The kinds of channel core knows, as their adapters describe them. A new kind is one more entry here (and its
+ * messenger in `openChannels`); a plugin's come with what it describes (`ChannelRegistry.attach`), as the HTTP
+ * endpoint's do.
  */
-const KINDS: ChannelKindSpec[] = [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, ...describedKinds(httpDescription), webChat];
+const KINDS: ChannelKindSpec[] = [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, webChat];
 /** Their platforms' descriptions (what an owner's id is), one per platform, from the platform's adapter package. */
-const PLATFORM_SPECS: PlatformSpec[] = [telegram, slack, ...httpDescription.platforms, web];
+const PLATFORM_SPECS: PlatformSpec[] = [telegram, slack, web];
 
 /** Exactly one description for every platform a kind is on: checked once, when the build starts. */
 function registry(): { kinds: ChannelKinds; platforms: Platforms } {
@@ -75,6 +74,7 @@ export class ChannelRegistry {
   private described: () => readonly MessengerDescription[] = () => [];
   private contributed: () => ReadonlyMap<string, MessengerContribution> = () => new Map();
   private refused: (kind: string) => string | undefined = () => undefined;
+  private needed: (kind: string) => { id: string; label: string; failed?: boolean } | undefined = () => undefined;
 
   /** `coreChecks`: core's kinds' field checks (`channelChecks`); the plugins' come with what they describe. */
   constructor(private readonly coreChecks: ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> = new Map()) {}
@@ -83,11 +83,18 @@ export class ChannelRegistry {
    * The plugins' descriptions and messengers from now on (the plugin host's), and why a kind no plugin on describes
    * is refused (`refusal`: the plugin it needs is off or failed).
    */
-  attach(source: { described(): readonly MessengerDescription[]; messengers(): ReadonlyMap<string, MessengerContribution>; refusal?(kind: string): string | undefined }): void {
+  attach(source: { described(): readonly MessengerDescription[]; messengers(): ReadonlyMap<string, MessengerContribution>; refusal?(kind: string): string | undefined; needs?(kind: string): { id: string; label: string; failed?: boolean } | undefined }): void {
     this.described = () => source.described();
     this.contributed = () => source.messengers();
     this.refused = (kind) => source.refusal?.(kind);
+    this.needed = (kind) => source.needs?.(kind);
   }
+
+  /**
+   * The plugin a kind no one knows now is of, installed but not on (off, or failed): its id and label, for the words an
+   * unavailable channel of it is said with (`unavailableWords`). Undefined for a kind known now, or no plugin's.
+   */
+  readonly needs = (kind: string): { id: string; label: string; failed?: boolean } | undefined => (this.kinds().has(kind) ? undefined : this.needed(kind));
 
   /**
    * Every kind's field checks: core's, and those the plugins on describe (each runs as the plugin's code, through
@@ -235,7 +242,7 @@ export const workspaceOwnerProblems = (platforms: Platforms, house: House): stri
  * workspace's: reserved for plugins, read by nothing here). None of it pauses anything. Each is named by its
  * place or its own name, never by what the file holds there, unless that is a plain name (`shownName`).
  */
-export function configWarnings(platforms: Platforms, agents: Agents, household: Pick<Household, "houses" | "keys" | "pluginSections">, features: FeatureNames = {}): string[] {
+export function configWarnings(platforms: Pick<Platforms, "has">, agents: Agents, household: Pick<Household, "houses" | "keys" | "pluginSections">, features: FeatureNames = {}): string[] {
   const featureLine = (house: string, feature: string) => {
     const owner = features.switchOf?.(feature);
     return owner
@@ -249,7 +256,13 @@ export function configWarnings(platforms: Platforms, agents: Agents, household: 
     ...plugins(household.pluginSections).map((line) => `Household-wide ${line}`),
     ...household.keys.filter((key) => !taken.has(key.provider)).map((key) => `key ${key.name}: no harness of this Household takes its provider '${shownName(key.provider, "provider")}' (one removed, or the config is from a newer Household): it is kept as written, and no bot runs on it`),
     ...household.houses.flatMap((house) => [
-      ...house.people.owners.flatMap((owner, index) => platforms.has(owner.platform) ? [] : [`workspace ${house.name}: owner ${index + 1} is on a platform this Household doesn't have, '${shownName(owner.platform, "platform")}' (one removed, or the config is from a newer Household): it is kept as written, and makes nobody an owner`]),
+      ...house.people.owners.flatMap((owner, index) => {
+        if (platforms.has(owner.platform)) return [];
+        // A platform of a plugin installed but not on (H1: no other plugin may take it meanwhile): said by the plugin.
+        const plugin = features.platformOf?.(owner.platform);
+        if (plugin) return [`workspace ${house.name}: owner ${index + 1} is on platform '${shownName(owner.platform, "platform")}' of plugin ${plugin.label}, which is ${plugin.failed ? "not working (\`house plugin ls\` says why)" : "off"}: it is kept as written, and makes nobody an owner until the plugin is on`];
+        return [`workspace ${house.name}: owner ${index + 1} is on a platform this Household doesn't have, '${shownName(owner.platform, "platform")}' (one removed, or the config is from a newer Household): it is kept as written, and makes nobody an owner`];
+      }),
       ...unknownFeatures(house, features.known).map((feature) => featureLine(house.name, feature)),
       ...plugins(house.pluginSections).map((line) => `workspace ${house.name}: ${line}`),
     ]),
@@ -258,11 +271,14 @@ export function configWarnings(platforms: Platforms, agents: Agents, household: 
 
 /**
  * What the config's warnings know of workspace switches: which names are one now (Household's own and the plugins' on),
- * and whose switch a name is when it is a plugin's that is installed but not on (its label, and whether it failed).
+ * and whose switch (or platform) a name is when it is a plugin's that is installed but not on (its label, and whether
+ * it failed).
  */
 export interface FeatureNames {
   known?: (name: string) => boolean;
   switchOf?: (name: string) => { label: string; failed?: boolean } | undefined;
+  /** Whose platform a name no messenger has now is: a plugin installed but not on (its label, and whether it failed). */
+  platformOf?: (name: string) => { label: string; failed?: boolean } | undefined;
 }
 
 /** A pet given more than `host` has, one line per resource: its VM could not start there. */

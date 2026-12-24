@@ -2,6 +2,8 @@
 
 Some callers cannot hold a chat: a Siri shortcut on a HomePod, a home automation, a script. An HTTP endpoint lets them send a bot text and get its words back, to show or read aloud. It is a kind of [channel](../channels/), and a beta: turn on **HTTP channels** in the workspace's features first. You add and manage endpoints in the admin or with `house endpoint`; both do the same.
 
+Endpoints come with the **HTTP channel**, a [built-in plugin](../plugins/#built-in-plugins) that is on unless you turn it off. Turned off, it keeps everything: your endpoints, their tokens and their owners stay as they are, but their ports close, each endpoint shows that it needs the plugin, and `house endpoint` says so too. Turn it on again and the same tokens work.
+
 ## When to use one
 
 - **Use an endpoint** when something without a messenger should talk to a bot and wait for its answer: a voice shortcut, a button on a dashboard, a cron job on another machine.

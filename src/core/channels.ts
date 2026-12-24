@@ -65,6 +65,11 @@ export interface ChannelKindField {
    * Without it a secret is one a person may have typed: it shows only that it is set (unless Household generated it).
    */
   issued?: true;
+  /**
+   * A secret Household can make for the owner (the admin's Generate, `POST /api/endpoint-token`): one it made shows
+   * as made here, one typed only that it is set.
+   */
+  generated?: true;
 }
 
 /**
@@ -149,6 +154,13 @@ export interface ChannelKindSpec {
   callerOwner?: "chat";
   /** The most bots one of its channels may list (an HTTP endpoint's request has one answer: one). None: any number. */
   maxBots?: number;
+  /**
+   * The workspace switch (a feature's name) its channels need: added only where it is on, and opened only while it is
+   * (its messenger refuses them otherwise). None: any workspace may have one.
+   */
+  feature?: string;
+  /** Still in beta: the admin marks it so where it is offered. */
+  beta?: true;
 }
 
 /**

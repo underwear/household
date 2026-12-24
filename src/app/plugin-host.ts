@@ -1,16 +1,17 @@
 import { existsSync } from "node:fs";
+import type { Server } from "bun";
 import { join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
 import { QUEUED_UNAVAILABLE, type Channel } from "../core/channel";
-import type { MessengerContribution, MessengerDescription, Opened } from "../core/messenger";
+import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
 import type { RegisteredFeature } from "../core/house-features";
 import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { GRANT_WORDS, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { ManifestError, ownTablePrefix, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { errorRef, type McpTool } from "../infra/mcp-server";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
@@ -97,7 +98,7 @@ export interface PluginView {
   state: PluginState;
   reason?: string;
   grants: { grant: string; words: string }[];
-  /** Its contract is not frozen yet (a messenger, D6). */
+  /** A local plugin whose contract is not frozen yet (a messenger, D6): made for this minor version only. Never a bundled one. */
   unstable: boolean;
   /** The ports its servers listen on now. */
   ports: number[];
@@ -116,6 +117,13 @@ export interface PluginView {
    * it kept of those bots stays in its tables (a bot of the same name may see it once it is on again).
    */
   pendingUnclearable?: true;
+}
+
+/** An installed plugin that is not on now, as the owner is told a name of it needs it: its id, its label, whether it failed. */
+export interface OffPlugin {
+  id: string;
+  label: string;
+  failed?: true;
 }
 
 /** A deleted bot's data a plugin still keeps, as the API shows it. */
@@ -186,6 +194,8 @@ interface Activation {
   provider?: ToolProvider;
   /** Its context read failed: not read again until the next reload (`reconcile`). */
   contextFailed?: true;
+  /** What it handed the log once its generation had ended (as it let go): waited for, within bounds, by `disable`. */
+  leaving: Promise<void>[];
 }
 
 /** Where the host's ports come from and go: the core's, reserved before any plugin runs, and those plugins hold. */
@@ -251,7 +261,8 @@ export interface PluginHostDeps {
   legacy?: Readonly<Record<string, LegacyGrant>>;
   /** The local plugins' records; refusing (its tables could not be made) leaves local plugins unknown this start. */
   records: PluginRecords;
-  log: { info(line: string): void; warn(line: string): void; error(line: string): void };
+  /** Where plugins' lines go; `infoAsync`/`errorAsync` write without holding up the caller (else as `info`/`error`). */
+  log: { info(line: string): void; warn(line: string): void; error(line: string): void; infoAsync?(line: string): Promise<void>; errorAsync?(line: string): Promise<void> };
   /** Text as the log may keep it: every secret Household knows taken out. */
   redact(text: string): string;
   /** Ids reserved at run time: the features registry's names, core tools' prefixes. */
@@ -287,7 +298,7 @@ export interface PluginHostDeps {
  * What every plugin is given as `lib`, frozen: no plugin can change it under another. (`z` is zod's module namespace,
  * which no one can assign to; zod's own classes are not frozen, as zod changes them itself as it works.)
  */
-const pluginLib = (): PluginLib => Object.freeze({
+export const pluginLib = (): PluginLib => Object.freeze({
   z,
   userError: Object.freeze((message: string, status?: number) => Object.assign(new HouseholdError(message), status === undefined ? {} : { status })),
   QUEUED_UNAVAILABLE,
@@ -300,6 +311,14 @@ function timed<T>(promise: Promise<T>, ms: number, words: string): Promise<T> {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 class TimedOut extends Error {}
+
+/** Waits for `promises` to settle, for at most `ms` (none left: not at all); its timer holds nothing up. */
+async function settledWithin(promises: readonly Promise<unknown>[], ms: number): Promise<void> {
+  if (ms <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); timer.unref?.(); });
+  await Promise.race([Promise.allSettled(promises), late]).finally(() => clearTimeout(timer));
+}
 
 /** The values of a channel config's secret fields, by its kind as the plugin described it (its token among them). */
 function secretFieldValues(entry: { described?: Described }, config: { kind: string } & Record<string, unknown>): string[] {
@@ -325,11 +344,11 @@ function propertyNames(value: object): string[] {
  * A plugin server's `fetch` as Bun calls it: refused (404) once its generation has ended, whatever is still in flight;
  * a plugin's failure is a 500 that says only its own words (a `lib.userError`), else "internal error".
  */
-export function generationFetch(gen: Generation, run: (request: Request) => Promise<Response>): (request: Request) => Promise<Response> {
-  return async (request) => {
+export function generationFetch<S>(gen: Generation, run: (request: Request, server?: S) => Promise<Response>): (request: Request, server?: S) => Promise<Response> {
+  return async (request, server) => {
     if (!gen.alive) return new Response("not found", { status: 404 });
     try {
-      return await run(request);
+      return await run(request, server);
     } catch (error) {
       return new Response(error instanceof HouseholdError && !(error instanceof PluginFailure) ? error.message : "internal error", { status: 500 });
     }
@@ -381,6 +400,25 @@ function identityProperty(schema: unknown, depth = 0): string | undefined {
   return undefined;
 }
 
+/**
+ * What a plugin's messenger is told of the channels it is asked to open (§4): each channel's own config (a copy), and of
+ * its workspace only its name, switches, bots and its owners on the platforms the plugin provides: never the workspace's
+ * keys, secrets, volumes or other channels (their tokens among them).
+ */
+function narrowed(entry: { manifest?: PluginManifest }, wanted: readonly WantedChannel[]): PluginWantedChannel[] {
+  const platforms = new Set(entry.manifest?.provides.platforms ?? []);
+  return wanted.map(({ id, house, key, config, mainPlace }) => ({
+    id, key, ...(mainPlace === undefined ? {} : { mainPlace }),
+    config: structuredClone(config),
+    house: {
+      name: house.name,
+      features: { ...house.features },
+      bots: (house.pets ?? []).map((pet) => ({ name: pet.name, title: pet.title ?? pet.name })),
+      owners: (house.people?.owners ?? []).filter((owner) => platforms.has(owner.platform)).map((owner) => ({ platform: owner.platform, id: owner.id })),
+    },
+  }));
+}
+
 /** The longest problem line a plugin's messenger may have logged and shown. */
 const MESSENGER_PROBLEM_MAX = 300;
 
@@ -401,6 +439,11 @@ export class PluginHost {
   /** The newest wrapper of each such object (`guardedChannel`): an older activation's no longer stops it. */
   private readonly latestWrapper = new WeakMap<object, object>();
   private generations = 0;
+  /**
+   * Activations whose disable protocol is under way: their log, alone of ctx, still writes, so a plugin may say what it
+   * has to say as it lets go (its abort handlers, `deactivate`). Closed once the protocol is over, and at once on a failure.
+   */
+  private readonly disabling = new Set<Activation>();
   /** The plugins whose pending rows are being drained now (`drainOnce`). */
   private readonly draining = new Set<string>();
   private readonly lib = pluginLib();
@@ -807,19 +850,33 @@ export class PluginHost {
    */
   switches(): RegisteredFeature[] {
     return this.sorted().flatMap((entry) => {
-      const own = entry.describeGen?.alive ? entry.manifest?.provides.switch : undefined;
-      return own ? [{ name: entry.id, label: own.label, description: own.description, default: own.default, plugin: entry.id }] : [];
+      if (!entry.describeGen?.alive) return [];
+      const own = entry.manifest?.provides.switch;
+      // The switches it keeps from before it was a plugin (legacy-granted, described): a bot's only, as before (D-71).
+      const kept = (entry.described?.features ?? []).map((feature) => ({ name: feature.name, label: feature.label, description: feature.description, default: feature.default, plugin: entry.id, botsOnly: true as const }));
+      return [...(own ? [{ name: entry.id, label: own.label, description: own.description, default: own.default, plugin: entry.id }] : []), ...kept];
     });
   }
 
   /**
-   * The installed plugin whose workspace switch `name` is (named by its id), when it is not on now: its label, and whether
-   * it failed. Undefined for any other name, and for a plugin on (its switch is the features registry's then).
+   * The installed plugin not on now (off, or failed) that a name of its kind is: a workspace switch (its own, named by
+   * its id, or one it keeps from before, `provides.features`), a channel kind or a platform it provides. Its label, and
+   * whether it failed. Undefined for any other name, and for a plugin on (its names are the registries' then).
    */
-  switchOf(name: string): { label: string; failed?: true } | undefined {
-    const entry = this.entries.get(name);
-    if (!entry?.manifest?.provides.switch || entry.clashed || entry.describeGen?.alive) return undefined;
-    return { label: entry.label, ...(entry.state === "failed" ? { failed: true as const } : {}) };
+  offOwner(what: "switch" | "kind" | "platform", name: string): OffPlugin | undefined {
+    for (const entry of this.sorted()) {
+      const provides = entry.manifest?.provides;
+      if (!provides || entry.clashed || entry.describeGen?.alive) continue;
+      const has = what === "switch" ? (entry.id === name && provides.switch !== undefined) || (provides.features ?? []).includes(name)
+        : what === "kind" ? (provides.channelKinds ?? []).includes(name) : (provides.platforms ?? []).includes(name);
+      if (has) return { id: entry.id, label: entry.label, ...(entry.state === "failed" ? { failed: true as const } : {}) };
+    }
+    return undefined;
+  }
+
+  /** The installed plugin whose workspace switch `name` is, when it is not on now (`offOwner`). */
+  switchOf(name: string): OffPlugin | undefined {
+    return this.offOwner("switch", name);
   }
 
   /** What the plugins on now describe (wrapped): for the config's parse and the registries (P3.1). */
@@ -902,7 +959,7 @@ export class PluginHost {
     }
     const gen = new Generation(++this.generations);
     entry.describeGen!.onEnd(() => gen.end());
-    const activation: Activation = { gen, contributions: {}, servers: new Set(), listeners: [], wrappers: new WeakMap() };
+    const activation: Activation = { gen, contributions: {}, servers: new Set(), listeners: [], wrappers: new WeakMap(), leaving: [] };
     entry.activation = activation;
     gen.onEnd(() => { for (const server of activation.servers) void server.stop(); });
     this.deps.marker.enter(entry.id, "activate");
@@ -983,11 +1040,23 @@ export class PluginHost {
     const { gen } = activation;
     const live = () => { if (!gen.alive) throw new HouseholdError(offWords(entry.label)); };
     const manifest = entry.manifest!;
-    const say = (level: "info" | "warn" | "error") => (message: string) => {
-      live();
+    // The log alone stays open past the generation's end, while the disable protocol is under way (`disabling`).
+    const lineOf = (message: string) => {
+      if (!gen.alive && !this.disabling.has(activation)) throw new HouseholdError(offWords(entry.label));
       let line: string;
       try { line = this.deps.redact(String(message)).slice(0, 2000); } catch { line = "(a line withheld: it could not be redacted)"; }
-      this.deps.log[level](`plugin ${entry.id}: ${line}`);
+      return `plugin ${entry.id}: ${line}`;
+    };
+    const say = (level: "info" | "warn" | "error") => (message: string) => { this.deps.log[level](lineOf(message)); };
+    // Written without holding up the plugin, when the log can (a server's refusals, off its requests' path).
+    const later = (level: "info" | "error") => (message: string): Promise<void> => {
+      const line = lineOf(message); // refused at once once it is off, as every ctx call
+      const async = level === "info" ? this.deps.log.infoAsync : this.deps.log.errorAsync;
+      if (!async) { this.deps.log[level](line); return Promise.resolve(); }
+      const written = async.call(this.deps.log, line);
+      // Said as it lets go: `disable` waits for it to land before the plugin is gone (and Household with it, at a stop).
+      if (!gen.alive) activation.leaving.push(written.catch(() => {}));
+      return written;
     };
     const timers = new Set<() => void>();
     gen.onEnd(() => { for (const cancel of timers) cancel(); timers.clear(); });
@@ -1003,7 +1072,7 @@ export class PluginHost {
     const ctx: PluginContext = {
       plugin: { id: entry.id, version: manifest.version, generation: gen.id },
       signal: gen.controller.signal,
-      log: { info: say("info"), warn: say("warn"), error: say("error") },
+      log: { info: say("info"), warn: say("warn"), error: say("error"), infoAsync: later("info"), errorAsync: later("error") },
       lib: this.lib,
       settings: {
         get: () => { live(); return { ...entry.settings }; },
@@ -1037,7 +1106,7 @@ export class PluginHost {
         },
       },
       ...(manifest.grants.includes("storage") && this.deps.storage ? { storage: this.storageOf(entry, activation) } : {}),
-      ...(manifest.grants.includes("listen") ? { net: { listen: (bind: string, port: number, fetch: (request: Request) => Promise<Response>) => { live(); return this.listen(entry, activation, bind, port, fetch); } } } : {}),
+      ...(manifest.grants.includes("listen") ? { net: { listen: (bind: string, port: number, fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options?: ListenOptions) => { live(); return this.listen(entry, activation, bind, port, fetch, options); } } } : {}),
     };
     return ctx;
   }
@@ -1078,33 +1147,57 @@ export class PluginHost {
 
   /**
    * `ctx.net.listen` (grant `listen`): refused on a port core reserves (web, agent, the gateway's proxy and relay) and
-   * before core's servers are bound; held by the plugin until it stops it or its generation ends.
+   * before core's servers are bound; held by the plugin until it stops it or its generation ends. Each request is given
+   * its connection (where it comes from; `keepOpen` to wait longer for its answer); a body larger than the plugin's
+   * bound (at most `LISTEN_BODY_MAX`) is refused before the plugin sees it. Closing (the plugin's `stop`, or its
+   * generation ending) frees the port at once and lets the requests under way finish for `LISTEN_CLOSE_GRACE_MS`
+   * (a request waiting for its answer is answered: the plugin's signal fires first), then cuts them.
    */
-  private listen(entry: Entry, activation: Activation, bind: string, port: number, fetch: (request: Request) => Promise<Response>): PluginServer {
+  private listen(entry: Entry, activation: Activation, bind: string, port: number, fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options: ListenOptions = {}): PluginServer {
     const { ports } = this.deps;
     if (!ports.isCoreBound) throw new HouseholdError("Household's own servers are not up yet: listen once the plugin is running (its messenger's reconcile)");
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new HouseholdError(`port ${String(port).slice(0, 20)} is not a port`);
     if (typeof bind !== "string" || !bind.trim()) throw new HouseholdError("listen needs an address to bind");
     if (port !== 0 && ports.reserved.has(port)) throw new HouseholdError(`port ${port} is Household's own`);
     if (port !== 0 && ports.holder(port) !== undefined) throw new HouseholdError(`port ${port} is held by plugin ${this.label(ports.holder(port)!)}`);
+    const whole = (value: unknown, min: number, max: number, missing: number) => (typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(Math.floor(value), min), max) : missing);
+    const maxBody = whole(options?.maxBodyBytes, 1, LISTEN_BODY_MAX, LISTEN_BODY_MAX);
+    const idle = whole(options?.idleSeconds, 1, LISTEN_IDLE_MAX_S, 10);
     const { gen } = activation;
     const server = Bun.serve({
       hostname: bind,
       port,
-      fetch: generationFetch(gen, (request) => this.call(entry.id, gen, "a request to its server", () => fetch(request))),
+      maxRequestBodySize: maxBody,
+      idleTimeout: idle,
+      fetch: generationFetch<Server<undefined>>(gen, (request, bun) => {
+        let address = "unknown";
+        try { address = bun?.requestIP(request)?.address ?? "unknown"; } catch { /* a connection already gone */ }
+        const connection: PluginConnection = Object.freeze({
+          address,
+          keepOpen: (seconds: number) => { try { bun?.timeout(request, whole(seconds, 1, LISTEN_IDLE_MAX_S, idle)); } catch { /* a connection already gone */ } },
+        });
+        return this.call(entry.id, gen, "a request to its server", () => fetch(request, connection));
+      }),
     });
     const bound = server.port ?? port;
     if (ports.reserved.has(bound)) { void server.stop(true); throw new HouseholdError(`port ${bound} is Household's own`); }
     ports.hold(bound, entry.id);
-    let stopped = false;
+    let stopping: Promise<void> | undefined;
     const handle: PluginServer = {
       port: bound,
-      stop: async () => {
-        if (stopped) return;
-        stopped = true;
-        activation.servers.delete(handle);
-        ports.release(bound);
-        await server.stop(true);
+      stop: () => {
+        stopping ??= (async () => {
+          activation.servers.delete(handle);
+          ports.release(bound);
+          // The port is free at once; what is under way gets its moment, then is cut.
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const cut = new Promise<void>((resolve) => { timer = setTimeout(resolve, LISTEN_CLOSE_GRACE_MS); timer.unref?.(); });
+          const graceful = server.stop().catch(() => {});
+          await Promise.race([graceful, cut]);
+          clearTimeout(timer);
+          await server.stop(true).catch(() => {});
+        })();
+        return stopping;
       },
     };
     activation.servers.add(handle);
@@ -1212,8 +1305,10 @@ export class PluginHost {
         const contribution = activation?.contributions.messenger;
         if (!activation?.gen.alive || !contribution) throw new HouseholdError(offWords(entry.label));
         let given: unknown;
+        // What it is told is made here, as core's work, before any of its code runs.
+        const told = narrowed(entry, wanted);
         try {
-          given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile([...wanted], reserved));
+          given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile(told, reserved));
           if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels");
         } catch (error) {
           if (error instanceof PluginFailure) this.degrade(entry, error.reason);
@@ -1644,6 +1739,8 @@ export class PluginHost {
     if (!own) return;
     const activation = own.activation;
     const hadActivation = !!activation?.gen.alive;
+    // Its log stays open while it lets go (its abort handlers, deactivate), closed once this protocol is over.
+    if (hadActivation && activation) this.disabling.add(activation);
     activation?.gen.end();
     own.describeGen?.end();
     if (hadActivation) {
@@ -1654,7 +1751,10 @@ export class PluginHost {
         try { await timed(Promise.resolve().then(() => deactivate()), this.timeout("deactivate"), "deactivate did not finish within its time"); }
         catch (error) { this.failureWords(own, "deactivate", error); }
       }
+      // What it handed the log as it let go lands first, within what is left of the in-flight bound.
+      if (activation?.leaving.length) await settledWithin(activation.leaving, until - this.now());
     }
+    if (activation) this.disabling.delete(activation);
     own.activation = undefined;
     own.described = undefined;
     if (own.state !== "failed") { own.state = "disabled"; delete own.reason; }
@@ -1708,7 +1808,9 @@ export class PluginHost {
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
         source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : {}),
-        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: GRANT_WORDS[grant] })), unstable: manifest?.unstable ?? false,
+        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: GRANT_WORDS[grant] })),
+        // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
+        unstable: entry.source === "local" && (manifest?.unstable ?? false),
         ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
         ...(pending.length ? { pending } : {}),
         ...(entry.drainFailed || entry.drainFailing ? { pendingFailing: true as const } : {}),
@@ -1734,7 +1836,8 @@ export class PluginHost {
    */
   kindRefusal(kind: string): string | undefined {
     for (const entry of this.sorted()) {
-      if (!entry.manifest?.provides.channelKinds?.includes(kind) || entry.described) continue;
+      // One that claimed another's names reserves none of its own (H1), as `offOwner` reads them.
+      if (!entry.manifest?.provides.channelKinds?.includes(kind) || entry.described || entry.clashed) continue;
       return entry.state === "failed"
         ? `channel kind ${kind} is plugin ${entry.label}'s, which failed (\`house plugin ls\` says why): fix or try it again first`
         : `channel kind ${kind} is plugin ${entry.label}'s, which is off: turn it on first (Settings → Plugins, or \`house plugin enable ${entry.id}\`)`;

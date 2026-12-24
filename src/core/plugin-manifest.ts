@@ -166,7 +166,8 @@ const packageSchema = z.strictObject({
   private: z.boolean().optional(),
   license: text(100).optional(),
   description: text(400).optional(),
-  engines: z.strictObject({ household: z.string().max(100) }, { error: "must say which Household it runs on (engines.household)" }),
+  // Required of a local plugin (`validateManifest`); a bundled one is this Household's own code, with no range to check.
+  engines: z.strictObject({ household: z.string().max(100) }, { error: "must say which Household it runs on (engines.household)" }).optional(),
   household: householdSchema,
 });
 
@@ -176,7 +177,8 @@ export type PluginProvides = z.infer<typeof providesSchema>;
 export interface PluginManifest {
   name: string;
   version: string;
-  engines: { household: string };
+  /** The Household versions it is made for: a local plugin's (always given); none for a bundled one (it ships with Household). */
+  engines?: { household: string };
   id: string;
   label: string;
   description: string;
@@ -186,7 +188,7 @@ export interface PluginManifest {
   provides: PluginProvides;
   settings?: z.infer<typeof settingsSchema>;
   data?: z.infer<typeof householdSchema>["data"];
-  /** It contributes what is not frozen yet (a messenger, D6): its `engines` range stays within one minor version. */
+  /** It contributes what is not frozen yet (a messenger, D6): a local one's `engines` range stays within one minor version. */
   unstable: boolean;
 }
 
@@ -259,9 +261,15 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   // Its id may be the name of one of Household's own tags only when its legacy grant gives it that very tag.
   const keepsTag = context.legacyTag === `household-${id}` && CORE_TAG_NAMES.includes(id) && !RESERVED_NAMES.has(id);
   if ((RESERVED_PLUGIN_IDS.includes(id) && !keepsTag) || context.reservedIds.has(id)) throw new ManifestError(`the id ${id} is reserved for Household`);
-  if (!satisfies(context.version, engines.household)) {
-    if (!comparators(engines.household)) throw new ManifestError("engines.household is not a version range Household reads (like >=0.21.0 <0.22.0)");
-    throw new ManifestError(`it is made for Household ${engines.household}, and this is ${context.version}`);
+  // A bundled plugin ships inside Household, so it is always exactly this version: its `engines` (if any) is not
+  // checked, and a release never has to move it. A local one says which Household it is made for, and is checked.
+  const range = context.bundled ? undefined : engines?.household;
+  if (!context.bundled) {
+    if (range === undefined) throw new ManifestError("engines: must say which Household it runs on (engines.household)");
+    if (!satisfies(context.version, range)) {
+      if (!comparators(range)) throw new ManifestError("engines.household is not a version range Household reads (like >=0.21.0 <0.22.0)");
+      throw new ManifestError(`it is made for Household ${range}, and this is ${context.version}`);
+    }
   }
   const entry = entryProblem(own.entry.daemon);
   if (entry) throw new ManifestError(entry);
@@ -285,9 +293,9 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
     if (!Object.hasOwn(own.settings!.properties, required)) throw new ManifestError(`settings.required names ${JSON.stringify(required.slice(0, 40))}, which is not one of its settings`);
   }
   const unstable = grants.includes("messenger");
-  if (unstable && !withinOneMinor(engines.household)) throw new ManifestError("a messenger plugin's engines.household must stay within one minor version of Household (like >=0.21.0 <0.22.0): its contract is not frozen yet");
+  if (unstable && range !== undefined && !withinOneMinor(range)) throw new ManifestError("a messenger plugin's engines.household must stay within one minor version of Household (like >=0.21.0 <0.22.0): its contract is not frozen yet");
   return {
-    name, version, engines: { household: engines.household }, id, label: own.label, description: own.description,
+    name, version, ...(range === undefined ? {} : { engines: { household: range } }), id, label: own.label, description: own.description,
     defaultEnabled: context.bundled ? own.defaultEnabled ?? false : false,
     entry: own.entry, grants, provides, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), unstable,
   };

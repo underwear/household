@@ -75,7 +75,7 @@ export class ChatChannels {
     private readonly records: ChatIds & KeyValueStore & Pick<ChatRecords, "setLook">,
     private readonly stopWaitMs: number,
     /** The kinds and platforms known now (core's and the plugins' on): what trust and a channel's words are read by. */
-    private readonly known: { kinds(): ChannelKinds; platforms(): Platforms } = { kinds: knownChannelKinds, platforms: knownPlatforms },
+    private readonly known: { kinds(): ChannelKinds; platforms(): Platforms; needs?(kind: string): { id: string; label: string; failed?: boolean } | undefined } = { kinds: knownChannelKinds, platforms: knownPlatforms },
   ) {}
 
   /**
@@ -204,7 +204,7 @@ export class ChatChannels {
       const line: Line = { house, channels: new Map(), problems: new Map() };
       for (const config of house.channels) {
         if (!config.unavailable) continue;
-        const key = channelKey(config), problem = unavailableWords(config);
+        const key = channelKey(config), problem = unavailableWords(config, (kind) => this.known.needs?.(kind));
         line.problems.set(key, problem);
         // Said once, as it becomes so: a reload that finds it the same says nothing new. One of a kind this build doesn't
         // have is kept as written and stops nothing (a warning); one whose settings its kind refuses pauses its workspace.

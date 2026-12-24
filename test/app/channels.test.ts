@@ -14,6 +14,7 @@ import { tempDir, waitFor } from "../helpers";
 import type { MessengerContribution, Opened, WantedChannel } from "../../src/core/messenger";
 import { FakeChannel } from "./fake-channel";
 import { WebChannel } from "../../src/channel-adapters/web";
+import { httpChannelHost } from "../plugins/http-channel-kit";
 
 const TOKEN = "123456:secret-part-of-the-token-0000000";
 const OLEG = 100200300;
@@ -669,7 +670,10 @@ test("an HTTP endpoint: a request is its owner's message to the bot, under the c
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
   const drafts: MessageDraft[] = [];
   const delivery = { send: (_h: string, _p: string, draft: MessageDraft) => { drafts.push(draft); return { activity: "idle" as const, queued: 1 }; }, answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
-  const chat = new Chat(delivery, openChannels({ state: records, events }), events, new Dialogs(events), records);
+  // The HTTP channel plugin on, as a daemon has it: its messenger opens the endpoint, its platform judges the caller.
+  const plugin = await httpChannelHost();
+  stops.push(() => plugin.stop());
+  const chat = new Chat(delivery, openChannels({ state: records, events, messengers: plugin.registry.messengers }), events, new Dialogs(events), records, undefined, { known: plugin.registry });
   stops.push(() => chat.stop());
   const port = freePort();
   await chat.setHouses([endpointHouse([endpoint(port)])]);
@@ -694,11 +698,14 @@ test("an HTTP endpoint: a request is its owner's message to the bot, under the c
 test("HTTP endpoints open only with the beta on, never on Household's ports or a port in use, one per path; a reload keeps or replaces them as their settings say", async () => {
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
   const reserved = new Set<number>();
-  const open = openChannels({ state: new SqliteStore(":memory:"), events, reservedPorts: () => reserved });
+  // The HTTP channel plugin's messenger, through ctx.net.listen: its problems said as its own (`plugin HTTP channel: …`).
+  const plugin = await httpChannelHost(() => [], reserved);
+  stops.push(() => plugin.stop());
+  const open = openChannels({ state: new SqliteStore(":memory:"), events, reservedPorts: () => reserved, messengers: plugin.registry.messengers });
   stops.push(() => open([]));
   const port = freePort();
   const key = "http-endpoint:homepod";
-  expect(open([endpointHouse([endpoint(port)], "work", false)]).get("work")!.get(key)).toEqual({ problem: "HTTP channels are off: turn on the beta under Features" });
+  expect(open([endpointHouse([endpoint(port)], "work", false)]).get("work")!.get(key)).toEqual({ problem: "plugin HTTP channel: HTTP channels are off: turn on the beta under Features" });
   reserved.add(port);
   expect(open([endpointHouse([endpoint(port)])]).get("work")!.get(key)!.problem).toContain(`port ${port} is Household's own`);
   reserved.clear();
@@ -709,7 +716,7 @@ test("HTTP endpoints open only with the beta on, never on Household's ports or a
   const both = open([endpointHouse([endpoint(port)]), endpointHouse([endpoint(port, { token: "kitchen-token-0123456789", chat: "kitchen" })], "home"), endpointHouse([endpoint(port, { token: "third-token-0123456789" })], "lab")]);
   const first = both.get("work")!.get(key)!.channel!;
   expect(both.get("home")!.get("http-endpoint:kitchen")!.channel).toBeDefined();
-  expect(both.get("lab")!.get(key)).toEqual({ problem: `another endpoint already answers at /homepod on port ${port}` });
+  expect(both.get("lab")!.get(key)).toEqual({ problem: `plugin HTTP channel: another endpoint already answers at /homepod on port ${port}` });
   // What it answers changes in place; another token is another endpoint.
   expect(open([endpointHouse([endpoint(port, {}, { replyText: "On it." })])]).get("work")!.get(key)!.channel).toBe(first);
   const rotated = open([endpointHouse([endpoint(port, { token: "rotated-token-0123456789" })])]).get("work")!.get(key)!.channel!;

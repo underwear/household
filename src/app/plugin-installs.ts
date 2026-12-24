@@ -83,13 +83,13 @@ export class PluginInstalls {
       const warnings = [
         "a plugin runs as Household and could read every secret it holds: add only code you trust as much as Household itself",
         ...(override ? [OVERRIDE_WARNING] : []),
-        ...(manifest.unstable ? [`it brings a messenger, whose contract is not frozen yet: it works with Household ${manifest.engines.household} only`] : []),
+        ...(manifest.unstable ? [`it brings a messenger, whose contract is not frozen yet: it works with Household ${manifest.engines?.household ?? "of this version"} only`] : []),
       ];
       const old = this.deps.records.get(manifest.id);
       this.staged.set(nonce, { override, at: this.now() });
       return {
         nonce, digest,
-        manifest: { id: manifest.id, label: manifest.label, version: manifest.version, description: manifest.description, engines: manifest.engines.household },
+        manifest: { id: manifest.id, label: manifest.label, version: manifest.version, description: manifest.description, engines: manifest.engines?.household ?? "" },
         grants: manifest.grants.map((grant) => ({ grant, words: GRANT_WORDS[grant] })),
         warnings,
         ...(old ? { replaces: { version: old.version, digest: old.digest, grants: old.grants } } : {}),

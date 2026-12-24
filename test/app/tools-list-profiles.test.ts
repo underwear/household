@@ -21,9 +21,12 @@ type Listed = Record<string, { names: string[]; sha256: string }>;
 const pinned = JSON.parse(readFileSync(SNAPSHOT, "utf8")) as Record<string, Listed>;
 
 const WORKER_VM = `household.${FIXTURE.house}.${FIXTURE.worker}`;
-/** The fixture's own switches: scouts, sideworkers, inboxes and previews on, HTTP channels off (their default). */
-const FIXTURE_FEATURES: HouseFeatures = { scouts: true, sideworkers: true, inboxes: true, preview: true, httpChannels: false };
-const featuresOf = (features: HouseFeatures) => ({ features, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+/**
+ * The fixture's own switches: scouts, sideworkers, inboxes and previews on, HTTP channels off (their default; the HTTP
+ * channel plugin's switch, kept from before it was a plugin).
+ */
+const FIXTURE_FEATURES: HouseFeatures & { httpChannels: boolean } = { scouts: true, sideworkers: true, inboxes: true, preview: true, httpChannels: false };
+const featuresOf = (features: Record<string, boolean>) => ({ features, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
 
 /** The lists of the callers the scenario has, its daemon started on the fixture as `prepare` left it. */
 async function listed(prepare: (f: HouseholdFixture) => Promise<void>, before: (f: HouseholdFixture) => Promise<void> = async () => {}): Promise<Listed> {
@@ -56,7 +59,7 @@ async function listed(prepare: (f: HouseholdFixture) => Promise<void>, before: (
   }
 }
 
-const switched = (changes: Partial<HouseFeatures>) => async (f: HouseholdFixture) => { await f.config.setHouseFeatures(FIXTURE.house, featuresOf({ ...FIXTURE_FEATURES, ...changes })); };
+const switched = (changes: Partial<typeof FIXTURE_FEATURES>) => async (f: HouseholdFixture) => { await f.config.setHouseFeatures(FIXTURE.house, featuresOf({ ...FIXTURE_FEATURES, ...changes }), Object.keys(FIXTURE_FEATURES)); };
 const scenarios: Record<string, { before?: (f: HouseholdFixture) => Promise<void>; prepare?: (f: HouseholdFixture) => Promise<void> }> = {
   "fixture features": {},
   "scouts off": { before: switched({ scouts: false }) },

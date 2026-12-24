@@ -2,9 +2,10 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { WorkspaceFeatureSettings } from "./components/workspace-features";
 import { FeatureRegistry } from "../src/core/house-features";
+import { httpChannelsFeature } from "../src/plugins/http-channel/kind.ts";
 
-/** The features list as `GET /api/features` gives it with no plugin on. */
-const FEATURES = new FeatureRegistry().list();
+/** The features list as `GET /api/features` gives it with the bundled plugins on (the HTTP channel's kept switch). */
+const FEATURES = new FeatureRegistry(() => [{ ...httpChannelsFeature, plugin: "http-channel", botsOnly: true }]).list();
 import { WorkspacePreviews, BotPreviews } from "./components/bot-previews";
 import { PreviewReachSettings } from "./components/workspace-features";
 import { Shell } from "./components/shell";

@@ -7,7 +7,10 @@ import { Link } from "./link";
 import { workspacePath, type WorkspaceTab } from "../router";
 import { written } from "./section";
 
-/** The own page of each of Household's features that has one, where a feature that is on leads. A plugin's has none here. */
+/**
+ * The own page of each of Household's features that has one, where a feature that is on leads. A plugin's switch has
+ * none here, but the one the HTTP channel plugin keeps from before it was one: its endpoints are on Channels.
+ */
 const PAGES: Readonly<Record<string, { page: WorkspaceTab; pageLabel: string }>> = {
   sideworkers: { page: "sideworkers", pageLabel: "Sideworker settings" },
   scouts: { page: "scouts", pageLabel: "Scout settings" },
