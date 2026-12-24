@@ -19,7 +19,8 @@ itself.**
   built-in plugin stays off until Household is updated.
 
 Adding a plugin is done in the terminal on the computer Household runs on, never from the web admin. The web admin
-lists every plugin under **Settings**, says whether each one works and why not, and turns plugins on and off.
+lists every plugin under **Settings**, says whether each one works and why not, turns plugins on and off, and changes
+their settings.
 
 ## Built-in plugins
 
@@ -57,6 +58,20 @@ through a plugin.
 
 Household never adds a plugin from a folder a bot can write to (a shared folder a bot has write access to), from bots'
 own homes, or from Household's own folders.
+
+## A plugin's settings
+
+A plugin may have settings of its own: a piece of text, a choice from a list, a whole number within limits, or an
+on/off switch. Each one has a default, so a plugin works before you change any. Its settings are under its entry in
+**Settings → Plugins** and in `house plugin settings <id>`; `house plugin set <id> <name>=<value>` changes them from the
+terminal. A value a setting doesn't take is refused, in that setting's own words, and nothing is saved.
+
+Settings are kept in household.yaml under the plugin's name, as plain text; your comments there stay when you change
+one. A plugin that is on picks a change up without restarting, and one that is off keeps its settings for when it is
+on again. If household.yaml has a value a setting doesn't take, the plugin won't turn on, and says why; one already
+on keeps the settings it had.
+
+Plugin settings are never secret: a plugin can't ask for a key or a password through its settings.
 
 ## A plugin's workspace switch
 
@@ -143,6 +158,7 @@ plugin's code. After a restore, a local plugin that was on shows "code missing":
 - `house plugin ls`: every plugin, on or off, why one isn't working, and what each may do.
 - `house plugin add <folder> [--override] [--yes]`: add a local plugin (it starts off).
 - `house plugin enable <id>` and `house plugin disable <id>`: turn one on or off.
+- `house plugin settings <id>`: a plugin's settings, what each takes, and its default.
 - `house plugin set <id> <name>=<value>…`: change a plugin's settings.
 - `house plugin remove <id>`: remove a local plugin's code; its data stays.
 - `house plugin pending <id> [--finish-without-archive] [--yes]`: what deleted bots' data a plugin still keeps; with
