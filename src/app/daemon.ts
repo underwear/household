@@ -94,7 +94,7 @@ import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { AgentRecordStore } from "../infra/agent-record-store";
 import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
-import { purgeBotData, SupersededError, type BotDataDeps, type FilesOutcome } from "./bot-data";
+import { memoryBotData, purgeBotData, purgeBotDataOf, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
 import { listParked, parkedLines, removeParked, restoreParked } from "./parked";
@@ -1769,6 +1769,12 @@ export async function startDaemon(deps: DaemonDeps) {
     return undefined;
   };
   // Removals run on the reload queue, after a fresh listing of the VMs: no VM is created meanwhile, and none is missed.
+  /**
+   * The keepers of bots' data besides the records: core memory (registered here until it is a plugin), then each plugin
+   * on with `botData`. A deletion archives and clears what each keeps of the bot; leftovers count the names each holds.
+   */
+  const memoryData = memoryBotData(deps.memory, Date.now);
+  const botDataHooks = (): BotDataHook[] => [memoryData, ...plugins.botDataHooks()];
   const removal: Omit<RemovalDeps, "config"> = {
     deletions, exclusive: (job) => enqueue(async () => { await pets.inventory(); return job(); }), kept: keptVms,
     outcome: (id, pet) => outcomeOf(pet, deletions.all().find((intent) => intent.id === id), endedOutcomes.get(id)),
@@ -1785,8 +1791,8 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     sideworkersOf: (house, pet) => sideworkers.list(house).filter((worker) => worker.parent === pet).map((worker) => worker.name),
     // A connection still binding it counts too: a bot taken out by hand keeps its bindings until it is deleted.
-    leftBehind: async (house, pet) => records.hasBotRecords(house, pet) || ownedWorkers(house, pet, incarnations.held(house, pet)?.id).length > 0 || boundToConnections(house).includes(pet) || await homeArchive.exists(homeVolume(house, pet)), // home-paths: looks whether a home is there
-    leftNames: async (house) => [...new Set([...records.botsWithRecords(house), ...boundToConnections(house), ...(await homeArchive.homes()).filter((home) => home.house === house).map((home) => home.name), ...incarnations.ofHouse(house).filter((each) => each.role === "bot").map((each) => each.name)])],
+    leftBehind: async (house, pet) => records.hasBotRecords(house, pet) || botDataHooks().some((hook) => hook.holds(house).includes(pet)) || ownedWorkers(house, pet, incarnations.held(house, pet)?.id).length > 0 || boundToConnections(house).includes(pet) || await homeArchive.exists(homeVolume(house, pet)), // home-paths: looks whether a home is there
+    leftNames: async (house) => [...new Set([...records.botsWithRecords(house), ...botDataHooks().flatMap((hook) => hook.holds(house)), ...boundToConnections(house), ...(await homeArchive.homes()).filter((home) => home.house === house).map((home) => home.name), ...incarnations.ofHouse(house).filter((each) => each.role === "bot").map((each) => each.name)])],
     // The name's live or dormant incarnation (a bot from before incarnations, out of the config): what a deletion takes.
     incarnation: (house, name) => incarnations.held(house, name)?.id,
     nameInUse,
@@ -1804,7 +1810,11 @@ export async function startDaemon(deps: DaemonDeps) {
    * (`BotScopes`): a bot placed again under its name, even in this reload, finds none of it. Every store and service
    * that keeps something of a bot by its name is registered here (test/app/bot-scoped.test.ts scans for one missing).
    */
-  const botScopes = new BotScopes({ scope: "records", forgetBot: (house, pet) => records.forgetBot(house, pet) }, [
+  const botScopes = new BotScopes({ scope: "records", forgetBot: async (house, pet) => {
+    // The records in one transaction, then what each keeper of bots' data holds of it (core memory, the plugins' on).
+    records.forgetBot(house, pet);
+    await purgeBotDataOf(botDataHooks(), house, pet);
+  } }, [
     { scope: "mailbox", forgetBot: (house, pet) => delivery.forget(house, pet) },
     { scope: "chat places", forgetBot: (house, pet) => chat.forget(house, pet) },
     // Its own, and its sideworkers' (whose threads name it as their parent).
@@ -1837,7 +1847,7 @@ export async function startDaemon(deps: DaemonDeps) {
     if (!(await config.load()).houses.find((each) => each.name === house)?.pets.some((each) => each.name === pet)) throw new NotFoundError("bot not found");
   }, new PetInstructions(homesRoot(paths)), new PetSkills(homesRoot(paths))); // home-paths: the stores' folder: they write only through handles
   const botData: BotDataDeps = {
-    deletions, homes: homeArchive, memory: (house, pet) => deps.memory?.entries(house, pet) ?? [], forget: (house, pet, incarnation) => botScopes.forget(house, pet, incarnation), now: Date.now,
+    deletions, homes: homeArchive, hooks: () => botDataHooks(), forget: (house, pet, incarnation) => botScopes.forget(house, pet, incarnation), now: Date.now,
     workers: (house, pet, incarnation) => ownedWorkers(house, pet, incarnation), locked: (house, pet, work) => homeLocks.run(house, pet, work),
     backupHeld: (house, name) => holds?.blocksHome(house, name) ?? false,
     ownsHome, unowned: (house, name) => incarnations.owner(house, name) === undefined, attributed: () => attributed,

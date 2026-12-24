@@ -26,8 +26,8 @@ test("an archive is named by the bot and the time, never one taken", async () =>
 test("keeping: the memory written whole and private, the home moved in by one rename, once; a home made under the name since is left alone", async () => {
   const { root, home, archive } = homes();
   const name = await archive.freeArchive("work", "sibling", AT);
-  await archive.writeMemory(name, "# Memory\n");
-  await archive.writeMemory(name, "# Memory, again\n"); // written again (a resumed deletion): replaced whole
+  await archive.writeArchived(name, "memory.md", "# Memory\n");
+  await archive.writeArchived(name, "memory.md", "# Memory, again\n"); // written again (a resumed deletion): replaced whole
   const dir = join(root, "archived", name);
   expect(readFileSync(join(dir, "memory.md"), "utf8")).toBe("# Memory, again\n");
   expect(statSync(join(dir, "memory.md")).mode & 0o777).toBe(0o600);

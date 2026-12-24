@@ -19,6 +19,7 @@ import type { BundledPlugin } from "./plugins";
 import type { LocalLoad } from "./plugin-loader";
 import type { StartMarker } from "./plugin-breaker";
 import type { ToolProvider } from "./agent-routes";
+import type { BotDataHook } from "./bot-data";
 
 /*
  * The plugin host (p3-design.md §3): which plugins there are (bundled ones from the registry, local ones from their
@@ -1124,6 +1125,40 @@ export class PluginHost {
     return this.sorted().flatMap((entry) => {
       const prompt = entry.activation?.gen.alive ? entry.activation.contributions.prompt : undefined;
       return prompt && this.switchOn(entry, workspace) ? [{ title: prompt.title, for: prompt.for, text: prompt.text }] : [];
+    });
+  }
+
+  /**
+   * The bots' data hooks of the plugins on (`Contributions.botData`), in id order: what a bot's deletion archives and
+   * clears of each, and the names each holds data of. Each runs as its plugin's code under its activation (refused once it
+   * is off). An archive or purge that throws is that plugin's failure (degraded) and fails the deletion step, which is
+   * tried again at the next reload, the other keepers asked all the same; a `holds` that throws counts as none (degraded).
+   */
+  botDataHooks(): BotDataHook[] {
+    return this.sorted().flatMap((entry) => {
+      const activation = entry.activation;
+      const given = activation?.gen.alive ? activation.contributions.botData : undefined;
+      if (!activation || !given) return [];
+      const ref = (house: string, pet: string): BotRef => this.botRef(house, pet) ?? { house, name: pet, title: pet };
+      const run = async <T>(what: string, fn: () => T): Promise<Awaited<T>> => {
+        try { return await this.call(entry.id, activation.gen, what, fn); } catch (error) { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; }
+      };
+      const archive = given.archive;
+      return [{
+        id: `plugin:${entry.id}`,
+        ...(archive ? { archive: (house: string, pet: string) => run("its bots' data (archive)", () => archive(ref(house, pet))) } : {}),
+        purge: async (house: string, pet: string) => { await run("its bots' data (purge)", () => given.purge(ref(house, pet))); },
+        holds: (house: string) => {
+          try {
+            const names: unknown = this.call(entry.id, activation.gen, "its bots' data (holds)", () => given.holds(house));
+            if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) throw new PluginFailure(entry.label, "its bots' data holds() gave no list of names");
+            return [...names];
+          } catch (error) {
+            if (error instanceof PluginFailure) this.degrade(entry, error.reason);
+            return [];
+          }
+        },
+      }];
     });
   }
 

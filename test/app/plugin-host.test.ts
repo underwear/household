@@ -621,7 +621,7 @@ describe("review fixes", () => {
 
   test("its prompt section: where its switch is on, as data its activation gave; refused when it is no section; gone once it is off", async () => {
     const houses = [{ name: "work", pets: [{ name: "sibling" }], features: {} }, { name: "home", pets: [{ name: "cat" }], features: { memo: false } }] as unknown as House[];
-    const prompt = { title: "Memo", for: "bot-and-helpers", text: "- Your memo: memo_add." };
+    const prompt: { title: string; for: "bot" | "bot-and-helpers"; text: string } = { title: "Memo", for: "bot-and-helpers", text: "- Your memo: memo_add." };
     const { host } = setup({ houses, bundled: [
       bundled("memo", { activate: () => ({ prompt }) }, { grants: ["bot-context"], provides: { switch: { label: "Memo", description: "Notes.", default: true } } }),
       bundled("blank", { activate: () => ({ prompt: { title: "Two\nlines", for: "bot", text: "x" } }) }, { grants: ["bot-context"] }),
@@ -637,6 +637,37 @@ describe("review fixes", () => {
     expect(host.promptSections("work")[0]!.text).toBe("- Your memo: memo_add."); // its copy, as it was checked
     await host.reconcile({});
     expect(host.promptSections("work")).toEqual([]);
+  });
+
+  test("its bots' data hook: run as its code for the bot named; a throw is its own (degraded); holds that throws counts none; refused once it is off", async () => {
+    let fail = false;
+    const seen: string[] = [];
+    const { host } = setup({ bundled: [
+      bundled("memo", { activate: () => ({ botData: {
+        archive: (bot: { house: string; name: string; title: string }) => { seen.push(`archive ${bot.house}/${bot.name}/${bot.title}`); return { file: "memo.md", text: `notes of ${bot.name}` }; },
+        purge: (bot: { name: string }) => { seen.push(`purge ${bot.name}`); if (fail) throw new Error("purge failed at /Users/someone/x"); },
+        holds: () => { if (fail) throw new Error("holds failed"); return ["sibling", "gone"]; },
+      } }) }, { grants: ["storage"], provides: { botData: true } }),
+      bundled("nodata", { activate: () => ({ botData: { purge: () => undefined, holds: () => [] } }) }, { grants: ["storage"] }),
+    ] });
+    await start(host, on("memo", "nodata"));
+    expect(view(host, "nodata")).toMatchObject({ state: "failed", reason: "it contributes bots' data without provides.botData" });
+    const [hook] = host.botDataHooks();
+    expect(hook!.id).toBe("plugin:memo");
+    expect(await hook!.archive!("work", "sibling")).toEqual({ file: "memo.md", text: "notes of sibling" });
+    expect(await hook!.archive!("work", "gone")).toEqual({ file: "memo.md", text: "notes of gone" }); // a deleted bot: its name for a title
+    expect(hook!.holds("work")).toEqual(["sibling", "gone"]);
+    await hook!.purge("work", "gone");
+    expect(seen).toEqual(["archive work/sibling/Sibling", "archive work/gone/gone", "purge gone"]);
+    fail = true;
+    const failure = await Promise.resolve(hook!.purge("work", "gone")).then(() => undefined, (error: Error) => error);
+    expect(failure).toBeInstanceOf(PluginFailure);
+    expect(failure!.message).toMatch(/^plugin Memo: its bots' data \(purge\) failed \(ref [0-9a-f]{8}\)$/);
+    expect(view(host, "memo").state).toBe("degraded");
+    expect(hook!.holds("work")).toEqual([]);
+    await host.reconcile({});
+    expect(host.botDataHooks()).toEqual([]);
+    await expect(Promise.resolve(hook!.purge("work", "gone"))).rejects.toThrow("plugin Memo is turned off");
   });
 
   test("a plugin's tool named as one of Household's own is refused; a captured tool is unavailable once it is off", async () => {

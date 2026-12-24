@@ -59,7 +59,7 @@ test("each pet is placed with the system prompt of its role", () => {
   const asked: string[] = [];
   const [withPet, withWorker, withScout] = placePets(agents, household, undefined, (house) => { asked.push(house.name); return [{ title: "Notes", for: "bot-and-helpers", text: "- Notes." }]; }).placed;
   expect(asked).toEqual(["work", "work", "work"]);
-  expect(withPet!.instructions).toBe(placedPet!.instructions.replace("\n\nScouts\n", "\n\nNotes\n- Notes.\n\nScouts\n"));
+  expect(withPet!.instructions).toBe(placedPet!.instructions!.replace("\n\nScouts\n", "\n\nNotes\n- Notes.\n\nScouts\n"));
   expect(withWorker!.instructions).toContain("\n\nNotes\n- Notes.\n\n");
   expect(withScout!.instructions).toBe(placedScout!.instructions);
 });

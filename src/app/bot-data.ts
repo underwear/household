@@ -1,15 +1,56 @@
-import { memoryMarkdown, type MemoryEntry } from "../core/memory";
+import { memoryMarkdown } from "../core/memory";
 import { HouseholdError } from "../core/errors";
-import type { HomeArchive } from "../infra/home-archive";
+import { ARCHIVED_FILE, type HomeArchive } from "../infra/home-archive";
+import type { MemoryStore } from "../infra/memory-store";
 import type { DeletionIntent, Deletions } from "./deletions";
 import { homeVolume } from "./homes";
 
-/** What removing a deleted bot's data needs: the intents (each step recorded), its homes on the host, its memory, and the rest. */
+/**
+ * One keeper of bots' data besides the records: core memory (`memoryBotData`), and each plugin on with `botData`
+ * (through the plugin host, as its code). A bot's deletion asks each, in order: what of the bot it archives (one file of
+ * the archive, which core writes: no keeper sees a path), then, with the rest of the bot forgotten, to clear it. A
+ * workspace's leftovers count the names each still holds.
+ */
+export interface BotDataHook {
+  /** Whose it is: `memory`, or `plugin:<id>`. */
+  id: string;
+  /** What is kept of the bot's data when its files are archived: a file of the archive, by name (`ARCHIVED_FILE`), and its text. */
+  archive?(house: string, pet: string): { file: string; text: string } | undefined | Promise<{ file: string; text: string } | undefined>;
+  /** Clears the bot's data; idempotent (a deletion cut off runs it again). */
+  purge(house: string, pet: string): void | Promise<void>;
+  /** The names of the workspace it holds data of. */
+  holds(house: string): string[];
+}
+
+/** Core memory as a bots' data hook: archived as `memory.md` (made even when empty, as always), cleared whole. */
+export function memoryBotData(store: Pick<MemoryStore, "entries" | "purge" | "pets"> | undefined, now: () => number): BotDataHook {
+  return {
+    id: "memory",
+    archive: (house, pet) => ({ file: "memory.md", text: memoryMarkdown(house, pet, store?.entries(house, pet) ?? [], new Date(now())) }),
+    purge: (house, pet) => store?.purge(house, pet),
+    holds: (house) => store?.pets(house) ?? [],
+  };
+}
+
+/**
+ * Clears what each keeper holds of the bot, in order, every one asked even when one fails (the first failure thrown: the
+ * deletion is tried again, and each purge is idempotent). A deletion runs it right after the records' `forgetBot`, as
+ * part of forgetting the records: a step cut off before them leaves the bot's data with them, as it always did.
+ */
+export async function purgeBotDataOf(hooks: readonly BotDataHook[], house: string, pet: string): Promise<void> {
+  let failed: { error: unknown } | undefined;
+  for (const hook of hooks) {
+    try { await hook.purge(house, pet); } catch (error) { failed ??= { error }; }
+  }
+  if (failed) throw failed.error;
+}
+
+/** What removing a deleted bot's data needs: the intents (each step recorded), its homes on the host, its data's keepers, and the rest. */
 export interface BotDataDeps {
   deletions: Pick<Deletions, "all" | "archiveAt" | "homeMoved" | "markAside" | "markMoved">;
-  homes: Pick<HomeArchive, "freeArchive" | "writeMemory" | "keep" | "setAside" | "where" | "exists" | "home">;
-  /** The bot's memory entries now (none without a memory store). */
-  memory: (house: string, pet: string) => readonly MemoryEntry[];
+  homes: Pick<HomeArchive, "freeArchive" | "writeArchived" | "keep" | "setAside" | "where" | "exists" | "home">;
+  /** The keepers of bots' data there are now (core memory, the plugins' on): what is archived of the bot (step 3). */
+  hooks: () => readonly BotDataHook[];
   /** The sideworkers whose private homes are the bot's incarnation's (recorded so): they go with its own. */
   workers: (house: string, pet: string, incarnation: string | undefined) => readonly string[];
   /** Whether the bot's own home is its incarnation's (recorded so, or unowned with it the name's latest): never another's. */
@@ -44,13 +85,14 @@ export type FilesOutcome = { files: "archived"; archive: string } | { files: "de
  * Removes what a deleted bot leaves besides its VM and disk, once both are dealt with (its intent `purging`): steps 3 to
  * 5 of a deletion, holding the bot's home lock, each idempotent, each change recorded before the next, so a crash
  * anywhere resumes:
- * 3. keeping its files: its memory exported into the archive (`memory.md`; the archive's name recorded before anything
- *    is made there), while the memory is still there;
+ * 3. keeping its files: what each keeper of its data archives of it written into the archive (its memory as `memory.md`;
+ *    the archive's name recorded before anything is made there), while that data is still there;
  * 4. its home, and its sideworkers' private homes, moved into the archive, or set aside to delete, one rename each
  *    (recorded as `homeMoved` once all went); set aside, they are deleted by the daemon's sweep, in the background
  *    (one that cannot be is a leftover: it never holds the name);
- * 5. everything else of its name forgotten (`forget`); a home made under its name meanwhile (by anything but the
- *    admin, which the lock holds back) set aside too.
+ * 5. everything else of its name forgotten (`forget`: the records, with each keeper's data of it, `purgeBotDataOf`, then
+ *    the live services); a home made under its name meanwhile (by anything but the admin, which the lock holds back) set
+ *    aside too.
  * Its intent is done (step 6) by the caller, once this resolves. Before `homeMoved`, steps 3 and 4 run again whole: the
  * memory is still there (nothing is placed under the name while its intent is in force), and a home already moved is
  * not looked for again. After it, only 5 runs again: a memory gone is never exported over the one saved.
@@ -90,8 +132,17 @@ export async function purgeBotData(deps: BotDataDeps, id: string): Promise<Files
         intent = current();
       }
       check();
-      await deps.homes.writeMemory(intent.archive!, memoryMarkdown(house, pet, deps.memory(house, pet), new Date(deps.now())));
-      check();
+      const written = new Set<string>();
+      for (const hook of deps.hooks()) {
+        const kept = await hook.archive?.(house, pet);
+        if (kept === undefined) continue;
+        if (!kept || typeof kept.file !== "string" || typeof kept.text !== "string" || !ARCHIVED_FILE.test(kept.file) || written.has(kept.file)) {
+          throw new HouseholdError(`${hook.id}: what it archives of ${house}/${pet} is not one file of its own (a plain name ending .md, .txt or .json, and text): the deletion is tried again at the next reload`);
+        }
+        written.add(kept.file);
+        await deps.homes.writeArchived(intent.archive!, kept.file, kept.text);
+        check();
+      }
       if (own) await deps.homes.keep(volume, intent.archive!);
       for (const worker of workers) { check(); await deps.homes.keep(homeVolume(house, worker), intent.archive!, `sideworkers/${worker}`); }
       deps.deletions.homeMoved(id);
