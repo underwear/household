@@ -26,8 +26,11 @@ const FILE_MAX = 64 * 1024 * 1024;
 const PAIRING_MS = 300_000;
 /** How long an approved change waits for WhatsApp to take it: a text or reaction, a file (its upload first). */
 const SEND_MS = 120_000, FILE_SEND_MS = 600_000;
-/** What a change carried out says of itself: sent by Household's linked device, its delivery not confirmed by WhatsApp. */
-export const SENT_FROM_DEVICE = "Sent from this device, its delivery not confirmed by WhatsApp.";
+/**
+ * What a change carried out says of itself: sent by Household's linked device, its delivery not confirmed by WhatsApp.
+ * Its card says it after «Sent ✓ 08:41; », so it never says «Sent» again.
+ */
+export const SENT_FROM_DEVICE = "WhatsApp has not confirmed its delivery (it went out from Household's linked device).";
 interface Connection {
   id: string; house: string; name?: string; phone: string; jid: string; account?: string;
   /** The pairing whose keys this connection runs on. */
@@ -301,11 +304,15 @@ export class WhatsAppConnectors {
     this.house(house);
     const items = this.read(), c = items.find(c => c.house === house && c.id === id);
     if (!c) throw new HouseholdError("Connection not found");
+    // What waits for approval on it is cancelled first, saying why (its card, its record, its bot).
+    this.writes?.connectionRemoved("whatsapp", house, id, "WhatsApp");
     this.abort(id);
     this.write(items.filter(i => i !== c));
     await this.forget(c);
   }
 
+  /** Whether its connection `id` of workspace `house` is kept now (the start's check of what waited: `connectionGone`). */
+  connected(house: string, id: string) { return this.read().some(c => c.house === house && c.id === id); }
   available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
   private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }

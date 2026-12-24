@@ -13,6 +13,7 @@ It does not hold:
 - **[Shared folders](../volumes/).** Back up your own files the way you back up the rest of your computer.
 - **Logs.**
 - **[Local plugins'](../plugins/) code.** What they keep in Household's database and their settings are in it; after a restore, a local plugin that was on shows "code missing" until you add it again with `house plugin add <folder>`.
+- **Changes waiting for approval.** A change or an email that waits for your decision is never carried: in the backup it is cancelled, without what it would send. Chat history is carried as it is, though, and an approval card posted in a chat is part of it: what a card showed (an email's recipients and text, a message to send) is in the backup with the rest of the chat.
 
 ⚠️ **A backup contains your keys and tokens in plain form**, on purpose: the admin never shows them, and a restore needs them. Anyone who gets the file gets your keys. Household writes it readable by you only; keep it like a password file, or encrypt it before it leaves this computer.
 

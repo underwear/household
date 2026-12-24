@@ -1421,15 +1421,20 @@ test("an import keeps its lock fresh while it works, and stops at its next step 
   const dest = blank();
   const lockFile = join(dest.paths.stateDir, "backup.lock");
   const beats: number[] = [];
+  const restores: (string | undefined)[] = [];
   const load = dest.runtime.loadVolume.bind(dest.runtime);
-  dest.runtime.loadVolume = async (volume, tar) => {
+  dest.runtime.loadVolume = async (volume, tar, restore) => {
     beats.push(JSON.parse(readFileSync(lockFile, "utf8")).heartbeat);
+    // Each home's restore is told which restore it is part of (its record's suffix): its stage is named for it.
+    restores.push(restore === JSON.parse(readFileSync(lockFile, "utf8")).phase?.suffix ? "this restore" : restore);
     await Bun.sleep(150);
     beats.push(JSON.parse(readFileSync(lockFile, "utf8")).heartbeat);
     return load(volume, tar);
   };
   await importHousehold({ ...dest.deps, heartbeatMs: 20 }, file);
   expect(beats[1]!).toBeGreaterThan(beats[0]!);
+  expect(restores.length).toBeGreaterThan(0);
+  expect(new Set(restores)).toEqual(new Set(["this restore"]));
   // Taken over while it checks (it slept past the limit): it stops before it changes anything.
   const other = blank();
   const look = other.runtime.container.bind(other.runtime);

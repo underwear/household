@@ -407,6 +407,18 @@ test("a waiting Google change survives a restart, decidable once checked; with G
   } finally { await daemon.stop(); }
 }, 30_000);
 
+/**
+ * The connection `id` of `kind` a change seeded below was asked on, kept as its connector keeps it (fakes: nothing is
+ * called): the start keeps a waiting change only while its connection is there.
+ */
+function seedConnection(store: { set(key: string, value: string): void }, kind: "mail" | "slack" | "whatsapp", id: string) {
+  const common = { id, house: FIXTURE.house, pets: [FIXTURE.bot], connectedAt: "2026-01-01T00:00:00.000Z" };
+  const connection = kind === "mail" ? { ...common, revision: "fixture-revision", title: "Mail", email: "owner@example.com", imap: { host: "127.0.0.1", port: 993, security: "tls", username: "owner", password: "fake-password" }, sendPolicy: "disabled" }
+    : kind === "slack" ? { ...common, token: "fake-token", teamId: "T123", team: "Personal", userId: "U123", user: "igor", scopes: [], allowWrite: false, needsReconnect: false }
+    : { ...common, phone: "34600111222", jid: "34600111222@s.whatsapp.net", auth: "fixture-auth", writePolicy: "disabled", needsReconnect: true };
+  store.set(`house.connectors.${kind}.v1`, JSON.stringify([connection]));
+}
+
 // Step 2 for Email: an email waiting for approval is declared by its kind, so a restart keeps it; a build whose Email no
 // longer sends it as it was asked (its operation's version not declared) cancels it, saying so, and the daemon runs.
 test("a waiting email survives a restart, decidable once checked; a start that no longer declares its operation cancels it and the daemon runs", async () => {
@@ -419,6 +431,7 @@ test("a waiting email survives a restart, decidable once checked; a start that n
   const content = { to: ["ann@example.org"], cc: [], bcc: [], subject: "Lunch", text: "Noon?", from: "owner@example.com", displayName: "", messageId: `<${id}@household.local>`, date: new Date(now).toUTCString() };
   f.read((store) => {
     const incarnation = store.incarnations.current(FIXTURE.house, FIXTURE.bot)!.id;
+    seedConnection(store, "mail", "mail-1");
     const basis = basisOf({ provider: "connector:mail", operation: "messages.send", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "mail-1", accountId: "mail-identity:rev-1", account: "owner@example.com", preview: mailSendPreview(content, []), content, blobs: [] });
     store.approvals.insert({
       id, provider: "connector:mail", operation: "messages.send", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "mail-1",
@@ -483,6 +496,7 @@ test("a waiting Slack upload survives a restart with its file, decidable once ch
   const content = { path: "report.pdf", channel_id: "C123" };
   f.read((store) => {
     const incarnation = store.incarnations.current(FIXTURE.house, FIXTURE.bot)!.id;
+    seedConnection(store, "slack", "slack-1");
     const basis = basisOf({ provider: "connector:slack", operation: "files.upload", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "slack-1", accountId: "T123:U123", account: "Personal · igor", preview: upload.preview(content, [file])!, content, blobs: [file] });
     store.approvals.insert({
       id, provider: "connector:slack", operation: "files.upload", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "slack-1",
@@ -525,6 +539,7 @@ test("a waiting WhatsApp message survives a restart, decidable once checked; a s
   const content = { to: "+34 611 222 333", text: "Noon?", name: "Ann", address: "+34611222333" };
   f.read((store) => {
     const incarnation = store.incarnations.current(FIXTURE.house, FIXTURE.bot)!.id;
+    seedConnection(store, "whatsapp", "whatsapp-1");
     const basis = basisOf({ provider: "connector:whatsapp", operation: "messages.send", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "whatsapp-1", accountId: "34600111222@s.whatsapp.net", account: "Igor", preview: send.preview(content, [])!, content, blobs: [] });
     store.approvals.insert({
       id, provider: "connector:whatsapp", operation: "messages.send", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "whatsapp-1",

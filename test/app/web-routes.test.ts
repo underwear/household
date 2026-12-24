@@ -373,6 +373,11 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     ["POST", "/api/keys", { name: "gpt", provider: "mistral", value: "x" }, 400, "unknown provider 'mistral' (known: anthropic, openai)"],
     ["POST", "/api/keys", { name: "claude", provider: "anthropic", value: "x" }, 400, "key 'claude' already exists"],
     ["POST", "/api/keys", { name: "spaced", provider: "anthropic", value: "a b" }, 400, "printable ASCII without spaces"],
+    // A value only Household writes: a sign-in's reference (any harness's), a bot's placeholder; refused as typed.
+    ["POST", "/api/keys", { name: "typed", provider: "anthropic", value: " claude-signin:org-1 " }, 400, "that value is how Household refers to a Claude sign-in it keeps itself, not a key: sign in through Household instead"],
+    ["POST", "/api/keys", { name: "typed", provider: "openai", value: "codex-chatgpt:acct-1" }, 400, "that value is how Household refers to a ChatGPT subscription it keeps itself, not a key"],
+    ["POST", "/api/keys", { name: "typed", provider: "anthropic", value: `sk-ant-oat01-household-placeholder-${"x".repeat(71)}AA` }, 400, "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself"],
+    ["PATCH", "/api/keys/claude", { value: "claude-signin:org-1" }, 400, "that value is how Household refers to a Claude sign-in it keeps itself"],
     ["PATCH", "/api/keys/nope", { note: "x" }, 404, "unknown key 'nope'"],
     ["DELETE", "/api/keys/claude", undefined, 400, "key 'claude' is in use by work/sibling: give it another key first"], // one check, the store's
     ["POST", "/api/houses/work/pets", { name: "chair", key: "nope" }, 400, "bot work/chair: unknown key 'nope' (one of: claude)"],

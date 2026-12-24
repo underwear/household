@@ -61,7 +61,7 @@ export const codexAppServer: AgentAdapter = {
     if (provider !== "openai") return { problem: "codex-app-server requires an OpenAI key or ChatGPT subscription reference" };
     if (value.startsWith("sk-") && value.length > 10) return { kind: "API key", env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: PLACEHOLDER_API_KEY }, wire: [{ target: OPENAI_API, header: "authorization", prefix: "Bearer " }] };
     const account = parseSubscriptionMarker(value);
-    if (!account) return { problem: "use an OpenAI API key (sk-…) or host-managed ChatGPT subscription reference (codex-chatgpt:<account-id>)" };
+    if (!account) return { problem: "not an OpenAI key: an OpenAI API key (sk-…), or a ChatGPT subscription signed in through Household (`house key codex <name>`, or Sign in on the admin's Keys page)" };
     return { kind: "subscription", accountConnectors: true, env: { HOUSEHOLD_CODEX_ACCOUNT: account, HOUSEHOLD_CODEX_TOKEN: createPlaceholderJwt(account) }, wire: [{ target: CHATGPT, header: "authorization", prefix: "Bearer " }] };
   },
   credentialHeaders: [{ target: CHATGPT, headers: ["authorization", "x-api-key"] }, { target: OPENAI_API, headers: ["authorization", "x-api-key"] }],

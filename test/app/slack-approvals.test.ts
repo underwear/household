@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { ApprovalService, NOT_WHAT_WAS_SHOWN } from "../../src/app/approvals";
-import { ConnectorWrites, oldCardClosing, type ApprovalCardHooks, type ConnectorWriteApproval, type ConnectorWriteView } from "../../src/app/connector-writes";
+import { ConnectorWrites, connectorWriteResult, oldCardClosing, type ApprovalCardHooks, type ConnectorWriteApproval, type ConnectorWriteView } from "../../src/app/connector-writes";
 import { SlackConnectors } from "../../src/app/slack-connectors";
 import { SLACK_READ_SCOPES, SLACK_WRITE_SCOPES } from "../../src/core/slack-connectors";
 import type { House } from "../../src/core/household";
@@ -119,6 +119,57 @@ test("restart: a Slack upload waiting stays waiting, its file a blob; decided wh
   expect(second.sends()).toHaveLength(3);
   second.close();
 }, 15_000);
+
+test("a Slack connection disconnected while a change waits cancels it saying so: on its record, its card and to its bot, in this run and after a restart; nothing sent", async () => {
+  const GONE = "its Slack account was disconnected, so this change was cancelled; nothing was done.";
+  const dir = tempDir();
+  const lines: string[] = [];
+  const settled = (_caller: unknown, write: ConnectorWriteView) => void lines.push(connectorWriteResult(write, new Date()).line);
+  const first = run(dir, { ask: () => new Promise(() => {}), settled });
+  first.claim();
+  const id = await first.connect();
+  const call = first.slack.request(caller, id, "chat.postMessage", { channel: "C123", text: "Hi" }, undefined, "gone-1");
+  const asked = await first.pending();
+  first.slack.disconnect("home", id);
+  expect(String(await within(call))).toContain(GONE);
+  expect(first.store.approvals.get(asked.id)).toMatchObject({ state: "cancelled", detail: GONE });
+  expect(lines).toEqual([`Not sent: ${GONE}`]);
+  // Asked again on a new connection, then Household restarts: the change waits on, on a fresh card.
+  const again = await first.connect();
+  void first.slack.request(caller, again, "chat.postMessage", { channel: "C123", text: "Hi again" }, undefined, "gone-2").catch(() => {});
+  await waitFor(() => first.store.approvals.list().some((record) => record.state === "pending"));
+  const waiting = first.store.approvals.list().find((record) => record.state === "pending")!;
+  first.store.approvals.update(waiting.id, ["pending"], { cards: [{ channel: "slack:x", place: "place-1", ref: "card-1", split: false, format: "html", headline: "Send", run: first.service.run, reposts: 0 }] }, Date.now());
+  first.stop(); first.store.close(); first.blobs.close();
+  lines.length = 0;
+  const second = run(dir, { ask: () => new Promise(() => {}), askAgain: async (_caller, _write, place, _signal, hooks) => { hooks.posted({ channel: "slack:x", place: place.place, ref: "card-2", split: false, format: "html", headline: "Send" }); return new Promise(() => {}); }, settled });
+  expect(second.claim().kept).toEqual([waiting.id]);
+  expect(second.service.adopt(() => undefined)).toEqual([waiting.id]);
+  await second.writes.repost([waiting.id]);
+  second.slack.disconnect("home", again);
+  await waitFor(() => lines.length === 1);
+  expect(second.store.approvals.get(waiting.id)).toMatchObject({ state: "cancelled", detail: GONE });
+  expect(lines).toEqual([`Not sent: ${GONE}`]);
+  expect([first.sends().filter((each) => each.method !== "auth.revoke"), second.sends().filter((each) => each.method !== "auth.revoke")]).toEqual([[], []]);
+  second.close();
+});
+
+test("connecting the same Slack account again cancels what waits on the connection it replaces, saying so; nothing is sent", async () => {
+  const AGAIN = "its Slack account was connected again, so this change was cancelled; nothing was done. Ask again.";
+  const lines: string[] = [];
+  const s = run(tempDir(), { ask: () => new Promise(() => {}), settled: (_caller, write) => void lines.push(connectorWriteResult(write, new Date()).line) });
+  s.claim();
+  const id = await s.connect();
+  const call = s.slack.request(caller, id, "chat.postMessage", { channel: "C123", text: "Hi" }, undefined, "again-1");
+  const asked = await s.pending();
+  const again = await s.connect();
+  expect(again).not.toBe(id);
+  expect(String(await within(call))).toContain(AGAIN);
+  expect(s.store.approvals.get(asked.id)).toMatchObject({ state: "cancelled", detail: AGAIN });
+  expect(lines).toEqual([`Not sent: ${AGAIN}`]);
+  expect(s.sends()).toEqual([]);
+  s.close();
+});
 
 test("restart: a Slack message being posted when Household stopped may have gone (unknown) and is never posted again", async () => {
   const dir = tempDir();

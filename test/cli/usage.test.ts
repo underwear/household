@@ -143,6 +143,12 @@ test("a failure running a command stays as it was: its message on stderr, exit 1
   expect(run).toEqual({ code: 1, out: "", err: "daemon not running; start it with `house start`\n" });
 });
 
+test("house key add refuses a value only Household writes (a sign-in's reference), before anything is saved", async () => {
+  const run = await house("key", "add", "typed", "--provider", "anthropic", "--value", "claude-signin:org-1");
+  expect(run.code).toBe(1);
+  expect(run.err).toStartWith("that value is how Household refers to a Claude sign-in it keeps itself, not a key: sign in through Household instead");
+});
+
 test("what follows a command's verb is not said back: it may be a value meant for an option", async () => {
   const value = "sk-ant-oat01-meant-for-value-0123456789";
   const run = await house("key", "add", "claude", value);

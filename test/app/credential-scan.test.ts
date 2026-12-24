@@ -323,6 +323,7 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("PATCH", `${P}/environment`, { setup: "printf ready" }, 200);
   await scan("GET", `${P}/environment`, undefined, 200);
   await scan("POST", `${P}/environment/run`, {}, 200);
+  await scan("GET", `${P}/harness`, undefined, 200);
   await scan("POST", `${P}/environment/restart`, {}, 200);
   await scan("POST", `${P}/disable`, { mode: "now" }, 200);
   // Skills: the workspace's and a bot's own.

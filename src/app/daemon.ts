@@ -6,7 +6,7 @@ import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-sto
 import { holdInstanceLock } from "../infra/instance-lock";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
-import { buildConnectors, ConnectorNotWorking, connectorKinds, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
+import { buildConnectors, ConnectorNotWorking, connectionGone, connectorKinds, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
 import { ProviderHealth, toolsKey, type ProviderTrouble } from "./provider-health";
 import { petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
@@ -2331,8 +2331,8 @@ export async function startDaemon(deps: DaemonDeps) {
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses, frozen));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       // What waited from the run before is checked once, now that the bots are placed: one whose bot is gone, replaced,
-      // not running or revoked is cancelled; the rest wait again, decidable from now on. (What the bots were answering
-      // as Household stopped is told after the reconcile: `delivery.tellInterrupted` below.)
+      // not running or revoked, or whose connection is gone, is cancelled; the rest wait again, decidable from now on.
+      // (What the bots were answering as Household stopped is told after the reconcile: `delivery.tellInterrupted` below.)
       let reposting: Promise<void> = Promise.resolve();
       if (!approvalsAdopted) {
         approvalsAdopted = true;
@@ -2341,6 +2341,7 @@ export async function startDaemon(deps: DaemonDeps) {
           placed: (house, agent) => placed.some((each) => each.house === house && each.pet === agent && each.enabled !== false),
           active: (house, agent) => active.name(house, agent),
           revoked: (caller) => revocations.revoked(caller),
+          connection: (record) => connectionGone(connectors, record),
         }));
         // Each gets a fresh card where its last one was, when it still can (its old card then points to it): a
         // connector's change through the writes, a connector's own (an email) through it.
@@ -2434,6 +2435,8 @@ export async function startDaemon(deps: DaemonDeps) {
   /** Why the web UI is off. */
   let webOff: string | undefined;
   const webStatus = (): WebStatus | undefined => (web ? { url: `http://127.0.0.1:${web.port}` } : webOff === undefined ? undefined : { off: webOff });
+  /** Its harness known gone: its VM's main job is over (it stopped, and the watch gave up on it or has yet to look). */
+  const harnessExited = async (house: string, pet: string) => await pets.agentState(house, pet).catch(() => undefined) === "exited";
   const environment = petEnvironment(config, pets, enqueue, (house, pet) => placed.some((item) => item.house === house && item.pet === pet && item.enabled !== false), async (house, pet, setup, onStart) => {
     const current = placed.find((item) => item.house === house && item.pet === pet)!;
     const wanted = { ...current, environment: { setup, onStart } };
@@ -2453,7 +2456,7 @@ export async function startDaemon(deps: DaemonDeps) {
     forgetRelaunch(house, pet);
     // Its harness known gone (its VM's main job is over: it stopped, and the watch gave up on it or has yet to look):
     // nothing would read the notice, so the restart or stop goes on at once, as with Restart now.
-    if (await pets.agentState(house, pet).catch(() => undefined) === "exited") {
+    if (await harnessExited(house, pet)) {
       events.info(`bot ${house}/${pet}: its harness is not running, so it is ${action === "disable" ? "stopped" : "restarted"} without waiting for it to save its work`);
       return () => {};
     }
@@ -2572,7 +2575,7 @@ export async function startDaemon(deps: DaemonDeps) {
         networkRequests,
         modelCatalog,
         // Its owner's restart (the admin's, `house bot restart`): its bot's harness budget is whole again.
-        environment: { ...environment, restartEnvironment: (house, pet, mode, notice) => {
+        environment: { ...environment, harnessRunning: async (house, pet) => !(await harnessExited(house, pet)), restartEnvironment: (house, pet, mode, notice) => {
           harnessWatch?.forget(house, pet);
           return environment.restartEnvironment(house, pet, mode, notice);
         } },
