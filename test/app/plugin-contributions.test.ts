@@ -59,7 +59,10 @@ function notesPlugin(calls: string[]): BundledPlugin {
             purge: (bot: BotRef) => { calls.push(`purge ${key(bot)}`); notes.delete(key(bot)); },
             holds: (house: string) => [...notes.keys()].filter((each) => each.startsWith(`${house}/`)).map((each) => each.slice(house.length + 1)),
           },
-          routes: [{ method: "GET" as const, path: "/api/houses/:house/pets/:pet/plugins/notes/notes", handle: async (_request: Request, params: Record<string, string>) => Response.json({ notes: notes.get(`${params.house}/${params.pet}`) ?? [], plugin: ctx.plugin.id }) }],
+          routes: [
+            { method: "GET" as const, path: "/api/houses/:house/pets/:pet/plugins/notes/notes", handle: async (_request: Request, params: Record<string, string>) => Response.json({ notes: notes.get(`${params.house}/${params.pet}`) ?? [], plugin: ctx.plugin.id }) },
+            { method: "GET" as const, path: "/api/houses/:house/pets/:pet/plugins/notes/notes.txt", handle: async (_request: Request, params: Record<string, string>) => new Response((notes.get(`${params.house}/${params.pet}`) ?? []).join("\n"), { headers: { "content-type": "text/markdown;charset=utf-8" } }) },
+          ],
         };
       },
     }),
@@ -151,6 +154,8 @@ test("a plugin's switch, tool, context, prompt section, route and bots' data: ea
     const route = `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}/plugins/notes/notes`;
     expect((await f.api("GET", route))!).toEqual({ status: 200, body: { notes: ["the meter is in the hall"], plugin: "notes" } });
     expect((await f.api("GET", `/api/houses/${FIXTURE.house}/pets/ghost/plugins/notes/notes`))!.status).toBe(404);
+    // A route that answers no JSON reaches the CLI as its text, said by its content type.
+    expect(await f.api("GET", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}/plugins/notes/notes.txt`)).toEqual({ status: 200, body: "the meter is in the hall", contentType: "text/markdown;charset=utf-8" });
     const boom = (await f.api("GET", "/api/plugins/broken/boom"))!;
     expect([boom.status, (boom.body as { error: string }).error]).toEqual([500, expect.stringMatching(/^plugin Broken: its route GET \/api\/plugins\/broken\/boom failed \(ref [0-9a-f]{8}\)$/)]);
     const web = ((await callControl<StatusReport>(f.paths.socket, "/status"))!.web as { url: string }).url;

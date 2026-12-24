@@ -294,7 +294,16 @@ export interface ApiCall {
 }
 export interface ApiAnswer {
   status: number;
+  /** The answer's JSON, parsed; for an answer that is no JSON (a plugin's route may give any), its text as it is. */
   body: unknown;
+  /** Its content type, given for an answer that is no JSON: `body` is then its text. */
+  contentType?: string;
+}
+
+/** An API answer as the control socket passes it on: its JSON parsed, any other text as it is, said by its content type. */
+export function apiAnswerOf(status: number, text: string, contentType: string | null): ApiAnswer {
+  if (!text) return { status, body: null };
+  try { return { status, body: JSON.parse(text) }; } catch { return { status, body: text, contentType: contentType ?? "text/plain" }; }
 }
 
 export interface SendRequest {
@@ -2703,7 +2712,7 @@ export async function startDaemon(deps: DaemonDeps) {
         ...(payload === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }),
       }));
       const text = await response.text();
-      return { status: response.status, body: text ? JSON.parse(text) : null };
+      return apiAnswerOf(response.status, text, response.headers.get("content-type"));
     },
     /** A one-time sign-in link for the web UI (`house dashboard`). */
     "/dashboard": async (): Promise<DashboardLink> => {
