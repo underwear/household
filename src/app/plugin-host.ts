@@ -1694,8 +1694,13 @@ export class PluginHost {
     entry.settings = next;
     const activation = entry.activation;
     if (!activation?.gen.alive) return;
+    // Each listener under its generation; one that throws (or whose promise fails) makes only this plugin not work
+    // fully, and the others are still told. A listener's promise is not waited for: the reload goes on.
     for (const listener of activation.listeners) {
-      try { this.call(entry.id, activation.gen, "its settings' listener", () => listener({ ...next })); } catch (error) { this.degrade(entry, reasonOf(error)); }
+      try {
+        const result: unknown = this.call(entry.id, activation.gen, "its settings' listener", () => listener({ ...next }));
+        if (result && typeof (result as { then?: unknown }).then === "function") (result as Promise<unknown>).then(undefined, (error: unknown) => this.degrade(entry, reasonOf(error)));
+      } catch (error) { this.degrade(entry, reasonOf(error)); }
     }
   }
 

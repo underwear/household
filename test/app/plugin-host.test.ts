@@ -333,6 +333,39 @@ describe("activate, ctx and generations (M7)", () => {
     expect(heard).toEqual([{ level: 2 }]);
   });
 
+  test("a settings listener is told once per change, defaults filled in; a reload that changes nothing tells it nothing", async () => {
+    const heard: unknown[] = [];
+    const levels = { settings: { type: "object", properties: { level: { type: "integer", default: 1 }, tone: { type: "string", enum: ["calm", "loud"], default: "calm" } } } };
+    const { host } = setup({ bundled: [bundled("tuned", { activate: (ctx: PluginContext) => { heard.push(ctx.settings.get()); ctx.settings.onChange((settings) => heard.push(settings)); } }, levels)] });
+    await start(host, { tuned: { enabled: true } });
+    expect(heard).toEqual([{ level: 1, tone: "calm" }]);
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 2, tone: "calm" } } });
+    expect(heard).toEqual([{ level: 1, tone: "calm" }, { level: 2, tone: "calm" }]);
+    // Settings household.yaml has wrong: not told, it keeps the ones it has.
+    await host.reconcile({ tuned: { enabled: true, settings: { level: "x" } } });
+    expect(heard).toHaveLength(2);
+  });
+
+  test("a settings listener that throws, or whose promise fails, makes only its plugin not work fully", async () => {
+    const heard: string[] = [];
+    const levels = { settings: { type: "object", properties: { level: { type: "integer", default: 1 } } } };
+    const { host, lines } = setup({ bundled: [
+      bundled("broken", { activate: (ctx: PluginContext) => { ctx.settings.onChange(() => { throw new Error("listener s3cret bug"); }); ctx.settings.onChange(() => { heard.push("broken's second"); }); } }, levels),
+      bundled("later", { activate: (ctx: PluginContext) => { ctx.settings.onChange(async () => { await Bun.sleep(1); throw new Error("async bug"); }); } }, levels),
+      bundled("calm", { activate: (ctx: PluginContext) => { ctx.settings.onChange((settings) => { heard.push(`calm ${String(settings.level)}`); }); } }, levels),
+    ] });
+    await start(host, on("broken", "later", "calm"));
+    await host.reconcile({ broken: { enabled: true, settings: { level: 2 } }, later: { enabled: true, settings: { level: 2 } }, calm: { enabled: true, settings: { level: 2 } } });
+    expect(heard).toEqual(["broken's second", "calm 2"]);
+    expect(view(host, "broken")).toMatchObject({ state: "degraded" });
+    expect(view(host, "broken").reason).not.toContain("s3cret");
+    await waitFor(() => view(host, "later").state === "degraded");
+    expect(view(host, "calm").state).toBe("active");
+    expect(lines.join("\n")).not.toContain("s3cret");
+  });
+
   test("disable: calls in flight are waited for, then deactivate; a describe-only plugin takes the short way", async () => {
     const order: string[] = [];
     const { host } = setup({ bundled: [
