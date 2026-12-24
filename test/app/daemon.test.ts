@@ -4644,6 +4644,30 @@ test("restarting or stopping a bot whose harness is known gone (its VM's main jo
   }
 }, 20_000);
 
+test("house bot restart and disable say they ask the harness to save its work only when it runs; one gone is not asked, and they say so", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  const daemon = await startDaemon({ ...deps, harnessClock: fakeClock() });
+  try {
+    const harness = async () => (await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "GET", path: "/api/houses/work/pets/sibling/harness" }))!.body;
+    expect(await harness()).toEqual({ running: true });
+    // Restart now asks nothing of it, and says nothing of saving.
+    const now = await said(() => runMore(paths, "pet", ["restart", "work", "sibling"], { now: true }));
+    expect(now).toEqual({ out: ["bot 'sibling' of workspace 'work' restarted"], err: [] });
+    // Its harness's process is over; its VM runs on.
+    runtime.containers.get("household.work.sibling")!.state = "exited";
+    expect(await harness()).toEqual({ running: false });
+    const restarted = await said(() => runMore(paths, "pet", ["restart", "work", "sibling"], {}));
+    expect(restarted).toEqual({ out: ["its harness is not running, so it is restarted without waiting for it to save its work", "bot 'sibling' of workspace 'work' restarted"], err: [] });
+    runtime.containers.get("household.work.sibling")!.state = "exited";
+    const stopped = await said(() => runMore(paths, "pet", ["disable", "work", "sibling"], {}));
+    expect(stopped).toEqual({ out: ["its harness is not running, so it is stopped without waiting for it to save its work", "bot 'sibling' of workspace 'work' disabled: its VM is stopped, its files and memory stay"], err: [] });
+    for (const out of [restarted.out, stopped.out]) expect(out.join("\n")).not.toContain("asking the harness");
+  } finally { await daemon.stop(); }
+}, 20_000);
+
 test("a disabled bot whose harness is gone is never started by the watch", async () => {
   const { config, runtime, deps, lines } = setup();
   runtime.output = () => READY;

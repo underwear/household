@@ -35,16 +35,18 @@ async function daemon(answers: Record<string, { status?: number; body: unknown }
   return { paths, calls, said, dir };
 }
 
-test("pet restart, disable and enable go to the web API's routes: the agent saves its work first unless --now", async () => {
-  const { paths, calls } = await daemon();
+test("pet restart, disable and enable go to the web API's routes: the agent saves its work first unless --now, said only while its harness runs", async () => {
+  const { paths, calls, said } = await daemon({ "GET /api/houses/work/pets/sibling/harness": { body: { running: true } } });
   expect(await runMore(paths, "bot", ["restart", "work", "sibling"], { now: true })).toBe(true);
   expect(await runMore(paths, "pet", ["disable", "work", "sibling"], {})).toBe(true);
   expect(await runMore(paths, "pet", ["enable", "work", "sibling"], {})).toBe(true);
   expect(calls).toEqual([
     { method: "POST", path: "/api/houses/work/pets/sibling/environment/restart", body: { mode: "now" } },
+    { method: "GET", path: "/api/houses/work/pets/sibling/harness" },
     { method: "POST", path: "/api/houses/work/pets/sibling/disable", body: { mode: "notify" } },
     { method: "PATCH", path: "/api/houses/work/pets/sibling", body: { enabled: true } },
   ]);
+  expect(said.filter((line) => line.includes("save its work"))).toEqual(["asking the harness to save its work (up to three minutes)…"]);
 });
 
 test("environment scripts and instructions from a file; an empty script removes it", async () => {

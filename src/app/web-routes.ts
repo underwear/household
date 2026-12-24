@@ -1323,6 +1323,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       await deps.environment.disableEnvironment(house!, pet!, mode);
       return json({ ok: true });
     }],
+    // Whether a restart or a stop with notice would ask its harness to save its work first (one gone is not asked).
+    ["GET", at("/pets/([^/]+)/harness"), async ({ params: [house, pet] }) => json({ running: (await deps.environment?.harnessRunning?.(house!, pet!)) ?? true })],
     ["POST", at("/pets/([^/]+)/environment/restart"), async ({ request, params: [house, pet] }) => {
       const { mode } = await bodyOf(request, z.strictObject({ mode: z.enum(["now", "notify"]).optional() }));
       if (!deps.environment) return failure(503, "environment setup is unavailable");

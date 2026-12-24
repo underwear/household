@@ -2344,6 +2344,8 @@ export async function startDaemon(deps: DaemonDeps) {
   /** Why the web UI is off. */
   let webOff: string | undefined;
   const webStatus = (): WebStatus | undefined => (web ? { url: `http://127.0.0.1:${web.port}` } : webOff === undefined ? undefined : { off: webOff });
+  /** Its harness known gone: its VM's main job is over (it stopped, and the watch gave up on it or has yet to look). */
+  const harnessExited = async (house: string, pet: string) => await pets.agentState(house, pet).catch(() => undefined) === "exited";
   const environment = petEnvironment(config, pets, enqueue, (house, pet) => placed.some((item) => item.house === house && item.pet === pet && item.enabled !== false), async (house, pet, setup, onStart) => {
     const current = placed.find((item) => item.house === house && item.pet === pet)!;
     const wanted = { ...current, environment: { setup, onStart } };
@@ -2363,7 +2365,7 @@ export async function startDaemon(deps: DaemonDeps) {
     forgetRelaunch(house, pet);
     // Its harness known gone (its VM's main job is over: it stopped, and the watch gave up on it or has yet to look):
     // nothing would read the notice, so the restart or stop goes on at once, as with Restart now.
-    if (await pets.agentState(house, pet).catch(() => undefined) === "exited") {
+    if (await harnessExited(house, pet)) {
       events.info(`bot ${house}/${pet}: its harness is not running, so it is ${action === "disable" ? "stopped" : "restarted"} without waiting for it to save its work`);
       return () => {};
     }
@@ -2480,7 +2482,7 @@ export async function startDaemon(deps: DaemonDeps) {
         networkRequests,
         modelCatalog,
         // Its owner's restart (the admin's, `house bot restart`): its bot's harness budget is whole again.
-        environment: { ...environment, restartEnvironment: (house, pet, mode, notice) => {
+        environment: { ...environment, harnessRunning: async (house, pet) => !(await harnessExited(house, pet)), restartEnvironment: (house, pet, mode, notice) => {
           harnessWatch?.forget(house, pet);
           return environment.restartEnvironment(house, pet, mode, notice);
         } },
