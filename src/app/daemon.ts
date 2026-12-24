@@ -1500,7 +1500,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const latest = { ...written, houses: written.houses.map(house => pausedReason(house, written) === undefined ? house : { ...house, secrets: applied(house) }) };
     const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
     // Each agent placed keeps what it runs on; only its secrets follow the config (none for one that left it).
-    const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house.name)).placed;
+    const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house)).placed;
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? [] }));
     await applyPlacement(household, wanted);
     appliedHousehold = household;
@@ -2262,7 +2262,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // once (its mailbox kept, its queue with it), its VM stopped below and kept, its session never reset.
       // A workspace held runs none of its agents: each unavailable, needing its workspace.
       // Each agent's prompt with the sections of the plugins on, their switch on in its workspace (as reconciled above).
-      const effective = withHeldWorkspaces(placeEffective(agents, household, channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house.name)), holding);
+      const effective = withHeldWorkspaces(placeEffective(agents, household, channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house)), holding);
       const pausing = pauseFor(effective.unavailable);
       /**
        * The workspaces paused until now (by the last reload, or for the inbox service still: a recovery that has not

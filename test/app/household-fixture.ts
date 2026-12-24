@@ -125,7 +125,7 @@ export async function householdFixture() {
     /** The fixture's Telegram chat, once the daemon has opened it. */
     get channel() { return channels.get(`${FIXTURE.house}/${FIXTURE_CHANNEL}`); },
     /** Starts the daemon; `extra` replaces what the fixture gives it (its connectors' kinds, say). */
-    start: async (extra: Pick<DaemonDeps, "connectorKinds"> = {}) => {
+    start: async (extra: Pick<DaemonDeps, "connectorKinds" | "plugins"> = {}) => {
       gateway = services.network();
       const store = new SqliteStore(database);
       live = store;

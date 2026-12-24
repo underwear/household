@@ -888,7 +888,7 @@ export class PluginHost {
   }
 
   /** Whether the plugin's workspace switch is on in `house` (its default where the workspace does not set it), for any role. */
-  private switchOn(entry: Entry, house: House | undefined): boolean {
+  private switchOn(entry: Entry, house: Pick<House, "features"> | undefined): boolean {
     if (!house) return false;
     const own = entry.manifest?.provides.switch;
     if (!own) return true;
@@ -1143,15 +1143,15 @@ export class PluginHost {
   }
 
   /**
-   * The prompt sections of the plugins on (`Contributions.prompt`), in id order, for the agents of `house`: each plugin's
-   * switch on there. Data its activation gave (copied, checked then): no code of it runs here. Changing them changes the
-   * agents' instructions, and so restarts them between turns, as a feature switched does.
+   * The prompt sections of the plugins on (`Contributions.prompt`), in id order, for the agents of `house` (the workspace
+   * as it is being placed: its switches as that config has them): each plugin's switch on there. Data its activation gave
+   * (copied, checked then): no code of it runs here. Changing them changes the agents' instructions, and so restarts them
+   * between turns, as a feature switched does.
    */
-  promptSections(house: string): ContributedSection[] {
-    const workspace = this.deps.houses().find((each) => each.name === house);
+  promptSections(house: Pick<House, "features">): ContributedSection[] {
     return this.sorted().flatMap((entry) => {
       const prompt = entry.activation?.gen.alive ? entry.activation.contributions.prompt : undefined;
-      return prompt && this.switchOn(entry, workspace) ? [{ title: prompt.title, for: prompt.for, text: prompt.text }] : [];
+      return prompt && this.switchOn(entry, house) ? [{ title: prompt.title, for: prompt.for, text: prompt.text }] : [];
     });
   }
 

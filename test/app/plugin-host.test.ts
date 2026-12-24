@@ -676,14 +676,14 @@ describe("review fixes", () => {
       bundled("ungranted", { activate: () => ({ prompt }) }),
     ] });
     await start(host, on("memo", "blank", "gaps", "ungranted"));
-    expect(host.promptSections("work")).toEqual([prompt]);
-    expect(host.promptSections("home")).toEqual([]);
+    expect(host.promptSections(houses[0]!)).toEqual([prompt]);
+    expect(host.promptSections(houses[1]!)).toEqual([]);
     for (const id of ["blank", "gaps"]) expect(view(host, id)).toMatchObject({ state: "failed", reason: "its prompt needs a title of one short line, and a text of at most 4000 characters with no blank line" });
     expect(view(host, "ungranted")).toMatchObject({ state: "failed", reason: "it contributes prompt without the grant bot-context" });
     prompt.text = "changed after activate";
-    expect(host.promptSections("work")[0]!.text).toBe("- Your memo: memo_add."); // its copy, as it was checked
+    expect(host.promptSections(houses[0]!)[0]!.text).toBe("- Your memo: memo_add."); // its copy, as it was checked
     await host.reconcile({});
-    expect(host.promptSections("work")).toEqual([]);
+    expect(host.promptSections(houses[0]!)).toEqual([]);
   });
 
   test("its bots' data hook: run as its code for the bot named; a throw is its own (degraded); holds that throws counts none; refused once it is off", async () => {

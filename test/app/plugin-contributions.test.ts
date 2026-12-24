@@ -1,0 +1,204 @@
+import { expect, test } from "bun:test";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { StatusReport } from "../../src/app/daemon";
+import type { BundledPlugin } from "../../src/app/plugins";
+import type { FeatureView, HouseView } from "../../src/app/web-views";
+import type { AgentAdapter } from "../../src/core/agent";
+import type { BotRef, PluginContext, PluginTool, ToolCaller } from "../../src/core/plugin";
+import { callControl } from "../../src/infra/control-socket";
+import { waitFor } from "../helpers";
+import { FAKE_HARNESS, FIXTURE, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
+
+/*
+ * A plugin's bot-facing contributions in a running Household (p3-design.md P3.2): a fixture plugin that brings a
+ * workspace switch, a tool switched by it, a context block, a prompt section, a bots' data hook and an owner route.
+ * Each appears while the plugin is on (and its switch on), and goes when it is off; a plugin whose context and route
+ * throw fails alone; its route answers only behind the owner's sign-in.
+ */
+
+const VM = `household.${FIXTURE.house}.${FIXTURE.bot}`;
+const WORKER_VM = `household.${FIXTURE.house}.${FIXTURE.worker}`;
+const PREVIEW = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
+
+const manifest = (id: string, label: string, household: Record<string, unknown>) => ({
+  name: `household-plugin-${id}`, version: "1.0.0", type: "module", engines: { household: ">=0.0.0" },
+  household: { id, label, description: `${label}.`, entry: { daemon: "./daemon.ts" }, defaultEnabled: true, ...household },
+});
+
+/** The fixture plugin: notes per bot, kept in its own memory (a plugin keeps its data its own way). */
+function notesPlugin(calls: string[]): BundledPlugin {
+  const notes = new Map<string, string[]>();
+  const key = (bot: BotRef) => `${bot.house}/${bot.name}`;
+  return {
+    manifest: manifest("notes", "Notes", {
+      grants: ["bot-tools", "bot-context", "storage", "owner-api"],
+      provides: { switch: { label: "Notes", description: "Bots keep short notes.", default: true }, contextTag: "household-notes", botData: true },
+    }),
+    load: async () => ({
+      activate: (ctx: PluginContext) => {
+        const tool: PluginTool = {
+          name: "notes_add", description: "Adds a note.", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+          call: async (caller: ToolCaller, args: Record<string, unknown>) => {
+            calls.push(`add ${caller.house}/${caller.bot} by ${caller.agent} (${caller.role})`);
+            notes.set(`${caller.house}/${caller.bot}`, [...(notes.get(`${caller.house}/${caller.bot}`) ?? []), String(args.text)]);
+            return "noted";
+          },
+        };
+        return {
+          tools: { tools: () => [tool] },
+          context: { read: (bot: BotRef) => ({ revision: (notes.get(key(bot)) ?? []).length, value: { notes: notes.get(key(bot)) ?? [], of: bot.name } }) },
+          prompt: { title: "Notes", for: "bot-and-helpers" as const, text: "- Keep short notes with notes_add; they come back in a household-notes block." },
+          botData: {
+            archive: (bot: BotRef) => { calls.push(`archive ${key(bot)}`); return { file: "notes.json", text: JSON.stringify(notes.get(key(bot)) ?? []) }; },
+            purge: (bot: BotRef) => { calls.push(`purge ${key(bot)}`); notes.delete(key(bot)); },
+            holds: (house: string) => [...notes.keys()].filter((each) => each.startsWith(`${house}/`)).map((each) => each.slice(house.length + 1)),
+          },
+          routes: [{ method: "GET" as const, path: "/api/houses/:house/pets/:pet/plugins/notes/notes", handle: async (_request: Request, params: Record<string, string>) => Response.json({ notes: notes.get(`${params.house}/${params.pet}`) ?? [], plugin: ctx.plugin.id }) }],
+        };
+      },
+    }),
+  };
+}
+
+/** A plugin whose context and route throw: its failures are its own. */
+const brokenPlugin = (): BundledPlugin => ({
+  manifest: manifest("broken", "Broken", { grants: ["bot-context", "owner-api"], provides: { contextTag: "household-broken" } }),
+  load: async () => ({
+    activate: () => ({
+      context: { read: () => { throw new Error("context broke at /Users/someone/plugin.ts"); } },
+      routes: [{ method: "GET" as const, path: "/api/plugins/broken/boom", handle: async () => { throw new Error("route broke"); } }],
+    }),
+  }),
+});
+
+/**
+ * The fixture's harness, its environment carrying its instructions (what Household tells it, as `HOUSEHOLD_INSTRUCTIONS`:
+ * a change of them alone waits for the bot to be idle), idle on READY, its events given as they are.
+ */
+function harness(): AgentAdapter {
+  return {
+    ...fakeHarness(), env: ({ model, instructions }) => ({ MODEL: model, HOUSEHOLD_INSTRUCTIONS: instructions }),
+    isIdle: async (exec) => (await exec(["screen"])).output.includes("READY"), translate: (payload) => (Array.isArray(payload) ? payload : []),
+  };
+}
+
+/** Each turn typed to the bot and its sideworker so far, taken and finished as its hooks would say: they are idle. */
+async function finishTurns(f: HouseholdFixture): Promise<void> {
+  const secret = readFileSync(`${f.paths.gatewaySecretsDir}/household-agent-api`, "utf8");
+  for (const [pet, vm] of [[FIXTURE.bot, VM], [FIXTURE.worker, WORKER_VM]] as const) {
+    const token = f.gateway.policy.tokens.find((entry) => entry.house === FIXTURE.house && entry.pet === pet);
+    if (!token) continue;
+    const headers = { "x-household-secret": secret, "x-household-house": FIXTURE.house, "x-household-pet": pet, "x-household-placement": token.placement ?? "", "x-household-generation": token.sha256, "content-type": "application/json" };
+    for (const exec of sentTo(f, vm)) {
+      const text = exec.slice(`${vm}: fake-send `.length);
+      await fetch(`${f.gateway.policy.agentApi}/events`, { method: "POST", headers, body: JSON.stringify([{ kind: "prompt-accepted", text }, { kind: "turn-finished", text: "" }]) });
+    }
+  }
+}
+
+/** Waits until both agents run with instructions that have (or lack) the plugin's section, their turns finished meanwhile. */
+async function relaunchedWith(f: HouseholdFixture, section: boolean): Promise<void> {
+  const has = (vm: string) => instructions(f, vm).includes("\n\nNotes\n- Keep short notes");
+  const deadline = Date.now() + 10_000;
+  while (has(VM) !== section || has(WORKER_VM) !== section) {
+    if (Date.now() > deadline) throw new Error(`the agents' instructions did not ${section ? "gain" : "lose"} the plugin's section`);
+    await finishTurns(f);
+    await Bun.sleep(100);
+  }
+}
+
+const tools = async (f: HouseholdFixture, pet: string) => ((await f.mcp(pet, { method: "tools/list" })).result.tools as { name: string }[]).map((each) => each.name);
+const instructions = (f: HouseholdFixture, vm: string) => f.runtime.containers.get(vm)?.env?.HOUSEHOLD_INSTRUCTIONS ?? "";
+const sentTo = (f: HouseholdFixture, vm: string) => f.runtime.execs.filter((exec) => exec.startsWith(`${vm}: fake-send `));
+const view = async (f: HouseholdFixture, id: string) => ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins.find((each) => each.id === id)!;
+
+test("a plugin's switch, tool, context, prompt section, route and bots' data: each there while it is on, gone when it is off", async () => {
+  const f = await householdFixture();
+  f.agents.set(FAKE_HARNESS, harness());
+  f.runtime.output = () => "READY";
+  const calls: string[] = [];
+  const daemon = await f.start({ plugins: { bundled: [notesPlugin(calls), brokenPlugin()] } });
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot) && f.runtime.containers.has(WORKER_VM), 5000);
+    // Its switch is a workspace feature, on by default.
+    const features = (await f.api("GET", "/api/features"))!.body as FeatureView[];
+    expect(features.at(-1)).toEqual({ name: "notes", label: "Notes", description: "Bots keep short notes.", default: true, plugin: "notes" });
+    expect(((await f.api("GET", `/api/houses/${FIXTURE.house}`))!.body as HouseView).features).toMatchObject({ notes: true });
+    // Its tool, for the bot and its sideworker alike (M3); a scout's allowlist has none of it.
+    expect(await tools(f, FIXTURE.bot)).toContain("notes_add");
+    expect(await tools(f, FIXTURE.worker)).toContain("notes_add");
+    const added = await f.mcp(FIXTURE.worker, { method: "tools/call", params: { name: "notes_add", arguments: { text: "the meter is in the hall" } } });
+    expect(added.result?.content?.[0]?.text).toBe("noted");
+    expect(calls).toEqual([`add ${FIXTURE.house}/${FIXTURE.bot} by ${FIXTURE.worker} (sideworker)`]); // its parent's data
+    // Its prompt section, for the bot and its sideworker, after Household's Memory.
+    await relaunchedWith(f, true);
+    expect(instructions(f, VM)).toContain("\n\nMemory\n");
+    expect(instructions(f, VM).indexOf("\n\nMemory\n")).toBeLessThan(instructions(f, VM).indexOf("\n\nNotes\n"));
+    // Its context block, with the bot's messages; the broken plugin's read failed alone (no block, degraded).
+    await waitFor(() => sentTo(f, VM).length > 0, 5000);
+    expect(sentTo(f, VM)[0]).toContain('<household-notes>\n{"notes":[],"of":"sibling"}\n</household-notes>');
+    expect(sentTo(f, VM)[0]).not.toContain("household-broken");
+    expect(sentTo(f, VM)[0]).toEndWith("\nqueued before the start");
+    expect(await view(f, "broken")).toMatchObject({ state: "degraded", reason: expect.stringMatching(/^its context failed \(ref [0-9a-f]{8}\)$/) });
+    expect(await view(f, "notes")).toMatchObject({ state: "active" });
+    // Its owner route, through the API (the CLI's way here), behind the sign-in on the web; the broken one's fails alone.
+    const route = `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}/plugins/notes/notes`;
+    expect((await f.api("GET", route))!).toEqual({ status: 200, body: { notes: ["the meter is in the hall"], plugin: "notes" } });
+    expect((await f.api("GET", `/api/houses/${FIXTURE.house}/pets/ghost/plugins/notes/notes`))!.status).toBe(404);
+    const boom = (await f.api("GET", "/api/plugins/broken/boom"))!;
+    expect([boom.status, (boom.body as { error: string }).error]).toEqual([500, expect.stringMatching(/^plugin Broken: its route GET \/api\/plugins\/broken\/boom failed \(ref [0-9a-f]{8}\)$/)]);
+    const web = ((await callControl<StatusReport>(f.paths.socket, "/status"))!.web as { url: string }).url;
+    const signedOut = await fetch(new URL(route, web));
+    expect(signedOut.status).toBe(401);
+    expect(await signedOut.text()).not.toContain("the meter");
+    // Its switch off in the workspace: no tool, no prompt section for either; its route still the owner's.
+    expect((await f.api("PUT", `/api/houses/${FIXTURE.house}/features`, { features: { notes: false }, preview: PREVIEW }))!.status).toBe(200);
+    expect(await tools(f, FIXTURE.bot)).not.toContain("notes_add");
+    expect(await tools(f, FIXTURE.worker)).not.toContain("notes_add");
+    await relaunchedWith(f, false);
+    expect((await f.api("GET", route))!.status).toBe(200);
+    expect((await f.api("PUT", `/api/houses/${FIXTURE.house}/features`, { features: { notes: true }, preview: PREVIEW }))!.status).toBe(200);
+    expect(await tools(f, FIXTURE.bot)).toContain("notes_add");
+    await relaunchedWith(f, true);
+    // The plugin off: its switch, tool, prompt section and route go; its data is not asked for.
+    expect((await f.api("POST", "/api/plugins/notes/disable", {}))!.status).toBe(200);
+    expect(((await f.api("GET", "/api/features"))!.body as FeatureView[]).map((each) => each.name)).not.toContain("notes");
+    expect(await tools(f, FIXTURE.bot)).not.toContain("notes_add");
+    expect(await tools(f, FIXTURE.worker)).not.toContain("notes_add");
+    await relaunchedWith(f, false);
+    expect((await f.api("GET", route))!.status).toBe(409);
+    // On again: all of it back, the tool listed at once.
+    expect((await f.api("POST", "/api/plugins/notes/enable", {}))!.status).toBe(200);
+    expect(await tools(f, FIXTURE.bot)).toContain("notes_add");
+    expect((await f.api("GET", route))!.status).toBe(200);
+    await relaunchedWith(f, true);
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);
+
+test("a deleted bot's data a plugin keeps: archived beside memory.md, then cleared", async () => {
+  const f = await householdFixture();
+  f.agents.set(FAKE_HARNESS, harness());
+  f.runtime.output = () => "READY";
+  const calls: string[] = [];
+  const daemon = await f.start({ plugins: { bundled: [notesPlugin(calls)] } });
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "notes_add", arguments: { text: "keep this" } } });
+    const route = `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}/plugins/notes/notes`;
+    expect((await f.api("GET", route))!.body).toMatchObject({ notes: ["keep this"] });
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`))!.status).toBe(200);
+    await waitFor(() => calls.includes(`purge ${FIXTURE.house}/${FIXTURE.bot}`), 10_000);
+    expect(calls.filter((call) => !call.startsWith("add "))).toEqual([`archive ${FIXTURE.house}/${FIXTURE.bot}`, `purge ${FIXTURE.house}/${FIXTURE.bot}`]);
+    const root = join(f.paths.stateDir, "homes", "archived", FIXTURE.house);
+    await waitFor(() => existsSync(root), 5000);
+    const archive = join(root, readdirSync(root).find((name) => name.startsWith(`${FIXTURE.bot}-`))!);
+    expect(readFileSync(join(archive, "notes.json"), "utf8")).toBe('["keep this"]');
+    expect(readFileSync(join(archive, "memory.md"), "utf8")).toContain(`# Memory of bot ${FIXTURE.bot}`);
+    expect(f.lines.filter((line) => line.includes("keep this"))).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);
