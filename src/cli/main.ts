@@ -9,7 +9,7 @@ import { DEFAULT_AGENT, keyKind, knownAgents, knownCredentialSources, typedKeyPr
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
-import { attachBundled } from "../app/bundled-kinds";
+import { attachBundled, offBundled } from "../app/bundled-kinds";
 import { channelChecks, checkFields, messengerSetup } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
 import { releasedImageFor } from "../app/agent-images";
@@ -410,7 +410,8 @@ async function main(argv: string[]): Promise<void> {
   // The kinds this process reads household.yaml with: core's, and (`withPlugins`, for what reads channels with no daemon
   // to ask) those of the bundled plugins the config wants on, as the daemon knows them.
   const registry = new ChannelRegistry();
-  const config = householdConfig(paths.configFile, configCheck(knownAgents()), undefined, registry.kinds);
+  // Its platforms too: an owner on a platform of a bundled plugin on is checked as the daemon checks it.
+  const config = householdConfig(paths.configFile, configCheck(knownAgents(), undefined, registry.platforms), undefined, registry.kinds);
   const withPlugins = () => attachBundled(registry, async () => (await householdConfig(paths.configFile).load()).plugins);
   // The credential sources, started once for this process: its one refresher of the logins Household keeps on the host
   // (a device sign-in renews an expired one).
@@ -572,8 +573,22 @@ async function main(argv: string[]): Promise<void> {
   if (command === "owner" && args[0] === "rm" && values.note !== undefined) throw new UsageError("--note is for `owner add`");
   if (command === "owner" && (args[0] === "add" || args[0] === "rm") && args.length === 4) {
     const [change, house, platform, id] = args as [string, string, string, string];
+    const done = change === "add" ? `${platform} ${id} is an owner of workspace '${house}'` : `${platform} ${id} is no owner of workspace '${house}'`;
+    // Through the running Household when it is up: its platforms are the ones it knows now (the plugins on among them).
+    const enc = encodeURIComponent;
+    const answer = await callControl<{ status: number; body: { error?: string } }>(paths.socket, "/api", change === "add"
+      ? { method: "POST", path: `/api/houses/${enc(house)}/owners`, body: { platform, id, ...(values.note === undefined ? {} : { note: values.note }) } }
+      : { method: "DELETE", path: `/api/houses/${enc(house)}/owners/${enc(platform)}/${enc(id)}` });
+    if (answer) {
+      if (answer.status >= 400) throw new HouseholdError(answer.body.error ?? `the owner could not be ${change === "add" ? "added" : "removed"}`);
+      return say(done);
+    }
+    // Household stopped: household.yaml read with the bundled plugins it wants on, as the daemon would read it.
+    const read = await withPlugins();
+    const off = change === "add" && !registry.platforms().has(platform) ? offBundled(read, "platform", platform) : undefined;
+    if (off) throw new HouseholdError(`platform '${platform}' is plugin ${off.label}'s, which is ${off.failed ? "not working (\`house plugin ls\` says why)" : `off: turn it on first (\`house plugin enable ${off.id}\`)`}, then add the owner`);
     await (change === "add" ? config.addOwner(house, platform, id, values.note) : config.removeOwner(house, platform, id));
-    say(change === "add" ? `${platform} ${id} is an owner of workspace '${house}'` : `${platform} ${id} is no owner of workspace '${house}'`);
+    say(done);
     return notifyDaemon(paths);
   }
   if (command === "pet" && (args[0] === "add" || args[0] === "set") && args.length === 3) {
