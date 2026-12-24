@@ -14,7 +14,7 @@ import { GRANT_WORDS, type BotRef, type Contributions, type Described, type Hous
 import { ManifestError, ownTablePrefix, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { errorRef, type McpTool } from "../infra/mcp-server";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
-import type { PluginRecord, PluginRecords } from "../infra/plugin-store";
+import type { PendingRow, PluginRecord, PluginRecords } from "../infra/plugin-store";
 import { guardedSteps, ownership, type PluginStorage, type SqlScope } from "../infra/plugin-sql";
 import type { OwnerProblem } from "../infra/migration-registry";
 import { parseManifestText } from "../core/plugin-manifest";
@@ -107,7 +107,25 @@ export interface PluginView {
   breaker?: true;
   /** What it provides, by name (kinds, platforms, its switch, its context tag): reserved for it while it is installed. */
   provides: string[];
+  /** Deleted bots' data it still keeps, waiting to be archived and cleared (`plugin_pending`), oldest first. */
+  pending?: PendingView[];
 }
+
+/** A deleted bot's data a plugin still keeps, as the API shows it. */
+export interface PendingView {
+  house: string;
+  pet: string;
+  /** When the deletion left it pending. */
+  since: number;
+  /** The archive its export goes into (a name under the homes' archive), when the bot's files were kept. */
+  archive?: string;
+  /** The owner chose to finish it without its archive: who and when. */
+  withoutArchive?: { by: string; at: number };
+}
+
+/** Why a plugin is failed or not working fully while deleted bots' data of it cannot be finished, with the way out. */
+export const drainWords = (id: string, why: string) =>
+  `could not finish a deleted bot's data (${why}); \`house plugin pending ${id}\` lists what waits, and finishing it without its archive is the way out when the archive keeps failing`;
 
 /** A plugin's owner route as the API dispatches it (`ownerRoutes`). */
 export interface OwnerRoute {
@@ -140,6 +158,8 @@ interface Entry {
   timerFailures: number[];
   /** Its messenger as core holds it (`messengerOf`): one object for the plugin, across its activations. */
   messenger?: MessengerContribution;
+  /** Failed as it was turned on because deleted bots' data of it could not be finished: the owner's choice tries again. */
+  drainFailed?: true;
 }
 
 interface Activation {
@@ -226,6 +246,12 @@ export interface PluginHostDeps {
    * copied aside first, and `ctx.storage` through the guard. None: a plugin with migrations fails, and none has storage.
    */
   storage?: PluginStorage;
+  /**
+   * Drains a plugin's pending rows (deleted bots' data it still keeps) through its bots' data hook, if it gives one
+   * (app/bot-data.ts `drainPending`): as it is turned on, before anything of it registers, and at each reload while it
+   * is on. Throws the first failure.
+   */
+  drain?(plugin: string, hook: BotDataHook | undefined): Promise<unknown>;
   /** Loads a local plugin's entry (app/plugin-loader.ts `loadLocalPlugin`). */
   loader(load: LocalLoad): Promise<unknown>;
   /** Core's own tools' full names: a plugin's may not be one. */
@@ -876,9 +902,21 @@ export class PluginHost {
       this.failRun(entry, error instanceof HouseholdError ? error.message : this.failureWords(entry, "reading what activate gave", error));
       return;
     }
+    // The deleted bots' data it still keeps, first (§6.5): archived and cleared before anything of it registers, so a
+    // bot made since under such a name never finds the old one's.
+    if (this.deps.drain) {
+      try {
+        await timed(this.deps.drain(entry.id, copy.botData ? this.botDataHookOf(entry, activation, copy.botData) : undefined), this.timeout("activate"), "draining did not finish within its time");
+      } catch (error) {
+        this.failRun(entry, drainWords(entry.id, error instanceof TimedOut ? `it did not finish within ${this.timeout("activate") / 1000} s` : reasonOf(error)));
+        entry.drainFailed = true;
+        return;
+      }
+    }
     activation.contributions = copy;
     entry.state = "active";
     delete entry.reason;
+    delete entry.drainFailed;
     this.deps.marker.registered(entry.id);
     this.deps.log.info(`plugin ${entry.label} (${entry.id} ${entry.manifest!.version}) is on`);
   }
@@ -1279,30 +1317,62 @@ export class PluginHost {
     return this.sorted().flatMap((entry) => {
       const activation = entry.activation;
       const given = activation?.gen.alive ? activation.contributions.botData : undefined;
-      if (!activation || !given) return [];
-      const ref = (house: string, pet: string): BotRef => this.botRef(house, pet) ?? { house, name: pet, title: pet };
-      const run = async <T>(what: string, fn: () => T): Promise<Awaited<T>> => {
-        try { return await this.call(entry.id, activation.gen, what, fn); } catch (error) { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; }
-      };
-      const archive = given.archive;
-      return [{
-        id: `plugin:${entry.id}`,
-        label: `plugin ${entry.label}`,
-        plugin: entry.id,
-        ...(archive ? { archive: (house: string, pet: string) => run("its bots' data (archive)", () => archive(ref(house, pet))) } : {}),
-        purge: async (house: string, pet: string) => { await run("its bots' data (purge)", () => given.purge(ref(house, pet))); },
-        holds: (house: string) => {
-          try {
-            const names: unknown = this.call(entry.id, activation.gen, "its bots' data (holds)", () => given.holds(house));
-            if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) throw new PluginFailure(entry.label, "its bots' data holds() gave no list of names");
-            return [...names];
-          } catch (error) {
-            if (error instanceof PluginFailure) this.degrade(entry, error.reason);
-            return [];
-          }
-        },
-      }];
+      return activation && given ? [this.botDataHookOf(entry, activation, given)] : [];
     });
+  }
+
+  /** A plugin's bots' data contribution as core's hook, run as its code under `activation` (see `botDataHooks`). */
+  private botDataHookOf(entry: Entry, activation: Activation, given: NonNullable<Contributions["botData"]>): BotDataHook {
+    const ref = (house: string, pet: string): BotRef => this.botRef(house, pet) ?? { house, name: pet, title: pet };
+    const run = async <T>(what: string, fn: () => T): Promise<Awaited<T>> => {
+      try { return await this.call(entry.id, activation.gen, what, fn); } catch (error) { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; }
+    };
+    const archive = given.archive;
+    return {
+      id: `plugin:${entry.id}`,
+      label: `plugin ${entry.label}`,
+      plugin: entry.id,
+      ...(archive ? { archive: (house: string, pet: string) => run("its bots' data (archive)", () => archive(ref(house, pet))) } : {}),
+      purge: async (house: string, pet: string) => { await run("its bots' data (purge)", () => given.purge(ref(house, pet))); },
+      holds: (house: string) => {
+        try {
+          const names: unknown = this.call(entry.id, activation.gen, "its bots' data (holds)", () => given.holds(house));
+          if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) throw new PluginFailure(entry.label, "its bots' data holds() gave no list of names");
+          return [...names];
+        } catch (error) {
+          if (error instanceof PluginFailure) this.degrade(entry, error.reason);
+          return [];
+        }
+      },
+    };
+  }
+
+  /**
+   * The installed plugins that keep bots' data (`provides.botData`) and are not on now (off, or failed): a bot's deletion
+   * leaves each a pending row, its data archived and cleared when it is next on.
+   */
+  botDataKeepersOff(): string[] {
+    return this.sorted().filter((entry) => entry.manifest?.provides.botData && !entry.clashed && !entry.activation?.gen.alive).map((entry) => entry.id);
+  }
+
+  /** The deleted bots' data `id` still keeps, oldest first (none when the records cannot be read). */
+  pending(id: string): PendingView[] {
+    let rows: PendingRow[] = [];
+    try { rows = this.deps.records.pendingOf?.(id) ?? []; } catch { /* the records cannot be read: none known */ }
+    return rows.map((row) => ({ house: row.house, pet: row.pet, since: row.createdAt, ...(row.archive ? { archive: row.archive } : {}), ...(row.withoutArchive ? { withoutArchive: row.withoutArchive } : {}) }));
+  }
+
+  /**
+   * The owner chose to finish `id`'s pending rows without their archive (recorded on the rows): one that failed as it
+   * was turned on because of them is tried again at the next reload, when it drains them with no archive.
+   */
+  pendingDecided(id: string): void {
+    const entry = this.entries.get(id);
+    if (!entry || entry.state !== "failed" || !entry.drainFailed) return;
+    entry.state = "disabled";
+    delete entry.reason;
+    delete entry.drainFailed;
+    entry.wanted = false; // the reconcile turns it on as one wanted anew
   }
 
   /**
@@ -1427,9 +1497,28 @@ export class PluginHost {
         // A reload asks its context again, after a failure.
         if (entry.activation) delete entry.activation.contextFailed;
         this.settingsChanged(entry, wanted.settings);
+        await this.drainRunning(entry);
       }
     }
     return done;
+  }
+
+  /**
+   * The deleted bots' data a plugin on still keeps (a purge that gave up, or a row the deletion left as it was turned
+   * off and on again), drained at each reload: a failure leaves the rows (they keep their names from new bots) and makes
+   * the plugin not work fully, with the way out; it is tried again at the next reload.
+   */
+  private async drainRunning(entry: Entry): Promise<void> {
+    const activation = entry.activation;
+    if (!this.deps.drain || !activation?.gen.alive) return;
+    const given = activation.contributions.botData;
+    try {
+      await timed(this.deps.drain(entry.id, given ? this.botDataHookOf(entry, activation, given) : undefined), this.timeout("activate"), "draining did not finish within its time");
+    } catch (error) {
+      const words = drainWords(entry.id, error instanceof TimedOut ? `it did not finish within ${this.timeout("activate") / 1000} s` : reasonOf(error));
+      this.deps.log.warn(`plugin ${entry.label}: ${words}; tried again at the next reload`);
+      this.degrade(entry, words);
+    }
   }
 
   /** Its settings as the config has them now; its listeners told when they changed. */
@@ -1522,6 +1611,7 @@ export class PluginHost {
     this.deps.marker.clear(id);
     if (entry.state === "failed") {
       delete entry.breaker;
+      delete entry.drainFailed;
       entry.state = "disabled";
       delete entry.reason;
       entry.wanted = false; // the reconcile turns it on as one wanted anew
@@ -1539,12 +1629,14 @@ export class PluginHost {
   list(): PluginView[] {
     return this.sorted().map((entry) => {
       const manifest = entry.manifest;
+      const pending = this.pending(entry.id);
       const provides = manifest ? [...(manifest.provides.channelKinds ?? []).map((kind) => `kind ${kind}`), ...(manifest.provides.platforms ?? []).map((platform) => `platform ${platform}`), ...(manifest.provides.switch ? [`switch ${entry.id}`] : []), ...(manifest.provides.contextTag ? [`context ${manifest.provides.contextTag}`] : [])] : [];
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
         source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : {}),
         grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: GRANT_WORDS[grant] })), unstable: manifest?.unstable ?? false,
         ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
+        ...(pending.length ? { pending } : {}),
       };
     });
   }

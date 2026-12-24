@@ -94,7 +94,7 @@ import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { AgentRecordStore } from "../infra/agent-record-store";
 import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
-import { memoryBotData, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
+import { drainPending, memoryBotData, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
 import { listParked, parkedLines, removeParked, restoreParked } from "./parked";
@@ -250,6 +250,8 @@ export interface DaemonDeps {
    * `openChannels` asks; a new one when absent. The daemon attaches its plugin host to it.
    */
   channels?: ChannelRegistry;
+  /** How long a plugin's purge of a deleted bot's data may keep failing before it is left pending (a day unless given: tests). */
+  purgeGiveUpMs?: number;
   plugins?: { bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number } };
 }
 
@@ -1181,6 +1183,21 @@ export async function startDaemon(deps: DaemonDeps) {
     houses: () => (appliedHousehold ?? lastRead ?? startRead)?.houses ?? [],
     ports, marker: pluginMarker, loader: deps.plugins?.loader ?? loadLocalPlugin,
     ...(deps.plugins?.storage ? { storage: deps.plugins.storage } : {}),
+    // A plugin's deleted bots' data, drained through its hook as it is turned on and at each reload while it is on:
+    // into the archive each row names (a new one of the name when that was moved or deleted since its deletion ended).
+    drain: async (plugin, hook) => {
+      const rows = pluginRecords.pendingOf?.(plugin) ?? [];
+      if (rows.length === 0) return;
+      await drainPending({
+        rows: () => pluginRecords.pendingOf?.(plugin) ?? [],
+        remove: (id) => pluginRecords.removePending?.(id),
+        moved: (id, archive) => pluginRecords.movePending?.(id, archive),
+        homes: homeArchive,
+        inForce: (row) => deletions.all().some((intent) => intent.house === row.house && intent.pet === row.pet && (row.incarnation === undefined || intent.incarnation === row.incarnation)),
+        log: (line) => events.info(line),
+        now: Date.now,
+      }, hook);
+    },
     coreToolNames: () => coreToolNames,
     callerOf: (caller) => {
       const agent = placed.find((each) => each.house === caller.house && each.pet === caller.pet);
@@ -1778,6 +1795,10 @@ export async function startDaemon(deps: DaemonDeps) {
     if (live && live.role !== "bot") return helper(live.parent ? incarnations.byId(live.parent)?.name : undefined, "a sideworker");
     if (deletions.has(house, name)) return "an earlier deletion of this name is still being carried out; pick another name, or wait until it is done (`house kept` shows how it goes)";
     if (unresolvedHomes.some((home) => home.house === house && home.name === name)) return `the home folder ${homeArchive.home(homeVolume(house, name))} is from before Household recorded whose each home is, and nothing says whose it is; move it out of that folder, or delete it, first`; // home-paths: names a home to the owner
+    // A deleted bot's data a plugin on still keeps (its drain failing): a new bot of the name would find it. One off
+    // drains its rows as it is turned on, before anything of it registers, so its rows hold no name.
+    const keeper = pendingNames(house).find((row) => row.pet === name && plugins.isOn(row.plugin))?.plugin;
+    if (keeper) return `a deleted bot of this name still has data in plugin ${plugins.label(keeper)} that could not be cleared yet; pick another name, or finish it first: \`house plugin pending ${keeper}\` (Settings → Plugins) shows it, and finishing it without its archive clears it`;
     return undefined;
   };
   // Removals run on the reload queue, after a fresh listing of the VMs: no VM is created meanwhile, and none is missed.
@@ -1786,6 +1807,10 @@ export async function startDaemon(deps: DaemonDeps) {
    * on with `botData`. A deletion archives and clears what each keeps of the bot; leftovers count the names each holds.
    */
   const memoryData = memoryBotData(deps.memory, Date.now);
+  /** The deleted bots' names of a workspace whose data a plugin installed still keeps (`plugin_pending`), by plugin. */
+  function pendingNames(house: string): { plugin: string; pet: string }[] {
+    try { return (pluginRecords.pendingIn?.(house) ?? []).filter((row) => plugins.knows(row.plugin)); } catch { return []; }
+  }
   const botDataHooks = (): BotDataHook[] => [memoryData, ...plugins.botDataHooks()];
   const removal: Omit<RemovalDeps, "config"> = {
     deletions, exclusive: (job) => enqueue(async () => { await pets.inventory(); return job(); }), kept: keptVms,
@@ -1803,8 +1828,8 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     sideworkersOf: (house, pet) => sideworkers.list(house).filter((worker) => worker.parent === pet).map((worker) => worker.name),
     // A connection still binding it counts too: a bot taken out by hand keeps its bindings until it is deleted.
-    leftBehind: async (house, pet) => records.hasBotRecords(house, pet) || botDataHooks().some((hook) => hook.holds(house).includes(pet)) || ownedWorkers(house, pet, incarnations.held(house, pet)?.id).length > 0 || boundToConnections(house).includes(pet) || await homeArchive.exists(homeVolume(house, pet)), // home-paths: looks whether a home is there
-    leftNames: async (house) => [...new Set([...records.botsWithRecords(house), ...botDataHooks().flatMap((hook) => hook.holds(house)), ...boundToConnections(house), ...(await homeArchive.homes()).filter((home) => home.house === house).map((home) => home.name), ...incarnations.ofHouse(house).filter((each) => each.role === "bot").map((each) => each.name)])],
+    leftBehind: async (house, pet) => records.hasBotRecords(house, pet) || botDataHooks().some((hook) => hook.holds(house).includes(pet)) || pendingNames(house).some((row) => row.pet === pet) || ownedWorkers(house, pet, incarnations.held(house, pet)?.id).length > 0 || boundToConnections(house).includes(pet) || await homeArchive.exists(homeVolume(house, pet)), // home-paths: looks whether a home is there
+    leftNames: async (house) => [...new Set([...records.botsWithRecords(house), ...botDataHooks().flatMap((hook) => hook.holds(house)), ...pendingNames(house).map((row) => row.pet), ...boundToConnections(house), ...(await homeArchive.homes()).filter((home) => home.house === house).map((home) => home.name), ...incarnations.ofHouse(house).filter((each) => each.role === "bot").map((each) => each.name)])],
     // The name's live or dormant incarnation (a bot from before incarnations, out of the config): what a deletion takes.
     incarnation: (house, name) => incarnations.held(house, name)?.id,
     nameInUse,
@@ -1856,13 +1881,15 @@ export async function startDaemon(deps: DaemonDeps) {
   }, new PetInstructions(homesRoot(paths)), new PetSkills(homesRoot(paths))); // home-paths: the stores' folder: they write only through handles
   const botData: BotDataDeps = {
     deletions, homes: homeArchive, hooks: () => botDataHooks(),
-    // A deleted bot's data a plugin still keeps (off since the deletion asked it, or its purge failing): its pending row,
-    // drained before anything of it registers when it is next on (P3.5). Said in the log, by the plugin's id only.
+    // A deleted bot's data a plugin still keeps (off as the deletion asked it or since, or its purge failing for a day): its
+    // pending row, drained before anything of it registers when it is next on, and at each reload while it is on.
     pending: (plugin, intent) => {
-      if (!pluginRecords.addPending) throw new HouseholdError(`plugin ${plugin} still keeps data of ${intent.house}/${intent.pet}, and this Household keeps no plugin records to leave it pending: the deletion is tried again at the next reload`);
-      pluginRecords.addPending({ plugin, house: intent.house, pet: intent.pet, ...(intent.incarnation ? { incarnation: intent.incarnation } : {}), ...(intent.archive ? { archive: intent.archive } : {}) });
-      events.warn(`bot ${intent.house}/${intent.pet}: its data in plugin ${plugins.label(plugin)} is cleared when that plugin is next on`);
+      if (!pluginRecords.addPending) throw new HouseholdError(`plugin ${plugins.label(plugin)} still keeps data of ${intent.house}/${intent.pet}, and this Household keeps no plugin records to leave it pending: the deletion is tried again at the next reload`);
+      const added = pluginRecords.addPending({ plugin, house: intent.house, pet: intent.pet, ...(intent.incarnation ? { incarnation: intent.incarnation } : {}), ...(intent.archive ? { archive: intent.archive } : {}) });
+      if (added) events.warn(`bot ${intent.house}/${intent.pet}: its data in plugin ${plugins.label(plugin)} is ${intent.archive ? "archived and " : ""}cleared ${plugins.isOn(plugin) ? "at the next reload" : "when that plugin is next on"}`);
     },
+    offKeepers: () => plugins.botDataKeepersOff(),
+    ...(deps.purgeGiveUpMs === undefined ? {} : { giveUpMs: deps.purgeGiveUpMs }),
     forget: (house, pet, incarnation) => botScopes.forget(house, pet, incarnation), now: Date.now,
     workers: (house, pet, incarnation) => ownedWorkers(house, pet, incarnation), locked: (house, pet, work) => homeLocks.run(house, pet, work),
     backupHeld: (house, name) => holds?.blocksHome(house, name) ?? false,

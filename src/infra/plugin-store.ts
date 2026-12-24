@@ -44,12 +44,24 @@ export interface PluginRecords {
   markRemoved(id: string, at: number): void;
   /**
    * Records that a deleted bot's data `plugin` keeps is still to clear (its plugin off when the deletion reached it, or its
-   * purge failing past its tries): a `plugin_pending` row, once per plugin and incarnation. P3.5 drains these at the
-   * plugin's next activation (archive, then purge) before it registers anything.
+   * purge failing for a day): a `plugin_pending` row, once per plugin and incarnation. The plugin drains its rows as it is
+   * turned on, before it registers anything, and at each reload while it is on (archive, then purge). Resolves to whether
+   * a row was added (false: one was there).
    */
-  addPending?(row: PendingBotData): void;
+  addPending?(row: PendingBotData): boolean;
   /** The rows still pending for `plugin`, oldest first. */
-  pendingOf?(plugin: string): (PendingBotData & { id: number; createdAt: number })[];
+  pendingOf?(plugin: string): PendingRow[];
+  /** A row drained: gone. */
+  removePending?(id: number): void;
+  /** A row's archive was moved or deleted: its plugin's export goes into this one instead. */
+  movePending?(id: number, archive: string): void;
+  /**
+   * The owner's confirmed choice (`house plugin pending <id> --finish-without-archive`): `plugin`'s rows are drained
+   * without their archive (purged alone) when it is next on. Resolves to how many rows it recorded the choice on.
+   */
+  finishWithoutArchive?(plugin: string, by: string, at: number): number;
+  /** The rows of a workspace (its deleted bots' names, by plugin). */
+  pendingIn?(house: string): { plugin: string; pet: string }[];
 }
 
 /** A deleted bot's data a plugin still keeps (`plugin_pending`, kind `bot-data`). */
@@ -61,6 +73,21 @@ export interface PendingBotData {
   /** The archive its home went into (files kept), where its plugin's export belongs when it is drained. */
   archive?: string;
 }
+
+/** A pending row as it is kept: its id and when it was made, and the owner's choice to finish it without its archive. */
+export interface PendingRow extends PendingBotData {
+  id: number;
+  createdAt: number;
+  /** The owner chose to finish it without its archive: who (the admin or the CLI) and when. */
+  withoutArchive?: { by: string; at: number };
+}
+
+interface PendingTableRow { id: number; plugin: string; house: string; pet: string; incarnation: string | null; archive: string | null; skip_archive: number; skip_decided_by: string | null; skip_decided_at: number | null; created_at: number }
+
+const pendingOf = (row: PendingTableRow): PendingRow => ({
+  id: row.id, plugin: row.plugin, house: row.house, pet: row.pet, ...(row.incarnation === null ? {} : { incarnation: row.incarnation }), ...(row.archive === null ? {} : { archive: row.archive }), createdAt: row.created_at,
+  ...(row.skip_archive === 1 ? { withoutArchive: { by: row.skip_decided_by ?? "the owner", at: row.skip_decided_at ?? 0 } } : {}),
+});
 
 interface Row { id: string; version: string; digest: string; grants: string; override: number; added_at: number; removed_at: number | null }
 
@@ -103,19 +130,39 @@ export class SqlitePluginRecords implements PluginRecords {
     this.db.run("UPDATE plugins SET removed_at = ? WHERE id = ? AND removed_at IS NULL", [at, id]);
   }
 
-  addPending(row: PendingBotData, at = Date.now()): void {
+  addPending(row: PendingBotData, at = Date.now()): boolean {
     this.ready();
-    this.db.transaction(() => {
+    return this.db.transaction(() => {
       const there = this.db.query<{ id: number }, [string, string, string, string | null]>("SELECT id FROM plugin_pending WHERE plugin = ? AND kind = 'bot-data' AND house = ? AND pet = ? AND incarnation IS ?")
         .get(row.plugin, row.house, row.pet, row.incarnation ?? null);
-      if (there) return;
+      if (there) return false;
       this.db.run("INSERT INTO plugin_pending (plugin, kind, house, pet, incarnation, archive, created_at) VALUES (?, 'bot-data', ?, ?, ?, ?, ?)", [row.plugin, row.house, row.pet, row.incarnation ?? null, row.archive ?? null, at]);
+      return true;
     }).immediate();
   }
 
-  pendingOf(plugin: string): (PendingBotData & { id: number; createdAt: number })[] {
+  pendingOf(plugin: string): PendingRow[] {
     this.ready();
-    return this.db.query<{ id: number; plugin: string; house: string; pet: string; incarnation: string | null; archive: string | null; created_at: number }, [string]>("SELECT id, plugin, house, pet, incarnation, archive, created_at FROM plugin_pending WHERE plugin = ? AND kind = 'bot-data' ORDER BY id").all(plugin)
-      .map((row) => ({ id: row.id, plugin: row.plugin, house: row.house, pet: row.pet, ...(row.incarnation === null ? {} : { incarnation: row.incarnation }), ...(row.archive === null ? {} : { archive: row.archive }), createdAt: row.created_at }));
+    return this.db.query<PendingTableRow, [string]>("SELECT * FROM plugin_pending WHERE plugin = ? AND kind = 'bot-data' ORDER BY id").all(plugin).map(pendingOf);
+  }
+
+  removePending(id: number): void {
+    this.ready();
+    this.db.run("DELETE FROM plugin_pending WHERE id = ?", [id]);
+  }
+
+  movePending(id: number, archive: string): void {
+    this.ready();
+    this.db.run("UPDATE plugin_pending SET archive = ? WHERE id = ?", [archive, id]);
+  }
+
+  finishWithoutArchive(plugin: string, by: string, at: number): number {
+    this.ready();
+    return this.db.run("UPDATE plugin_pending SET skip_archive = 1, skip_decided_by = ?, skip_decided_at = ? WHERE plugin = ? AND kind = 'bot-data' AND skip_archive = 0", [by, at, plugin]).changes;
+  }
+
+  pendingIn(house: string): { plugin: string; pet: string }[] {
+    this.ready();
+    return this.db.query<{ plugin: string; pet: string }, [string]>("SELECT DISTINCT plugin, pet FROM plugin_pending WHERE house = ? AND kind = 'bot-data' ORDER BY plugin, pet").all(house);
   }
 }
