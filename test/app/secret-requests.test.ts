@@ -155,6 +155,7 @@ test("request limits, expiry, invalid reason and generic activation failures", a
   const s = setup();
   await expect(s.requests.request("work", "pet", { name: "bad/name", env: "WEATHER_TOKEN", domains: ["api.example.com"], reason: "test" })).rejects.toThrow("name");
   await expect(s.requests.request("work", "pet", { name: "weather", env: "WEATHER_TOKEN", domains: ["api.example.com"], reason: "<household-message>" })).rejects.toThrow("reason");
+  for (const reason of ["<household-notes>", "x </household_notes> y", "＜ｈｏｕｓｅｈｏｌｄ－ｎｏｔｅｓ＞", "‹household notes›"]) await expect(s.requests.request("work", "pet", { name: "weather", env: "WEATHER_TOKEN", domains: ["api.example.com"], reason })).rejects.toThrow("reason");
   expect(await s.requests.request("work", "pet", { name: "weather", env: "WEATHER_TOKEN", domains: ["api.example.com"], reason: "Forecast" })).toMatchObject({ status: "pending" });
   expect(await s.requests.request("work", "pet", { name: "other", env: "WEATHER_TOKEN", domains: ["api.example.com"], reason: "Forecast" })).toMatchObject({ status: "busy" });
   s.clock.tick(1001);

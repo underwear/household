@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { HouseholdError } from "./errors";
 import { PLUGIN_GRANTS, type PluginGrant } from "./plugin";
+import { CORE_TAGS } from "./tags";
 
 /*
  * A plugin's manifest (`package.json` with a `household` field, p3-design.md §2), validated as untrusted input: a local
@@ -14,8 +15,13 @@ export const MANIFEST_MAX_BYTES = 64 * 1024;
 /** A plugin's id: lower case, 3 to 40 characters. */
 export const PLUGIN_ID = /^[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
 
-/** Names no plugin may take, whatever else is reserved at run time (the features registry, core tools' prefixes). */
-export const RESERVED_PLUGIN_IDS: readonly string[] = ["core", "household", "house", "web", "plugins", "plugin-host", "constructor", "prototype"];
+/**
+ * Names no plugin may take, whatever else is reserved at run time (the features registry, core tools' prefixes). Among
+ * them the name of each of Household's own tags (`CORE_TAGS`): a plugin's context tag is `household-<id>`, so one named
+ * `task` would render as a scheduled task firing. (Memory, a tag of its own, gets in by its legacy grant when it is a
+ * plugin; `MEMORY_TAG` stays in `CORE_TAGS` then.)
+ */
+export const RESERVED_PLUGIN_IDS: readonly string[] = ["core", "household", "house", "web", "plugins", "plugin-host", "constructor", "prototype", ...CORE_TAGS.map((tag) => tag.replace(/^household-/, ""))];
 
 /** Fields a later Household reads: refused here, so no plugin believes it got them. */
 const FUTURE_FIELDS = ["hosts", "mounts", "env", "guest"] as const;

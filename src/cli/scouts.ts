@@ -252,13 +252,17 @@ async function features(paths: Paths, args: string[], values: ScoutValues): Prom
     if (!feature || !(feature in wanted) || (state !== "on" && state !== "off")) throw new UsageError(`a feature change is <feature>=on|off, the features: ${Object.keys(wanted).join(", ")}`);
     wanted[feature] = state === "on";
   }
-  await api(paths, "PUT", `${house(name)}/features`, { features: wanted, preview: view.preview });
-  // Their instructions change with them: the running bots restart, never mid-turn.
+  // Household's own features change their instructions: the running bots restart, never mid-turn. A plugin's switch
+  // restarts them only when the plugin adds to their instructions; its tools come and go at once.
   const running = (view.pets ?? []).filter((pet) => pet.state === "running" || pet.state === "restarting").length;
-  const restarts = running > 0 && Object.keys(wanted).some((feature) => wanted[feature] !== view.features[feature]);
+  const changed = Object.keys(wanted).filter((feature) => wanted[feature] !== view.features[feature]);
+  const listed = running > 0 && changed.length ? await api<unknown>(paths, "GET", "/api/features") : [];
+  const plugins = new Set((Array.isArray(listed) ? listed as { name: string; plugin?: string }[] : []).filter((feature) => feature.plugin).map((feature) => feature.name));
+  await api(paths, "PUT", `${house(name)}/features`, { features: wanted, preview: view.preview });
   return out(values, wanted, () => {
     say(`workspace '${name}': ${Object.entries(wanted).map(([feature, on]) => `${feature} ${on ? "on" : "off"}`).join(", ")}`);
-    if (restarts) say(`its running bots (${running}) restart to be told, each once it is next idle (within 10 minutes)`);
+    if (running > 0 && changed.some((feature) => !plugins.has(feature))) say(`its running bots (${running}) restart to be told, each once it is next idle (within 10 minutes)`);
+    else if (running > 0 && changed.length) say(`a plugin's tools come and go at once; its running bots (${running}) restart, each once it is next idle, only if the plugin adds to their instructions`);
   });
 }
 

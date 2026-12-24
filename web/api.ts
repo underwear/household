@@ -14,7 +14,7 @@ export type { ConnectorSummary };
 import type { HouseInbox as WorkspaceInbox, InboxView } from "../src/core/house-inboxes";
 export type { WorkspaceInbox, InboxView };
 export interface PreviewView { id: string; house: string; pet: string; port: number; title: string; status: "pending" | "opening" | "active"; url?: string; expires_at?: string; requested_at: string }
-import type { HouseFeatures as WorkspaceFeatures, PreviewSettings } from "../src/core/house-features";
+import type { FeatureSwitches as WorkspaceFeatures, PreviewSettings } from "../src/core/house-features";
 import type { PetLifecycle as BotLifecycle } from "../src/core/lifecycle";
 import type { SideworkerRecord } from "../src/app/sideworkers";
 import type { SideworkerProfile } from "../src/core/household";
@@ -44,7 +44,7 @@ export interface VolumeFields { path: string; access: VolumeAccess; bots: string
 // The web UI's only way to the daemon: its JSON API. The types are the server's (type-only: nothing of it is bundled).
 import type { BotListenStatus, BotListenView, DeviceLoginStatus, DeviceLoginView } from "../src/app/web-views";
 export type { BotListenStatus, BotListenView, DeviceLoginStatus, DeviceLoginView };
-import type { AgentModelsView as HarnessModelsView, AgentView as HarnessView, AllowView, ChannelKindView, ChannelView, ChatWatchStartView, ChatWatchView, ClaudeSigninProgressView, ClaudeSigninView, HouseView as WorkspaceView, KeysView, KeyView, MeView, OwnerView, PetView as BotView, PlatformView, SecretView, SigninView, WriteView } from "../src/app/web-views";
+import type { AgentModelsView as HarnessModelsView, AgentView as HarnessView, AllowView, ChannelKindView, ChannelView, ChatWatchStartView, ChatWatchView, FeatureView, ClaudeSigninProgressView, ClaudeSigninView, HouseView as WorkspaceView, KeysView, KeyView, MeView, OwnerView, PetView as BotView, PlatformView, SecretView, SigninView, WriteView } from "../src/app/web-views";
 export type { ChatWatchStartView, ChatWatchView };
 
 import type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView } from "../src/core/chat-view";
@@ -54,7 +54,7 @@ import type { PluginsView, PluginToggleView } from "../src/app/plugin-routes";
 export type { PluginView } from "../src/app/plugin-host";
 export type { ApprovalView, ApprovalsView, DecisionView };
 export type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView };
-export type { HarnessModelsView, HarnessView, AllowView, ChannelKindView, ChannelView, ClaudeSigninProgressView, ClaudeSigninView, WorkspaceView, KeysView, KeyView, MeView, OwnerView, BotView, PlatformView, SecretView, SigninView, WriteView };
+export type { FeatureView, HarnessModelsView, HarnessView, AllowView, ChannelKindView, ChannelView, ClaudeSigninProgressView, ClaudeSigninView, WorkspaceView, KeysView, KeyView, MeView, OwnerView, BotView, PlatformView, SecretView, SigninView, WriteView };
 
 /**
  * A channel as the forms send it: its chat (when it is added), its kind's own fields (by the kind's keys), and
@@ -212,6 +212,8 @@ export const api = {
   closeSideworker: (house: string, name: string) => call<void>("DELETE", `${housePath(house)}/sideworkers/${encodeURIComponent(name)}`),
   previews: (house: string, pet: string) => call<PreviewView[]>("GET", `${housePath(house)}/pets/${encodeURIComponent(pet)}/previews`),
   closePreview: (house: string, pet: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/pets/${encodeURIComponent(pet)}/previews/${encodeURIComponent(id)}`),
+  /** The workspace switches there are now: Household's own and those of the plugins on, in the owner's words. */
+  features: () => call<FeatureView[]>("GET", "/api/features"),
   setWorkspaceFeatures: (house: string, settings: { features: WorkspaceFeatures; preview: PreviewSettings }) => call<WriteView>("PUT", `${housePath(house)}/features`, settings),
   setSideworkerProfiles: (house: string, profiles: SideworkerProfile[]) => call<WriteView>("PUT", `${housePath(house)}/sideworker-profiles`, { profiles }),
   resources: (house: string) => call<import("../src/core/resources").WorkspaceBudget>("GET", `${housePath(house)}/resources`),

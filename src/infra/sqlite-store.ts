@@ -46,7 +46,8 @@ export interface MessageStore {
 
 /**
  * What a deleted bot leaves in the database, removed whole in one transaction (`forgetBot`) so that a bot made later
- * under its name inherits none of it (`BOT_TABLES` says how, table by table). The workspace's chat records stay
+ * under its name inherits none of it (`BOT_TABLES` says how, table by table; its memory is a bots' data hook's, as a
+ * plugin's data is: app/bot-data.ts). The workspace's chat records stay
  * (`BOT_TABLES_KEPT`: other bots' journals and the owner's chat hold them).
  */
 export interface BotRecords {
@@ -62,8 +63,8 @@ export const BOT_TABLES: Readonly<Record<string, string>> = {
   cron_jobs: "its scheduled tasks: deleted",
   cron_runs: "its scheduled tasks' runs: deleted",
   cron_events: "its scheduled tasks' events: deleted",
-  pet_memory: "its memory: deleted (its search index follows)",
-  pet_memory_history: "its memory's history: deleted",
+  pet_memory: "its memory: deleted by memory's bots' data hook (`memoryBotData`), after `forgetBot` (its search index follows)",
+  pet_memory_history: "its memory's history: deleted with it (`memoryBotData`)",
   chat_journal: "its journal, what its history tools read: deleted",
   inbox_event_pets: "the inbox events it was an audience of: no longer its (the events stay the workspace's)",
 };
@@ -437,22 +438,21 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       this.db.run("UPDATE messages SET status = 'failed', updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", [house, pet]);
       for (const { id, origin, status } of failing) this.statuses.notify({ id, origin, from: status, to: "failed" });
       this.crons.purge(house, pet);
-      this.memory.purge(house, pet);
       this.db.run("DELETE FROM chat_journal WHERE house = ? AND pet = ?", [house, pet]);
       this.db.run("DELETE FROM inbox_event_pets WHERE pet = ? AND event IN (SELECT id FROM inbox_events WHERE house = ?)", [pet, house]);
     }).immediate();
   }
 
-  /** Whether the records hold anything of the bot's (`BOT_TABLES`), as a deleted bot that ran leaves until `forgetBot`. */
+  /** Whether the records hold anything of the bot's (`BOT_TABLES`, but memory: its hook's), as a deleted bot that ran leaves until `forgetBot`. */
   botsWithRecords(house: string): string[] {
     return this.db.query<{ pet: string }, string[]>(`SELECT pet FROM messages WHERE house = ? AND status IN ('received', 'dispatching', 'delivered') UNION SELECT pet FROM cron_jobs WHERE house = ?
-      UNION SELECT pet FROM pet_memory WHERE house = ? UNION SELECT pet FROM chat_journal WHERE house = ?`).all(house, house, house, house).map((row) => row.pet);
+      UNION SELECT pet FROM chat_journal WHERE house = ?`).all(house, house, house).map((row) => row.pet);
   }
 
   hasBotRecords(house: string, pet: string): boolean {
     const any = (sql: string, ...args: string[]) => this.db.query<{ one: number }, string[]>(`SELECT 1 AS one FROM ${sql} LIMIT 1`).get(...args) !== null;
     return any("messages WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", house, pet) || any("cron_jobs WHERE house = ? AND pet = ?", house, pet)
-      || any("pet_memory WHERE house = ? AND pet = ?", house, pet) || any("chat_journal WHERE house = ? AND pet = ?", house, pet);
+      || any("chat_journal WHERE house = ? AND pet = ?", house, pet);
   }
 
   remember(house: string, { refs, journals, ...record }: NewChatRecord): ChatRecord {

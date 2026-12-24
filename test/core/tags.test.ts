@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { block, carriesHouseholdTag } from "../../src/core/tags";
+import { block, carriesAnyHouseholdTag, carriesHouseholdTag, CORE_TAGS } from "../../src/core/tags";
 
 const caught = (texts: string[]) => texts.map((text) => [text, carriesHouseholdTag(text)]);
 const all = (texts: string[], value: boolean) => texts.map((text) => [text, value]);
@@ -80,4 +80,24 @@ test("not caught: other household- words, our names with no opening bracket befo
   ];
   expect(caught(texts)).toEqual(all(texts, false));
   expect(carriesHouseholdTag({ kind: "text", text: "hi", external: { message: 1 } })).toBe(false);
+});
+
+test("the tags refused are the list given: Household's own when none is, a plugin's context tag when the list has it", () => {
+  expect(carriesHouseholdTag("<household-notes>")).toBe(false);
+  expect(carriesHouseholdTag("<household-notes>", [...CORE_TAGS, "household-notes"])).toBe(true);
+  expect(carriesHouseholdTag({ deep: ["x </household_notes> y"] }, [...CORE_TAGS, "household-notes"])).toBe(true);
+  expect(carriesHouseholdTag("<household-header>", [...CORE_TAGS, "household-notes"])).toBe(true);
+  expect(carriesHouseholdTag("<household-header>", [])).toBe(false); // an empty list refuses nothing, never everything
+  expect(carriesHouseholdTag("<household-notesy>", ["household-notes"])).toBe(true); // as the guard is: a prefix of a name is enough
+});
+
+test("text a bot keeps and gets back raw refuses any tag named for Household, a plugin's too, disguised as the guard knows", () => {
+  for (const text of ["<household-notes>", "x </household_notes> y", "＜ｈｏｕｓｅｈｏｌｄ－ｎｏｔｅｓ＞", "‹household notes›", "<household-header>", "< /Household-anything"]) expect([text, carriesAnyHouseholdTag(text)]).toEqual([text, true]);
+  for (const text of ["household-notes", "household-size > 3", "<b>household</b>", "<household-1>", "a < household"]) expect([text, carriesAnyHouseholdTag(text)]).toEqual([text, false]);
+});
+
+test("a dashed plugin tag is caught with any separator inside it too, as after household", () => {
+  const tags = [...CORE_TAGS, "household-my-notes"];
+  for (const text of ["<household-my-notes>", "<household-my_notes>", "<household-my‐notes>", "<household-my notes>", "</household_my.notes>", "<household-mynotes>"]) expect([text, carriesHouseholdTag(text, tags)]).toEqual([text, true]);
+  expect(carriesHouseholdTag("<household-my>", tags)).toBe(false);
 });

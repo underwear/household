@@ -165,7 +165,7 @@ const botIntent = (self: Deletions, args: unknown[]) => self.all().some((intent)
 const WINDOWS = [
   { name: "the VM gone, its files not yet started", files: "keep", crash: () => crashAtSync(Deletions.prototype, "purging", botIntent), home: "there", memory: true },
   { name: "purging recorded, no archive named yet", files: "keep", crash: () => crashAtSync(Deletions.prototype, "archiveAt", botIntent), home: "there", memory: true },
-  { name: "the archive named, the memory not exported", files: "keep", crash: () => crashAt(HomeArchive.prototype, "writeMemory"), home: "there", memory: true },
+  { name: "the archive named, the memory not exported", files: "keep", crash: () => crashAt(HomeArchive.prototype, "writeArchived"), home: "there", memory: true },
   { name: "the memory exported, the home not moved", files: "keep", crash: () => crashAt(HomeArchive.prototype, "keep"), home: "there", memory: true, exported: true },
   { name: "the home moved, not recorded", files: "keep", crash: () => crashAt(HomeArchive.prototype, "keep", "after"), home: "archived", memory: true, exported: true },
   { name: "the home moved and recorded, the records not cleared", files: "keep", crash: () => crashAtSync(SqliteStore.prototype, "forgetBot", (_self, args) => args[1] === FIXTURE.bot), home: "archived", memory: true, exported: true },
@@ -1881,6 +1881,23 @@ test("deleting a workspace takes the records of a bot from before the upgrade th
     await callControl(f.paths.socket, "/reload");
     await waitFor(() => f.runtime.containers.get(vmOf(FIXTURE.bot))?.state === "running", 5000);
     expect(held(f)).toEqual(NOTHING);
+  } finally { await daemon.stop(); }
+}, 30_000);
+
+test("deleting a workspace takes a bot's data a keeper of bots' data still holds when nothing else is left of it (its memory alone)", async () => {
+  const f = await householdFixture();
+  await handRemovedBeforeUpgrade(f, "deleted");
+  // Everything of it in the records gone but its memory, which is its keeper's (memory's bots' data hook).
+  f.read((store) => {
+    store.forgetBot(FIXTURE.house, FIXTURE.bot);
+    // Nor bound to a connection any more.
+    store.set("house.connectors.google.v1", store.get("house.connectors.google.v1")!.replace(`"pets":["${FIXTURE.bot}"]`, '"pets":[]'));
+  });
+  const daemon = await f.start();
+  try {
+    expect([existsSync(homeOf(f)), incarnationOf(f, FIXTURE.bot), held(f)]).toMatchObject([false, undefined, { crons: 0, queue: 0, memory: 3 }]);
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}?files=delete`))!.status).toBe(200);
+    expect(held(f).memory).toBe(0);
   } finally { await daemon.stop(); }
 }, 30_000);
 

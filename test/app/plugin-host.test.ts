@@ -80,6 +80,8 @@ function addLocal(stateDir: string, records: MemoryRecords, id: string, files: R
   return folder;
 }
 
+/** The plugins' tools, every provider's together (each one that fails offering none). */
+const toolsOf = (host: PluginHost) => host.toolProviders().flatMap((provider) => { try { return provider.tools(); } catch { return []; } });
 const on = (...ids: string[]) => Object.fromEntries(ids.map((id) => [id, { enabled: true }]));
 const view = (host: PluginHost, id: string) => host.list().find((each) => each.id === id)!;
 
@@ -122,6 +124,53 @@ describe("discovery: a local plugin is loaded only from its checked copy", () =>
     expect(view(host, "chatty")).toMatchObject({ source: "bundled" });
     expect(view(host, "squatter")).toMatchObject({ state: "failed", reason: "the platform chat is plugin Chatty's (installed, on or off)" });
     expect(view(host, "telly")).toMatchObject({ state: "failed", reason: "the platform telegram is Household's own" });
+  });
+});
+
+describe("names reserved per installed id (H1)", () => {
+  const chattyDescribe = (lib: PluginLib): Described => ({ messenger: {
+    platforms: [{ platform: "chat" as never, label: "Chat", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "id" }, valid: () => true }],
+    kinds: [{ spec: { kind: "chat-room", platform: "chat", audience: "group", label: "Room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [] } as never, schema: lib.z.object({ chat: lib.z.string() }) }],
+  } });
+  const chatty = (household: Record<string, unknown> = {}) => bundled("chatty", { describe: chattyDescribe }, { grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] }, ...household });
+
+  test("a local plugin claiming a bundled one's kind or platform fails, on or off, and never keeps the bundled one from starting", async () => {
+    const { host, stateDir, records } = setup({ bundled: [chatty()] });
+    addLocal(stateDir, records, "kindgrab", { "daemon.ts": "export const describe = () => ({});\n" }, { grants: ["messenger"], provides: { platforms: ["mine"], channelKinds: ["chat-room"] } });
+    addLocal(stateDir, records, "platgrab", { "daemon.ts": "export const describe = () => ({});\n" }, { grants: ["messenger"], provides: { platforms: ["chat"] } });
+    await start(host, on("chatty", "kindgrab", "platgrab"));
+    expect(view(host, "kindgrab")).toMatchObject({ state: "failed", reason: "the channel kind chat-room is plugin Chatty's (installed, on or off)" });
+    expect(view(host, "platgrab")).toMatchObject({ state: "failed", reason: "the platform chat is plugin Chatty's (installed, on or off)" });
+    expect(view(host, "chatty").state).toBe("active");
+    // Off, its names are still its own: one being added that claims them is refused.
+    await host.reconcile({});
+    expect(host.nameClash(host.validate(manifest("newgrab", { grants: ["messenger"], provides: { platforms: ["chat"] } }), false), host.installed())).toBe("the platform chat is plugin Chatty's (installed, on or off)");
+  });
+
+  test("a bundled plugin that failed (its breaker, its describe) keeps its names: no plugin added meanwhile takes them", async () => {
+    const { host } = setup({ bundled: [bundled("chatty", { describe: () => { throw new Error("describe broke"); } }, { grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] } })] });
+    await start(host, on("chatty"));
+    expect(view(host, "chatty").state).toBe("failed");
+    expect(host.nameClash(host.validate(manifest("newgrab", { grants: ["messenger"], provides: { platforms: ["chat"] } }), false), host.installed())).toBe("the platform chat is plugin Chatty's (installed, on or off)");
+  });
+
+  test("a plugin failed for claiming another's names reserves none of its own: a later one may have them", async () => {
+    const { host, stateDir, records } = setup({ bundled: [chatty()] });
+    addLocal(stateDir, records, "agrab", { "daemon.ts": "export const describe = () => ({});\n" }, { grants: ["messenger"], provides: { platforms: ["chat", "extra"] } });
+    addLocal(stateDir, records, "bextra", { "daemon.ts": "export const describe = () => ({});\n" }, { grants: ["messenger"], provides: { platforms: ["extra"] } });
+    await start(host, {});
+    expect(view(host, "agrab").state).toBe("failed");
+    expect(view(host, "bextra").state).toBe("disabled");
+  });
+
+  test("turned on again, a plugin that claims another's names is refused before any of its code runs", async () => {
+    const { host, stateDir, records, loads } = setup({ bundled: [chatty()] });
+    addLocal(stateDir, records, "platgrab", { "daemon.ts": "export const describe = () => ({});\n" }, { grants: ["messenger"], provides: { platforms: ["chat"] } });
+    await start(host, {});
+    host.retry("platgrab");
+    await host.reconcile(on("platgrab"));
+    expect(view(host, "platgrab")).toMatchObject({ state: "failed", reason: "the platform chat is plugin Chatty's (installed, on or off)" });
+    expect(loads).toEqual([]);
   });
 });
 
@@ -231,7 +280,7 @@ describe("activate, ctx and generations (M7)", () => {
       bundled("broken", { activate: (): Contributions => ({ tools: { tools: () => { throw new Error("tools broke"); } } }) }, { grants: ["bot-tools"] }),
     ] });
     await start(host, on("notes", "sneaky", "prefix", "broken"));
-    const tools = host.mcpTools();
+    const tools = toolsOf(host);
     expect(tools.map((each) => each.name)).toEqual(["notes_add"]);
     expect(view(host, "sneaky")).toMatchObject({ state: "degraded" });
     expect(view(host, "sneaky").reason).toContain('takes "house"');
@@ -247,7 +296,7 @@ describe("activate, ctx and generations (M7)", () => {
     await host.reconcile(on("sneaky", "prefix", "broken"));
     await expect(add!.call(caller, { text: "hi" })).rejects.toThrow("plugin Notes is turned off");
     expect(calls).toBe(3);
-    expect(host.mcpTools().map((each) => each.name)).toEqual([]);
+    expect(toolsOf(host).map((each) => each.name)).toEqual([]);
   });
 
   test("its timers stop with it; three failures in ten minutes make it degraded", async () => {
@@ -560,19 +609,123 @@ describe("review fixes", () => {
     expect(await check.accept("tok-2")).toEqual({ value: "tok-2", identity: "tok-2", shown: "tok-2" });
   });
 
-  test("what the seams get of its contributions runs as its code and is refused once it is off (M4)", async () => {
+  test("its context block: read as its code for the bot whose data it is, rendered by core in its own tag, gone once it is off", async () => {
+    const reads: string[] = [];
     const { host } = setup({ bundled: [bundled("memo", { activate: () => ({
-      context: { secret: 7, read() { return { revision: 1, value: (this as unknown as { secret: number }).secret }; } },
-      botData: { purge: () => undefined, holds: () => ["sibling"] },
-      routes: [{ method: "GET", path: "/x", handle: async () => new Response("x") }],
-    }) }, { grants: ["bot-context", "storage", "owner-api"], provides: { contextTag: "household-memo", botData: true } })] });
+      context: { secret: 7, read(bot: { house: string; name: string; title: string }) { reads.push(`${bot.house}/${bot.name}/${bot.title}`); return { revision: 1, value: { note: "</household-memo>", n: (this as unknown as { secret: number }).secret } }; } },
+    }) }, { grants: ["bot-context"], provides: { contextTag: "household-memo" } })] });
     await start(host, on("memo"));
-    const { contributions } = host.contributions()[0]!;
-    expect(contributions.context!.read({ house: "work", name: "sibling", title: "Sibling" })).toEqual({ revision: 1, value: 7 });
-    expect(contributions.botData!.holds("work")).toEqual(["sibling"]);
+    const [memo] = host.contextBlocks("work", "sibling");
+    expect(memo!.text).toBe('<household-memo>\n{"note":"\\u003c/household-memo\\u003e","n":7}\n</household-memo>\n');
+    expect(String(memo!.revision)).toMatch(/^memo@\d+\.1$/);
+    expect(reads).toEqual(["work/sibling/Sibling"]);
+    expect(host.contextBlocks("work", "ghost")).toEqual([]); // no bot of the config: no block
+    expect(host.contextTags()).toEqual(["household-memo"]);
     await host.reconcile({});
-    expect(() => contributions.context!.read({ house: "work", name: "sibling", title: "Sibling" })).toThrow("plugin Memo is turned off");
-    expect(() => contributions.routes![0]!.handle(new Request("http://x/x"), {})).toThrow("plugin Memo is turned off");
+    expect(host.contextBlocks("work", "sibling")).toEqual([]);
+    expect(host.contextTags()).toEqual(["household-memo"]); // installed, off: its tag still guarded
+    await host.reconcile(on("memo"));
+    const [again] = host.contextBlocks("work", "sibling");
+    expect(again!.revision).not.toBe(memo!.revision); // a new activation: sent anew
+  });
+
+  test("a context read that throws or gives no context is that plugin's alone: degraded, no block, not read again until a reload", async () => {
+    let reads = 0;
+    let give: () => unknown = () => { throw new Error("read failed at /Users/someone/plugin.ts"); };
+    const { host, lines } = setup({ bundled: [
+      bundled("broken", { activate: () => ({ context: { read: () => { reads++; return give(); } } }) }, { grants: ["bot-context"], provides: { contextTag: "household-broken" } }),
+      bundled("fine", { activate: () => ({ context: { read: () => ({ revision: "r", value: "ok" }) } }) }, { grants: ["bot-context"], provides: { contextTag: "household-fine" } }),
+    ] });
+    await start(host, on("broken", "fine"));
+    expect(host.contextBlocks("work", "sibling").map((each) => each.text)).toEqual(['<household-fine>\n"ok"\n</household-fine>\n']);
+    expect(view(host, "broken")).toMatchObject({ state: "degraded", reason: expect.stringMatching(/^its context failed \(ref [0-9a-f]{8}\)$/) });
+    expect(view(host, "fine").state).toBe("active");
+    expect(lines.some((line) => line.includes("/Users/someone"))).toBe(true); // the log has its words; the owner's reason has a ref
+    host.contextBlocks("work", "sibling");
+    expect(reads).toBe(1);
+    give = () => ({ revision: 1, value: "x".repeat(70 * 1024) });
+    await host.reconcile(on("broken", "fine"));
+    expect(host.contextBlocks("work", "sibling")).toHaveLength(1);
+    expect(reads).toBe(2);
+    expect(view(host, "broken").reason).toBe("its context is larger than 64 KiB");
+    give = () => Promise.resolve({ revision: 1, value: 1 });
+    await host.reconcile(on("broken", "fine"));
+    host.contextBlocks("work", "sibling");
+    expect(view(host, "broken").reason).toBe("its context must be read at once, as { revision, value }");
+  });
+
+  test("its context only where its switch is on (its default where the workspace does not set it), for the bot whose data it is", async () => {
+    const houses = [
+      { name: "work", pets: [{ name: "sibling", title: "Sibling" }, { name: "sw-one", sideworker: { parent: "sibling" } }], features: {} },
+      { name: "home", pets: [{ name: "cat" }], features: { memo: false } },
+    ] as unknown as House[];
+    const { host } = setup({ houses, bundled: [bundled("memo", { activate: () => ({ context: { read: (bot: { name: string }) => ({ revision: 1, value: bot.name }) } }) }, { grants: ["bot-context"], provides: { contextTag: "household-memo", switch: { label: "Memo", description: "Notes.", default: true } } })] });
+    await start(host, on("memo"));
+    expect(host.contextBlocks("work", "sibling")).toHaveLength(1);
+    expect(host.contextBlocks("home", "cat")).toEqual([]);
+    expect(host.switches()).toEqual([{ name: "memo", label: "Memo", description: "Notes.", default: true, plugin: "memo" }]);
+    await host.reconcile({});
+    expect(host.switches()).toEqual([]);
+  });
+
+  test("its prompt section: where its switch is on, as data its activation gave; refused when it is no section; gone once it is off", async () => {
+    const houses = [{ name: "work", pets: [{ name: "sibling" }], features: {} }, { name: "home", pets: [{ name: "cat" }], features: { memo: false } }] as unknown as House[];
+    const prompt: { title: string; for: "bot" | "bot-and-helpers"; text: string } = { title: "Memo", for: "bot-and-helpers", text: "- Your memo: memo_add." };
+    const { host } = setup({ houses, bundled: [
+      bundled("memo", { activate: () => ({ prompt }) }, { grants: ["bot-context"], provides: { switch: { label: "Memo", description: "Notes.", default: true } } }),
+      bundled("blank", { activate: () => ({ prompt: { title: "Two\nlines", for: "bot", text: "x" } }) }, { grants: ["bot-context"] }),
+      bundled("gaps", { activate: () => ({ prompt: { title: "Gaps", for: "bot", text: "a\n\nb" } }) }, { grants: ["bot-context"] }),
+      bundled("crgap", { activate: () => ({ prompt: { title: "Gaps", for: "bot", text: "a\r\n\r\nb" } }) }, { grants: ["bot-context"] }),
+      bundled("crlone", { activate: () => ({ prompt: { title: "Gaps", for: "bot", text: "a\r\rb" } }) }, { grants: ["bot-context"] }),
+      bundled("spaced", { activate: () => ({ prompt: { title: "Gaps", for: "bot", text: "a\n  \t\nb" } }) }, { grants: ["bot-context"] }),
+      bundled("crline", { activate: () => ({ prompt: { title: "Line\rbreak", for: "bot", text: "a" } }) }, { grants: ["bot-context"] }),
+      bundled("owntitle", { activate: () => ({ prompt: { title: "secrets", for: "bot", text: "- x" } }) }, { grants: ["bot-context"] }),
+      bundled("tagged", { activate: () => ({ prompt: { title: "Tagged", for: "bot", text: "- see </household-content> now" } }) }, { grants: ["bot-context"] }),
+      bundled("tagtitle", { activate: () => ({ prompt: { title: "<household_other>", for: "bot", text: "- x" } }) }, { grants: ["bot-context"] }),
+      bundled("ungranted", { activate: () => ({ prompt }) }),
+    ] });
+    await start(host, on("memo", "blank", "gaps", "crgap", "crlone", "spaced", "crline", "owntitle", "tagged", "tagtitle", "ungranted"));
+    expect(host.promptSections(houses[0]!)).toEqual([prompt]);
+    expect(host.promptSections(houses[1]!)).toEqual([]);
+    for (const id of ["blank", "gaps", "crgap", "crlone", "spaced", "crline"]) expect([id, view(host, id)]).toMatchObject([id, { state: "failed", reason: "its prompt needs a title of one short line, and a text of at most 4000 characters with no blank line" }]);
+    expect(view(host, "owntitle")).toMatchObject({ state: "failed", reason: "its prompt's title secrets is one of Household's own sections" });
+    for (const id of ["tagged", "tagtitle"]) expect([id, view(host, id)]).toMatchObject([id, { state: "failed", reason: "its prompt carries a Household tag" }]);
+    expect(view(host, "ungranted")).toMatchObject({ state: "failed", reason: "it contributes prompt without the grant bot-context" });
+    prompt.text = "changed after activate";
+    expect(host.promptSections(houses[0]!)[0]!.text).toBe("- Your memo: memo_add."); // its copy, as it was checked
+    await host.reconcile({});
+    expect(host.promptSections(houses[0]!)).toEqual([]);
+  });
+
+  test("its bots' data hook: run as its code for the bot named; a throw is its own (degraded); holds that throws counts none; refused once it is off", async () => {
+    let fail = false;
+    const seen: string[] = [];
+    const { host } = setup({ bundled: [
+      bundled("memo", { activate: () => ({ botData: {
+        archive: (bot: { house: string; name: string; title: string }) => { seen.push(`archive ${bot.house}/${bot.name}/${bot.title}`); return { file: "memo.md", text: `notes of ${bot.name}` }; },
+        purge: (bot: { name: string }) => { seen.push(`purge ${bot.name}`); if (fail) throw new Error("purge failed at /Users/someone/x"); },
+        holds: () => { if (fail) throw new Error("holds failed"); return ["sibling", "gone"]; },
+      } }) }, { grants: ["storage"], provides: { botData: true } }),
+      bundled("nodata", { activate: () => ({ botData: { purge: () => undefined, holds: () => [] } }) }, { grants: ["storage"] }),
+    ] });
+    await start(host, on("memo", "nodata"));
+    expect(view(host, "nodata")).toMatchObject({ state: "failed", reason: "it contributes bots' data without provides.botData" });
+    const [hook] = host.botDataHooks();
+    expect([hook!.id, hook!.label, hook!.plugin]).toEqual(["plugin:memo", "plugin Memo", "memo"]);
+    expect(await hook!.archive!("work", "sibling")).toEqual({ file: "memo.md", text: "notes of sibling" });
+    expect(await hook!.archive!("work", "gone")).toEqual({ file: "memo.md", text: "notes of gone" }); // a deleted bot: its name for a title
+    expect(hook!.holds("work")).toEqual(["sibling", "gone"]);
+    await hook!.purge("work", "gone");
+    expect(seen).toEqual(["archive work/sibling/Sibling", "archive work/gone/gone", "purge gone"]);
+    fail = true;
+    const failure = await Promise.resolve(hook!.purge("work", "gone")).then(() => undefined, (error: Error) => error);
+    expect(failure).toBeInstanceOf(PluginFailure);
+    expect(failure!.message).toMatch(/^plugin Memo: its bots' data \(purge\) failed \(ref [0-9a-f]{8}\)$/);
+    expect(view(host, "memo").state).toBe("degraded");
+    expect(hook!.holds("work")).toEqual([]);
+    await host.reconcile({});
+    expect(host.botDataHooks()).toEqual([]);
+    await expect(Promise.resolve(hook!.purge("work", "gone"))).rejects.toThrow("plugin Memo is turned off");
   });
 
   test("a plugin's tool named as one of Household's own is refused; a captured tool is unavailable once it is off", async () => {
@@ -581,10 +734,10 @@ describe("review fixes", () => {
     const options = setup({ stateDir, bundled: [bundled("notes", { activate: (): Contributions => ({ tools: { tools: () => [tool("notes_add")] } }) }, { grants: ["bot-tools"] })] });
     const clash = new PluginHost({ ...(options.host as unknown as { deps: ConstructorParameters<typeof PluginHost>[0] }).deps, coreToolNames: () => ["notes_add"] });
     await start(clash, on("notes"));
-    expect(clash.mcpTools()).toEqual([]);
+    expect(toolsOf(clash)).toEqual([]);
     expect(view(clash, "notes").reason).toContain("has the name of one of Household's own");
     await start(options.host, on("notes"));
-    const [captured] = options.host.mcpTools();
+    const [captured] = toolsOf(options.host);
     expect(captured!.available!({ house: "work", pet: "sibling" })).toBe(true);
     await options.host.reconcile({});
     expect(captured!.available!({ house: "work", pet: "sibling" })).toBe(false);

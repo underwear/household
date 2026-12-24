@@ -41,3 +41,18 @@ test("migrateOne brings one owner up to date, in its own transaction", () => {
   expect(() => new SqlitePluginRecords(file).list()).toThrow("cannot be read");
   file.close();
 });
+
+test("a deleted bot's data a plugin still keeps is one pending row per plugin and incarnation, kept for its next activation", () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    store.plugins.addPending({ plugin: "notes", house: "work", pet: "sibling", incarnation: "i1", archive: "work/sibling-20261224T000000Z" }, 5);
+    store.plugins.addPending({ plugin: "notes", house: "work", pet: "sibling", incarnation: "i1" }, 6); // a deletion step run again
+    store.plugins.addPending({ plugin: "notes", house: "work", pet: "sibling", incarnation: "i2" }, 7);
+    store.plugins.addPending({ plugin: "diary", house: "work", pet: "sibling" }, 8);
+    expect(store.plugins.pendingOf("notes").map(({ id: _id, ...row }) => row)).toEqual([
+      { plugin: "notes", house: "work", pet: "sibling", incarnation: "i1", archive: "work/sibling-20261224T000000Z", createdAt: 5 },
+      { plugin: "notes", house: "work", pet: "sibling", incarnation: "i2", createdAt: 7 },
+    ]);
+    expect(store.plugins.pendingOf("diary")).toMatchObject([{ house: "work", pet: "sibling", createdAt: 8 }]);
+  } finally { store.close(); }
+});

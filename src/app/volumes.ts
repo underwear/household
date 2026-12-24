@@ -3,7 +3,7 @@ import { CLOCK, type Clock } from "../core/clock";
 import { cardText, html } from "../core/card";
 import { HouseholdError } from "../core/errors";
 import { petDisplay, withoutPets, type House, type Household } from "../core/household";
-import { carriesHouseholdTag } from "../core/tags";
+import { carriesAnyHouseholdTag } from "../core/tags";
 import { botsTouched, describeFiles, nestingProblem, VOLUME_ACCESS, volumeNameSchema, volumesOf, volumeTarget, type Volume, type VolumeAccess } from "../core/volumes";
 import { VOLUME_REQUEST_TOOL } from "../core/instructions";
 import type { PetIdentity } from "../infra/agent-api";
@@ -76,7 +76,7 @@ export class VolumeRequests {
     if (!["create", "update", "delete"].includes(action)) throw new HouseholdError("action must be create, update or delete");
     if (!volumeNameSchema.safeParse(args.name).success) throw new HouseholdError("name must start with a–z and contain only a–z, 0–9 or hyphens, up to 31 characters");
     const name = args.name as string;
-    if (typeof args.reason !== "string" || !args.reason.trim() || args.reason.length > 600 || /[\p{Cc}\p{Cf}]/u.test(args.reason) || carriesHouseholdTag(args.reason))
+    if (typeof args.reason !== "string" || !args.reason.trim() || args.reason.length > 600 || /[\p{Cc}\p{Cf}]/u.test(args.reason) || carriesAnyHouseholdTag(args.reason))
       throw new HouseholdError("reason must be 1–600 characters without control characters or Household tags");
     if (args.access !== undefined && !VOLUME_ACCESS.includes(args.access as VolumeAccess)) throw new HouseholdError("access must be read or write");
     if (args.path !== undefined && (typeof args.path !== "string" || args.path.length > 1024)) throw new HouseholdError("path must be a host folder: an absolute path or ~/…");

@@ -333,3 +333,20 @@ test("parked data is a warning, each entry by its folder; a parked folder that c
     { ok: false, text: `parked data in ${join(paths.stateDir, "parked", "broken")} cannot be read (it has no plain parked.json): an export refuses until it is fixed or moved out of ${join(paths.stateDir, "parked")}` },
   ]);
 });
+
+test("a feature that is an installed plugin's switch: known while the config wants it on, said to be its switch while it is off", async () => {
+  const { paths, config } = await setup(healthy);
+  await house(config);
+  await config.setHouseFeatures("work", { features: { notes: true, mail: true, teleport: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }, ["notes", "mail", "teleport"]);
+  const own = (id: string, label: string, extra: Record<string, unknown> = {}) => ({ name: `household-plugin-${id}`, version: "1.0.0", type: "module", household: { id, label, description: label, entry: { daemon: "./daemon.ts" }, grants: [], provides: { switch: { label, description: label, default: true } }, ...extra } });
+  // A local plugin's copy in the state dir (its manifest read, no code run), off; a bundled one, on by default.
+  mkdirSync(join(paths.stateDir, "plugins", "notes"), { recursive: true });
+  writeFileSync(join(paths.stateDir, "plugins", "notes", "package.json"), JSON.stringify(own("notes", "Notes")));
+  const bundled = [{ manifest: own("mail", "Mail", { defaultEnabled: true }), load: async () => ({}) }];
+  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb, bundled });
+  const features = findings.filter((finding) => finding.warning && finding.text.includes("feature")).map((finding) => finding.text);
+  expect(features).toEqual([
+    "workspace work: feature 'notes' is plugin Notes's switch; the plugin is off: it is kept as written, and applies once the plugin is on",
+    "workspace work: feature 'teleport' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored",
+  ]);
+});

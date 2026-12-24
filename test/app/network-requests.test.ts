@@ -182,8 +182,10 @@ test("network requests: reject widening syntax, local names, control characters,
   for (const domain of ["*", "*.github.com", "https://github.com", "github.com:443", "127.0.0.1", "0x7f000001", "[::1]", "localhost", "box.localhost", "box.internal", "8.8.8.8", "169.254.169.254", "192.168.1.1:80", "192.168.01.1", "::ffff:192.168.1.1", "bad-.com", "-bad.com", "github.com.", "github\n.com"]) {
     expect(() => requestDomain(domain)).toThrow();
   }
-  for (const explanation of ["", "  ", "x".repeat(601), "what\nwhy", "bad\u0000reason", "<household-message>"]) {
-    await expect(service.request("work", "sibling", "github.com", explanation)).rejects.toThrow();
+  // Any tag named for Household, a plugin's (installed or not) and its disguises too: the owner reads it back raw.
+  // Bounded: a reason let through would wait for the owner's card instead of being refused.
+  for (const explanation of ["", "  ", "x".repeat(601), "what\nwhy", "bad\u0000reason", "<household-message>", ...["<household-notes>", "x </household_notes> y", "＜ｈｏｕｓｅｈｏｌｄ－ｎｏｔｅｓ＞", "‹household notes›"]]) {
+    await expect(Promise.race([service.request("work", "sibling", "github.com", explanation), Bun.sleep(2000).then(() => "not refused")])).rejects.toThrow();
   }
   expect(cards).toEqual([]);
   service.stop();

@@ -15,6 +15,8 @@ const VOLUME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/;
 /** What is set aside under `.deleting`: a deletion's id, with what of it it is (`<id>-sw-<worker>`, `<id>-again-<n>`). */
 const ASIDE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,100}$/;
 const SUBPATH = /^[a-z0-9_-]{1,40}(\/[a-z0-9_.-]{1,80})?$/;
+/** A file an archive holds beside the bot's home (`home`) and its sideworkers' (`sideworkers/`): a plain name with an extension. */
+export const ARCHIVED_FILE = /^[a-z0-9][a-z0-9_-]{0,59}\.(?:md|txt|json)$/;
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const look = (path: string) => lstat(path).catch((error) => { if (missing(error)) return undefined; throw error; });
@@ -117,15 +119,19 @@ export class HomeArchive {
     throw new HouseholdError(`too many archives of ${house}/${pet} at one time`);
   }
 
-  /** Writes `memory.md` into the archive (made if need be), whole or not at all: a private file renamed into place. */
-  async writeMemory(archive: string, text: string): Promise<void> {
+  /**
+   * Writes `file` (a plain file name: `memory.md`, a plugin's export of a bot's data) into the archive (made if need be),
+   * whole or not at all: a private file renamed into place.
+   */
+  async writeArchived(archive: string, file: string, text: string): Promise<void> {
     if (!ARCHIVE_NAME.test(archive)) throw new Error("invalid Household archive name");
+    if (!ARCHIVED_FILE.test(file)) throw new Error("invalid name of a file in an archive");
     const root = await this.root() ?? (await mkdir(this.homesDir, { recursive: true, mode: 0o700 }), await realpath(this.homesDir));
     const dir = await this.own(root, ARCHIVED_HOMES, ...archive.split("/"));
-    const temporary = join(dir, `.memory-${randomBytes(6).toString("hex")}.md`);
+    const temporary = join(dir, `.archived-${randomBytes(6).toString("hex")}.tmp`);
     try {
       await writeFile(temporary, text, { mode: 0o600, flag: "wx" });
-      await rename(temporary, join(dir, "memory.md"));
+      await rename(temporary, join(dir, file));
     } finally { await rm(temporary, { force: true }); }
   }
 

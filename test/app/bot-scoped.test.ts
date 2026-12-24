@@ -7,6 +7,7 @@ import { join } from "node:path";
 import type { SenderRef } from "../../src/core/channel";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
 import { BOT_TABLES, BOT_TABLES_KEPT, SqliteStore } from "../../src/infra/sqlite-store";
+import { memoryBotData } from "../../src/app/bot-data";
 import { tempDir } from "../helpers";
 
 /** Columns that name a bot, or a row of one: who, where (its place), and references to its tasks and messages. */
@@ -65,8 +66,12 @@ test("each table a bot's deletion clears, filled by its own producer, holds noth
   // Each table the scan lists has a row of the bot before (but the events of a task, which follow its runs).
   for (const [table, rows] of Object.entries(before)) if (table !== "cron_events") expect([table, rows > 0]).toEqual([table, true]);
   const again = new SqliteStore(path);
-  again.forgetBot("work", "sibling");
-  again.forgetBot("work", "sibling"); // idempotent
+  // The records, then the keepers of bots' data (core memory's hook), as a deletion clears them.
+  const memory = memoryBotData(again.memory, Date.now);
+  expect(memory.holds("work").sort()).toEqual(["chair", "sibling"]);
+  for (let i = 0; i < 2; i++) { again.forgetBot("work", "sibling"); memory.purge("work", "sibling"); } // idempotent
+  expect(memory.holds("work")).toEqual(["chair"]);
+  expect([again.hasBotRecords("work", "sibling"), again.botsWithRecords("work").includes("sibling")]).toEqual([false, false]);
   again.close();
   const after = new Database(path, { readonly: true });
   try {

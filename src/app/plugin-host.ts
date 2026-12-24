@@ -5,6 +5,11 @@ import { HouseholdError } from "../core/errors";
 import { QUEUED_UNAVAILABLE, type Channel } from "../core/channel";
 import type { MessengerContribution, MessengerDescription, Opened } from "../core/messenger";
 import type { House } from "../core/household";
+import type { RegisteredFeature } from "../core/house-features";
+import type { ContextBlock } from "../core/context";
+import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
+import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
+import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
 import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { ManifestError, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -14,6 +19,8 @@ import { parseManifestText } from "../core/plugin-manifest";
 import type { BundledPlugin } from "./plugins";
 import type { LocalLoad } from "./plugin-loader";
 import type { StartMarker } from "./plugin-breaker";
+import { pluginSwitch, type ToolProvider } from "./agent-routes";
+import type { BotDataHook } from "./bot-data";
 
 /*
  * The plugin host (p3-design.md §3): which plugins there are (bundled ones from the registry, local ones from their
@@ -31,6 +38,10 @@ export const IN_FLIGHT_WAIT_MS = 5_000;
 /** Timer callbacks failing this often within `TIMER_WINDOW_MS` make the plugin degraded. */
 const TIMER_FAILURES = 3;
 const TIMER_WINDOW_MS = 10 * 60_000;
+/** The most a plugin's context block may hold (its value as JSON): what a bot is sent with its messages. */
+export const CONTEXT_MAX_CHARS = 64 * 1024;
+/** The longest text of a plugin's prompt section: what every agent it reaches is told at the start of each session. */
+export const PROMPT_MAX_CHARS = 4000;
 /** Names a tool's input may not have at any depth: who calls comes from core, never from arguments. */
 const IDENTITY_PROPERTIES = new Set(["house", "workspace", "pet", "bot", "agent"]);
 
@@ -96,6 +107,13 @@ export interface PluginView {
   provides: string[];
 }
 
+/** A plugin's owner route as the API dispatches it (`ownerRoutes`). */
+export interface OwnerRoute {
+  method: string;
+  segments: RouteSegment[];
+  handle(request: Request, params: Record<string, string>): Promise<Response>;
+}
+
 /** One plugin the host knows. */
 interface Entry {
   id: string;
@@ -108,6 +126,8 @@ interface Entry {
   state: PluginState;
   reason?: string;
   breaker?: true;
+  /** Failed for claiming names another installed plugin (or core) has: it reserves none of its own (H1). */
+  clashed?: true;
   /** Wanted on by the config as last reconciled. */
   wanted: boolean;
   module?: HouseholdPlugin;
@@ -127,6 +147,10 @@ interface Activation {
   wrappers: WeakMap<object, object>;
   servers: Set<PluginServer>;
   listeners: ((settings: Record<string, unknown>) => void)[];
+  /** Its tools as the agent API's provider (`toolProviders`): one object for the activation. */
+  provider?: ToolProvider;
+  /** Its context read failed: not read again until the next reload (`reconcile`). */
+  contextFailed?: true;
 }
 
 /** Where the host's ports come from and go: the core's, reserved before any plugin runs, and those plugins hold. */
@@ -268,7 +292,11 @@ function copyContributions(raw: unknown): Contributions {
     else if (key === "context") out.context = { read: bound(value, "read") };
     else if (key === "botData") out.botData = { archive: bound(value, "archive"), purge: bound(value, "purge"), holds: bound(value, "holds") };
     else if (key === "messenger") out.messenger = { reconcile: bound(value, "reconcile") };
-    else if (key === "prompt") out.prompt = Object.freeze({ title: bound(value, "title"), for: bound(value, "for"), text: bound(value, "text") });
+    else if (key === "prompt") {
+      // Line ends as one: a CR (alone or before a line feed) is a line break, before its text is checked.
+      const lines = (field: unknown) => (typeof field === "string" ? field.replace(/\r\n?/g, "\n") : field);
+      out.prompt = Object.freeze({ title: lines(bound(value, "title")), for: bound(value, "for"), text: lines(bound(value, "text")) });
+    }
     else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle") })) : value;
     else out[key] = value;
   }
@@ -358,9 +386,9 @@ export class PluginHost {
     this.deps.marker.clear(entry.id);
   }
 
-  /** Marks the plugin degraded with `reason`, unless it is failed or off already. */
+  /** Marks the plugin degraded with `reason` (its latest failure), unless it is failed or off already. */
   private degrade(entry: Entry, reason: string): void {
-    if (entry.state !== "active") return;
+    if (entry.state !== "active" && entry.state !== "degraded") return;
     entry.state = "degraded";
     entry.reason = reason;
   }
@@ -469,12 +497,13 @@ export class PluginHost {
       if (bundled && !record.override) { this.fail(entry, "a plugin of Household's own has this id: add it with --override to replace it"); continue; }
       this.entries.set(record.id, entry);
     }
-    // Names are reserved for the plugins that had them first: bundled ones, then local ones in id order.
+    // Names are reserved for the plugins that had them first: bundled ones, then local ones in id order. One that claims
+    // another's fails and reserves none of its own; one failed otherwise (on or off, failed or not) keeps its names.
     const seen: PluginManifest[] = [];
     for (const entry of [...this.entries.values()].sort((a, b) => (a.source === b.source ? a.id.localeCompare(b.id) : a.source === "bundled" ? -1 : 1))) {
       if (!entry.manifest) continue;
       const clash = this.nameClash(entry.manifest, seen);
-      if (clash && entry.state !== "failed") this.fail(entry, clash);
+      if (clash) { if (entry.state !== "failed") this.fail(entry, clash); entry.clashed = true; continue; }
       seen.push(entry.manifest);
     }
   }
@@ -495,7 +524,7 @@ export class PluginHost {
       entry.manifest = this.validate(parseManifestText(readPluginManifest(folder)), false);
       if (entry.manifest.id !== entry.id) throw new ManifestError(`its manifest says it is ${entry.manifest.id}`);
       entry.label = entry.manifest.label;
-      if (entry.state === "failed") { entry.state = "disabled"; delete entry.reason; }
+      if (entry.state === "failed") { entry.state = "disabled"; delete entry.reason; delete entry.clashed; }
     } catch (error) {
       // Its own words for a refusal; for anything else (a file that cannot be read) a phrase, never a path.
       this.fail(entry, error instanceof HouseholdError ? error.message : "its copy in Household's state cannot be read: run `house plugin add` again");
@@ -553,6 +582,9 @@ export class PluginHost {
   /** Loads the plugin's code (registry thunk or loader) and runs its `describe` under a new describe-generation. */
   private async loadAndDescribe(entry: Entry): Promise<boolean> {
     const manifest = entry.manifest!;
+    // Its names first (H1): one that claims another installed plugin's never has its code run.
+    const clash = this.nameClash(manifest, this.installed().filter((other) => other.id !== entry.id));
+    if (clash) { this.fail(entry, clash); entry.clashed = true; return false; }
     this.deps.marker.enter(entry.id, "load");
     try {
       entry.module = await this.load(entry);
@@ -640,8 +672,10 @@ export class PluginHost {
     for (const platform of platforms) if (platform.implicitOwner !== undefined) return `its platform ${platform.platform} may not have an implicit owner`;
     const featureNames = (features ?? []).map((feature) => feature?.name);
     if (!sameSet(featureNames, manifest.provides.features ?? [])) return "the features it describes are not the ones its manifest provides";
-    const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest).map((other) => other.manifest!);
-    return this.nameClash(manifest, others);
+    const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest && !other.clashed).map((other) => other.manifest!);
+    const clash = this.nameClash(manifest, others);
+    if (clash) entry.clashed = true;
+    return clash;
   }
 
   /**
@@ -696,6 +730,27 @@ export class PluginHost {
       }
       return result.data;
     });
+  }
+
+  /**
+   * The workspace switches of the plugins on (`provides.switch`, each named by its plugin's id), by id: what the features
+   * registry adds to Household's own. A plugin off or failed has none: its tools, context and prompt go with it anyway.
+   */
+  switches(): RegisteredFeature[] {
+    return this.sorted().flatMap((entry) => {
+      const own = entry.describeGen?.alive ? entry.manifest?.provides.switch : undefined;
+      return own ? [{ name: entry.id, label: own.label, description: own.description, default: own.default, plugin: entry.id }] : [];
+    });
+  }
+
+  /**
+   * The installed plugin whose workspace switch `name` is (named by its id), when it is not on now: its label, and whether
+   * it failed. Undefined for any other name, and for a plugin on (its switch is the features registry's then).
+   */
+  switchOf(name: string): { label: string; failed?: true } | undefined {
+    const entry = this.entries.get(name);
+    if (!entry?.manifest?.provides.switch || entry.clashed || entry.describeGen?.alive) return undefined;
+    return { label: entry.label, ...(entry.state === "failed" ? { failed: true as const } : {}) };
   }
 
   /** What the plugins on now describe (wrapped): for the config's parse and the registries (P3.1). */
@@ -767,7 +822,21 @@ export class PluginHost {
     if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
     if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
     if (given.prompt !== undefined && (typeof given.prompt?.title !== "string" || typeof given.prompt?.text !== "string" || !["bot", "bot-and-helpers"].includes(given.prompt?.for))) return "its prompt needs a title, a text and whom it is for (`bot` or `bot-and-helpers`)";
+    if (given.prompt !== undefined && (!/^[^\p{Cc}\p{Cf}]{1,80}$/u.test(given.prompt.title) || !given.prompt.title.trim() || !given.prompt.text.trim() || given.prompt.text.length > PROMPT_MAX_CHARS || /(?:^|\n)[^\S\n]*(?:\n|$)/.test(given.prompt.text))) return `its prompt needs a title of one short line, and a text of at most ${PROMPT_MAX_CHARS} characters with no blank line`;
+    if (given.prompt !== undefined && CORE_SECTION_TITLES.some((title) => title.toLowerCase() === given.prompt!.title.trim().toLowerCase())) return `its prompt's title ${given.prompt.title.trim()} is one of Household's own sections`;
+    if (given.prompt !== undefined && carriesAnyHouseholdTag([given.prompt.title, given.prompt.text])) return "its prompt carries a Household tag";
     if (given.routes !== undefined && (!Array.isArray(given.routes) || given.routes.some((route) => typeof route?.handle !== "function" || typeof route?.path !== "string" || !["GET", "POST", "PUT", "DELETE"].includes(route?.method)))) return "its routes need a method, a path and handle()";
+    if (given.routes !== undefined) {
+      if (given.routes.length > 100) return "it has more than 100 routes";
+      const seen = new Set<string>();
+      for (const route of given.routes) {
+        const segments = routeSegments(entry.id, route.path);
+        if (typeof segments === "string") return `its route ${route.method} ${route.path.slice(0, 80)}: ${segments}`;
+        const shape = `${route.method} ${segments.map((segment) => ("param" in segment ? ":" : segment.literal)).join("/")}`;
+        if (seen.has(shape)) return `it has two routes ${route.method} ${route.path.slice(0, 80)}`;
+        seen.add(shape);
+      }
+    }
     return undefined;
   }
 
@@ -835,7 +904,7 @@ export class PluginHost {
   }
 
   /** Whether the plugin's workspace switch is on in `house` (its default where the workspace does not set it), for any role. */
-  private switchOn(entry: Entry, house: House | undefined): boolean {
+  private switchOn(entry: Entry, house: Pick<House, "features"> | undefined): boolean {
     if (!house) return false;
     const own = entry.manifest?.provides.switch;
     if (!own) return true;
@@ -881,28 +950,40 @@ export class PluginHost {
   // ---- what plugins contribute -------------------------------------------------------------------------------------
 
   /**
-   * The tools of every plugin on, as the agent API serves them: each refused once its activation has ended, offered only
-   * where the plugin's workspace switch is on (for any role), called with the caller core resolved. A plugin whose
-   * `tools()` throws offers none and is degraded (asked again at the next listing).
+   * The tools of every plugin on, as the agent API's providers (`AgentRoutesOptions.providers`, asked live): one per plugin
+   * with tools, the same object for its whole activation, gone the moment it is turned off. Each is its plugin's switch's
+   * (`feature`: its id, for a plugin with `provides.switch`), so its tools are offered only where that is on, for any
+   * role. A plugin whose `tools()` throws, or gives tools it may not, offers none and is degraded; the agent API asks
+   * again at its next retry (a reload).
    */
-  mcpTools(): McpTool<{ house: string; pet: string }>[] {
-    const out: McpTool<{ house: string; pet: string }>[] = [];
-    for (const entry of this.sorted()) {
+  toolProviders(): ToolProvider[] {
+    return this.sorted().flatMap((entry) => {
       const activation = entry.activation;
-      const tools = activation?.contributions.tools;
-      if (!activation?.gen.alive || !tools) continue;
-      let listed: PluginTool[];
-      try {
-        listed = this.call(entry.id, activation.gen, "its tools", () => tools.tools());
-        const problem = this.toolsProblem(entry, listed);
-        if (problem) throw new PluginFailure(entry.label, problem);
-      } catch (error) {
-        this.degrade(entry, reasonOf(error));
-        continue;
-      }
-      for (const tool of listed) out.push(this.wrapTool(entry, activation.gen, tool));
+      if (!activation?.gen.alive || !activation.contributions.tools) return [];
+      activation.provider ??= {
+        id: `plugin:${entry.id}`,
+        label: `plugin ${entry.label}'s tools`,
+        ...(entry.manifest?.provides.switch ? { feature: pluginSwitch(entry.id) } : {}),
+        tools: () => this.toolsOf(entry, activation),
+      };
+      return [activation.provider];
+    });
+  }
+
+  /** One activation's tools, checked and wrapped; its failure the plugin's (degraded) and thrown on. */
+  private toolsOf(entry: Entry, activation: Activation): McpTool<{ house: string; pet: string }>[] {
+    const tools = activation.contributions.tools;
+    if (!activation.gen.alive || !tools) throw new HouseholdError(offWords(entry.label));
+    let listed: PluginTool[];
+    try {
+      listed = this.call(entry.id, activation.gen, "its tools", () => tools.tools());
+      const problem = this.toolsProblem(entry, listed);
+      if (problem) throw new PluginFailure(entry.label, problem);
+    } catch (error) {
+      this.degrade(entry, reasonOf(error));
+      throw error;
     }
-    return out;
+    return listed.map((tool) => this.wrapTool(entry, activation.gen, tool));
   }
 
   private toolsProblem(entry: Entry, tools: unknown): string | undefined {
@@ -929,7 +1010,8 @@ export class PluginHost {
       name: tool.name,
       description: tool.description,
       inputSchema: tool.inputSchema,
-      available: (caller) => gen.alive && this.switchOn(entry, this.deps.houses().find((house) => house.name === caller.house)) && callerOf?.(caller) !== undefined,
+      // Its plugin's switch is its provider's (`feature`); here, only that it is still on and the caller one core placed.
+      available: (caller) => gen.alive && callerOf?.(caller) !== undefined,
       call: async (caller, args, signal) => {
         if (!gen.alive) throw new HouseholdError(offWords(entry.label));
         const who = callerOf?.(caller);
@@ -1028,19 +1110,125 @@ export class PluginHost {
     return line.length > MESSENGER_PROBLEM_MAX ? `${line.slice(0, MESSENGER_PROBLEM_MAX - 1)}…` : line;
   }
 
-  /** What the plugins on contribute besides tools (for the seams later slices wire: context, prompt, bots' data, routes). */
-  contributions(): { id: string; contributions: Omit<Contributions, "tools" | "messenger"> }[] {
-    return this.sorted().filter((entry) => entry.activation?.gen.alive).map((entry) => {
-      const { gen, contributions: given } = entry.activation!;
-      const guard = <A extends unknown[], R>(what: string, fn: ((...args: A) => R) | undefined) => (fn ? (...args: A): R => this.call(entry.id, gen, what, () => fn(...args)) : undefined);
-      const out: Omit<Contributions, "tools" | "messenger"> = {
-        ...(given.context ? { context: { read: guard("its context", given.context.read)! } } : {}),
-        ...(given.prompt ? { prompt: given.prompt } : {}),
-        ...(given.botData ? { botData: { ...(given.botData.archive ? { archive: guard("its bots' data (archive)", given.botData.archive)! } : {}), purge: guard("its bots' data (purge)", given.botData.purge)!, holds: guard("its bots' data (holds)", given.botData.holds)! } } : {}),
-        ...(given.routes ? { routes: given.routes.map((route) => ({ method: route.method, path: route.path, handle: guard(`its route ${route.method} ${route.path}`, route.handle)! })) } : {}),
-      };
-      return { id: entry.id, contributions: out };
+  /** The context tag of every plugin installed, on or off (H1): what the tag guard refuses besides Household's own. */
+  contextTags(): string[] {
+    return this.sorted().flatMap((entry) => (entry.manifest?.provides.contextTag ? [entry.manifest.provides.contextTag] : []));
+  }
+
+  /** A configured bot of the workspaces as last applied, as a plugin sees it; none for a name no workspace configures. */
+  private botRef(house: string, name: string): BotRef | undefined {
+    const pet = this.deps.houses().find((each) => each.name === house)?.pets.find((each) => each.name === name);
+    return pet ? { house, name: pet.name, title: pet.title ?? pet.name } : undefined;
+  }
+
+  /**
+   * The context blocks of the plugins on (`Contributions.context`), in id order, for the agent of `house` whose bot-scoped
+   * data is `bot`'s (a sideworker's parent): each plugin's switch on there, `read` run as its code under its activation,
+   * its value rendered by core as one tag-free JSON line in a block of its own tag (`provides.contextTag`). Its revision
+   * carries the activation's generation, so turned on again it is sent anew. A read that throws, or gives what is no
+   * context, is the plugin's failure: degraded, no block, not read again until the next reload. None for a name no
+   * workspace configures (a probe).
+   */
+  contextBlocks(house: string, bot: string): ContextBlock[] {
+    const ref = this.botRef(house, bot);
+    if (!ref) return [];
+    const workspace = this.deps.houses().find((each) => each.name === house);
+    const out: ContextBlock[] = [];
+    for (const entry of this.sorted()) {
+      const activation = entry.activation;
+      const context = activation?.contributions.context;
+      const tag = entry.manifest?.provides.contextTag;
+      if (!activation?.gen.alive || !context || !tag || activation.contextFailed || !this.switchOn(entry, workspace)) continue;
+      try {
+        const read: unknown = this.call(entry.id, activation.gen, "its context", () => context.read({ ...ref }));
+        if (read === undefined) continue;
+        const shown = this.contextOf(entry, read);
+        out.push({ revision: `${entry.id}@${activation.gen.id}.${shown.revision}`, text: `${block(tag, [shown.json])}\n` });
+      } catch (error) {
+        if (!activation.gen.alive) continue;
+        activation.contextFailed = true;
+        this.degrade(entry, reasonOf(error));
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The prompt sections of the plugins on (`Contributions.prompt`), in id order, for the agents of `house` (the workspace
+   * as it is being placed: its switches as that config has them): each plugin's switch on there. Data its activation gave
+   * (copied, checked then): no code of it runs here. Changing them changes the agents' instructions, and so restarts them
+   * between turns, as a feature switched does.
+   */
+  promptSections(house: Pick<House, "features">): ContributedSection[] {
+    return this.sorted().flatMap((entry) => {
+      const prompt = entry.activation?.gen.alive ? entry.activation.contributions.prompt : undefined;
+      return prompt && this.switchOn(entry, house) ? [{ title: prompt.title, for: prompt.for, text: prompt.text }] : [];
     });
+  }
+
+  /**
+   * The bots' data hooks of the plugins on (`Contributions.botData`), in id order: what a bot's deletion archives and
+   * clears of each, and the names each holds data of. Each runs as its plugin's code under its activation (refused once it
+   * is off). An archive or purge that throws is that plugin's failure (degraded) and fails the deletion step, which is
+   * tried again at the next reload, the other keepers asked all the same; a `holds` that throws counts as none (degraded).
+   */
+  botDataHooks(): BotDataHook[] {
+    return this.sorted().flatMap((entry) => {
+      const activation = entry.activation;
+      const given = activation?.gen.alive ? activation.contributions.botData : undefined;
+      if (!activation || !given) return [];
+      const ref = (house: string, pet: string): BotRef => this.botRef(house, pet) ?? { house, name: pet, title: pet };
+      const run = async <T>(what: string, fn: () => T): Promise<Awaited<T>> => {
+        try { return await this.call(entry.id, activation.gen, what, fn); } catch (error) { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; }
+      };
+      const archive = given.archive;
+      return [{
+        id: `plugin:${entry.id}`,
+        label: `plugin ${entry.label}`,
+        plugin: entry.id,
+        ...(archive ? { archive: (house: string, pet: string) => run("its bots' data (archive)", () => archive(ref(house, pet))) } : {}),
+        purge: async (house: string, pet: string) => { await run("its bots' data (purge)", () => given.purge(ref(house, pet))); },
+        holds: (house: string) => {
+          try {
+            const names: unknown = this.call(entry.id, activation.gen, "its bots' data (holds)", () => given.holds(house));
+            if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) throw new PluginFailure(entry.label, "its bots' data holds() gave no list of names");
+            return [...names];
+          } catch (error) {
+            if (error instanceof PluginFailure) this.degrade(entry, error.reason);
+            return [];
+          }
+        },
+      }];
+    });
+  }
+
+  /**
+   * The owner routes of plugin `id` (`Contributions.routes`), each with its path's segments and its handler run as the
+   * plugin's code under its activation (refused once it ends). "off" or "failed": a plugin installed but not on now (its
+   * routes answer 409, saying which); undefined: no plugin of that id.
+   */
+  ownerRoutes(id: string): OwnerRoute[] | "off" | "failed" | undefined {
+    const entry = this.entries.get(id);
+    if (!entry) return undefined;
+    const activation = entry.activation;
+    if (!activation?.gen.alive) return entry.state === "failed" ? "failed" : "off";
+    return (activation.contributions.routes ?? []).map((route) => ({
+      method: route.method,
+      segments: routeSegments(entry.id, route.path) as RouteSegment[],
+      handle: (request, params) => this.call(entry.id, activation.gen, `its route ${route.method} ${route.path}`, () => route.handle(request, params)),
+    }));
+  }
+
+  /** What a plugin's `context.read` gave, checked: a revision and a value core can render, within its bound. */
+  private contextOf(entry: Entry, read: unknown): { revision: string; json: string } {
+    if (!read || typeof read !== "object" || typeof (read as { then?: unknown }).then === "function") throw new PluginFailure(entry.label, "its context must be read at once, as { revision, value }");
+    const { revision, value } = read as { revision?: unknown; value?: unknown };
+    if ((typeof revision !== "string" && typeof revision !== "number") || String(revision).length > 200) throw new PluginFailure(entry.label, "its context's revision must be a short string or a number");
+    let json: string | undefined;
+    try { json = tagFreeJson(value); } catch { throw new PluginFailure(entry.label, "its context's value is not JSON"); }
+    if (json === undefined) throw new PluginFailure(entry.label, "its context's value is not JSON");
+    if (json.length > CONTEXT_MAX_CHARS) throw new PluginFailure(entry.label, `its context is larger than ${CONTEXT_MAX_CHARS / 1024} KiB`);
+    return { revision: String(revision), json };
   }
 
   /**
@@ -1132,7 +1320,11 @@ export class PluginHost {
         if (ok) done.push(`plugin ${entry.label} turned on`);
         continue;
       }
-      if (running && wanted.on) this.settingsChanged(entry, wanted.settings);
+      if (running && wanted.on) {
+        // A reload asks its context again, after a failure.
+        if (entry.activation) delete entry.activation.contextFailed;
+        this.settingsChanged(entry, wanted.settings);
+      }
     }
     return done;
   }
@@ -1256,9 +1448,12 @@ export class PluginHost {
   /** Why local plugins are unknown this start, if they are (the plugin records could not be read). */
   unknownLocal(): string | undefined { return this.recordsProblem; }
 
-  /** The manifests of every plugin installed (on or off): whose names are reserved (H1). */
+  /**
+   * The manifests of every plugin installed whose names are reserved for it (H1): on or off, failed or not, but one that
+   * failed for claiming another's names (it reserves none).
+   */
   installed(): PluginManifest[] {
-    return this.sorted().filter((entry) => entry.manifest && entry.state !== "failed").map((entry) => entry.manifest!);
+    return this.sorted().filter((entry) => entry.manifest && !entry.clashed).map((entry) => entry.manifest!);
   }
 
   /**

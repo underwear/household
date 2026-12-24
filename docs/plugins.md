@@ -48,10 +48,18 @@ through a plugin.
 Household never adds a plugin from a folder a bot can write to (a shared folder a bot has write access to), from bots'
 own homes, or from Household's own folders.
 
+## A plugin's workspace switch
+
+A plugin that adds to what bots do may bring a switch of its own, listed with the workspace's other features. Off in a
+workspace, that workspace's bots and their sideworkers lose its tools and what it adds to their instructions and
+messages; its data stays. Its tools come and go at once; the bots restart, between their turns, only if it adds to
+their instructions.
+
 ## Turning a plugin off
 
-Turning a plugin off takes back at once everything Household gave it: its tools disappear from bots, its network ports
-close, its timers stop, and what it registered goes away. Its code stays loaded in Household until the next restart;
+Turning a plugin off takes back at once everything Household gave it: its tools disappear from bots, what it added to
+their instructions and messages goes (bots it added instructions to restart between their turns), its network ports close, its timers stop,
+and what it registered goes away. Its code stays loaded in Household until the next restart;
 nothing Household gave it works any more. What it keeps stays: its data in Household's database, its settings, and the
 configuration that uses it (a channel of a messenger it brings shows as unavailable until it is on again). Turning it on again picks all
 of that up.

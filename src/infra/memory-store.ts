@@ -53,8 +53,14 @@ export class MemoryStore {
   }
   /** The pet's memory gone, entries, tombstones and history (its search index follows by trigger). */
   purge(house: string, pet: string): void {
-    this.db.run("DELETE FROM pet_memory WHERE house=? AND pet=?",[house,pet]);
-    this.db.run("DELETE FROM pet_memory_history WHERE house=? AND pet=?",[house,pet]);
+    this.db.transaction(() => {
+      this.db.run("DELETE FROM pet_memory WHERE house=? AND pet=?",[house,pet]);
+      this.db.run("DELETE FROM pet_memory_history WHERE house=? AND pet=?",[house,pet]);
+    }).immediate();
+  }
+  /** The names of the workspace with memory rows (entries or tombstones): what a deletion still has to clear. */
+  pets(house: string): string[] {
+    return this.db.query<{ pet: string }, [string]>("SELECT DISTINCT pet FROM pet_memory WHERE house=?").all(house).map((row) => row.pet);
   }
   history(house: string, pet: string, key: string, before = Number.MAX_SAFE_INTEGER): MemoryEntry[] {
     parseMemory(memoryKey,key);

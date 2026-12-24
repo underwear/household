@@ -2,7 +2,7 @@ import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, spyOn, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentRoutes, chatTools } from "../../src/app/agent-routes";
+import { agentRoutes, chatTools, pluginSwitch, type ToolProvider } from "../../src/app/agent-routes";
 import { UTILITY_SUBJECT } from "../../src/app/credential-sources";
 import { Scouts } from "../../src/app/scouts";
 import { Sideworkers } from "../../src/app/sideworkers";
@@ -241,6 +241,33 @@ test("a provider whose tools cannot be made offers none, the others are listed a
   expect(await listed()).toEqual(["memory_get", "house_send"]);
   routes.retry();
   expect(await listed()).toEqual(["memory_get", "cron_list", "house_send"]);
+});
+
+test("live providers: one that appears is asked once and listed at once, one that goes is gone (its failure cleared); the static ones stay", async () => {
+  const tool = (name: string) => ({ name, description: name, inputSchema: { type: "object" as const, properties: {}, additionalProperties: false }, call: async () => name });
+  const directory = agentDirectory([{ house: "work", pet: "sibling" }], [], [{ house: "work", pet: "sibling", placement: "bot", sha256: "digest-sibling" }]);
+  const asked: string[] = [];
+  const marks: string[] = [];
+  const own = { id: "own", tools: () => { asked.push("own"); return [tool("memory_get")]; } };
+  const notes = { id: "plugin:notes", tools: () => { asked.push("notes"); return [tool("notes_add")]; } };
+  const broken = { id: "plugin:broken", tools: () => { asked.push("broken"); throw new Error("tools broke"); } };
+  let live: { id: string; tools: () => ReturnType<typeof tool>[] }[] = [];
+  const routes = agentRoutes({ delivery: { onPayload: async () => ({}) }, profileOfCaller: (caller) => directory.profileOfCaller(caller), providers: () => [own, ...live],
+    health: { failed: (provider) => marks.push(`failed ${provider.id}`), recovered: (provider) => marks.push(`recovered ${provider.id}`) } });
+  const listed = async () => ((await (await routes({ house: "work", pet: "sibling", placement: "bot", generation: "digest-sibling" } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }))).json()) as { result: { tools: Tools } }).result.tools.map((each) => each.name);
+  expect(await listed()).toEqual(["memory_get"]);
+  live = [notes, broken];
+  expect(await listed()).toEqual(["memory_get", "notes_add"]);
+  expect(await listed()).toEqual(["memory_get", "notes_add"]);
+  expect(asked).toEqual(["own", "notes", "broken"]); // each once, as it first appeared
+  expect(marks).toEqual(["failed plugin:broken"]);
+  live = [];
+  expect(await listed()).toEqual(["memory_get"]);
+  expect(marks).toEqual(["failed plugin:broken", "recovered plugin:broken"]); // gone: no longer said to fail
+  live = [notes];
+  routes.retry();
+  expect(await listed()).toEqual(["memory_get", "notes_add"]);
+  expect(asked).toEqual(["own", "notes", "broken", "notes"]); // back: asked anew
 });
 
 test("every tool call's work is fenced by its bot's admission as the call is taken: a revocation stops it, a recovery never revives it", async () => {
@@ -573,3 +600,12 @@ test("a thread deletion approved while a reload placing a bot under the scout's 
     await daemon.stop();
   }
 }, 20_000);
+
+test("a provider's feature is one of Household's own or a plugin's switch: a typo in a core provider fails the build", () => {
+  const tools = () => [];
+  const own: ToolProvider = { id: "scouts", feature: "scouts", tools };
+  const plugin: ToolProvider = { id: "plugin:notes", feature: pluginSwitch("notes"), tools };
+  // @ts-expect-error a feature Household does not have, and no plugin's switch
+  const typo: ToolProvider = { id: "scouts", feature: "scoutz", tools };
+  expect([own.feature, plugin.feature, typo.feature] as unknown[]).toEqual(["scouts", "notes", "scoutz"]);
+});

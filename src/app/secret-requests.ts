@@ -4,7 +4,7 @@ import type { House } from "../core/household";
 import { isWholeInternet } from "../core/network-policy";
 import { NAME_PATTERN } from "../core/names";
 import { DEFAULT_SECRET_HEADER, envProblem, formatHosts, secretHost, secretPlaceholder, type Secret } from "../core/secrets";
-import { carriesHouseholdTag } from "../core/tags";
+import { carriesAnyHouseholdTag } from "../core/tags";
 import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
 import type { OwnerCard } from "./chat";
@@ -111,7 +111,7 @@ export class SecretRequests {
 
   async request(house: string, pet: string, args: { name: unknown; env?: unknown; domains?: unknown; reason: unknown; header?: unknown; action?: unknown }) {
     if (!validName(args.name)) throw new HouseholdError("name must start with a–z and contain only a–z, 0–9 or hyphens, up to 31 characters");
-    if (typeof args.reason !== "string" || !args.reason.trim() || args.reason.length > 600 || /[\p{Cc}\p{Cf}]/u.test(args.reason) || carriesHouseholdTag(args.reason))
+    if (typeof args.reason !== "string" || !args.reason.trim() || args.reason.length > 600 || /[\p{Cc}\p{Cf}]/u.test(args.reason) || carriesAnyHouseholdTag(args.reason))
       throw new HouseholdError("reason must be 1–600 characters without control characters or Household tags");
     const action = args.action ?? "create";
     if (!["create", "update", "delete"].includes(action as string)) throw new HouseholdError("action must be create, update or delete");

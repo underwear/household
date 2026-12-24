@@ -1,20 +1,20 @@
-import { useState } from "react";
-import { DEFAULT_PREVIEW_SETTINGS, houseFeatures, previewSettings, houseFeatureSettingsSchema, type HouseFeatures as WorkspaceFeatures, type PreviewSettings } from "../../src/core/house-features";
-import { api, type WorkspaceView } from "../api";
+import { useEffect, useState } from "react";
+import { DEFAULT_PREVIEW_SETTINGS, houseFeatures, previewSettings, houseFeatureSettingsSchema, type FeatureSwitches as WorkspaceFeatures, type PreviewSettings } from "../../src/core/house-features";
+import { api, type FeatureView, type WorkspaceView } from "../api";
 import { ChoiceList, SwitchList, TextField } from "./fields";
 import { Cluster, FormGrid, Section } from "./layout";
 import { Link } from "./link";
 import { workspacePath, type WorkspaceTab } from "../router";
 import { written } from "./section";
 
-/** What each feature does, for the owner (the harnesses get their own words), and its own page, where it has one. */
-const FEATURES: { value: keyof WorkspaceFeatures; label: string; description: string; page: WorkspaceTab; pageLabel: string }[] = [
-  { value: "sideworkers", label: "Sideworkers", description: "A bot can start sideworkers: harnesses in VMs of their own. Off pauses the running ones.", page: "sideworkers", pageLabel: "Sideworker settings" },
-  { value: "scouts", label: "Scouts", description: "Bots can call specialists with their own access. You review everything that passes between them.", page: "scouts", pageLabel: "Scout settings" },
-  { value: "inboxes", label: "Inboxes", description: "Household watches mail, feeds, alerts and other sources, and brings new events to the bots you subscribe. Off stops checking; settings and undelivered events wait.", page: "inboxes", pageLabel: "Inboxes" },
-  { value: "preview", label: "HTTP previews", description: "A bot can show you a web app from its VM by a link, for 15 minutes, once you approve it. Off closes open links.", page: "previews", pageLabel: "Preview settings" },
-  { value: "httpChannels", label: "HTTP channels (beta)", description: "A channel can be an HTTP endpoint: a voice shortcut or a script sends text with a token, and gets the bot's answer back. Off closes the endpoints; their settings stay.", page: "channels", pageLabel: "Channels" },
-];
+/** The own page of each of Household's features that has one, where a feature that is on leads. A plugin's has none here. */
+const PAGES: Readonly<Record<string, { page: WorkspaceTab; pageLabel: string }>> = {
+  sideworkers: { page: "sideworkers", pageLabel: "Sideworker settings" },
+  scouts: { page: "scouts", pageLabel: "Scout settings" },
+  inboxes: { page: "inboxes", pageLabel: "Inboxes" },
+  preview: { page: "previews", pageLabel: "Preview settings" },
+  httpChannels: { page: "channels", pageLabel: "Channels" },
+};
 
 type Notify = (text: string, warning?: boolean) => void;
 
@@ -25,17 +25,42 @@ async function saveFeatures(house: WorkspaceView, next: { features?: WorkspaceFe
   notify(warning ?? done, warning !== undefined);
 }
 
-/** A workspace's features, each on or off; one that is on (as saved) leads to its own page. */
-export function WorkspaceFeatureSettings({ house, refresh, notify }: { house: WorkspaceView; refresh: () => Promise<void>; notify: Notify }) {
-  const [features, setFeatures] = useState(houseFeatures(house));
+/**
+ * The workspace's switches as saved: Household's own (each as set, else its default), and every other the view gives
+ * (the plugins' on, as the daemon read them) or the list names (its default where the view has none).
+ */
+function switchesOf(house: WorkspaceView, known: FeatureView[] | undefined): WorkspaceFeatures {
+  const out: WorkspaceFeatures = { ...house.features, ...houseFeatures(house) };
+  for (const feature of known ?? []) if (!Object.hasOwn(out, feature.name)) out[feature.name] = feature.default;
+  return out;
+}
+
+/**
+ * A workspace's features, each on or off: those `GET /api/features` lists (Household's own and the plugins' on), each with
+ * what it does; one that is on (as saved) leads to its own page, where it has one. `known`: the list, already loaded.
+ */
+export function WorkspaceFeatureSettings({ house, refresh, notify, known }: { house: WorkspaceView; refresh: () => Promise<void>; notify: Notify; known?: FeatureView[] }) {
+  const saved = switchesOf(house, known);
+  const [features, setFeatures] = useState(saved);
+  const [listed, setListed] = useState<FeatureView[] | undefined>(known);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const saved = houseFeatures(house);
+  useEffect(() => {
+    if (known) return;
+    let live = true;
+    api.features().then((list) => { if (live) setListed(list); }, (failure: Error) => { if (live) setError(failure.message); });
+    return () => { live = false; };
+  }, [known]);
+  const FEATURES = (listed ?? []).map((feature) => ({ value: feature.name, label: feature.label, description: feature.description, ...PAGES[feature.name] }));
   const changed = JSON.stringify(features) !== JSON.stringify(saved);
   const running = house.pets.filter((pet) => pet.state === "running" || pet.state === "restarting").length;
+  // A plugin's switch changes bots' instructions only if the plugin adds to them: then no restart is promised.
+  const plugins = new Set((listed ?? []).filter((feature) => feature.plugin).map((feature) => feature.name));
+  const toggled = Object.keys(features).filter((name) => features[name] !== saved[name]);
+  const pluginsOnly = toggled.length > 0 && toggled.every((name) => plugins.has(name));
   const save = async () => {
     setBusy(true); setError(undefined);
-    try { await saveFeatures(house, { features }, refresh, notify, running > 0 ? "Workspace features saved: its bots restart once each is idle" : "Workspace features saved"); }
+    try { await saveFeatures(house, { features }, refresh, notify, running > 0 && !pluginsOnly ? "Workspace features saved: its bots restart once each is idle" : "Workspace features saved"); }
     catch (failure) { setError((failure as Error).message); }
     finally { setBusy(false); }
   };
@@ -43,19 +68,21 @@ export function WorkspaceFeatureSettings({ house, refresh, notify }: { house: Wo
     <Section width="narrow" title="Features" hint="Bots are told which ones are on. One that is off leaves the sidebar.">
       {/* Their instructions change with them: a running bot restarts to get them, never mid-turn. */}
       <p className="hint" role={changed && running > 0 ? "alert" : undefined}>
-        Saving a change restarts this workspace's running bots{running > 0 ? ` (${running})` : ""}, each once it is next idle (within 10 minutes), so they are told. Messages still reach them meanwhile; they show as restarting.
+        {pluginsOnly
+          ? <>A plugin's tools come and go at once. This workspace's running bots{running > 0 ? ` (${running})` : ""} restart, each once it is next idle, only if the plugin adds to their instructions.</>
+          : <>Saving a change restarts this workspace's running bots{running > 0 ? ` (${running})` : ""}, each once it is next idle (within 10 minutes), so they are told. Messages still reach them meanwhile; they show as restarting.</>}
       </p>
       <form className="stack gap-5" onSubmit={event => { event.preventDefault(); if (!busy) void save(); }}>
         <SwitchList
           label="Features"
           options={FEATURES.map(({ value, label, description, page, pageLabel }) => ({
             value, label,
-            description: saved[value]
+            description: saved[value] && page
               ? <>{description}<span className="switch-more"><Link href={workspacePath(house.name, page)} className="text-link">{pageLabel}</Link></span></>
               : description,
           }))}
           on={FEATURES.filter(({ value }) => features[value]).map(({ value }) => value)}
-          onToggle={value => setFeatures({ ...features, [value]: !features[value as keyof WorkspaceFeatures] })}
+          onToggle={value => setFeatures({ ...features, [value]: !features[value] })}
           disabled={busy}
         />
         {error && <p className="error" role="alert">{error}</p>}

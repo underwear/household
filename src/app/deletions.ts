@@ -106,6 +106,12 @@ export interface DeletionIntent {
    * cleared as the deletion's first step (`pending` until done; a crash resumes it).
    */
   references?: "pending";
+  /**
+   * The keepers of bots' data (`BotDataHook.id`) the deletion asked as it started on the bot's data: each is cleared at
+   * its end, or a pending purge is recorded for one gone meanwhile (its plugin turned off). `failures`: how often each
+   * one's purge failed so far.
+   */
+  botData?: { asked: string[]; failures?: Record<string, number> };
 }
 
 /**
@@ -220,6 +226,7 @@ const intentSchema = z.object({
   formerHome: z.literal(true).optional(),
   references: z.literal("pending").optional(),
   legacy: z.literal(true).optional(),
+  botData: z.object({ asked: z.array(z.string().min(1)).max(200), failures: z.record(z.string(), z.number().int().min(0)).optional() }).optional(),
 });
 const named = (house: string, pet: string) => (intent: Pick<DeletionIntent, "house" | "pet">) => intent.house === house && intent.pet === pet;
 const inConfig = (household: Household, house: string, pet: string) => !!household.houses.find((each) => each.name === house)?.pets.some((each) => each.name === pet);
@@ -430,6 +437,19 @@ export class Deletions {
   }
   /** Its home went into the archive, or aside to be deleted. */
   homeMoved(id: string): void { this.change(id, (intent) => ({ ...intent, homeMoved: true as const })); }
+  /** The keepers of bots' data it asks (written once: a later call keeps the first). */
+  botDataAsked(id: string, asked: readonly string[]): void { this.change(id, (intent) => ({ ...intent, botData: intent.botData ?? { asked: [...asked] } })); }
+  /** One more failure of `hook`'s purge; how many there were, with it. */
+  botDataFailed(id: string, hook: string): number {
+    let count = 0;
+    this.change(id, (intent) => {
+      const failures = { ...intent.botData?.failures };
+      count = (failures[hook] ?? 0) + 1;
+      failures[hook] = count;
+      return { ...intent, botData: { asked: intent.botData?.asked ?? [], failures } };
+    });
+    return count;
+  }
   fail(id: string, failure: string): void { this.change(id, (intent) => ({ ...intent, failure })); }
   skip(id: string, skipped: string): void { this.change(id, (intent) => ({ ...intent, skipped, failure: undefined })); }
   /** Its VM went; its disk is kept (`diskKept`): nothing more is done for it. */

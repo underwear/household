@@ -147,4 +147,15 @@ test("an owner on a platform this build doesn't have pauses nothing: kept, said 
     "workspace work: feature '(a feature that is not a plain name)' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored",
   ]);
   expect(warnings.join("\n")).not.toContain("g-secret");
+  // A plugin's switch: known while it is on; installed but off (or failed), said so rather than unknown.
+  const plugin = { ...household, keys: [household.keys[0]!], houses: [{ ...house([owners[0]!]), features: { notes: true, mail: false, teleport: true } }] };
+  expect(configWarnings(knownPlatforms(), knownAgents(), plugin, {
+    known: (name) => name === "notes",
+    switchOf: (name) => (name === "mail" ? { label: "Mail", failed: true } : undefined),
+  })).toEqual([
+    "workspace work: feature 'mail' is plugin Mail's switch; the plugin is not working (`house plugin ls` says why): it is kept as written, and applies once the plugin is on",
+    "workspace work: feature 'teleport' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored",
+  ]);
+  expect(configWarnings(knownPlatforms(), knownAgents(), plugin, { known: () => false, switchOf: (name) => (name === "notes" ? { label: "Notes" } : undefined) })[0])
+    .toBe("workspace work: feature 'notes' is plugin Notes's switch; the plugin is off: it is kept as written, and applies once the plugin is on");
 });

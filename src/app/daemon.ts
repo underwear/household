@@ -24,9 +24,11 @@ import { Capabilities, capabilityTools } from "./capabilities";
 import { mayDraft, ScoutDrafts, scoutDraftTools } from "./scout-drafts";
 import { CapabilityTests } from "./capability-test";
 import { scoutsBlock } from "../core/scouts";
+import { joinContext } from "../core/context";
+import { CORE_TAGS } from "../core/tags";
 import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
-import { featureEnabled } from "../core/house-features";
+import { FeatureRegistry } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
 import { previewTools } from "./previews";
 import type { FolderIdentities } from "../infra/microsandbox-paths";
@@ -92,7 +94,7 @@ import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { AgentRecordStore } from "../infra/agent-record-store";
 import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
-import { purgeBotData, SupersededError, type BotDataDeps, type FilesOutcome } from "./bot-data";
+import { memoryBotData, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
 import { listParked, parkedLines, removeParked, restoreParked } from "./parked";
@@ -142,7 +144,7 @@ import { homeFolderToRead, homeGone, HomeAccess, homesRoot, homeVolume, scoutInb
 import { Revocations } from "./revocations";
 import { PluginHost, PortBook } from "./plugin-host";
 import { PluginInstalls } from "./plugin-installs";
-import { pluginRoutes } from "./plugin-routes";
+import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, StartMarker } from "./plugin-breaker";
@@ -292,7 +294,16 @@ export interface ApiCall {
 }
 export interface ApiAnswer {
   status: number;
+  /** The answer's JSON, parsed; for an answer that is no JSON (a plugin's route may give any), its text as it is. */
   body: unknown;
+  /** Its content type, given for an answer that is no JSON: `body` is then its text. */
+  contentType?: string;
+}
+
+/** An API answer as the control socket passes it on: its JSON parsed, any other text as it is, said by its content type. */
+export function apiAnswerOf(status: number, text: string, contentType: string | null): ApiAnswer {
+  if (!text) return { status, body: null };
+  try { return { status, body: JSON.parse(text) }; } catch { return { status, body: text, contentType: contentType ?? "text/plain" }; }
 }
 
 export interface SendRequest {
@@ -832,13 +843,15 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     askPerson: (house, pet, dialog, signal) => askRedactedDialog(dialog, text => scouts.redact(house, pet, text), shown => chat.ask(house, pet, shown, signal)),
     timezone: deps.crons ? () => timezone : undefined,
-    // Core memory, then the house's scouts: each part's revision in one, so a change to either sends both again.
+    // The context blocks, as a list: core memory, then each plugin's on (its switch on in the workspace, read for the bot
+    // whose data the agent uses: a sideworker's parent), then the house's scouts. Their revisions in one, so a change to
+    // any sends them all again. None for a scout run (nor a probe: no bot of the config).
     memoryContext: (house, pet) => {
       if (scouts.isScout({house,pet})) return {revision:0,text:""};
       const notes = memory?.context(house,pet);
       // Only pets call scouts: a sideworker gets its memory without them.
       const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find(each => each.name === house) ?? {}, pet);
-      return { revision: `${notes?.revision ?? "-"}:${Bun.hash(list)}`, text: (notes?.text ?? "") + list };
+      return joinContext([notes, ...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
     },
     attachments: new AttachmentFetcher((house, place, attachment, signal) => chat.download(house, place, attachment, signal), inboxes, events, () => timezone, undefined, (house, pet) => {
       // A scout's home is in its run's storage, not among the pets' homes.
@@ -885,7 +898,7 @@ export async function startDaemon(deps: DaemonDeps) {
     });
   }
   // A press on an approval's card that ended (decided in the admin…) is told so, whatever the messenger.
-  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, post) => approvalService.endedCard(house, post), known: channelRegistry });
+  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, post) => approvalService.endedCard(house, post), known: channelRegistry, tags: () => [...CORE_TAGS, ...plugins.contextTags()] });
   const houseMessages = new HouseMessages(house => {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
     return configured?.pets.filter(pet=>roleOf(pet)!=="scout").map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];
@@ -1156,9 +1169,10 @@ export async function startDaemon(deps: DaemonDeps) {
   let coreToolPrefixes: string[] = [];
   /** Core's own tools' full names: no plugin tool may have one. */
   let coreToolNames: string[] = [];
+  const pluginRecords = deps.plugins?.records ?? NO_PLUGIN_RECORDS;
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: LEGACY_GRANTS,
-    records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
+    records: pluginRecords,
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
     reservedIds: () => [...Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()), ...coreToolPrefixes],
@@ -1172,6 +1186,8 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     ...(deps.plugins?.timeouts ? { timeouts: deps.plugins.timeouts } : {}),
   });
+  // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
+  const features = new FeatureRegistry(() => plugins.switches());
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
   // their kinds' channels (`openChannels`, through this registry).
   channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind) });
@@ -1494,7 +1510,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const latest = { ...written, houses: written.houses.map(house => pausedReason(house, written) === undefined ? house : { ...house, secrets: applied(house) }) };
     const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
     // Each agent placed keeps what it runs on; only its secrets follow the config (none for one that left it).
-    const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf).placed;
+    const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house)).placed;
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? [] }));
     await applyPlacement(household, wanted);
     appliedHousehold = household;
@@ -1763,6 +1779,12 @@ export async function startDaemon(deps: DaemonDeps) {
     return undefined;
   };
   // Removals run on the reload queue, after a fresh listing of the VMs: no VM is created meanwhile, and none is missed.
+  /**
+   * The keepers of bots' data besides the records: core memory (registered here until it is a plugin), then each plugin
+   * on with `botData`. A deletion archives and clears what each keeps of the bot; leftovers count the names each holds.
+   */
+  const memoryData = memoryBotData(deps.memory, Date.now);
+  const botDataHooks = (): BotDataHook[] => [memoryData, ...plugins.botDataHooks()];
   const removal: Omit<RemovalDeps, "config"> = {
     deletions, exclusive: (job) => enqueue(async () => { await pets.inventory(); return job(); }), kept: keptVms,
     outcome: (id, pet) => outcomeOf(pet, deletions.all().find((intent) => intent.id === id), endedOutcomes.get(id)),
@@ -1779,8 +1801,8 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     sideworkersOf: (house, pet) => sideworkers.list(house).filter((worker) => worker.parent === pet).map((worker) => worker.name),
     // A connection still binding it counts too: a bot taken out by hand keeps its bindings until it is deleted.
-    leftBehind: async (house, pet) => records.hasBotRecords(house, pet) || ownedWorkers(house, pet, incarnations.held(house, pet)?.id).length > 0 || boundToConnections(house).includes(pet) || await homeArchive.exists(homeVolume(house, pet)), // home-paths: looks whether a home is there
-    leftNames: async (house) => [...new Set([...records.botsWithRecords(house), ...boundToConnections(house), ...(await homeArchive.homes()).filter((home) => home.house === house).map((home) => home.name), ...incarnations.ofHouse(house).filter((each) => each.role === "bot").map((each) => each.name)])],
+    leftBehind: async (house, pet) => records.hasBotRecords(house, pet) || botDataHooks().some((hook) => hook.holds(house).includes(pet)) || ownedWorkers(house, pet, incarnations.held(house, pet)?.id).length > 0 || boundToConnections(house).includes(pet) || await homeArchive.exists(homeVolume(house, pet)), // home-paths: looks whether a home is there
+    leftNames: async (house) => [...new Set([...records.botsWithRecords(house), ...botDataHooks().flatMap((hook) => hook.holds(house)), ...boundToConnections(house), ...(await homeArchive.homes()).filter((home) => home.house === house).map((home) => home.name), ...incarnations.ofHouse(house).filter((each) => each.role === "bot").map((each) => each.name)])],
     // The name's live or dormant incarnation (a bot from before incarnations, out of the config): what a deletion takes.
     incarnation: (house, name) => incarnations.held(house, name)?.id,
     nameInUse,
@@ -1831,7 +1853,15 @@ export async function startDaemon(deps: DaemonDeps) {
     if (!(await config.load()).houses.find((each) => each.name === house)?.pets.some((each) => each.name === pet)) throw new NotFoundError("bot not found");
   }, new PetInstructions(homesRoot(paths)), new PetSkills(homesRoot(paths))); // home-paths: the stores' folder: they write only through handles
   const botData: BotDataDeps = {
-    deletions, homes: homeArchive, memory: (house, pet) => deps.memory?.entries(house, pet) ?? [], forget: (house, pet, incarnation) => botScopes.forget(house, pet, incarnation), now: Date.now,
+    deletions, homes: homeArchive, hooks: () => botDataHooks(),
+    // A deleted bot's data a plugin still keeps (off since the deletion asked it, or its purge failing): its pending row,
+    // drained before anything of it registers when it is next on (P3.5). Said in the log, by the plugin's id only.
+    pending: (plugin, intent) => {
+      if (!pluginRecords.addPending) throw new HouseholdError(`plugin ${plugin} still keeps data of ${intent.house}/${intent.pet}, and this Household keeps no plugin records to leave it pending: the deletion is tried again at the next reload`);
+      pluginRecords.addPending({ plugin, house: intent.house, pet: intent.pet, ...(intent.incarnation ? { incarnation: intent.incarnation } : {}), ...(intent.archive ? { archive: intent.archive } : {}) });
+      events.warn(`bot ${intent.house}/${intent.pet}: its data in plugin ${plugins.label(plugin)} is cleared when that plugin is next on`);
+    },
+    forget: (house, pet, incarnation) => botScopes.forget(house, pet, incarnation), now: Date.now,
     workers: (house, pet, incarnation) => ownedWorkers(house, pet, incarnation), locked: (house, pet, work) => homeLocks.run(house, pet, work),
     backupHeld: (house, name) => holds?.blocksHome(house, name) ?? false,
     ownsHome, unowned: (house, name) => incarnations.owner(house, name) === undefined, attributed: () => attributed,
@@ -2100,7 +2130,7 @@ export async function startDaemon(deps: DaemonDeps) {
         lastRead = written;
         seeConfig(written);
       }
-      const unused = [...configWarnings(channelRegistry.platforms(), agents, { ...written, pluginSections: written.pluginSections?.filter((id) => !plugins.knows(id)) }), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
+      const unused = [...configWarnings(channelRegistry.platforms(), agents, { ...written, pluginSections: written.pluginSections?.filter((id) => !plugins.knows(id)) }, { known: (name) => features.has(name), switchOf: (name) => plugins.switchOf(name) }), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
       for (const warning of unused) if (!keptUnused.has(warning)) events.warn(warning);
       keptUnused = new Set(unused);
       // Until it completes, this config is one a reload failed on: one that throws leaves it so.
@@ -2245,7 +2275,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // or effort if only those are wrong, else it is unavailable, its sideworkers and scout runs with it: paused at
       // once (its mailbox kept, its queue with it), its VM stopped below and kept, its session never reset.
       // A workspace held runs none of its agents: each unavailable, needing its workspace.
-      const effective = withHeldWorkspaces(placeEffective(agents, household, channelRegistry.kinds(), lastOf), holding);
+      // Each agent's prompt with the sections of the plugins on, their switch on in its workspace (as reconciled above).
+      const effective = withHeldWorkspaces(placeEffective(agents, household, channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house)), holding);
       const pausing = pauseFor(effective.unavailable);
       /**
        * The workspaces paused until now (by the last reload, or for the inbox service still: a recovery that has not
@@ -2514,6 +2545,8 @@ export async function startDaemon(deps: DaemonDeps) {
         pausedBy: (house, household) => workspaceVerdict(house, household),
         approvalRoutes: (request, surface) => approvalRouter(request, surface),
         pluginRoutes: (request, surface) => pluginRouter(request, surface),
+        pluginOwnerApi: pluginOwnerApi({ host: plugins, config }),
+        features,
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,
           house: (name) => appliedHousehold?.houses.find((house) => house.name === name),
@@ -2682,7 +2715,7 @@ export async function startDaemon(deps: DaemonDeps) {
         ...(payload === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }),
       }));
       const text = await response.text();
-      return { status: response.status, body: text ? JSON.parse(text) : null };
+      return apiAnswerOf(response.status, text, response.headers.get("content-type"));
     },
     /** A one-time sign-in link for the web UI (`house dashboard`). */
     "/dashboard": async (): Promise<DashboardLink> => {
@@ -2776,10 +2809,8 @@ export async function startDaemon(deps: DaemonDeps) {
         { id: "crons", tools: () => (crons ? cronTools(crons) : []) },
         { id: "network", tools: () => networkTools({ list: (h, p) => networkRequests.list(h, p), request: async (h, p, d, r, port, signal) => { scouts.accessFact(h, p, d, "pending"); const result = await networkRequests.request(h, p, d, r, port, signal); scouts.accessFact(h, p, d, result.status); return result; } }) },
         { id: "environment", tools: () => environmentTools(environment) },
-        // The plugins' own (`<id>_*`), each bound to its activation: gone the moment it is turned off.
-        { id: "plugins", label: "plugins' tools", tools: () => plugins.mcpTools() },
       ];
-      coreToolNames = [...new Set(toolProviders.filter((provider) => provider.id !== "plugins").flatMap((provider) => {
+      coreToolNames = [...new Set(toolProviders.flatMap((provider) => {
         try { return provider.tools().map((tool) => tool.name); } catch { return []; }
       }))];
       coreToolPrefixes = [...new Set(coreToolNames.map((name) => name.split("_")[0]!.toLowerCase()))];
@@ -2792,8 +2823,10 @@ export async function startDaemon(deps: DaemonDeps) {
       agentHandle = agentRoutes({
         delivery,
         profileOfCaller: caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined),
-        providers: toolProviders,
-        featureEnabled: (caller, feature) => featureEnabled(appliedHousehold?.houses, caller, feature),
+        // Household's own, then the plugins' on (`<id>_*`, one provider each, asked live): a plugin turned on brings its
+        // tools at once, one turned off takes them away.
+        providers: () => [...toolProviders, ...plugins.toolProviders()],
+        featureEnabled: (caller, feature) => features.enabled(appliedHousehold?.houses, caller, feature),
         guard: { redact: (c, payload) => scouts.redactPayload(c, payload), replied: (c, text) => scouts.recordReply(c, text) },
         failed: toolFailureLog(failures),
         // Its incarnation as its request comes in: what it then writes into its home is bound to it (`homeAccess.bound`).

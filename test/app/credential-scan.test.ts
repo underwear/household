@@ -207,6 +207,7 @@ test("write-only credentials: every route of the web API, every method, answers 
 
   // Reads first, with only the config's key and bot token stored.
   for (const path of ["/api/me", "/api/keys", "/api/houses", W, "/api/kept-vms", "/api/timezone", "/api/builtin-skills", "/api/logs"]) await scan("GET", path, undefined, 200);
+  await scan("GET", "/api/features", undefined, 200);
   await scan("PUT", `${W}/features`, { features: { httpChannels: true, inboxes: true, sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }, 200);
 
   // Keys, written and read; a second key, changed and removed.

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { featureEnabled, houseFeatures, previewSettings, previewSettingsSchema } from "../../src/core/house-features";
+import { FeatureRegistry, featureEnabled, HOUSE_FEATURES, houseFeatures, previewSettings, previewSettingsSchema } from "../../src/core/house-features";
 
 test("feature defaults keep previews off", () => {
   expect(houseFeatures({})).toEqual({ preview: false, sideworkers: true, scouts: false, inboxes: false, httpChannels: false });
@@ -17,6 +17,38 @@ test("a workspace feature is on for a bot configured in a workspace that has it 
   // Its own workspace's switches: the default where it has none, never another's.
   expect([on("home", "cat", "scouts"), on("home", "cat", "sideworkers"), on("work", "cat", "sideworkers")]).toEqual([false, true, false]);
   expect(featureEnabled(undefined, { house: "work", pet: "sibling" }, "scouts")).toBe(false);
+});
+
+test("the features registry: Household's own in the owner's order, then the plugins' on; a contributed name of Household's own is not taken", () => {
+  let contributed = [{ name: "notes", label: "Notes", description: "Bots keep notes.", default: true, plugin: "notes" }, { name: "scouts", label: "Fake", description: "x", default: true, plugin: "fake" }];
+  const registry = new FeatureRegistry(() => contributed);
+  expect(registry.names()).toEqual(["sideworkers", "scouts", "inboxes", "preview", "httpChannels", "notes"]);
+  expect(registry.list().find((feature) => feature.name === "scouts")).toEqual({ name: "scouts", label: "Scouts", description: HOUSE_FEATURES.scouts.description, default: false });
+  expect(new Set(new FeatureRegistry().names())).toEqual(new Set(Object.keys(HOUSE_FEATURES)));
+  expect(registry.switches({ features: { scouts: true } })).toEqual({ ...houseFeatures({ features: { scouts: true } }), notes: true });
+  expect(registry.switches({ features: { notes: false } })).toMatchObject({ notes: false });
+  expect(registry.unknown({ features: { notes: true, teleport: true } })).toEqual(["teleport"]);
+  expect(registry.settingsSchema().safeParse({ features: { notes: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }).success).toBe(true);
+  // Its plugin off: the name is no switch, its value in a config one this build does not have.
+  contributed = [];
+  expect(registry.has("notes")).toBe(false);
+  expect(registry.unknown({ features: { notes: true } })).toEqual(["notes"]);
+  expect(registry.settingsSchema().safeParse({ features: { notes: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }).success).toBe(false);
+});
+
+test("a plugin's switch is on for every agent of its workspace (M3); Household's own keep the bot-only rule", () => {
+  const registry = new FeatureRegistry(() => [{ name: "notes", label: "Notes", description: "Bots keep notes.", default: true, plugin: "notes" }]);
+  const houses: Parameters<FeatureRegistry["enabled"]>[0] = [
+    { name: "work", features: { scouts: true }, pets: [{ name: "sibling" }, { name: "sw-one", sideworker: { parent: "sibling" } }, { name: "run-1", scout: { parent: "sibling" } }] },
+    { name: "home", features: { notes: false }, pets: [{ name: "cat" }, { name: "cat-w", sideworker: { parent: "cat" } }] },
+  ];
+  const on = (house: string, pet: string, feature: string) => registry.enabled(houses, { house, pet }, feature);
+  expect([on("work", "sibling", "notes"), on("work", "sw-one", "notes"), on("work", "run-1", "notes")]).toEqual([true, true, true]);
+  expect([on("work", "sibling", "scouts"), on("work", "sw-one", "scouts"), on("work", "run-1", "scouts")]).toEqual([true, false, false]);
+  expect([on("home", "cat", "notes"), on("home", "cat-w", "notes")]).toEqual([false, false]); // switched off there
+  expect([on("work", "ghost", "notes"), on("other", "sibling", "notes"), on("work", "sibling", "teleport")]).toEqual([false, false, false]);
+  expect(registry.enabled(undefined, { house: "work", pet: "sibling" }, "notes")).toBe(false);
+  expect(new FeatureRegistry().enabled(houses, { house: "work", pet: "sibling" }, "notes")).toBe(false); // its plugin off
 });
 
 test("preview owner addresses cannot contain URLs, ports, credentials or paths", () => {
