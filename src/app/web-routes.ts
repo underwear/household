@@ -39,7 +39,7 @@ import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
-import { agentHosts, agentOf, DEFAULT_AGENT, type Agents } from "./agents";
+import { agentHosts, agentOf, DEFAULT_AGENT, typedKeyProblem, type Agents } from "./agents";
 import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
@@ -340,6 +340,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const loadEffective = async () => {
     const household = await config.load();
     return deps.sideworkers?.expanded(household) ?? household;
+  };
+  /** A key's value as the owner typed it: refused when it is one only Household writes (`typedKeyProblem`). */
+  const refuseTypedKey = (value: string) => {
+    const problem = typedKeyProblem(deps.agents, value);
+    if (problem) throw new HouseholdError(problem);
   };
 
   const agents: AgentView[] = [...deps.agents.values()].map(({ name, models, defaultModel, modes, settings, providers, listModels, modelOptions, terminalSnapshot }) => ({
@@ -655,6 +660,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     let after: Household;
     try {
       if (newKey) {
+        refuseTypedKey(newKey.value);
         await config.addKey(keyName, { provider: newKey.provider, value: newKey.value.trim(), note: newKey.note ?? null });
         keyAdded = true;
       }
@@ -922,10 +928,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["POST", /^\/api\/endpoint-token$/, async () => deps.generatedTokens ? json({ token: deps.generatedTokens.mint() }) : failure(503, "token generation is unavailable")],
     ["POST", /^\/api\/keys$/, async ({ request }) => {
       const { name, ...fields } = await bodyOf(request, newKeyBody);
+      refuseTypedKey(fields.value);
       return keysWritten(await config.addKey(name, fields), `${name} added`, 201);
     }],
     ["PATCH", /^\/api\/keys\/([^/]+)$/, async ({ request, params: [name] }) => {
       const fields = await bodyOf(request, keyBody);
+      if (fields.value?.trim()) refuseTypedKey(fields.value);
       const effective = await loadEffective();
       const keys = effective.keys.map(key => key.name !== name ? key : { ...key,
         ...(fields.provider === undefined ? {} : { provider: fields.provider as typeof key.provider }),
