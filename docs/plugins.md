@@ -33,6 +33,9 @@ every time it loads it. Reading them runs none of it:
 - It may not take a name another plugin or Household itself already uses (a messenger's name, for example), and it
   may not make anyone an owner.
 
+A local plugin's folder has limits: at most 2000 files and 50 MiB in all, and each source file at most 5 MiB. It
+cannot import packages: a library it uses is copied into its folder and imported by its path, like its own files.
+
 These checks are about what a plugin *imports*. Once it runs, its code has Household's rights: it can read files and
 reach the network directly, like Household itself. That is why you add only code you trust.
 

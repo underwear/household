@@ -217,13 +217,15 @@ describe("a source that overlaps a folder a bot or Household owns", () => {
 describe("the scan's cost is bounded, whatever a folder holds (it runs before the owner says anything)", () => {
   const filled = (pattern: string, bytes: number) => pattern.repeat(Math.floor(bytes / pattern.length));
 
-  test("files of hostile patterns at the 1 MiB limit are scanned in well under a second each", () => {
-    const limit = 1024 * 1024 - 1024;
+  test("files of hostile patterns at the 5 MiB limit are scanned well within their bound", () => {
+    const limit = 5 * 1024 * 1024 - 1024;
     const root = folder({
       "attrs.ts": filled('with{"', limit),
       "open.ts": filled("with/*", limit),
       "lines.ts": filled("with//\n", limit),
       "assert.ts": filled("assert { type: 'json' } ", limit),
+      "prose.ts": filled("// it answers with\n//\n\n", limit),
+      "blank.ts": filled(`// it ends with${"\n".repeat(300)}void 0;\n`, limit),
       "bare.ts": Array.from({ length: 20_000 }, (_, at) => `import "pkg${at}";`).join("\n"),
       "relative.ts": Array.from({ length: 20_000 }, (_, at) => `import "./f${at}.ts";`).join("\n"),
     });
@@ -233,10 +235,12 @@ describe("the scan's cost is bounded, whatever a folder holds (it runs before th
     expect(took).toBeLessThan(2000);
     expect(found.length).toBeGreaterThan(0);
     expect(found.length).toBeLessThanOrEqual(21);
+    // Pages of prose comments and blank lines after the words are no attribute, and cost little.
+    expect(found.filter((problem) => problem.file === "prose.ts" || problem.file === "blank.ts")).toEqual([]);
   }, 30_000);
 
-  test("a source file over 1 MiB is refused by its size, unread; problems stop at twenty, then one line says so", () => {
-    expect(problems({ "big.ts": "x".repeat(1024 * 1024 + 1) })).toContain("big.ts: 1048577 bytes: a source file of a plugin is at most 1 MiB");
+  test("a source file over 5 MiB is refused by its size, unread; problems stop at twenty, then one line says so", () => {
+    expect(problems({ "big.ts": "x".repeat(5 * 1024 * 1024 + 1) })).toContain("big.ts: 5242881 bytes: a source file of a plugin is at most 5 MiB");
     const many = Object.fromEntries(Array.from({ length: 30 }, (_, at) => [`f${at}.ts`, 'import "pad";\n']));
     const found = problems(many);
     expect(found).toHaveLength(21);
@@ -245,6 +249,19 @@ describe("the scan's cost is bounded, whatever a folder holds (it runs before th
 
   test("an attribute whose braces do not close within a short span is refused", () => {
     expect(problems({ "daemon.ts": `import x from "./notes.txt" with { type: "json"${" ".repeat(300)} };\nexport const n = x;\n`, "notes.txt": "hi" }).join("\n")).toContain("an import attribute that is not short and plain is not allowed");
-    expect(problems({ "daemon.ts": `import x from "./notes.txt" with /*${"c".repeat(300)}*/ { type: "ts" };\nexport const n = x;\n`, "notes.txt": "hi" }).join("\n")).toContain("an import attribute that is not short and plain is not allowed");
+  });
+
+  test("prose comments ending in with or assert, then long comments or blank lines, are no attribute; a real one after them is still refused", () => {
+    const repro = [
+      "// The endpoint answers every request it accepts with",
+      "// the bot's reply, or with 202 when the bot is busy; a request whose token does not match",
+      "// is refused before anything of it is read, and counted, so a guessing caller is seen in the log.",
+      "// Requests over the size limit are refused the same way.",
+      "export const activate = () => undefined;",
+    ].join("\n");
+    expect(problems({ "daemon.ts": repro })).toEqual([]);
+    expect(problems({ "daemon.ts": `/* a note to assert\n${"   * more of the note\n".repeat(200)} */\nexport const activate = () => undefined;\n` })).toEqual([]);
+    expect(problems({ "daemon.ts": `// something to do with\n${"\n".repeat(250)}export const activate = () => undefined;\n` })).toEqual([]);
+    expect(problems({ "daemon.ts": `import x from "./notes.txt" with /*${"c".repeat(5000)}*/\n${"// more\n".repeat(300)} { type: "ts" };\nexport const n = x;\n`, "notes.txt": "hi" }).join("\n")).toContain('daemon.ts:1: an import attribute "type: \\"ts\\"" is not allowed');
   });
 });

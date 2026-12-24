@@ -183,6 +183,31 @@ function pastTrivia(code: string, at: number, limit = at + ATTRIBUTE_SPAN): numb
 }
 
 /**
+ * Where the whitespace and comments from `at` end, before a possible attribute's `{`: however long they run (a prose
+ * comment ending in "with", then a page of comments, is no attribute unless a `{` follows). Linear over a file: each
+ * run's end is kept by where it began (`ends`), so a later look that reaches the same run jumps past it, and every
+ * character looked at is charged to the file's `budget`; undefined once that is spent (refused, conservatively).
+ */
+function triviaEnd(code: string, at: number, ends: Map<number, number>, budget: { left: number }): number | undefined {
+  const starts: number[] = [];
+  for (;;) {
+    const known = ends.get(at);
+    if (known !== undefined) { at = known; break; }
+    starts.push(at);
+    let next = at;
+    while (next < code.length && /\s/.test(code[next]!)) next++;
+    if (code.startsWith("/*", next)) { const end = code.indexOf("*/", next + 2); next = end < 0 ? code.length : end + 2; }
+    else if (code.startsWith("//", next)) { const end = code.indexOf("\n", next); next = end < 0 ? code.length : end + 1; }
+    budget.left -= next - at + 1;
+    if (budget.left < 0) return undefined;
+    if (next === at) break;
+    at = next;
+  }
+  for (const start of starts) ends.set(start, at);
+  return at;
+}
+
+/**
  * The text of the braces opening at `open` (`{`) up to its `}`, comments taken out, quoted text kept whole; undefined
  * when no `}` closes them within `ATTRIBUTE_SPAN` characters (an attribute is short).
  */
@@ -223,11 +248,19 @@ function sourceProblems(file: string, code: string): ScanProblem[] {
     problems.push({ file, line: lineOf(code, match.index), what: "a macro is not allowed: it runs code as the plugin is read" });
     break;
   }
-  // The first refused attribute of the file is said; the check stops there (each look is bounded: linear in all).
+  // The first refused attribute of the file is said; the check stops there. Every `with`/`assert` is looked at, in a
+  // string or a comment too (a tokenizer that skipped strings could be fooled into skipping a real attribute); what
+  // follows it is skipped once per run of comments (`triviaEnd`), and the braces' own text is short (`bracesText`).
+  const ends = new Map<number, number>();
+  const budget = { left: 4 * code.length + 4096 };
   for (const match of code.matchAll(/\b(?:with|assert)\b/g)) {
-    const open = pastTrivia(code, match.index + match[0].length);
-    if (open !== undefined && code[open] !== "{") continue;
-    const body = open === undefined ? undefined : bracesText(code, open);
+    const open = triviaEnd(code, match.index + match[0].length, ends, budget);
+    if (open === undefined) {
+      problems.push({ file, line: lineOf(code, match.index), what: `its comments after the words with and assert take too long to read through: shorten them` });
+      break;
+    }
+    if (code[open] !== "{") continue;
+    const body = bracesText(code, open);
     const said = body?.replace(/["'`\s]/g, "").replace(/,$/, "");
     if (said !== undefined && ALLOWED_ATTRIBUTES.has(said)) continue;
     problems.push({ file, line: lineOf(code, match.index), what: body === undefined ? `an import attribute that is not short and plain is not allowed: only type "json" or "text"` : `an import attribute ${JSON.stringify(body.replace(/\s+/g, " ").trim().slice(0, 60))} is not allowed: only type "json" or "text"` });
@@ -247,10 +280,10 @@ const OUTPUT_PATTERNS: readonly { pattern: RegExp; what: string }[] = [
 ];
 
 /** The most one source file may be: it is read whole, and scanned before the owner says anything. */
-export const MAX_SOURCE_BYTES = 1024 * 1024;
+export const MAX_SOURCE_BYTES = 5 * 1024 * 1024;
 /** The most problems a folder's scan collects: past these it stops (each one may be costly to place). */
 export const MAX_SCAN_PROBLEMS = 20;
-/** How far past `with`/`assert` an attribute's braces may be, and how long their text: past it, refused. */
+/** How long an attribute's braces' text may be: past it, refused. */
 const ATTRIBUTE_SPAN = 200;
 
 /** The 1-based line of offset `at` in `text`: for the few problems reported, never in a loop over a file. */
