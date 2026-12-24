@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { memoryBotData, purgeBotData, purgeBotDataOf, SupersededError, type BotDataDeps } from "../../src/app/bot-data";
+import { memoryBotData, purgeBotData, PURGE_TRIES, SupersededError, type BotDataDeps, type BotDataHook } from "../../src/app/bot-data";
 import { Deletions } from "../../src/app/deletions";
 import { petVolume } from "../../src/core/names";
 import { HomeArchive } from "../../src/infra/home-archive";
@@ -20,7 +20,7 @@ test("each step of a bot's files deletion checks its name first: put in another'
     let replaced = false;
     const forgotten: string[] = [];
     const deps: BotDataDeps = {
-      deletions, now: Date.now, hooks: () => [memoryBotData(undefined, Date.now)],
+      deletions, now: Date.now, hooks: () => [memoryBotData(undefined, Date.now)], pending: () => {},
       // The name is another's once its memory was exported (a replacement made between two steps).
       homes: { ...Object.fromEntries((["freeArchive", "keep", "setAside", "where", "exists", "home"] as const).map((key) => [key, archive[key].bind(archive)])), writeArchived: async (into: string, file: string, text: string) => { await archive.writeArchived(into, file, text); replaced = true; } } as BotDataDeps["homes"],
       workers: () => [], ownsHome: () => true, unowned: () => false, attributed: () => true, release: () => {}, locked: (_house, _pet, work) => work(),
@@ -42,7 +42,7 @@ test("a deletion that finds a home with no owner while the old homes are not att
     const archive = new HomeArchive(homes);
     let attributed = false;
     const deps: BotDataDeps = {
-      deletions, now: Date.now, hooks: () => [memoryBotData(undefined, Date.now)], homes: archive,
+      deletions, now: Date.now, hooks: () => [memoryBotData(undefined, Date.now)], pending: () => {}, homes: archive,
       workers: () => [], ownsHome: () => false, unowned: () => true, attributed: () => attributed, release: () => {}, locked: (_house, _pet, work) => work(),
       superseded: () => false, forget: async () => {},
     };
@@ -64,7 +64,7 @@ test("a deletion whose home (or a sideworker's in it) a backup is copying lapses
     let held = "sw-one";
     let locked = 0;
     const deps: BotDataDeps = {
-      deletions, now: Date.now, hooks: () => [memoryBotData(undefined, Date.now)], homes: archive,
+      deletions, now: Date.now, hooks: () => [memoryBotData(undefined, Date.now)], pending: () => {}, homes: archive,
       workers: () => ["sw-one"], ownsHome: () => true, unowned: () => false, attributed: () => true, release: () => {}, locked: (_house, _pet, work) => { locked++; return work(); },
       superseded: () => false, forget: async () => {}, backupHeld: (_house, name) => name === held,
     };
@@ -76,43 +76,95 @@ test("a deletion whose home (or a sideworker's in it) a backup is copying lapses
   } finally { store.close(); }
 });
 
-test("a deletion keeping the files writes what each keeper of bots' data archives: memory.md first, then a plugin's own file; one that is no file of its own stops the step", async () => {
-  const homes = tempDir();
+/** A plugin's keeper of bots' data, its calls recorded. */
+function keeper(plugin: string, calls: string[], options: { file?: string; fail?: () => boolean } = {}) {
+  return {
+    id: `plugin:${plugin}`, label: `plugin ${plugin}`, plugin,
+    archive: (house: string, pet: string) => { calls.push(`archive ${plugin} ${house}/${pet}`); return { file: options.file ?? `${plugin}.json`, text: `{"of":"${plugin}"}` }; },
+    purge: (house: string, pet: string) => { calls.push(`purge ${plugin} ${house}/${pet}`); if (options.fail?.()) throw new Error(`${plugin} purge broke`); },
+    holds: () => [],
+  };
+}
+
+function deletionOf(homes: string, hooks: () => BotDataHook[], extra: Partial<BotDataDeps> = {}) {
   mkdirSync(join(homes, petVolume("work", "sibling")), { recursive: true });
   const store = new SqliteStore(":memory:");
+  const deletions = new Deletions(store);
+  const pending: string[] = [];
+  const deps: BotDataDeps = {
+    deletions, now: Date.now, hooks, homes: new HomeArchive(homes), pending: (plugin, intent) => pending.push(`${plugin} ${intent.house}/${intent.pet} ${intent.archive ?? "-"}`),
+    workers: () => [], ownsHome: () => true, unowned: () => false, attributed: () => true, release: () => {}, locked: (_house, _pet, work) => work(),
+    superseded: () => false, forget: async () => {}, ...extra,
+  };
+  return { store, deletions, deps, pending };
+}
+
+test("a deletion keeping the files writes what each keeper archives, each file named by core: memory.md, then <id>.<ext> or <id>_<name>", async () => {
+  const calls: string[] = [];
+  const memory = new SqliteStore(":memory:");
+  memory.memory.write("work", "sibling", { key: "core", value: "The notes.", revision: 0 }, "pet");
+  // Two plugins naming their file the same: each its own in the archive.
+  const { deletions, deps, store } = deletionOf(tempDir(), () => [memoryBotData(memory.memory, Date.now), keeper("notes", calls), keeper("diary", calls, { file: "notes.json" })]);
   try {
-    store.memory.write("work", "sibling", { key: "core", value: "The notes.", revision: 0 }, "pet");
-    const deletions = new Deletions(store);
-    const archive = new HomeArchive(homes);
-    let given: { file: string; text: string } | undefined = { file: "notes.json", text: '{"notes":1}' };
-    const asked: string[] = [];
-    const notes = { id: "plugin:notes", archive: (house: string, pet: string) => { asked.push(`${house}/${pet}`); return given; }, purge: () => {}, holds: () => [] };
-    const deps = (deletions: Deletions): BotDataDeps => ({
-      deletions, now: Date.now, hooks: () => [memoryBotData(store.memory, Date.now), notes], homes: archive,
-      workers: () => [], ownsHome: () => true, unowned: () => false, attributed: () => true, release: () => {}, locked: (_house, _pet, work) => work(),
-      superseded: () => false, forget: async () => {},
-    });
-    for (const bad of [{ file: "../escape.md", text: "x" }, { file: "memory.md", text: "x" }, { file: "home", text: "x" }, { file: "notes.json", text: 7 as unknown as string }]) {
-      given = bad;
-      const apart = new Deletions(new SqliteStore(":memory:"));
-      const id = apart.requestFiles("work", "sibling", "keep", "first");
-      await expect(purgeBotData(deps(apart), id)).rejects.toThrow("plugin:notes: what it archives of work/sibling is not one file of its own");
-      expect(existsSync(join(homes, petVolume("work", "sibling")))).toBe(true); // nothing moved
-    }
-    given = { file: "notes.json", text: '{"notes":1}' };
     const id = deletions.requestFiles("work", "sibling", "keep", "first");
-    const outcome = await purgeBotData(deps(deletions), id);
-    expect(outcome.files).toBe("archived");
+    const outcome = await purgeBotData(deps, id);
     const into = (outcome as { archive: string }).archive;
     expect(readFileSync(join(into, "memory.md"), "utf8")).toContain("The notes.");
-    expect(readFileSync(join(into, "notes.json"), "utf8")).toBe('{"notes":1}');
-    expect(asked.at(-1)).toBe("work/sibling");
+    expect(readFileSync(join(into, "notes.json"), "utf8")).toBe('{"of":"notes"}');
+    expect(readFileSync(join(into, "diary_notes.json"), "utf8")).toBe('{"of":"diary"}');
+    expect(calls).toEqual(["archive notes work/sibling", "archive diary work/sibling", "purge notes work/sibling", "purge diary work/sibling"]);
+  } finally { store.close(); memory.close(); }
+});
+
+test("what a keeper archives that is no plain file stops the step, said with its label, nothing moved", async () => {
+  for (const file of ["../escape.md", "home", "a_b.md", "x".repeat(41) + ".md"]) {
+    const homes = tempDir();
+    const { deletions, deps, store } = deletionOf(homes, () => [keeper("notes", [], { file })]);
+    try {
+      const id = deletions.requestFiles("work", "sibling", "keep", "first");
+      await expect(purgeBotData(deps, id)).rejects.toThrow("plugin notes: what it archives of work/sibling is not one file");
+      expect(existsSync(join(homes, petVolume("work", "sibling")))).toBe(true);
+    } finally { store.close(); }
+  }
+});
+
+test("a keeper asked at the start but gone by the end (its plugin turned off) is left pending for its plugin; one come on since is cleared too", async () => {
+  const calls: string[] = [];
+  let hooks: BotDataHook[] = [keeper("notes", calls)];
+  const { deletions, deps, pending, store } = deletionOf(tempDir(), () => hooks, { forget: async () => { hooks = [keeper("diary", calls)]; } });
+  try {
+    const id = deletions.requestFiles("work", "sibling", "keep", "first");
+    await purgeBotData(deps, id);
+    expect(calls).toEqual(["archive notes work/sibling", "purge diary work/sibling"]);
+    const archive = deletions.all().find((each) => each.id === id)!.archive!;
+    expect(archive).toStartWith("work/sibling-");
+    expect(pending).toEqual([`notes work/sibling ${archive}`]); // where its export belongs when it is drained
   } finally { store.close(); }
 });
 
-test("clearing a bot's data asks every keeper even when one fails, then throws the first failure (the deletion is tried again)", async () => {
-  const purged: string[] = [];
-  const hook = (id: string, fail?: string) => ({ id, purge: async (house: string, pet: string) => { purged.push(`${id} ${house}/${pet}`); if (fail) throw new Error(fail); }, holds: () => [] });
-  await expect(purgeBotDataOf([hook("memory"), hook("plugin:broken", "purge broke"), hook("plugin:other", "later"), hook("plugin:last")], "work", "sibling")).rejects.toThrow("purge broke");
-  expect(purged).toEqual(["memory work/sibling", "plugin:broken work/sibling", "plugin:other work/sibling", "plugin:last work/sibling"]);
+test("a plugin's purge that keeps failing holds the step for its tries, every keeper asked each time; then it is left pending and the deletion goes on", async () => {
+  const calls: string[] = [];
+  const memory = new SqliteStore(":memory:");
+  const { deletions, deps, pending, store } = deletionOf(tempDir(), () => [keeper("broken", calls, { fail: () => true }), memoryBotData(memory.memory, Date.now), keeper("fine", calls)]);
+  try {
+    const id = deletions.requestFiles("work", "sibling", "delete", "first");
+    for (let attempt = 1; attempt < PURGE_TRIES; attempt++) await expect(purgeBotData(deps, id)).rejects.toThrow("broken purge broke");
+    expect(calls.filter((call) => call.startsWith("purge fine")).length).toBe(PURGE_TRIES - 1); // the others asked each time
+    expect(pending).toEqual([]);
+    expect((await purgeBotData(deps, id)).files).toBe("deleted");
+    expect(pending).toEqual(["broken work/sibling -"]);
+  } finally { store.close(); memory.close(); }
+});
+
+test("core memory's purge that fails holds the deletion as long as it fails: never left pending", async () => {
+  let broken = true;
+  const memory = { entries: () => [], pets: () => [], purge: () => { if (broken) throw new Error("database is locked"); } };
+  const { deletions, deps, pending, store } = deletionOf(tempDir(), () => [memoryBotData(memory, Date.now)]);
+  try {
+    const id = deletions.requestFiles("work", "sibling", "delete", "first");
+    for (let attempt = 0; attempt < PURGE_TRIES + 2; attempt++) await expect(purgeBotData(deps, id)).rejects.toThrow("database is locked");
+    expect(pending).toEqual([]);
+    broken = false;
+    expect((await purgeBotData(deps, id)).files).toBe("deleted");
+  } finally { store.close(); }
 });

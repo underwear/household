@@ -94,7 +94,7 @@ import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { AgentRecordStore } from "../infra/agent-record-store";
 import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
-import { memoryBotData, purgeBotData, purgeBotDataOf, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
+import { memoryBotData, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
 import { listParked, parkedLines, removeParked, restoreParked } from "./parked";
@@ -1160,9 +1160,10 @@ export async function startDaemon(deps: DaemonDeps) {
   let coreToolPrefixes: string[] = [];
   /** Core's own tools' full names: no plugin tool may have one. */
   let coreToolNames: string[] = [];
+  const pluginRecords = deps.plugins?.records ?? NO_PLUGIN_RECORDS;
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: LEGACY_GRANTS,
-    records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
+    records: pluginRecords,
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
     reservedIds: () => [...Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()), ...coreToolPrefixes],
@@ -1810,11 +1811,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * (`BotScopes`): a bot placed again under its name, even in this reload, finds none of it. Every store and service
    * that keeps something of a bot by its name is registered here (test/app/bot-scoped.test.ts scans for one missing).
    */
-  const botScopes = new BotScopes({ scope: "records", forgetBot: async (house, pet) => {
-    // The records in one transaction, then what each keeper of bots' data holds of it (core memory, the plugins' on).
-    records.forgetBot(house, pet);
-    await purgeBotDataOf(botDataHooks(), house, pet);
-  } }, [
+  const botScopes = new BotScopes({ scope: "records", forgetBot: (house, pet) => records.forgetBot(house, pet) }, [
     { scope: "mailbox", forgetBot: (house, pet) => delivery.forget(house, pet) },
     { scope: "chat places", forgetBot: (house, pet) => chat.forget(house, pet) },
     // Its own, and its sideworkers' (whose threads name it as their parent).
@@ -1847,7 +1844,15 @@ export async function startDaemon(deps: DaemonDeps) {
     if (!(await config.load()).houses.find((each) => each.name === house)?.pets.some((each) => each.name === pet)) throw new NotFoundError("bot not found");
   }, new PetInstructions(homesRoot(paths)), new PetSkills(homesRoot(paths))); // home-paths: the stores' folder: they write only through handles
   const botData: BotDataDeps = {
-    deletions, homes: homeArchive, hooks: () => botDataHooks(), forget: (house, pet, incarnation) => botScopes.forget(house, pet, incarnation), now: Date.now,
+    deletions, homes: homeArchive, hooks: () => botDataHooks(),
+    // A deleted bot's data a plugin still keeps (off since the deletion asked it, or its purge failing): its pending row,
+    // drained before anything of it registers when it is next on (P3.5). Said in the log, by the plugin's id only.
+    pending: (plugin, intent) => {
+      if (!pluginRecords.addPending) throw new HouseholdError(`plugin ${plugin} still keeps data of ${intent.house}/${intent.pet}, and this Household keeps no plugin records to leave it pending: the deletion is tried again at the next reload`);
+      pluginRecords.addPending({ plugin, house: intent.house, pet: intent.pet, ...(intent.incarnation ? { incarnation: intent.incarnation } : {}), ...(intent.archive ? { archive: intent.archive } : {}) });
+      events.warn(`bot ${intent.house}/${intent.pet}: its data in plugin ${plugins.label(plugin)} is cleared when that plugin is next on`);
+    },
+    forget: (house, pet, incarnation) => botScopes.forget(house, pet, incarnation), now: Date.now,
     workers: (house, pet, incarnation) => ownedWorkers(house, pet, incarnation), locked: (house, pet, work) => homeLocks.run(house, pet, work),
     backupHeld: (house, name) => holds?.blocksHome(house, name) ?? false,
     ownsHome, unowned: (house, name) => incarnations.owner(house, name) === undefined, attributed: () => attributed,

@@ -700,7 +700,7 @@ describe("review fixes", () => {
     await start(host, on("memo", "nodata"));
     expect(view(host, "nodata")).toMatchObject({ state: "failed", reason: "it contributes bots' data without provides.botData" });
     const [hook] = host.botDataHooks();
-    expect(hook!.id).toBe("plugin:memo");
+    expect([hook!.id, hook!.label, hook!.plugin]).toEqual(["plugin:memo", "plugin Memo", "memo"]);
     expect(await hook!.archive!("work", "sibling")).toEqual({ file: "memo.md", text: "notes of sibling" });
     expect(await hook!.archive!("work", "gone")).toEqual({ file: "memo.md", text: "notes of gone" }); // a deleted bot: its name for a title
     expect(hook!.holds("work")).toEqual(["sibling", "gone"]);

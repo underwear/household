@@ -1183,6 +1183,8 @@ export class PluginHost {
       const archive = given.archive;
       return [{
         id: `plugin:${entry.id}`,
+        label: `plugin ${entry.label}`,
+        plugin: entry.id,
         ...(archive ? { archive: (house: string, pet: string) => run("its bots' data (archive)", () => archive(ref(house, pet))) } : {}),
         purge: async (house: string, pet: string) => { await run("its bots' data (purge)", () => given.purge(ref(house, pet))); },
         holds: (house: string) => {

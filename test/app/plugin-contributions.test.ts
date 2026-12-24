@@ -8,7 +8,12 @@ import type { AgentAdapter } from "../../src/core/agent";
 import type { BotRef, PluginContext, PluginTool, ToolCaller } from "../../src/core/plugin";
 import { callControl } from "../../src/infra/control-socket";
 import { waitFor } from "../helpers";
-import { FAKE_HARNESS, FIXTURE, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { FAKE_HARNESS, FIXTURE, fakeHarness, fixtureDatabase, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { PURGE_TRIES } from "../../src/app/bot-data";
+
+/** The deletions in force, as the daemon recorded them. */
+const intentsOf = (f: HouseholdFixture) => f.read((store) => JSON.parse(store.get("deletions.v1") ?? "[]") as { pet: string }[]);
 
 /*
  * A plugin's bot-facing contributions in a running Household (p3-design.md P3.2): a fixture plugin that brings a
@@ -203,5 +208,29 @@ test("a deleted bot's data a plugin keeps: archived beside memory.md, then clear
     expect(f.lines.filter((line) => line.includes("keep this"))).toEqual([]);
   } finally {
     await daemon.stop();
+  }
+}, 60_000);
+
+test("a plugin's purge that keeps failing holds a deletion for its tries only: then its data is left pending for it, and the deletion is done", async () => {
+  const f = await householdFixture();
+  f.agents.set(FAKE_HARNESS, harness());
+  f.runtime.output = () => "READY";
+  const stuck: BundledPlugin = {
+    manifest: manifest("stuck", "Stuck", { grants: ["storage"], provides: { botData: true } }),
+    load: async () => ({ activate: () => ({ botData: { purge: () => { throw new Error("purge failed"); }, holds: () => [] } }) }),
+  };
+  const records = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  const daemon = await f.start({ plugins: { bundled: [stuck], records: records.plugins } });
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=delete`))!.status).toBe(200);
+    const deleting = () => intentsOf(f).some((intent) => intent.pet === FIXTURE.bot);
+    for (let reload = 0; reload < PURGE_TRIES + 1 && deleting(); reload++) await f.reload();
+    expect(deleting()).toBe(false);
+    expect(records.plugins.pendingOf("stuck")).toMatchObject([{ house: FIXTURE.house, pet: FIXTURE.bot }]);
+    expect(f.lines.some((line) => line.includes(`bot ${FIXTURE.house}/${FIXTURE.bot}: its data in plugin Stuck is cleared when that plugin is next on`))).toBe(true);
+  } finally {
+    await daemon.stop();
+    records.close();
   }
 }, 60_000);

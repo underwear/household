@@ -42,6 +42,24 @@ export interface PluginRecords {
   get(id: string): PluginRecord | undefined;
   put(record: Omit<PluginRecord, "removedAt">): void;
   markRemoved(id: string, at: number): void;
+  /**
+   * Records that a deleted bot's data `plugin` keeps is still to clear (its plugin off when the deletion reached it, or its
+   * purge failing past its tries): a `plugin_pending` row, once per plugin and incarnation. P3.5 drains these at the
+   * plugin's next activation (archive, then purge) before it registers anything.
+   */
+  addPending?(row: PendingBotData): void;
+  /** The rows still pending for `plugin`, oldest first. */
+  pendingOf?(plugin: string): (PendingBotData & { id: number; createdAt: number })[];
+}
+
+/** A deleted bot's data a plugin still keeps (`plugin_pending`, kind `bot-data`). */
+export interface PendingBotData {
+  plugin: string;
+  house: string;
+  pet: string;
+  incarnation?: string;
+  /** The archive its home went into (files kept), where its plugin's export belongs when it is drained. */
+  archive?: string;
 }
 
 interface Row { id: string; version: string; digest: string; grants: string; override: number; added_at: number; removed_at: number | null }
@@ -83,5 +101,21 @@ export class SqlitePluginRecords implements PluginRecords {
   markRemoved(id: string, at: number): void {
     this.ready();
     this.db.run("UPDATE plugins SET removed_at = ? WHERE id = ? AND removed_at IS NULL", [at, id]);
+  }
+
+  addPending(row: PendingBotData, at = Date.now()): void {
+    this.ready();
+    this.db.transaction(() => {
+      const there = this.db.query<{ id: number }, [string, string, string, string | null]>("SELECT id FROM plugin_pending WHERE plugin = ? AND kind = 'bot-data' AND house = ? AND pet = ? AND incarnation IS ?")
+        .get(row.plugin, row.house, row.pet, row.incarnation ?? null);
+      if (there) return;
+      this.db.run("INSERT INTO plugin_pending (plugin, kind, house, pet, incarnation, archive, created_at) VALUES (?, 'bot-data', ?, ?, ?, ?, ?)", [row.plugin, row.house, row.pet, row.incarnation ?? null, row.archive ?? null, at]);
+    }).immediate();
+  }
+
+  pendingOf(plugin: string): (PendingBotData & { id: number; createdAt: number })[] {
+    this.ready();
+    return this.db.query<{ id: number; plugin: string; house: string; pet: string; incarnation: string | null; archive: string | null; created_at: number }, [string]>("SELECT id, plugin, house, pet, incarnation, archive, created_at FROM plugin_pending WHERE plugin = ? AND kind = 'bot-data' ORDER BY id").all(plugin)
+      .map((row) => ({ id: row.id, plugin: row.plugin, house: row.house, pet: row.pet, ...(row.incarnation === null ? {} : { incarnation: row.incarnation }), ...(row.archive === null ? {} : { archive: row.archive }), createdAt: row.created_at }));
   }
 }
