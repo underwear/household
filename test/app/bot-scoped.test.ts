@@ -7,7 +7,8 @@ import { join } from "node:path";
 import type { SenderRef } from "../../src/core/channel";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
 import { BOT_TABLES, BOT_TABLES_KEPT, SqliteStore } from "../../src/infra/sqlite-store";
-import { memoryBotData } from "../../src/app/bot-data";
+import { memoryHost } from "./memory-plugin";
+import type { House } from "../../src/core/household";
 import { tempDir } from "../helpers";
 
 /** Columns that name a bot, or a row of one: who, where (its place), and references to its tasks and messages. */
@@ -47,7 +48,7 @@ test("every table that names a bot is one a bot's deletion clears, or one it kee
   } finally { db.close(); }
 });
 
-test("each table a bot's deletion clears, filled by its own producer, holds nothing of the bot after it; another bot's rows stay", () => {
+test("each table a bot's deletion clears, filled by its own producer, holds nothing of the bot after it; another bot's rows stay", async () => {
   const path = join(tempDir(), "household.db");
   const store = new SqliteStore(path);
   const inbox = houseInboxSchema.parse({ name: "alerts", title: "Alerts", channel: "one", pets: ["sibling", "chair"], source: { kind: "http", url: "https://example.com" } });
@@ -55,22 +56,25 @@ test("each table a bot's deletion clears, filled by its own producer, holds noth
     store.add("work", pet, { origin: "cli", text: `for ${pet}` });
     const job = store.crons.create("work", pet, { name: "Notes", body: "Read them.", at: "2026-12-20T09:00" }, Date.parse("2026-12-19T09:00:00Z"));
     store.crons.fire(store.crons.due(Date.parse("2026-12-21T09:00:00Z")).find((each) => each.id === job.id)!, Date.parse("2026-12-21T09:00:00Z"));
-    store.memory.write("work", pet, { key: "core", value: `${pet}'s notes`, revision: 0 }, "pet");
     store.remember("work", { refs: [`ref-${pet}`], place: `pet:${pet}@telegram-private:1`, pet, journals: [pet], sender: { kind: "person", ref: "telegram.user.1" as SenderRef, name: "Oleg" }, text: "hi", excerpt: "hi" });
   }
   store.inboxEvents.record("work", inbox, { id: "a", title: "CPU spike", text: "high" });
   store.close();
+  // Its memory, by memory's own tool (the plugin's, on the same database).
+  const houses = [{ name: "work", pets: [{ name: "sibling" }, { name: "chair" }], features: {} }] as unknown as House[];
+  const plugin = await memoryHost(path, houses);
+  for (const pet of ["sibling", "chair"]) await plugin.tool("memory_set", pet, { key: "core", value: `${pet}'s notes`, revision: 0 }, "work");
   const db = new Database(path, { readonly: true });
   const before = rowsOf(db, "work", "sibling");
   db.close();
   // Each table the scan lists has a row of the bot before (but the events of a task, which follow its runs).
   for (const [table, rows] of Object.entries(before)) if (table !== "cron_events") expect([table, rows > 0]).toEqual([table, true]);
   const again = new SqliteStore(path);
-  // The records, then the keepers of bots' data (core memory's hook), as a deletion clears them.
-  const memory = memoryBotData(again.memory, Date.now);
-  expect(memory.holds("work").sort()).toEqual(["chair", "sibling"]);
-  for (let i = 0; i < 2; i++) { again.forgetBot("work", "sibling"); memory.purge("work", "sibling"); } // idempotent
-  expect(memory.holds("work")).toEqual(["chair"]);
+  // The records, then the keepers of bots' data (memory's hook, the plugin's), as a deletion clears them.
+  const [memory] = plugin.host.botDataHooks();
+  expect(memory!.holds("work").sort()).toEqual(["chair", "sibling"]);
+  for (let i = 0; i < 2; i++) { again.forgetBot("work", "sibling"); await memory!.purge("work", "sibling"); } // idempotent
+  expect(memory!.holds("work")).toEqual(["chair"]);
   expect([again.hasBotRecords("work", "sibling"), again.botsWithRecords("work").includes("sibling")]).toEqual([false, false]);
   again.close();
   const after = new Database(path, { readonly: true });

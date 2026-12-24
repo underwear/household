@@ -1,27 +1,25 @@
-import { memoryMarkdown } from "../core/memory";
 import { HouseholdError } from "../core/errors";
 import { ARCHIVED_FILE, type HomeArchive } from "../infra/home-archive";
-import type { MemoryStore } from "../infra/memory-store";
 import type { DeletionIntent, Deletions } from "./deletions";
 import type { PendingRow } from "../infra/plugin-store";
 import { homeVolume } from "./homes";
 
 /**
- * One keeper of bots' data besides the records: core memory (`memoryBotData`), and each plugin on with `botData`
- * (through the plugin host, as its code). A bot's deletion asks each, in order: what of the bot it archives (one file of
+ * One keeper of bots' data besides the records: each plugin on with `botData` (through the plugin host, as its code),
+ * memory among them. A bot's deletion asks each, in order: what of the bot it archives (one file of
  * the archive, which core writes: no keeper sees a path), then, with the rest of the bot forgotten, to clear it. A
  * workspace's leftovers count the names each still holds.
  */
 export interface BotDataHook {
-  /** Whose it is: `memory`, or `plugin:<id>`. */
+  /** Whose it is: `plugin:<id>`. */
   id: string;
-  /** What it is, in the owner's words (`memory`, `plugin Notes`). */
+  /** What it is, in the owner's words (`plugin Notes`). */
   label: string;
   /** The plugin that keeps it, for a plugin's: its archive file is named by its id, and a purge that keeps failing is left pending for it. */
   plugin?: string;
   /**
    * What is kept of the bot's data when its files are archived: a file of the archive and its text. Core names the file:
-   * memory's is `memory.md`; a plugin's is `<id>.<ext>` when it names it so, else `<id>_<name>` (an id has no `_`, so no
+   * a plugin's is `<id>.<ext>` when it names it so (memory's `memory.md`), else `<id>_<name>` (an id has no `_`, so no
    * two keepers' files are ever the same). A plugin's name is a plain one (`PLUGIN_ARCHIVED_FILE`).
    */
   archive?(house: string, pet: string): { file: string; text: string } | undefined | Promise<{ file: string; text: string } | undefined>;
@@ -31,16 +29,13 @@ export interface BotDataHook {
   holds(house: string): string[];
 }
 
-/** Core memory as a bots' data hook: archived as `memory.md` (made even when empty, as always), cleared whole. */
-export function memoryBotData(store: Pick<MemoryStore, "entries" | "purge" | "pets"> | undefined, now: () => number): BotDataHook {
-  return {
-    id: "memory",
-    label: "memory",
-    archive: (house, pet) => ({ file: "memory.md", text: memoryMarkdown(house, pet, store?.entries(house, pet) ?? [], new Date(now())) }),
-    purge: (house, pet) => store?.purge(house, pet),
-    holds: (house) => store?.pets(house) ?? [],
-  };
-}
+/**
+ * The keepers a deletion asked, as hooks are named now: one recorded before bots' data had only plugins as keepers
+ * (core memory's `memory`, a deletion in flight across the update that made memory a plugin) is that plugin's,
+ * `plugin:<id>`, so it is archived and cleared by it, or left pending for it while it is off.
+ */
+export const askedKeepers = (intent: Pick<DeletionIntent, "botData">): string[] =>
+  [...new Set((intent.botData?.asked ?? []).map((id) => (id.startsWith("plugin:") ? id : `plugin:${id}`)))];
 
 /** A plugin's name for its archive file: a plain name, before core names it by the plugin's id. */
 export const PLUGIN_ARCHIVED_FILE = /^[a-z0-9][a-z0-9-]{0,39}\.(?:md|txt|json)$/;
@@ -65,7 +60,7 @@ export function archivedName(hook: Pick<BotDataHook, "plugin">, file: unknown): 
 export interface BotDataDeps {
   deletions: Pick<Deletions, "all" | "archiveAt" | "homeMoved" | "markAside" | "markMoved" | "botDataAsked" | "botDataFailed">;
   homes: Pick<HomeArchive, "freeArchive" | "writeArchived" | "keep" | "setAside" | "where" | "exists" | "home">;
-  /** The keepers of bots' data there are now (core memory, the plugins' on): asked as the step starts and at its end. */
+  /** The keepers of bots' data there are now (the plugins' on): asked as the step starts and at its end. */
   hooks: () => readonly BotDataHook[];
   /**
    * Records that a plugin still keeps the bot's data (`PluginRecords.addPending`): its plugin was off as the deletion
@@ -167,7 +162,7 @@ export async function purgeBotData(deps: BotDataDeps, id: string): Promise<Files
       // A keeper off now: its data is archived into this archive and cleared when it is next on, before anything of it
       // registers (so one turned on before the end of this deletion has archived it before any purge reaches it).
       for (const plugin of off()) deps.pending(plugin, current());
-      const asked = intent.botData?.asked ?? [];
+      const asked = askedKeepers(intent);
       for (const hook of deps.hooks().filter((each) => asked.includes(each.id))) {
         const kept = await hook.archive?.(house, pet);
         if (kept === undefined) continue;
@@ -225,12 +220,12 @@ export async function purgeBotData(deps: BotDataDeps, id: string): Promise<Files
  * made again under the name never finds it, as the next activation drains it first. A purge that fails holds the step
  * (tried again at the next reload, every keeper asked meanwhile) until a plugin's has failed for `PURGE_GIVE_UP_MS`:
  * then it too is left pending for its plugin, and the deletion goes on; the row keeps the name from a new bot while that
- * plugin is on, and drains at each reload. Core memory's purge is retried as long as it fails, as the records are.
+ * plugin is on, and drains at each reload.
  */
 async function clearBotData(deps: BotDataDeps, id: string): Promise<void> {
   const intent = deps.deletions.all().find((each) => each.id === id)!;
   const { house, pet } = intent;
-  const asked = intent.botData?.asked ?? [];
+  const asked = askedKeepers(intent);
   const now = deps.hooks();
   let failed: { error: unknown } | undefined;
   for (const hookId of [...asked, ...now.map((hook) => hook.id).filter((each) => !asked.includes(each))]) {

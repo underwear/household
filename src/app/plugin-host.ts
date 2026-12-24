@@ -220,11 +220,19 @@ export function pluginLine(plugin: { id: string; label: string; state: string; r
   return `plugin ${plugin.label}${ports}`;
 }
 
-/** What a plugin keeps from before it was one (`LEGACY_GRANTS`): tables, other schema objects (triggers, indexes), features. */
+/**
+ * What a plugin keeps from before it was one (`LEGACY_GRANTS`): tables, other schema objects (triggers, indexes),
+ * features; the one of Household's own context tags that is its (`household-<id>`: its id may then be that tag's name,
+ * which no other plugin may take); and the paths of the owner's API under a bot's own path that its bot routes answer,
+ * as they were (`from`, a path's segments after `/api/houses/:house/pets/:pet/`, standing for `to` there, the rest of
+ * the path kept).
+ */
 export interface LegacyGrant {
   tables?: readonly string[];
   objects?: readonly string[];
   features?: readonly string[];
+  tag?: string;
+  botRoutes?: readonly { from: string; to: string }[];
 }
 
 /** Why a plugin is failed when its data is newer than its code knows (B14 `newer`): left as it is. */
@@ -488,7 +496,7 @@ export class PluginHost {
   /** The manifest context for `id`: this Household, the names reserved now, what its id keeps from before. */
   private manifestContext(bundled: boolean, id?: string) {
     const legacy = id ? this.deps.legacy?.[id] : undefined;
-    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}) };
+    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}) };
   }
 
   /** A manifest's `household.id` before it is validated (for the legacy grants of its id). */
@@ -1732,6 +1740,12 @@ export class PluginHost {
         : `channel kind ${kind} is plugin ${entry.label}'s, which is off: turn it on first (Settings → Plugins, or \`house plugin enable ${entry.id}\`)`;
     }
     return undefined;
+  }
+
+  /** Whether `id` keeps data (tables of its own, or bots' data), as its manifest says: kept while it is off. */
+  keepsData(id: string): boolean {
+    const manifest = this.entries.get(id)?.manifest;
+    return !!manifest && (!!manifest.data?.tables?.length || manifest.provides.botData === true);
   }
 
   /** The manifest of `id`, when it could be read. */

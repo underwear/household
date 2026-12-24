@@ -49,8 +49,6 @@ import { householdTimezone } from "../core/timezone";
 import { inboxTools } from "./inbox-tools";
 import { diskStatusTool } from "./storage-tools";
 import type { InboxEventStore } from "../infra/inbox-event-store";
-import { PetMemory } from "./memory";
-import type { MemoryStore } from "../infra/memory-store";
 import { Crons } from "./crons";
 import type { CronStore } from "../infra/cron-store";
 import { PetSkills, HouseSkills, houseSkillsRoot, PERSONAL_SKILLS } from "../infra/house-skills";
@@ -94,7 +92,7 @@ import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { AgentRecordStore } from "../infra/agent-record-store";
 import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
-import { drainPending, memoryBotData, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
+import { drainPending, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
 import { listParked, parkedLines, removeParked, restoreParked } from "./parked";
@@ -105,7 +103,6 @@ import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
-import { memoryTools } from "./memory-tools";
 import { cronTools } from "./cron-tools";
 import { subscriptionMarker, type AgentAdapter } from "../core/agent";
 import { DEFAULT_AGENT, knownAgents, knownCredentialSources, lapseNoticeTargets, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
@@ -177,7 +174,6 @@ export interface DaemonDeps {
   events: EventLog;
   messages: MessageStore;
   crons?: CronStore;
-  memory?: MemoryStore;
   inboxEvents?: InboxEventStore;
   /** What checks the inboxes' sources (`pollInbox` unless given). */
   inboxPoller?: Poller;
@@ -824,9 +820,6 @@ export async function startDaemon(deps: DaemonDeps) {
       if (lastPlacement(pet.house, pet.pet) !== placement) records.set(lastPlacementKey(pet.house, pet.pet), placement);
     }
   };
-  /** An agent of the config as applied: placed, or unavailable (its memory, tasks and queue are still its). */
-  const configuredAgent = (house: string, pet: string) => placed.some(item => item.house === house && item.pet === pet) || unavailable.some(item => item.house === house && item.pet === pet);
-  const memory = deps.memory ? new PetMemory(deps.memory, configuredAgent, memoryOwner) : undefined;
   const inboxes = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   // The sign-ins' live tokens the gateway puts in (`SubscriptionKeys.tokens`), once the keepers exist below.
   let liveSubscriptionTokens: () => string[] = () => [];
@@ -846,15 +839,14 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     askPerson: (house, pet, dialog, signal) => askRedactedDialog(dialog, text => scouts.redact(house, pet, text), shown => chat.ask(house, pet, shown, signal)),
     timezone: deps.crons ? () => timezone : undefined,
-    // The context blocks, as a list: core memory, then each plugin's on (its switch on in the workspace, read for the bot
+    // The context blocks, as a list: each plugin's on (memory's among them: its switch on in the workspace, read for the bot
     // whose data the agent uses: a sideworker's parent), then the house's scouts. Their revisions in one, so a change to
     // any sends them all again. None for a scout run (nor a probe: no bot of the config).
     memoryContext: (house, pet) => {
       if (scouts.isScout({house,pet})) return {revision:0,text:""};
-      const notes = memory?.context(house,pet);
       // Only pets call scouts: a sideworker gets its memory without them.
       const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find(each => each.name === house) ?? {}, pet);
-      return joinContext([notes, ...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
+      return joinContext([...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
     },
     attachments: new AttachmentFetcher((house, place, attachment, signal) => chat.download(house, place, attachment, signal), inboxes, events, () => timezone, undefined, (house, pet) => {
       // A scout's home is in its run's storage, not among the pets' homes.
@@ -1168,7 +1160,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const pluginMarker = deps.plugins?.marker ?? new StartMarker(markerPath(paths.stateDir));
   /** The config as the start read it, before the first reload applies it: what the plugins' start sees of it. */
   let startRead: Household | undefined;
-  /** The prefixes of core's own tools' names (`memory` of `memory_set`): no plugin may take one as its id. */
+  /** The prefixes of core's own tools' names (`cron` of `cron_create`): no plugin may take one as its id. */
   let coreToolPrefixes: string[] = [];
   /** Core's own tools' full names: no plugin tool may have one. */
   let coreToolNames: string[] = [];
@@ -1803,16 +1795,15 @@ export async function startDaemon(deps: DaemonDeps) {
     return undefined;
   };
   // Removals run on the reload queue, after a fresh listing of the VMs: no VM is created meanwhile, and none is missed.
-  /**
-   * The keepers of bots' data besides the records: core memory (registered here until it is a plugin), then each plugin
-   * on with `botData`. A deletion archives and clears what each keeps of the bot; leftovers count the names each holds.
-   */
-  const memoryData = memoryBotData(deps.memory, Date.now);
   /** The deleted bots' names of a workspace whose data a plugin installed still keeps (`plugin_pending`), by plugin. */
   function pendingNames(house: string): { plugin: string; pet: string }[] {
     try { return (pluginRecords.pendingIn?.(house) ?? []).filter((row) => plugins.knows(row.plugin)); } catch { return []; }
   }
-  const botDataHooks = (): BotDataHook[] => [memoryData, ...plugins.botDataHooks()];
+  /**
+   * The keepers of bots' data besides the records: each plugin on with `botData` (memory's among them). A deletion
+   * archives and clears what each keeps of the bot; leftovers count the names each holds.
+   */
+  const botDataHooks = (): BotDataHook[] => plugins.botDataHooks();
   const removal: Omit<RemovalDeps, "config"> = {
     deletions, exclusive: (job) => enqueue(async () => { await pets.inventory(); return job(); }), kept: keptVms,
     outcome: (id, pet) => outcomeOf(pet, deletions.all().find((intent) => intent.id === id), endedOutcomes.get(id)),
@@ -2575,7 +2566,8 @@ export async function startDaemon(deps: DaemonDeps) {
         pausedBy: (house, household) => workspaceVerdict(house, household),
         approvalRoutes: (request, surface) => approvalRouter(request, surface),
         pluginRoutes: (request, surface) => pluginRouter(request, surface),
-        pluginOwnerApi: pluginOwnerApi({ host: plugins, config }),
+        // A sideworker's path names its parent's data (as its tools do); memory's old paths still answer, for one release.
+        pluginOwnerApi: pluginOwnerApi({ host: plugins, config, helperOf: (house, pet) => sideworkers.worker(house, pet)?.parent, aliases: Object.values(LEGACY_GRANTS).flatMap((grant) => grant.botRoutes ?? []) }),
         features,
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,
@@ -2596,7 +2588,6 @@ export async function startDaemon(deps: DaemonDeps) {
         previews,
         crons,
         houseInboxes,
-        memory,
         instructions: adminHomes.instructions,
         // Its writes under each workspace's skills lock, which a backup's copy of them takes.
         skills: new HouseSkills(houseSkillsRoot(paths.stateDir), (house, work) => skillLocks.run(house, SKILLS_LOCK, work)),
@@ -2836,7 +2827,6 @@ export async function startDaemon(deps: DaemonDeps) {
           return { placement: placementOf(profileOf(agent)), vm: await pets.vmIncarnation(house, pet), ...(worker ? { parent: { pet: worker.parent, home: worker.parentHome ?? agent.agent.home } } : {}) };
         } })] },
         { id: "places", tools: () => placeTools(chat) },
-        { id: "memory", tools: () => (memory ? memoryTools(memory) : []) },
         { id: "crons", tools: () => (crons ? cronTools(crons) : []) },
         { id: "network", tools: () => networkTools({ list: (h, p) => networkRequests.list(h, p), request: async (h, p, d, r, port, signal) => { scouts.accessFact(h, p, d, "pending"); const result = await networkRequests.request(h, p, d, r, port, signal); scouts.accessFact(h, p, d, result.status); return result; } }) },
         { id: "environment", tools: () => environmentTools(environment) },
@@ -3189,7 +3179,6 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       events,
       messages: store,
       crons: store.crons,
-      memory: store.memory,
       inboxEvents: store.inboxEvents,
       whatsapp: store.whatsapp,
       records: store,

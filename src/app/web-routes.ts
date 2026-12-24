@@ -15,8 +15,6 @@ import { workspaceBudget, workspaceResourcesSchema, type ResourceAllocation, bey
 import { petCpuSchema, petMemorySchema, petResources, type HostCapacity } from "../core/resources";
 import { hostCapacity } from "../infra/host";
 import type { Monitoring } from "./monitoring";
-import type { PetMemory } from "./memory";
-import { MemoryError, memoryWrite, memoryDelete } from "../core/memory";
 import { householdTimezone, validTimezone } from "../core/timezone";
 import type { ParkedView } from "./parked";
 import type { Crons } from "./crons";
@@ -126,7 +124,6 @@ export interface WebRoutesDeps {
   instructions?: HomeInstructions;
   crons?: Crons;
   houseInboxes?: HouseInboxes;
-  memory?: PetMemory;
   monitoring?: Pick<Monitoring, "history"> & Partial<Pick<Monitoring, "latest">>;
   /** Which boot a pet's VM is in now, as the host records it (`PetPlane.bootOf`); null, or none given, when not known. */
   currentBoot?(house: string, pet: string): Promise<string | null>;
@@ -1233,28 +1230,6 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const view = await deps.petLog(house!, pet!, source, { lines: count(query, "lines"), after: query.get("after") ?? undefined });
       return view ? json(view) : failure(409, "the bot's VM is not running");
     }],
-    ["GET", at("/pets/([^/]+)/memory"), async ({ request, params: [house, pet] }) => {
-      if (!deps.memory) return failure(503, "memory unavailable");
-      const q = new URL(request.url).searchParams;
-      return json(deps.memory.list(house!,pet!,{...(q.has("prefix")?{prefix:q.get("prefix")}:{}),...(q.has("query")?{query:q.get("query")}:{}),...(q.has("after")?{after:q.get("after")}:{}),deleted:q.get("deleted")==="true"}));
-    }],
-    ["GET", at("/pets/([^/]+)/memory/([^/]+)"), async ({ params: [house, pet, key] }) => {
-      if (!deps.memory) return failure(503, "memory unavailable");
-      return json(deps.memory.get(house!,pet!,key!));
-    }],
-    ["GET", at("/pets/([^/]+)/memory/([^/]+)/history"), async ({ request, params: [house, pet, key] }) => {
-      if (!deps.memory) return failure(503, "memory unavailable");
-      const before = new URL(request.url).searchParams.get("before");
-      return json(deps.memory.history(house!,pet!,key!,before===null?undefined:Number(before)));
-    }],
-    ["PUT", at("/pets/([^/]+)/memory"), async ({ request, params: [house, pet] }) => {
-      if (!deps.memory) return failure(503, "memory unavailable");
-      return json(deps.memory.write(house!,pet!,await bodyOf(request,memoryWrite),"owner"));
-    }],
-    ["DELETE", at("/pets/([^/]+)/memory"), async ({ request, params: [house, pet] }) => {
-      if (!deps.memory) return failure(503, "memory unavailable");
-      return json(deps.memory.delete(house!,pet!,await bodyOf(request,memoryDelete),"owner"));
-    }],
     ["GET", at("/inboxes"), async ({ params: [house] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
       if (!findHouse(await config.load(), house!)) throw new NotFoundError("Workspace not found");
@@ -1407,7 +1382,6 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return await deps.connectorRoutes?.(request) ?? await deps.scoutRoutes?.(request) ?? await deps.chatRoutes?.(request) ?? await deps.approvalRoutes?.(request, surface) ?? await deps.pluginRoutes?.(request, surface) ?? await deps.pluginOwnerApi?.(request) ?? await api(request, path);
     } catch (error) {
       if (error instanceof InstructionFileError) return failure(error.status, error.message);
-      if (error instanceof MemoryError) return failure(error.status, error.message);
       if (error instanceof CronError) return failure(error.status, error.message);
       if (error instanceof SkillFileError) return failure(error.status, error.message);
       if (error instanceof NotFoundError) return failure(404, error.message);

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CORE_TAGS } from "../../src/core/tags";
-import { ManifestError, ownTablePrefix, PLUGIN_ID, RESERVED_PLUGIN_IDS, parseManifestText, pluginSection, pluginSettings, satisfies, validateManifest, withinOneMinor } from "../../src/core/plugin-manifest";
+import { ManifestError, ownTablePrefix, type ManifestContext, PLUGIN_ID, RESERVED_PLUGIN_IDS, parseManifestText, pluginSection, pluginSettings, satisfies, validateManifest, withinOneMinor } from "../../src/core/plugin-manifest";
 
 const context = { version: "0.21.3", reservedIds: new Set(["memory", "scouts"]), bundled: false };
 
@@ -13,7 +13,7 @@ function manifest(household: Record<string, unknown> = {}, top: Record<string, u
     ...top,
   };
 }
-const refusal = (raw: unknown, own = context) => {
+const refusal = (raw: unknown, own: ManifestContext = context) => {
   try { validateManifest(raw, own); } catch (error) { expect(error).toBeInstanceOf(ManifestError); return (error as Error).message; }
   throw new Error("accepted");
 };
@@ -123,6 +123,18 @@ test("no plugin id is the name of one of Household's own tags: its context tag w
     expect([tag, RESERVED_PLUGIN_IDS.includes(id)]).toEqual([tag, true]);
     if (id.length >= 3) expect(refusal(manifest({ id }), { ...context, reservedIds: new Set() })).toBe(`the id ${id} is reserved for Household`);
   }
+});
+
+test("memory's id, the name of a tag of Household's own, only with its legacy grant of that very tag; no other reserved id that way", () => {
+  const memory = manifest({ id: "memory", grants: ["bot-context"], provides: { contextTag: "household-memory" } });
+  const free = { ...context, reservedIds: new Set<string>() };
+  expect(refusal(memory, free)).toBe("the id memory is reserved for Household");
+  expect(refusal(memory, { ...free, legacyTag: "household-scouts" })).toBe("the id memory is reserved for Household");
+  expect(validateManifest(memory, { ...free, legacyTag: "household-memory" }).id).toBe("memory");
+  // Run-time reservations (a core tool's prefix, a feature) still hold over it; names never a tag's stay reserved.
+  expect(refusal(memory, { ...context, legacyTag: "household-memory" })).toBe("the id memory is reserved for Household");
+  expect(refusal(manifest({ id: "plugin-host" }), { ...free, legacyTag: "household-plugin-host" })).toBe("the id plugin-host is reserved for Household");
+  expect(CORE_TAGS).toContain("household-memory"); // the tag itself stays Household's own, refused in what bots send
 });
 
 test("no plugin's table prefix starts another's: what one id makes is never another's when that one is added later", () => {

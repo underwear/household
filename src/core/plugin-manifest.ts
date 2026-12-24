@@ -15,13 +15,19 @@ export const MANIFEST_MAX_BYTES = 64 * 1024;
 /** A plugin's id: lower case, 3 to 40 characters, no two dashes in a row (its table prefix stays unambiguous). */
 export const PLUGIN_ID = /^(?!.*--)[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
 
+/** The names of Household's own tags (`CORE_TAGS`, each without its `household-`). */
+const CORE_TAG_NAMES: readonly string[] = CORE_TAGS.map((tag) => tag.replace(/^household-/, ""));
+
 /**
  * Names no plugin may take, whatever else is reserved at run time (the features registry, core tools' prefixes). Among
  * them the name of each of Household's own tags (`CORE_TAGS`): a plugin's context tag is `household-<id>`, so one named
- * `task` would render as a scheduled task firing. (Memory, a tag of its own, gets in by its legacy grant when it is a
- * plugin; `MEMORY_TAG` stays in `CORE_TAGS` then.)
+ * `task` would render as a scheduled task firing. The one exception is a tag that was a feature's before it was a
+ * plugin, granted to that id by Household's registry (`ManifestContext.legacyTag`: memory's `household-memory`, which
+ * stays in `CORE_TAGS`).
  */
-export const RESERVED_PLUGIN_IDS: readonly string[] = ["core", "household", "house", "web", "plugins", "plugin-host", "constructor", "prototype", ...CORE_TAGS.map((tag) => tag.replace(/^household-/, ""))];
+export const RESERVED_PLUGIN_IDS: readonly string[] = ["core", "household", "house", "web", "plugins", "plugin-host", "constructor", "prototype", ...CORE_TAG_NAMES];
+/** The reserved ids that are no tag's name: never anyone's, a legacy grant or not. */
+const RESERVED_NAMES = new Set(RESERVED_PLUGIN_IDS.filter((id) => !CORE_TAG_NAMES.includes(id)));
 
 /** Fields a later Household reads: refused here, so no plugin believes it got them. */
 const FUTURE_FIELDS = ["hosts", "mounts", "env", "guest"] as const;
@@ -196,6 +202,8 @@ export interface ManifestContext {
   legacyTables?: readonly string[];
   /** Feature names this id keeps from before it was a plugin. */
   legacyFeatures?: readonly string[];
+  /** The one of Household's own context tags this id keeps from before it was a plugin (`household-<id>`): its id may be that tag's name. */
+  legacyTag?: string;
 }
 
 /** A manifest refused: the plugin's own failure, said in a sentence. */
@@ -248,7 +256,9 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   const { household: own, engines, version, name } = parsed.data;
   const id = own.id;
   if (!PLUGIN_ID.test(id)) throw new ManifestError("household.id must be 3 to 40 characters: lower-case letters, digits and single dashes, starting with a letter");
-  if (RESERVED_PLUGIN_IDS.includes(id) || context.reservedIds.has(id)) throw new ManifestError(`the id ${id} is reserved for Household`);
+  // Its id may be the name of one of Household's own tags only when its legacy grant gives it that very tag.
+  const keepsTag = context.legacyTag === `household-${id}` && CORE_TAG_NAMES.includes(id) && !RESERVED_NAMES.has(id);
+  if ((RESERVED_PLUGIN_IDS.includes(id) && !keepsTag) || context.reservedIds.has(id)) throw new ManifestError(`the id ${id} is reserved for Household`);
   if (!satisfies(context.version, engines.household)) {
     if (!comparators(engines.household)) throw new ManifestError("engines.household is not a version range Household reads (like >=0.21.0 <0.22.0)");
     throw new ManifestError(`it is made for Household ${engines.household}, and this is ${context.version}`);

@@ -3,11 +3,13 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HOUSE_FEATURES, type HouseFeatures } from "../../src/core/house-features";
 import { systemPrompt, type PromptContext, type PromptRole } from "../../src/core/prompts";
+import { MEMORY_PROMPT } from "../../src/plugins/memory/prompt";
 
 /**
  * Every agent's whole system prompt, per role and per workspace feature switch (and the other things a prompt
  * depends on: scheduled restarts, shared folders, a one-way channel), pinned word for word. Pinned at the commit before
- * the prompt's sections could be contributed (P3.2), and unchanged by it. `PIN_PROMPTS=1 bun test <this file>` writes
+ * the prompt's sections could be contributed (P3.2), and unchanged by it; memory's section is its plugin's since P3.6
+ * (on, as by default, in every scenario but those that say it is off). `PIN_PROMPTS=1 bun test <this file>` writes
  * the file again from what the code says now: only for a change that means to change a prompt.
  */
 const SNAPSHOT = join(import.meta.dir, "fixtures", "prompts.json");
@@ -20,15 +22,20 @@ const roles: Record<string, PromptRole> = {
   scout: { kind: "scout", name: "prod-ops", parent: "sibling", house: "work", instructions: "Read first, change nothing.\n" },
 };
 
+/** The memory plugin on, its switch on: its section, as the plugin host hands it over (`promptSections`). */
+const memory = [{ ...MEMORY_PROMPT }];
 const scenarios: Record<string, PromptContext> = {};
 for (const [name, role] of Object.entries(roles)) {
-  scenarios[`${name}: every feature on`] = { role, features: ALL };
-  scenarios[`${name}: every feature off`] = { role, features: NONE };
-  for (const feature of Object.keys(HOUSE_FEATURES) as (keyof HouseFeatures)[]) scenarios[`${name}: ${feature} off`] = { role, features: { ...ALL, [feature]: false } };
-  scenarios[`${name}: shared folders`] = { role, features: ALL, volumes: [{ name: "photos", access: "read" }, { name: "projects", access: "write" }] };
+  scenarios[`${name}: every feature on`] = { role, features: ALL, contributed: memory };
+  scenarios[`${name}: every feature off`] = { role, features: NONE, contributed: memory };
+  for (const feature of Object.keys(HOUSE_FEATURES) as (keyof HouseFeatures)[]) scenarios[`${name}: ${feature} off`] = { role, features: { ...ALL, [feature]: false }, contributed: memory };
+  scenarios[`${name}: shared folders`] = { role, features: ALL, volumes: [{ name: "photos", access: "read" }, { name: "projects", access: "write" }], contributed: memory };
+  // Memory off (its plugin off, or its switch off in the workspace): no section of it.
+  scenarios[`${name}: memory off`] = { role, features: ALL };
+  scenarios[`${name}: memory and inboxes off`] = { role, features: { ...ALL, inboxes: false } };
 }
-scenarios["bot: scheduled restarts"] = { role: roles.bot!, features: ALL, lifecycle: { enabled: true, every: "daily", at: "04:00", notice: 5 } };
-scenarios["bot: a one-way channel"] = { role: roles.bot!, features: NONE, oneWay: true };
+scenarios["bot: scheduled restarts"] = { role: roles.bot!, features: ALL, lifecycle: { enabled: true, every: "daily", at: "04:00", notice: 5 }, contributed: memory };
+scenarios["bot: a one-way channel"] = { role: roles.bot!, features: NONE, oneWay: true, contributed: memory };
 
 const now = Object.fromEntries(Object.entries(scenarios).map(([name, context]) => [name, systemPrompt(context)]));
 if (process.env.PIN_PROMPTS === "1") writeFileSync(SNAPSHOT, `${JSON.stringify(now, null, 2)}\n`);

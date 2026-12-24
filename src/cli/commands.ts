@@ -9,7 +9,7 @@ import type { WriteView } from "../app/web-views";
 import { runOutcome, type CronJob, type CronRun } from "../core/cron";
 import { credentialDates } from "../core/credentials";
 import { HouseholdError } from "../core/errors";
-import type { MemoryEntry, MemoryPage } from "../core/memory";
+import type { MemoryEntry, MemoryPage } from "../plugins/memory/api-types.ts";
 import { storageRows, type MetricSample } from "../core/metrics";
 import { petResources, type PetResources, type WorkspaceBudget } from "../core/resources";
 import { pausedWords } from "../core/resource-state";

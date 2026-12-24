@@ -97,7 +97,7 @@ export async function householdFixture() {
     paths, config, agents, pets: services.pets, revocations: services.revocations,
     events: new EventLog(paths.eventLog, (line) => lines.push(line)),
     messages: store, records: store, sessions: store,
-    crons: store.crons, memory: store.memory, inboxEvents: store.inboxEvents, whatsapp: store.whatsapp,
+    crons: store.crons, inboxEvents: store.inboxEvents, whatsapp: store.whatsapp,
     history: { search: async () => ({ records: [], more: false }) },
     openChannels: (houses: House[]) => new Map(houses.map((house) => [house.name, new Map(house.channels.map((channel) => {
       const name = `${house.name}/${channelKey(channel)}`;
@@ -129,7 +129,9 @@ export async function householdFixture() {
       gateway = services.network();
       const store = new SqliteStore(database);
       live = store;
-      const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
+      // Plugins' data in the database as `runDaemon` gives it (memory's among them), unless the test gives its own.
+      const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...extra.plugins };
+      const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra, plugins }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
       return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes() };
     },
     /** What the database holds now, read on a connection of its own. */

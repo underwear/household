@@ -3,12 +3,11 @@ import { agentRoutes, chatTools, toolFailureLog } from "../../src/app/agent-rout
 import { PROFILES } from "../../src/core/agent-profile";
 import { failureLog } from "../../src/app/bot-errors";
 import { HouseMessages, houseMessageTools } from "../../src/app/house-messages";
-import { PetMemory } from "../../src/app/memory";
-import { memoryTools } from "../../src/app/memory-tools";
+import type { House } from "../../src/core/household";
+import { memoryHost } from "./memory-plugin";
 import { HouseholdError } from "../../src/core/errors";
 import type { PetIdentity } from "../../src/infra/agent-api";
 import type { McpTool } from "../../src/infra/mcp-server";
-import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
 import { join } from "node:path";
 
@@ -60,9 +59,9 @@ test("an internal error reaches the bot as a ref only; the owner's log has it un
 test("the refusals tools give bots are HouseholdErrors, so they still reach the bot", async () => {
   // house_send: its recipient checks.
   const messages = new HouseMessages(() => [{ name: "sibling" }, { name: "worker-1" }], { send: () => ({ activity: "idle", queued: 1 }) });
-  // memory: its stale-revision refusal (a MemoryError) and its argument checks.
-  const memory = new PetMemory(new SqliteStore(join(tempDir(), "db.sqlite")).memory, () => true);
-  const { call, logged } = routes([...houseMessageTools(messages), ...memoryTools(memory)]);
+  // memory (a plugin's tools, as the plugin host wraps them): its stale-revision refusal and its argument checks.
+  const memory = await memoryHost(join(tempDir(), "db.sqlite"), [{ name: "work", pets: [{ name: "sibling" }], features: {} }] as unknown as House[]);
+  const { call, logged } = routes([...houseMessageTools(messages), ...Object.values(memory.tools)]);
   expect((await call("house_send", { to: "stranger", text: "Hi" })).content[0]!.text).toBe("Recipient is not in your workspace; use house_members");
   expect((await call("house_send", { to: "worker-1", text: " " })).content[0]!.text).toBe("text must contain 1–32000 characters");
   await call("memory_set", { key: "notes", value: "one", revision: 0 });

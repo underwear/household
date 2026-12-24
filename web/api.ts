@@ -24,7 +24,7 @@ import type { PetLogSource as BotLogSource, PetLogView as BotLogView } from "../
 export type { LogKind, LogLine, LogPage, BotLogSource, BotLogView };
 import type { InstructionFile } from "../src/infra/pet-instructions";
 export type { InstructionFile };
-import type { MemoryEntry, MemoryPage, MemorySummary } from "../src/core/memory";
+import type { MemoryEntry, MemoryPage, MemorySummary } from "../src/plugins/memory/api-types.ts";
 export type { MemoryEntry, MemoryPage, MemorySummary };
 import type { CronFields, CronJob, CronView } from "../src/core/cron";
 export type { CronFields, CronJob, CronView };

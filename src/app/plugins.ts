@@ -4,6 +4,8 @@
  * has its top-level code run, and the bundler sees every file. Only this module imports a plugin (AGENTS.md, Layers).
  */
 
+import memory from "../plugins/memory/package.json" with { type: "json" };
+
 import type { LegacyGrant } from "./plugin-host";
 
 /** A plugin Household ships: its manifest (package.json's value) and how to load its daemon entry. */
@@ -13,7 +15,9 @@ export interface BundledPlugin {
 }
 
 /** The plugins Household ships, in id order. */
-export const bundledPlugins = (): readonly BundledPlugin[] => [];
+export const bundledPlugins = (): readonly BundledPlugin[] => [
+  { manifest: memory, load: () => import("../plugins/memory/daemon.ts") },
+];
 
 /**
  * What a plugin keeps from before it was one, by its id: tables it may name though they are not `p_<id>__*` (when its
@@ -21,4 +25,14 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [];
  * Granted here only, never by a manifest. Once granted, core never writes those tables again (P3.6): a trigger the plugin
  * hangs on one would run inside core's statement, where the storage guard judges nothing (infra/plugin-sql.ts).
  */
-export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {};
+export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
+  // Bots' memory, as Household kept it before it was a plugin (p3-design.md §6): its tables (their names kept, D7), the
+  // triggers that keep its search index, its context tag (Household's own, `MEMORY_TAG`, which stays reserved), and the
+  // owner's API paths it had, answered by its routes for one more release.
+  memory: {
+    tables: ["pet_memory", "pet_memory_history", "pet_memory_search"],
+    objects: ["memory_insert", "memory_update", "memory_delete"],
+    tag: "household-memory",
+    botRoutes: [{ from: "memory", to: "plugins/memory/entries" }],
+  },
+};

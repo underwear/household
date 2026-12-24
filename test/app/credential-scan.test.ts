@@ -10,7 +10,10 @@ import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { petEnvironment } from "../../src/app/environment";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
-import { PetMemory } from "../../src/app/memory";
+import { pluginOwnerApi } from "../../src/app/plugin-routes";
+import { LEGACY_GRANTS } from "../../src/app/plugins";
+import type { House } from "../../src/core/household";
+import { memoryHost } from "./memory-plugin";
 import { ChatWatches } from "../../src/app/chat-watches";
 import { BotReservations } from "../../src/app/bot-reservations";
 import { Onboarding } from "../../src/app/onboarding";
@@ -113,6 +116,7 @@ function fixture() {
   const times = new CredentialTimes(db, new Uint8Array(32).fill(3), knownChannelKinds), tokens = new GeneratedTokens(db, new Uint8Array(32).fill(3), knownChannelKinds);
   // As the daemon does: every write noted under the config's lock; reads never note.
   reconcileCredentials(store, times, tokens);
+  const memory = memoryHost(":memory:", [{ name: "work", pets: [{ name: "sibling" }], features: {} }] as unknown as House[]);
   const handle: ApiHandler = webRoutes({
     // Parked data: stand-ins (app/parked.ts is tested on its own); no credential in what they say.
     parked: { list: () => ({ entries: [], unreadable: [] }), restore: async () => [], remove: async () => {} },
@@ -137,7 +141,8 @@ function fixture() {
     houseInboxes,
     sideworkers,
     crons: new Crons(db.crons, { acceptScheduled: () => {} }, (house, pet) => house === "work" && pet === "sibling", () => {}),
-    memory: new PetMemory(db.memory, (house, pet) => house === "work" && pet === "sibling"),
+    // Memory, the plugin's routes (and its old paths), on a plugin host of its own.
+    pluginOwnerApi: async (request) => pluginOwnerApi({ host: (await memory).host, config: store, aliases: LEGACY_GRANTS.memory!.botRoutes })(request),
     monitoring: { history: () => ({ from: 0, to: 60_000, interval: 60_000, samples: [] }), latest: () => null },
     environment: petEnvironment(store, { environmentSetupResult: () => environmentResult, runEnvironmentSetup: async () => environmentResult }, (job) => job(), () => true, async () => {}, undefined, async () => {}),
     previews: { list: (caller) => previews.filter((p) => p.house === caller.house && p.pet === caller.pet), close: async (_caller, id) => { previews.splice(previews.findIndex((p) => p.id === id), 1); } },
@@ -309,12 +314,14 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("GET", `${P}/terminal`, undefined, 200);
   await scan("GET", `${P}/logs?source=setup`, undefined, 200);
   await scan("GET", "/api/logs", undefined, 200);
-  // Memory.
-  const entry = await scan("PUT", `${P}/memory`, { key: "user.note", value: "hello", revision: 0 }, 200) as { revision: number };
-  await scan("GET", `${P}/memory`, undefined, 200);
-  await scan("GET", `${P}/memory/user.note`, undefined, 200);
-  await scan("GET", `${P}/memory/user.note/history`, undefined, 200);
-  await scan("DELETE", `${P}/memory`, { key: "user.note", revision: entry.revision }, 200);
+  // Memory (its plugin's routes), by its paths and by its old ones.
+  for (const [at, key] of [[`${P}/plugins/memory/entries`, "user.note"], [`${P}/memory`, "user.old"]] as const) {
+    const entry = await scan("PUT", at, { key, value: "hello", revision: 0 }, 200) as { revision: number };
+    await scan("GET", at, undefined, 200);
+    await scan("GET", `${at}/${key}`, undefined, 200);
+    await scan("GET", `${at}/${key}/history`, undefined, 200);
+    await scan("DELETE", at, { key, revision: entry.revision }, 200);
+  }
   // Scheduled tasks.
   const job = await scan("POST", `${P}/crons`, { name: "Reminder", body: "Check", at: new Date(Date.now() + 3_600_000).toISOString().slice(0, -1) }, 201) as { id: string };
   await scan("GET", `${P}/crons`, undefined, 200);

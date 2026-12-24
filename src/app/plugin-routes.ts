@@ -217,8 +217,30 @@ class NotFound extends Error {
 }
 
 export interface PluginOwnerApiDeps {
-  host: Pick<PluginHost, "ownerRoutes" | "label">;
+  host: Pick<PluginHost, "ownerRoutes" | "label" | "keepsData">;
   config: Pick<ConfigStore, "load">;
+  /**
+   * Whose bot-scoped data the agent `pet` of `house` uses when it is no bot of the config: a sideworker's parent (as
+   * its tools are, `ToolCaller.bot`); undefined for a name that is neither (404).
+   */
+  helperOf?(house: string, pet: string): string | undefined;
+  /**
+   * Paths of the owner's API under a bot's own path that a plugin's bot routes answer as they were before it was a
+   * plugin (`LegacyGrant.botRoutes`): `from` (segments after `/api/houses/:house/pets/:pet/`) stands for `to`, the rest
+   * of the path and its query kept.
+   */
+  aliases?: readonly { from: string; to: string }[];
+}
+
+/** `pathname` with a legacy bot path (`aliases`) put as the plugin's, or as it is. */
+export function aliasedPath(pathname: string, aliases: readonly { from: string; to: string }[]): string {
+  const bot = /^(\/api\/houses\/[^/]+\/pets\/[^/]+\/)(.*)$/.exec(pathname);
+  if (!bot) return pathname;
+  const rest = bot[2]!;
+  for (const { from, to } of aliases) {
+    if (rest === from || rest.startsWith(`${from}/`)) return `${bot[1]}${to}${rest.slice(from.length)}`;
+  }
+  return pathname;
 }
 
 /** Headers of the owner's request a plugin's route is not handed: the sign-in's (its session) and any credential. */
@@ -235,26 +257,34 @@ const WITHHELD_HEADERS = ["cookie", "authorization", "proxy-authorization"];
 export function pluginOwnerApi(deps: PluginOwnerApiDeps) {
   const json = (value: unknown, status: number) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
   return async (request: Request): Promise<Response | undefined> => {
-    const { pathname } = new URL(request.url);
+    const url = new URL(request.url);
+    const pathname = aliasedPath(url.pathname, deps.aliases ?? []);
     const place = routePlace(pathname);
     if (!place) return undefined;
     const routes = deps.host.ownerRoutes(place.id);
     if (routes === undefined) return undefined;
-    if (routes === "off") return json({ error: `plugin ${deps.host.label(place.id)} is off: turn it on first (Settings → Plugins, or \`house plugin enable ${place.id}\`)` }, 409);
-    if (routes === "failed") return json({ error: `plugin ${deps.host.label(place.id)} failed: \`house plugin ls\` says why` }, 409);
+    // What it keeps is kept while it is off or failed, and said so (memory's notes, say).
+    const kept = deps.host.keepsData(place.id) ? "; what it keeps is kept" : "";
+    if (routes === "off") return json({ error: `plugin ${deps.host.label(place.id)} is off${kept}: turn it on first (Settings → Plugins, or \`house plugin enable ${place.id}\`)` }, 409);
+    if (routes === "failed") return json({ error: `plugin ${deps.host.label(place.id)} failed${kept}: \`house plugin ls\` says why` }, 409);
+    let bot: string | undefined;
     if (place.house !== undefined) {
       const house = (await deps.config.load()).houses.find((each) => each.name === place.house);
       if (!house) return json({ error: `unknown workspace '${place.house}'` }, 404);
-      if (!house.pets.some((pet) => pet.name === place.pet)) return json({ error: `workspace '${place.house}' has no bot '${place.pet}'` }, 404);
+      const configured = (name: string | undefined) => name !== undefined && house.pets.some((pet) => pet.name === name);
+      bot = configured(place.pet) ? place.pet : deps.helperOf?.(place.house, place.pet!);
+      if (!configured(bot)) return json({ error: `workspace '${place.house}' has no bot '${place.pet}'` }, 404);
     }
-    const matching = routes.flatMap((route) => { const params = matchSegments(route.segments, pathname); return params ? [{ route, params }] : []; });
+    url.pathname = pathname; // a legacy path is handed on as the plugin's
+    const matching = routes.flatMap((route) => { const params = matchSegments(route.segments, pathname); return params ? [{ route, params: bot === undefined ? params : { ...params, pet: bot } }] : []; });
     if (matching.length === 0) return json({ error: "not found" }, 404);
     const found = matching.find(({ route }) => route.method === request.method);
     if (!found) return json({ error: "method not allowed" }, 405);
     const headers = new Headers(request.headers);
     for (const name of WITHHELD_HEADERS) headers.delete(name);
-    const body = request.method === "GET" || request.method === "DELETE" ? undefined : await request.arrayBuffer();
-    const handed = new Request(request.url, { method: request.method, headers, ...(body === undefined ? {} : { body }) });
+    // A body with every method that may carry one: a DELETE names what it deletes in it too (memory's did, before it was a plugin).
+    const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
+    const handed = new Request(url.href, { method: request.method, headers, ...(body === undefined ? {} : { body }) });
     try {
       const answer: unknown = await found.route.handle(handed, found.params);
       if (!(answer instanceof Response)) return json({ error: `plugin ${deps.host.label(place.id)}: its route gave no answer` }, 500);
