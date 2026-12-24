@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { linkSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, existsSync, utimesSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { digestPluginFolder, PluginFolderError, scanLine, scanPluginFolder, sourceOverlap, stagePluginCopy, sweepStaging, STAGING_TTL_MS } from "../../src/infra/plugin-sources";
+import { digestPluginFolder, pluginTranspiler, PluginFolderError, scanLine, scanPluginFolder, sourceOverlap, stagePluginCopy, sweepStaging, STAGING_TTL_MS } from "../../src/infra/plugin-sources";
 import { tempDir } from "../helpers";
 
 /** A plugin folder with `files` (relative path → text), and a valid package.json unless one is given. */
@@ -17,6 +17,10 @@ function folder(files: Record<string, string>): string {
 const problems = (files: Record<string, string>) => scanPluginFolder(folder(files)).map(scanLine);
 
 describe("the import scan (H2)", () => {
+  test("data imported as data passes, whatever the quotes, comments or line breaks around its attribute", () => {
+    expect(problems({ "daemon.ts": "import notes from './notes.json' /* data */ with {\n  'type': \"json\", // as json\n};\nimport words from \"./words.txt\" with { type: 'text' };\nexport const activate = () => [notes, words];\n", "notes.json": "{}", "words.txt": "hi" })).toEqual([]);
+  });
+
   test("its own files by relative path with their extension, node:crypto and type-only imports of Household pass", () => {
     expect(problems({
       "daemon.ts": [
@@ -60,6 +64,12 @@ describe("the import scan (H2)", () => {
     ["a computed import() balanced by a dead literal one", 'const name = "./x.ts";\nif (false) { void import("./daemon.ts"); }\nexport const load = () => import(name);\n', "a computed import() is not allowed"],
     ["an import() with options", 'export const load = () => import("./daemon.ts", { with: { type: "ts" } });\n', "a computed import() is not allowed"],
     ["a data file imported as code", 'import notes from "./notes.txt" with { type: "ts" };\nexport const n = notes;\n', 'daemon.ts:1: an import attribute "type: \\"ts\\"" is not allowed: only type "json" or "text"'],
+    ["a block comment before with", 'import notes from "./notes.txt" /* hi */ with { type: "ts" };\nexport const n = notes;\n', "daemon.ts:1: an import attribute"],
+    ["a line comment and a line break before with", 'import notes from "./notes.txt" // hi\n  with\n  { type: "ts" };\nexport const n = notes;\n', "daemon.ts:2: an import attribute"],
+    ["a comment between with and its braces", 'import notes from "./notes.txt" with /* x */ { type: /* y */ "js" };\nexport const n = notes;\n', "an import attribute"],
+    ["assert instead of with", "import notes from './notes.txt' assert { type: 'ts' };\nexport const n = notes;\n", "an import attribute"],
+    ["export from, with a comment", 'export { default } from "./notes.txt" /**/ with { type: "js" };\n', "an import attribute"],
+    ["single and back quotes in the braces", "import notes from './notes.txt' with { 'type': `ts` };\nexport const n = notes;\n", "an import attribute"],
     ["an attribute spelled with escapes", 'import x from "./notes.txt" with { type: "\\u006dacro" };\nexport const n = x;\n', "is not allowed: only type"],
     ["eval", 'export const run = () => eval("imp" + "ort(\'left-pad\')");\n', "daemon.ts:1: eval() is not allowed"],
     ["new Function", 'export const run = new Function("return 1");\n', "daemon.ts:1: Function() (code made from text) is not allowed"],
@@ -90,6 +100,26 @@ describe("the import scan (H2)", () => {
     });
     expect(scanPluginFolder(root).length).toBeGreaterThan(0);
     expect(existsSync(marker)).toBe(false);
+  });
+
+  test("macros off, on its own: the scan's transpiler runs no macro, whatever the text says", () => {
+    const marker = join(tempDir(), "PWNED");
+    const code = `import { execSync } from "node:child_process" with { type: "\\u006dacro" };\nexecSync("touch ${marker}");\n`;
+    expect(() => pluginTranspiler("ts").transformSync(code)).toThrow("Macros are disabled");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("no transform once anything is refused, on its own: not one file of a refused folder is transformed", () => {
+    let transformed = 0;
+    const counting = (loader: "ts" | "tsx" | "js") => {
+      const real = pluginTranspiler(loader);
+      return { scanImports: (code: string) => real.scanImports(code), transformSync: (code: string) => { transformed++; return real.transformSync(code); } };
+    };
+    const root = folder({ "daemon.ts": 'import pad from "left-pad";\nexport const activate = () => pad;\n', "clean.ts": "export const x = 1;\n" });
+    expect(scanPluginFolder(root, counting).length).toBeGreaterThan(0);
+    expect(transformed).toBe(0);
+    expect(scanPluginFolder(folder({ "clean.ts": "export const x = 1;\n" }), counting)).toEqual([]);
+    expect(transformed).toBe(2);
   });
 
   test("a macro is refused by name in the source text, by file and line", () => {

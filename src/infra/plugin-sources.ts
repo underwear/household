@@ -156,15 +156,55 @@ const loaderOf = (ext: string): "ts" | "tsx" | "js" => (ext === ".tsx" ? "tsx" :
  * nothing of a plugin may run before it passed and the owner confirmed. (`macro: false` is Bun's switch for it; its
  * types only know a map.)
  */
-const transpiler = (loader: "ts" | "tsx" | "js") => new Bun.Transpiler({ loader, macro: false } as unknown as ConstructorParameters<typeof Bun.Transpiler>[0]);
+export const pluginTranspiler = (loader: "ts" | "tsx" | "js"): PluginTranspiler => new Bun.Transpiler({ loader, macro: false } as unknown as ConstructorParameters<typeof Bun.Transpiler>[0]);
+
+/** What the scan asks of a transpiler: the imports a file names, and its text transformed (the release's own, in production). */
+export interface PluginTranspiler {
+  scanImports(code: string): { path: string; kind: string }[];
+  transformSync(code: string): string;
+}
 
 /** What a module specifier's attributes may say: data imported as data, nothing else (`type: "macro"` runs code). */
 const ALLOWED_ATTRIBUTES = new Set(["type:json", "type:text"]);
 
+/** The index past whitespace and comments (block and line) from `at` in `code`. */
+function pastTrivia(code: string, at: number): number {
+  for (;;) {
+    while (at < code.length && /\s/.test(code[at]!)) at++;
+    if (code.startsWith("/*", at)) { const end = code.indexOf("*/", at + 2); at = end < 0 ? code.length : end + 2; continue; }
+    if (code.startsWith("//", at)) { const end = code.indexOf("\n", at); at = end < 0 ? code.length : end + 1; continue; }
+    return at;
+  }
+}
+
+/** The text of the braces opening at `open` (`{`) up to its `}`, comments taken out; quoted text kept whole. */
+function bracesText(code: string, open: number): { body: string; end: number } {
+  let body = "";
+  let at = open + 1;
+  while (at < code.length) {
+    const next = pastTrivia(code, at);
+    if (next > at) { body += " "; at = next; continue; }
+    const char = code[at]!;
+    if (char === "}") return { body, end: at };
+    if (char === '"' || char === "'" || char === "`") {
+      let end = at + 1;
+      while (end < code.length && code[end] !== char) end += code[end] === "\\" ? 2 : 1;
+      body += code.slice(at, end + 1);
+      at = end + 1;
+      continue;
+    }
+    body += char;
+    at++;
+  }
+  return { body, end: code.length };
+}
+
 /**
- * The source text's own refusals, checked before anything transpiles it: a macro named anywhere, and an import or
- * export attribute (`with { … }`, `assert { … }` after a module specifier) other than `type: "json"` or `"text"`
- * (`type: "ts"` would run a file the scan never read as code). Conservative: a match in a string counts too.
+ * The source text's own refusals, checked before anything transpiles it: a macro named anywhere, and any `with` or
+ * `assert` followed (past whitespace, comments and line breaks) by braces that say anything but `type: "json"` or
+ * `"text"`, in any quotes: an import or export attribute (`type: "ts"` would run a file the scan never read as code,
+ * `type: "macro"` runs code as it is read). Wherever the keyword is (a comment before it changes nothing); conservative:
+ * one in a string or a comment counts too.
  */
 function sourceProblems(file: string, code: string): ScanProblem[] {
   const problems: ScanProblem[] = [];
@@ -172,9 +212,12 @@ function sourceProblems(file: string, code: string): ScanProblem[] {
     problems.push({ file, line: lineOf(code, match.index), what: "a macro is not allowed: it runs code as the plugin is read" });
     break;
   }
-  for (const match of code.matchAll(/(["'`])(?:(?!\1)[^\\\n]|\\.)*\1\s*(?:with|assert)\s*\{([^}]*)\}/g)) {
-    const body = match[2]!.replace(/["'`\s]/g, "").replace(/,$/, "");
-    if (!ALLOWED_ATTRIBUTES.has(body)) problems.push({ file, line: lineOf(code, match.index), what: `an import attribute ${JSON.stringify(match[2]!.trim().slice(0, 60))} is not allowed: only type "json" or "text"` });
+  for (const match of code.matchAll(/\b(?:with|assert)\b/g)) {
+    const open = pastTrivia(code, match.index + match[0].length);
+    if (code[open] !== "{") continue;
+    const { body } = bracesText(code, open);
+    const said = body.replace(/["'`\s]/g, "").replace(/,$/, "");
+    if (!ALLOWED_ATTRIBUTES.has(said)) problems.push({ file, line: lineOf(code, match.index), what: `an import attribute ${JSON.stringify(body.replace(/\s+/g, " ").trim().slice(0, 60))} is not allowed: only type "json" or "text"` });
   }
   return problems;
 }
@@ -227,12 +270,12 @@ function specifierProblem(root: string, file: string, specifier: string, files: 
  * Checks every file of a plugin's folder (H2): what may be there at all, then each source file's imports (Bun's
  * transpiler) and its transpiled text. Resolves to every problem, none when it passes. Nothing is run or imported.
  */
-export function scanPluginFolder(root: string): ScanProblem[] {
+export function scanPluginFolder(root: string, transpiler: (loader: "ts" | "tsx" | "js") => PluginTranspiler = pluginTranspiler): ScanProblem[] {
   const problems: ScanProblem[] = [];
   const entries = walk(root, problems);
   const files = new Set(entries.filter((each) => each.kind === "file").map((each) => each.rel));
   // First what needs no transpiling: names, the source text's own refusals, every file's imports.
-  const sources: { rel: string; code: string; reader: ReturnType<typeof transpiler>; imports: { path: string; kind: string }[] }[] = [];
+  const sources: { rel: string; code: string; reader: PluginTranspiler; imports: { path: string; kind: string }[] }[] = [];
   for (const entry of entries) {
     if (entry.kind !== "file") continue;
     const name = entry.rel.split("/").at(-1)!;
