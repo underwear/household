@@ -19,25 +19,57 @@ test("a stack is a plugin's by its first frame in a local copy or in src/plugins
   expect(pluginOfStack(undefined, roots)).toBeUndefined();
 });
 
-test("a start that ends with no plugin to blame is an exit soon after a start: two in a row keep the local plugins on at both off; one a plugin's phase or error accounts for is not", () => {
+test("a start another process left in progress ended before it finished, however: with no plugin to blame it is an exit soon after a start, and two keep the local plugins on at both off", () => {
   const stateDir = tempDir();
-  // Two starts that ended with no plugin's code running and no error put down to one.
-  for (const pid of [11, 12]) new StartMarker(markerPath(stateDir), pid).startDied(["notes", "sneaky"]);
+  // Two starts that never finished (an exit 0, SIGKILL: nothing of them said so), each with notes and sneaky on.
+  for (const pid of [11, 12]) new StartMarker(markerPath(stateDir), pid).beginStart(["notes", "sneaky"]);
   const third = new StartMarker(markerPath(stateDir), 13);
+  third.beginStart(["notes", "sneaky"]);
   expect(third.settle()).toEqual(["notes", "sneaky"]);
   expect(third.stopped("sneaky")?.reason).toBe(QUICK_STOPS_LOCAL);
-  // A start that died in a plugin's phase (its pid there), or for an error named for one: that plugin's death, no exit.
+  // A process before a reboot with this one's pid: its record is still a start left behind.
+  const reboot = tempDir();
+  for (let n = 0; n < 2; n++) new StartMarker(markerPath(reboot), 31).beginStart(["notes"]);
+  const after = new StartMarker(markerPath(reboot), 31);
+  after.beginStart(["notes"]);
+  expect(after.settle()).toEqual(["notes"]);
+});
+
+test("a start that finished, failed in order, or ended for a plugin's code or in a plugin's phase is no exit with no plugin to blame", () => {
   const exits = (dir: string) => (JSON.parse(readFileSync(markerPath(dir), "utf8")) as { exits: unknown[] }).exits;
-  const inPhase = tempDir();
-  const parsing = new StartMarker(markerPath(inPhase), 21);
-  parsing.enter("killer", "parse");
-  parsing.startDied(["notes"]);
-  expect(exits(inPhase)).toEqual([]);
-  const named = tempDir();
-  const dying = new StartMarker(markerPath(named), 22);
-  dying.at("killer", "parse");
-  dying.died("killer");
-  dying.startDied(["notes"]);
-  expect(exits(named)).toEqual([]);
-  expect(JSON.parse(readFileSync(markerPath(named), "utf8")).plugins.killer).toMatchObject({ phase: "parse", deaths: 1 });
+  for (const end of ["finished", "named", "in a phase"] as const) {
+    const dir = tempDir();
+    for (const pid of [21, 22]) {
+      const marker = new StartMarker(markerPath(dir), pid);
+      marker.beginStart(["notes"]);
+      marker.settle(); // as each start does, before any plugin runs
+      if (end === "finished") marker.endStart();
+      if (end === "named") { marker.at("killer", "parse"); marker.died("killer"); }
+      if (end === "in a phase") marker.enter("killer", "parse");
+    }
+    const next = new StartMarker(markerPath(dir), 23);
+    next.beginStart(["notes"]);
+    expect([end, exits(dir)]).toEqual([end, []]);
+    expect(next.settle()).toEqual([]);
+    if (end !== "finished") expect(next.stopped("killer")?.reason).toContain("(during parse)");
+  }
+});
+
+test("the fallback firing again while the local plugins are kept off says the loop is not theirs; a run past the quick-stop window forgets it", () => {
+  const stateDir = tempDir();
+  const left = (pid: number) => new StartMarker(markerPath(stateDir), pid).beginStart(["notes"]);
+  left(41); left(42);
+  const kept = new StartMarker(markerPath(stateDir), 43);
+  kept.beginStart(["notes"]);
+  kept.settle();
+  expect(kept.loopNotLocal()).toBe(false);
+  // It goes on: two more starts left behind, notes off at both.
+  left(44); left(45);
+  const again = new StartMarker(markerPath(stateDir), 46);
+  again.beginStart(["notes"]);
+  again.settle();
+  expect(again.loopNotLocal()).toBe(true);
+  again.endStart();
+  again.stoppedCleanly();
+  expect(again.loopNotLocal()).toBe(false);
 });

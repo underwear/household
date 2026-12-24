@@ -38,13 +38,14 @@ function household(id: string, daemon: string, household: Record<string, unknown
 }
 
 /** `house start` as a process; resolves once it runs (its control socket answers "running") or has exited. */
+const startUp = (dirs: Record<string, string>, env: Record<string, string> = {}) => start(dirs, env);
 async function start(dirs: Record<string, string>, env: Record<string, string> = {}) {
   const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, ...env }, stdout: "pipe", stderr: "pipe" });
   const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]).then((parts) => parts.join(""));
   const socket = resolvePaths(dirs).socket;
   const deadline = Date.now() + 15_000;
   for (;;) {
-    if (proc.exitCode !== null) return { proc, output, running: false };
+    if (proc.exitCode !== null || proc.signalCode !== null) return { proc, output, running: false };
     const status = await callControl<StatusReport>(socket, "/status").catch(() => undefined);
     if (status?.state === "running") return { proc, output, running: true, socket };
     if (Date.now() > deadline) { proc.kill(); throw new Error(`Household neither ran nor exited: ${await output}`); }
@@ -153,11 +154,17 @@ test("a rejection nothing handled from a local plugin's code once Household runs
   expect(await started.output).toContain("a stray from the plugin");
 }, 30_000);
 
-test("a local plugin that ends the start with no trace of itself, after its activation (process.exit on a timer), twice: the third start keeps the local plugins off and Household's own on", async () => {
-  const { dirs } = household("sneaky", "export const activate = (ctx) => { if (!process.env.KILLER_SPARED) setTimeout(() => process.exit(1), 0); return undefined; };\n");
-  await dies(dirs);
-  await dies(dirs);
-  const third = await start(dirs);
+test.each([
+  ["process.exit(1) on a timer", "setTimeout(() => process.exit(1), 0);"],
+  ["process.exit(0) on a timer", "setTimeout(() => process.exit(0), 0);"],
+  ["SIGKILL to itself", "setTimeout(() => process.kill(process.pid, \"SIGKILL\"), 0);"],
+])("a local plugin that ends the start with no trace of itself after its activation (%s), twice: the third start keeps the local plugins off and Household's own on", async (_how, code) => {
+  const { dirs } = household("sneaky", `export const activate = (ctx) => { if (!process.env.KILLER_SPARED) ${code} return undefined; };\n`);
+  for (let start = 0; start < 2; start++) {
+    const ended = await startUp(dirs);
+    if (ended.running) { await stop(ended); throw new Error("it ran"); }
+  }
+  const third = await startUp(dirs);
   try {
     expect(third.running).toBe(true);
     const plugins = (await callControl<{ status: number; body: { plugins: { id: string; state: string; reason?: string }[] } }>(third.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins;

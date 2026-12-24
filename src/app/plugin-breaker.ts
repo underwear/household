@@ -10,7 +10,9 @@ import { dirname, join, sep } from "node:path";
  * alone (app/stray-errors.ts): before the start finished it is its death, recorded as the process exits; after, it fails
  * that plugin and Household runs on.
  * As defence in depth, the exits soon after a start are kept too: two in a row keep the plugins they named (or, when
- * none was named, every local plugin) off.
+ * none was named, every local plugin) off. A start in progress is kept as well (`beginStart`, before any plugin runs):
+ * one left behind by a process that is gone ended before it finished, however it ended (an exit 0, SIGKILL, an abort),
+ * and with no plugin to blame it is such an exit; so nothing a local plugin does keeps Household in a loop of starts.
  */
 
 /** Where a plugin is in its start, as the marker says. */
@@ -31,7 +33,16 @@ interface Entry {
 }
 
 interface Exit { at: number; startedAt: number; attributed: string[]; local: string[] }
-interface Marker { version: 1; plugins: Record<string, Entry>; exits: Exit[] }
+/** A start in progress: its process, when it began, the local plugins on as it began. */
+interface Start { pid: number; at: number; local: string[] }
+interface Marker {
+  version: 1;
+  plugins: Record<string, Entry>;
+  exits: Exit[];
+  start?: Start;
+  /** The fallback kept the local plugins off at this time; set again while it is: the loop is not theirs. */
+  fallback?: { at: number; again?: true };
+}
 
 /** Plugins by id in a map with no prototype: an id such as `constructor` names no member of Object. */
 const byId = (): Record<string, Entry> => Object.create(null) as Record<string, Entry>;
@@ -42,6 +53,8 @@ export interface Stopped { reason: string }
 
 export const stoppedWords = (phase: string) => `Household stopped twice while starting it (during ${phase}): turn it off, or update it; turning it on again tries once more`;
 export const QUICK_STOPS_LOCAL = "Household stopped twice soon after starting; local plugins are kept off until you turn them on again";
+/** Household went on stopping soon after starting with the local plugins kept off by the fallback: the cause is elsewhere. */
+export const START_LOOP_WORDS = "Household kept stopping soon after starting even with the local plugins kept off: the cause is not a local plugin (`house logs` says what stopped it); they stay off until you turn them on again";
 export const QUICK_STOPS_NAMED = "Household stopped twice soon after starting, from this plugin's code: it is kept off until you turn it on again";
 
 /** The marker file of a state dir. */
@@ -49,8 +62,6 @@ export const markerPath = (stateDir: string) => join(stateDir, "plugins", "start
 
 export class StartMarker {
   private readonly boot: number;
-  /** This process's death was put down to a plugin's code (`died`): the start's own exit is that plugin's, not a loop's. */
-  private attributed = false;
 
   constructor(private readonly path: string, private readonly pid = process.pid, private readonly now: () => number = Date.now) {
     this.boot = now();
@@ -67,7 +78,9 @@ export class StartMarker {
         plugins[id] = { phase: typeof entry.phase === "string" ? entry.phase : "load", boot: Number(entry.boot) || 0, ...(typeof entry.pid === "number" ? { pid: entry.pid } : {}), deaths: entry.deaths, ...(typeof entry.reason === "string" ? { reason: entry.reason } : {}) };
       }
       const exits = Array.isArray(marker.exits) ? marker.exits.filter((exit) => exit && typeof exit.at === "number" && typeof exit.startedAt === "number").map((exit) => ({ at: exit.at, startedAt: exit.startedAt, attributed: Array.isArray(exit.attributed) ? exit.attributed.filter((id) => typeof id === "string") : [], local: Array.isArray(exit.local) ? exit.local.filter((id) => typeof id === "string") : [] })) : [];
-      return { version: 1, plugins, exits: exits.slice(-10) };
+      const start = marker.start && typeof marker.start.pid === "number" && typeof marker.start.at === "number" ? { pid: marker.start.pid, at: marker.start.at, local: Array.isArray(marker.start.local) ? marker.start.local.filter((id) => typeof id === "string") : [] } : undefined;
+      const fallback = marker.fallback && typeof marker.fallback.at === "number" ? { at: marker.fallback.at, ...(marker.fallback.again === true ? { again: true as const } : {}) } : undefined;
+      return { version: 1, plugins, exits: exits.slice(-10), ...(start ? { start } : {}), ...(fallback ? { fallback } : {}) };
     } catch {
       return empty();
     }
@@ -104,6 +117,8 @@ export class StartMarker {
       if (first && second && second.at - second.startedAt <= QUICK_STOP_MS && first.at - first.startedAt <= QUICK_STOP_MS) {
         const named = [...new Set([...first.attributed, ...second.attributed])];
         const ids = named.length ? named : first.local.filter((id) => second.local.includes(id));
+        // Two more after the fallback had kept the local plugins off (none running at either): not theirs, said so.
+        if (!named.length) marker.fallback = marker.fallback && first.at >= marker.fallback.at && ids.every((id) => marker.plugins[id]?.reason === QUICK_STOPS_LOCAL) ? { at: this.now(), again: true } : { at: this.now() };
         for (const id of ids) {
           marker.plugins[id] = { phase: "running", boot: this.boot, deaths: Math.max(2, marker.plugins[id]?.deaths ?? 0), reason: named.length ? QUICK_STOPS_NAMED : QUICK_STOPS_LOCAL };
           kept.push(id);
@@ -112,6 +127,32 @@ export class StartMarker {
       }
     });
     return kept;
+  }
+
+  /**
+   * This process's start begins (before any plugin runs), with the local plugins on (`local`). A start record another
+   * process left ended before it finished, whatever ended it: unless a plugin's phase holds its pid (that plugin's death,
+   * counted at `settle`), it is kept as an exit soon after a start with no plugin named. Left by a process before a
+   * reboot too: its pid means nothing now, and this process has written nothing yet.
+   */
+  beginStart(local: readonly string[]): void {
+    this.change((marker) => {
+      const left = marker.start;
+      if (left && !Object.values(marker.plugins).some((entry) => entry.pid === left.pid)) {
+        marker.exits = [...marker.exits, { at: left.at, startedAt: left.at, attributed: [], local: left.local }].slice(-10);
+      }
+      marker.start = { pid: this.pid, at: this.now(), local: [...local] };
+    });
+  }
+
+  /** This process's start is over: it finished, failed in order (its own error, said), or was stopped by a signal. */
+  endStart(): void {
+    this.change((marker) => { if (marker.start?.pid === this.pid) delete marker.start; });
+  }
+
+  /** Whether Household kept stopping soon after starting with the local plugins already kept off: the loop is not theirs. */
+  loopNotLocal(): boolean {
+    return this.read().fallback?.again === true;
   }
 
   /** Why the plugin is kept off by the marker (two deaths), or undefined. */
@@ -160,8 +201,9 @@ export class StartMarker {
    * says (or `load`); the others this process has entries for are not blamed for it.
    */
   died(id: string): void {
-    this.attributed = true;
     this.change((marker) => {
+      // The start ends for this plugin's code: its death, not an exit with no plugin to blame.
+      if (marker.start?.pid === this.pid) delete marker.start;
       for (const [other, entry] of Object.entries(marker.plugins)) if (other !== id && entry.pid === this.pid) delete entry.pid;
       const entry = marker.plugins[id];
       marker.plugins[id] = { phase: entry?.phase ?? "load", boot: this.boot, deaths: (entry?.deaths ?? 0) + 1 };
@@ -181,23 +223,9 @@ export class StartMarker {
     this.change((marker) => { for (const entry of Object.values(marker.plugins)) if (entry.pid === this.pid) delete entry.pid; });
   }
 
-  /**
-   * This process ends before its start finished, and no plugin is to blame for it: none's code was running in a phase
-   * (that would count as its death at the next start) and no error was put down to one (`died`). Kept as an exit soon
-   * after a start, with the local plugins on (`local`): two in a row keep those off (`settle`), so even a plugin that
-   * ends the process with no trace of itself (a `process.exit`) cannot keep Household in a loop of failed starts.
-   */
-  startDied(local: readonly string[]): void {
-    if (this.attributed) return;
-    this.change((marker) => {
-      if (Object.values(marker.plugins).some((entry) => entry.pid === this.pid)) return;
-      marker.exits = [...marker.exits, { at: this.now(), startedAt: this.boot, attributed: [], local: [...local] }].slice(-10);
-    });
-  }
-
-  /** A clean stop: the exits before it are no loop. */
+  /** A clean stop, or a run past `QUICK_STOP_MS`: the exits before it are no loop, and the fallback's loop is over. */
   stoppedCleanly(): void {
-    this.change((marker) => { marker.exits = []; });
+    this.change((marker) => { marker.exits = []; delete marker.fallback; });
   }
 }
 

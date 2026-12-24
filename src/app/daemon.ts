@@ -144,7 +144,7 @@ import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
-import { markerPath, pluginOfStack, StartMarker } from "./plugin-breaker";
+import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
 import { pluginsDir } from "./plugin-host";
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
@@ -1136,7 +1136,11 @@ export async function startDaemon(deps: DaemonDeps) {
         const shown = plugins.list().filter((each) => each.state === "failed" || each.state === "degraded" || each.ports.length)
           .map((each): PluginStatus => ({ id: each.id, label: each.label, state: each.state, ...(each.reason ? { reason: each.reason } : {}), ...(each.ports.length ? { ports: each.ports } : {}), ...(each.breaker ? { breaker: true as const } : {}) }));
         const unknown = plugins.unknownLocal();
-        return shown.length || unknown ? { plugins: [...shown, ...(unknown ? [{ id: "local", label: "local plugins", state: "failed", reason: `unknown until the plugin records can be read (${unknown})` }] : [])] } : {};
+        // The fallback kept the local plugins off, and Household went on stopping soon after starting: not theirs.
+        let loop = false;
+        try { loop = pluginMarker.loopNotLocal(); } catch { /* the marker cannot be read: nothing to say */ }
+        const extra: PluginStatus[] = [...(unknown ? [{ id: "local", label: "local plugins", state: "failed", reason: `unknown until the plugin records can be read (${unknown})` }] : []), ...(loop ? [{ id: "local", label: "local plugins", state: "failed", reason: START_LOOP_WORDS }] : [])];
+        return shown.length || extra.length ? { plugins: [...shown, ...extra] } : {};
       })(),
       ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
@@ -3174,22 +3178,19 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     died: (id) => marker.died(id),
     startFailed: () => marker.startFailed(),
     failPlugin: (id, ref) => running?.plugins.strayError(id, ref),
-    exiting: (attributed) => marker.exited(attributed, running?.plugins.activeLocal() ?? []),
+    exiting: (attributed) => { if (!stopping) marker.exited(attributed, running?.plugins.activeLocal() ?? []); },
   });
-  // The local plugins on as this start begins (household.yaml's, of those added): what an end of it no plugin is to blame
-  // for keeps off after two in a row (`StartMarker.startDied`).
+  // The local plugins on as this start begins (household.yaml's, of those added), and the start kept as in progress
+  // before any plugin runs: a start that ends before it finished, however (an exit 0, SIGKILL, an abort), with no plugin
+  // to blame, keeps them off after two in a row (`StartMarker.beginStart`).
   const localOn = (() => {
     try {
       const sections = config.loadSync().plugins ?? {};
       return store.plugins.list().filter((record) => (sections[record.id] as { enabled?: unknown } | undefined)?.enabled === true).map((record) => record.id);
     } catch { return []; }
   })();
-  /** The start failed in order (its own error, thrown and said): no death. */
-  let orderly = false;
-  // A start that ends before it finished (any way: a plugin's `process.exit` too), with no plugin to blame: kept for the
-  // breaker's fallback. Once started, its own exits are said by the guard (a crash loop) or are a stop.
-  const onExit = (code: number) => { if (started || orderly || code === 0) return; try { marker.startDied(localOn); } catch { /* the marker cannot be written */ } };
-  process.on("exit", onExit);
+  try { marker.beginStart(localOn); } catch { /* the marker cannot be written: this start is not kept */ }
+  if (marker.loopNotLocal()) events.error(START_LOOP_WORDS);
   // One lock per messenger bot, for the channels' pollers and for the daemon's other readers alike.
   const writtenBots = new WrittenBots();
   const reservations = new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
@@ -3231,9 +3232,12 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       ...(runtime.container && runtime.pause && runtime.unpause ? { afterBind: () => backupAtDaemonStart(paths.stateDir, { container: runtime.container!.bind(runtime), pause: runtime.pause!.bind(runtime), unpause: runtime.unpause!.bind(runtime) }, (line) => events.info(line)) } : {}),
     });
   } catch (error) {
-    // A start that failed for its own reasons: no plugin it had begun is blamed for it, and it is no death.
-    orderly = true;
-    try { marker.startFailed(); } catch { /* the marker cannot be written: the next start may count one death too many */ }
+    // A start that failed for its own reasons (or was stopped by a signal): no plugin it had begun is blamed for it, and
+    // it is no death.
+    try {
+      marker.startFailed();
+      marker.endStart();
+    } catch { /* the marker cannot be written: the next start may count one death too many */ }
     strays.remove();
     history.stop();
     store.close();
@@ -3244,7 +3248,10 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   }
   running = daemon;
   started = true;
-  process.off("exit", onExit);
+  try { marker.endStart(); } catch { /* the marker cannot be written: the next start counts this one as ended early */ }
+  // A run past the quick-stop window: the exits before it are no loop any more (nor the fallback's).
+  const settledRun = setTimeout(() => { try { marker.stoppedCleanly(); } catch { /* the marker cannot be written */ } }, QUICK_STOP_MS);
+  settledRun.unref?.();
   await signalled.promise;
   try {
     await daemon.stop();
