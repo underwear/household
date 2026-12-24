@@ -8,5 +8,5 @@ export type {
 } from "../core/plugin";
 export type { ChannelConfig, ChannelKindSpec, FieldCheck, PlatformSpec } from "../core/channels";
 // A messenger's part (@unstable, D6): what it is asked to open, and the channels it gives back.
-export type { Opened, WantedChannel } from "../core/messenger";
+export type { MessengerHouse, Opened, PluginWantedChannel } from "../core/messenger";
 export type { Channel, Choices, InboundMessage, MessageRef, Place, PostRef, ReplyMode, SenderRef } from "../core/channel";

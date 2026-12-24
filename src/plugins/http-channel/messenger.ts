@@ -1,15 +1,15 @@
-import type { ChannelConfig, Opened, WantedChannel } from "../../plugin-api/index.ts";
+import type { ChannelConfig, MessengerHouse, Opened, PluginWantedChannel } from "../../plugin-api/index.ts";
 import { HttpChannel, HttpListener, httpTokenDigest, type HttpRuntime } from "./channel.ts";
 import { endpointSettings, endpointsOn } from "./kind.ts";
 
 /** Where an HTTP endpoint listens, as its server is known: one per address and port. */
 const listenerKey = (config: ChannelConfig) => { const { bindAddress, port } = endpointSettings(config.fields); return `${bindAddress}|${port}`; };
 /** An HTTP endpoint its workspace may open: the beta is on there, and the port is not one of Household's own. */
-const allowed = (house: WantedChannel["house"], config: ChannelConfig, reserved: ReadonlySet<number>) => endpointsOn(house) && !reserved.has(endpointSettings(config.fields).port);
+const allowed = (house: MessengerHouse, config: ChannelConfig, reserved: ReadonlySet<number>) => endpointsOn(house) && !reserved.has(endpointSettings(config.fields).port);
 
 /** The HTTP endpoints' messenger: its `reconcile` (`Contributions.messenger`), and what answers every waiting request now. */
 export interface HttpMessenger {
-  reconcile(wanted: readonly WantedChannel[], reserved: ReadonlySet<number>): Map<string, Opened>;
+  reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, Opened>;
   /**
    * The plugin is turned off (or Household stops): every request still waiting is answered at once, with what it has,
    * and every server closes, the refusals it has not said yet (its folded counts) handed to the log while it still writes.

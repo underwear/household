@@ -30,5 +30,5 @@ export function activate(ctx: PluginContext): Contributions {
   // Turned off (or Household stops): what waits is answered before the host closes the servers (it lets requests under
   // way finish), and the refusals not said yet are logged (the log is the one thing of ctx still open then).
   ctx.signal.addEventListener("abort", () => { try { messenger.closeAll(); } catch { /* nothing more to let go of */ } }, { once: true });
-  return { messenger: { reconcile: (wanted, reserved) => messenger.reconcile(wanted as Parameters<typeof messenger.reconcile>[0], reserved) } };
+  return { messenger: { reconcile: (wanted, reserved) => messenger.reconcile(wanted, reserved) } };
 }

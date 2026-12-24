@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
 import { QUEUED_UNAVAILABLE, type Channel } from "../core/channel";
-import type { MessengerContribution, MessengerDescription, Opened } from "../core/messenger";
+import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
 import type { RegisteredFeature } from "../core/house-features";
 import type { ContextBlock } from "../core/context";
@@ -329,6 +329,25 @@ function identityProperty(schema: unknown, depth = 0): string | undefined {
   }
   for (const value of Object.values(record)) { const found = identityProperty(value, depth + 1); if (found) return found; }
   return undefined;
+}
+
+/**
+ * What a plugin's messenger is told of the channels it is asked to open (§4): each channel's own config (a copy), and of
+ * its workspace only its name, switches, bots and its owners on the platforms the plugin provides: never the workspace's
+ * keys, secrets, volumes or other channels (their tokens among them).
+ */
+function narrowed(entry: { manifest?: PluginManifest }, wanted: readonly WantedChannel[]): PluginWantedChannel[] {
+  const platforms = new Set(entry.manifest?.provides.platforms ?? []);
+  return wanted.map(({ id, house, key, config, mainPlace }) => ({
+    id, key, ...(mainPlace === undefined ? {} : { mainPlace }),
+    config: structuredClone(config),
+    house: {
+      name: house.name,
+      features: { ...house.features },
+      bots: (house.pets ?? []).map((pet) => ({ name: pet.name, title: pet.title ?? pet.name })),
+      owners: (house.people?.owners ?? []).filter((owner) => platforms.has(owner.platform)).map((owner) => ({ platform: owner.platform, id: owner.id })),
+    },
+  }));
 }
 
 /** The longest problem line a plugin's messenger may have logged and shown. */
@@ -1115,8 +1134,10 @@ export class PluginHost {
         const contribution = activation?.contributions.messenger;
         if (!activation?.gen.alive || !contribution) throw new HouseholdError(offWords(entry.label));
         let given: unknown;
+        // What it is told is made here, as core's work, before any of its code runs.
+        const told = narrowed(entry, wanted);
         try {
-          given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile([...wanted], reserved));
+          given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile(told, reserved));
           if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels");
         } catch (error) {
           if (error instanceof PluginFailure) this.degrade(entry, error.reason);

@@ -991,3 +991,30 @@ describe("ctx.net.listen on the real host", () => {
     await host.reconcile({});
   });
 });
+
+test("a plugin's messenger is told a channel's own config and of its workspace only its name, switches, bots and owners on its platforms: no other channel's token, no secret", async () => {
+  const given: unknown[] = [];
+  const { host } = setup({ bundled: [bundled("rooms", {
+    describe: (lib: PluginLib) => ({ messenger: { platforms: [{ platform: "room", label: "Room", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Room user" }, valid: () => true }], kinds: [{ spec: { kind: "room-chat", platform: "room", audience: "group", label: "Room chat", description: "A room.", chat: { key: "chat", label: "Room" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }) }] } }),
+    activate: () => ({ messenger: { reconcile: (wanted: unknown[]) => { given.push(...wanted); return new Map(); } } }),
+  }, { grants: ["messenger"], provides: { platforms: ["room"], channelKinds: ["room-chat"] } })] });
+  await start(host, on("rooms"));
+  const own = { kind: "room-chat", token: "own-room-token-0001", chat: "lobby", pets: ["sibling"] };
+  const house = {
+    name: "work", features: { httpChannels: true }, network: { kind: "allowlist", allow: [] },
+    pets: [{ name: "sibling", title: "Sibling", key: "claude" }],
+    people: { owners: [{ platform: "room", id: "boss" }, { platform: "telegram", id: "100200300" }] },
+    secrets: [{ name: "github", env: "GH_TOKEN", value: "ghp_secret_value_never_sent", hosts: [{ host: "api.github.com", port: 443 }], header: "authorization" }],
+    channels: [own, { kind: "telegram-private", token: "777:other-channels-bot-token", chat: "100200300", pets: ["sibling"] }],
+    inboxes: [{ name: "feed", source: { kind: "telegram-bot", token: "888:an-inbox-token" } }],
+    volumes: [{ name: "photos", path: "/Users/someone/Photos", access: "read", bots: ["sibling"] }],
+  } as unknown as House;
+  host.messengers()[0]!.reconcile([{ id: "work/room-chat:lobby", house, key: "room-chat:lobby", config: own, mainPlace: "pet:sibling@room-chat:lobby" }], new Set());
+  expect(given).toEqual([{
+    id: "work/room-chat:lobby", key: "room-chat:lobby", mainPlace: "pet:sibling@room-chat:lobby", config: own,
+    house: { name: "work", features: { httpChannels: true }, bots: [{ name: "sibling", title: "Sibling" }], owners: [{ platform: "room", id: "boss" }] },
+  }]);
+  const said = JSON.stringify(given);
+  for (const value of ["777:other-channels-bot-token", "ghp_secret_value_never_sent", "888:an-inbox-token", "/Users/someone/Photos", "100200300", "claude"]) expect(said).not.toContain(value);
+  expect((given[0] as { config: unknown }).config).not.toBe(own); // a copy: the plugin cannot change core's config
+});

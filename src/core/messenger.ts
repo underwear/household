@@ -44,6 +44,28 @@ export interface WantedChannel {
 }
 
 /**
+ * A workspace as a plugin's messenger is told it (§4: its own fields and the facts it needs, never the rest of the
+ * config): its name, its switches, its bots, and its owners on the platforms the plugin provides. Nothing of its keys,
+ * secrets, volumes or other channels.
+ */
+export interface MessengerHouse {
+  name: string;
+  features: Readonly<Record<string, boolean>>;
+  bots: readonly { name: string; title: string }[];
+  owners: readonly { platform: string; id: string }[];
+}
+
+/** A channel the config wants open, as a plugin's messenger is asked of it: `WantedChannel` with its workspace narrowed. */
+export interface PluginWantedChannel {
+  id: string;
+  house: MessengerHouse;
+  key: string;
+  /** The channel's own config (a copy): its kind, chat, bots, own fields and its own token, and no other channel's. */
+  config: ChannelConfig;
+  mainPlace?: string;
+}
+
+/**
  * What a messenger does on every reload, for every channel of its kinds that the config wants and core can read (one
  * whose kind refuses its fields never reaches it). @unstable
  */

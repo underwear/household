@@ -406,7 +406,9 @@ names are its `fields`. The messenger seam (`core/messenger.ts`, unstable until 
 same instance while its connection is). The HTTP endpoints' messenger is the bundled plugin `src/plugins/http-channel/`
 (its `describe` gives the kind, platform and token check, and the `httpChannels` switch it keeps, legacy-granted and a
 bot's only as Household's own; its `activate` the messenger, listening through `ctx.net.listen`); Telegram's, Slack's
-and the web chat's are core's, in `app/channels.ts`. A kind says what core asks of it (`feature`: the switch its
+and the web chat's are core's, in `app/channels.ts`. A plugin's messenger is told less than core's: each
+channel's own config (a copy) and of its workspace only its name, switches, bots and owners on the plugin's platforms
+(`PluginWantedChannel`, made by the host), never the workspace's secrets or other channels' tokens. A kind says what core asks of it (`feature`: the switch its
 channels need; `beta`; a field's `generated`), so core and the admin never name the plugin's kind. With the plugin off
 its channels read as of a kind no one knows, said to need it (`ChannelRegistry.needs`, `unavailableWords`). What reads
 household.yaml with no daemon to ask (the CLI's own reads, `house doctor`) describes the bundled plugins the config

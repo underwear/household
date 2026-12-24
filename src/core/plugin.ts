@@ -1,5 +1,6 @@
 import type { z, ZodType } from "zod";
 import type { ChannelKindSpec, FieldCheck, PlatformSpec } from "./channels";
+import type { PluginWantedChannel } from "./messenger";
 
 /*
  * The contract between Household and a plugin (p3-design.md §2–§4): what a plugin's daemon entry exports, what it is
@@ -174,7 +175,7 @@ export interface Contributions {
   botData?: { archive?(bot: BotRef): { file: string; text: string } | undefined; purge(bot: BotRef): void; holds(house: string): string[] };
   routes?: PluginRoute[];
   /** @unstable (D6): one call per messenger over all of its kinds' channels (P3.1's `MessengerContribution`). */
-  messenger?: { reconcile(wanted: unknown[], reserved: ReadonlySet<number>): Map<string, unknown> };
+  messenger?: { reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, unknown> };
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */
