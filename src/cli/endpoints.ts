@@ -71,8 +71,8 @@ async function pluginOn(paths: Paths): Promise<void> {
   if (!plugin) throw new HouseholdError("this Household has no HTTP channel plugin: HTTP endpoints are not available here");
   if (plugin.state === "active" || plugin.state === "degraded") return;
   throw new HouseholdError(plugin.state === "failed"
-    ? `HTTP endpoints need plugin ${plugin.label}, which is not working (${plugin.reason ?? "house plugin ls says why"}): its endpoints are kept, their ports closed (the admin's Channels page still removes one); \`house plugin enable ${plugin.id}\` tries it again`
-    : `HTTP endpoints need plugin ${plugin.label}, which is off: its endpoints are kept, their ports closed (the admin's Channels page still removes one); turn it on with \`house plugin enable ${plugin.id}\` (or Settings → Plugins in the admin)`);
+    ? `HTTP endpoints need plugin ${plugin.label}, which is not working (${plugin.reason ?? "house plugin ls says why"}): its endpoints are kept, their ports closed; \`house plugin enable ${plugin.id}\` tries it again, and then an endpoint can be changed or removed (here, or with \`house channel rm\`)`
+    : `HTTP endpoints need plugin ${plugin.label}, which is off: its endpoints are kept, their ports closed; turn it on with \`house plugin enable ${plugin.id}\` (or Settings → Plugins in the admin) to change or remove one (here, or with \`house channel rm\`)`);
 }
 
 /** Runs one of these commands; false when `command` is none of them. */

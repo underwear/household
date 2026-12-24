@@ -1139,6 +1139,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return written(after, name!, `changed its channel ${channelName(deps.channelKinds, known)}`);
     }],
     ["DELETE", at("/channels/([^/]+)"), async ({ params: [name, chat] }) => {
+      // One of a plugin's kind while the plugin is off or failed is kept until it is on again: only then is known who its
+      // callers' owner is (an HTTP endpoint's), which goes with it. Said before anything is written.
+      const before = await config.load().then((household) => config.findChannel(household, name!, chat!).channel, () => undefined);
+      const refused = before && deps.kindRefusal?.(before.kind);
+      if (refused) throw new HouseholdError(`${refused}, then remove the channel: what it brings with it (an endpoint's callers' owner) is known only while it is on`);
       // An endpoint's owner was given with it and goes with it: a later endpoint of the same path starts with no trust.
       // By its id (or the chat of the one channel this build reads there), resolved under the config's lock; said by its
       // kind and place, never by what the file holds.

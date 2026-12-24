@@ -107,7 +107,8 @@ describe("the bundled HTTP channel", () => {
   test("is on by default; it describes its kind, platform and the switch it keeps, which stays a bot's only (D-71)", async () => {
     const { host, registry } = hostOf();
     await start(host);
-    expect(view(host, "http-channel")).toMatchObject({ state: "active", enabled: true, source: "bundled", unstable: true, ports: [] });
+    // Its messenger contract is not frozen, but it ships with Household: no "unstable contract" note for it.
+    expect(view(host, "http-channel")).toMatchObject({ state: "active", enabled: true, source: "bundled", unstable: false, ports: [] });
     expect(registry.kinds().get("http-endpoint")).toMatchObject({ platform: "http", callerOwner: "chat", maxBots: 1, feature: "httpChannels", beta: true });
     expect(registry.platforms().get("http")).toMatchObject({ label: "HTTP" });
     // Its switch keeps its name and default, and the bot-only rule Household's own switches have (D-71), not a
@@ -341,11 +342,15 @@ test("upgrade: a household.yaml from before the HTTP channel was a plugin (an en
   const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
   try {
     for (const args of [["ls", "work"], ["token", "work", "homepod"]]) {
-      await expect(runEndpoints(paths, "endpoint", args, {})).rejects.toThrow("HTTP endpoints need plugin HTTP channel, which is off: its endpoints are kept, their ports closed (the admin's Channels page still removes one); turn it on with `house plugin enable http-channel` (or Settings → Plugins in the admin)");
+      await expect(runEndpoints(paths, "endpoint", args, {})).rejects.toThrow("HTTP endpoints need plugin HTTP channel, which is off: its endpoints are kept, their ports closed; turn it on with `house plugin enable http-channel` (or Settings → Plugins in the admin) to change or remove one (here, or with `house channel rm`)");
     }
     expect(said).toEqual([]);
   } finally { log.mockRestore(); }
   expect(readFileSync(paths.configFile, "utf8")).toContain(`token: "${TOKEN}"`); // no new token was made
+  // Nor is it removed while the plugin is off: its callers' owner (http homepod) would be left behind.
+  const removal = await callControl<{ status: number; body: { error: string } }>(paths.socket, "/api", { method: "DELETE", path: `/api/houses/work/channels/${encodeURIComponent(kept.id)}` });
+  expect(removal).toMatchObject({ status: 400, body: { error: "channel kind http-endpoint is plugin HTTP channel's, which is off: turn it on first (Settings → Plugins, or `house plugin enable http-channel`), then remove the channel: what it brings with it (an endpoint's callers' owner) is known only while it is on" } });
+  expect(parse(readFileSync(paths.configFile, "utf8")).houses.work.people).toEqual({ owners: { http: ["homepod"] } });
   // On again: the same token answers, and `house endpoint` works again.
   expect((await callControl<{ status: number }>(paths.socket, "/api", { method: "POST", path: "/api/plugins/http-channel/enable" }))!.status).toBe(200);
   await until(async () => (await ask(TOKEN).then((response) => response.status, () => 0)) === 200);
@@ -353,6 +358,10 @@ test("upgrade: a household.yaml from before the HTTP channel was a plugin (an en
   const again = spyOn(console, "log").mockImplementation((text: string) => void listed.push(text));
   try { await runEndpoints(paths, "endpoint", ["ls", "work"], {}); } finally { again.mockRestore(); }
   expect(listed).toEqual([`homepod  POST http://127.0.0.1:${port}/homepod  bot: sibling  header Authorization  token set  waits 2 s  callers: owner`]);
+  // On, it is removed, and its callers' owner with it.
+  const id = (await house()).channels[0]!.id;
+  expect((await callControl<{ status: number }>(paths.socket, "/api", { method: "DELETE", path: `/api/houses/work/channels/${encodeURIComponent(id)}` }))!.status).toBe(200);
+  expect((await house()).owners.some((owner) => owner.platform === "http")).toBe(false);
 }, 40_000);
 
 test("the refusals an endpoint has not said yet (its folded counts) are logged when the plugin is turned off, and when Household stops", async () => {
