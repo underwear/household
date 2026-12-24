@@ -176,7 +176,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
         // One this build cannot read: said as the daemon says it (its fields' problem is the workspace's, above). One of a
         // kind a local plugin on brings is the daemon's to read (its code is not run here).
         const local = installed.some((each) => each.on && each.kinds.includes(channel.kind));
-        if (channel.unavailable?.cause === "kind" && !local) findings.push({ ok: true, warning: true, text: `channel ${channelName(kinds, channel)} of workspace ${house.name}: ${unavailableWords(channel, registry.needs)}` });
+        if ((channel.unavailable?.cause === "kind" || channel.unavailable?.cause === "plugin") && !local) findings.push({ ok: true, warning: true, text: `channel ${channelName(kinds, channel)} of workspace ${house.name}: ${unavailableWords(channel, registry.needs)}` });
         if (channel.unavailable) continue;
         const platform = platformOf(kinds, channel.kind);
         if ((channel.kind !== "telegram-private" && channel.kind !== "telegram-dm") || !platform || house.people.owners.some((owner) => sameOwner(owner, { platform, id: channel.chat }))) continue;

@@ -9,6 +9,7 @@ import { pluginsDir } from "../../src/app/plugin-host";
 import type { MessageRef, SenderRef } from "../../src/core/channel";
 import { connect } from "node:net";
 import { runCommand } from "../../src/infra/process";
+import { MICROSANDBOX_VERSION } from "../../src/infra/microsandbox-runtime";
 import { tempDir, waitFor } from "../helpers";
 import { FIXTURE } from "./household-fixture";
 import { A, B, CORE_A, ENDPOINT, ENDPOINT_TOKEN, GUEST, OWNER, QUEUED_THROUGH_ENDPOINT, S, VM_A, VM_B, VM_S, configSnapshot, localPlugin, exported, baseline, live, LIVE, LIVE_HTTP_OFF, endpointProblem, gateFixture, given, snapshot, spiedPlugins, unchanged, unspy, type Gate, type Source, type Spied } from "./plugins-gate-fixture";
@@ -55,8 +56,15 @@ export function gateRows(source: Source): void {
           expect(await g.plugins()).toEqual(variant === "none bundled" ? {} : { "http-channel": "disabled", memory: "disabled" });
           expect((await g.api("GET", `/api/houses/${FIXTURE.house}`))!.status).toBe(200);
           expect((await fetch((status.web as { url: string }).url)).status).toBe(200);
-          const findings = await doctor({ paths: g.paths, config: g.config, agents: g.agents, run: healthy, msb: healthy, released: async () => "released", messengers: { checkBots: async () => [] }, ...(variant === "none bundled" ? { bundled: [] } : {}) });
-          expect(findings.length).toBeGreaterThan(0);
+          // `house doctor`: nothing wrong (its runtime answers as the pinned one); the endpoint and its owner said, as warnings.
+          const msb = async (args: string[]) => ({ ok: true, stdout: args[0] === "--version" ? `msb ${MICROSANDBOX_VERSION}` : "", stderr: "" });
+          const findings = await doctor({ paths: g.paths, config: g.config, agents: g.agents, run: healthy, msb, released: async () => "released", messengers: { checkBots: async () => [] }, ...(variant === "none bundled" ? { bundled: [] } : {}) });
+          expect(findings.filter(({ ok }) => !ok)).toEqual([]);
+          const warned = findings.filter((finding) => (finding as { warning?: true }).warning).map(({ text }) => text);
+          expect(warned).toContainEqual(variant === "none bundled"
+            ? "channel http-endpoint of workspace work: this Household has no messenger for its kind 'http-endpoint' (one removed, or the config is from a newer Household): it is unavailable and stays in the config as it is, its history kept"
+            : "channel http-endpoint of workspace work: unavailable: it needs plugin HTTP channel, which is off (Settings → Plugins, or `house plugin enable http-channel`); it stays in the config as it is, its history kept, and opens once the plugin is on");
+          expect(warned.some((text) => text.startsWith("workspace work: owner 2 ") && text.includes("makes nobody an owner"))).toBe(true);
           // The endpoint: unavailable, said so, its port closed.
           expect(await endpointProblem(g)).toMatch(variant === "none bundled" ? /^this Household has no messenger for its kind 'http-endpoint'/ : /^unavailable: it needs plugin HTTP channel, which is off/);
           expect(await g.listening()).toBe(false);

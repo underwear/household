@@ -416,8 +416,8 @@ function readChannel(kinds: ChannelKinds, path: PropertyKey[], channel: { kind: 
   const read = spec.schema.safeParse(own);
   // Its plugin's code threw while reading it (the host's issue says so, by ref): the plugin's failure, not the owner's
   // settings: the channel stays closed and its workspace runs.
-  const failed = read.success ? undefined : read.error.issues.find((issue) => typeof (issue as { params?: { pluginFailed?: unknown } }).params?.pluginFailed === "string");
-  if (failed) return { ...common, ...identity, unavailable: { cause: "plugin", message: failed.message } };
+  const failed = read.success ? undefined : (read.error.issues.map((issue) => (issue as { params?: { pluginFailed?: unknown; label?: unknown; ref?: unknown } }).params).find((params) => typeof params?.pluginFailed === "string"));
+  if (failed) return { ...common, ...identity, unavailable: { cause: "plugin", plugin: typeof failed.label === "string" ? failed.label : String(failed.pluginFailed), ...(typeof failed.ref === "string" ? { ref: failed.ref } : {}) } };
   if (!read.success) {
     // A field missing is said so, not as the schema's type words ("expected string, received undefined").
     const issues = read.error.issues.map((issue) => ({ path: [...path, ...issue.path], message: issue.path.length === 1 && own[String(issue.path[0])] === undefined ? "required" : issue.message }));

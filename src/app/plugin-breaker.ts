@@ -118,7 +118,8 @@ export class StartMarker {
         const named = [...new Set([...first.attributed, ...second.attributed])];
         const ids = named.length ? named : first.local.filter((id) => second.local.includes(id));
         // Two more after the fallback had kept the local plugins off (none running at either): not theirs, said so.
-        if (!named.length) marker.fallback = marker.fallback && first.at >= marker.fallback.at && ids.every((id) => marker.plugins[id]?.reason === QUICK_STOPS_LOCAL) ? { at: this.now(), again: true } : { at: this.now() };
+        // (`at`: when this start began, which the start that fires it next will have begun after.)
+        if (!named.length) marker.fallback = marker.fallback && first.at >= marker.fallback.at && ids.every((id) => marker.plugins[id]?.reason === QUICK_STOPS_LOCAL) ? { at: this.boot, again: true } : { at: this.boot };
         for (const id of ids) {
           marker.plugins[id] = { phase: "running", boot: this.boot, deaths: Math.max(2, marker.plugins[id]?.deaths ?? 0), reason: named.length ? QUICK_STOPS_NAMED : QUICK_STOPS_LOCAL };
           kept.push(id);

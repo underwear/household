@@ -253,15 +253,15 @@ export interface ChannelConfig {
   /**
    * Why this build cannot run the channel as household.yaml has it: it stays there as written (its block, its places,
    * its history), and closed. `kind`: its kind is none this build knows (its messenger removed, a config from a newer
-   * Household): a warning, its workspace runs. `plugin`: its kind's plugin failed while reading its fields (its schema
-   * threw: `message` says so, by ref): its workspace runs, it opens once the plugin reads them again. `fields`: its kind
+   * Household): a warning, its workspace runs. `plugin`: its kind's plugin (`plugin`, its label) failed while reading its
+   * fields (its code threw; `ref` in the log): its workspace runs, it opens once the plugin reads them again. `fields`: its kind
    * refuses its own fields (`ChannelKindSpec.schema`): what pauses its workspace (`workspaceProblems`). Its `chat` and
    * `token` are then only what the file holds there, as
    * text (empty when it holds none), and none of its other fields is read. `readable`, of one whose kind refuses some
    * fields: those it took that are no secret (its chat among them), as text, by key: what a form may show to fix the
    * rest; absent when there are none.
    */
-  unavailable?: { cause: "kind" } | { cause: "plugin"; message: string } | { cause: "fields"; issues: ConfigIssue[]; readable?: Record<string, string> };
+  unavailable?: { cause: "kind" } | { cause: "plugin"; plugin: string; ref?: string } | { cause: "fields"; issues: ConfigIssue[]; readable?: Record<string, string> };
 }
 
 /** The fields of a channel every kind's schema may read that `ChannelConfig` names itself; the rest are its `fields`. */

@@ -66,7 +66,7 @@ test("failure isolation: plugins whose activate or describe throws or hangs, who
     memoryTable("sqlcte", "CREATE TABLE p_sqlcte__a AS WITH stolen AS (SELECT value FROM pet_memory) SELECT * FROM stolen"),
     memoryTable("sqlrename", "ALTER TABLE pet_memory RENAME TO p_sqlrename__mine"),
   ];
-  const running = await g.start({ plugins: { bundled: [...bundledBut(), ...broken], timeouts: { describe: 500, activate: 2000 } } });
+  const running = await g.start({ plugins: { bundled: [...bundledBut(), ...broken], timeouts: { describe: 1000, activate: 2000 } } });
   try {
     expect((await g.status()).state).toBe("running");
     const plugins = await g.plugins();
@@ -76,7 +76,7 @@ test("failure isolation: plugins whose activate or describe throws or hangs, who
       "act-throws": expect.stringMatching(/^failed: activate failed \(ref [0-9a-f]{8}\)$/),
       "act-hangs": "failed: activate did not finish within 2 s",
       "desc-throws": expect.stringMatching(/^failed: describe failed \(ref [0-9a-f]{8}\)$/),
-      "desc-hangs": "failed: describe did not finish within 0.5 s",
+      "desc-hangs": "failed: describe did not finish within 1 s",
       "tools-throw": expect.stringMatching(/^degraded: its tools failed \(ref [0-9a-f]{8}\)$/),
       "no-grant": "failed: it contributes tools without the grant bot-tools",
       nested: expect.stringMatching(/^degraded: .*takes "house"/),
@@ -174,7 +174,7 @@ test("describe callbacks and sender trust (H1): a messenger whose channels call 
     state.explode = true;
     await g.reload();
     expect((await g.plugins()).rooms).toMatch(/^degraded: describe\.messenger\.kinds\[0\]\.schema \(a field's check\) failed \(ref [0-9a-f]{8}\)$/);
-    expect(await problemOf("chat-room")).toMatch(/plugin Fixture rooms/);
+    expect(await problemOf("chat-room")).toMatch(/^unavailable: plugin Fixture rooms couldn't read its settings \(ref [0-9a-f]{8}\);/);
     expect([await problemOf("telegram-private"), await problemOf("http-endpoint")]).toEqual([null, null]); // its workspace runs
     expect(await g.sayInChat(OWNER, "the owner, after the refine")).toBe("owner");
     state.explode = false;

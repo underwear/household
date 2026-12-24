@@ -1374,7 +1374,7 @@ test("an owner added or removed in one workspace changes no other that shares it
 test("a channel whose kind's plugin fails while reading it (its schema threw: the host's issue says so) is closed, and its workspace runs: no problem of its settings, read-only like an unknown kind's", async () => {
   // A plugin's kind as the plugin host keeps its schema: a throw inside it becomes one issue naming the plugin (by ref).
   const failing = z.unknown().transform((_value, ctx) => {
-    ctx.addIssue({ code: "custom", message: "plugin Rooms: describe.messenger.kinds[0].schema (a field's check) failed (ref 0a1b2c3d)", params: { pluginFailed: "rooms" } });
+    ctx.addIssue({ code: "custom", message: "plugin Rooms: describe.messenger.kinds[0].schema (a field's check) failed (ref 0a1b2c3d)", params: { pluginFailed: "rooms", label: "Rooms", ref: "0a1b2c3d" } });
     return z.NEVER;
   });
   const spec = { kind: "chat-room", platform: "telegram", audience: "group", label: "Chat room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [], schema: failing } as unknown as ChannelKindSpec;
@@ -1383,10 +1383,10 @@ test("a channel whose kind's plugin fails while reading it (its schema threw: th
   writeFileSync(path, "houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {}\n    channels:\n      - {kind: chat-room, chat: lobby, token: t, pets: [sibling]}\n      - {kind: telegram-private, token: b, chat: 1, pets: [sibling]}\n");
   const household = await new ConfigStore(path, kinds).load();
   const [room, dm] = household.houses[0]!.channels;
-  expect(room).toEqual({ kind: "chat-room", token: "t", chat: "lobby", pets: ["sibling"], unavailable: { cause: "plugin", message: "plugin Rooms: describe.messenger.kinds[0].schema (a field's check) failed (ref 0a1b2c3d)" } });
+  expect(room).toEqual({ kind: "chat-room", token: "t", chat: "lobby", pets: ["sibling"], unavailable: { cause: "plugin", plugin: "Rooms", ref: "0a1b2c3d" } });
   expect(dm!.unavailable).toBeUndefined();
   expect(workspaceProblems(household.houses, kinds())).toEqual([]);
-  expect(unavailableWords(room!)).toBe("unavailable: plugin Rooms: describe.messenger.kinds[0].schema (a field's check) failed (ref 0a1b2c3d) while reading its settings (`house plugin ls` says why); it stays in the config as it is, its history kept, and opens once the plugin reads them again");
+  expect(unavailableWords(room!)).toBe("unavailable: plugin Rooms couldn't read its settings (ref 0a1b2c3d); it stays in the config as it is, its history kept, and opens once the plugin reads them again (`house plugin ls` says why)");
   // Its own refusals stay what they always were: the owner's settings, its workspace paused until they are fixed.
   const refusing = { ...spec, schema: z.strictObject({ chat: z.string().regex(/^room-/, "a room is room-<n>"), token: z.string() }) } as unknown as ChannelKindSpec;
   const refused = await new ConfigStore(path, () => new Map([...withHttpKinds(), ["chat-room", refusing]])).load();

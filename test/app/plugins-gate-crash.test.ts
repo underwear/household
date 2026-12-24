@@ -191,3 +191,48 @@ test("a local plugin whose owner-id check throws, with an owner on its platform 
   }
   expect(await started.output).toContain("workspace work: owner 1 (on Box): its plugin's check of it failed (`house plugin ls` says why): it makes nobody an owner until the check works");
 }, 30_000);
+
+const WITH_A_BOT = "keys:\n  claude: {provider: anthropic, value: sk-ant-oat01-gate}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude}\n";
+const marker = (stateDir: string) => JSON.parse(readFileSync(join(stateDir, "plugins", "starting.json"), "utf8")) as { start?: unknown; exits: unknown[]; plugins: Record<string, unknown> };
+
+test("a start stopped by a signal is no death: nothing of it is kept for the breaker", async () => {
+  const { dirs, paths } = household("quiet", "export const activate = () => undefined;\n", {}, WITH_A_BOT);
+  for (let stop = 0; stop < 2; stop++) {
+    const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, HANG_BUILD: "1" }, stdout: "pipe", stderr: "pipe" });
+    const deadline = Date.now() + 15_000;
+    while ((await callControl<StatusReport>(paths.socket, "/status").catch(() => undefined))?.state !== "starting") {
+      if (Date.now() > deadline || proc.exitCode !== null) { proc.kill(); throw new Error("it did not reach starting"); }
+      await Bun.sleep(25);
+    }
+    proc.kill("SIGINT");
+    expect(await proc.exited).toBe(0);
+    expect(marker(paths.stateDir)).toMatchObject({ exits: [] });
+    expect(marker(paths.stateDir).start).toBeUndefined();
+  }
+  const third = await start(dirs);
+  try {
+    expect(third.running).toBe(true);
+    expect((await callControl<StatusReport>(third.socket!, "/status"))!.plugins).toBeUndefined(); // quiet runs
+  } finally {
+    await stop(third);
+  }
+}, 60_000);
+
+test("Household going on stopping soon after starting with the local plugins kept off: house status says the cause is not a local plugin", async () => {
+  const { dirs } = household("quiet", "export const activate = () => undefined;\n", {}, WITH_A_BOT);
+  // Four starts that end on an error of Household's own code, not a plugin's: after two the fallback keeps quiet off.
+  for (let crash = 0; crash < 4; crash++) {
+    const ended = await start(dirs, { THROW_AT_START: "1" });
+    if (ended.running) { await stop(ended); throw new Error("it ran"); }
+  }
+  const fifth = await start(dirs);
+  try {
+    expect(fifth.running).toBe(true);
+    expect((await callControl<StatusReport>(fifth.socket!, "/status"))!.plugins).toEqual([
+      { id: "quiet", label: "quiet", state: "failed", breaker: true, reason: "Household stopped twice soon after starting; local plugins are kept off until you turn them on again" },
+      { id: "local", label: "local plugins", state: "failed", reason: "Household kept stopping soon after starting even with the local plugins kept off: the cause is not a local plugin (`house logs` says what stopped it); they stay off until you turn them on again" },
+    ]);
+  } finally {
+    await stop(fifth);
+  }
+}, 60_000);

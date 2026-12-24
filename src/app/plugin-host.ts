@@ -899,7 +899,8 @@ export class PluginHost {
         result = this.call(entry.id, gen, `${what} (a field's check)`, () => schema.safeParse(value));
       } catch (error) {
         if (error instanceof PluginFailure) this.degrade(entry, error.reason);
-        ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : offWords(entry.label), params: { pluginFailed: entry.id } });
+        const ref = error instanceof Error ? /\(ref ([0-9a-f]{8})\)/.exec(error.message)?.[1] : undefined;
+        ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : offWords(entry.label), params: { pluginFailed: entry.id, label: entry.label, ...(ref ? { ref } : {}) } });
         return z.NEVER;
       }
       if (!result.success) {
@@ -1706,6 +1707,9 @@ export class PluginHost {
         entry.state = "disabled";
         delete entry.reason;
         delete entry.breaker;
+        // Its drain's failure is said no more while it is off: its rows wait for it to be on (`house plugin pending`).
+        delete entry.drainFailed;
+        delete entry.drainFailing;
         done.push(`plugin ${entry.label} turned off`);
         continue;
       }

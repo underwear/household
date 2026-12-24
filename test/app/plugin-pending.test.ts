@@ -241,6 +241,15 @@ describe("the owner's way out: finishing without the archive (API and CLI)", () 
     expect((await call("GET", "/api/plugins/ghost/pending")).status).toBe(404);
   });
 
+  test("turned off, a plugin whose drain failed is off: its drain's failure is said no more while it is off", async () => {
+    const { config, host } = await failing();
+    expect(view(host, "notes")).toMatchObject({ state: "failed", pendingFailing: true });
+    await config.setPlugin("notes", { enabled: false });
+    await host.reconcile((await config.load()).plugins);
+    expect(view(host, "notes").state).toBe("disabled");
+    expect(view(host, "notes").pendingFailing).toBeUndefined();
+  });
+
   test("the plugin off: the choice is only recorded; its rows wait for it to be turned on", async () => {
     const { call, config, records, host } = await failing();
     await config.setPlugin("notes", { enabled: false });
