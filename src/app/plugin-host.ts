@@ -453,6 +453,10 @@ export class PluginHost {
   /** The newest wrapper of each such object (`guardedChannel`): an older activation's no longer stops it. */
   private readonly latestWrapper = new WeakMap<object, object>();
   private generations = 0;
+  /** The start's config parse is under way: each described callback that runs is in its plugin's parse phase meanwhile. */
+  private parsing = false;
+  /** Registrations during the start keep the plugins' deaths until the start has finished (`holdDeaths`), by id. */
+  private holding?: Set<string>;
   /**
    * Activations whose disable protocol is under way: their log, alone of ctx, still writes, so a plugin may say what it
    * has to say as it lets go (its abort handlers, `deactivate`). Closed once the protocol is over, and at once on a failure.
@@ -531,6 +535,12 @@ export class PluginHost {
   call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T): T {
     const entry = this.entries.get(id);
     if (!entry || !gen?.alive) throw new HouseholdError(offWords(entry?.label ?? id));
+    // In the start's parse, the plugin whose callback runs is the one in its phase: a death here is its own.
+    if (this.parsing) {
+      this.parsing = false;
+      this.deps.marker.enter(id, "parse");
+      try { return this.call(id, gen, what, fn); } finally { this.parsing = true; this.deps.marker.leave(id); }
+    }
     gen.inFlight++;
     let async = false;
     try {
@@ -699,8 +709,10 @@ export class PluginHost {
     // Their data's owners (§3.2 step 9): each plugin described, in id order, its database copied aside first; each
     // leaves the phase once its own step is over, as above.
     for (const entry of this.sorted()) if (entry.describeGen?.alive) { this.migrateData(entry); this.deps.marker.leave(entry.id); }
-    // Their described functions run in the config's parse from here (§3.2 step 10).
-    for (const entry of this.sorted()) if (entry.describeGen?.alive) this.deps.marker.enter(entry.id, "parse");
+    // Their described functions run in the config's parse from here (§3.2 step 10): each plugin in that phase, its
+    // code running only while one of its callbacks does (`call`).
+    for (const entry of this.sorted()) if (entry.describeGen?.alive) this.deps.marker.at(entry.id, "parse");
+    this.parsing = true;
   }
 
   /**
@@ -708,7 +720,30 @@ export class PluginHost {
    * turn to activate is not blamed for another's death meanwhile (its deaths so far are kept).
    */
   parsed(): void {
+    this.parsing = false;
     for (const entry of this.sorted()) if (entry.describeGen?.alive && !entry.activation) this.deps.marker.leave(entry.id);
+  }
+
+  /**
+   * From now until `startFinished`, a plugin registered keeps its deaths: the start may still die after it (its first
+   * reload, a callback's late error), and then that death counts with the ones before.
+   */
+  holdDeaths(): void {
+    this.holding = new Set();
+  }
+
+  /** The start has finished: the plugins registered during it forget their deaths. */
+  startFinished(): void {
+    const held = this.holding;
+    this.holding = undefined;
+    for (const id of held ?? []) this.deps.marker.registered(id);
+  }
+
+  /** It went through its start (or was turned on): its deaths are forgotten, or kept until the start ends (`holdDeaths`). */
+  private registered(id: string): void {
+    if (!this.holding) return this.deps.marker.registered(id);
+    this.deps.marker.leave(id);
+    this.holding.add(id);
   }
 
   private sorted(): Entry[] {
@@ -981,7 +1016,7 @@ export class PluginHost {
   private async activate(entry: Entry): Promise<void> {
     const plugin = entry.module!;
     if (typeof plugin.activate !== "function") {
-      this.deps.marker.registered(entry.id);
+      this.registered(entry.id);
       return;
     }
     const gen = new Generation(++this.generations);
@@ -1024,7 +1059,7 @@ export class PluginHost {
     delete entry.reason;
     delete entry.drainFailed;
     delete entry.drainFailing;
-    this.deps.marker.registered(entry.id);
+    this.registered(entry.id);
     this.deps.log.info(`plugin ${entry.label} (${entry.id} ${entry.manifest!.version}) is on`);
   }
 

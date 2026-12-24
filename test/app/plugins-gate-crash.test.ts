@@ -15,9 +15,10 @@ import { localPlugin } from "./plugins-gate-fixture";
 
 /*
  * The step-3 gate (p3-design.md §10), M1 crash safety with Household as a process of its own (`house start` over a fake
- * VM runtime, test/app/run-daemon.ts): a local plugin that kills the start in its load, describe or activate, twice, is
- * kept failed by the third start, which says the phase (and blames no plugin that ran before it); `house plugin enable`
- * clears the mark and tries it again. (In its config parse: not yet, see the todo below.) Two crash loops soon after starting, from no plugin's code, keep the local plugins off and Household's
+ * VM runtime, test/app/run-daemon.ts): a local plugin that kills the start in its load, describe, config parse (with no
+ * trace of itself, or by an error left for later) or activate, twice, is kept failed by the third start, which says the
+ * phase (and blames no plugin that ran before it); `house plugin enable` clears the mark and tries it again. One that
+ * ends the start where no phase of its is under way, twice, keeps the local plugins off. Two crash loops soon after starting, from no plugin's code, keep the local plugins off and Household's
  * own on. `house plugin disable` with Household stopped edits household.yaml. (A stray rejection, the rate-limited log,
  * the exit after six uncaught exceptions and one before the start finished: test/app/stray-errors.test.ts and, as a
  * process, test/app/daemon.test.ts; attribution by a bundled plugin's source path in the compiled binary:
@@ -66,19 +67,23 @@ async function dies(dirs: Record<string, string>, env: Record<string, string> = 
 
 /** What a plugin that kills the process does in each phase, until the start is told not to (`KILLER_SPARED`). */
 const KILL = "if (!process.env.KILLER_SPARED) process.exit(1);";
-/*
- * Not yet: a plugin whose config-parse callback kills the start. The start parses household.yaml with the plugins'
- * kinds only at its first reload, after every plugin registered (which forgets its deaths): a callback that exits there
- * is never counted, and one whose error is attributed to it is counted once per start, as phase load, so the start dies
- * at every try and the third never keeps it failed. Reported with the gate (a design question for the breaker).
- */
-test.todo("a local plugin whose config-parse callback kills the start twice is kept failed by the third start, which says the phase parse");
-
+/** A messenger (kind `box-room`) whose schema runs `refine` (code) when household.yaml is read, a channel of it there. */
+const room = (refine: string) => ({
+  daemon: `export const describe = (lib) => ({ messenger: { platforms: [{ platform: "box", label: "Box", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "id" }, valid: () => true }], kinds: [{ spec: { kind: "box-room", platform: "box", audience: "group", label: "Box room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string() }).refine(() => { ${refine} return true; }), checks: {} }] } });\nexport const activate = () => ({ messenger: { reconcile: () => new Map() } });\n`,
+  household: { grants: ["messenger"], provides: { platforms: ["box"], channelKinds: ["box-room"] } },
+  config: "houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: box-room, chat: lobby, pets: []}\n",
+});
 const PHASES = {
   load: { daemon: `${KILL}\nexport const activate = () => undefined;\n`, household: {}, config: "" },
   describe: { daemon: `export const describe = () => { ${KILL} return {}; };\nexport const activate = () => undefined;\n`, household: {}, config: "" },
   activate: { daemon: `export const activate = () => { ${KILL} return undefined; };\n`, household: {}, config: "" },
+  // In the config's parse: its callback ends the process with no trace of itself, or leaves an error that names it.
+  parse: room(KILL),
+  "parse (a late error)": room('if (!process.env.KILLER_SPARED) setTimeout(() => { throw new Error("thrown from a parse callback"); }, 0);'),
 } as const;
+
+/** The phase as the breaker names it. */
+const named = (phase: keyof typeof PHASES) => phase.replace(/ \(.*\)$/, "");
 
 test.each(Object.keys(PHASES) as (keyof typeof PHASES)[])("a local plugin that kills the start in its %s twice is kept failed by the third start, which says the phase; house plugin enable clears the mark and tries it again", async (phase) => {
   const { daemon, household: manifest, config } = PHASES[phase];
@@ -90,7 +95,7 @@ test.each(Object.keys(PHASES) as (keyof typeof PHASES)[])("a local plugin that k
     expect(third.running).toBe(true);
     const status = (await callControl<StatusReport>(third.socket!, "/status"))!;
     // It alone: the HTTP channel and memory, which loaded and described before it, are not blamed.
-    expect(status.plugins).toEqual([{ id: "killer", label: "killer", state: "failed", breaker: true, reason: `Household stopped twice while starting it (during ${phase}): turn it off, or update it; turning it on again tries once more` }]);
+    expect(status.plugins).toEqual([{ id: "killer", label: "killer", state: "failed", breaker: true, reason: `Household stopped twice while starting it (during ${named(phase)}): turn it off, or update it; turning it on again tries once more` }]);
   } finally {
     await stop(third);
   }
@@ -98,7 +103,7 @@ test.each(Object.keys(PHASES) as (keyof typeof PHASES)[])("a local plugin that k
   const fourth = await start(dirs, { KILLER_SPARED: "1" });
   try {
     expect(fourth.running).toBe(true);
-    expect((await callControl<StatusReport>(fourth.socket!, "/status"))!.plugins).toEqual([{ id: "killer", label: "killer", state: "failed", breaker: true, reason: expect.stringContaining(`(during ${phase})`) }]);
+    expect((await callControl<StatusReport>(fourth.socket!, "/status"))!.plugins).toEqual([{ id: "killer", label: "killer", state: "failed", breaker: true, reason: expect.stringContaining(`(during ${named(phase)})`) }]);
     const enabled = (await callControl<{ status: number; body: { done: string; plugin: { state: string } } }>(fourth.socket!, "/api", { method: "POST", path: "/api/plugins/killer/enable" }))!;
     expect(enabled.body).toMatchObject({ done: "tried again", plugin: { state: "active" } });
   } finally {
@@ -147,3 +152,20 @@ test("a rejection nothing handled from a local plugin's code once Household runs
   }
   expect(await started.output).toContain("a stray from the plugin");
 }, 30_000);
+
+test("a local plugin that ends the start with no trace of itself, after its activation (process.exit on a timer), twice: the third start keeps the local plugins off and Household's own on", async () => {
+  const { dirs } = household("sneaky", "export const activate = (ctx) => { if (!process.env.KILLER_SPARED) setTimeout(() => process.exit(1), 0); return undefined; };\n");
+  await dies(dirs);
+  await dies(dirs);
+  const third = await start(dirs);
+  try {
+    expect(third.running).toBe(true);
+    const plugins = (await callControl<{ status: number; body: { plugins: { id: string; state: string; reason?: string }[] } }>(third.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins;
+    expect(Object.fromEntries(plugins.map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state]))).toEqual({
+      "http-channel": "active", memory: "active",
+      sneaky: "failed: Household stopped twice soon after starting; local plugins are kept off until you turn them on again",
+    });
+  } finally {
+    await stop(third);
+  }
+}, 60_000);

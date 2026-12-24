@@ -570,6 +570,33 @@ describe("the crash-loop breaker (M1)", () => {
     }
   });
 
+  test("in the start's parse only the plugin whose callback runs is in its phase; a registration during the start keeps deaths until the start has finished", async () => {
+    const stateDir = tempDir();
+    const seen: unknown[] = [];
+    const look = () => { seen.push(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins); };
+    /** A messenger of its own (`<id>-room` on platform `<id>`) whose schema runs `check` as it reads a channel. */
+    const room = (id: string, check: () => void) => bundled(id, { describe: (lib: PluginLib): Described => ({ messenger: {
+      platforms: [{ platform: id as never, label: id, icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "id" }, valid: () => true }],
+      kinds: [{ spec: { kind: `${id}-room`, platform: id, audience: "group", label: "Room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [] } as never, schema: lib.z.object({ chat: lib.z.string() }).refine(() => { check(); return true; }), checks: {} }],
+    } }) }, { grants: ["messenger"], provides: { platforms: [id], channelKinds: [`${id}-room`] } });
+    const { host } = setup({ stateDir, bundled: [room("early", () => {}), room("late", look)] });
+    // Two earlier starts' deaths of late's: one counted, one to come.
+    const earlier = new StartMarker(markerPath(stateDir), 901);
+    earlier.enter("late", "load");
+    host.holdDeaths();
+    host.discover();
+    await host.prepare(on("early", "late"));
+    // The parse: each plugin's described schema run as core runs it, late's looking at the marker meanwhile.
+    for (const { described } of host.described()) described.messenger!.kinds[0]!.schema.safeParse({ chat: "x" });
+    host.parsed();
+    expect(seen).toEqual([{ early: { phase: "parse", boot: expect.any(Number), deaths: 0 }, late: { phase: "parse", boot: expect.any(Number), pid: process.pid, deaths: 1 } }]);
+    await host.activateAll();
+    // Registered, but the start is not over: late's death is kept; once it is, forgotten.
+    expect(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins.late).toMatchObject({ deaths: 1 });
+    host.startFinished();
+    expect(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins).toEqual({});
+  });
+
   test("one death is not two; a registration forgets it; a failure that is no crash is no death", async () => {
     const stateDir = tempDir();
     const earlier = new StartMarker(markerPath(stateDir), 201);
@@ -1035,7 +1062,9 @@ describe("re-review fixes", () => {
     host.discover();
     await host.prepare(on("alpha"));
     const read = () => JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins.alpha;
-    expect(read()).toMatchObject({ phase: "parse", pid: process.pid });
+    // In the parse's phase, its code not running (only while one of its callbacks runs is its pid there).
+    expect(read()).toMatchObject({ phase: "parse" });
+    expect(read().pid).toBeUndefined();
     host.parsed();
     expect(read().pid).toBeUndefined();
     await host.activateAll();

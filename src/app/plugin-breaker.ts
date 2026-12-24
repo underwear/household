@@ -49,6 +49,8 @@ export const markerPath = (stateDir: string) => join(stateDir, "plugins", "start
 
 export class StartMarker {
   private readonly boot: number;
+  /** This process's death was put down to a plugin's code (`died`): the start's own exit is that plugin's, not a loop's. */
+  private attributed = false;
 
   constructor(private readonly path: string, private readonly pid = process.pid, private readonly now: () => number = Date.now) {
     this.boot = now();
@@ -127,6 +129,17 @@ export class StartMarker {
     });
   }
 
+  /**
+   * The plugin is in `phase` of this start, its code not running now (the config's parse, whose callbacks each `enter`
+   * and `leave` it as they run): a death meanwhile is not its own, and one its code is named for is counted in `phase`.
+   */
+  at(id: string, phase: StartPhase): void {
+    this.change((marker) => {
+      const entry = marker.plugins[id];
+      marker.plugins[id] = { phase, boot: this.boot, deaths: entry?.deaths ?? 0 };
+    });
+  }
+
   /** The plugin's code is no longer in a phase of this start (it waits for its turn): a death now is not its own. */
   leave(id: string): void {
     this.change((marker) => { const entry = marker.plugins[id]; if (entry?.pid === this.pid) delete entry.pid; });
@@ -147,6 +160,7 @@ export class StartMarker {
    * says (or `load`); the others this process has entries for are not blamed for it.
    */
   died(id: string): void {
+    this.attributed = true;
     this.change((marker) => {
       for (const [other, entry] of Object.entries(marker.plugins)) if (other !== id && entry.pid === this.pid) delete entry.pid;
       const entry = marker.plugins[id];
@@ -165,6 +179,20 @@ export class StartMarker {
   /** The start failed for a reason of its own (a thrown error, not a crash): no plugin it had begun is blamed. */
   startFailed(): void {
     this.change((marker) => { for (const entry of Object.values(marker.plugins)) if (entry.pid === this.pid) delete entry.pid; });
+  }
+
+  /**
+   * This process ends before its start finished, and no plugin is to blame for it: none's code was running in a phase
+   * (that would count as its death at the next start) and no error was put down to one (`died`). Kept as an exit soon
+   * after a start, with the local plugins on (`local`): two in a row keep those off (`settle`), so even a plugin that
+   * ends the process with no trace of itself (a `process.exit`) cannot keep Household in a loop of failed starts.
+   */
+  startDied(local: readonly string[]): void {
+    if (this.attributed) return;
+    this.change((marker) => {
+      if (Object.values(marker.plugins).some((entry) => entry.pid === this.pid)) return;
+      marker.exits = [...marker.exits, { at: this.now(), startedAt: this.boot, attributed: [], local: [...local] }].slice(-10);
+    });
   }
 
   /** A clean stop: the exits before it are no loop. */
