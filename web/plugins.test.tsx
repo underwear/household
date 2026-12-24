@@ -84,44 +84,58 @@ const fields = settingFields({
   },
 });
 const values = { greeting: "hi", tone: "calm", level: 2, verbose: false };
+/** What household.yaml has written: the level only; the others are their defaults. */
+const written = { level: 2 };
+const start = { written, draft: settingsDraft(fields, written) };
 
 test("a plugin with settings shows them on its row; one without does not", () => {
   expect(renderToStaticMarkup(<PluginRow plugin={plugin({ hasSettings: true })} onToggle={() => {}} notify={() => {}} />)).toContain("Settings");
   expect(renderToStaticMarkup(<PluginRow plugin={plugin()} onToggle={() => {}} notify={() => {}} />)).not.toContain("Settings");
 });
 
-test("the settings form is drawn from the schema: text, a choice, a whole number, a switch, each with its words", () => {
-  const html = renderToStaticMarkup(<PluginSettingsForm view={{ plugin: plugin(), fields, values }} onSaved={() => {}} notify={() => {}} />);
+test("the settings form is drawn from the schema: text, a choice, a whole number, a switch, each with its words; defaults as placeholders", () => {
+  const html = renderToStaticMarkup(<PluginSettingsForm view={{ plugin: plugin(), fields, values, written }} onSaved={() => {}} notify={() => {}} />);
   expect(html).toContain(">Greeting</label>");
-  expect(html).toContain('value="hi"');
+  expect(html).toContain('placeholder="hi" class="control" autoComplete="off" value=""'); // not written: empty, its default shown
+  expect(html).toContain('">One of calm, loud.</p>'); // a choice's default is its empty option
   expect(html).toContain("What it says first. Text, at most 10 characters; hi if left empty.");
   expect(html).toContain("<select");
+  expect(html).toContain('<option value="" selected="">Default (calm)</option>');
   expect(html).toContain('<option value="loud">loud</option>');
-  expect(html).not.toContain("Not set"); // a choice with a default has no empty one
   expect(html).toContain('inputMode="numeric"');
   expect(html).toContain("A whole number from 1 to 5.");
   expect(html).toContain('value="2"');
   expect(html).toContain('role="switch" aria-checked="false"');
   expect(html).toContain("Says more.");
   expect(html).toContain(">Save settings</button>");
-  const wrong = renderToStaticMarkup(<PluginSettingsForm view={{ plugin: plugin(), fields, values, problem: "Level must be at most 5" }} onSaved={() => {}} notify={() => {}} />);
+  const wrong = renderToStaticMarkup(<PluginSettingsForm view={{ plugin: plugin(), fields, values, written: { level: 9 }, problem: "Level must be at most 5" }} onSaved={() => {}} notify={() => {}} />);
   expect(wrong).toContain("household.yaml has a setting it does not take: Level must be at most 5. Its default is shown.");
+  expect(wrong).toContain('value="9"'); // the wrong one as written, to fix
 });
 
-test("the form's values go to the API typed; an empty field back to its default", () => {
-  expect(settingsDraft(fields, values)).toEqual({ greeting: "hi", tone: "calm", level: "2", verbose: false });
-  expect(settingsFromDraft(fields, { greeting: "", tone: "loud", level: " 4 ", verbose: true })).toEqual({ settings: { greeting: null, tone: "loud", level: 4, verbose: true } });
+test("saving sends only what household.yaml has written or the owner changed, typed: no default written that nobody chose", () => {
+  expect(start.draft).toEqual({ greeting: "", tone: "", level: "2", verbose: false });
+  // Nothing changed: the written one only.
+  expect(settingsFromDraft(fields, start.draft, start)).toEqual({ settings: { level: 2 } });
+  // A switch turned on, a choice made, a number typed: those, typed.
+  expect(settingsFromDraft(fields, { ...start.draft, tone: "loud", level: " 4 ", verbose: true }, start)).toEqual({ settings: { tone: "loud", level: 4, verbose: true } });
+  // One written and emptied goes back to its default (null); a written switch is sent as it is.
+  const all = { written: { greeting: "hey", verbose: false, level: 3 }, draft: settingsDraft(fields, { greeting: "hey", verbose: false, level: 3 }) };
+  expect(settingsFromDraft(fields, { ...all.draft, greeting: "" }, all)).toEqual({ settings: { greeting: null, level: 3, verbose: false } });
+  // A name every object has is never read as a value.
+  expect(settingsDraft(fields, Object.create({ greeting: "inherited" }) as Record<string, unknown>).greeting).toBe("");
 });
 
 test.each([
   [{ level: "9" }, "level", "Level must be at most 5"],
+  [{ level: "9".repeat(30) }, "level", "Level must be at most 5"],
   [{ level: "three" }, "level", "Level must be a whole number"],
   [{ level: "" }, "level", "Level is required"],
   [{ greeting: "x".repeat(11) }, "greeting", "Greeting must be at most 10 characters"],
 ])("a bad value is refused under its field, in the field's own words: %j", (change, field, error) => {
-  const read = settingsFromDraft(fields, { ...settingsDraft(fields, values), ...change });
+  const read = settingsFromDraft(fields, { ...start.draft, ...change }, start);
   expect(read).toEqual({ field, error });
-  const html = renderToStaticMarkup(<SettingsFields fields={fields} draft={settingsDraft(fields, values)} error={read as { field: string; error: string }} onChange={() => {}} />);
+  const html = renderToStaticMarkup(<SettingsFields fields={fields} draft={start.draft} error={read as { field: string; error: string }} onChange={() => {}} />);
   expect(html).toContain(`<p id="${/id="([^"]+)-error"/.exec(html)![1]}-error" class="error">${error}</p>`);
   // Under the field it is about: the error follows that field's label.
   const label = fields.find((each) => each.name === field)!.label;

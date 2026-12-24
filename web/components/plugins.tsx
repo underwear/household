@@ -8,24 +8,32 @@ import { Section } from "./layout";
 /** A setting's value as its form field holds it: text for text, a choice and a whole number; on or off for a switch. */
 export type SettingDraft = Record<string, string | boolean>;
 
-/** The form's fields filled from the settings' values (each one's default where none is written). */
-export function settingsDraft(fields: readonly SettingField[], values: Record<string, unknown>): SettingDraft {
+/** The value `values` has of its own for `name` (never one every object inherits, like `constructor`). */
+const own = (values: Record<string, unknown>, name: string) => (Object.hasOwn(values, name) ? values[name] : undefined);
+
+/**
+ * The form's fields filled from what household.yaml has written (`written`), never from defaults: a text, choice or
+ * number field not written is empty, its default shown as its placeholder; a switch not written shows its default.
+ */
+export function settingsDraft(fields: readonly SettingField[], written: Record<string, unknown>): SettingDraft {
   return Object.fromEntries(fields.map((field) => {
-    const value = values[field.name];
-    if (field.type === "boolean") return [field.name, value === true];
-    return [field.name, value === undefined ? "" : String(value)];
+    const value = own(written, field.name);
+    if (field.type === "boolean") return [field.name, typeof value === "boolean" ? value : field.default === true];
+    return [field.name, value === undefined || value === null ? "" : typeof value === "string" ? value : typeof value === "object" ? JSON.stringify(value) : String(value)];
   }));
 }
 
 /**
- * The form as the API takes it, checked with the schema the daemon checks with (core/plugin-settings.ts): an empty
- * field goes back to its default (null); a value that does not read as its type is left as typed, for the check to
- * refuse. Resolves to the settings, or the first thing wrong: the field it is about, in its own words.
+ * The form as the API takes it, checked with the schema the daemon checks with (core/plugin-settings.ts). Only a field
+ * household.yaml has written, or one the owner changed, is sent (switches too): saving writes no default nobody chose.
+ * An empty field goes back to its default (null); a value that does not read as its type is left as typed, for the
+ * check to refuse. Resolves to the settings, or the first thing wrong: the field it is about, in its own words.
  */
-export function settingsFromDraft(fields: readonly SettingField[], draft: SettingDraft): { settings: Record<string, string | number | boolean | null> } | { field?: string; error: string } {
+export function settingsFromDraft(fields: readonly SettingField[], draft: SettingDraft, start: { written: Record<string, unknown>; draft: SettingDraft }): { settings: Record<string, string | number | boolean | null> } | { field?: string; error: string } {
   const settings: Record<string, string | number | boolean | null> = {};
   for (const field of fields) {
-    const value = draft[field.name];
+    const value = own(draft, field.name) as string | boolean | undefined;
+    if (!Object.hasOwn(start.written, field.name) && value === own(start.draft, field.name)) continue;
     if (typeof value === "boolean") settings[field.name] = value;
     else if (value === undefined || value === "") settings[field.name] = null;
     else settings[field.name] = field.type === "string" ? value : settingFromText(field, value);
@@ -40,7 +48,7 @@ export function settingsFromDraft(fields: readonly SettingField[], draft: Settin
 function settingHint(field: SettingField): string {
   const kind = `${field.hint.charAt(0).toUpperCase()}${field.hint.slice(1)}`;
   const fallback = field.default === undefined || field.default === "" ? "" : `; ${String(field.default)} if left empty`;
-  return [field.description, `${kind}${field.type === "boolean" ? "" : fallback}.`].filter(Boolean).join(" ");
+  return [field.description, `${kind}${field.type === "boolean" || field.options ? "" : fallback}.`].filter(Boolean).join(" ");
 }
 
 /** The fields of a plugin's settings, drawn from what each declares; the one a refusal is about says so under it. */
@@ -49,7 +57,7 @@ export function SettingsFields({ fields, draft, error, onChange }: { fields: rea
   return (
     <>
       {fields.map((field) => {
-        const value = draft[field.name];
+        const value = own(draft, field.name);
         if (field.type === "boolean") {
           return (
             <div key={field.name} className="stack gap-1">
@@ -60,7 +68,7 @@ export function SettingsFields({ fields, draft, error, onChange }: { fields: rea
           );
         }
         if (field.options) {
-          return <SelectField key={field.name} label={field.label} hint={settingHint(field)} error={errorOf(field)} value={String(value ?? "")} onChange={(next) => onChange(field.name, next)} options={[...(field.required || field.default !== undefined ? [] : [{ value: "", label: "Not set" }]), ...field.options.map((option) => ({ value: option, label: option }))]} />;
+          return <SelectField key={field.name} label={field.label} hint={settingHint(field)} error={errorOf(field)} value={String(value ?? "")} onChange={(next) => onChange(field.name, next)} options={[{ value: "", label: field.default === undefined ? "Not set" : `Default (${String(field.default)})` }, ...field.options.map((option) => ({ value: option, label: option }))]} />;
         }
         return <TextField key={field.name} label={field.label} hint={settingHint(field)} error={errorOf(field)} value={String(value ?? "")} onChange={(next) => onChange(field.name, next)} {...(field.type === "integer" ? { inputMode: "numeric" as const } : {})} {...(field.default === undefined ? {} : { placeholder: String(field.default) })} />;
       })}
@@ -73,18 +81,18 @@ export function SettingsFields({ fields, draft, error, onChange }: { fields: rea
  * is refused under its field in the field's own words, before it is sent (and by the daemon, which checks again).
  * Saving writes household.yaml in place, its comments kept; the plugin is told on the reload that follows.
  */
-export function PluginSettingsForm({ view, onSaved, notify }: { view: Pick<PluginSettingsView, "plugin" | "fields" | "values" | "problem">; onSaved: (view: PluginSettingsView) => void; notify: (text: string, warning?: boolean) => void }) {
-  const [draft, setDraft] = useState<SettingDraft>(() => settingsDraft(view.fields, view.values));
+export function PluginSettingsForm({ view, onSaved, notify }: { view: Pick<PluginSettingsView, "plugin" | "fields" | "values" | "problem" | "written">; onSaved: (view: PluginSettingsView) => void; notify: (text: string, warning?: boolean) => void }) {
+  const [start] = useState(() => ({ written: view.written, draft: settingsDraft(view.fields, view.written) }));
+  const [draft, setDraft] = useState<SettingDraft>(start.draft);
   const [error, setError] = useState<{ field?: string; error: string }>();
   const [saving, setSaving] = useState(false);
   const set = (name: string, value: string | boolean) => { setDraft((before) => ({ ...before, [name]: value })); setError(undefined); };
   const save = async () => {
-    const read = settingsFromDraft(view.fields, draft);
+    const read = settingsFromDraft(view.fields, draft, start);
     if ("error" in read) { setError(read); return; }
     setSaving(true);
     try {
       const answer = await api.setPluginSettings(view.plugin.id, read.settings);
-      setDraft(settingsDraft(answer.fields, answer.values));
       notify(`${view.plugin.label}: settings saved${answer.applying ? " (still applying)" : ""}`);
       onSaved(answer);
     } catch (e) {
@@ -116,7 +124,7 @@ function PluginSettings({ plugin, notify }: { plugin: PluginView; notify: (text:
   return (
     <Fold summary="Settings" open={!!view?.problem}>
       {error && <p className="error">{error}</p>}
-      {view && <PluginSettingsForm key={JSON.stringify(view.values)} view={view} onSaved={setView} notify={notify} />}
+      {view && <PluginSettingsForm key={JSON.stringify(view.written)} view={view} onSaved={setView} notify={notify} />}
     </Fold>
   );
 }
