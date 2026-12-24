@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
 import type { StatusReport } from "../../src/app/daemon";
@@ -435,6 +435,7 @@ export async function baseline(g: Gate, extra: Parameters<Gate["start"]>[0] = {}
   await g.answer(A, "queued before the start", "Done.");
   await g.answer(A, QUEUED_THROUGH_ENDPOINT, "Done too.");
   expect(await g.plugins()).toMatchObject({ "http-channel": "active", memory: "active" });
+  // (What `live` says with both pilots on is `LIVE`: each row asserts it, or what it changed, at its end.)
   return { daemon, before: snapshot(g) };
 }
 
@@ -450,3 +451,48 @@ export const endpointProblem = async (g: Gate) => (((await g.api("GET", `/api/ho
 
 /** The words `vm`'s agent was last given with `words` in them. */
 export const given = (g: Gate, vm: string, words: string) => g.sentTo(vm).findLast((exec) => exec.includes(words));
+
+/** The owners that resolve to trust and the ports that listen (`live`). */
+export interface Live { trust: Record<string, string | undefined>; ports: { web: boolean; agent: boolean; proxy: boolean; relay: boolean; endpoint: boolean; plugins: string[] } }
+
+/** What `live` says with both pilots on: both owners trusted through their channels, every port listening, the HTTP channel's. */
+export const LIVE = {
+  trust: { "telegram 1 via the Telegram-kind chat": "owner", "http homepod via the endpoint": "owner" },
+  ports: { web: true, agent: true, proxy: true, relay: true, endpoint: true, plugins: [expect.stringMatching(/^http-channel \d+$/)] },
+};
+
+/** `LIVE` with the HTTP channel off: no endpoint to trust through, nothing of it listening. */
+export const LIVE_HTTP_OFF = { trust: { "telegram 1 via the Telegram-kind chat": "owner" }, ports: { ...LIVE.ports, endpoint: false, plugins: [] } };
+
+/** Whether something takes connections on `port` on loopback now. */
+const takes = (port: number) => new Promise<boolean>((resolve) => {
+  const socket = createConnection({ host: "127.0.0.1", port }, () => { socket.destroy(); resolve(true); });
+  socket.on("error", () => resolve(false));
+});
+
+/**
+ * What the gate compares besides `snapshot` (p3-design.md §10): the owners that resolve to trust, each configured
+ * owner through each open channel of its platform (A answering each probe, so nothing waits on it), and the ports that
+ * listen: Household's own (web UI, agent API, the gateway's proxy and relay), the plugins', the endpoint's. Its probes
+ * move A's last place: take it before `snapshot`, or after the last comparison of it.
+ */
+export async function live(g: Gate): Promise<Live> {
+  const trust: Record<string, string | undefined> = {};
+  const probe = `trust probe ${Date.now()}`;
+  trust["telegram 1 via the Telegram-kind chat"] = await g.sayInChat(OWNER, `${probe}, the owner`);
+  await g.answer(A, `${probe}, the owner`, "Seen.");
+  if (await g.listening()) {
+    const asked = g.post(`${probe}, the HomePod`);
+    await g.answer(A, `${probe}, the HomePod`, "Heard.");
+    expect(await asked).toEqual({ status: 200, text: "Heard." });
+    trust["http homepod via the endpoint"] = g.trustOf(`${probe}, the HomePod`);
+  }
+  const status = await g.status();
+  const web = Number(new URL((status.web as { url: string }).url).port);
+  const agent = Number(new URL(g.gateway.policy.agentApi!).port);
+  const plugins = (((await g.api("GET", "/api/plugins"))!.body as { plugins: { id: string; ports: number[] }[] }).plugins).filter(({ ports }) => ports.length).map(({ id, ports }) => `${id} ${ports.join(" ")}`);
+  return {
+    trust,
+    ports: { web: await takes(web), agent: await takes(agent), proxy: await takes(g.gateway.proxyPort), relay: await takes(g.gateway.relayPort), endpoint: await takes(g.port), plugins },
+  };
+}

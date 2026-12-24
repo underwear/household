@@ -10,7 +10,7 @@ import { connect } from "node:net";
 import { runCommand } from "../../src/infra/process";
 import { tempDir, waitFor } from "../helpers";
 import { FIXTURE } from "./household-fixture";
-import { A, B, CORE_A, ENDPOINT, ENDPOINT_TOKEN, GUEST, OWNER, QUEUED_THROUGH_ENDPOINT, S, VM_A, VM_B, VM_S, configSnapshot, localPlugin, exported, baseline, endpointProblem, gateFixture, given, snapshot, spiedPlugins, unchanged, unspy, type Gate, type Source, type Spied } from "./plugins-gate-fixture";
+import { A, B, CORE_A, ENDPOINT, ENDPOINT_TOKEN, GUEST, OWNER, QUEUED_THROUGH_ENDPOINT, S, VM_A, VM_B, VM_S, configSnapshot, localPlugin, exported, baseline, live, LIVE, LIVE_HTTP_OFF, endpointProblem, gateFixture, given, snapshot, spiedPlugins, unchanged, unspy, type Gate, type Source, type Spied } from "./plugins-gate-fixture";
 
 /*
  * The step-3 gate's scenarios (p3-design.md §10) for the pilots on and off in a running Household, on the gate's seed
@@ -78,6 +78,8 @@ export function gateRows(source: Source): void {
           expect(await toWorker(g, `to the worker, ${variant}`)).not.toContain("household-memory");
           // What each would be sent now, as the daemon makes it: no memory block.
           expect([g.hasMemoryBlock(A), g.hasMemoryBlock(B), g.hasMemoryBlock(S)]).toEqual([false, false, false]);
+          // The owner trusted through the chat; no endpoint to trust through; Household's own ports listening, no plugin's.
+          expect(await live(g)).toEqual(LIVE_HTTP_OFF);
         } finally {
           await running.stop();
         }
@@ -150,6 +152,7 @@ export function gateRows(source: Source): void {
         expect([g.hasMemoryBlock(A), g.hasMemoryBlock(B), g.hasMemoryBlock(S)]).toEqual([true, true, true]);
         before.lastPlaces = snapshot(g).lastPlaces; // B answered in the web chat
         unchanged(g, before);
+        expect(await live(g)).toEqual(LIVE_HTTP_OFF);
       } finally {
         await daemon.stop();
       }
@@ -190,6 +193,7 @@ export function gateRows(source: Source): void {
         expect(given(g, VM_A, "what do you remember?")).not.toContain("household-memory");
         expect([g.hasMemoryBlock(A), g.hasMemoryBlock(B), g.hasMemoryBlock(S)]).toEqual([false, false, false]);
         unchanged(g, before);
+        expect(await live(g)).toEqual(LIVE);
       } finally {
         await daemon.stop();
       }
@@ -219,6 +223,7 @@ export function gateRows(source: Source): void {
         before.config = configSnapshot(g);
         before.lastPlaces = snapshot(g).lastPlaces; // A answered in the web chat
         unchanged(g, before);
+        expect(await live(g)).toEqual(LIVE);
       } finally {
         await daemon.stop();
       }
@@ -269,6 +274,7 @@ export function gateRows(source: Source): void {
         await expect(tool.call({ house: FIXTURE.house, bot: A, agent: A, role: "bot", signal: new AbortController().signal }, { key: "core" })).rejects.toThrow();
         const route = oldMemory.contributions.routes!.find((each) => each.method === "GET" && each.path.endsWith("/:key"))!;
         await expect(Promise.resolve().then(() => route.handle(new Request("http://admin/"), { house: FIXTURE.house, pet: A, key: "core" }))).rejects.toThrow();
+        expect(await live(g)).toEqual(LIVE);
       } finally {
         await running.stop();
       }
