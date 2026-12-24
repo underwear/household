@@ -120,8 +120,16 @@ export type PluginSetting = z.infer<typeof settingSchema>;
 const SETTING_NAME = /^[a-z][a-zA-Z0-9]{0,39}$/;
 /** Names every object already has (`constructor`, `toString`, `valueOf`, …): a setting of such a name would read the inherited one. */
 const OBJECT_MEMBERS: readonly string[] = Object.getOwnPropertyNames(Object.prototype);
-/** Words that say a setting holds a secret: settings are plain text in household.yaml and shown, so none may. */
-const SECRET_WORDS = /password|secret|token|api.?key/i;
+/**
+ * Whether a setting's name or title says it holds a secret (settings are plain text in household.yaml and shown, so
+ * none may): read lower-case with spaces, dashes and underscores gone, so `api_key`, "API key" and `apiKey` read the
+ * same. A count of tokens (`maxTokens`, "tokens per reply", `tokenLimit`) is no secret; a bare `token` is.
+ */
+const SECRET_WORDS = /password|passwd|passphrase|secret|apikey|accesstoken|authtoken|bearer|privatekey/;
+const soundsSecret = (words: string): boolean => {
+  const plain = words.toLowerCase().replace(/[\s_-]+/g, "");
+  return plain === "token" || SECRET_WORDS.test(plain);
+};
 const settingsSchema = z.strictObject({
   type: z.literal("object"),
   properties: z.record(z.string().regex(SETTING_NAME, "a setting's name is letters and digits, starting with a lower-case letter"), settingSchema).refine((properties) => Object.keys(properties).length <= 50, "at most 50 settings"),
@@ -266,7 +274,7 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   const { household: own, engines, version, name } = parsed.data;
   const id = own.id;
   for (const [setting, { title }] of Object.entries(own.settings?.properties ?? {})) {
-    if (SECRET_WORDS.test(setting) || (title !== undefined && SECRET_WORDS.test(title))) {
+    if (soundsSecret(setting) || (title !== undefined && soundsSecret(title))) {
       throw new ManifestError(`household.settings.properties.${setting}: its name or title says it holds a secret (a password, token or key); plugin settings are plain text in household.yaml and shown in the admin, so they can't hold one`);
     }
   }

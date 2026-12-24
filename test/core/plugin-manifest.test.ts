@@ -68,10 +68,20 @@ describe("a plugin's manifest", () => {
     ["a setting named like a password", manifest({ settings: { type: "object", properties: { adminPassword: { type: "string" } } } }), "says it holds a secret"],
     ["a setting titled like a token", manifest({ settings: { type: "object", properties: { access: { type: "string", title: "Access token" } } } }), "household.settings.properties.access: its name or title says it holds a secret"],
     ["a setting titled like a secret", manifest({ settings: { type: "object", properties: { shared: { type: "string", title: "Shared Secret" } } } }), "says it holds a secret"],
+    ...[
+      ["passwd"], ["passphrase"], ["apikey"], ["openaiApiKey"], ["token"], ["accessToken"], ["authToken"], ["bearer"], ["privateKey"],
+      ["level", "API-Key"], ["level", "api_key"], ["level", "Access token"], ["level", "Auth Token"], ["level", "Bearer"], ["level", "Token"], ["level", "Private key"], ["level", "Passphrase"],
+    ].map(([name, title]) => [`a setting ${title === undefined ? `named ${name}` : `titled ${title}`}`, manifest({ settings: { type: "object", properties: { [name!]: { type: "string", ...(title === undefined ? {} : { title }) } } } }), "says it holds a secret (a password, token or key); plugin settings are plain text in household.yaml and shown in the admin, so they can't hold one"] as const),
     ["a default its setting does not take", manifest({ settings: { type: "object", properties: { level: { type: "integer", maximum: 3, default: 9 } } } }), "its default is not one of its values"],
     ["a nested setting", manifest({ settings: { type: "object", properties: { deep: { type: "object" } } } }), "household.settings.properties.deep.type"],
   ])("refused: %s", (_what, raw, words) => {
     expect(refusal(raw)).toContain(words);
+  });
+
+  test("a count of tokens is no secret: such settings pass", () => {
+    const named = (properties: Record<string, unknown>) => validateManifest(manifest({ settings: { type: "object", properties } }), context).settings?.properties;
+    expect(Object.keys(named({ maxTokens: { type: "integer" }, tokens: { type: "integer" }, tokenLimit: { type: "integer" }, keyboard: { type: "string" }, monkey: { type: "string" } })!)).toEqual(["maxTokens", "tokens", "tokenLimit", "keyboard", "monkey"]);
+    expect(named({ budget: { type: "integer", title: "Tokens per reply" }, cap: { type: "integer", title: "Token limit" } })).toBeDefined();
   });
 
   test("its own tables, legacy names granted to its id, and an exact-minor messenger pass", () => {

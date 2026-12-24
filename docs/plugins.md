@@ -75,7 +75,8 @@ it, the plugin starts. One already on keeps the settings it had. A setting a new
 is dropped the next time you change its settings, or with `--reset`.
 
 Settings aren't for secrets: they are plain text in household.yaml and shown in the admin, so never put a key or a
-password in one. Household refuses a plugin whose settings are named or titled as a password, token, secret or key.
+password in one. Household refuses a plugin whose settings are named or titled as a password, a secret, an API key, an access token or a
+private key (a count of tokens is fine).
 
 ## A plugin's workspace switch
 
