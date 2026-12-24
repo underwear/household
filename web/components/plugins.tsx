@@ -1,8 +1,145 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, type PluginView } from "../api";
+import { api, ApiError, type PluginSettingsView, type PluginView } from "../api";
+import { checkSettings, issueWords, settingFromText, type SettingField } from "../../src/core/plugin-settings";
 import { useDialog } from "./dialog";
-import { Switch } from "./fields";
+import { Fold, SelectField, Switch, TextField } from "./fields";
 import { Section } from "./layout";
+
+/** A setting's value as its form field holds it: text for text, a choice and a whole number; on or off for a switch. */
+export type SettingDraft = Record<string, string | boolean>;
+
+/** The value `values` has of its own for `name` (never one every object inherits, like `constructor`). */
+const own = (values: Record<string, unknown>, name: string) => (Object.hasOwn(values, name) ? values[name] : undefined);
+
+/**
+ * The form's fields filled from what household.yaml has written (`written`), never from defaults: a text, choice or
+ * number field not written is empty, its default shown as its placeholder; a switch not written shows its default.
+ */
+export function settingsDraft(fields: readonly SettingField[], written: Record<string, unknown>): SettingDraft {
+  return Object.fromEntries(fields.map((field) => {
+    const value = own(written, field.name);
+    if (field.type === "boolean") return [field.name, typeof value === "boolean" ? value : field.default === true];
+    return [field.name, value === undefined || value === null ? "" : typeof value === "string" ? value : typeof value === "object" ? JSON.stringify(value) : String(value)];
+  }));
+}
+
+/**
+ * The form as the API takes it, a change merged into what household.yaml has (so a change made meanwhile, by `house
+ * plugin set` say, stays): only a field the owner changed is sent, switches too, so saving writes no default nobody
+ * chose. A field emptied goes back to its default (null); a value that does not read as its type is left as typed, for
+ * the check to refuse. Checked with the schema the daemon checks with (core/plugin-settings.ts), on the settings as
+ * they will be. Resolves to the change, or the first thing wrong: the field it is about, in its own words.
+ */
+export function settingsFromDraft(fields: readonly SettingField[], draft: SettingDraft, start: { written: Record<string, unknown>; draft: SettingDraft }): { settings: Record<string, string | number | boolean | null> } | { field?: string; error: string } {
+  const settings: Record<string, string | number | boolean | null> = {};
+  for (const field of fields) {
+    const value = own(draft, field.name) as string | boolean | undefined;
+    if (value === own(start.draft, field.name)) continue;
+    if (typeof value === "boolean") settings[field.name] = value;
+    else if (value === undefined || value === "") settings[field.name] = null;
+    else settings[field.name] = field.type === "string" ? value : settingFromText(field, value);
+  }
+  // As they will be: what is written (the settings it has), the change over it.
+  const after = new Map(fields.filter((field) => Object.hasOwn(start.written, field.name)).map((field) => [field.name, start.written[field.name]]));
+  for (const [name, value] of Object.entries(settings)) {
+    if (value === null) after.delete(name);
+    else after.set(name, value);
+  }
+  const checked = checkSettings(fields, Object.fromEntries(after));
+  if ("issue" in checked) return { ...(checked.issue.field === undefined ? {} : { field: checked.issue.field }), error: issueWords(fields, checked.issue) };
+  return { settings };
+}
+
+/** What saving came to, in the owner's words: the names dropped (ones this version of the plugin doesn't have) said. */
+export function savedWords(label: string, answer: Pick<PluginSettingsView, "dropped" | "applying">): string {
+  const dropped = answer.dropped?.length ? `; dropped ${answer.dropped.join(", ")}: this version of the plugin doesn't have ${answer.dropped.length === 1 ? "it" : "them"}` : "";
+  return `${label}: settings saved${dropped}${answer.applying ? " (still applying)" : ""}`;
+}
+
+/** What a setting takes, as its field's hint: its description, then its kind of value and its default. */
+function settingHint(field: SettingField): string {
+  const kind = `${field.hint.charAt(0).toUpperCase()}${field.hint.slice(1)}`;
+  const fallback = field.default === undefined || field.default === "" ? "" : `; ${String(field.default)} if left empty`;
+  return [field.description, `${kind}${field.type === "boolean" || field.options ? "" : fallback}.`].filter(Boolean).join(" ");
+}
+
+/** The fields of a plugin's settings, drawn from what each declares; the one a refusal is about says so under it. */
+export function SettingsFields({ fields, draft, error, onChange }: { fields: readonly SettingField[]; draft: SettingDraft; error?: { field?: string; error: string }; onChange: (name: string, value: string | boolean) => void }) {
+  const errorOf = (field: SettingField) => (error?.field === field.name ? error.error : undefined);
+  return (
+    <>
+      {fields.map((field) => {
+        const value = own(draft, field.name);
+        if (field.type === "boolean") {
+          return (
+            <div key={field.name} className="stack gap-1">
+              <Switch label={field.label} on={value === true} onChange={(on) => onChange(field.name, on)} />
+              {field.description && <p className="hint">{field.description}</p>}
+              {errorOf(field) && <p className="error">{errorOf(field)}</p>}
+            </div>
+          );
+        }
+        if (field.options) {
+          return <SelectField key={field.name} label={field.label} hint={settingHint(field)} error={errorOf(field)} value={String(value ?? "")} onChange={(next) => onChange(field.name, next)} options={[{ value: "", label: field.default === undefined ? "Not set" : `Default (${String(field.default)})` }, ...field.options.map((option) => ({ value: option, label: option }))]} />;
+        }
+        return <TextField key={field.name} label={field.label} hint={settingHint(field)} error={errorOf(field)} value={String(value ?? "")} onChange={(next) => onChange(field.name, next)} {...(field.type === "integer" ? { inputMode: "numeric" as const } : {})} {...(field.default === undefined ? {} : { placeholder: String(field.default) })} />;
+      })}
+    </>
+  );
+}
+
+/**
+ * One plugin's settings as a form drawn from what it declares: text, a choice, a whole number, a switch. A bad value
+ * is refused under its field in the field's own words, before it is sent (and by the daemon, which checks again).
+ * Saving writes household.yaml in place, its comments kept; the plugin is told on the reload that follows.
+ */
+export function PluginSettingsForm({ view, onSaved, notify }: { view: Pick<PluginSettingsView, "plugin" | "fields" | "values" | "problem" | "written">; onSaved: (view: PluginSettingsView) => void; notify: (text: string, warning?: boolean) => void }) {
+  const [start] = useState(() => ({ written: view.written, draft: settingsDraft(view.fields, view.written) }));
+  const [draft, setDraft] = useState<SettingDraft>(start.draft);
+  const [error, setError] = useState<{ field?: string; error: string }>();
+  const [saving, setSaving] = useState(false);
+  const set = (name: string, value: string | boolean) => { setDraft((before) => ({ ...before, [name]: value })); setError(undefined); };
+  const save = async () => {
+    const read = settingsFromDraft(view.fields, draft, start);
+    if ("error" in read) { setError(read); return; }
+    setSaving(true);
+    try {
+      const answer = await api.setPluginSettings(view.plugin.id, read.settings);
+      notify(savedWords(view.plugin.label, answer));
+      onSaved(answer);
+    } catch (e) {
+      const field = e instanceof ApiError ? (e.data as { field?: unknown } | undefined)?.field : undefined;
+      setError({ ...(typeof field === "string" ? { field } : {}), error: (e as Error).message });
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <form className="stack gap-2" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+      {view.problem && <p className="error">household.yaml has a setting it does not take: {view.problem}. Fix it below; a setting this version of the plugin doesn't have is dropped when you save.</p>}
+      <SettingsFields fields={view.fields} draft={draft} error={error} onChange={set} />
+      {error && error.field === undefined && <p className="error" role="alert">{error.error}</p>}
+      <div><button type="submit" className="btn small" disabled={saving}>{saving ? "Saving…" : "Save settings"}</button></div>
+    </form>
+  );
+}
+
+/** A plugin's settings behind a fold on its row: loaded when the row is shown. */
+function PluginSettings({ plugin, notify }: { plugin: PluginView; notify: (text: string, warning?: boolean) => void }) {
+  const [view, setView] = useState<PluginSettingsView>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let live = true;
+    api.pluginSettings(plugin.id).then((answer) => { if (live) { setView(answer); setError(""); } }, (e: unknown) => { if (live) setError((e as Error).message); });
+    return () => { live = false; };
+  }, [plugin.id]);
+  return (
+    <Fold summary="Settings" open={!!view?.problem}>
+      {error && <p className="error">{error}</p>}
+      {view && <PluginSettingsForm key={JSON.stringify(view.written)} view={view} onSaved={setView} notify={notify} />}
+    </Fold>
+  );
+}
 
 /** A plugin's state in the owner's words. */
 function stateWords(plugin: PluginView): string {
@@ -22,7 +159,7 @@ function pendingWords(row: NonNullable<PluginView["pending"]>[number]): string {
  * One plugin: what it is, where from, its state in words, what it may do; its switch. Deleted bots' data it still keeps
  * is listed, with the way out when its archive keeps failing.
  */
-export function PluginRow({ plugin, onToggle, onFinish }: { plugin: PluginView; onToggle: (on: boolean) => void; onFinish?: () => void }) {
+export function PluginRow({ plugin, onToggle, onFinish, notify }: { plugin: PluginView; onToggle: (on: boolean) => void; onFinish?: () => void; notify?: (text: string, warning?: boolean) => void }) {
   const pending = plugin.pending ?? [];
   const undecided = pending.some((row) => !row.withoutArchive);
   return (
@@ -42,6 +179,7 @@ export function PluginRow({ plugin, onToggle, onFinish }: { plugin: PluginView; 
       {plugin.grants.length > 0 && <p className="muted">It may: {plugin.grants.map((grant) => grant.words).join("; ")}.</p>}
       {plugin.ports.length > 0 && <p className="muted">Listens on port{plugin.ports.length === 1 ? "" : "s"} {plugin.ports.join(", ")}.</p>}
       {plugin.unstable && <p className="muted">Its contract is not frozen yet: it works with this minor version of Household only.</p>}
+      {plugin.hasSettings && notify && <PluginSettings plugin={plugin} notify={notify} />}
       {pending.length > 0 && (
         <div className="stack gap-1">
           <p>It still keeps data of {pending.length === 1 ? "a deleted bot" : `${pending.length} deleted bots`}, {plugin.state === "active" || plugin.state === "degraded" ? "archived and cleared at each reload until it works" : "archived and cleared when it is next on"}:</p>
@@ -123,7 +261,7 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
       {error && <p className="error" role="alert">{error}</p>}
       {plugins?.length === 0 && <p className="muted">No plugins yet.</p>}
       <ul className="stack gap-3 plugin-list">
-        {plugins?.map((plugin) => <PluginRow key={plugin.id} plugin={plugin} onToggle={(on) => toggle(plugin, on)} onFinish={() => finish(plugin)} />)}
+        {plugins?.map((plugin) => <PluginRow key={plugin.id} plugin={plugin} onToggle={(on) => toggle(plugin, on)} onFinish={() => finish(plugin)} notify={notify} />)}
       </ul>
       {unknownLocal && <p className="error">Local plugins are unknown now: {unknownLocal}</p>}
       <p className="muted">To add a local plugin, run <code>house plugin add &lt;folder&gt;</code> on this computer: its folder is copied once and shown before you confirm.</p>

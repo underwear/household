@@ -12,7 +12,8 @@ import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
 import { GRANT_WORDS, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
-import { ManifestError, ownTablePrefix, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
+import { ManifestError, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
+import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
 import type { PendingRow, PluginRecord, PluginRecords } from "../infra/plugin-store";
@@ -80,6 +81,9 @@ export class PluginFailure extends HouseholdError {
   }
 }
 
+/** Settings as household.yaml has them, compared across reloads. */
+const settingsKey = (raw: unknown) => JSON.stringify(raw ?? null);
+
 /** Why a plugin failed, for its state: a failure's own words (without its label), or the error's message. */
 const reasonOf = (error: unknown) => (error instanceof PluginFailure ? error.reason : error instanceof Error ? error.message : String(error));
 
@@ -108,6 +112,8 @@ export interface PluginView {
   breaker?: true;
   /** What it provides, by name (kinds, platforms, its switch, its context tag): reserved for it while it is installed. */
   provides: string[];
+  /** It declares settings (`GET /api/plugins/:id/settings` gives them): the admin shows its form. */
+  hasSettings?: true;
   /** Deleted bots' data it still keeps, waiting to be archived and cleared (`plugin_pending`), oldest first. */
   pending?: PendingView[];
   /** Finishing that data failed (as it was turned on, or at the last reload while on): finishing it without the archive is the way out. */
@@ -163,6 +169,11 @@ interface Entry {
   state: PluginState;
   reason?: string;
   breaker?: true;
+  /**
+   * Failed because household.yaml's settings for it were wrong: those settings, as JSON. A reload whose settings differ
+   * tries it again (the owner fixed them), as turning it on would.
+   */
+  settingsFailed?: string;
   /** Failed for claiming names another installed plugin (or core) has: it reserves none of its own (H1). */
   clashed?: true;
   /** Wanted on by the config as last reconciled. */
@@ -480,6 +491,13 @@ export class PluginHost {
     entry.reason = reason;
     entry.described = undefined;
     entry.activation = undefined;
+    delete entry.settingsFailed;
+  }
+
+  /** Failed for its settings in household.yaml (`raw`): tried again once they change. */
+  private failSettings(entry: Entry, raw: unknown, error: unknown): void {
+    this.fail(entry, `its settings in household.yaml: ${(error as Error).message}`);
+    entry.settingsFailed = settingsKey(raw);
   }
 
   /** The plugin failed in a phase of its start (or while turned on): failed, and no death of Household for the marker. */
@@ -662,7 +680,7 @@ export class PluginHost {
       const stopped = this.deps.marker.stopped(entry.id);
       if (stopped) { this.fail(entry, stopped.reason); entry.breaker = true; continue; }
       try { entry.settings = pluginSettings(entry.manifest!, wanted.settings); }
-      catch (error) { this.fail(entry, `its settings in household.yaml: ${(error as Error).message}`); continue; }
+      catch (error) { this.failSettings(entry, wanted.settings, error); continue; }
       await this.loadAndDescribe(entry);
     }
     // Their data's owners (§3.2 step 9): each plugin described, in id order, its database copied aside first.
@@ -1626,8 +1644,11 @@ export class PluginHost {
         done.push(`plugin ${entry.label} turned off`);
         continue;
       }
-      if (!running && wanted.on && (!was || entry.state !== "failed")) {
+      // One that failed for its settings is tried again once they changed (the owner fixed them).
+      const settingsFixed = entry.state === "failed" && entry.settingsFailed !== undefined && entry.settingsFailed !== settingsKey(wanted.settings);
+      if (!running && wanted.on && (!was || entry.state !== "failed" || settingsFixed)) {
         if (entry.state === "failed" && entry.breaker) continue;
+        if (settingsFixed) this.deps.log.info(`plugin ${entry.label}: its settings in household.yaml changed: trying it again`);
         const ok = await this.enable(entry, wanted.settings);
         if (ok) done.push(`plugin ${entry.label} turned on`);
         continue;
@@ -1693,8 +1714,14 @@ export class PluginHost {
     entry.settings = next;
     const activation = entry.activation;
     if (!activation?.gen.alive) return;
+    // Each listener under its generation; one that throws (or whose promise fails) makes only this plugin not work
+    // fully, and the others are still told. A listener's promise is not waited for: the reload goes on.
     for (const listener of activation.listeners) {
-      try { this.call(entry.id, activation.gen, "its settings' listener", () => listener({ ...next })); } catch (error) { this.degrade(entry, reasonOf(error)); }
+      try {
+        const result: unknown = this.call(entry.id, activation.gen, "its settings' listener", () => listener({ ...next }));
+        // Settled after this activation ended (turned off, maybe on again): the next one is not blamed for it.
+        if (result && typeof (result as { then?: unknown }).then === "function") (result as Promise<unknown>).then(undefined, (error: unknown) => { if (activation.gen.alive) this.degrade(entry, reasonOf(error)); });
+      } catch (error) { this.degrade(entry, reasonOf(error)); }
     }
   }
 
@@ -1713,7 +1740,7 @@ export class PluginHost {
     const stopped = this.deps.marker.stopped(entry.id);
     if (stopped) { this.fail(entry, stopped.reason); entry.breaker = true; return false; }
     try { entry.settings = pluginSettings(entry.manifest!, rawSettings); }
-    catch (error) { this.fail(entry, `its settings in household.yaml: ${(error as Error).message}`); return false; }
+    catch (error) { this.failSettings(entry, rawSettings, error); return false; }
     if (!(await this.loadAndDescribe(entry))) return false;
     if (!this.migrateData(entry)) return false;
     await this.activate(entry);
@@ -1804,6 +1831,7 @@ export class PluginHost {
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
         ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
+        ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(entry.drainFailed || entry.drainFailing ? { pendingFailing: true as const } : {}),
         ...(((entry.drainFailed || entry.drainFailing) && entry.drainNoHook) || (!entry.activation?.gen.alive && this.unclearableRows(entry.id)) ? { pendingUnclearable: true as const } : {}),

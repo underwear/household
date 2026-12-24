@@ -50,8 +50,9 @@ export type { ChatWatchStartView, ChatWatchView };
 import type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView } from "../src/core/chat-view";
 import type { ApprovalView } from "../src/core/approval-records";
 import type { ApprovalsView, DecisionView } from "../src/app/approval-routes";
-import type { PluginFinishView, PluginPendingView, PluginsView, PluginToggleView } from "../src/app/plugin-routes";
+import type { PluginFinishView, PluginPendingView, PluginSettingsView, PluginsView, PluginToggleView } from "../src/app/plugin-routes";
 export type { PluginView } from "../src/app/plugin-host";
+export type { PluginSettingsView } from "../src/app/plugin-routes";
 export type { ApprovalView, ApprovalsView, DecisionView };
 export type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView };
 export type { FeatureView, HarnessModelsView, HarnessView, AllowView, ChannelKindView, ChannelView, ClaudeSigninProgressView, ClaudeSigninView, WorkspaceView, KeysView, KeyView, MeView, OwnerView, BotView, PlatformView, SecretView, SigninView, WriteView };
@@ -201,6 +202,9 @@ const parkedPath = (id: string) => `/api/parked/${id.split("/").map(encodeURICom
 export const api = {
   plugins: () => call<PluginsView>("GET", "/api/plugins"),
   togglePlugin: (id: string, on: boolean) => call<PluginToggleView>("POST", `/api/plugins/${encodeURIComponent(id)}/${on ? "enable" : "disable"}`, {}),
+  pluginSettings: (id: string) => call<PluginSettingsView>("GET", `/api/plugins/${encodeURIComponent(id)}/settings`),
+  /** The settings its form changed, merged into the ones written (a change made meanwhile stays): null goes back to a setting's default. */
+  setPluginSettings: (id: string, settings: Record<string, string | number | boolean | null>) => call<PluginSettingsView>("PUT", `/api/plugins/${encodeURIComponent(id)}/settings`, { settings, merge: true }),
   pluginPending: (id: string) => call<PluginPendingView>("GET", `/api/plugins/${encodeURIComponent(id)}/pending`),
   /** The owner's confirmed choice: the deleted bots' data they were shown (`rows`) is deleted without its archive. */
   finishPluginPending: (id: string, rows: number[]) => call<PluginFinishView>("POST", `/api/plugins/${encodeURIComponent(id)}/pending/finish`, { withoutArchive: true, rows }),

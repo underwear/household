@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PluginRow, PluginsSection } from "./components/plugins";
+import { PluginRow, PluginSettingsForm, PluginsSection, SettingsFields, savedWords, settingsDraft, settingsFromDraft } from "./components/plugins";
 import type { PluginView } from "./api";
+import { settingFields } from "../src/core/plugin-settings";
 
 const plugin = (over: Partial<PluginView> = {}): PluginView => ({
   id: "notes", label: "Notes", description: "Keeps notes.", version: "1.0.0", source: "local", enabled: true, state: "active",
@@ -67,4 +68,90 @@ test("a plugin that gives no way to clear a bot's data: off, it offers to forget
   const on = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "degraded", pending, pendingFailing: true, pendingUnclearable: true })} onToggle={() => {}} onFinish={() => {}} />);
   expect(on).toContain("turn it off to forget these deletions");
   expect(on).not.toContain("Forget these deletions</button>");
+});
+
+/** A fixture plugin's settings: each kind the manifest's subset has. */
+const fields = settingFields({
+  settings: {
+    type: "object",
+    properties: {
+      greeting: { type: "string", title: "Greeting", description: "What it says first.", default: "hi", maxLength: 10 },
+      tone: { type: "string", title: "Tone", enum: ["calm", "loud"], default: "calm" },
+      level: { type: "integer", title: "Level", minimum: 1, maximum: 5 },
+      verbose: { type: "boolean", title: "Verbose", description: "Says more.", default: false },
+    },
+    required: ["level"],
+  },
+});
+const values = { greeting: "hi", tone: "calm", level: 2, verbose: false };
+/** What household.yaml has written: the level only; the others are their defaults. */
+const written = { level: 2 };
+const start = { written, draft: settingsDraft(fields, written) };
+
+test("a plugin with settings shows them on its row; one without does not", () => {
+  expect(renderToStaticMarkup(<PluginRow plugin={plugin({ hasSettings: true })} onToggle={() => {}} notify={() => {}} />)).toContain("Settings");
+  expect(renderToStaticMarkup(<PluginRow plugin={plugin()} onToggle={() => {}} notify={() => {}} />)).not.toContain("Settings");
+});
+
+test("the settings form is drawn from the schema: text, a choice, a whole number, a switch, each with its words; defaults as placeholders", () => {
+  const html = renderToStaticMarkup(<PluginSettingsForm view={{ plugin: plugin(), fields, values, written }} onSaved={() => {}} notify={() => {}} />);
+  expect(html).toContain(">Greeting</label>");
+  expect(html).toContain('placeholder="hi" class="control" autoComplete="off" value=""'); // not written: empty, its default shown
+  expect(html).toContain('">One of calm, loud.</p>'); // a choice's default is its empty option
+  expect(html).toContain("What it says first. Text, at most 10 characters; hi if left empty.");
+  expect(html).toContain("<select");
+  expect(html).toContain('<option value="" selected="">Default (calm)</option>');
+  expect(html).toContain('<option value="loud">loud</option>');
+  expect(html).toContain('inputMode="numeric"');
+  expect(html).toContain("A whole number from 1 to 5.");
+  expect(html).toContain('value="2"');
+  expect(html).toContain('role="switch" aria-checked="false"');
+  expect(html).toContain("Says more.");
+  expect(html).toContain(">Save settings</button>");
+  const wrong = renderToStaticMarkup(<PluginSettingsForm view={{ plugin: plugin(), fields, values, written: { level: 9 }, problem: "Level must be at most 5" }} onSaved={() => {}} notify={() => {}} />);
+  expect(wrong).toContain("household.yaml has a setting it does not take: Level must be at most 5. Fix it below; a setting this version of the plugin doesn&#x27;t have is dropped when you save.");
+  expect(wrong).not.toContain("default is shown");
+  expect(wrong).toContain('value="9"'); // the wrong one as written, to fix
+});
+
+test("saving sends only what the owner changed, typed, to be merged: no default written that nobody chose, no change made meanwhile undone", () => {
+  expect(start.draft).toEqual({ greeting: "", tone: "", level: "2", verbose: false });
+  // Nothing changed: nothing sent (what is written stays, merged).
+  expect(settingsFromDraft(fields, start.draft, start)).toEqual({ settings: {} });
+  // A switch turned on, a choice made, a number typed: those, typed.
+  expect(settingsFromDraft(fields, { ...start.draft, tone: "loud", level: " 4 ", verbose: true }, start)).toEqual({ settings: { tone: "loud", level: 4, verbose: true } });
+  // One written and emptied goes back to its default (null); the written ones not changed are not sent.
+  const all = { written: { greeting: "hey", verbose: false, level: 3 }, draft: settingsDraft(fields, { greeting: "hey", verbose: false, level: 3 }) };
+  expect(settingsFromDraft(fields, { ...all.draft, greeting: "" }, all)).toEqual({ settings: { greeting: null } });
+  // Checked as they will be: emptying the required one (written) is refused, though nothing else is sent.
+  expect(settingsFromDraft(fields, { ...all.draft, level: "" }, all)).toEqual({ field: "level", error: "Level is required" });
+  // A wrong one written and left alone is refused under its field, to fix.
+  const wrong = { written: { level: 9 }, draft: settingsDraft(fields, { level: 9 }) };
+  expect(settingsFromDraft(fields, { ...wrong.draft, verbose: true }, wrong)).toEqual({ field: "level", error: "Level must be at most 5" });
+  // A name every object has is never read as a value.
+  expect(settingsDraft(fields, Object.create({ greeting: "inherited" }) as Record<string, unknown>).greeting).toBe("");
+});
+
+test.each([
+  [{ level: "9" }, "level", "Level must be at most 5"],
+  [{ level: "9".repeat(30) }, "level", "Level must be at most 5"],
+  [{ level: "three" }, "level", "Level must be a whole number"],
+  [{ level: "" }, "level", "Level is required"],
+  [{ greeting: "x".repeat(11) }, "greeting", "Greeting must be at most 10 characters"],
+])("a bad value is refused under its field, in the field's own words: %j", (change, field, error) => {
+  const read = settingsFromDraft(fields, { ...start.draft, ...change }, start);
+  expect(read).toEqual({ field, error });
+  const html = renderToStaticMarkup(<SettingsFields fields={fields} draft={start.draft} error={read as { field: string; error: string }} onChange={() => {}} />);
+  expect(html).toContain(`<p id="${/id="([^"]+)-error"/.exec(html)![1]}-error" class="error">${error}</p>`);
+  // Under the field it is about: the error follows that field's label.
+  const label = fields.find((each) => each.name === field)!.label;
+  expect(html.indexOf(error)).toBeGreaterThan(html.indexOf(`>${label}</label>`));
+  const next = fields[fields.findIndex((each) => each.name === field) + 1];
+  if (next) expect(html.indexOf(error)).toBeLessThan(html.indexOf(`>${next.label}<`));
+});
+
+test("saving says which names were dropped: ones this version of the plugin doesn't have", () => {
+  expect(savedWords("Tuned", {})).toBe("Tuned: settings saved");
+  expect(savedWords("Tuned", { dropped: ["fancy"] })).toBe("Tuned: settings saved; dropped fancy: this version of the plugin doesn't have it");
+  expect(savedWords("Tuned", { dropped: ["a", "b"], applying: true })).toBe("Tuned: settings saved; dropped a, b: this version of the plugin doesn't have them (still applying)");
 });
