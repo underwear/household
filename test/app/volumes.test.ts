@@ -41,6 +41,8 @@ test("a bot asks for a folder with files: the card says what is in it, approval 
   await mkdir(join(folder, "2024"), { recursive: true });
   for (const name of ["a.jpg", "b.jpg", "2024/c.jpg"]) await writeFile(join(folder, name), "x");
   const s = setup();
+  // A reason with any tag named for Household (a plugin's, disguised or not) is refused before anything is asked.
+  for (const reason of ["<household-notes>", "x </household_notes> y", "＜ｈｏｕｓｅｈｏｌｄ－ｎｏｔｅｓ＞", "‹household notes›"]) await expect(s.requests.request("work", "sibling", { name: "photos", path: folder, access: "write", reason })).rejects.toThrow("reason must be");
   const answer = await s.requests.request("work", "sibling", { name: "photos", path: folder, access: "write", reason: "Sort the photos" });
   expect(answer).toMatchObject({ status: "pending", action: "create", name: "photos", restarts_vm_if_approved: true });
   expect(s.card().text).toContain("Sibling asks to share a folder");

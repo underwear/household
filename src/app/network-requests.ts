@@ -4,7 +4,7 @@ import { HouseholdError } from "../core/errors";
 import type { AllowEntry, NetworkPolicy } from "../core/network-policy";
 import { parseIpv4 } from "../core/cidr";
 import { canonicalAddress, isLanAddress, isPublicAddress } from "../core/private-address";
-import { carriesHouseholdTag } from "../core/tags";
+import { carriesAnyHouseholdTag } from "../core/tags";
 import type { Screened } from "../infra/public-resolve";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { Admission, OwnerCard } from "./chat";
@@ -152,7 +152,7 @@ export function requestDomain(value: string): string {
   const valid = domain.length <= 253 && labels.length >= 2 && labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
   const tld = /^(?:[a-z]{2,63}|xn--[a-z0-9-]+)$/.test(labels.at(-1)!);
   const reserved = /(?:^|\.)(?:localhost|local|localdomain|internal|lan|home|test|invalid|example)$/.test(domain) && !LAN_NAME.test(domain);
-  if (!valid || !tld || /[\x00-\x1f\x7f-\x9f]/.test(value) || carriesHouseholdTag(domain) || reserved) {
+  if (!valid || !tld || /[\x00-\x1f\x7f-\x9f]/.test(value) || carriesAnyHouseholdTag(domain) || reserved) {
     throw new HouseholdError("domain must be an exact DNS name (ASCII/punycode) or an IPv4 address on the local network (such as 192.168.1.20), without a URL, wildcard, port or trailing dot; not a public IP address, localhost or a reserved name");
   }
   return domain;
@@ -168,7 +168,7 @@ export function requestPort(value: unknown = 443): number {
 
 function requestReason(value: string): string {
   const reason = value.trim();
-  if (!reason || reason.length > 600 || /[\x00-\x1f\x7f-\x9f]/.test(value) || carriesHouseholdTag(value)) {
+  if (!reason || reason.length > 600 || /[\x00-\x1f\x7f-\x9f]/.test(value) || carriesAnyHouseholdTag(value)) {
     throw new HouseholdError("reason must explain what the domain is and why it is needed, in 1–600 characters without control characters or Household tags");
   }
   return reason;

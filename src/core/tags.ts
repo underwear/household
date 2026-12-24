@@ -37,6 +37,7 @@ const OPENERS = "<‹❬❮≪˂ᐸ〈⟨";
 /**
  * Household's own tags: what the guard below refuses when it is given no other list. A running Household gives it these
  * and every installed plugin's context tag (`household-<id>`, on or off: a block can't be forged for a plugin that is off).
+ * `MEMORY_TAG` stays here when memory becomes a plugin (P3.6): no build without it may let a memory block through.
  */
 export const CORE_TAGS: readonly string[] = [BATCH_TAG, MESSAGE_TAG, HEADER_TAG, CONTENT_TAG, ATTACHMENTS_TAG, CLOCK_TAG, MEMORY_TAG, SCOUTS_TAG, INTERNAL_TAG, TASK_TAG];
 /**
@@ -72,6 +73,22 @@ const fold = (text: string) =>
  */
 export function carriesHouseholdTag(value: unknown, tags: readonly string[] = CORE_TAGS): boolean {
   return carries(value, tags === CORE_TAGS ? CORE_PATTERN : tagPattern(tags));
+}
+
+/**
+ * An opening bracket, maybe `/`, `household`, at most 3 characters that are no letter or digit, then any letter: a tag
+ * named for Household, whatever comes after (ours, any plugin's, present or future), with the guard's disguises.
+ */
+const ANY_HOUSEHOLD = new RegExp(String.raw`[${OPENERS}]\s*\/?\s*household[^\p{L}\p{N}]{0,3}\p{L}`, "u");
+
+/**
+ * Whether text a bot wrote, kept and given back raw later (a scheduled task's name and body, the reason of a request the
+ * owner is shown), carries any tag named for Household at all: not only ours and the installed plugins', but any
+ * `<household…>`, so a bot can never keep a forged block of a plugin (installed now or later) for itself or the owner.
+ * Stricter than `carriesHouseholdTag`, which the chat keeps precise (people write `<householder>` too).
+ */
+export function carriesAnyHouseholdTag(value: unknown): boolean {
+  return carries(value, ANY_HOUSEHOLD);
 }
 
 function carries(value: unknown, pattern: RegExp): boolean {

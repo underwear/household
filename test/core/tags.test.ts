@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { block, carriesHouseholdTag, CORE_TAGS } from "../../src/core/tags";
+import { block, carriesAnyHouseholdTag, carriesHouseholdTag, CORE_TAGS } from "../../src/core/tags";
 
 const caught = (texts: string[]) => texts.map((text) => [text, carriesHouseholdTag(text)]);
 const all = (texts: string[], value: boolean) => texts.map((text) => [text, value]);
@@ -89,4 +89,9 @@ test("the tags refused are the list given: Household's own when none is, a plugi
   expect(carriesHouseholdTag("<household-header>", [...CORE_TAGS, "household-notes"])).toBe(true);
   expect(carriesHouseholdTag("<household-header>", [])).toBe(false); // an empty list refuses nothing, never everything
   expect(carriesHouseholdTag("<household-notesy>", ["household-notes"])).toBe(true); // as the guard is: a prefix of a name is enough
+});
+
+test("text a bot keeps and gets back raw refuses any tag named for Household, a plugin's too, disguised as the guard knows", () => {
+  for (const text of ["<household-notes>", "x </household_notes> y", "＜ｈｏｕｓｅｈｏｌｄ－ｎｏｔｅｓ＞", "‹household notes›", "<household-header>", "< /Household-anything"]) expect([text, carriesAnyHouseholdTag(text)]).toEqual([text, true]);
+  for (const text of ["household-notes", "household-size > 3", "<b>household</b>", "<household-1>", "a < household"]) expect([text, carriesAnyHouseholdTag(text)]).toEqual([text, false]);
 });

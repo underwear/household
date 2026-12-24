@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { block, carriesHouseholdTag, CONTENT_TAG, HEADER_TAG, TASK_TAG, tagFreeJson } from "./tags";
+import { block, carriesAnyHouseholdTag, CONTENT_TAG, HEADER_TAG, TASK_TAG, tagFreeJson } from "./tags";
 import { HouseholdError } from "./errors";
 
 /**
@@ -8,7 +8,7 @@ import { HouseholdError } from "./errors";
  */
 export const CRON_NAME_MAX = 100;
 export const CRON_BODY_MAX = 4000;
-const noTags = (value: string) => !carriesHouseholdTag(value);
+const noTags = (value: string) => !carriesAnyHouseholdTag(value);
 const NO_TAGS = "must not contain Household's tags";
 export const cronFields = z.strictObject({
   name: z.string().trim().min(1).max(CRON_NAME_MAX).refine(noTags, NO_TAGS),
@@ -101,12 +101,12 @@ const cut = (text: string, max: number) => text.slice(0, max).replace(/[\uD800-\
 export function taskPrompt({ id, name, body, scheduled, timezone, repeat, now }: TaskPrompt): string {
   const local = new Intl.DateTimeFormat("sv-SE", { timeZone: timezone, dateStyle: "short", timeStyle: "short" }).format(Date.parse(scheduled));
   const late = now - Date.parse(scheduled) > 120_000;
-  const text = carriesHouseholdTag(body)
+  const text = carriesAnyHouseholdTag(body)
     ? "[withheld: this task's body carries Household's tags; read it with cron_get and rewrite it without them with cron_update]"
     : body.length > CRON_BODY_MAX
       ? `${cut(body, CRON_BODY_MAX)}\n[cut: ${body.length - CRON_BODY_MAX} more characters; read the whole task with cron_get and shorten it with cron_update]`
       : body;
-  const title = carriesHouseholdTag(name) ? "[withheld: the name carries Household's tags]" : cut(name, CRON_NAME_MAX);
+  const title = carriesAnyHouseholdTag(name) ? "[withheld: the name carries Household's tags]" : cut(name, CRON_NAME_MAX);
   const header = { event: { kind: "scheduled" }, task: { id, name: title, scheduled, local, repeat, ...(late ? { late: true } : {}) } };
   return block(TASK_TAG, [block(HEADER_TAG, [tagFreeJson(header)]), block(CONTENT_TAG, [text])], { id });
 }
