@@ -12,7 +12,7 @@ import { instanceId } from "../../src/app/pet-plane";
 import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import { VERSION } from "../../src/app/version";
 import { basisOf } from "../../src/core/approval-records";
-import type { SenderRef } from "../../src/core/channel";
+import type { InboundMessage, SenderRef } from "../../src/core/channel";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { callControl } from "../../src/infra/control-socket";
 import { tempDir, waitFor } from "../helpers";
@@ -57,7 +57,7 @@ export const bundledBut = (...ids: string[]): BundledPlugin[] => bundledPlugins(
 /** What the spied pilots' activations were given and gave: each activation's ctx, in order. */
 export interface Spied {
   /** The HTTP channel's: its ctx, and how many requests its endpoints were handed. */
-  http: { ctx: PluginContext; takes: number }[];
+  http: { ctx: PluginContext; takes: number; onMessage: ((message: InboundMessage) => Promise<string | void>)[] }[];
   /** Memory's: its ctx and its contributions as its code gave them (its raw tools and routes). */
   memory: { ctx: PluginContext; contributions: Contributions; rowsAtFirstTools?: number }[];
 }
@@ -92,7 +92,7 @@ export function spiedPlugins(options: { archiveFails?: () => boolean } = {}): { 
       contributions.botData = { ...data, archive: (bot) => { if (options.archiveFails?.()) throw new Error("the archive could not be written"); return archive(bot); } };
     }
     if (id === "http-channel") {
-      const generation = { ctx, takes: 0 };
+      const generation: Spied["http"][number] = { ctx, takes: 0, onMessage: [] };
       spied.http.push(generation);
       const messenger = contributions.messenger!;
       const patched = new WeakSet<object>();
@@ -101,11 +101,14 @@ export function spiedPlugins(options: { archiveFails?: () => boolean } = {}): { 
         reconcile: (wanted, reserved) => {
           const opened = reconcile(wanted, reserved);
           for (const result of opened.values()) {
-            const channel = (result as { channel?: { take(request: Request): Promise<Response> } }).channel;
+            const channel = (result as { channel?: { take(request: Request): Promise<Response>; start(onMessage: (message: InboundMessage) => Promise<string | void>): void } }).channel;
             if (!channel || patched.has(channel)) continue;
             patched.add(channel);
             const take = channel.take.bind(channel);
             channel.take = (request) => { generation.takes++; return take(request); };
+            // What core gave it to pass messages on, as it was given (the host's wrapper, bound to this activation).
+            const start = channel.start.bind(channel);
+            channel.start = (onMessage) => { generation.onMessage.push(onMessage); start(onMessage); };
           }
           return opened;
         },
@@ -203,7 +206,7 @@ export async function gateFixture(options: { source?: Source } = {}) {
   const doc = parseDocument(readFileSync(f.paths.configFile, "utf8"));
   doc.setIn(["houses", FIXTURE.house, "features", "httpChannels"], true);
   doc.setIn(["houses", FIXTURE.house, "people", "owners", "http"], doc.createNode([ENDPOINT]));
-  const endpoint = doc.createNode({ kind: "http-endpoint", chat: ENDPOINT, token: ENDPOINT_TOKEN, port, bindAddress: "127.0.0.1", authHeader: "Authorization", waitSeconds: 5, replyText: "Got it.", pets: [A] });
+  const endpoint = doc.createNode({ kind: "http-endpoint", chat: ENDPOINT, token: ENDPOINT_TOKEN, port, bindAddress: "127.0.0.1", authHeader: "Authorization", waitSeconds: 20, replyText: "Got it.", pets: [A] });
   endpoint.commentBefore = " the HomePod's shortcut";
   doc.addIn(["houses", FIXTURE.house, "channels"], endpoint);
   writeFileSync(f.paths.configFile, doc.toString());

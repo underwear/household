@@ -167,7 +167,7 @@ test("names (H1): a local plugin claiming the platform http while the HTTP chann
     // Refused at its preview: the name is the HTTP channel's, installed though off (and so it would be failed at a start).
     expect(await preview(g, claimer)).toEqual({ status: 400, body: { error: "refused: the platform http is plugin HTTP channel's (installed, on or off)" } });
     // Whoever goes by the endpoint's caller's name is no owner: the guest stays a guest, the owner the owner.
-    expect(await g.sayInChat("http.homepod" as SenderRef, "the HomePod, by name")).toBe("guest");
+    expect(await g.sayInChat("fake.user.homepod" as SenderRef, "the HomePod, by name")).toBe("guest");
     expect(await g.sayInChat(GUEST, "a guest")).toBe("guest");
     expect(await g.sayInChat(OWNER, "the owner")).toBe("owner");
   } finally {

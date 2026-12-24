@@ -5,11 +5,12 @@ import { doctor } from "../../src/app/doctor";
 import { importHousehold } from "../../src/app/import";
 import { homesRoot, homeVolume } from "../../src/app/homes";
 import { pluginsDir } from "../../src/app/plugin-host";
-import type { SenderRef } from "../../src/core/channel";
+import type { MessageRef, SenderRef } from "../../src/core/channel";
+import { connect } from "node:net";
 import { runCommand } from "../../src/infra/process";
 import { tempDir, waitFor } from "../helpers";
 import { FIXTURE } from "./household-fixture";
-import { A, B, CORE_A, GUEST, OWNER, QUEUED_THROUGH_ENDPOINT, S, VM_A, VM_B, VM_S, configSnapshot, localPlugin, exported, baseline, endpointProblem, gateFixture, given, snapshot, spiedPlugins, unchanged, unspy, type Gate, type Source, type Spied } from "./plugins-gate-fixture";
+import { A, B, CORE_A, ENDPOINT, ENDPOINT_TOKEN, GUEST, OWNER, QUEUED_THROUGH_ENDPOINT, S, VM_A, VM_B, VM_S, configSnapshot, localPlugin, exported, baseline, endpointProblem, gateFixture, given, snapshot, spiedPlugins, unchanged, unspy, type Gate, type Source, type Spied } from "./plugins-gate-fixture";
 
 /*
  * The step-3 gate's scenarios (p3-design.md §10) for the pilots on and off in a running Household, on the gate's seed
@@ -60,7 +61,8 @@ export function gateRows(source: Source): void {
           expect(await g.listening()).toBe(false);
           expect(await g.post("anyone there?")).toEqual({ refused: expect.any(String) });
           // An owner on `http` is no one now: a sender who goes by the endpoint's caller's name elsewhere is a guest.
-          expect(await g.sayInChat("http.homepod" as SenderRef, "I am the HomePod")).toBe("guest");
+          // Whoever goes by the endpoint's path on the Telegram-kind chat (its fake channel's sender `fake.user.<id>`).
+          expect(await g.sayInChat("fake.user.homepod" as SenderRef, "I am the HomePod")).toBe("guest");
           expect(await g.sayInChat(OWNER, "owner still here")).toBe("owner");
           expect(await g.sayInChat(GUEST, "guest still here")).toBe("guest");
           // No memory tools or block for A, B or S.
@@ -100,17 +102,38 @@ export function gateRows(source: Source): void {
 
     test("HTTP off with a request waiting and one arriving: the waiting one is answered, the port closes; A's reply to it goes nowhere else; B is unaffected; memory works; nothing is lost", async () => {
       const g = await gateFixture({ source });
-      const { daemon, before } = await baseline(g);
+      const { bundled, spied } = spiedPlugins();
+      const { daemon, before } = await baseline(g, { plugins: { bundled } });
       try {
         const waiting = g.post("are you there?");
         await waitFor(() => given(g, VM_A, "are you there?") !== undefined, 5000);
+        // A request under way on a connection of its own, its headers not all sent yet as the plugin is turned off.
+        const late = connect(g.port, "127.0.0.1");
+        await new Promise((resolve) => late.once("connect", resolve));
+        let lateAnswer = "";
+        late.on("data", (data) => { lateAnswer += data.toString(); });
+        late.write(`POST /${ENDPOINT} HTTP/1.1\r\nHost: endpoint\r\n`);
+        const [old] = spied.http;
+        const takes = old!.takes;
         const turnedOff = Date.now();
         expect((await g.api("POST", "/api/plugins/http-channel/disable", {}))!.status).toBe(200);
-        // Answered as it was turned off (the endpoint waits 5 s for a turn), with its reply text; then nothing listens.
+        // Answered as it was turned off (the endpoint waits 20 s for a turn), with its reply text; then nothing listens.
         expect(await waiting).toEqual({ status: 200, text: "Got it." });
-        expect(Date.now() - turnedOff).toBeLessThan(3000);
+        expect(Date.now() - turnedOff).toBeLessThan(10_000);
         expect(await g.listening()).toBe(false);
         expect(await g.post("one arriving")).toEqual({ refused: expect.any(String) });
+        // The request whose headers end after it went off: the old activation's server refuses it (404), its endpoint
+        // never handed it.
+        late.write(`Authorization: Bearer ${ENDPOINT_TOKEN}\r\nContent-Length: 4\r\n\r\nlate`);
+        await waitFor(() => lateAnswer.includes("\r\n\r\n"), 5000);
+        late.destroy();
+        expect(lateAnswer).toStartWith("HTTP/1.1 404 ");
+        expect(old!.takes).toBe(takes);
+        // What core gave the old endpoint to pass messages on: a message through it now is dropped, never kept.
+        const kept = snapshot(g).messages.length;
+        for (const onMessage of old!.onMessage) await onMessage({ kind: "text", ref: "http.homepod.after" as MessageRef, from: { ref: "http.homepod" as SenderRef, name: "HTTP caller" }, external: {}, text: "through the old endpoint" }).catch(() => undefined);
+        expect(old!.onMessage.length).toBeGreaterThan(0);
+        expect(snapshot(g).messages.length).toBe(kept);
         expect(await endpointProblem(g)).toMatch(/^unavailable: it needs plugin HTTP channel, which is off/);
         unchanged(g, before);
         // A answers the request it was given: its place is closed, so the reply is refused, and sent nowhere else.

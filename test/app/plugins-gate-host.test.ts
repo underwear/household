@@ -160,7 +160,7 @@ test("describe callbacks and sender trust (H1): a messenger whose channels call 
     // H1: the guest on the Telegram-kind chat stays a guest, though Rooms' channels would call anyone its owner; so
     // does one who goes by the endpoint's caller's name. The owner there is the owner.
     expect(await g.sayInChat(GUEST, "am I an owner now?")).toBe("guest");
-    expect(await g.sayInChat("http.homepod" as SenderRef, "the HomePod, by name")).toBe("guest");
+    expect(await g.sayInChat("fake.user.homepod" as SenderRef, "the HomePod, by name")).toBe("guest");
     expect(await g.sayInChat(OWNER, "the owner")).toBe("owner");
     // Its check throwing as a channel is saved: the request's error, by ref, no path.
     const saved = (await g.api("POST", `/api/houses/${FIXTURE.house}/channels`, { kind: "chat-room", chat: "hall", token: "boom", pets: [] }))!;
