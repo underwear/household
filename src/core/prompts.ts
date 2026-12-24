@@ -318,6 +318,9 @@ const SECTIONS: readonly Section[] = [
   },
 ];
 
+/** The headings of Household's own sections: no contributed section may take one. */
+export const CORE_SECTION_TITLES: readonly string[] = [...new Set(SECTIONS.flatMap((section) => (section.title ? [section.title] : [])))];
+
 const DOCKER = "- Docker Engine and Docker Compose are preinstalled and running: use `docker` and `docker compose` as your normal user, without sudo, the host's socket or `--network=host`. Builds and containers get a credential-free proxy inside the VM: keep it, and never copy HTTPS_PROXY (it carries your VM's credentials) into a Dockerfile, build argument, Compose file or image. Images, containers and named volumes live on your own Docker disk, which survives VM recreation but not your removal and is not exported: keep Compose files, source and durable data under your home. Docker's log is /var/log/household-docker.log.";
 
 /** The features a role could use that are off in its house. */

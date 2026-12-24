@@ -7,9 +7,9 @@ import type { MessengerContribution, MessengerDescription, Opened } from "../cor
 import type { House } from "../core/household";
 import type { RegisteredFeature } from "../core/house-features";
 import type { ContextBlock } from "../core/context";
-import type { ContributedSection } from "../core/prompts";
+import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
-import { block, tagFreeJson } from "../core/tags";
+import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
 import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { ManifestError, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -292,7 +292,11 @@ function copyContributions(raw: unknown): Contributions {
     else if (key === "context") out.context = { read: bound(value, "read") };
     else if (key === "botData") out.botData = { archive: bound(value, "archive"), purge: bound(value, "purge"), holds: bound(value, "holds") };
     else if (key === "messenger") out.messenger = { reconcile: bound(value, "reconcile") };
-    else if (key === "prompt") out.prompt = Object.freeze({ title: bound(value, "title"), for: bound(value, "for"), text: bound(value, "text") });
+    else if (key === "prompt") {
+      // Line ends as one: a CR (alone or before a line feed) is a line break, before its text is checked.
+      const lines = (field: unknown) => (typeof field === "string" ? field.replace(/\r\n?/g, "\n") : field);
+      out.prompt = Object.freeze({ title: lines(bound(value, "title")), for: bound(value, "for"), text: lines(bound(value, "text")) });
+    }
     else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle") })) : value;
     else out[key] = value;
   }
@@ -818,7 +822,9 @@ export class PluginHost {
     if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
     if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
     if (given.prompt !== undefined && (typeof given.prompt?.title !== "string" || typeof given.prompt?.text !== "string" || !["bot", "bot-and-helpers"].includes(given.prompt?.for))) return "its prompt needs a title, a text and whom it is for (`bot` or `bot-and-helpers`)";
-    if (given.prompt !== undefined && (!/^[^\p{Cc}\p{Cf}]{1,80}$/u.test(given.prompt.title) || !given.prompt.text.trim() || given.prompt.text.length > PROMPT_MAX_CHARS || given.prompt.text.includes("\n\n"))) return `its prompt needs a title of one short line, and a text of at most ${PROMPT_MAX_CHARS} characters with no blank line`;
+    if (given.prompt !== undefined && (!/^[^\p{Cc}\p{Cf}]{1,80}$/u.test(given.prompt.title) || !given.prompt.title.trim() || !given.prompt.text.trim() || given.prompt.text.length > PROMPT_MAX_CHARS || /(?:^|\n)[^\S\n]*(?:\n|$)/.test(given.prompt.text))) return `its prompt needs a title of one short line, and a text of at most ${PROMPT_MAX_CHARS} characters with no blank line`;
+    if (given.prompt !== undefined && CORE_SECTION_TITLES.some((title) => title.toLowerCase() === given.prompt!.title.trim().toLowerCase())) return `its prompt's title ${given.prompt.title.trim()} is one of Household's own sections`;
+    if (given.prompt !== undefined && carriesAnyHouseholdTag([given.prompt.title, given.prompt.text])) return "its prompt carries a Household tag";
     if (given.routes !== undefined && (!Array.isArray(given.routes) || given.routes.some((route) => typeof route?.handle !== "function" || typeof route?.path !== "string" || !["GET", "POST", "PUT", "DELETE"].includes(route?.method)))) return "its routes need a method, a path and handle()";
     if (given.routes !== undefined) {
       if (given.routes.length > 100) return "it has more than 100 routes";
