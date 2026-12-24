@@ -1,7 +1,6 @@
 import type { MessengerDescription } from "../core/messenger";
 import { pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import type { Described, HouseholdPlugin } from "../core/plugin";
-import type { RegisteredFeature } from "../core/house-features";
 import type { ChannelRegistry } from "./kinds";
 import { pluginLib } from "./plugin-host";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
@@ -25,6 +24,8 @@ export interface BundledRead {
   platforms: string[];
   switches: string[];
   described?: Described;
+  /** Wanted on, but its code would not load or describe itself: not working (the daemon would have it failed). */
+  failed?: true;
 }
 
 /** Reads the bundled plugins against the config's `plugins` sections. */
@@ -48,7 +49,7 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
       try {
         const module = (await each.load()) as HouseholdPlugin;
         if (typeof module?.describe === "function") read.described = module.describe(pluginLib());
-      } catch { read.on = false; }
+      } catch { read.on = false; read.failed = true; }
     }
     out.push(read);
   }
@@ -59,14 +60,10 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
 export const describedMessengers = (read: readonly BundledRead[]): MessengerDescription[] =>
   read.flatMap(({ described }) => (described?.messenger ? [{ platforms: described.messenger.platforms, kinds: described.messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) }] : []));
 
-/** The switches the bundled plugins on keep from before they were plugins (`httpChannels`), as the features registry lists them. */
-export const keptSwitches = (read: readonly BundledRead[]): RegisteredFeature[] =>
-  read.flatMap(({ id, described }) => (described?.features ?? []).map((feature) => ({ name: feature.name, label: feature.label, description: feature.description, default: feature.default, plugin: id, botsOnly: true as const })));
-
-/** The bundled plugin off whose name of `what` this is (`PluginHost.offOwner`'s offline twin). */
-export function offBundled(read: readonly BundledRead[], what: "switch" | "kind" | "platform", name: string): { id: string; label: string } | undefined {
+/** The plugin not on (off, or not working) whose name of `what` this is (`PluginHost.offOwner`'s offline twin). */
+export function offBundled(read: readonly BundledRead[], what: "switch" | "kind" | "platform", name: string): { id: string; label: string; failed?: true } | undefined {
   const found = read.find((each) => !each.on && (what === "switch" ? each.switches : what === "kind" ? each.kinds : each.platforms).includes(name));
-  return found ? { id: found.id, label: found.label } : undefined;
+  return found ? { id: found.id, label: found.label, ...(found.failed ? { failed: true as const } : {}) } : undefined;
 }
 
 /**
