@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { PluginHost, PortBook } from "../../src/app/plugin-host";
+import { PluginHost, PortBook, RESTART_WORDS } from "../../src/app/plugin-host";
 import { PluginInstalls } from "../../src/app/plugin-installs";
 import { pluginRoutes, type PluginsView, type PluginToggleView } from "../../src/app/plugin-routes";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
@@ -89,6 +89,27 @@ test("enable on a plugin the breaker keeps off clears its mark and tries it agai
   expect(host.list()[0]).toMatchObject({ state: "failed", breaker: true });
   const answer = await call<PluginToggleView>("POST", "/api/plugins/notes/enable", undefined, "admin");
   expect(answer.body).toMatchObject({ done: "tried again", plugin: { state: "active" } });
+});
+
+test("turned on but not running: a restart asked for, or a failure, is said so, never as turned on; turned off, a failed one is off", async () => {
+  const { call, stateDir } = setup();
+  const add = async (code: string) => {
+    const folder = source();
+    writeFileSync(join(folder, "daemon.ts"), code);
+    const preview = await call<{ preview: { nonce: string; digest: string } }>("POST", "/api/plugins", { folder });
+    await call("POST", "/api/plugins", { nonce: preview.body.preview.nonce, confirm: preview.body.preview.digest });
+  };
+  await add("export const activate = () => { throw new Error('broken'); };\n");
+  const failed = await call<PluginToggleView>("POST", "/api/plugins/notes/enable", undefined, "admin");
+  expect(failed.body).toMatchObject({ done: "turned on, but it failed", plugin: { state: "failed", enabled: true } });
+  const off = await call<PluginToggleView>("POST", "/api/plugins/notes/disable", undefined, "admin");
+  expect(off.body).toMatchObject({ done: "turned off", plugin: { state: "disabled", enabled: false } });
+  expect(off.body.plugin.reason).toBeUndefined();
+  // Other code under its id while Household runs: on, it waits for a restart.
+  await add("export const activate = () => undefined; // the second version\n");
+  const again = await call<PluginToggleView>("POST", "/api/plugins/notes/enable", undefined, "admin");
+  expect(again.body).toMatchObject({ done: "waits for a restart", plugin: { state: "failed", reason: RESTART_WORDS } });
+  void stateDir;
 });
 
 test("house plugin disable with Household stopped turns it off in household.yaml, comments kept", async () => {

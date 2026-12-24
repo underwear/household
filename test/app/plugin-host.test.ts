@@ -631,6 +631,19 @@ describe("turning a local plugin on again while Household runs (§3.3)", () => {
     expect(view(host, "notes")).toMatchObject({ state: "failed", reason: "its code changed since Household loaded it: restart Household to load the new code" });
   });
 
+  test("a failed plugin turned off is off, its failure no longer said; turned on again it is tried again", async () => {
+    let broken = true;
+    const { host } = setup({ bundled: [bundled("shaky", { activate: () => { if (broken) throw new Error("not yet"); } })] });
+    await start(host, on("shaky"));
+    expect(view(host, "shaky")).toMatchObject({ state: "failed", reason: expect.stringMatching(/^activate failed/) });
+    expect(await host.reconcile({})).toEqual(["plugin Shaky turned off"]);
+    expect(view(host, "shaky").state).toBe("disabled");
+    expect(view(host, "shaky").reason).toBeUndefined();
+    broken = false;
+    await host.reconcile(on("shaky"));
+    expect(view(host, "shaky").state).toBe("active");
+  });
+
   test("a plugin's section that does not parse fails it, the YAML as written", async () => {
     const { host } = setup({ bundled: [bundled("tuned", { activate: () => undefined }, { settings: { type: "object", properties: { level: { type: "integer", maximum: 3 } } } })] });
     await start(host, { tuned: { enabled: true, settings: { level: 9 } } });

@@ -218,8 +218,10 @@ test("disable without activate: a describe-only plugin turned off has its kinds 
     expect((await g.plugins()).stuck).toBe("failed: activate did not finish within 2 s");
     expect(stuckPort).toBeNumber();
     await expect(fetch(`http://127.0.0.1:${stuckPort}/`)).rejects.toThrow();
-    // Turned off: off in household.yaml, nothing of it listening (its last failure still shown with it).
-    expect((await g.api("POST", "/api/plugins/stuck/disable", {}))!.body).toMatchObject({ done: "turned off", plugin: { enabled: false, ports: [] } });
+    expect((await g.status()).plugins?.map(({ id }) => id)).toContain("stuck");
+    // Turned off: off, nothing of it listening, no longer among the plugins `house status` says are failed.
+    expect((await g.api("POST", "/api/plugins/stuck/disable", {}))!.body).toMatchObject({ done: "turned off", plugin: { state: "disabled", enabled: false, ports: [] } });
+    expect((await g.status()).plugins?.map(({ id }) => id) ?? []).not.toContain("stuck");
     await bothAnswer(g, "after the stuck one");
   } finally {
     await daemon.stop();

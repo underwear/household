@@ -1661,6 +1661,15 @@ export class PluginHost {
         done.push(`plugin ${entry.label} turned off`);
         continue;
       }
+      // One that failed, turned off by its owner: off now, its failure no longer said (turned on again, it is tried
+      // again and says its own). Household's own that cannot be read at all stays failed: there is nothing to turn on.
+      if (!running && !wanted.on && was && entry.state === "failed" && entry.manifest) {
+        entry.state = "disabled";
+        delete entry.reason;
+        delete entry.breaker;
+        done.push(`plugin ${entry.label} turned off`);
+        continue;
+      }
       // One that failed for its settings is tried again once they changed (the owner fixed them).
       const settingsFixed = entry.state === "failed" && entry.settingsFailed !== undefined && entry.settingsFailed !== settingsKey(wanted.settings);
       if (!running && wanted.on && (!was || entry.state !== "failed" || settingsFixed)) {

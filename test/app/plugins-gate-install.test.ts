@@ -75,7 +75,7 @@ test("the local folder: a copy changed since it was added is failed, with no fal
     const changed = localPlugin("notes", "export const activate = () => undefined; // the second version\n");
     await added(g, changed);
     const again = (await g.api("POST", "/api/plugins/notes/enable", {}))!;
-    expect(again.body).toMatchObject({ done: "turned on", plugin: { enabled: true, state: "failed", reason: RESTART_WORDS } });
+    expect(again.body).toMatchObject({ done: "waits for a restart", plugin: { enabled: true, state: "failed", reason: RESTART_WORDS } });
     // A copy changed by hand since it was added: failed at the next start, and Household's own memory does not stand in.
     appendFileSync(join(pluginsDir(g.paths.stateDir), "memory", "tools.ts"), "\n// changed by hand\n");
     await running.stop();
