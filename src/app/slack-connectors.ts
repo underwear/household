@@ -254,6 +254,8 @@ export class SlackConnectors {
     const items = this.read();
     const gone = items.find(c => c.house === house && c.id === id);
     if (!gone) throw new HouseholdError("Connection not found");
+    // What waits for approval on it is cancelled first, saying why (its card, its record, its bot).
+    this.writes?.connectionRemoved("slack", house, id, "Slack");
     this.abort(id); this.write(items.filter(c => c !== gone));
     // Revoked at Slack too, so the token is dead everywhere; best effort: offline, it is gone from here all the same.
     void slackRead(this.fetcher, gone.token, "auth.revoke").catch(() => {});

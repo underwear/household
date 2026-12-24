@@ -5,7 +5,7 @@ import { html } from "../core/card";
 import type { ApprovalBlob, ApprovalExecutor, ApprovalOperationDescriptor, StoredCard } from "../core/approval-records";
 import { ApprovalService, decidedWhere, NOT_WORKING, waitingLine, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
-import { APPROVAL_STATES, basisOf, type ApprovalState } from "../core/approval-records";
+import { APPROVAL_STATES, basisOf, connectionRemovedDetail, type ApprovalState } from "../core/approval-records";
 import { ApprovalLocked, basisPreview, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore } from "../infra/approval-blob-store";
 import type { Admission, OwnerCard, PostedCard } from "./chat";
@@ -33,6 +33,8 @@ export interface ConnectorWriteView {
   decidedIn?: "admin" | "cli";
   /** What the owner should know of it once made, after its outcome on its card («its copy in Sent is not confirmed»). */
   note?: string;
+  /** Cancelled for a cause of its own (its connection disconnected: `ApprovalService.cancelFor`): what its card says. */
+  cause?: string;
 }
 /**
  * A change as this service works on it: its view, and what is kept with it. `incarnation`: the asking bot's
@@ -111,11 +113,16 @@ function writeOf(record: StoredApproval): Write | undefined {
     // The owner approved it: decided by them, and not a denial (what happens after is its result).
     ...(record.decidedBy !== undefined && record.decidedBy.via !== "policy" && record.state !== "denied" ? { approved: true as const } : {}),
     ...(record.endReason !== undefined && record.state === "cancelled" ? { restarted: true as const } : {}),
+    ...causeOf(record),
     ...(record.decidedBy?.via === "admin" || record.decidedBy?.via === "cli" ? { decidedIn: record.decidedBy.via } : {}),
     house: record.house, pet: record.agent, key: record.idempotencyKey, fingerprint: record.requestHash,
     ...(record.result !== undefined ? { result: record.result } : {}), ...(record.incarnation !== undefined ? { incarnation: record.incarnation } : {}),
   };
 }
+
+/** Why a record was cancelled, when it was for a cause its card says (`ApprovalService.cancelFor`, `data.cause`). */
+export const causeOf = (record: StoredApproval): { cause?: string } =>
+  record.state === "cancelled" && record.data.cause === true && record.detail !== undefined ? { cause: record.detail } : {};
 
 /** A parameter's name as a label: `addLabelIds` → «Add label ids». */
 const labelOf = (key: string) => {
@@ -214,6 +221,8 @@ export function connectorWriteResult(write: ConnectorWriteView, at: Date, timezo
  */
 function endLine(card: ReturnType<typeof cardOf>, write: ConnectorWriteView, at: Date, timezone?: string): string {
   const result = writeResult(write, at);
+  // Closed for a cause of its own (its connection disconnected): that cause, never «the request closed».
+  if (result === "closed" && write.cause !== undefined) return decidedAt(`${card.outcome("denied")}: ${oneLine(write.cause)}`, write.decidedIn);
   const outcome = card.outcome(result, at, timezone, write.detail);
   // Made, with what the owner should know of it after its outcome: its own note (an email's copy in Sent), else what
   // its connector said of it (sent from this device): one of them, never both.
@@ -639,6 +648,17 @@ export class ConnectorWrites {
   /** Its card says how the change ended; a card that cannot be written to keeps its answer. */
   private settle(caller: PetIdentity, w: Write, written?: (ref: string) => void) {
     try { this.approval?.settled?.(caller, view(w), written); } catch { /* the change's record is what counts */ }
+  }
+  /**
+   * A connection disconnected (`provider`'s connection `connection` in workspace `house`; `label`, its kind's name for
+   * the owner): every change asked on it and not decided yet, a connector's own (an email) included, is cancelled now,
+   * saying so on its record, its card and to its bot. One being decided ends by its decision's own check.
+   */
+  connectionRemoved(provider: ConnectorProvider, house: string, connection: string, label: string): void {
+    const detail = connectionRemovedDetail(label);
+    for (const record of this.store.list({ house })) {
+      if (record.provider === providerOf(provider) && record.connection === connection && isWaiting(record)) this.service.cancelFor(record.id, detail);
+    }
   }
   stop() {
     this.stopped = true;

@@ -393,6 +393,17 @@ export class ApprovalService {
     return this.end(id, ["preparing", "pending"], "cancelled", detail, undefined, error) !== undefined;
   }
 
+  /**
+   * Cancelled for a cause the owner should read on its card too (the connection it was asked on disconnected), as
+   * `cancel` cancels it: its record marked so (`data.cause`), its card saying `detail`, not that the request closed.
+   */
+  cancelFor(id: string, detail: string): boolean {
+    const live = this.live.get(id);
+    const record = this.store.get(id);
+    if (live?.lockedAt !== undefined || !record) return false;
+    return this.end(id, ["preparing", "pending"], "cancelled", detail, { data: { ...record.data, cause: true } }) !== undefined;
+  }
+
   /** Expired now if its time is over and nobody is deciding it (a card that closed unanswered at its end, say). */
   expireIfDue(id: string): void {
     const live = this.live.get(id);

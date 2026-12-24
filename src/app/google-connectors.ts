@@ -239,6 +239,8 @@ export class GoogleConnectors {
     this.house(house);
     const items = this.read();
     if (!items.some(c => c.house === house && c.id === id)) throw new HouseholdError("Connection not found");
+    // What waits for approval on it is cancelled first, saying why (its card, its record, its bot).
+    this.writes?.connectionRemoved("google", house, id, "Google");
     this.abort(id); this.write(items.filter(c => c.house !== house || c.id !== id));
     // Google revocation affects the entire shared client grant, including other houses/installations.
     // Disconnect deletes this local connection only; the UI links to Google's account-wide revocation.

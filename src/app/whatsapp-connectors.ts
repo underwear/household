@@ -301,6 +301,8 @@ export class WhatsAppConnectors {
     this.house(house);
     const items = this.read(), c = items.find(c => c.house === house && c.id === id);
     if (!c) throw new HouseholdError("Connection not found");
+    // What waits for approval on it is cancelled first, saying why (its card, its record, its bot).
+    this.writes?.connectionRemoved("whatsapp", house, id, "WhatsApp");
     this.abort(id);
     this.write(items.filter(i => i !== c));
     await this.forget(c);

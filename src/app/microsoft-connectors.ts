@@ -210,6 +210,8 @@ export class MicrosoftConnectors {
   disconnect(house: string, id: string) {
     this.house(house); const items = this.read();
     if (!items.some(c => c.house === house && c.id === id)) throw new HouseholdError("Connection not found");
+    // What waits for approval on it is cancelled first, saying why (its card, its record, its bot).
+    this.writes?.connectionRemoved("microsoft", house, id, "Microsoft To Do");
     this.abort(id); this.write(items.filter(c => c.house !== house || c.id !== id));
     // Local removal; account-wide provider consent revocation is a separate owner action.
   }

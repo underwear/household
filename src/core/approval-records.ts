@@ -279,6 +279,12 @@ export function noProviderDetail(data: unknown): string {
 }
 
 /**
+ * Why a change was cancelled when the connection it was asked on was disconnected (while it waited, or while Household
+ * was stopped), naming its connector (`label`, the kind's name for the owner).
+ */
+export const connectionRemovedDetail = (label: string): string => `Its ${label} account was disconnected, so this change was cancelled; nothing was done.`;
+
+/**
  * What becomes of a record at a start (p2-design.md §4): an ended one stays as it is; one being prepared is cancelled;
  * one being executed may have happened (`unknown`, never run again); one waiting is kept (`keep`: still to be checked
  * against who is placed now) only when it is this install's from the run before, unexpired, durable, its incarnation
