@@ -57,6 +57,8 @@ describe("the import scan (H2)", () => {
     ["require with a computed name", 'const n = "fs";\nexport const fs = require(n);\n', "daemon.ts:2: require() is not allowed"],
     ["import.meta.require", 'export const fs = import.meta.require("fs");\n', "import.meta.require is not allowed"],
     ["Bun.plugin", "Bun.plugin({ name: 'x', setup() {} });\n", "daemon.ts:1: Bun.plugin is not allowed"],
+    ["eval", 'export const run = () => eval("imp" + "ort(\'left-pad\')");\n', "daemon.ts:1: eval() is not allowed"],
+    ["new Function", 'export const run = new Function("return 1");\n', "daemon.ts:1: Function() (code made from text) is not allowed"],
   ])("refused, by file and line: %s", (_what, code, words) => {
     expect(problems({ "daemon.ts": code }).join("\n")).toContain(words);
   });

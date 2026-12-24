@@ -154,6 +154,9 @@ const OUTPUT_PATTERNS: readonly { pattern: RegExp; what: string }[] = [
   { pattern: /\brequire\s*\(/g, what: "require() is not allowed: import with a relative path and its extension" },
   { pattern: /import\.meta\.require/g, what: "import.meta.require is not allowed" },
   { pattern: /\bBun\s*\.\s*plugin\b/g, what: "Bun.plugin is not allowed" },
+  // Code made from text would hide what it imports from the scan (a bare import Bun would fetch).
+  { pattern: /\beval\s*\(/g, what: "eval() is not allowed" },
+  { pattern: /\bFunction\s*\(/g, what: "Function() (code made from text) is not allowed" },
 ];
 
 /** The 1-based line of offset `at` in `text`. */
