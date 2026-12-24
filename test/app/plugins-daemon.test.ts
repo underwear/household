@@ -145,7 +145,7 @@ test("a plugin kind's field checks run as its code when a channel is saved; its 
     expect((await post({ kind: "chat-room", chat: "lobby", token: "nope", pets: [] }))!).toEqual({ status: 400, body: { error: "a room token starts with room-" } });
     const exploded = (await post({ kind: "chat-room", chat: "lobby", token: "boom", pets: [] }))!;
     expect(exploded.status).toBe(400);
-    expect(exploded.body.error).toMatch(/^plugin Rooms: describe\.messenger\.kinds\[0\]\.checks\.token\.accept failed \(ref [0-9a-f]{8}\)$/);
+    expect(exploded.body.error).toMatch(/^plugin Rooms: its check of a channel's token failed \(ref [0-9a-f]{8}\)$/);
     expect((await post({ kind: "chat-room", chat: "lobby", token: "room-1", pets: [] }))!.status).toBe(201);
     expect((await config.load()).houses[0]!.channels.find((channel) => channel.kind === "chat-room")).toMatchObject({ chat: "lobby", token: "room-1" });
     // The admin's view of the workspace: its secret field shows nothing of the plugin's words; a check that throws

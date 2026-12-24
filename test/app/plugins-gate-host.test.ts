@@ -169,11 +169,11 @@ test("describe callbacks and sender trust (H1): a messenger whose channels call 
     // Its check throwing as a channel is saved: the request's error, by ref, no path.
     const saved = (await g.api("POST", `/api/houses/${FIXTURE.house}/channels`, { kind: "chat-room", chat: "hall", token: "boom", pets: [] }))!;
     expect(saved.status).toBe(400);
-    expect((saved.body as { error: string }).error).toMatch(/^plugin Fixture rooms: describe\.messenger\.kinds\[0\]\.checks\.token\.accept failed \(ref [0-9a-f]{8}\)$/);
+    expect((saved.body as { error: string }).error).toMatch(/^plugin Fixture rooms: its check of a channel's token failed \(ref [0-9a-f]{8}\)$/);
     // Its refine throwing as the config is read: its channel unavailable, the plugin degraded; the others open.
     state.explode = true;
     await g.reload();
-    expect((await g.plugins()).rooms).toMatch(/^degraded: describe\.messenger\.kinds\[0\]\.schema \(a field's check\) failed \(ref [0-9a-f]{8}\)$/);
+    expect((await g.plugins()).rooms).toMatch(/^degraded: its check of a channel's settings failed \(ref [0-9a-f]{8}\)$/);
     expect(await problemOf("chat-room")).toMatch(/^unavailable: plugin Fixture rooms couldn't read its settings \(ref [0-9a-f]{8}\);/);
     expect([await problemOf("telegram-private"), await problemOf("http-endpoint")]).toEqual([null, null]); // its workspace runs
     expect(await g.sayInChat(OWNER, "the owner, after the refine")).toBe("owner");

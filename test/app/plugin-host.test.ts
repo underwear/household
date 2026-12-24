@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { HouseholdError } from "../../src/core/errors";
 import type { House } from "../../src/core/household";
 import { LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type Contributions, type Described, type ListenOptions, type PluginConnection, type PluginContext, type PluginLib } from "../../src/core/plugin";
-import { Generation, generationFetch, PluginHost, PortBook, PluginFailure, pluginsDir, RESTART_WORDS } from "../../src/app/plugin-host";
+import { Generation, generationFetch, PluginHost, PortBook, PluginFailure, pluginsDir, RESTART_WORDS, shownCallback } from "../../src/app/plugin-host";
 import { loadLocalPlugin, type LocalLoad } from "../../src/app/plugin-loader";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import type { BundledPlugin } from "../../src/app/plugins";
@@ -204,13 +204,29 @@ describe("describe (§3.2 step 8, describe callbacks)", () => {
     const parsed = own.schema.safeParse({ chat: "1" });
     expect(parsed.success).toBe(false);
     expect(parsed.error!.issues[0]).toMatchObject({ params: { pluginFailed: "chatty" } });
-    expect(parsed.error!.issues[0]!.message).toMatch(/^plugin Chatty: describe\.messenger\.kinds\[0\]\.schema \(a field's check\) failed \(ref [0-9a-f]{8}\)$/);
+    expect(parsed.error!.issues[0]!.message).toMatch(/^plugin Chatty: its check of a channel's settings failed \(ref [0-9a-f]{8}\)$/);
     expect(view(host, "chatty").state).toBe("degraded");
     expect(lines.some((line) => line.startsWith("error plugin chatty:") && line.includes("refine exploded"))).toBe(true);
     const valid = described.messenger!.platforms[0]!.valid;
     expect(() => valid("boom")).toThrow(PluginFailure);
     try { valid("boom"); } catch (error) { expect((error as Error).message).not.toContain("/Users"); }
     await expect(own.checks!.token!.accept("boom")).rejects.toThrow(/plugin Chatty: .* failed \(ref /);
+  });
+
+  test("a described callback's failure is said in the owner's words, its path in the log only", async () => {
+    expect(shownCallback("describe.messenger.platforms[0].valid")).toBe("its check of an owner id");
+    expect(shownCallback("describe.messenger.platforms[1].botOf")).toBe("its check of whose a bot's credential is");
+    expect(shownCallback("describe.messenger.kinds[0].schema (a field's check)")).toBe("its check of a channel's settings");
+    expect(shownCallback("describe.messenger.kinds[2].checks.token.accept")).toBe("its check of a channel's token");
+    expect(shownCallback("describe.messenger.kinds[0].checks.a b.describe")).toBe("its check of a channel's field");
+    expect(shownCallback("describe.messenger.kinds[0].spec.something")).toBe("a check it gave");
+    expect(shownCallback("activate")).toBe("activate");
+    let explode = false;
+    const { host, lines } = setup({ bundled: [bundled("chatty", { describe: (lib: PluginLib) => kind(lib, () => { if (explode) throw new Error("refine exploded"); return true; }) }, messenger)] });
+    await start(host, on("chatty"));
+    explode = true;
+    expect(host.described()[0]!.described.messenger!.kinds[0]!.schema.safeParse({ chat: "1" }).error!.issues[0]!.message).toMatch(/^plugin Chatty: its check of a channel's settings failed \(ref [0-9a-f]{8}\)$/);
+    expect(lines.some((line) => line.includes("describe.messenger.kinds[0].schema (a field's check) failed (ref "))).toBe(true);
   });
 
   test("after it is turned off a captured check is refused", async () => {

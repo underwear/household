@@ -1374,7 +1374,7 @@ test("an owner added or removed in one workspace changes no other that shares it
 test("a channel whose kind's plugin fails while reading it (its schema threw: the host's issue says so) is closed, and its workspace runs: no problem of its settings, read-only like an unknown kind's", async () => {
   // A plugin's kind as the plugin host keeps its schema: a throw inside it becomes one issue naming the plugin (by ref).
   const failing = z.unknown().transform((_value, ctx) => {
-    ctx.addIssue({ code: "custom", message: "plugin Rooms: describe.messenger.kinds[0].schema (a field's check) failed (ref 0a1b2c3d)", params: { pluginFailed: "rooms", label: "Rooms", ref: "0a1b2c3d" } });
+    ctx.addIssue({ code: "custom", message: "plugin Rooms: its check of a channel's settings failed (ref 0a1b2c3d)", params: { pluginFailed: "rooms", label: "Rooms", ref: "0a1b2c3d" } });
     return z.NEVER;
   });
   const spec = { kind: "chat-room", platform: "telegram", audience: "group", label: "Chat room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [], schema: failing } as unknown as ChannelKindSpec;

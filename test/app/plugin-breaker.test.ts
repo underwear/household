@@ -76,7 +76,7 @@ test("the fallback firing again while the local plugins are kept off says the lo
 });
 
 test("a start that failed with a plugin's failure naming it is that plugin's death; with any other error it is the start's own, and no death", () => {
-  const plugin = new PluginFailure("Boxes", "describe.messenger.platforms[0].valid failed (ref 0a1b2c3d)", "boxes");
+  const plugin = new PluginFailure("Boxes", "its check of an owner id failed (ref 0a1b2c3d)", "boxes");
   expect([pluginOfFailure(plugin), pluginOfFailure(new PluginFailure("Boxes", "x")), pluginOfFailure(new Error("x"))]).toEqual(["boxes", undefined, undefined]);
   const stateDir = tempDir();
   for (const pid of [51, 52]) {

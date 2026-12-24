@@ -72,6 +72,20 @@ export class Generation {
 }
 
 /** Why a local plugin whose code changed in this run is not loaded again: Bun keeps the first code by its path. */
+/**
+ * What a described callback is, in the owner's words (`house plugin ls`, status, a request's error), by its path in what
+ * `describe` gave: the path itself goes to the log only, with the ref. Anything else is said as it is named.
+ */
+export function shownCallback(what: string): string {
+  if (!what.startsWith("describe.")) return what;
+  if (/^describe\.messenger\.platforms\[\d+\]\.valid$/.test(what)) return "its check of an owner id";
+  if (/^describe\.messenger\.platforms\[\d+\]\.botOf$/.test(what)) return "its check of whose a bot's credential is";
+  if (/^describe\.messenger\.kinds\[\d+\]\.schema \(a field's check\)$/.test(what)) return "its check of a channel's settings";
+  const field = /^describe\.messenger\.kinds\[\d+\]\.checks\.([^.]+)\.\w+$/.exec(what)?.[1];
+  if (field !== undefined) return /^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(field) ? `its check of a channel's ${field}` : "its check of a channel's field";
+  return "a check it gave";
+}
+
 /** What `describe` gives that answers with a promise, by its path: a field check's `accept` and `identify`. */
 const ASYNC_CHECK = /\.checks\.[^.]+\.(?:accept|identify)$/;
 
@@ -499,7 +513,7 @@ export class PluginHost {
     let words: string;
     try { words = this.deps.redact(String(error instanceof Error ? error.message : error)).slice(0, 500); } catch { words = "(its message withheld)"; }
     this.deps.log.error(`plugin ${entry.id}: ${what} failed (ref ${ref}): ${words}`);
-    return `${what} failed (ref ${ref})`;
+    return `${shownCallback(what)} failed (ref ${ref})`;
   }
 
   /** The plugin is failed: its generations end, its resources close, and `reason` says why. */

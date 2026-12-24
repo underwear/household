@@ -185,7 +185,7 @@ test("a local plugin whose owner-id check throws, with an owner on its platform 
     expect(started.running).toBe(true);
     expect((await callControl<{ ok?: boolean }>(started.socket!, "/reload").then(() => "reloaded", (error: Error) => error.message))).toBe("reloaded");
     const status = (await callControl<StatusReport>(started.socket!, "/status"))!;
-    expect(status.plugins).toEqual([{ id: "boxes", label: "boxes", state: "degraded", reason: expect.stringMatching(/valid failed \(ref [0-9a-f]{8}\)$/) }]);
+    expect(status.plugins).toEqual([{ id: "boxes", label: "boxes", state: "degraded", reason: expect.stringMatching(/^its check of an owner id failed \(ref [0-9a-f]{8}\)$/) }]);
   } finally {
     await stop(started);
   }
