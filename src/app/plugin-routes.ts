@@ -2,8 +2,8 @@ import { z } from "zod";
 import { HouseholdError } from "../core/errors";
 import { pluginSettings, type PluginManifest } from "../core/plugin-manifest";
 import type { ConfigStore } from "../infra/config-store";
-import type { PluginRecord } from "../infra/plugin-store";
-import { PluginFailure, type PluginHost, type PluginView } from "./plugin-host";
+import type { PluginRecord, PluginRecords } from "../infra/plugin-store";
+import { PluginFailure, type PendingView, type PluginHost, type PluginView } from "./plugin-host";
 import { matchSegments, routePlace } from "../core/plugin-route-paths";
 import type { PluginInstalls, PluginPreview } from "./plugin-installs";
 import { tabled, type RouteEntry } from "./route-table";
@@ -21,6 +21,8 @@ export const PLUGIN_ROUTES: readonly RouteEntry[] = [
   { method: "POST", pattern: /^\/api\/plugins\/[^/]+\/(?:enable|disable)$/ },
   { method: "PUT", pattern: /^\/api\/plugins\/[^/]+\/settings$/ },
   { method: "DELETE", pattern: /^\/api\/plugins\/[^/]+$/ },
+  { method: "GET", pattern: /^\/api\/plugins\/[^/]+\/pending$/ },
+  { method: "POST", pattern: /^\/api\/plugins\/[^/]+\/pending\/finish$/ },
 ];
 
 /** The list as the API gives it. */
@@ -38,6 +40,22 @@ export interface PluginToggleView {
   applying?: true;
 }
 
+/** The deleted bots' data a plugin still keeps (`GET /api/plugins/:id/pending`). */
+export interface PluginPendingView {
+  plugin: PluginView;
+  pending: PendingView[];
+}
+
+/** What finishing a plugin's pending data without its archive came to: the choice recorded on how many, and the plugin now. */
+export interface PluginFinishView {
+  plugin: PluginView;
+  /** The rows the owner's choice was recorded on now (one decided before keeps its first choice). */
+  recorded: number;
+  /** The rows still waiting after the reload (the plugin off: all of them, until it is next on). */
+  pending: PendingView[];
+  applying?: true;
+}
+
 /** What adding gave: a preview to confirm, or the plugin installed (off). */
 export type PluginAddView = { preview: PluginPreview } | { installed: Pick<PluginRecord, "id" | "version" | "digest"> };
 
@@ -48,6 +66,8 @@ const addBody = z.union([
   z.strictObject({ nonce: z.string().max(64), confirm: z.string().max(100) }),
 ]);
 const settingsBody = z.strictObject({ settings: z.record(z.string(), z.unknown()), merge: z.boolean().optional() });
+/** The owner's confirmed choice: their data deleted without the archive (the only way the route finishes them). */
+const finishBody = z.strictObject({ withoutArchive: z.literal(true) });
 
 /** Values typed as text (`house plugin set n=3`) read as the setting's declared type: a whole number, true or false. */
 function typed(manifest: PluginManifest, given: Record<string, unknown>): Record<string, unknown> {
@@ -61,8 +81,11 @@ function typed(manifest: PluginManifest, given: Record<string, unknown>): Record
 }
 
 export interface PluginRoutesDeps {
-  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf">;
+  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided">;
   installs: Pick<PluginInstalls, "preview" | "confirm" | "remove">;
+  /** Where the owner's choice on pending rows is recorded (none: there are no rows to finish). */
+  records?: Pick<PluginRecords, "finishWithoutArchive">;
+  now?: () => number;
   config: Pick<ConfigStore, "setPlugin" | "load">;
   /** The reload that applies a change (on the queue); waited for `applyWaitMs` at most. */
   apply(): Promise<unknown>;
@@ -89,7 +112,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
   };
   const answer = (surface: "admin" | "cli") => tabled(PLUGIN_ROUTES, async (request: Request): Promise<Response | undefined> => {
     try {
-      const [, , , rawId, action] = new URL(request.url).pathname.split("/");
+      const [, , , rawId, action, step] = new URL(request.url).pathname.split("/");
       if (rawId === undefined) {
         if (request.method === "GET") {
           const unknown = deps.host.unknownLocal();
@@ -109,6 +132,19 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         deps.installs.remove(id);
         deps.log(`plugin ${id}: its code removed (its data and record kept)`);
         return json({ removed: id });
+      }
+      if (action === "pending") {
+        if (request.method === "GET") return json({ plugin: viewOf(id)!, pending: deps.host.pending(id) } satisfies PluginPendingView);
+        // Finishing (§6.5, review item A): only the owner's confirmed choice recorded on the rows, and a reload. Nothing
+        // of the plugin runs here; its next activation (or the reload, while it is on) purges them, with no archive.
+        const body = finishBody.safeParse(await request.json().catch(() => undefined));
+        if (!body.success || step !== "finish") return json({ error: "confirm deleting their data without the archive: { withoutArchive: true }" }, 400);
+        if (deps.host.pending(id).length === 0) return json({ error: `plugin ${deps.host.label(id)} keeps no deleted bot's data waiting` }, 409);
+        const recorded = deps.records?.finishWithoutArchive?.(id, surface, (deps.now ?? Date.now)()) ?? 0;
+        deps.host.pendingDecided(id);
+        deps.log(`plugin ${id}: the owner chose to finish ${recorded} deleted bot's data without the archive (${surface})`);
+        const state = await applied();
+        return json({ plugin: viewOf(id)!, recorded, pending: deps.host.pending(id), ...state } satisfies PluginFinishView);
       }
       if (action === "settings") {
         const body = settingsBody.safeParse(await request.json().catch(() => undefined));

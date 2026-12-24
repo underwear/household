@@ -103,7 +103,7 @@ test("house plugin disable with Household stopped turns it off in household.yaml
 
 test("an error answered to the owner names no path", async () => {
   const routes = pluginRoutes({
-    host: { list: () => [], retry: () => false, label: (id) => id, knows: () => true, unknownLocal: () => undefined, manifestOf: () => undefined },
+    host: { list: () => [], retry: () => false, label: (id) => id, knows: () => true, unknownLocal: () => undefined, manifestOf: () => undefined, pending: () => [], pendingDecided: () => {} },
     installs: { preview: async () => { throw new HouseholdError("could not read /Users/someone/secret/plugins/notes/daemon.ts"); }, confirm: () => { throw new Error("no"); }, remove: () => {} },
     config: { setPlugin: async () => { throw new Error("no"); }, load: async () => { throw new Error("no"); } } as never,
     apply: async () => undefined, log: () => {},

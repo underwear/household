@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
-import type { PluginView } from "../app/plugin-host";
-import type { PluginAddView, PluginsView, PluginToggleView } from "../app/plugin-routes";
+import type { PendingView, PluginView } from "../app/plugin-host";
+import type { PluginAddView, PluginFinishView, PluginPendingView, PluginsView, PluginToggleView } from "../app/plugin-routes";
 import type { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
@@ -24,7 +24,11 @@ export const PLUGIN_USAGE = `  house plugin ls [--json]       the plugins: built
   house plugin disable <id>      turn a plugin off (with Household stopped too: household.yaml is edited)
   house plugin set <id> <name>=<value>...
                                  change a plugin's settings
-  house plugin remove <id>       remove a local plugin's code (it must be off): its data stays`;
+  house plugin remove <id>       remove a local plugin's code (it must be off): its data stays
+  house plugin pending <id> [--finish-without-archive] [--yes]
+                                 the deleted bots' data a plugin still keeps, archived and cleared when it is next on;
+                                 --finish-without-archive deletes it without the archive (when the archive keeps
+                                 failing), after you confirm`;
 
 const enc = encodeURIComponent;
 const pluginPath = (id: string) => `/api/plugins/${enc(id)}`;
@@ -38,7 +42,20 @@ export function pluginLines(view: PluginView): string[] {
     ...(view.grants.length ? [`  may: ${view.grants.map((grant) => grant.words).join("; ")}`] : []),
     ...(view.ports.length ? [`  listens on: ${view.ports.join(", ")}`] : []),
     ...(view.unstable ? ["  its contract is not frozen yet (a messenger): it works with this minor version of Household only"] : []),
+    ...(view.pending?.length ? [`  still keeps data of ${view.pending.length === 1 ? "a deleted bot" : `${view.pending.length} deleted bots`}: \`house plugin pending ${view.id}\``] : []),
   ];
+}
+
+/** Who chose to finish pending data without its archive, in the owner's words. */
+const decidedBy = (by: string) => (by === "cli" ? "with house plugin pending" : by === "admin" ? "in the admin" : by);
+
+/** One deleted bot's data a plugin still keeps, as `house plugin pending` shows it. */
+export function pendingLine(row: PendingView): string {
+  const since = new Date(row.since).toISOString().slice(0, 16).replace("T", " ");
+  const what = row.withoutArchive
+    ? `deleted without its archive when the plugin is next on (you chose so ${decidedBy(row.withoutArchive.by)})`
+    : row.archive ? `archived into ${inline(row.archive)}, then cleared` : "cleared (its files were deleted)";
+  return `  ${inline(row.house)}/${inline(row.pet)}  since ${since} UTC: ${what}`;
 }
 
 /** A question answered at the terminal: yes only on `y`; no terminal, no. */
@@ -107,7 +124,7 @@ export async function addPluginChannel(paths: Paths, house: string, values: Plug
 }
 
 /** Runs one of these commands; false when `command` is none of them. */
-export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlugin">, command: string | undefined, args: string[], values: { json?: boolean; yes?: boolean; override?: boolean }, confirm: (question: string) => Promise<boolean> = askYes): Promise<boolean> {
+export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlugin">, command: string | undefined, args: string[], values: { json?: boolean; yes?: boolean; override?: boolean; "finish-without-archive"?: boolean }, confirm: (question: string) => Promise<boolean> = askYes, request: <T>(method: "GET" | "POST", path: string, body?: unknown) => Promise<T> = (method, path, body) => api(paths, method, path, body)): Promise<boolean> {
   if (command !== "plugin") return false;
   const [verb, id, ...rest] = args;
   if (verb === "ls" && id === undefined) {
@@ -155,6 +172,24 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
   if (verb === "set" && id && rest.length > 0) {
     const answer = await api<{ settings: Record<string, unknown>; applying?: true }>(paths, "PUT", `${pluginPath(id)}/settings`, { settings: settingsOf(rest), merge: true });
     say(`plugin ${id}: settings now ${Object.entries(answer.settings).map(([name, value]) => `${name}=${inline(String(value))}`).join(", ") || "none"}`);
+    return true;
+  }
+  if (verb === "pending" && id && rest.length === 0) {
+    const view = await request<PluginPendingView>("GET", `${pluginPath(id)}/pending`);
+    if (values.json && !values["finish-without-archive"]) { sayJson(view); return true; }
+    const label = inline(view.plugin.label);
+    if (view.pending.length === 0) { say(`plugin ${label}: no deleted bot's data waiting`); return true; }
+    say(`plugin ${label} still keeps data of ${view.pending.length === 1 ? "a deleted bot" : `${view.pending.length} deleted bots`}: ${view.plugin.state === "active" || view.plugin.state === "degraded" ? "tried again at each reload" : "finished when it is next on"}`);
+    for (const row of view.pending) say(pendingLine(row));
+    if (!values["finish-without-archive"]) {
+      if (view.plugin.state === "failed" || view.plugin.state === "degraded") say(`if its archive keeps failing: \`house plugin pending ${id} --finish-without-archive\` deletes that data without it`);
+      return true;
+    }
+    if (!values.yes && !(await confirm(`Delete this data in ${label} without archiving it? What it kept of these bots is gone for good. [y/N] `))) throw new HouseholdError("nothing changed (add --yes to finish it without being asked)");
+    const done = await request<PluginFinishView>("POST", `${pluginPath(id)}/pending/finish`, { withoutArchive: true });
+    if (values.json) { sayJson(done); return true; }
+    const left = done.pending.length;
+    say(`plugin ${inline(done.plugin.label)}: recorded; ${left === 0 ? "its deleted bots' data is cleared, without the archive" : `${left === 1 ? "that data is" : `${left} of them are`} cleared without the archive when the plugin is next on`}${done.applying ? " (still applying: house status shows when it is done)" : ""}`);
     return true;
   }
   if (verb === "remove" && id && rest.length === 0) {

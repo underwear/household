@@ -50,7 +50,7 @@ export type { ChatWatchStartView, ChatWatchView };
 import type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView } from "../src/core/chat-view";
 import type { ApprovalView } from "../src/core/approval-records";
 import type { ApprovalsView, DecisionView } from "../src/app/approval-routes";
-import type { PluginsView, PluginToggleView } from "../src/app/plugin-routes";
+import type { PluginFinishView, PluginPendingView, PluginsView, PluginToggleView } from "../src/app/plugin-routes";
 export type { PluginView } from "../src/app/plugin-host";
 export type { ApprovalView, ApprovalsView, DecisionView };
 export type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView };
@@ -201,6 +201,9 @@ const parkedPath = (id: string) => `/api/parked/${id.split("/").map(encodeURICom
 export const api = {
   plugins: () => call<PluginsView>("GET", "/api/plugins"),
   togglePlugin: (id: string, on: boolean) => call<PluginToggleView>("POST", `/api/plugins/${encodeURIComponent(id)}/${on ? "enable" : "disable"}`, {}),
+  pluginPending: (id: string) => call<PluginPendingView>("GET", `/api/plugins/${encodeURIComponent(id)}/pending`),
+  /** The owner's confirmed choice: the deleted bots' data the plugin still keeps is deleted without its archive. */
+  finishPluginPending: (id: string) => call<PluginFinishView>("POST", `/api/plugins/${encodeURIComponent(id)}/pending/finish`, { withoutArchive: true }),
   parked: () => call<ParkedList>("GET", "/api/parked"),
   restoreParked: (id: string) => call<{ written: string[] }>("POST", `${parkedPath(id)}/restore`, {}),
   removeParked: (id: string) => call<{ removed: string }>("DELETE", parkedPath(id)),

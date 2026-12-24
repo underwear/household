@@ -10,6 +10,12 @@ import type { BundledPlugin } from "../../src/app/plugins";
 import { HomeArchive } from "../../src/infra/home-archive";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
+import { writeFileSync } from "node:fs";
+import { knownChannelKinds } from "../../src/app/kinds";
+import { pluginRoutes, type PluginFinishView, type PluginPendingView } from "../../src/app/plugin-routes";
+import { pendingLine, runPlugins } from "../../src/cli/plugins";
+import { ConfigStore } from "../../src/infra/config-store";
+import { resolvePaths } from "../../src/infra/paths";
 
 /*
  * Deleted bots' data a plugin still keeps (p3-design.md §6.5, the P3.2 re-review): its pending rows drained as it is
@@ -174,3 +180,91 @@ describe("while a plugin is on", () => {
     expect(host.botDataKeepersOff()).toEqual(["diary", "notes", "quiet"]);
   });
 });
+
+describe("the owner's way out: finishing without the archive (API and CLI)", () => {
+  /** A plugin whose archive keeps failing, with a deleted bot's data waiting; the routes and `house plugin` over them. */
+  async function failing() {
+    const calls: string[] = [];
+    const made = setup([notes(calls, { archive: true })]);
+    const { host, records, homes } = made;
+    await homes.writeArchived("work/old-20261201T000000Z", "memory.md", "kept");
+    records.addPending({ plugin: "notes", house: "work", pet: "old", incarnation: "i1", archive: "work/old-20261201T000000Z" }, Date.UTC(2026, 11, 1));
+    const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+    writeFileSync(paths.configFile, "plugins:\n  notes:\n    enabled: true\n");
+    const config = new ConfigStore(paths.configFile, knownChannelKinds);
+    await start(host, (await config.load()).plugins ?? {});
+    expect(view(host, "notes").state).toBe("failed");
+    const log: string[] = [];
+    const routes = pluginRoutes({ host, installs: { preview: async () => { throw new Error("no"); }, confirm: () => { throw new Error("no"); }, remove: () => {} }, config, records, now: () => 99, apply: async () => host.reconcile((await config.load()).plugins), log: (line) => log.push(line) });
+    const call = async <T>(method: string, path: string, body?: unknown, surface: "admin" | "cli" = "admin") => {
+      const response = (await routes(new Request(`http://household${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }) }), surface))!;
+      return { status: response.status, body: await response.json() as T };
+    };
+    return { ...made, calls, paths, config, call, log };
+  }
+
+  test("API: the rows listed; finishing needs the explicit choice, records it (who, when), and the reload tries the plugin again", async () => {
+    const { call, calls, records, host, log } = await failing();
+    const listed = await call<PluginPendingView>("GET", "/api/plugins/notes/pending");
+    expect(listed.body.pending).toEqual([{ house: "work", pet: "old", since: Date.UTC(2026, 11, 1), archive: "work/old-20261201T000000Z" }]);
+    expect(listed.body.plugin).toMatchObject({ id: "notes", state: "failed" });
+    for (const body of [undefined, {}, { withoutArchive: false }, { withoutArchive: true, more: 1 }]) {
+      expect(await call("POST", "/api/plugins/notes/pending/finish", body)).toEqual({ status: 400, body: { error: "confirm deleting their data without the archive: { withoutArchive: true }" } });
+    }
+    expect(records.pendingOf("notes")[0]!.withoutArchive).toBeUndefined();
+    const done = await call<PluginFinishView>("POST", "/api/plugins/notes/pending/finish", { withoutArchive: true });
+    expect(done.status).toBe(200);
+    expect(done.body).toMatchObject({ recorded: 1, pending: [], plugin: { state: "active" } });
+    expect(calls).toEqual(["archive work/old", "purge work/old"]);
+    expect(view(host, "notes").pending).toBeUndefined();
+    expect(log).toContain("plugin notes: the owner chose to finish 1 deleted bot's data without the archive (admin)");
+    // Nothing left: said so.
+    expect(await call("POST", "/api/plugins/notes/pending/finish", { withoutArchive: true })).toEqual({ status: 409, body: { error: "plugin Notes keeps no deleted bot's data waiting" } });
+    expect((await call("GET", "/api/plugins/ghost/pending")).status).toBe(404);
+  });
+
+  test("the plugin off: the choice is only recorded; its rows wait for it to be turned on", async () => {
+    const { call, config, records, host } = await failing();
+    await config.setPlugin("notes", { enabled: false });
+    await host.reconcile((await config.load()).plugins);
+    const done = await call<PluginFinishView>("POST", "/api/plugins/notes/pending/finish", { withoutArchive: true }, "cli");
+    expect(done.body).toMatchObject({ recorded: 1, pending: [{ pet: "old", withoutArchive: { by: "cli", at: 99 } }] });
+    expect(records.pendingOf("notes")).toHaveLength(1);
+  });
+
+  test("CLI: house plugin pending lists them; --finish-without-archive asks first, and does nothing unless confirmed", async () => {
+    const { call, paths, config, records, calls } = await failing();
+    const said: string[] = [];
+    const say = (line: string) => said.push(line);
+    const request = async <T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> => {
+      const answer = await call<T>(method, path, body, "cli");
+      if (answer.status !== 200) throw new Error((answer.body as { error: string }).error);
+      return answer.body;
+    };
+    const run = (values: Record<string, boolean>, confirm: (question: string) => Promise<boolean>) => runPlugins(paths, config, "plugin", ["pending", "notes"], values, confirm, request);
+    const out = await captured(say, () => run({}, async () => { throw new Error("not asked"); }));
+    expect(out).toBe(true);
+    expect(said).toEqual([
+      "plugin Notes still keeps data of a deleted bot: finished when it is next on",
+      pendingLine({ house: "work", pet: "old", since: Date.UTC(2026, 11, 1), archive: "work/old-20261201T000000Z" }),
+      "if its archive keeps failing: `house plugin pending notes --finish-without-archive` deletes that data without it",
+    ]);
+    expect(said[1]).toBe("  work/old  since 2026-12-01 00:00 UTC: archived into work/old-20261201T000000Z, then cleared");
+    const asked: string[] = [];
+    await expect(run({ "finish-without-archive": true }, async (question) => { asked.push(question); return false; })).rejects.toThrow("nothing changed (add --yes to finish it without being asked)");
+    expect(asked).toEqual(["Delete this data in Notes without archiving it? What it kept of these bots is gone for good. [y/N] "]);
+    expect(records.pendingOf("notes")[0]!.withoutArchive).toBeUndefined();
+    said.length = 0;
+    await captured(say, () => run({ "finish-without-archive": true }, async () => true));
+    expect(said.at(-1)).toBe("plugin Notes: recorded; its deleted bots' data is cleared, without the archive");
+    expect(records.pendingOf("notes")).toEqual([]);
+    expect(calls).toEqual(["archive work/old", "purge work/old"]);
+  });
+});
+
+/** Runs `fn` with the CLI's output lines (console.log, which the CLI's print module writes to) handed to `say`. */
+async function captured<T>(say: (line: string) => void, fn: () => Promise<T>): Promise<T> {
+  const log = console.log;
+  console.log = (...args: unknown[]) => say(args.map(String).join(" "));
+  try { return await fn(); } finally { console.log = log; }
+}

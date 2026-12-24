@@ -84,4 +84,5 @@ export const OPTIONS = {
   all: { type: "boolean" },
   fingerprint: { type: "string" },
   override: { type: "boolean" },
+  "finish-without-archive": { type: "boolean" },
 } as const;
