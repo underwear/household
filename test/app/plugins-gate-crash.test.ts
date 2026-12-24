@@ -130,3 +130,20 @@ test("two crash loops soon after starting, from no plugin's code: the third star
   expect(await runPlugins(paths, new ConfigStore(paths.configFile, knownChannelKinds), "plugin", ["disable", "quiet"], {})).toBe(true);
   expect(readFileSync(paths.configFile, "utf8")).toContain("  quiet:\n    enabled: false # on for now\n");
 }, 60_000);
+
+test("a rejection nothing handled from a local plugin's code once Household runs: Household runs on, that plugin is failed by ref, the others work", async () => {
+  // Its activation leaves a timer whose promise fails after the start finished.
+  const { dirs } = household("stray", "export const activate = (ctx) => { ctx.timers.timeout(() => { void Promise.reject(new Error(\"a stray from the plugin\")); }, 300); return undefined; };\n");
+  const started = await start(dirs);
+  try {
+    expect(started.running).toBe(true);
+    const plugins = async () => Object.fromEntries(((await callControl<{ status: number; body: { plugins: { id: string; state: string; reason?: string }[] } }>(started.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins).map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state]));
+    const deadline = Date.now() + 5000;
+    while ((await plugins()).stray === "active" && Date.now() < deadline) await Bun.sleep(25);
+    expect(await plugins()).toEqual({ "http-channel": "active", memory: "active", stray: expect.stringMatching(/^failed: an error nothing handled came from its code \(ref [0-9a-f]{8}\); turn it on again to try it once more$/) });
+    expect((await callControl<StatusReport>(started.socket!, "/status"))!.state).toBe("running");
+  } finally {
+    await stop(started);
+  }
+  expect(await started.output).toContain("a stray from the plugin");
+}, 30_000);
