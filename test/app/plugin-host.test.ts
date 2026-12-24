@@ -668,6 +668,23 @@ describe("re-review fixes", () => {
     expect(messenger.reconcile([wanted("home", "y")], new Set()).get("home/y")).toEqual({ problem: "plugin Chatty: it gave a channel it opened for another workspace" });
   });
 
+  test("an old activation's wrapper does not stop the channel object a newer activation runs", async () => {
+    let stops = 0;
+    const own = { ...channelOf(), stop: async () => { stops++; } };
+    const { host } = setup({ bundled: [bundled("chatty", { activate: () => ({ messenger: { reconcile: () => new Map([["work/x", { channel: own }]]) } }) }, { grants: ["messenger"] })] });
+    await start(host, on("chatty"));
+    const open = () => (host.messengers()[0]!.reconcile([wanted("work", "x")], new Set()).get("work/x") as unknown as { channel: { stop(): Promise<void> } }).channel;
+    const first = open();
+    await host.reconcile({});
+    await host.reconcile(on("chatty"));
+    const second = open();
+    expect(second).not.toBe(first);
+    await first.stop(); // core closing what it held from before: the object runs under the new activation now
+    expect(stops).toBe(0);
+    await second.stop();
+    expect(stops).toBe(1);
+  });
+
   test("parsed(): plugins waiting for their turn to activate leave the parse phase (their pid gone, their deaths kept)", async () => {
     const { host, stateDir } = setup({ bundled: [bundled("alpha", { describe: () => ({}), activate: () => undefined })] });
     host.discover();

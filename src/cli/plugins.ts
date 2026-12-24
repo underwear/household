@@ -85,6 +85,9 @@ async function secretsAsked(fields: { key: string; label: string }[]): Promise<R
 export async function addPluginChannel(paths: Paths, house: string, values: PluginChannelValues, deps: { api: <T>(method: "GET" | "POST", path: string, body?: unknown) => Promise<T>; secrets: (fields: { key: string; label: string }[]) => Promise<Record<string, string>> } = { api: (method, path, body) => api(paths, method, path, body), secrets: secretsAsked }): Promise<string> {
   const me = await deps.api<{ channelKinds: { kind: string; chat: { key: string; label: string; secret?: true }; fields: { key: string; label: string; secret?: true }[] }[] }>("GET", "/api/me");
   const spec = me.channelKinds.find((each) => each.kind === values.kind);
+  // Not known now (its plugin off or failed, or no such kind): which of its fields are secret is not known either, so
+  // nothing given is taken; said before any of it is read.
+  if (!spec) throw new HouseholdError(`channel kind ${inline(values.kind)} is not one Household knows now: if a plugin brings it, turn the plugin on first (\`house plugin ls\`), then add the channel; give no field on the command line before that`);
   const secret = [...(spec?.fields ?? []), ...(spec?.chat.secret ? [spec.chat] : [])].filter((field) => field.secret);
   const fields: Record<string, string> = {};
   for (const pair of values.setting ?? []) {

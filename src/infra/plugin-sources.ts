@@ -167,28 +167,39 @@ export interface PluginTranspiler {
 /** What a module specifier's attributes may say: data imported as data, nothing else (`type: "macro"` runs code). */
 const ALLOWED_ATTRIBUTES = new Set(["type:json", "type:text"]);
 
-/** The index past whitespace and comments (block and line) from `at` in `code`. */
-function pastTrivia(code: string, at: number): number {
+/**
+ * The index past whitespace and comments (block and line) from `at` in `code`, looking at most `ATTRIBUTE_SPAN`
+ * characters on: undefined when it would go further (what follows is not looked for, and is refused).
+ */
+function pastTrivia(code: string, at: number, limit = at + ATTRIBUTE_SPAN): number | undefined {
   for (;;) {
-    while (at < code.length && /\s/.test(code[at]!)) at++;
-    if (code.startsWith("/*", at)) { const end = code.indexOf("*/", at + 2); at = end < 0 ? code.length : end + 2; continue; }
-    if (code.startsWith("//", at)) { const end = code.indexOf("\n", at); at = end < 0 ? code.length : end + 1; continue; }
+    while (at < code.length && at <= limit && /\s/.test(code[at]!)) at++;
+    if (at > limit) return undefined;
+    // Each search within the window only (never to the file's end: a match per word would make it quadratic).
+    if (code.startsWith("/*", at)) { const end = code.slice(at + 2, limit + 2).indexOf("*/"); if (end < 0) return undefined; at = at + 2 + end + 2; continue; }
+    if (code.startsWith("//", at)) { const end = code.slice(at, limit + 1).indexOf("\n"); if (end < 0) return undefined; at = at + end + 1; continue; }
     return at;
   }
 }
 
-/** The text of the braces opening at `open` (`{`) up to its `}`, comments taken out; quoted text kept whole. */
-function bracesText(code: string, open: number): { body: string; end: number } {
+/**
+ * The text of the braces opening at `open` (`{`) up to its `}`, comments taken out, quoted text kept whole; undefined
+ * when no `}` closes them within `ATTRIBUTE_SPAN` characters (an attribute is short).
+ */
+function bracesText(code: string, open: number): string | undefined {
+  const limit = open + ATTRIBUTE_SPAN;
   let body = "";
   let at = open + 1;
-  while (at < code.length) {
-    const next = pastTrivia(code, at);
+  while (at < code.length && at <= limit) {
+    const next = pastTrivia(code, at, limit);
+    if (next === undefined) return undefined;
     if (next > at) { body += " "; at = next; continue; }
     const char = code[at]!;
-    if (char === "}") return { body, end: at };
+    if (char === "}") return body;
     if (char === '"' || char === "'" || char === "`") {
       let end = at + 1;
-      while (end < code.length && code[end] !== char) end += code[end] === "\\" ? 2 : 1;
+      while (end < code.length && end <= limit && code[end] !== char) end += code[end] === "\\" ? 2 : 1;
+      if (end > limit) return undefined;
       body += code.slice(at, end + 1);
       at = end + 1;
       continue;
@@ -196,7 +207,7 @@ function bracesText(code: string, open: number): { body: string; end: number } {
     body += char;
     at++;
   }
-  return { body, end: code.length };
+  return undefined;
 }
 
 /**
@@ -212,12 +223,15 @@ function sourceProblems(file: string, code: string): ScanProblem[] {
     problems.push({ file, line: lineOf(code, match.index), what: "a macro is not allowed: it runs code as the plugin is read" });
     break;
   }
+  // The first refused attribute of the file is said; the check stops there (each look is bounded: linear in all).
   for (const match of code.matchAll(/\b(?:with|assert)\b/g)) {
     const open = pastTrivia(code, match.index + match[0].length);
-    if (code[open] !== "{") continue;
-    const { body } = bracesText(code, open);
-    const said = body.replace(/["'`\s]/g, "").replace(/,$/, "");
-    if (!ALLOWED_ATTRIBUTES.has(said)) problems.push({ file, line: lineOf(code, match.index), what: `an import attribute ${JSON.stringify(body.replace(/\s+/g, " ").trim().slice(0, 60))} is not allowed: only type "json" or "text"` });
+    if (open !== undefined && code[open] !== "{") continue;
+    const body = open === undefined ? undefined : bracesText(code, open);
+    const said = body?.replace(/["'`\s]/g, "").replace(/,$/, "");
+    if (said !== undefined && ALLOWED_ATTRIBUTES.has(said)) continue;
+    problems.push({ file, line: lineOf(code, match.index), what: body === undefined ? `an import attribute that is not short and plain is not allowed: only type "json" or "text"` : `an import attribute ${JSON.stringify(body.replace(/\s+/g, " ").trim().slice(0, 60))} is not allowed: only type "json" or "text"` });
+    break;
   }
   return problems;
 }
@@ -232,8 +246,19 @@ const OUTPUT_PATTERNS: readonly { pattern: RegExp; what: string }[] = [
   { pattern: /\bFunction\s*\(/g, what: "Function() (code made from text) is not allowed" },
 ];
 
-/** The 1-based line of offset `at` in `text`. */
-const lineOf = (text: string, at: number) => text.slice(0, at).split("\n").length;
+/** The most one source file may be: it is read whole, and scanned before the owner says anything. */
+export const MAX_SOURCE_BYTES = 1024 * 1024;
+/** The most problems a folder's scan collects: past these it stops (each one may be costly to place). */
+export const MAX_SCAN_PROBLEMS = 20;
+/** How far past `with`/`assert` an attribute's braces may be, and how long their text: past it, refused. */
+const ATTRIBUTE_SPAN = 200;
+
+/** The 1-based line of offset `at` in `text`: for the few problems reported, never in a loop over a file. */
+const lineOf = (text: string, at: number) => {
+  let line = 1;
+  for (let index = text.indexOf("\n"); index >= 0 && index < at; index = text.indexOf("\n", index + 1)) line++;
+  return line;
+};
 
 /** The source's line holding what the output's line `line` holds, when it is found there; else the output's. */
 function sourceLine(source: string, output: string, outputLine: number, match: string): number {
@@ -284,6 +309,8 @@ export function scanPluginFolder(root: string, transpiler: (loader: "ts" | "tsx"
     if (refused) { problems.push({ file: entry.rel, what: `${refused} is not allowed in a plugin` }); continue; }
     if (name.toLowerCase() === "package.json" && entry.rel !== "package.json") { problems.push({ file: entry.rel, what: "a package.json inside the plugin's folder is not allowed: it would change how its files load" }); continue; }
     if (!SOURCE.has(ext)) continue;
+    if (problems.length >= MAX_SCAN_PROBLEMS) { problems.push({ file: ".", what: "and more problems, not looked at one by one" }); break; }
+    if (entry.size > MAX_SOURCE_BYTES) { problems.push({ file: entry.rel, what: `${entry.size} bytes: a source file of a plugin is at most ${MAX_SOURCE_BYTES / 1024 / 1024} MiB` }); continue; }
     const code = new TextDecoder().decode(readNoFollow(entry.path, entry.rel));
     problems.push(...sourceProblems(entry.rel, code));
     const reader = transpiler(loaderOf(ext));
@@ -294,20 +321,22 @@ export function scanPluginFolder(root: string, transpiler: (loader: "ts" | "tsx"
       problems.push({ file: entry.rel, what: `it does not parse (${String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 200)})` });
       continue;
     }
+    // Its line found only for the one problem said (the check stops at a file's first): linear however many imports.
     const lineOfImport = (specifier: string) => {
       const at = code.indexOf(JSON.stringify(specifier).slice(1, -1));
       return at >= 0 ? lineOf(code, at) : undefined;
     };
     for (const { path, kind } of imports) {
+      const problem = kind === "require-call" || kind === "require-resolve" ? "require() is not allowed: import with a relative path and its extension" : specifierProblem(root, entry.rel, path, files);
+      if (!problem) continue;
       const line = lineOfImport(path);
-      if (kind === "require-call" || kind === "require-resolve") { problems.push({ file: entry.rel, ...(line ? { line } : {}), what: "require() is not allowed: import with a relative path and its extension" }); continue; }
-      const problem = specifierProblem(root, entry.rel, path, files);
-      if (problem) problems.push({ file: entry.rel, ...(line ? { line } : {}), what: problem });
+      problems.push({ file: entry.rel, ...(line ? { line } : {}), what: problem });
+      break;
     }
     sources.push({ rel: entry.rel, code, reader, imports });
   }
   // A folder refused so far is never transformed, no file of it: transforming is where Bun would run a macro.
-  if (problems.length) return problems;
+  if (problems.length) return capped(problems);
   for (const { rel, code, reader, imports } of sources) {
     let output: string;
     try {
@@ -332,7 +361,12 @@ export function scanPluginFolder(root: string, transpiler: (loader: "ts" | "tsx"
       problems.push({ file: rel, line: at ? sourceLine(code, output, lineOf(output, at.index), "import(") : 1, what: "a computed import() is not allowed: import each file by its relative path" });
     }
   }
-  return problems;
+  return capped(problems);
+}
+
+/** At most `MAX_SCAN_PROBLEMS`, then one entry saying there are more (the folder is refused either way). */
+function capped(problems: ScanProblem[]): ScanProblem[] {
+  return problems.length <= MAX_SCAN_PROBLEMS ? problems : [...problems.slice(0, MAX_SCAN_PROBLEMS), { file: ".", what: "and more problems, not looked at one by one" }];
 }
 
 /** A folder Household or a bot owns, that a plugin's source may neither be inside nor hold. */

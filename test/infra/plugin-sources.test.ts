@@ -213,3 +213,38 @@ describe("a source that overlaps a folder a bot or Household owns", () => {
     expect(sourceOverlap(tempDir(), guarded)).toBeUndefined();
   });
 });
+
+describe("the scan's cost is bounded, whatever a folder holds (it runs before the owner says anything)", () => {
+  const filled = (pattern: string, bytes: number) => pattern.repeat(Math.floor(bytes / pattern.length));
+
+  test("files of hostile patterns at the 1 MiB limit are scanned in well under a second each", () => {
+    const limit = 1024 * 1024 - 1024;
+    const root = folder({
+      "attrs.ts": filled('with{"', limit),
+      "open.ts": filled("with/*", limit),
+      "lines.ts": filled("with//\n", limit),
+      "assert.ts": filled("assert { type: 'json' } ", limit),
+      "bare.ts": Array.from({ length: 20_000 }, (_, at) => `import "pkg${at}";`).join("\n"),
+      "relative.ts": Array.from({ length: 20_000 }, (_, at) => `import "./f${at}.ts";`).join("\n"),
+    });
+    const started = performance.now();
+    const found = scanPluginFolder(root);
+    const took = performance.now() - started;
+    expect(took).toBeLessThan(2000);
+    expect(found.length).toBeGreaterThan(0);
+    expect(found.length).toBeLessThanOrEqual(21);
+  }, 30_000);
+
+  test("a source file over 1 MiB is refused by its size, unread; problems stop at twenty, then one line says so", () => {
+    expect(problems({ "big.ts": "x".repeat(1024 * 1024 + 1) })).toContain("big.ts: 1048577 bytes: a source file of a plugin is at most 1 MiB");
+    const many = Object.fromEntries(Array.from({ length: 30 }, (_, at) => [`f${at}.ts`, 'import "pad";\n']));
+    const found = problems(many);
+    expect(found).toHaveLength(21);
+    expect(found.at(-1)).toBe(".: and more problems, not looked at one by one");
+  });
+
+  test("an attribute whose braces do not close within a short span is refused", () => {
+    expect(problems({ "daemon.ts": `import x from "./notes.txt" with { type: "json"${" ".repeat(300)} };\nexport const n = x;\n`, "notes.txt": "hi" }).join("\n")).toContain("an import attribute that is not short and plain is not allowed");
+    expect(problems({ "daemon.ts": `import x from "./notes.txt" with /*${"c".repeat(300)}*/ { type: "ts" };\nexport const n = x;\n`, "notes.txt": "hi" }).join("\n")).toContain("an import attribute that is not short and plain is not allowed");
+  });
+});

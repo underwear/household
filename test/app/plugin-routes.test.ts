@@ -128,4 +128,9 @@ test("house channel add for a plugin's kind: its secret fields never on the comm
   expect(await addPluginChannel(paths, "work", { kind: "chat-room", chat: "lobby", setting: ["label=Lobby"], pets: ["sibling"] }, deps)).toBe("workspace 'work' is in chat lobby (bots: sibling)");
   expect(asked).toEqual([["token"]]);
   expect(calls.at(-1)).toEqual({ method: "POST", path: "/api/houses/work/channels", body: { label: "Lobby", token: "room-1", kind: "chat-room", chat: "lobby", pets: ["sibling"] } });
+  // A kind the running Household does not list (its plugin off or failed): refused before any field is read or sent.
+  const before = calls.length;
+  await expect(addPluginChannel(paths, "work", { kind: "other-room", chat: "lobby", setting: ["token=room-9"] }, deps)).rejects.toThrow("channel kind other-room is not one Household knows now: if a plugin brings it, turn the plugin on first");
+  expect(calls.slice(before).filter((call) => call.method === "POST")).toEqual([]);
+  expect(asked).toEqual([["token"]]);
 });
