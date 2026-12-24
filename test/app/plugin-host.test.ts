@@ -619,6 +619,26 @@ describe("review fixes", () => {
     expect(host.switches()).toEqual([]);
   });
 
+  test("its prompt section: where its switch is on, as data its activation gave; refused when it is no section; gone once it is off", async () => {
+    const houses = [{ name: "work", pets: [{ name: "sibling" }], features: {} }, { name: "home", pets: [{ name: "cat" }], features: { memo: false } }] as unknown as House[];
+    const prompt = { title: "Memo", for: "bot-and-helpers", text: "- Your memo: memo_add." };
+    const { host } = setup({ houses, bundled: [
+      bundled("memo", { activate: () => ({ prompt }) }, { grants: ["bot-context"], provides: { switch: { label: "Memo", description: "Notes.", default: true } } }),
+      bundled("blank", { activate: () => ({ prompt: { title: "Two\nlines", for: "bot", text: "x" } }) }, { grants: ["bot-context"] }),
+      bundled("gaps", { activate: () => ({ prompt: { title: "Gaps", for: "bot", text: "a\n\nb" } }) }, { grants: ["bot-context"] }),
+      bundled("ungranted", { activate: () => ({ prompt }) }),
+    ] });
+    await start(host, on("memo", "blank", "gaps", "ungranted"));
+    expect(host.promptSections("work")).toEqual([prompt]);
+    expect(host.promptSections("home")).toEqual([]);
+    for (const id of ["blank", "gaps"]) expect(view(host, id)).toMatchObject({ state: "failed", reason: "its prompt needs a title of one short line, and a text of at most 4000 characters with no blank line" });
+    expect(view(host, "ungranted")).toMatchObject({ state: "failed", reason: "it contributes prompt without the grant bot-context" });
+    prompt.text = "changed after activate";
+    expect(host.promptSections("work")[0]!.text).toBe("- Your memo: memo_add."); // its copy, as it was checked
+    await host.reconcile({});
+    expect(host.promptSections("work")).toEqual([]);
+  });
+
   test("a plugin's tool named as one of Household's own is refused; a captured tool is unavailable once it is off", async () => {
     const tool = (name: string) => ({ name, description: "d", inputSchema: { type: "object" as const }, call: async () => "ok" });
     const stateDir = tempDir();

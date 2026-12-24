@@ -7,6 +7,7 @@ import type { MessengerContribution, MessengerDescription, Opened } from "../cor
 import type { House } from "../core/household";
 import type { RegisteredFeature } from "../core/house-features";
 import type { ContextBlock } from "../core/context";
+import type { ContributedSection } from "../core/prompts";
 import { block, tagFreeJson } from "../core/tags";
 import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { ManifestError, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
@@ -37,6 +38,8 @@ const TIMER_FAILURES = 3;
 const TIMER_WINDOW_MS = 10 * 60_000;
 /** The most a plugin's context block may hold (its value as JSON): what a bot is sent with its messages. */
 export const CONTEXT_MAX_CHARS = 64 * 1024;
+/** The longest text of a plugin's prompt section: what every agent it reaches is told at the start of each session. */
+export const PROMPT_MAX_CHARS = 4000;
 /** Names a tool's input may not have at any depth: who calls comes from core, never from arguments. */
 const IDENTITY_PROPERTIES = new Set(["house", "workspace", "pet", "bot", "agent"]);
 
@@ -788,6 +791,7 @@ export class PluginHost {
     if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
     if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
     if (given.prompt !== undefined && (typeof given.prompt?.title !== "string" || typeof given.prompt?.text !== "string" || !["bot", "bot-and-helpers"].includes(given.prompt?.for))) return "its prompt needs a title, a text and whom it is for (`bot` or `bot-and-helpers`)";
+    if (given.prompt !== undefined && (!/^[^\p{Cc}\p{Cf}]{1,80}$/u.test(given.prompt.title) || !given.prompt.text.trim() || given.prompt.text.length > PROMPT_MAX_CHARS || given.prompt.text.includes("\n\n"))) return `its prompt needs a title of one short line, and a text of at most ${PROMPT_MAX_CHARS} characters with no blank line`;
     if (given.routes !== undefined && (!Array.isArray(given.routes) || given.routes.some((route) => typeof route?.handle !== "function" || typeof route?.path !== "string" || !["GET", "POST", "PUT", "DELETE"].includes(route?.method)))) return "its routes need a method, a path and handle()";
     return undefined;
   }
@@ -1108,6 +1112,19 @@ export class PluginHost {
       }
     }
     return out;
+  }
+
+  /**
+   * The prompt sections of the plugins on (`Contributions.prompt`), in id order, for the agents of `house`: each plugin's
+   * switch on there. Data its activation gave (copied, checked then): no code of it runs here. Changing them changes the
+   * agents' instructions, and so restarts them between turns, as a feature switched does.
+   */
+  promptSections(house: string): ContributedSection[] {
+    const workspace = this.deps.houses().find((each) => each.name === house);
+    return this.sorted().flatMap((entry) => {
+      const prompt = entry.activation?.gen.alive ? entry.activation.contributions.prompt : undefined;
+      return prompt && this.switchOn(entry, workspace) ? [{ title: prompt.title, for: prompt.for, text: prompt.text }] : [];
+    });
   }
 
   /** What a plugin's `context.read` gave, checked: a revision and a value core can render, within its bound. */

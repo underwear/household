@@ -101,3 +101,20 @@ test("a bot in a one-way channel is told what its closing words do there", () =>
   expect(systemPrompt({ role: pet, features: none, oneWay: true })).toContain(line);
   expect(systemPrompt({ role: pet, features: none })).not.toContain(line);
 });
+
+test("a plugin's section comes right after Household's Memory, for the roles it names; never a scout's", () => {
+  const contributed = [
+    { title: "Notes", for: "bot-and-helpers" as const, text: "- Your notes: notes_add." },
+    { title: "Bots only", for: "bot" as const, text: "- Only a bot hears this." },
+  ];
+  const text = systemPrompt({ role: pet, features: all, contributed });
+  expect(headings(text)).toEqual(["Household runs you in a VM of your own and connects you to your human's chats.", "Messages", "Who to trust", "Answering", "Your workspace", "Your standing instructions", "Memory", "Notes", "Bots only", "Scouts", "Sideworkers", "HTTP previews", "Schedules", "Network", "Secrets", "Your VM", "Shared folders", "Skills"]);
+  expect(text).toContain("\n\nNotes\n- Your notes: notes_add.\n\n");
+  const sideworker = systemPrompt({ role: worker, features: all, contributed });
+  expect(sideworker).toContain("\n\nNotes\n- Your notes: notes_add.\n\n");
+  expect(sideworker).not.toContain("Bots only");
+  const scouting = systemPrompt({ role: scout, features: all, contributed });
+  expect(scouting).toBe(systemPrompt({ role: scout, features: all }));
+  // None contributed: the prompt as it always was.
+  expect(systemPrompt({ role: pet, features: all, contributed: [] })).toBe(systemPrompt({ role: pet, features: all }));
+});
