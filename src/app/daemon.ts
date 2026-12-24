@@ -3224,7 +3224,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   await signalled.promise;
   try {
     await daemon.stop();
-    try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }
+    // A stop for unexpected errors (a crash loop: exit 1) is no clean one: the exit it just recorded must stay, so two in
+    // a row soon after starting keep the plugins they point at off (p3-design.md §3.6).
+    if (exitCode === 0) try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }
   } finally {
     strays.remove();
     history.stop();

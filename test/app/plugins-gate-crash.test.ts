@@ -1,0 +1,132 @@
+import { expect, test } from "bun:test";
+import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { StatusReport } from "../../src/app/daemon";
+import { knownChannelKinds } from "../../src/app/kinds";
+import { pluginsDir } from "../../src/app/plugin-host";
+import { runPlugins } from "../../src/cli/plugins";
+import { ConfigStore } from "../../src/infra/config-store";
+import { callControl } from "../../src/infra/control-socket";
+import { digestPluginFolder } from "../../src/infra/plugin-sources";
+import { resolvePaths } from "../../src/infra/paths";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { tempDir } from "../helpers";
+import { localPlugin } from "./plugins-gate-fixture";
+
+/*
+ * The step-3 gate (p3-design.md §10), M1 crash safety with Household as a process of its own (`house start` over a fake
+ * VM runtime, test/app/run-daemon.ts): a local plugin that kills the start in its load, describe or activate, twice, is
+ * kept failed by the third start, which says the phase (and blames no plugin that ran before it); `house plugin enable`
+ * clears the mark and tries it again. (In its config parse: not yet, see the todo below.) Two crash loops soon after starting, from no plugin's code, keep the local plugins off and Household's
+ * own on. `house plugin disable` with Household stopped edits household.yaml. (A stray rejection, the rate-limited log,
+ * the exit after six uncaught exceptions and one before the start finished: test/app/stray-errors.test.ts and, as a
+ * process, test/app/daemon.test.ts; attribution by a bundled plugin's source path in the compiled binary:
+ * test/scripts/release-build.test.ts.)
+ */
+
+/** A scratch Household: its config (plugin `id` on) and state, with the local plugin `id` added as `house plugin add` leaves it. */
+function household(id: string, daemon: string, household: Record<string, unknown> = {}, config = "") {
+  const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
+  const paths = resolvePaths(dirs);
+  writeFileSync(paths.configFile, `daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nplugins:\n  ${id}:\n    enabled: true\n${config}`);
+  const folder = join(pluginsDir(paths.stateDir), id);
+  cpSync(localPlugin(id, daemon, household), folder, { recursive: true });
+  const store = new SqliteStore(paths.database);
+  try { store.plugins.put({ id, version: "1.0.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt: 1 }); } finally { store.close(); }
+  return { dirs, paths };
+}
+
+/** `house start` as a process; resolves once it runs (its control socket answers "running") or has exited. */
+async function start(dirs: Record<string, string>, env: Record<string, string> = {}) {
+  const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, ...env }, stdout: "pipe", stderr: "pipe" });
+  const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]).then((parts) => parts.join(""));
+  const socket = resolvePaths(dirs).socket;
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    if (proc.exitCode !== null) return { proc, output, running: false };
+    const status = await callControl<StatusReport>(socket, "/status").catch(() => undefined);
+    if (status?.state === "running") return { proc, output, running: true, socket };
+    if (Date.now() > deadline) { proc.kill(); throw new Error(`Household neither ran nor exited: ${await output}`); }
+    await Bun.sleep(25);
+  }
+}
+
+/** Stops a running one (SIGTERM, as its service manager does) and waits for its exit. */
+async function stop(started: Awaited<ReturnType<typeof start>>) {
+  started.proc.kill("SIGTERM");
+  await started.proc.exited;
+}
+
+/** A start that dies: its exit code, never 0. */
+async function dies(dirs: Record<string, string>, env: Record<string, string> = {}) {
+  const started = await start(dirs, env);
+  if (started.running) { await stop(started); throw new Error("it ran"); }
+  expect(await started.proc.exited).not.toBe(0);
+}
+
+/** What a plugin that kills the process does in each phase, until the start is told not to (`KILLER_SPARED`). */
+const KILL = "if (!process.env.KILLER_SPARED) process.exit(1);";
+/*
+ * Not yet: a plugin whose config-parse callback kills the start. The start parses household.yaml with the plugins'
+ * kinds only at its first reload, after every plugin registered (which forgets its deaths): a callback that exits there
+ * is never counted, and one whose error is attributed to it is counted once per start, as phase load, so the start dies
+ * at every try and the third never keeps it failed. Reported with the gate (a design question for the breaker).
+ */
+test.todo("a local plugin whose config-parse callback kills the start twice is kept failed by the third start, which says the phase parse");
+
+const PHASES = {
+  load: { daemon: `${KILL}\nexport const activate = () => undefined;\n`, household: {}, config: "" },
+  describe: { daemon: `export const describe = () => { ${KILL} return {}; };\nexport const activate = () => undefined;\n`, household: {}, config: "" },
+  activate: { daemon: `export const activate = () => { ${KILL} return undefined; };\n`, household: {}, config: "" },
+} as const;
+
+test.each(Object.keys(PHASES) as (keyof typeof PHASES)[])("a local plugin that kills the start in its %s twice is kept failed by the third start, which says the phase; house plugin enable clears the mark and tries it again", async (phase) => {
+  const { daemon, household: manifest, config } = PHASES[phase];
+  const { dirs } = household("killer", daemon, manifest, config);
+  await dies(dirs);
+  await dies(dirs);
+  const third = await start(dirs);
+  try {
+    expect(third.running).toBe(true);
+    const status = (await callControl<StatusReport>(third.socket!, "/status"))!;
+    // It alone: the HTTP channel and memory, which loaded and described before it, are not blamed.
+    expect(status.plugins).toEqual([{ id: "killer", label: "killer", state: "failed", breaker: true, reason: `Household stopped twice while starting it (during ${phase}): turn it off, or update it; turning it on again tries once more` }]);
+  } finally {
+    await stop(third);
+  }
+  // Spared from now on: turned on again, its mark is cleared and it runs.
+  const fourth = await start(dirs, { KILLER_SPARED: "1" });
+  try {
+    expect(fourth.running).toBe(true);
+    expect((await callControl<StatusReport>(fourth.socket!, "/status"))!.plugins).toEqual([{ id: "killer", label: "killer", state: "failed", breaker: true, reason: expect.stringContaining(`(during ${phase})`) }]);
+    const enabled = (await callControl<{ status: number; body: { done: string; plugin: { state: string } } }>(fourth.socket!, "/api", { method: "POST", path: "/api/plugins/killer/enable" }))!;
+    expect(enabled.body).toMatchObject({ done: "tried again", plugin: { state: "active" } });
+  } finally {
+    await stop(fourth);
+  }
+}, 60_000);
+
+test("two crash loops soon after starting, from no plugin's code: the third start keeps the local plugins off, saying why, and Household's own on; house plugin disable with Household stopped edits household.yaml, its comments kept", async () => {
+  const { dirs, paths } = household("quiet", "export const activate = () => undefined;\n");
+  for (let crash = 0; crash < 2; crash++) {
+    const started = await start(dirs, { STRAYS: "loop", STRAY_SECRET: "nothing" });
+    expect(started.running).toBe(true);
+    started.proc.kill("SIGUSR2"); // six uncaught exceptions within a minute, from Household's own code
+    expect(await started.proc.exited).toBe(1);
+  }
+  const third = await start(dirs);
+  try {
+    expect(third.running).toBe(true);
+    const plugins = (await callControl<{ status: number; body: { plugins: { id: string; state: string; reason?: string }[] } }>(third.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins;
+    expect(Object.fromEntries(plugins.map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state]))).toEqual({
+      "http-channel": "active", memory: "active",
+      quiet: "failed: Household stopped twice soon after starting; local plugins are kept off until you turn them on again",
+    });
+  } finally {
+    await stop(third);
+  }
+  // Household stopped: `house plugin disable` turns it off in household.yaml itself.
+  writeFileSync(paths.configFile, readFileSync(paths.configFile, "utf8").replace("    enabled: true\n", "    enabled: true # on for now\n"));
+  expect(await runPlugins(paths, new ConfigStore(paths.configFile, knownChannelKinds), "plugin", ["disable", "quiet"], {})).toBe(true);
+  expect(readFileSync(paths.configFile, "utf8")).toContain("  quiet:\n    enabled: false # on for now\n");
+}, 60_000);
