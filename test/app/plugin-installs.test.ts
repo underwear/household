@@ -149,3 +149,18 @@ test("the source is resolved once: a link to a folder a bot can write is refused
   symlinkSync(join(volume, "plugin"), link);
   await expect(installs.preview(link)).rejects.toThrow("a bot can write this folder");
 });
+
+test("remove: refused while it is turned on, said as it is: on, or failed but still turned on; off, its code goes", async () => {
+  const { installs, host } = setup();
+  for (const [id, code] of [["notes", "export const activate = () => undefined;\n"], ["broken", "export const activate = () => { throw new Error('no'); };\n"]] as const) {
+    const preview = await installs.preview(source(id, { "daemon.ts": code }));
+    installs.confirm(preview.nonce, preview.digest);
+  }
+  await host.reconcile({ notes: { enabled: true }, broken: { enabled: true } });
+  expect(host.list().find((each) => each.id === "broken")!.state).toBe("failed");
+  expect(() => installs.remove("notes")).toThrow("plugin Notes is on: turn it off first (`house plugin disable notes`), then remove it");
+  expect(() => installs.remove("broken")).toThrow("plugin Notes is failed (`house plugin ls` says why) but still turned on: turn it off first (`house plugin disable broken`), then remove it");
+  await host.reconcile({});
+  installs.remove("broken");
+  expect(host.list().some((each) => each.id === "broken")).toBe(false);
+});
