@@ -8,7 +8,8 @@ import { expect, test } from "bun:test";
 import { sideworkerTaskRef, Sideworkers, SIDEWORKER_IDLE_MS, sideworkerTools, type SideworkerDeps } from "../../src/app/sideworkers";
 import type { Household } from "../../src/core/household";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import { PetMemory } from "../../src/app/memory";
+import { memoryHost } from "./memory-plugin";
+import type { House } from "../../src/core/household";
 import { HouseholdError } from "../../src/core/errors";
 import { memoryOwnerIn, PROFILES } from "../../src/core/agent-profile";
 import { workspaceAllocations } from "../../src/core/agent-records";
@@ -137,14 +138,17 @@ test("worker memory is the parent's versioned memory; other pet and house remain
   const f = fixture(); await spawned(f, parent, task);
   // Whose memory each uses, as the daemon has it: from the placement (a sideworker's, its parent's).
   const placedPets = f.workers.expanded(f.config).houses.flatMap(house => house.pets.map(pet => ({ ...pet, house: house.name, pet: pet.name })));
-  const memory = new PetMemory(f.store.memory, () => true, (house, pet) => memoryOwnerIn(placedPets, house, pet));
-  memory.write("home", "parent", { key: "core", value: "shared", revision: 0 }, "pet");
-  expect(memory.get("home", "sw-review", "core").value).toBe("shared");
-  memory.write("home", "sw-review", { key: "core", value: "worker updated", revision: 1 }, "pet");
-  expect(memory.get("home", "parent", "core").value).toBe("worker updated");
-  expect(memory.get("home", "other", "core").value).toBeNull();
-  expect(memory.get("other", "sw-review", "core").value).toBeNull();
-  expect(() => memory.write("home", "parent", { key: "core", value: "stale", revision: 1 }, "pet")).toThrow("changed");
+  // The memory plugin's tools, called as the daemon resolves who calls: by the placement (`memoryOwnerIn`).
+  const houses = [...f.config.houses, { name: "other", pets: [], features: {} }] as unknown as House[];
+  const memory = await memoryHost(":memory:", houses, ({ house, pet }) => (placedPets.some((each) => each.house === house && each.pet === pet) ? { bot: memoryOwnerIn(placedPets, house, pet), role: "bot" } : undefined));
+  const get = async (house: string, pet: string) => (await memory.tool("memory_get", pet, { key: "core" }, house)).value;
+  await memory.tool("memory_set", "parent", { key: "core", value: "shared", revision: 0 }, "home");
+  expect(await get("home", "sw-review")).toBe("shared");
+  await memory.tool("memory_set", "sw-review", { key: "core", value: "worker updated", revision: 1 }, "home");
+  expect(await get("home", "parent")).toBe("worker updated");
+  expect(await get("home", "other")).toBeNull();
+  await expect(get("other", "sw-review")).rejects.toThrow("not offered");
+  await expect(memory.tool("memory_set", "parent", { key: "core", value: "stale", revision: 1 }, "home")).rejects.toThrow("changed");
   f.store.close();
 });
 

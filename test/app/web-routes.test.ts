@@ -9,7 +9,10 @@ import { googleConnectorRoutes } from "../../src/app/google-connector-routes";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { Sideworkers } from "../../src/app/sideworkers";
 import { PetInstructions } from "../../src/infra/pet-instructions";
-import { PetMemory } from "../../src/app/memory";
+import { pluginOwnerApi } from "../../src/app/plugin-routes";
+import { LEGACY_GRANTS } from "../../src/app/plugins";
+import type { House } from "../../src/core/household";
+import { memoryHost } from "./memory-plugin";
 import { Crons } from "../../src/app/crons";
 import { HouseSkills, PetSkills } from "../../src/infra/house-skills";
 import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
@@ -88,7 +91,7 @@ const CONFIG =
   `# my household\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work: # the rich house\n    network:\n      allow: [github.com] # keep me\n    pets:\n      sibling:\n        key: claude\n` +
   `    people: {owners: {telegram: [100200300]}}\n    channels:\n      - {kind: telegram-private, name: DM, token: "${BOT}", chat: 100200300, pets: [sibling]}\n`;
 
-function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests"], modelCatalog?: WebRoutesDeps["modelCatalog"], environment?: (store: ConfigStore) => PetEnvironment, terminalSnapshot?: WebRoutesDeps["terminalSnapshot"], crons?: Crons, memory?: PetMemory, monitoring?: WebRoutesDeps["monitoring"], sideworkers?: WebRoutesDeps["sideworkers"], onboarding?: (store: ConfigStore, telegramApi: string) => Onboarding, currentBoot?: WebRoutesDeps["currentBoot"], more?: (telegramApi: string, store: ConfigStore) => Partial<WebRoutesDeps>) {
+function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests"], modelCatalog?: WebRoutesDeps["modelCatalog"], environment?: (store: ConfigStore) => PetEnvironment, terminalSnapshot?: WebRoutesDeps["terminalSnapshot"], crons?: Crons, ownerApi?: WebRoutesDeps["pluginOwnerApi"], monitoring?: WebRoutesDeps["monitoring"], sideworkers?: WebRoutesDeps["sideworkers"], onboarding?: (store: ConfigStore, telegramApi: string) => Onboarding, currentBoot?: WebRoutesDeps["currentBoot"], more?: (telegramApi: string, store: ConfigStore) => Partial<WebRoutesDeps>) {
   const dir = tempDir();
   const telegram = fakeTelegram(BOT, BOT_NEW, OTHER_BOT);
   servers.push({ stop: async () => telegram.stop() });
@@ -126,7 +129,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       monitoring,
       currentBoot,
       crons,
-      memory,
+      ...(ownerApi ? { pluginOwnerApi: ownerApi } : {}),
       instructions: guardedHomes(new HomeAccess(new HomeLocks(), () => undefined, async () => {}), async () => {}, new PetInstructions(join(dir, "homes")), new PetSkills(join(dir, "homes"))).instructions,
       skills: new HouseSkills(join(dir, "house-skills")),
       petSkills: guardedHomes(new HomeAccess(new HomeLocks(), () => undefined, async () => {}), async () => {}, new PetInstructions(join(dir, "homes")), new PetSkills(join(dir, "homes"))).skills,
@@ -957,12 +960,10 @@ test("Household timezone is a global setting, validated and applied once", async
 });
 
 
-test("memory API requires auth, scopes identities, reports stale edits and exposes recovery history", async () => {
-  const db=new SqliteStore(":memory:");
-  try {
-    const memory=new PetMemory(db.memory,(h,p)=>h==="work"&&p==="sibling");
-    const {call,signIn}=setup(CONFIG,undefined,undefined,undefined,undefined,undefined,memory);
-    const url="/api/houses/work/pets/sibling/memory";
+test("memory API (the plugin's routes, and its old paths) requires auth, scopes identities, reports stale edits and exposes recovery history", async () => {
+  for (const url of ["/api/houses/work/pets/sibling/plugins/memory/entries", "/api/houses/work/pets/sibling/memory"]) {
+    const plugin=await memoryHost(":memory:",[{name:"work",pets:[{name:"sibling"}],features:{}}] as unknown as House[]);
+    const {call,signIn,store}=setup(CONFIG,undefined,undefined,undefined,undefined,undefined,async(request)=>pluginOwnerApi({host:plugin.host,config:store,aliases:LEGACY_GRANTS.memory!.botRoutes})(request));
     expect((await call("GET",url)).status).toBe(401);
     await signIn();
     let response=await call("PUT",url,{key:"user.preference",value:"Grüß dich",revision:0});
@@ -978,7 +979,7 @@ test("memory API requires auth, scopes identities, reports stale edits and expos
     const history=await (await call("GET",url+"/user.preference/history")).json();
     expect(history.map((v:any)=>v.value)).toEqual([null,"Grüß dich"]);
     expect((await call("PUT",url,{key:"user.preference",value:history[1].value,revision:2})).status).toBe(200);
-  } finally { db.close(); }
+  }
 });
 
 test("pet enabled flag defaults on and persists boolean updates without changing its other fields", async () => {

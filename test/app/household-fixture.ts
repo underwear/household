@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { startDaemon, type ApiAnswer, type DaemonDeps } from "../../src/app/daemon";
@@ -59,7 +59,7 @@ export const FIXTURE_CONNECTION = "google-fixture";
  * Nothing is started: `start()` starts the daemon, on a connection of its own to the fixture's database that its
  * `stop()` closes (and may be called again after it). `read()` looks into the database on another connection.
  */
-export async function householdFixture() {
+export async function householdFixture(options: { database?: string } = {}) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
   /** The running daemon's database: what the config's checks read of the sideworkers and scout runs (as `runDaemon` gives them). */
@@ -75,6 +75,8 @@ export async function householdFixture() {
   await config.putScout(FIXTURE.house, { name: "meter", description: "Reads the meter", instructions: "", capabilities: ["meter"] }, undefined);
 
   const database = join(paths.stateDir, "household.db");
+  // A database a Household left before (an older release's), that the fixture's things are added to.
+  if (options.database) copyFileSync(options.database, database);
   const seed = new SqliteStore(database);
   // What the bot owns besides its VM, put where the daemon keeps it.
   seed.set("house.connectors.google.v1", JSON.stringify([{ id: FIXTURE_CONNECTION, house: FIXTURE.house, subject: "fixture-subject", email: "owner@example.com", services: ["calendar"], writable: [], pets: [FIXTURE.bot], connectedAt: "2026-01-01T00:00:00.000Z", needsReconnect: false, accessToken: "fake-access-token", refreshToken: "fake-refresh-token", expiresAt: 0 }]));
@@ -97,7 +99,7 @@ export async function householdFixture() {
     paths, config, agents, pets: services.pets, revocations: services.revocations,
     events: new EventLog(paths.eventLog, (line) => lines.push(line)),
     messages: store, records: store, sessions: store,
-    crons: store.crons, memory: store.memory, inboxEvents: store.inboxEvents, whatsapp: store.whatsapp,
+    crons: store.crons, inboxEvents: store.inboxEvents, whatsapp: store.whatsapp,
     history: { search: async () => ({ records: [], more: false }) },
     openChannels: (houses: House[]) => new Map(houses.map((house) => [house.name, new Map(house.channels.map((channel) => {
       const name = `${house.name}/${channelKey(channel)}`;
@@ -129,7 +131,9 @@ export async function householdFixture() {
       gateway = services.network();
       const store = new SqliteStore(database);
       live = store;
-      const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
+      // Plugins' data in the database as `runDaemon` gives it (memory's among them), unless the test gives its own.
+      const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...extra.plugins };
+      const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra, plugins }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
       return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes() };
     },
     /** What the database holds now, read on a connection of its own. */

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StatusReport } from "../../src/app/daemon";
-import type { BundledPlugin } from "../../src/app/plugins";
+import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import type { FeatureView, HouseView } from "../../src/app/web-views";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { BotRef, PluginContext, PluginTool, ToolCaller } from "../../src/core/plugin";
@@ -125,7 +125,7 @@ test("a plugin's switch, tool, context, prompt section, route and bots' data: ea
   f.agents.set(FAKE_HARNESS, harness());
   f.runtime.output = () => "READY";
   const calls: string[] = [];
-  const daemon = await f.start({ plugins: { bundled: [notesPlugin(calls), brokenPlugin()] } });
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), notesPlugin(calls), brokenPlugin()] } });
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot) && f.runtime.containers.has(WORKER_VM), 5000);
     // Its switch is a workspace feature, on by default.
@@ -138,7 +138,7 @@ test("a plugin's switch, tool, context, prompt section, route and bots' data: ea
     const added = await f.mcp(FIXTURE.worker, { method: "tools/call", params: { name: "notes_add", arguments: { text: "the meter is in the hall" } } });
     expect(added.result?.content?.[0]?.text).toBe("noted");
     expect(calls).toEqual([`add ${FIXTURE.house}/${FIXTURE.bot} by ${FIXTURE.worker} (sideworker)`]); // its parent's data
-    // Its prompt section, for the bot and its sideworker, after Household's Memory.
+    // Its prompt section, for the bot and its sideworker, after memory's (plugins' sections in id order).
     await relaunchedWith(f, true);
     expect(instructions(f, VM)).toContain("\n\nMemory\n");
     expect(instructions(f, VM).indexOf("\n\nMemory\n")).toBeLessThan(instructions(f, VM).indexOf("\n\nNotes\n"));
@@ -195,7 +195,7 @@ test("a deleted bot's data a plugin keeps: archived beside memory.md, then clear
   f.agents.set(FAKE_HARNESS, harness());
   f.runtime.output = () => "READY";
   const calls: string[] = [];
-  const daemon = await f.start({ plugins: { bundled: [notesPlugin(calls)] } });
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), notesPlugin(calls)] } });
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
     await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "notes_add", arguments: { text: "keep this" } } });
@@ -226,7 +226,7 @@ test("a purge that gives up while the plugin stays on: the row holds the name, d
   };
   const records = new SqliteStore(fixtureDatabase(f.paths.stateDir));
   // Given up at once (a day in production): the deletion is done, its data left pending for the plugin, which stays on.
-  const daemon = await f.start({ plugins: { bundled: [stuck], records: records.plugins }, purgeGiveUpMs: 0 });
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), stuck], records: records.plugins }, purgeGiveUpMs: 0 });
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=delete`))!.status).toBe(200);
@@ -259,7 +259,7 @@ test("a plugin off for a whole deletion: its row is written with the archive, an
   f.runtime.output = () => "READY";
   const calls: string[] = [];
   const records = new SqliteStore(fixtureDatabase(f.paths.stateDir));
-  const daemon = await f.start({ plugins: { bundled: [notesPlugin(calls)], records: records.plugins } });
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), notesPlugin(calls)], records: records.plugins } });
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
     await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "notes_add", arguments: { text: "keep this" } } });
@@ -293,7 +293,8 @@ test("with no plugin records to leave a deleted bot's data pending, the deletion
   const f = await householdFixture();
   f.agents.set(FAKE_HARNESS, harness());
   f.runtime.output = () => "READY";
-  const daemon = await f.start({ plugins: { bundled: [notesPlugin([])] } });
+  // No plugin records at all (memory, on, needs none to clear a bot's).
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), notesPlugin([])], records: undefined } });
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
     expect((await f.api("POST", "/api/plugins/notes/disable", {}))!.status).toBe(200);
@@ -310,7 +311,7 @@ test("a name whose deleted bot's data a plugin still keeps counts as left behind
   f.agents.set(FAKE_HARNESS, harness());
   f.runtime.output = () => "READY";
   const records = new SqliteStore(fixtureDatabase(f.paths.stateDir));
-  const daemon = await f.start({ plugins: { bundled: [notesPlugin([])], records: records.plugins } });
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), notesPlugin([])], records: records.plugins } });
   try {
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/ghost?files=delete`))!.status).toBe(404);
     records.plugins.addPending({ plugin: "notes", house: FIXTURE.house, pet: "ghost", incarnation: "gone" });
@@ -328,7 +329,7 @@ test("a workspace taken out of the config by hand: a name only a plugin's pendin
   f.agents.set(FAKE_HARNESS, harness());
   f.runtime.output = () => "READY";
   const records = new SqliteStore(fixtureDatabase(f.paths.stateDir));
-  const daemon = await f.start({ plugins: { bundled: [notesPlugin([])], records: records.plugins } });
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), notesPlugin([])], records: records.plugins } });
   try {
     expect((await f.api("DELETE", "/api/houses/gone?files=delete"))!.status).toBe(404);
     records.plugins.addPending({ plugin: "notes", house: "gone", pet: "ghost", incarnation: "old" });

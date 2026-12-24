@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HouseFeatures } from "../../src/core/house-features";
 import { waitFor } from "../helpers";
@@ -12,7 +12,8 @@ import { FAKE_HARNESS, FIXTURE, householdFixture, type HouseholdFixture } from "
  * or whose harness is gone. Each list as its tool names, in order, and the SHA-256 of its whole descriptors as
  * `tools/list` answers them, so a change in content or order shows.
  *
- * Pinned at the commit before the tool providers (C2), and unchanged by them.
+ * Pinned at the commit before the tool providers (C2), and unchanged by them. `PIN_TOOLS=1 bun test <this file>` writes
+ * the file again from what the daemon answers now: only for a change that means to change a list.
  */
 const SNAPSHOT = join(import.meta.dir, "fixtures", "tools-list-profiles.json");
 type Tools = { name: string }[];
@@ -67,16 +68,23 @@ const scenarios: Record<string, { before?: (f: HouseholdFixture) => Promise<void
   "inboxes off": { before: switched({ inboxes: false }) },
   "http channels on": { before: switched({ httpChannels: true }) },
   "every feature off": { before: switched({ scouts: false, preview: false, sideworkers: false, inboxes: false, httpChannels: false }) },
+  // Memory's switch (its plugin's) off in the workspace: the bot and its sideworker alike lose memory_* (M3).
+  "memory off": { before: async (f) => { await f.config.setHouseFeatures(FIXTURE.house, { features: { ...FIXTURE_FEATURES, memory: false }, preview: featuresOf(FIXTURE_FEATURES).preview }, [...Object.keys(FIXTURE_FEATURES), "memory"]); } },
+  // The memory plugin itself off: the same.
+  "memory plugin off": { before: async (f) => { await f.config.setPlugin("memory", { enabled: false }); } },
   "bot revoked": { prepare: async (f) => { f.revocations.revoke([{ house: FIXTURE.house, pet: FIXTURE.bot }]); } },
   "bot disabled": { prepare: async (f) => { await f.config.updatePet(FIXTURE.house, FIXTURE.bot, { enabled: false }); await f.reload(); } },
   "harness gone": { before: async (f) => { f.agents.delete(FAKE_HARNESS); } },
 };
 
+const now: Record<string, Listed> = {};
 for (const [name, { before, prepare }] of Object.entries(scenarios)) {
   test(`tools/list per caller: ${name}`, async () => {
-    expect(await listed(prepare ?? (async () => {}), before)).toEqual(pinned[name]!);
+    now[name] = await listed(prepare ?? (async () => {}), before);
+    expect(now[name]).toEqual(pinned[name]!);
   }, 30_000);
 }
+afterAll(() => { if (process.env.PIN_TOOLS === "1") writeFileSync(SNAPSHOT, `${JSON.stringify(now, null, 2)}\n`); });
 
 test("the snapshot names no scenario this file does not run", () => {
   expect(Object.keys(pinned).sort()).toEqual(Object.keys(scenarios).sort());

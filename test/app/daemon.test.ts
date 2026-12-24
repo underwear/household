@@ -32,7 +32,8 @@ import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { CRASH_LOOP_LINE } from "../../src/app/stray-errors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import { PetMemory } from "../../src/app/memory";
+import { MemoryStore } from "../../src/plugins/memory/store";
+import { bundledPlugins } from "../../src/app/plugins";
 import { fakeClock, tempDir, waitFor } from "../helpers";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { holdInstanceLock, instanceLockFile } from "../../src/infra/instance-lock";
@@ -106,6 +107,9 @@ function setup() {
     events: new EventLog(paths.eventLog, (line) => lines.push(line)),
     messages: store,
     records: store,
+    // The bundled plugins but memory (what these tests send bots carries no memory block), and plugins' data in the
+    // database as `runDaemon` gives it. Memory in a running Household: test/app/memory-daemon.test.ts.
+    plugins: { bundled: bundledPlugins().filter((plugin) => (plugin.manifest as { household: { id: string } }).household.id !== "memory"), records: store.plugins, storage: store.pluginStorage(() => "aside") } as NonNullable<DaemonDeps["plugins"]>,
     history: { search: async () => ({ records: [], more: false }) },
     openChannels: (houses: House[]) =>
       new Map(
@@ -3464,8 +3468,8 @@ test("the owner's log keeps out every secret seen since the start: a sign-in tok
   await env.config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
   await env.config.addPet("work", "desk", { title: "Desk", key: "claude" });
   await connect(env.config, "work");
-  const daemon = await startDaemon({ ...env.deps, agents, keepers, memory: (env.deps.records as SqliteStore).memory, petTokens: () => env.services.tokens.values() });
-  const failing = spyOn(PetMemory.prototype, "get");
+  const daemon = await startDaemon({ ...env.deps, agents, keepers, petTokens: () => env.services.tokens.values(), plugins: { ...env.deps.plugins, bundled: bundledPlugins() } });
+  const failing = spyOn(MemoryStore.prototype, "get");
   try {
     await waitFor(() => publish !== undefined && policyOf(env.paths).tokens.some(({ pet }) => pet === "desk"));
     const desk = env.services.tokens.tokenFor({ house: "work", pet: "desk" });
@@ -3483,12 +3487,12 @@ test("the owner's log keeps out every secret seen since the start: a sign-in tok
     const masked = "sent [redacted], [redacted], [redacted], [redacted], [redacted] and [redacted]";
     // What a stray error's line is redacted with.
     expect(daemon.redact(quoted)).toBe(masked);
-    // A tool's failure, logged under its ref: the same.
+    // A tool's failure (a plugin's: memory's), logged under its ref: the same.
     failing.mockImplementation(() => { throw new Error(quoted); });
     const answer = await callMcp(env.paths, "sibling", { method: "tools/call", params: { name: "memory_get", arguments: { key: "notes" } } });
     expect(answer.result.isError).toBe(true);
-    const line = env.lines.find((each) => each.includes("bot work/sibling: tool memory_get failed (ref "));
-    expect(line).toContain(`: Error: ${masked}`);
+    const line = env.lines.find((each) => each.includes("plugin memory: its tool memory_get failed (ref "));
+    expect(line).toContain(`: ${masked}`);
     // The gateway's failure as a reload publishes, in the reload's line and in the control socket's: the same.
     const gateway = spyOn(planes.get(env.paths.stateDir)!, "reconcile").mockRejectedValue(new Error(quoted));
     try { await expect(callControl(env.paths.socket, "/reload")).rejects.toThrow("internal error (ref "); } finally { gateway.mockRestore(); }

@@ -1,0 +1,25 @@
+{
+  "name": "household-plugin-memory",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "memory",
+    "label": "Memory",
+    "description": "Each bot keeps durable notes across sessions: a core note it is given at every start, and topic notes it looks up.",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["storage", "bot-tools", "bot-context", "owner-api"],
+    "provides": {
+      "switch": {
+        "label": "Memory",
+        "description": "Bots and their sideworkers keep durable notes across sessions. Off takes their memory tools and notes away; the memory is kept, and you can still read and edit it.",
+        "default": true
+      },
+      "contextTag": "household-memory",
+      "botData": true
+    },
+    "data": { "tables": ["pet_memory", "pet_memory_history", "pet_memory_search"], "backup": { "kind": "database" }, "keeps": "the bots' memory" }
+  }
+}

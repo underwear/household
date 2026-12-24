@@ -91,14 +91,26 @@ test("tasks are changed and removed at their current revision; the API's errors 
   await expect(runMore(paths, "pet", ["tasks", "rm", "work", "sibling", "nope"], {})).rejects.toThrow("no task 'nope'");
 });
 
-test("a new memory entry is written at revision 0, a known one at its own", async () => {
+test("a new memory entry is written at revision 0, a known one at its own: through the memory plugin's paths", async () => {
+  const at = "/api/houses/work/pets/sibling/plugins/memory/entries";
   const { paths, calls } = await daemon({
-    "GET /api/houses/work/pets/sibling/memory/new": { status: 404, body: { error: "memory entry not found" } },
-    "GET /api/houses/work/pets/sibling/memory/core": { body: { key: "core", value: "old", revision: 3 } },
+    [`GET ${at}/new`]: { status: 404, body: { error: "memory entry not found" } },
+    [`GET ${at}/core`]: { body: { key: "core", value: "old", revision: 3 } },
   });
   await runMore(paths, "pet", ["memory", "set", "work", "sibling", "new"], { value: "hello" });
   await runMore(paths, "pet", ["memory", "set", "work", "sibling", "core"], { value: "newer" });
-  expect(calls.filter((call) => call.method === "PUT").map((call) => call.body)).toEqual([{ key: "new", value: "hello", revision: 0 }, { key: "core", value: "newer", revision: 3 }]);
+  await runMore(paths, "pet", ["memory", "rm", "work", "sibling", "core"], {});
+  expect(calls.filter((call) => call.method !== "GET")).toEqual([
+    { method: "PUT", path: at, body: { key: "new", value: "hello", revision: 0 } },
+    { method: "PUT", path: at, body: { key: "core", value: "newer", revision: 3 } },
+    { method: "DELETE", path: at, body: { key: "core", revision: 3 } },
+  ]);
+});
+
+test("the memory plugin off: `house bot memory` says so, and that the memory is kept", async () => {
+  const off = "plugin Memory is off: the bots' memory is kept; turn it on first (Settings → Plugins, or `house plugin enable memory`)";
+  const { paths } = await daemon({ "GET /api/houses/work/pets/sibling/plugins/memory/entries?": { status: 409, body: { error: off } } });
+  await expect(runMore(paths, "pet", ["memory", "work", "sibling"], {})).rejects.toThrow(off);
 });
 
 test("without a daemon the API commands say so; other words are not theirs", async () => {

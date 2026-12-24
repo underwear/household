@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { actorWord, MemoryTree, memoryTree } from "./components/bot-memory";
 import { SkillPreview } from "./components/skills";
 import { routeOf, botPath } from "./router";
+import { api } from "./api";
 
 test("memory routes remain per bot; the tree keeps a parent that is a note selectable, once, and leaves core out", () => {
   expect(routeOf(botPath("work", "owl", "memory"))).toEqual({ page: "bot", workspace: "work", bot: "owl", tab: "memory" });
@@ -26,4 +27,33 @@ test("memory preview preserves arbitrary frontmatter and cannot load remote imag
 
 test("a memory revision's author in the owner's words: you, or the bot (its records say pet)", () => {
   expect([actorWord("owner"), actorWord("pet")]).toEqual(["you", "the bot"]);
+});
+
+test("a bot's memory is the memory plugin's: the tab reads and writes it under the bot's plugins/memory path; its refusal (the plugin off) is said as the API says it", async () => {
+  const original = globalThis.fetch;
+  const asked: string[] = [];
+  try {
+    globalThis.fetch = (async (path, options) => {
+      asked.push(`${options?.method} ${String(path)}${options?.body ? ` ${String(options.body)}` : ""}`);
+      if (String(path).endsWith("/history")) return Response.json([]);
+      if (options?.method === "GET" && String(path).includes("?")) return Response.json({ entries: [] });
+      return Response.json({ key: "core", value: null, revision: 0, updated: "", actor: "" });
+    }) as typeof fetch;
+    await api.memories("my workspace", "my/bot", { query: "deploy", deleted: true });
+    await api.memory("my workspace", "my/bot", "user.notes");
+    await api.saveMemory("my workspace", "my/bot", "core", "Notes", 0);
+    await api.deleteMemory("my workspace", "my/bot", "core", 1);
+    await api.memoryHistory("my workspace", "my/bot", "core", 3);
+    const at = "/api/houses/my%20workspace/pets/my%2Fbot/plugins/memory/entries";
+    expect(asked).toEqual([
+      `GET ${at}?query=deploy&deleted=true`,
+      `GET ${at}/user.notes`,
+      `PUT ${at} {"key":"core","value":"Notes","revision":0}`,
+      `DELETE ${at} {"key":"core","revision":1}`,
+      `GET ${at}/core/history?before=3`,
+    ]);
+    const off = "plugin Memory is off: the bots' memory is kept; turn it on first (Settings → Plugins, or `house plugin enable memory`)";
+    globalThis.fetch = (async () => Response.json({ error: off }, { status: 409 })) as unknown as typeof fetch;
+    await expect(api.memories("work", "owl")).rejects.toThrow(off);
+  } finally { globalThis.fetch = original; }
 });

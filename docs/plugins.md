@@ -31,6 +31,13 @@ their settings.
   ports close; each endpoint shows that it needs the plugin, an owner who calls through one (`http` in the owners) is
   nobody's owner meanwhile, the **HTTP channels** switch is kept but not shown, and `house endpoint` says the plugin is
   off. No other plugin may take its names (the `http` owners, the endpoint kind) while it is installed, on or off.
+- **Memory** keeps each bot's [memory](../instructions/#memory): durable notes across sessions, the `core` note it is
+  given at every start and the topic notes it looks up. It is on by default and brings a workspace switch,
+  **Memory**, also on by default. Turned off for a workspace, that workspace's bots and their sideworkers lose their
+  memory tools and notes; turned off altogether, every bot does. Either way the notes are kept as they are: with the
+  switch off you can still read and edit them, and with the plugin off the admin and `house bot memory` say it is off
+  and that the memory is kept. A bot deleted while it is off has its memory saved as `memory.md` in its archive and
+  cleared when the plugin is next on, as for any plugin.
 
 ## What Household checks, and what it can't
 

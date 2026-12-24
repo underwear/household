@@ -126,7 +126,7 @@ describe("the bundled HTTP channel", () => {
     expect(host.switchOf("httpChannels")).toEqual({ id: "http-channel", label: "HTTP channel" });
     expect(registry.refusal("http-endpoint")).toBe("channel kind http-endpoint is plugin HTTP channel's, which is off: turn it on first (Settings → Plugins, or `house plugin enable http-channel`)");
     // It keeps no bots' data: a bot deleted while it is off leaves nothing pending for it.
-    expect(host.botDataKeepersOff()).toEqual([]);
+    expect(host.botDataKeepersOff()).not.toContain("http-channel");
     expect(host.switches()).toEqual([]);
   });
 });
@@ -301,7 +301,7 @@ async function endpointDaemon() {
     openChannels: openChannels({ state: store, events, messengers: registry.messengers, needs: registry.needs, reservedPorts: () => ports.reserved }),
     channels: registry, channelChecks: new Map(),
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html>"), type: "text/html;charset=utf-8" }]]),
-    reservedPorts: ports.reserved, plugins: { records: store.plugins, ports },
+    reservedPorts: ports.reserved, plugins: { records: store.plugins, storage: store.pluginStorage(() => "aside"), ports },
   });
   let stopped = false;
   const stop = async () => { if (!stopped) { stopped = true; await daemon.stop(); } };

@@ -4,6 +4,7 @@
  * has its top-level code run, and the bundler sees every file. Only this module imports a plugin (AGENTS.md, Layers).
  */
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
+import memory from "../plugins/memory/package.json" with { type: "json" };
 
 import type { LegacyGrant } from "./plugin-host";
 
@@ -16,6 +17,7 @@ export interface BundledPlugin {
 /** The plugins Household ships, in id order. */
 export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: httpChannel, load: () => import("../plugins/http-channel/daemon.ts") },
+  { manifest: memory, load: () => import("../plugins/memory/daemon.ts") },
 ];
 
 /**
@@ -27,4 +29,15 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
 export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   // The HTTP channel's workspace switch, named as household.yaml has always had it (p3-design.md §5.3: no migration).
   "http-channel": { features: ["httpChannels"] },
+  // Bots' memory, as Household kept it before it was a plugin (p3-design.md §6): its tables (their names kept, D7), the
+  // triggers that keep its search index, its context tag (Household's own, `MEMORY_TAG`, which stays reserved), and the
+  // owner's API paths it had, answered by its routes for one more release.
+  memory: {
+    tables: ["pet_memory", "pet_memory_history", "pet_memory_search"],
+    objects: ["memory_insert", "memory_update", "memory_delete"],
+    tag: "household-memory",
+    // TODO(v0.22.0): drop this alias of the old /memory paths: they answer for the one release memory became a plugin
+    // in (v0.21.0, p3-design.md §12), the web and the CLI using the plugin's paths already.
+    botRoutes: [{ from: "memory", to: "plugins/memory/entries" }],
+  },
 };

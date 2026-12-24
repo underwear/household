@@ -1,5 +1,4 @@
 import { InboxEventStore } from "./inbox-event-store";
-import { MemoryStore } from "./memory-store";
 import { SqliteAgentRecords, type AgentRecordStore } from "./agent-record-store";
 import { SqliteApprovalStore, type ApprovalStore } from "./approval-store";
 import { IncarnationStore } from "./incarnation-store";
@@ -64,8 +63,8 @@ export const BOT_TABLES: Readonly<Record<string, string>> = {
   cron_jobs: "its scheduled tasks: deleted",
   cron_runs: "its scheduled tasks' runs: deleted",
   cron_events: "its scheduled tasks' events: deleted",
-  pet_memory: "its memory: deleted by memory's bots' data hook (`memoryBotData`), after `forgetBot` (its search index follows)",
-  pet_memory_history: "its memory's history: deleted with it (`memoryBotData`)",
+  pet_memory: "its memory: plugin Memory's, deleted by its bots' data hook (src/plugins/memory) after `forgetBot`, its search index following; left pending for it while it is off",
+  pet_memory_history: "its memory's history: deleted with it, by the same hook",
   chat_journal: "its journal, what its history tools read: deleted",
   inbox_event_pets: "the inbox events it was an audience of: no longer its (the events stay the workspace's)",
 };
@@ -301,7 +300,6 @@ export const householdRegistry = () => new MigrationRegistry([coreMigrations(), 
 export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
   private readonly db: Database;
   readonly crons: CronStore;
-  readonly memory: MemoryStore;
   readonly inboxEvents: InboxEventStore;
   readonly whatsapp: WhatsAppStore;
   readonly incarnations: IncarnationStore;
@@ -337,7 +335,6 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       this.db.run(`PRAGMA busy_timeout = ${timeout}`);
     }
     this.crons = new CronStore(this.db, this.statuses);
-    this.memory = new MemoryStore(this.db);
     this.inboxEvents = new InboxEventStore(this.db);
     this.whatsapp = new WhatsAppStore(this.db);
     this.incarnations = new IncarnationStore(this.db);

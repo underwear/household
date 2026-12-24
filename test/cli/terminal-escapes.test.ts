@@ -59,8 +59,8 @@ function answers(path: string): unknown {
   if (path === `${bot}/terminal`) return { text: HOSTILE };
   if (path === `${bot}/instructions`) return { content: HOSTILE, revision: "r1" };
   if (path === `${bot}/environment`) return { setup: HOSTILE, onStart: HOSTILE, lastRun: null, onStartLastRun: null };
-  if (path === `${bot}/memory/k`) return { key: "k", value: HOSTILE, revision: 1 };
-  if (path.startsWith(`${bot}/memory?`)) return { entries: [{ key: HOSTILE, excerpt: HOSTILE }] };
+  if (path === `${bot}/plugins/memory/entries/k`) return { key: "k", value: HOSTILE, revision: 1 };
+  if (path.startsWith(`${bot}/plugins/memory/entries?`)) return { entries: [{ key: HOSTILE, excerpt: HOSTILE }] };
   if (path === `${bot}/crons`) return { timezone: "UTC", jobs: [{ id: "t1", state: "active", cron: "* * * * *", name: HOSTILE }], runs: [{ queued: "2026-12-01T00:00:00Z", name: HOSTILE, error: HOSTILE, status: "failed" }] };
   if (path.startsWith("/api/houses/work/skills/file?")) return { content: HOSTILE, revision: "r1" };
   if (path.startsWith("/api/houses/work/scout-runs/r1/logs?")) return path.includes("after=") ? undefined : { source: "setup", text: HOSTILE, cursor: "1:1", missing: false };

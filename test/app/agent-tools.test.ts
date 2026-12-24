@@ -22,7 +22,8 @@ import { Revocations } from "../../src/app/revocations";
  * descriptors, as JSON.stringify(…, null, 1) writes them.
  *
  * The bot's, the sideworker's and the scout's are what they were at df16dc1, before the agent profile, with
- * `disk_status` added since (DS1) for the bot and the sideworker, never the scout. The unplaced
+ * `disk_status` added since (DS1) for the bot and the sideworker, never the scout, and the `memory_*` tools listed last
+ * since memory is a plugin (P3.6: plugins' tools come after Household's own), their descriptors unchanged. The unplaced
  * caller's and the sign-in VM's are empty since the directory of placed agents decides (B2): before, any caller no
  * helper service knew was answered as a bot, and both got the bot's 39 tools that need no binding or feature of
  * their own. A sign-in VM runs Claude Code's `auth login` and `auth status` only, with no MCP server, so it needs none.

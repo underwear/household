@@ -24,7 +24,7 @@ import { PetInstructions } from "../../src/infra/pet-instructions";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { waitFor } from "../helpers";
 import { ref, text } from "./fake-channel";
-import { FAKE_HARNESS, fakeHarness, FIXTURE, FIXTURE_CHANNEL, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { FAKE_HARNESS, fakeHarness, FIXTURE, FIXTURE_CHANNEL, fixtureDatabase, householdFixture, type HouseholdFixture } from "./household-fixture";
 import { setWorkers, storedWorkers } from "../agent-records-helpers";
 
 const vmOf = (pet: string) => `household.${FIXTURE.house}.${pet}`;
@@ -37,9 +37,17 @@ const archived = (f: HouseholdFixture, name: string) => join(homes(f), "archived
 const instructions = (pet: string) => `Instructions of the deleted ${pet}.`;
 
 /** What the bot's name holds in the records now. */
+/** The bot's memory rows (entries that are not deleted, and the core note's history), as the plugin's tables hold them. */
+const memoryRows = (f: HouseholdFixture, pet: string) => {
+  const db = new Database(fixtureDatabase(f.paths.stateDir), { readonly: true });
+  try {
+    const count = (sql: string) => db.query<{ n: number }, [string, string]>(sql).get(FIXTURE.house, pet)!.n;
+    return count("SELECT count(*) AS n FROM pet_memory WHERE house=? AND pet=? AND value IS NOT NULL") + count("SELECT count(*) AS n FROM pet_memory_history WHERE house=? AND pet=? AND key='core'");
+  } finally { db.close(); }
+};
 const held = (f: HouseholdFixture, pet: string = FIXTURE.bot) => f.read((store) => ({
   crons: store.crons.view(FIXTURE.house, pet).jobs.length,
-  memory: store.memory.entries(FIXTURE.house, pet).length + store.memory.history(FIXTURE.house, pet, "core").length,
+  memory: memoryRows(f, pet),
   queue: store.unfinished(FIXTURE.house, pet).length,
   lastPlace: store.get(`chat.last-place.${FIXTURE.house}/${pet}`) ?? null,
 }));
