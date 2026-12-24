@@ -116,7 +116,7 @@ import { coalesced } from "./coalesced";
 import { codeSignin, configKeys, deviceSignin, forgetSignin, keepersOf, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
-import { channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
+import { ChannelRegistry, channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery, PAUSED_FENCE } from "./delivery";
 import { Dialogs } from "./dialogs";
@@ -145,7 +145,7 @@ import { PluginInstalls } from "./plugin-installs";
 import { pluginRoutes } from "./plugin-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
-import { guardPluginErrors, markerPath, pluginOfStack, StartMarker } from "./plugin-breaker";
+import { markerPath, pluginOfStack, StartMarker } from "./plugin-breaker";
 import { pluginsDir } from "./plugin-host";
 import type { PluginRecords } from "../infra/plugin-store";
 import { savedGatewayPorts } from "../infra/gateway-ports";
@@ -242,6 +242,11 @@ export interface DaemonDeps {
    * ones' records (none unless given), the start marker of the crash-loop breaker, how a local one is loaded, and the
    * ports (the core's reserved before any plugin runs, `reservedPorts` among them).
    */
+  /**
+   * The kinds, platforms and plugin messengers known now (`ChannelRegistry`): the one the config's store parses with and
+   * `openChannels` asks; a new one when absent. The daemon attaches its plugin host to it.
+   */
+  channels?: ChannelRegistry;
   plugins?: { bundled?: readonly BundledPlugin[]; records?: PluginRecords; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number } };
 }
 
@@ -443,6 +448,8 @@ const msbPin = (env: Readonly<Record<string, string>>, identities: FolderIdentit
 
 export async function startDaemon(deps: DaemonDeps) {
   const { paths, config, agents, network, pets, events, messages, records, history, openChannels } = deps;
+  /** The kinds and platforms known now: core's and those the plugins on describe (attached to the plugin host below). */
+  const channelRegistry = deps.channels ?? new ChannelRegistry();
   /**
    * Who has lost access now (`Revocations`): every point that admits an agent's request checks it. The gateway's own,
    * one and the same: a gateway checking another set would admit what the daemon revokes.
@@ -513,7 +520,7 @@ export async function startDaemon(deps: DaemonDeps) {
    */
   const workspaceVerdict = (house: House, household: Pick<Household, "houses">): string | undefined => {
     const own = pausedBy(household).filter((problem) => problem.house === house.name).map(({ reason }) => reason);
-    const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house), ...new Set(own)];
+    const problems = [...workspaceOwnerProblems(channelRegistry.platforms(), house), ...budgetProblems(house), ...new Set(own)];
     return problems.length ? problems.join("; ") : undefined;
   };
   /**
@@ -521,7 +528,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * channels give pauses the one that is not running it now (as last applied, not paused), the later one in the file
    * when neither or both are, so a hand edit that gives a running bot to another workspace never stops it.
    */
-  const pausedBy = (household: Pick<Household, "houses">) => workspaceProblems(household.houses, knownChannelKinds()).map((problem) => {
+  const pausedBy = (household: Pick<Household, "houses">) => workspaceProblems(household.houses, channelRegistry.kinds()).map((problem) => {
     if (!problem.shared || problem.channel === undefined) return problem;
     const token = household.houses.find(({ name }) => name === problem.house)?.channels[problem.channel]?.token;
     const runs = (house: string) => !heldHouses.has(house) && !!appliedHousehold?.houses.find(({ name }) => name === house)?.channels.some((channel) => !channel.unavailable && channel.token === token);
@@ -579,7 +586,7 @@ export async function startDaemon(deps: DaemonDeps) {
   let monitoring: Monitoring | undefined;
   // What a bot may be told of a failure, and the owner's log of the rest: every secret Household holds or has seen taken out.
   /** Every secret saved in the config, whether published or not: what logs and errors mask. */
-  const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold, knownChannelKinds()) : [], ...lastRead ? householdSecrets(lastRead, knownChannelKinds()) : []];
+  const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold, channelRegistry.kinds()) : [], ...lastRead ? householdSecrets(lastRead, channelRegistry.kinds()) : []];
   /**
    * Every secret value seen since the start (bounded): the config's as each one is read or applied, the sign-ins' tokens
    * as their keepers publish them, the bots' relay tokens at each publication and before a revocation, scout runs' as
@@ -587,7 +594,7 @@ export async function startDaemon(deps: DaemonDeps) {
    */
   const secretsSeen = secretMemory();
   /** Never the reload's failure: the log's memory of the config's secrets. */
-  const seeConfig = (household: Household) => { try { secretsSeen.remember(householdSecrets(household, knownChannelKinds())); } catch { /* read again at each line */ } };
+  const seeConfig = (household: Household) => { try { secretsSeen.remember(householdSecrets(household, channelRegistry.kinds())); } catch { /* read again at each line */ } };
   const seePetTokens = () => { try { secretsSeen.remember(deps.petTokens?.() ?? []); } catch { /* read again at each line */ } };
   /** The connectors' own (`Connector.secretValues`), once they exist below. */
   let connectorSecrets: () => string[] = () => [];
@@ -697,7 +704,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const household = await config.load();
       try { await pets.inventory(); } catch (error) {
         // Redacted with the config just read (this runs before any config is applied): never withheld whole.
-        const why = (() => { try { return redactSecrets(error instanceof Error ? error.message : describeError(error), householdSecrets(household, knownChannelKinds())); } catch { return "[details withheld: they could not be redacted]"; } })();
+        const why = (() => { try { return redactSecrets(error instanceof Error ? error.message : describeError(error), householdSecrets(household, channelRegistry.kinds())); } catch { return "[details withheld: they could not be redacted]"; } })();
         logFailure(() => `the bots' home folders from before this version are not looked at yet: the VMs could not be listed (${why}); Household tries again at the next reload, and nothing is archived or refused meanwhile`);
         return;
       }
@@ -878,7 +885,7 @@ export async function startDaemon(deps: DaemonDeps) {
     });
   }
   // A press on an approval's card that ended (decided in the admin…) is told so, whatever the messenger.
-  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, post) => approvalService.endedCard(house, post) });
+  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, post) => approvalService.endedCard(house, post), known: channelRegistry });
   const houseMessages = new HouseMessages(house => {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
     return configured?.pets.filter(pet=>roleOf(pet)!=="scout").map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];
@@ -1165,6 +1172,9 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     ...(deps.plugins?.timeouts ? { timeouts: deps.plugins.timeouts } : {}),
   });
+  // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
+  // their kinds' channels (`openChannels`, through this registry).
+  channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap() });
   // Adding a local plugin (from the CLI only): never from a folder a bot can write, bots' homes or Household's own.
   const pluginInstalls = new PluginInstalls({
     stateDir: paths.stateDir, host: plugins, records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
@@ -1484,7 +1494,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const latest = { ...written, houses: written.houses.map(house => pausedReason(house, written) === undefined ? house : { ...house, secrets: applied(house) }) };
     const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
     // Each agent placed keeps what it runs on; only its secrets follow the config (none for one that left it).
-    const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), knownChannelKinds(), lastOf).placed;
+    const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf).placed;
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? [] }));
     await applyPlacement(household, wanted);
     appliedHousehold = household;
@@ -2076,14 +2086,21 @@ export async function startDaemon(deps: DaemonDeps) {
       // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
       const before = new Set(deletions.active().map((intent) => intent.id));
       readCount++;
-      const { household: written, digest } = await config.loadWithDigest();
+      let { household: written, digest } = await config.loadWithDigest();
       lastRead = written;
       seeConfig(written);
       // What this build keeps as written and does not use (an owner on a platform it does not have, a key of a provider
       // no harness takes, a feature it does not have): it pauses nothing; said in the log once, and in each reload's warnings.
-      // The plugins as the config wants them now: turned off, turned on, their settings (p3-design.md §3.3).
-      for (const line of await plugins.reconcile(written.plugins)) events.info(line);
-      const unused = [...configWarnings(knownPlatforms(), agents, { ...written, pluginSections: written.pluginSections?.filter((id) => !plugins.knows(id)) }), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
+      // The plugins as the config wants them now: turned off, turned on, their settings (p3-design.md §3.3). When one
+      // came or went, the config is read again: its kinds' channels parse by what is described now (P3.1's getter).
+      const pluginChanges = await plugins.reconcile(written.plugins);
+      for (const line of pluginChanges) events.info(line);
+      if (pluginChanges.length) {
+        ({ household: written, digest } = await config.loadWithDigest());
+        lastRead = written;
+        seeConfig(written);
+      }
+      const unused = [...configWarnings(channelRegistry.platforms(), agents, { ...written, pluginSections: written.pluginSections?.filter((id) => !plugins.knows(id)) }), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
       for (const warning of unused) if (!keptUnused.has(warning)) events.warn(warning);
       keptUnused = new Set(unused);
       // Until it completes, this config is one a reload failed on: one that throws leaves it so.
@@ -2228,7 +2245,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // or effort if only those are wrong, else it is unavailable, its sideworkers and scout runs with it: paused at
       // once (its mailbox kept, its queue with it), its VM stopped below and kept, its session never reset.
       // A workspace held runs none of its agents: each unavailable, needing its workspace.
-      const effective = withHeldWorkspaces(placeEffective(agents, household, knownChannelKinds(), lastOf), holding);
+      const effective = withHeldWorkspaces(placeEffective(agents, household, channelRegistry.kinds(), lastOf), holding);
       const pausing = pauseFor(effective.unavailable);
       /**
        * The workspaces paused until now (by the last reload, or for the inbox service still: a recovery that has not
@@ -2337,7 +2354,7 @@ export async function startDaemon(deps: DaemonDeps) {
       }));
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
-      const homes = homeProblems(knownChannelKinds(), running(houses));
+      const homes = homeProblems(channelRegistry.kinds(), running(houses));
       for (const warning of homes) events.info(warning);
       const placementWarnings = [
         ...[...holding].map(([house, reason]) => `workspace ${house} ${pausedWords(reason)}`),
@@ -2349,7 +2366,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const warnings = [...unused, ...clashes, ...deletionWarnings, ...guarded.warnings, ...placementWarnings, ...homes, ...running(houses).flatMap((house) =>
         house.channels.flatMap((channel) => {
           const problem = chat.problem(house.name, channelKey(channel));
-          return problem === undefined ? [] : [`workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}: ${problem}`];
+          return problem === undefined ? [] : [`workspace ${house.name}, channel ${channelName(channelRegistry.kinds(), channel)}: ${problem}`];
         }),
       )];
       // Nothing is deleted here (that was `runDeletions`'): a VM this reload does not place is stopped and kept. One read
@@ -2501,7 +2518,7 @@ export async function startDaemon(deps: DaemonDeps) {
           endedRuns: (house) => scouts.list(house).filter((run) => ["done", "failed", "cancelled"].includes(run.status))
             .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent })),
           // As the logs' redactor has them: the workspace's, its scout runs' (in their VMs), live sign-in tokens.
-          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, knownChannelKinds(), [...lastRead ? chatSecrets(lastRead, knownChannelKinds()) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens()]) : [],
+          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, channelRegistry.kinds(), [...lastRead ? chatSecrets(lastRead, channelRegistry.kinds()) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens()]) : [],
         }),
         scoutRoutes: scoutRoutes({config,storage:scoutStorage,scouts,capabilities,drafts:scoutDrafts,tests:capabilityTests,apply:applyConfig,applySecrets,
           vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,
@@ -2527,10 +2544,10 @@ export async function startDaemon(deps: DaemonDeps) {
         },
         config,
         agents,
-        channelKinds: knownChannelKinds(),
+        channelKinds: channelRegistry.liveKinds,
         checks: deps.channelChecks,
         messengers,
-        platforms: knownPlatforms(),
+        platforms: channelRegistry.livePlatforms,
         apply: applyConfig,
         removal,
         applySecrets,
@@ -2929,7 +2946,7 @@ export async function startDaemon(deps: DaemonDeps) {
       knows: (id: string) => plugins.knowsFrame(id),
       activeLocal: () => plugins.activeLocal(),
       /** An error nothing handled that `id`'s code threw: that plugin failed and turned off, on the reload queue. */
-      strayError: (id: string, error: unknown) => { void enqueue(() => plugins.strayError(id, error)).catch(() => {}); },
+      strayError: (id: string, ref: string | undefined) => { void enqueue(() => plugins.strayError(id, ref)).catch(() => {}); },
     },
     async stop() {
       harnessWatch?.stop();
@@ -3049,23 +3066,10 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     const household = plugin.manifest && typeof plugin.manifest === "object" ? (plugin.manifest as { household?: { id?: unknown } }).household : undefined;
     return typeof household?.id === "string" ? [household.id] : [];
   }));
-  // Errors nothing handled, for what plugins do (app/plugin-breaker.ts): during the start every one ends the process
-  // (with 1, as Bun's own default), recorded first as the death of the plugin whose frame it names; after it, one a
-  // plugin's frame names fails that plugin alone and Household runs on.
   // An edit that moves the web or agent port onto one a plugin holds now is refused (p3-design.md §4).
-  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents())(household), ...ports.problems(household.daemon, (id) => id)]);
-  const pluginErrors = guardPluginErrors({
-    events: process,
-    attribute: (error) => pluginOfStack(error instanceof Error ? error.stack : undefined, { stateDir: paths.stateDir, known: (id) => running?.plugins.knows(id) ?? (bundledIds.has(id) || existsSync(join(pluginsDir(paths.stateDir), id))) }),
-    started: () => started,
-    died: (id) => marker.died(id),
-    failPlugin: (id, error) => running?.plugins.strayError(id, error),
-    exiting: () => marker.exited([], running?.plugins.activeLocal() ?? []),
-    // Redacted of the config's secrets (as it is now) and every credential shape.
-    redact: (text) => { let secrets: string[] = []; try { secrets = householdSecrets(config.loadSync(), knownChannelKinds()); } catch { /* the config cannot be read: shapes only */ } return redactSecrets(text, secrets); },
-    log: (line) => events.error(line),
-    exit: (code) => process.exit(code),
-  });
+  // The kinds the config is parsed with and the messengers channels open through: core's and the plugins' on.
+  const channelRegistry = new ChannelRegistry();
+  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents())(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
   const signalled = Promise.withResolvers<void>();
   let stopping = false;
   const onSignal = (name: string) => {
@@ -3079,8 +3083,27 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   process.on("SIGINT", () => onSignal("SIGINT"));
   process.on("SIGTERM", () => onSignal("SIGTERM"));
   let daemon;
-  // Installed once the start has completed (`guardStrayErrors`); counted in `house status` and `house doctor`.
-  let strays: StrayErrors | undefined;
+  const stopped = Promise.withResolvers<void>();
+  let exitCode = 0; // 1 once it stops for unexpected errors: its service manager starts it again
+  // The one owner of what an error nothing handled does (app/stray-errors.ts), from before the start: while it starts
+  // every one is logged and ends the process with 1 (never a half-started daemon), recorded first as the death of the
+  // plugin whose stack frame names it; once started, a plugin's error fails that plugin alone, and any other is logged,
+  // redacted, and the daemon runs on, unless uncaught exceptions come in a loop, which stop it as a signal does, then
+  // exit with 1. Counted in `house status` and `house doctor`.
+  /** Before the daemon can redact (it is still starting): the config's secrets and every credential shape. */
+  const startRedact = (text: string) => { let secrets: string[] = []; try { secrets = householdSecrets(config.loadSync(), knownChannelKinds()); } catch { /* the config cannot be read: shapes only */ } return redactSecrets(text, secrets); };
+  const strays: StrayErrors = guardStrayErrors({
+    events: process,
+    log: (line) => events.error(line),
+    redact: (text) => (running ? running.redact(text) : startRedact(text)),
+    stop: () => { exitCode = 1; onSignal("unexpected errors"); return stopped.promise; },
+    exit: (code) => process.exit(code),
+    started: () => started,
+    attribute: (error) => pluginOfStack(error instanceof Error ? error.stack : undefined, { stateDir: paths.stateDir, known: (id) => running?.plugins.knows(id) ?? (bundledIds.has(id) || existsSync(join(pluginsDir(paths.stateDir), id))) }),
+    died: (id) => marker.died(id),
+    failPlugin: (id, ref) => running?.plugins.strayError(id, ref),
+    exiting: (attributed) => marker.exited(attributed, running?.plugins.activeLocal() ?? []),
+  });
   // One lock per messenger bot, for the channels' pollers and for the daemon's other readers alike.
   const writtenBots = new WrittenBots();
   const reservations = new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
@@ -3101,7 +3124,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       whatsapp: store.whatsapp,
       records: store,
       history,
-      openChannels: openChannels({ state: store, events, telegramApi, reservedPorts: () => reservedPorts, reservations }),
+      openChannels: openChannels({ state: store, events, telegramApi, reservedPorts: () => reservedPorts, reservations, messengers: channelRegistry.messengers }),
+      channels: channelRegistry,
       reservations,
       writtenBots,
       channelChecks: channelChecks(telegramApi),
@@ -3123,7 +3147,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   } catch (error) {
     // A start that failed for its own reasons: no plugin it had begun is blamed for it.
     try { marker.startFailed(); } catch { /* the marker cannot be written: the next start may count one death too many */ }
-    pluginErrors.remove();
+    strays.remove();
     history.stop();
     store.close();
     instance.release();
@@ -3133,24 +3157,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   }
   running = daemon;
   started = true;
-  // The start's own guard gives way to the running daemon's (P3.4's attribution is folded into it next).
-  pluginErrors.remove();
-  // From here an error nothing else handled no longer ends the process (Bun's default, still in force while it starts,
-  // so there is never a half-started daemon): it is logged, redacted, and the daemon runs on, unless uncaught
-  // exceptions come in a loop, which stop it as a signal does, then exit with 1.
-  const live = daemon;
-  const stopped = Promise.withResolvers<void>();
-  let exitCode = 0; // 1 once it stops for unexpected errors: its service manager starts it again
-  strays = guardStrayErrors({
-    events: process,
-    log: (line) => events.error(line),
-    redact: (text) => live.redact(text),
-    stop: () => { exitCode = 1; onSignal("unexpected errors"); return stopped.promise; },
-    exit: (code) => process.exit(code),
-  });
   await signalled.promise;
   try {
-    await live.stop();
+    await daemon.stop();
     try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }
   } finally {
     strays.remove();

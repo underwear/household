@@ -9,6 +9,7 @@ import { Generation, generationFetch, PluginHost, PortBook, PluginFailure, plugi
 import { loadLocalPlugin, type LocalLoad } from "../../src/app/plugin-loader";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import type { BundledPlugin } from "../../src/app/plugins";
+import type { WantedChannel } from "../../src/core/messenger";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
 import { tempDir, waitFor } from "../helpers";
@@ -384,9 +385,8 @@ describe("the crash-loop breaker (M1)", () => {
   test("an error a plugin's code threw after the start fails that plugin alone", async () => {
     const { host } = setup({ bundled: [bundled("ticker", { activate: () => undefined }), bundled("calm", { activate: () => undefined })] });
     await start(host, on("ticker", "calm"));
-    await host.strayError("ticker", new Error("from a timer"));
-    expect(view(host, "ticker")).toMatchObject({ state: "failed" });
-    expect(view(host, "ticker").reason).toMatch(/^an error nothing handled failed \(ref /);
+    await host.strayError("ticker", "abcd1234");
+    expect(view(host, "ticker")).toMatchObject({ state: "failed", reason: "an error nothing handled came from its code (ref abcd1234); turn it on again to try it once more" });
     expect(view(host, "calm").state).toBe("active");
   });
 });
@@ -425,22 +425,13 @@ describe("turning a local plugin on again while Household runs (§3.3)", () => {
 describe("a plugin's messenger, as core's openChannels takes it (P3.1 seam)", () => {
   /** A channel's shape, enough for core to take it as one. */
   const channel = () => ({ inbox: "inbox", isSender: () => false, start: () => {}, stop: async () => {}, post: async () => [], notice: async () => [], setChoices: async () => {}, resolve: async () => {}, delivered: async () => {}, react: async () => {} });
-  const wanted = (house: string, key: string, extra: Record<string, unknown> = {}) => ({ id: `${house}/${key}`, house: { name: house }, config: { kind: "chat-room", ...extra } });
+  const wanted = (house: string, key: string, extra: Record<string, unknown> = {}) => ({ id: `${house}/${key}`, house: { name: house }, key, config: { kind: "chat-room", ...extra } }) as unknown as WantedChannel;
 
-  test("an instance given for one workspace is that workspace's for good, even after a reload without it", async () => {
-    const shared = channel();
-    let answer: Map<string, unknown> = new Map();
-    const { host } = setup({ bundled: [bundled("chatty", { activate: () => ({ messenger: { reconcile: () => answer } }) }, { grants: ["messenger"] })] });
+  test("its messenger is the same object for the whole activation (core holds what it opened by that identity)", async () => {
+    const { host } = setup({ bundled: [bundled("chatty", { activate: () => ({ messenger: { reconcile: () => new Map() } }) }, { grants: ["messenger"] })] });
     await start(host, on("chatty"));
-    const [messenger] = host.messengers();
-    answer = new Map([["work/x", { channel: shared }]]);
-    const first = (messenger!.reconcile([wanted("work", "x")], new Set()).get("work/x") as { channel: object }).channel;
-    expect((first as { inbox: string }).inbox).toBe("inbox");
-    expect((messenger!.reconcile([wanted("work", "x")], new Set()).get("work/x") as { channel: object }).channel).toBe(first);
-    answer = new Map();
-    expect(messenger!.reconcile([], new Set()).size).toBe(0);
-    answer = new Map([["home/y", { channel: shared }]]);
-    expect(messenger!.reconcile([wanted("home", "y")], new Set()).get("home/y")).toEqual({ problem: "plugin Chatty: it gave the channel it opened for workspace work for workspace home: it stays closed" });
+    expect(host.messengers()[0]).toBe(host.messengers()[0]!);
+    expect(host.messengers()).toHaveLength(1);
   });
 
   test("its channel's methods run as the plugin's code; an old channel's onMessage after it is off is dropped (M7)", async () => {
@@ -448,7 +439,7 @@ describe("a plugin's messenger, as core's openChannels takes it (P3.1 seam)", ()
     const own = { ...channel(), start(onMessage: (message: unknown) => Promise<unknown>) { captured = onMessage; }, post: async function (this: { inbox: string }) { return [this.inbox]; } };
     const { host, lines } = setup({ bundled: [bundled("chatty", { activate: () => ({ messenger: { reconcile: () => new Map([["work/x", { channel: own }]]) } }) }, { grants: ["messenger"] })] });
     await start(host, on("chatty"));
-    const opened = (host.messengers()[0]!.reconcile([wanted("work", "x")], new Set()).get("work/x") as { channel: Record<string, (...args: unknown[]) => unknown> }).channel;
+    const opened = (host.messengers()[0]!.reconcile([wanted("work", "x")], new Set()).get("work/x") as unknown as { channel: Record<string, (...args: unknown[]) => unknown> }).channel;
     const delivered: unknown[] = [];
     opened.start!(async (message: unknown) => { delivered.push(message); });
     expect(await opened.post!({}, "hi")).toEqual(["inbox"]);

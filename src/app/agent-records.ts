@@ -5,7 +5,7 @@ import type { AgentRecordStore } from "../infra/agent-record-store";
 import type { ConfigStore } from "../infra/config-store";
 import { UNREADABLE_AGENTS_KEY } from "../infra/sqlite-schema";
 import type { KeyValueStore } from "../infra/sqlite-store";
-import { householdConfig } from "./kinds";
+import { householdConfig, type ChannelKinds } from "./kinds";
 
 /**
  * What runs in each workspace besides its configured bots, from the agents' records (those not ended) and the bots'
@@ -19,11 +19,11 @@ export const agentAllocations = (records: Pick<AgentRecordStore, "live">, reside
  * household.yaml as the daemon edits it: each save checked against what runs now (`agentAllocations`), from the agents'
  * records of the database open now (`records`: none while none is, then nothing runs besides the bots).
  */
-export function daemonConfig(path: string, records: () => Pick<AgentRecordStore, "live"> | undefined, resident: (house: string) => ResourceAllocation[], check?: (household: Household) => string[]): ConfigStore {
+export function daemonConfig(path: string, records: () => Pick<AgentRecordStore, "live"> | undefined, resident: (house: string) => ResourceAllocation[], check?: (household: Household) => string[], kinds?: () => ChannelKinds): ConfigStore {
   return householdConfig(path, check, (house) => {
     const open = records();
     return open ? agentAllocations(open, resident)(house) : [];
-  });
+  }, kinds);
 }
 
 /** How many entries from before the agents' records could not become one (core's first migration set them aside). */

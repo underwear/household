@@ -7,7 +7,8 @@ import { basename, join } from "node:path";
 import { PluginHost, PortBook, pluginsDir } from "../../../src/app/plugin-host";
 import { PluginInstalls } from "../../../src/app/plugin-installs";
 import { loadLocalPlugin } from "../../../src/app/plugin-loader";
-import { guardPluginErrors, markerPath, pluginOfStack, StartMarker } from "../../../src/app/plugin-breaker";
+import { markerPath, pluginOfStack, StartMarker } from "../../../src/app/plugin-breaker";
+import { guardStrayErrors } from "../../../src/app/stray-errors";
 import { digestPluginFolder } from "../../../src/infra/plugin-sources";
 import { SqliteStore } from "../../../src/infra/sqlite-store";
 import ticker from "./src/plugins/ticker/package.json" with { type: "json" };
@@ -25,15 +26,17 @@ const host = new PluginHost({
   ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)),
   loader: async (load) => { writeFileSync(`${loaderCalls}-${basename(load.folder)}`, ""); return loadLocalPlugin(load); },
 });
-guardPluginErrors({
+// Household's own guard (app/stray-errors.ts), as runDaemon installs it.
+guardStrayErrors({
   events: process,
   attribute: (error) => pluginOfStack(error instanceof Error ? error.stack : undefined, { stateDir, known: (id) => host.knowsFrame(id) }),
   started: () => started,
   died: () => {},
-  failPlugin: (id, error) => { lines.push(`attributed to ${id}: ${(error as Error).stack ?? ""}`); void host.strayError(id, error); },
-  exiting: (error) => { lines.push(`unattributed: ${(error as Error)?.stack ?? String(error)}`); },
+  failPlugin: (id, ref) => { lines.push(`attributed to ${id} (ref ${ref ?? "none"})`); void host.strayError(id, ref); },
+  exiting: () => { lines.push("crash loop"); },
   redact: (text) => text,
   log: (line) => lines.push(line),
+  stop: async () => {},
   exit: (code) => { writeFileSync(reportFile, JSON.stringify({ exited: code, lines })); process.exit(code); },
 });
 host.discover();

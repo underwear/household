@@ -10,7 +10,7 @@ import type { PostLook } from "../core/message";
 import type { EventLog } from "../infra/event-log";
 import type { ChatIds, ChatRecords, KeyValueStore } from "../infra/sqlite-store";
 import { unavailableWords, withBuiltinChannels } from "./channels";
-import { channelBotKey, implicitOwners, knownChannelKinds, knownPlatforms } from "./kinds";
+import { channelBotKey, implicitOwners, knownChannelKinds, knownPlatforms, type ChannelKinds, type Platforms } from "./kinds";
 import { recorded } from "./recorded-channel";
 
 export type { Opened } from "../core/messenger";
@@ -74,6 +74,8 @@ export class ChatChannels {
     private readonly events: EventLog,
     private readonly records: ChatIds & KeyValueStore & Pick<ChatRecords, "setLook">,
     private readonly stopWaitMs: number,
+    /** The kinds and platforms known now (core's and the plugins' on): what trust and a channel's words are read by. */
+    private readonly known: { kinds(): ChannelKinds; platforms(): Platforms } = { kinds: knownChannelKinds, platforms: knownPlatforms },
   ) {}
 
   /**
@@ -206,7 +208,7 @@ export class ChatChannels {
         line.problems.set(key, problem);
         // Said once, as it becomes so: a reload that finds it the same says nothing new. One of a kind this build doesn't
         // have is kept as written and stops nothing (a warning); one whose settings its kind refuses pauses its workspace.
-        if (said?.get(key) !== problem) this.events[config.unavailable.cause === "kind" ? "warn" : "error"](`workspace ${house.name}, channel ${channelName(knownChannelKinds(), config)}: ${problem}`);
+        if (said?.get(key) !== problem) this.events[config.unavailable.cause === "kind" ? "warn" : "error"](`workspace ${house.name}, channel ${channelName(this.known.kinds(), config)}: ${problem}`);
       }
       for (const [key, opening] of opened.get(house.name) ?? []) {
         if (opening.problem !== undefined) {
@@ -312,9 +314,9 @@ export class ChatChannels {
     return {
       id: this.records.channelId(house, channelKey(config)),
       kind: config.kind,
-      name: channelName(knownChannelKinds(), config),
-      audience: audienceOf(knownChannelKinds(), config.kind),
-      replyFormat: knownChannelKinds().get(config.kind)?.replyFormat ?? PLAIN_REPLY_FORMAT,
+      name: channelName(this.known.kinds(), config),
+      audience: audienceOf(this.known.kinds(), config.kind),
+      replyFormat: this.known.kinds().get(config.kind)?.replyFormat ?? PLAIN_REPLY_FORMAT,
       ...(meta ? { meta } : {}),
     };
   }
@@ -456,15 +458,15 @@ export class ChatChannels {
     if (!line) return "guest";
     // The platform of the channel the message came through, by its key (a channel since removed keeps its kind there);
     // none for a kind this build does not know: then no one is an owner (it fails closed).
-    const platform = platformOf(knownChannelKinds(), kindOfKey(via));
+    const platform = platformOf(this.known.kinds(), kindOfKey(via));
     // An owner is told apart by the open channels of their platform, each in its own terms; built-in channels know only their implicit owner.
     // One on a platform this build does not have is no one's: never matched (it fails closed).
-    if (platform !== undefined && trustOf(line.house.people, (owner) => owner.platform === platform && knownPlatforms().has(owner.platform) &&
-      line.house.channels.some((config) => !builtinKey(channelKey(config)) && platformOf(knownChannelKinds(), config.kind) === platform && line.channels.get(channelKey(config))?.isSender(ref, owner.id) === true),
+    if (platform !== undefined && trustOf(line.house.people, (owner) => owner.platform === platform && this.known.platforms().has(owner.platform) &&
+      line.house.channels.some((config) => !builtinKey(channelKey(config)) && platformOf(this.known.kinds(), config.kind) === platform && line.channels.get(channelKey(config))?.isSender(ref, owner.id) === true),
     ) === "owner") return "owner";
     const through = builtinKey(via) ? line.house.channels.find((config) => channelKey(config) === via) : undefined;
     const channel = through && line.channels.get(via);
     if (!through || !channel) return "guest";
-    return implicitOwners(knownPlatforms()).some((owner) => owner.platform === platform && channel.isSender(ref, owner.id)) ? "owner" : "guest";
+    return implicitOwners(this.known.platforms()).some((owner) => owner.platform === platform && channel.isSender(ref, owner.id)) ? "owner" : "guest";
   }
 }

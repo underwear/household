@@ -3,7 +3,7 @@ import { slack, slackPrivate } from "../channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../channel-adapters/telegram";
 import { web, webChat } from "../channel-adapters/web";
 import { channelName, type ChannelKinds, type ChannelKindSpec, type PlatformSpec } from "../core/channels";
-import { describedKinds } from "../core/messenger";
+import { describedKinds, type MessengerContribution, type MessengerDescription } from "../core/messenger";
 import { unknownFeatures } from "../core/house-features";
 import { shownName } from "../core/names";
 import type { House, Household, Owner } from "../core/household";
@@ -40,12 +40,60 @@ const REGISTRY = registry();
 export const knownChannelKinds = (): ChannelKinds => REGISTRY.kinds;
 export const knownPlatforms = (): Platforms => REGISTRY.platforms;
 
+/** Core's kinds and platforms with `extra`'s (the plugins' on now): a plugin's never replaces one of core's. */
+function merged(extra: readonly MessengerDescription[]): { kinds: ChannelKinds; platforms: Platforms } {
+  if (extra.length === 0) return REGISTRY;
+  const kinds = new Map(REGISTRY.kinds), platforms = new Map(REGISTRY.platforms);
+  for (const description of extra) {
+    for (const platform of description.platforms) if (!platforms.has(platform.platform)) platforms.set(platform.platform, platform);
+    for (const spec of describedKinds(description)) if (!kinds.has(spec.kind) && platforms.has(spec.platform)) kinds.set(spec.kind, spec);
+  }
+  return { kinds, platforms };
+}
+
+/** A read-only map whose every read asks `current()`: one object, whatever it holds now. */
+function liveMap<V>(current: () => ReadonlyMap<string, V>): ReadonlyMap<string, V> {
+  return {
+    get size() { return current().size; },
+    get: (key) => current().get(key),
+    has: (key) => current().has(key),
+    keys: () => current().keys(),
+    values: () => current().values(),
+    entries: () => current().entries(),
+    forEach: (fn, self) => current().forEach((value, key) => fn.call(self, value, key, current())),
+    [Symbol.iterator]: () => current()[Symbol.iterator](),
+  };
+}
+
+/**
+ * The kinds and platforms a running Household knows: core's, and those the plugins on describe (`attach`), as they are
+ * at each call: a plugin turned off takes its own with it, so its channels read as of a kind unknown. One per daemon,
+ * given to what parses the config (`ConfigStore`'s getter), to Chat (trust, audiences) and to `openChannels` (with the
+ * plugins' messengers, each the same object from call to call).
+ */
+export class ChannelRegistry {
+  private described: () => readonly MessengerDescription[] = () => [];
+  private contributed: () => ReadonlyMap<string, MessengerContribution> = () => new Map();
+  /** The plugins' descriptions and messengers from now on (the plugin host's). */
+  attach(source: { described(): readonly MessengerDescription[]; messengers(): ReadonlyMap<string, MessengerContribution> }): void {
+    this.described = () => source.described();
+    this.contributed = () => source.messengers();
+  }
+  readonly kinds = (): ChannelKinds => merged(this.described()).kinds;
+  readonly platforms = (): Platforms => merged(this.described()).platforms;
+  /** `kinds()` as a map that reads it at every use: for what is handed one map once (the web routes). */
+  readonly liveKinds: ChannelKinds = liveMap(() => this.kinds());
+  /** `platforms()` likewise. */
+  readonly livePlatforms: Platforms = liveMap(() => this.platforms());
+  readonly messengers = (): ReadonlyMap<string, MessengerContribution> => this.contributed();
+}
+
 /**
  * household.yaml at `path`, its channels' own fields read by their kinds' adapters (this build's); a channel of a kind
  * it does not know is kept, unavailable. `check`: the app's check beyond the schema (`configCheck`), for what edits it.
  * `allocations`: what runs besides the configured bots (`agentAllocations`), for an edit's budget and name checks.
  */
-export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[]) => new ConfigStore(path, knownChannelKinds, check, allocations);
+export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[], kinds: () => ChannelKinds = knownChannelKinds) => new ConfigStore(path, kinds, check, allocations);
 
 /** The inbox sources that read a messenger's bot themselves (its one reader), by source kind: that messenger. */
 const INBOX_BOT_PLATFORMS: ReadonlyMap<string, string> = new Map([["telegram-bot", "telegram"]]);

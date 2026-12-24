@@ -78,8 +78,12 @@ test("in the compiled binary: a local .ts plugin loads; a refused one never reac
     expect(shown.loaderCalled).toEqual(["notes"]);
     const ticker = shown.plugins.find((each) => each.id === "ticker")!;
     expect(ticker.state).toBe("failed");
-    expect(ticker.reason).toMatch(/^an error nothing handled failed \(ref [0-9a-f]{8}\)$/);
-    expect(shown.lines.find((line) => line.startsWith("attributed to ticker:"))).toContain("src/plugins/ticker/daemon.ts");
+    expect(ticker.reason).toMatch(/^an error nothing handled came from its code \(ref [0-9a-f]{8}\); turn it on again to try it once more$/);
+    // Household's guard said it once, the plugin named; notes, another plugin, runs on.
+    const said = shown.lines.filter((line) => line.includes("stray from the ticker"));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toStartWith("an unexpected error from plugin ticker's code");
+    expect(said[0]).toContain("src/plugins/ticker/daemon.ts");
     expect(requests).toEqual([]);
   } finally {
     await sink.stop(true);

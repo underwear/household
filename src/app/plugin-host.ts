@@ -2,7 +2,8 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
-import { QUEUED_UNAVAILABLE } from "../core/channel";
+import { QUEUED_UNAVAILABLE, type Channel } from "../core/channel";
+import type { MessengerContribution, MessengerDescription, Opened } from "../core/messenger";
 import type { House } from "../core/household";
 import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { ManifestError, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
@@ -120,6 +121,8 @@ interface Entry {
 interface Activation {
   gen: Generation;
   contributions: Contributions;
+  /** Its messenger as core holds it (`messengerOf`): one object for the activation. */
+  messenger?: MessengerContribution;
   servers: Set<PluginServer>;
   listeners: ((settings: Record<string, unknown>) => void)[];
 }
@@ -283,12 +286,6 @@ function identityProperty(schema: unknown, depth = 0): string | undefined {
   return undefined;
 }
 
-/** A channel the config wants open, as core asks a messenger of it (P3.1's `WantedChannel`, what the host reads of it). */
-export interface WantedByCore { id: string; house: { name: string }; config: { kind: string } & Record<string, unknown> }
-
-/** What a plugin's messenger opened, as core takes it (P3.1's `Opened`). */
-export type OpenedByPlugin = { channel: object; problem?: undefined } | { channel?: undefined; problem: string };
-
 /** The longest problem line a plugin's messenger may have logged and shown. */
 const MESSENGER_PROBLEM_MAX = 300;
 
@@ -304,8 +301,6 @@ export class PluginHost {
    * failed halfway counts): never forgotten, a removal included, as Bun keeps a module by its path for the whole run.
    */
   private readonly attempted = new Map<string, string>();
-  /** Whose each channel instance a plugin's messenger gave is: its plugin and its workspace, for good. */
-  private readonly channelOwners = new WeakMap<object, { plugin: string; house: string }>();
   /** The wrapper core holds of each such instance (`guardedChannel`): one per instance, for its identity. */
   private readonly channelWrappers = new WeakMap<object, object>();
   private generations = 0;
@@ -950,51 +945,64 @@ export class PluginHost {
   }
 
   /**
-   * The messengers of the plugins on (`Contributions.messenger`), each wrapped for core's `openChannels` (P3.1's
-   * `MessengerContribution`): refused once its activation ends, its throw the plugin's (degraded), and what it gives
-   * back taken only as far as it can be trusted. A channel must have a channel's shape. An instance it gave for one
-   * workspace is that workspace's for good (`channelOwners`, never cleared): given later for another, after a reload
-   * without it or not, it stays closed, so no workspace's posts go through another's channel. A problem it states is
-   * its own text: redacted of every secret Household knows and of its channels' own secret fields, and cut short.
+   * The messenger of a plugin on (`Contributions.messenger`), wrapped for core's `openChannels` (core/messenger.ts
+   * `MessengerContribution`), the same object for its whole activation (core holds what it opened by that identity):
+   * refused once its activation ends, its throw the plugin's (degraded), and what it gives back taken only as far as it
+   * can be trusted. A channel must have a channel's shape, and is handed on wrapped (`guardedChannel`). A problem it
+   * states is its own text: redacted of every secret Household knows and of its channels' own secret fields, made one
+   * line and cut short. (That one instance stays one workspace's for good is `openChannels`', for every messenger.)
    */
-  messengers(): { id: string; reconcile(wanted: readonly WantedByCore[], reserved: ReadonlySet<number>): ReadonlyMap<string, OpenedByPlugin> }[] {
-    return this.sorted().filter((entry) => entry.activation?.gen.alive && entry.activation.contributions.messenger).map((entry) => {
-      const activation = entry.activation!;
-      const contribution = activation.contributions.messenger!;
-      return {
-        id: entry.id,
-        reconcile: (wanted, reserved) => {
-          let given: unknown;
-          try {
-            given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile([...wanted], reserved));
-            if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels");
-          } catch (error) {
-            if (error instanceof PluginFailure) this.degrade(entry, error.reason);
-            throw error;
-          }
-          const secrets = wanted.flatMap((channel) => secretFieldValues(entry, channel.config));
-          const said = (text: string) => this.messengerProblem(entry, text, secrets);
-          const out = new Map<string, OpenedByPlugin>();
-          for (const channel of wanted) {
-            if (!given.has(channel.id)) continue;
-            const opened: unknown = given.get(channel.id);
-            const problem = opened && typeof opened === "object" ? (opened as { problem?: unknown }).problem : undefined;
-            const instance = opened && typeof opened === "object" ? (opened as { channel?: unknown }).channel : undefined;
-            if (instance === undefined) { out.set(channel.id, { problem: said(typeof problem === "string" ? problem : "it gave nothing for this channel") }); continue; }
-            if (!isChannelShaped(instance)) { out.set(channel.id, { problem: said("it gave something that is not a channel") }); continue; }
-            const house = channel.house.name;
-            const owner = this.channelOwners.get(instance);
-            if (owner !== undefined && (owner.plugin !== entry.id || owner.house !== house)) {
-              out.set(channel.id, { problem: said(`it gave the channel it opened for workspace ${owner.house} for workspace ${house}: it stays closed`) });
-              continue;
-            }
-            this.channelOwners.set(instance, { plugin: entry.id, house });
-            out.set(channel.id, { channel: this.guardedChannel(entry, activation.gen, instance) });
-          }
-          return out;
-        },
-      };
-    });
+  private messengerOf(entry: Entry): MessengerContribution | undefined {
+    const activation = entry.activation;
+    const contribution = activation?.contributions.messenger;
+    if (!activation?.gen.alive || !contribution) return undefined;
+    activation.messenger ??= {
+      reconcile: (wanted, reserved) => {
+        let given: unknown;
+        try {
+          given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile([...wanted], reserved));
+          if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels");
+        } catch (error) {
+          if (error instanceof PluginFailure) this.degrade(entry, error.reason);
+          throw error;
+        }
+        const secrets = wanted.flatMap((channel) => secretFieldValues(entry, channel.config as unknown as { kind: string } & Record<string, unknown>));
+        const said = (text: string) => this.messengerProblem(entry, text, secrets);
+        const out = new Map<string, Opened>();
+        for (const channel of wanted) {
+          if (!given.has(channel.id)) continue;
+          const opened: unknown = given.get(channel.id);
+          const problem = opened && typeof opened === "object" ? (opened as { problem?: unknown }).problem : undefined;
+          const instance = opened && typeof opened === "object" ? (opened as { channel?: unknown }).channel : undefined;
+          if (instance === undefined) { out.set(channel.id, { problem: said(typeof problem === "string" ? problem : "it gave nothing for this channel") }); continue; }
+          if (!isChannelShaped(instance)) { out.set(channel.id, { problem: said("it gave something that is not a channel") }); continue; }
+          out.set(channel.id, { channel: this.guardedChannel(entry, activation.gen, instance) as Channel });
+        }
+        return out;
+      },
+    };
+    return activation.messenger;
+  }
+
+  /** The messengers of the plugins on, in id order: each the same object while it is on. */
+  messengers(): MessengerContribution[] {
+    return this.sorted().flatMap((entry) => { const messenger = this.messengerOf(entry); return messenger ? [messenger] : []; });
+  }
+
+  /** The plugins' messengers by the kinds they describe (`ChannelDeps.messengers`): each the same object while it is on. */
+  messengerMap(): ReadonlyMap<string, MessengerContribution> {
+    const map = new Map<string, MessengerContribution>();
+    for (const entry of this.sorted()) {
+      const messenger = this.messengerOf(entry);
+      if (!messenger) continue;
+      for (const kind of entry.described?.messenger?.kinds ?? []) map.set(kind.spec.kind, messenger);
+    }
+    return map;
+  }
+
+  /** What the plugins on describe of their messengers (wrapped): the kinds and platforms the config is parsed with. */
+  messengerDescriptions(): MessengerDescription[] {
+    return this.described().flatMap(({ described }) => (described.messenger ? [{ platforms: described.messenger.platforms, kinds: described.messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) }] : []));
   }
 
   /** A problem a plugin's messenger states, as core may log and show it: its plugin named, redacted, at most 300 characters. */
@@ -1027,7 +1035,7 @@ export class PluginHost {
   /**
    * A channel a plugin's messenger opened, as core holds it: the same wrapper for the same instance (core tells a
    * channel that goes on from a new one by identity). Every method runs through `call` under its activation, refused
-   * once it ends (`stop` then does nothing more: its servers are closed with the generation). The `onMessage` core gives
+   * once it ends, but `stop`: core closing it then still reaches it, so it lets go of what it holds. The `onMessage` core gives
    * `start` is bound to the generation too: a call from an old channel after the plugin is off is dropped, said once.
    */
   private guardedChannel(entry: Entry, gen: Generation, instance: object): object {
@@ -1050,7 +1058,11 @@ export class PluginHost {
         if (typeof value !== "function") return value;
         if (!methods.has(property)) {
           methods.set(property, (...args: unknown[]) => {
-            if (property === "stop" && !gen.alive) return Promise.resolve();
+            // Core closing a channel of a plugin that is off: the channel lets go of what it holds (a request waiting is
+            // answered), its failure its own; nothing else of it runs once the plugin is off.
+            if (property === "stop" && !gen.alive) {
+              try { return Promise.resolve((value as (...a: unknown[]) => unknown).apply(target, args)).then(() => undefined, () => undefined); } catch { return Promise.resolve(); }
+            }
             const given = property === "start" && typeof args[0] === "function" ? [guardedOnMessage(args[0]), ...args.slice(1)] : args;
             return this.call(entry.id, gen, `its channel's ${String(property)}`, () => (value as (...a: unknown[]) => unknown).apply(target, given));
           });
@@ -1164,16 +1176,15 @@ export class PluginHost {
   }
 
   /**
-   * An error nothing handled that `id`'s frames name, after the start (§3.5): the plugin is failed and turned off;
-   * Household runs on.
+   * An error nothing handled that `id`'s frames name, after the start (§3.5), logged by the guard under `ref`
+   * (app/stray-errors.ts): the plugin is failed and turned off; Household runs on.
    */
-  async strayError(id: string, error: unknown): Promise<void> {
+  async strayError(id: string, ref: string | undefined): Promise<void> {
     const entry = this.entries.get(id);
     if (!entry) return;
-    const words = this.failureWords(entry, "an error nothing handled", error);
     await this.disable(entry);
     entry.state = "failed";
-    entry.reason = words;
+    entry.reason = `an error nothing handled came from its code${ref ? ` (ref ${ref})` : ""}; turn it on again to try it once more`;
   }
 
   /**

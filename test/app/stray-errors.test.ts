@@ -212,3 +212,33 @@ test("a log that fails costs the daemon nothing", () => {
 test("status and doctor say the count in words", () => {
   expect(strayErrorsLine(3)).toBe("3 unexpected error(s) since Household started, each in its log under a ref; it runs on");
 });
+
+test("while Household starts: every error is logged, redacted, and ends it with 1; a plugin's is first recorded as its death", () => {
+  const died: string[] = [];
+  const { events, lines, exits } = guarded({ started: () => false, attribute: (error) => ((error as Error).message.includes("notes") ? "notes" : undefined), died: (id) => died.push(id) });
+  events.emit("uncaughtException", new Error(`notes broke with ${SECRET}`));
+  expect(died).toEqual(["notes"]);
+  expect(lines[0]).toMatch(/^an unexpected error while Household starts from plugin notes's code \(ref [0-9a-f]+, an exception nothing caught\): Error: notes broke with \[redacted\] \(at .+\); Household stops$/);
+  events.emit("unhandledRejection", new Error("core broke"));
+  expect(lines[1]).toMatch(/^an unexpected error while Household starts \(ref [0-9a-f]+, a promise's rejection nothing handled\): Error: core broke/);
+  expect([exits, died]).toEqual([[1, 1], ["notes"]]);
+});
+
+test("once started: a plugin's error is one line, redacted, that plugin failed with its ref; it counts toward no crash loop", async () => {
+  const failed: [string, string | undefined][] = [];
+  const kept: string[][] = [];
+  const { events, lines, exits, stops } = guarded({ started: () => true, attribute: (error) => ((error as Error).message.includes("notes") ? "notes" : undefined), failPlugin: (id, ref) => failed.push([id, ref]), exiting: (attributed) => kept.push([...attributed]) });
+  events.emit("unhandledRejection", new Error(`notes broke with ${SECRET}`));
+  expect(lines).toHaveLength(1);
+  const ref = /\(ref ([0-9a-f]+),/.exec(lines[0]!)![1];
+  expect(lines[0]).toMatch(/^an unexpected error from plugin notes's code \(ref [0-9a-f]+, a promise's rejection nothing handled\): Error: notes broke with \[redacted\] \(at .+\); the plugin is turned off, Household runs on$/);
+  expect(failed).toEqual([["notes", ref]]);
+  for (let each = 0; each < 6; each++) events.emit("uncaughtException", new Error("notes again"));
+  await settle();
+  expect([stops.length, exits]).toEqual([0, []]);
+  // An unattributed crash loop still stops Household, and the breaker is told which plugins errors named meanwhile.
+  for (let each = 0; each < 6; each++) events.emit("uncaughtException", new Error("core broke"));
+  await settle();
+  expect(stops).toHaveLength(1);
+  expect(kept).toEqual([["notes"]]);
+});
