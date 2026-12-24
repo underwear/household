@@ -42,8 +42,18 @@ web (own package) ──► /api of the daemon; types from src/
   `whatsapp/`), inbox pollers, the web and control servers, the event log. It does not import `app`.
 - **agent-adapters / channel-adapters**: one folder per harness or messenger, implementing a core contract.
   They do their own IO towards their service and may use npm packages for it, but of the repository they import
-  only `core`. Only the registries (`app/agents.ts`, `app/kinds.ts`, `app/channels.ts`, `app/channel-fields.ts`)
-  should import them; the modules that still do are debt in `scripts/repo-rules-baseline.json`.
+  only `core`. Only the registries (`app/agents.ts`, `app/kinds.ts`, `app/channels.ts`, `app/channel-fields.ts`,
+  `app/connectors.ts`, `app/plugins.ts`) should import them; the modules that still do are debt in
+  `scripts/repo-rules-baseline.json`.
+- **plugins** (`src/plugins/<id>/`, from contract step 3): bundled plugins, held to the rules a local plugin is
+  loaded under. A plugin imports only its own files (by path, extension included), types from `src/plugin-api`
+  (types only: what a plugin sees of Household's contract) and `node:crypto`; everything else (zod, Household's
+  error, its host IO) comes through `ctx`. Only `app/plugins.ts` imports a plugin, with a literal `import()` each;
+  `app/plugin-loader.ts` holds the one computed `import()`, for a local plugin's checked entry. Core never names a
+  plugin: a plugin's id and the names it provides are counted elsewhere by `plugin-ids` (where code names a kind,
+  platform, feature or plugin; its context tag and tools anywhere), so what differs is asked of its contribution.
+  `bun run lint` adds `house/plugin-ctx-only` there (no `fetch`, sockets, workers, raw timers or `process`, and of
+  `Bun` only its pure helpers: no servers, processes, files or shell).
 - **app**: services and the daemon that wires them; the web API routes (`web-routes.ts`, typed by `web-views.ts`);
   MCP tools for bots (`*-tools.ts`).
 - **cli**: `cli/main.ts` and friends. Arguments in, app or infra calls out.

@@ -13,8 +13,12 @@
 // by design: a value copied into another name or reached through a global object (`const env = process.env; env.X`,
 // `const { env } = process`, `globalThis.process.env.X`, `const log = console.log`) or handed to a callback
 // (`import("node:child_process").then((m) => m.execSync(…))`) is not followed; `require` and `import x = require(…)`
-// are left to no-commonjs-loaders in scripts/check-repo-rules.ts. An inline `oxlint-disable` comment would hide a
-// hit from these rules, so scripts/lint.ts counts those comments in the ratchet as well (lint/inline-disable).
+// are left to no-commonjs-loaders in scripts/check-repo-rules.ts. house/plugin-ctx-only is stricter, as what a
+// plugin may reach is a short list: it reports every reference to the globals it watches (a copy and a callback
+// included) and `globalThis`, `self`, `window` and `Bun` used as a value, so no copy is left to follow; modules are
+// plugin-imports' (scripts/check-repo-rules.ts), which keeps a plugin's to node:crypto. An inline `oxlint-disable`
+// comment would hide a hit from these rules, so scripts/lint.ts counts those comments in the ratchet as well
+// (lint/inline-disable).
 
 /** Modules whose exports block, and which: `import { execSync }`, `cp.spawnSync(…)`, `import { spawnSync } from "bun"`. */
 const BLOCKING = new Map([
@@ -282,6 +286,132 @@ const noTsDirective = {
   },
 };
 
+/** Globals a plugin reaches the host with only through ctx (house/plugin-ctx-only): network, timers, workers, eval. */
+const PLUGIN_GLOBALS = new Set([
+  "fetch", "setTimeout", "setInterval", "setImmediate",
+  "WebSocket", "XMLHttpRequest", "EventSource", "Worker", "SharedWorker", "BroadcastChannel",
+  // Code built at run time, which no rule reads: `Function("return this")()` is the global object.
+  "Function", "eval",
+]);
+/**
+ * The members of `Bun` a plugin may read: pure helpers that reach nothing outside the plugin (hashing, escaping,
+ * comparing, formatting, parsing, the clock). Every other member (servers, sockets, processes, files, the shell, SQL,
+ * S3, Redis, DNS, globs, sleep, the environment) is reported, and so are a computed member and `Bun` as a value.
+ */
+const PLUGIN_BUN_PURE = new Set([
+  "hash", "CryptoHasher", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "MD4", "MD5",
+  "escapeHTML", "deepEquals", "deepMatch", "inspect", "nanoseconds", "stringWidth", "stripANSI", "peek",
+  "semver", "TOML", "randomUUIDv7", "version", "revision",
+]);
+/** The global objects: a member read of one is the global of that name; one used as a value reaches them all. */
+const GLOBAL_OBJECTS = new Set(["globalThis", "self", "window"]);
+/**
+ * Host objects of which a plugin may use nothing, no member allowed: `process` (exit, kill, on("uncaughtException"),
+ * binding, dlopen, chdir, env: the daemon's own process) and CommonJS's `exports`. `require` and a free `module` are
+ * no-commonjs-loaders' in scripts/check-repo-rules.ts, which counts every reference to them in a plugin too.
+ */
+const PLUGIN_HOST_OBJECTS = new Set(["process", "exports"]);
+const PLUGIN_WATCHED = new Set([...PLUGIN_GLOBALS, ...GLOBAL_OBJECTS, ...PLUGIN_HOST_OBJECTS, "Bun"]);
+
+/** TypeScript nodes whose child may be a value (`fetch as F`, `fetch!`, `<F>fetch`, an enum member's initializer). */
+const TS_VALUE_HOLDERS = new Set(["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "TSTypeAssertion", "TSInstantiationExpression", "TSEnumMember", "TSExportAssignment", "TSParameterProperty"]);
+
+/**
+ * `id` stands in a type (`x: Worker`, `{ w?: Worker }`, a return type, `typeof fetch` in a type, an interface or a
+ * type alias): the first TypeScript node above it, past those that hold values, is a type.
+ */
+function inType(id) {
+  for (let node = id.parent; node; node = node.parent) {
+    if (TS_VALUE_HOLDERS.has(node.type)) continue;
+    return node.type.startsWith("TS");
+  }
+  return false;
+}
+
+/**
+ * Every reference to a global, not shadowed by a binding of the file, whose name `names` has: its identifier. A type
+ * (`x: Worker`, `typeof fetch` in a type) is not a reference to the value.
+ */
+function globalReferences(context, names) {
+  const found = [];
+  for (const scope of context.sourceCode.scopeManager.scopes) {
+    for (const ref of scope.references) {
+      const id = ref.identifier;
+      if (!names.has(id.name) || (ref.resolved && ref.resolved.defs.length > 0)) continue;
+      if (!ref.isValueReference || inType(id)) continue;
+      found.push(id);
+    }
+  }
+  return found;
+}
+
+/** `node` is the object `parent` reads a member of (`node.x`, `node["x"]`, `node?.x`). */
+const isObjectOf = (parent, node) => parent?.type === "MemberExpression" && parent.object === node;
+
+const pluginCtxOnly = {
+  meta: { type: "problem", docs: { description: "A plugin reaches the host (network, files, processes, timers) only through ctx." } },
+  create(context) {
+    const report = (node, name) => context.report({
+      node,
+      message: `${name} in a plugin goes around what Household tracks for it: what it opens is not closed when the plugin is turned off, and its traffic and files are nobody's to account for. Use ctx: ctx.timers for timers, ctx.net.listen for a listening port. A plugin has no outbound network, files or processes of its own (there is no ctx.http: where traffic may go is the gateway's call). Of Bun, only its pure helpers (Bun.hash, Bun.CryptoHasher, Bun.escapeHTML, Bun.deepEquals, …) are a plugin's; nothing of process is: the daemon's process is not a plugin's to exit, signal or hook. Nor does a plugin build code at run time (eval, Function): its code is what review and these rules read (AGENTS.md, Layers).`,
+    });
+    /**
+     * What `name`, the global that `node` evaluates to, is used for; reports it when that reaches the host. A member
+     * of a global object is the global of that name, followed on; a destructured one too.
+     */
+    const check = (node, name, shown) => {
+      const parent = node.parent;
+      if (GLOBAL_OBJECTS.has(name)) {
+        if (isObjectOf(parent, node)) {
+          const member = propertyName(parent);
+          if (member === undefined) report(parent, `${shown}[…]`);
+          else check(parent, member, `${shown}.${member}`);
+        } else if (parent?.type === "VariableDeclarator" && parent.init === node && parent.id.type === "ObjectPattern") {
+          destructured(parent.id, shown, (key, property) => {
+            if (PLUGIN_GLOBALS.has(key) || PLUGIN_HOST_OBJECTS.has(key)) report(property, `${shown}.${key}`);
+            else if (key === "Bun" || GLOBAL_OBJECTS.has(key)) report(property, `${shown}.${key} used as a value`);
+          });
+        } else report(node, `${shown} used as a value`);
+        return;
+      }
+      if (PLUGIN_GLOBALS.has(name)) {
+        report(node, shown);
+        return;
+      }
+      if (PLUGIN_HOST_OBJECTS.has(name)) {
+        // No member allowed: name the one used (`process.exit`), else the object itself.
+        const member = isObjectOf(parent, node) ? propertyName(parent) : undefined;
+        if (isObjectOf(parent, node)) report(parent, `${shown}${member === undefined ? "[…]" : `.${member}`}`);
+        else report(node, `${shown} used as a value`);
+        return;
+      }
+      if (name !== "Bun") return; // any other global, `globalThis.structuredClone` say
+      if (isObjectOf(parent, node)) {
+        const member = parent.computed ? undefined : propertyName(parent);
+        if (member === undefined) report(parent, `${shown}[…]`);
+        else if (!PLUGIN_BUN_PURE.has(member)) report(parent, `${shown}.${member}`);
+      } else if (parent?.type === "VariableDeclarator" && parent.init === node && parent.id.type === "ObjectPattern") {
+        destructured(parent.id, shown, (key, property) => {
+          if (!PLUGIN_BUN_PURE.has(key)) report(property, `${shown}.${key}`);
+        });
+      } else report(node, `${shown} used as a value`);
+    };
+    /** Each key of `const { a, b: c } = x`; a computed key or a rest element is reported, as `x` whole. */
+    const destructured = (pattern, shown, each) => {
+      for (const property of pattern.properties) {
+        const key = keyName(property);
+        if (key === undefined || property.computed) report(property, `${shown} destructured with a computed key or a rest`);
+        else each(key, property);
+      }
+    };
+    return {
+      "Program:exit"() {
+        for (const id of globalReferences(context, PLUGIN_WATCHED)) check(id, id.name, id.name);
+      },
+    };
+  },
+};
+
 export default {
   meta: { name: "house" },
   rules: {
@@ -291,5 +421,6 @@ export default {
     "no-any": noAny,
     "no-ts-directive": noTsDirective,
     "cli-print": cliPrint,
+    "plugin-ctx-only": pluginCtxOnly,
   },
 };

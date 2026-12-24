@@ -31,8 +31,10 @@ machine running the tests cannot leak into them. It keeps the opt-in ones: `HOUS
 ## The rules check and its baseline
 
 `bun run check:rules` (`scripts/check-repo-rules.ts`) checks the production code under `src/` and `web/` for the
-rules of AGENTS.md a script can see: which layer imports which, CommonJS module loaders, where vendor names appear,
-and mutable module state. Each failure names its rule, the file and line, and what to do instead; `--list` prints
+rules of AGENTS.md a script can see: which layer imports which (plugins included: what a bundled plugin may import,
+what only types `src/plugin-api` holds), CommonJS module loaders and the plugin loader's single computed `import()`,
+where vendor names appear, where a bundled plugin's id and names appear (`plugin-ids`, read from
+`src/plugins/*/package.json`), and mutable module state. Each failure names its rule, the file and line, and what to do instead; `--list` prints
 every hit. The rules catch honest mistakes; they are not a security boundary against code written to evade them.
 
 The code has older exceptions, so the check is a ratchet: `scripts/repo-rules-baseline.json` holds, per rule, how
