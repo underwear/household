@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { checkPluginSql, guardedSql, guardedSteps, ownership, PluginSqlRefused, schemaNames, SqlitePluginStorage, type SqlScope } from "../../src/infra/plugin-sql";
+import { checkPluginSql, DENIED_FUNCTIONS, guardedSql, guardedSteps, inspectCompiled, judgedSchemaChange, ownership, PluginSqlRefused, schemaNames, SqlitePluginStorage, type SqlReader, type SqlScope } from "../../src/infra/plugin-sql";
 import type { PluginMigration } from "../../src/core/plugin";
 
 /*
@@ -188,6 +188,22 @@ describe("the guard on migration steps", () => {
     expect(db.query("SELECT text FROM p_notes_items").all()).toEqual([{ text: "first" }]);
   });
 
+  test("a step is judged by what SQLite compiled of it too, statement by statement", () => {
+    for (const steps of [
+      ["CREATE TABLE p_notes_copy AS SELECT * FROM p_notes_leak"],
+      [(sql) => { sql.query("SELECT * FROM p_notes_leak").all(); return undefined; }],
+      ["CREATE TABLE p_notes_items (id INTEGER); INSERT INTO p_notes_items SELECT 1 FROM p_notes_leak"],
+    ] as PluginMigration[][]) {
+      const db = new Database(":memory:");
+      db.run("CREATE TABLE owner_versions (owner TEXT PRIMARY KEY, version INTEGER NOT NULL)");
+      db.run("CREATE TABLE pets (id INTEGER PRIMARY KEY, secret TEXT)");
+      db.run("CREATE VIEW p_notes_leak AS SELECT secret FROM pets"); // slipped past the tokens, say
+      const problem = migrate(db, steps);
+      expect(problem?.error.message).toContain(`it reaches "pets"`);
+      expect([schemaNames(db).has("p_notes_copy"), schemaNames(db).has("p_notes_items")]).toEqual([false, false]);
+    }
+  });
+
   test("a step naming another's table fails the owner's upgrade whole, nothing of it kept", () => {
     for (const steps of [
       ["CREATE TABLE p_notes_items (id INTEGER)", "INSERT INTO p_notes_items SELECT id FROM pets"],
@@ -206,5 +222,144 @@ describe("the guard on migration steps", () => {
       expect(db.query("SELECT count(*) AS n FROM pets").get()).toEqual({ n: 1 });
       expect(storage(db).version("notes")).toBe(0);
     }
+  });
+});
+
+/** The second layer alone: what SQLite compiled of `sql`, judged; undefined when it passes. */
+const compiledRefusal = (sql: string, scope: SqlScope = notes, db = database(), ddl = false) => {
+  const read: SqlReader = (text, ...params) => db.query(text).all(...params) as never;
+  try { inspectCompiled(read, sql, scope, ddl); return undefined; } catch (error) {
+    if (!(error instanceof PluginSqlRefused)) throw error;
+    return error.message;
+  }
+};
+
+describe("the security review's probes: the token layer", () => {
+  test("a number with a trailing dot (or any SQLite number) never hides the keyword after it", () => {
+    for (const sql of [
+      "SELECT secret, 1. FROM pets",
+      "SELECT secret, .5 FROM pets",
+      "SELECT secret, 1e5 FROM pets",
+      "SELECT secret, 0x10 FROM pets",
+      "SELECT text FROM p_notes_items, (SELECT 1. FROM pets)",
+      "CREATE VIEW p_notes_v AS SELECT secret, 1. FROM pets",
+      "CREATE TABLE p_notes_c AS SELECT secret, 1. FROM pets",
+      "CREATE TRIGGER p_notes_t AFTER INSERT ON p_notes_items BEGIN INSERT INTO p_notes_more (item) SELECT 1. FROM pets; END",
+    ]) expect([sql, refusal(sql)]).toEqual([sql, expect.stringContaining(`the table "pets" is not its own`)]);
+    expect(refusal("CREATE TABLE p_notes_t (a INTEGER DEFAULT 1. REFERENCES pets)")).toContain(`the table it references, "pets" is not its own`);
+    expect(refusal("SELECT 1.5, 2., .25, 1e3, 0xff FROM p_notes_items")).toBeUndefined();
+  });
+
+  test("window as a table's alias does not end the FROM list; a WINDOW clause does", () => {
+    expect(refusal("SELECT * FROM p_notes_items window, pets")).toContain(`the table "pets" is not its own`);
+    expect(refusal("SELECT * FROM p_notes_items AS window, pets")).toContain(`the table "pets" is not its own`);
+    expect(refusal("UPDATE p_notes_items SET text = 'x' FROM p_notes_items AS window, pets")).toContain(`the table "pets" is not its own`);
+    expect(refusal("SELECT row_number() OVER w FROM p_notes_items WINDOW w AS (ORDER BY id)")).toBeUndefined();
+  });
+
+  test("fts3_tokenizer and file or extension functions are refused wherever they are called; blob sizes are literal and bounded", () => {
+    for (const sql of ["SELECT fts3_tokenizer('simple')", "SELECT \"fts3_tokenizer\"('simple', x'00') FROM p_notes_items", "SELECT load_extension('x')", "SELECT readfile('/etc/hosts')", "SELECT writefile('/tmp/x', 'y')", "SELECT edit('x')"]) {
+      expect([sql, refusal(sql)]).toEqual([sql, expect.stringContaining("is not one a plugin may call")]);
+    }
+    expect(refusal("SELECT zeroblob(1024) FROM p_notes_items")).toBeUndefined();
+    for (const sql of ["SELECT zeroblob(?)", "SELECT randomblob(2000000)", "SELECT zeroblob(1024 * 1024 * 1024)"]) expect([sql, refusal(sql)]).toEqual([sql, expect.stringContaining("takes only a literal size of at most 1048576 bytes")]);
+    expect(refusal("CREATE TABLE p_notes_n (id INTEGER PRIMARY KEY AUTOINCREMENT)")).toContain("AUTOINCREMENT keeps its counters in SQLite's own table");
+  });
+
+  test("Bun's SQLite: which dangerous functions it has (fts3_tokenizer) and lacks (extension loading, files)", () => {
+    const db = database();
+    const has = (name: string) => db.query("SELECT 1 FROM pragma_function_list WHERE name = ?").all(name).length > 0;
+    expect([...DENIED_FUNCTIONS].map((name) => [name, has(name)])).toEqual([["fts3_tokenizer", true], ["load_extension", false], ["readfile", false], ["writefile", false], ["edit", false]]);
+  });
+
+  test("a CTE never takes the name of SQLite's eponymous tables, which it would reach out of its scope", () => {
+    for (const name of ["pragma_table_list", "pragma_database_list", "pragma_function_list", "pragma_compile_options", "dbstat", "json_each", "bytecode"]) {
+      const sql = `SELECT * FROM p_notes_items WHERE EXISTS (WITH ${name} AS (SELECT 1) SELECT 1 FROM ${name})`;
+      expect([name, refusal(sql)]).toEqual([name, expect.stringContaining(`its WITH clause names "${name}"`)]);
+    }
+  });
+});
+
+describe("the second layer: what SQLite compiled of a statement", () => {
+  test("every table it reaches by root page is the plugin's own, whatever the tokens said", () => {
+    for (const sql of ["SELECT secret, 1. FROM pets", "SELECT * FROM p_notes_items window, pets", "SELECT * FROM sqlite_schema", "WITH pragma_x AS (SELECT 1) SELECT secret FROM pets", "DELETE FROM state"]) {
+      expect([sql, compiledRefusal(sql)]).toEqual([sql, expect.stringMatching(/it reaches "(pets|sqlite_schema|state)", which is not its own/)]);
+    }
+    for (const sql of ["SELECT * FROM p_notes_items JOIN p_notes_more ON item = p_notes_items.id", "INSERT INTO p_notes_items (text) VALUES ('x')", "DELETE FROM p_notes_items", "SELECT * FROM p_notes_items WHERE text = 'x'"]) expect([sql, compiledRefusal(sql)]).toEqual([sql, undefined]);
+  });
+
+  test("a view and a trigger are judged by what they reach: the view's query, the trigger's program with the statement that fires it", () => {
+    const db = database();
+    db.run("CREATE VIEW p_notes_leak AS SELECT secret FROM pets");
+    db.run("CREATE TRIGGER p_notes_t AFTER INSERT ON p_notes_items BEGIN DELETE FROM pets; END");
+    expect(compiledRefusal("SELECT * FROM p_notes_leak", notes, db)).toContain(`it reaches "pets"`);
+    expect(compiledRefusal("INSERT INTO p_notes_items (text) VALUES ('x')", notes, db)).toContain(`it reaches "pets"`);
+  });
+
+  test("virtual tables: its own FTS table and json_each, never SQLite's eponymous ones or another's FTS table", () => {
+    expect(compiledRefusal("SELECT * FROM pet_memory_search WHERE pet_memory_search MATCH 'x'", memory)).toBeUndefined();
+    expect(compiledRefusal("INSERT INTO pet_memory_search (rowid, key, value) VALUES (1, 'k', 'v')", memory)).toBeUndefined();
+    expect(compiledRefusal("SELECT j.value FROM json_each('[1]') AS j, json_tree('{}')")).toBeUndefined();
+    for (const sql of ["SELECT * FROM pragma_table_list", "SELECT * FROM pragma_database_list", "SELECT * FROM dbstat", "SELECT * FROM pet_memory_search", "SELECT * FROM bytecode('SELECT 1')"]) {
+      expect([sql, compiledRefusal(sql)]).toEqual([sql, expect.stringContaining("it reaches a virtual table that is not its own")]);
+    }
+  });
+
+  test("functions: fts3_tokenizer and SQLite's own refused by name in what was compiled", () => {
+    expect(compiledRefusal("SELECT fts3_tokenizer('simple')")).toContain(`the function "fts3_tokenizer" is not one a plugin may call`);
+    expect(compiledRefusal("SELECT sqlite_version()")).toContain(`the function "sqlite_version"`);
+    expect(compiledRefusal("SELECT upper(text), count(*) FROM p_notes_items")).toBeUndefined();
+  });
+
+  test("a schema change is judged by what it changed: another's object made or changed is refused", () => {
+    const db = database();
+    const read: SqlReader = (text, ...params) => db.query(text).all(...params) as never;
+    for (const sql of ["CREATE VIEW p_notes_leak AS SELECT secret FROM pets", "CREATE TRIGGER p_notes_t AFTER DELETE ON pets BEGIN SELECT 1; END", "CREATE TABLE leaked (x)", "DROP TABLE state", "ALTER TABLE pets RENAME TO p_notes_pets"]) {
+      expect(() => db.transaction(() => judgedSchemaChange(read, notes, () => db.run(sql))).immediate()).toThrow(PluginSqlRefused);
+    }
+    expect(schemaNames(db).has("p_notes_leak")).toBe(false);
+    expect(schemaNames(db).has("state")).toBe(true);
+    expect(() => db.transaction(() => judgedSchemaChange(read, notes, () => db.run("CREATE INDEX p_notes_ix ON p_notes_items (text)"))).immediate()).not.toThrow();
+    // DDL reaching another's table as it runs: what was compiled says so before it runs.
+    expect(compiledRefusal("CREATE TABLE p_notes_copy AS SELECT * FROM pets", notes, db, true)).toContain(`it reaches "pets"`);
+    expect(compiledRefusal("CREATE INDEX p_notes_iy ON pets (name)", notes, db, true)).toContain(`it reaches "pets"`);
+    expect(compiledRefusal("DROP TABLE state", notes, db, true)).toContain(`it reaches "state"`);
+  });
+
+  test("the handle runs both layers: a statement either one refuses never runs", () => {
+    const db = database();
+    const sql = guardedSql(db, notes, () => "off");
+    for (const text of ["SELECT secret, 1. FROM pets", "SELECT * FROM p_notes_items window, pets", "SELECT fts3_tokenizer('simple')"]) expect(() => sql.query(text)).toThrow(PluginSqlRefused);
+    expect(() => sql.query("CREATE TABLE p_notes_q (x)")).toThrow("a schema change goes through storage.run");
+    sql.run("CREATE TABLE p_notes_r (x); INSERT INTO p_notes_r VALUES (1)"); // each compiled after the one before it ran
+    expect(sql.query<{ x: number }>("SELECT x FROM p_notes_r").all()).toEqual([{ x: 1 }]);
+  });
+
+  test("the handle judges what was compiled: what slipped past the tokens (made beside it here) is refused when reached", () => {
+    const db = database();
+    db.run("CREATE VIEW p_notes_leak AS SELECT secret FROM pets");
+    const sql = guardedSql(db, notes, () => "off");
+    expect(() => sql.query("SELECT * FROM p_notes_leak")).toThrow(`it reaches "pets"`);
+    expect(() => sql.run("CREATE TABLE p_notes_copy AS SELECT * FROM p_notes_leak")).toThrow(`it reaches "pets"`);
+    expect(schemaNames(db).has("p_notes_copy")).toBe(false);
+    // A statement kept is judged again after a schema change: a trigger made since is part of what it compiles to now.
+    const insert = sql.query("INSERT INTO p_notes_items (text) VALUES ('x')");
+    insert.run();
+    db.run("CREATE TRIGGER p_notes_t AFTER INSERT ON p_notes_items BEGIN DELETE FROM pets; END");
+    sql.run("CREATE TABLE p_notes_z (x)");
+    expect(() => insert.run()).toThrow(`it reaches "pets"`);
+    expect(db.query("SELECT count(*) AS n FROM pets").get()).toEqual({ n: 1 });
+  });
+
+  test("prepared statements are kept by their text, at most a bounded number; one let go is prepared again when used", () => {
+    const sql = guardedSql(database(), notes, () => "off", 2);
+    const first = sql.query<{ n: number }>("SELECT count(*) AS n FROM p_notes_items");
+    for (let n = 0; n < 5; n++) sql.query(`SELECT ${n} FROM p_notes_items`).all();
+    expect(first.get()).toEqual({ n: 0 });
+    sql.run("INSERT INTO p_notes_items (text) VALUES ('x')");
+    expect(first.get()).toEqual({ n: 1 });
+    // A schema change lets all of them go: each prepared and judged again by what it reaches now.
+    sql.run("ALTER TABLE p_notes_items ADD COLUMN more TEXT");
+    expect(first.get()).toEqual({ n: 1 });
   });
 });
