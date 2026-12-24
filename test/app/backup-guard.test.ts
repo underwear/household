@@ -545,6 +545,29 @@ test("a restore run again over one cut off, cut off again: of its two stages of 
   expect(readFileSync(join(restored, "previous", "memory.md"), "utf8")).toBe("the first run's restored home");
 });
 
+test("a restore begun before an update, run again after it and cut off again: --abandon puts back the original home from its first run's stage, whatever the rerun left", async () => {
+  for (const rerun of ["moved aside the first run's copy", "cut off while extracting"] as const) {
+    const { stateDir, root, home } = await homeToRestore();
+    rmSync(home, { recursive: true });
+    const began = new Date().toISOString();
+    await Bun.sleep(20);
+    // Its first run, by the version before the update, cut off between its renames: the original home in its stage.
+    const first = stageWith(root, `.household-home-restore-${VOLUME}.ab12cd`, "the original home");
+    await Bun.sleep(20);
+    // Its rerun after the update (the record merged: the same suffix, the same start), cut off again.
+    const second = rerun === "moved aside the first run's copy"
+      ? stageWith(root, `.household-home-restore-${VOLUME}+S.cd34ef`, "the first run's restored home")
+      : join(root, `.household-home-restore-${VOLUME}+S.cd34ef`);
+    if (rerun === "cut off while extracting") { mkdirSync(second); writeFileSync(join(second, "home.tar"), "half a tar"); }
+    cutOff(stateDir, [VOLUME], began);
+    const said = backupFindings(stateDir, T0, dead).map(({ text }) => text);
+    expect([rerun, said.filter((text) => text.endsWith("`house import --abandon` puts it back"))]).toEqual([rerun, [`backup: your previous home of ${VOLUME} is at ${join(first, "previous")}, moved aside by a restore that stopped: \`house import --abandon\` puts it back`]]);
+    abandonImport(stateDir, () => {}, { now: T0, alive });
+    expect([rerun, readFileSync(join(home, "memory.md"), "utf8")]).toEqual([rerun, "the original home"]);
+    if (rerun === "moved aside the first run's copy") expect(readFileSync(join(second, "previous", "memory.md"), "utf8")).toBe("the first run's restored home");
+  }
+});
+
 test("an old home kept beside one restored in its place is never deleted: doctor says it, the owner decides", async () => {
   const { stateDir, root, home } = await homeToRestore("the restored home");
   // As a restore killed after both renames leaves it: the restored home in place, the old one in the stage.

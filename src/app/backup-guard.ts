@@ -62,17 +62,18 @@ export class Freezer {
 
 /**
  * Whether a stage beside the homes is `cut`'s own (the restore cut off midway whose `--abandon` runs): of a home its
- * record names, and named for its suffix. A stage from before stages were named for their restore is taken only while
- * none named for `cut` is there for that home, and only when it was made after `cut` began: one left by an older
- * restore holds an older home, never the one `cut` moved aside. `stages`: every stage beside the homes now.
+ * record names, and named for its suffix. A stage from before stages were named for their restore is taken when it was
+ * made after `cut` began: under the backup lock only `cut` made stages since, its first run before an update among them
+ * (its rerun after it keeps its suffix and when it began). One made before holds an older restore's home, never the one
+ * `cut` moved aside. Of a home's own stages, the oldest holds what `cut` replaced (`settleRestoreStages` goes oldest first).
  */
-function ownStage(cut: Extract<ImportPhase, { name: "committing" }>, stages: readonly RestoreStage[]): (stage: RestoreStage) => boolean {
+function ownStage(cut: Extract<ImportPhase, { name: "committing" }>): (stage: RestoreStage) => boolean {
   const named = new Set(cut.homes.map(({ path }) => path));
   const began = Date.parse(cut.at);
   return (stage) => {
     if (stage.volume === undefined || !named.has(`volume ${stage.volume}`)) return false;
     if (stage.restore !== undefined) return stage.restore === cut.suffix;
-    return !stages.some((other) => other.volume === stage.volume && other.restore === cut.suffix) && Number.isFinite(began) && stage.made >= began;
+    return Number.isFinite(began) && stage.made >= began;
   };
 }
 
@@ -368,7 +369,7 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
   // What a restore cut off left beside the homes (none is under way: no import holds the lock).
   if (live?.kind !== "import") {
     const cut = there && "state" in there && there.state.phase?.name === "committing" ? there.state.phase : undefined;
-    const own = cut && ownStage(cut, homeRestoresLeft(stateDir));
+    const own = cut && ownStage(cut);
     // Of a home's own stages, the oldest is the one put back (`settleRestoreStages` goes oldest first).
     const claimed = new Set<string>();
     for (const stage of restoresLeft(stateDir)) {
@@ -431,7 +432,7 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
   // What the restore left half-extracted beside the homes: of no use, removed (no restore runs: this holds the lock); an
   // old home it had moved aside, of a home its record names and still missing, put back.
   // Of its own stages only (`ownStage`): another restore's of the same home kept an older one.
-  sweepRestores(stateDir, log, ownStage(phase, homeRestoresLeft(stateDir)));
+  sweepRestores(stateDir, log, ownStage(phase));
   // And its working copy (the archive it unpacked, every secret): no holder is left to use it, as doctor said.
   if (stagingLeft(stateDir, lock.nonce).length) {
     sweepStaging(stateDir, lock.nonce);
