@@ -61,6 +61,13 @@ describe("a plugin's manifest", () => {
     ["a secret setting", manifest({ settings: { type: "object", properties: { token: { type: "string", secret: true } } } }), "household.settings.properties.token: a plugin's settings can't be secret in this Household"],
     ["a write-only setting", manifest({ settings: { type: "object", properties: { token: { type: "string", writeOnly: true } } } }), "can't be secret in this Household"],
     ["a password setting", manifest({ settings: { type: "object", properties: { token: { type: "string", format: "password" } } } }), "can't be secret in this Household"],
+    ["a setting named constructor (every object has one)", manifest({ settings: { type: "object", properties: { constructor: { type: "string" } } } }), "a setting's name may not be one every object already has"],
+    ["a setting named valueOf", manifest({ settings: { type: "object", properties: { valueOf: { type: "integer" } } } }), "a setting's name may not be one every object already has"],
+    ["a setting named toString", manifest({ settings: { type: "object", properties: { toString: { type: "boolean" } } } }), "a setting's name may not be one every object already has"],
+    ["a setting named like a key", manifest({ settings: { type: "object", properties: { apiKey: { type: "string" } } } }), "household.settings.properties.apiKey: its name or title says it holds a secret (a password, token or key); plugin settings are plain text in household.yaml and shown in the admin, so they can't hold one"],
+    ["a setting named like a password", manifest({ settings: { type: "object", properties: { adminPassword: { type: "string" } } } }), "says it holds a secret"],
+    ["a setting titled like a token", manifest({ settings: { type: "object", properties: { access: { type: "string", title: "Access token" } } } }), "household.settings.properties.access: its name or title says it holds a secret"],
+    ["a setting titled like a secret", manifest({ settings: { type: "object", properties: { shared: { type: "string", title: "Shared Secret" } } } }), "says it holds a secret"],
     ["a default its setting does not take", manifest({ settings: { type: "object", properties: { level: { type: "integer", maximum: 3, default: 9 } } } }), "its default is not one of its values"],
     ["a nested setting", manifest({ settings: { type: "object", properties: { deep: { type: "object" } } } }), "household.settings.properties.deep.type"],
   ])("refused: %s", (_what, raw, words) => {

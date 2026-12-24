@@ -51,7 +51,7 @@ describe("checking settings", () => {
     [{ level: 0 }, "level", "Level must be at least 1"],
     [{ level: 2.5 }, "level", "Level must be a whole number"],
     [{ level: "3" }, "level", "Level must be a whole number"],
-    [{ level: 2 ** 60 }, "level", "Level must be a whole number"],
+    [{ level: 2 ** 60 }, "level", "Level must be at most 5"],
     [{}, "level", "Level is required"],
     [{ level: 1, tone: "shrill" }, "tone", "Tone must be one of calm, loud"],
     [{ level: 1, greeting: "x".repeat(11) }, "greeting", "Greeting must be at most 10 characters"],
@@ -76,6 +76,14 @@ describe("checking settings", () => {
     expect(pluginSettings({}, undefined)).toEqual({});
   });
 
+  test("only a value of its own counts: an inherited one, or a member every object has, is never read as a setting", () => {
+    expect(checkSettings(fields, Object.create({ level: 3 }) as object)).toEqual({ issue: { field: "level", problem: "is required" } });
+    // A setting so named only by a manifest that skipped validation (validateManifest refuses the name): still no function read.
+    const odd = settingFields({ settings: { type: "object", properties: { constructor: { type: "string" as const }, toString: { type: "boolean" as const, default: true } } } });
+    expect(checkSettings(odd, {})).toEqual({ values: { toString: true } });
+    expect(checkSettings(odd, { constructor: "x" })).toEqual({ values: { constructor: "x", toString: true } });
+  });
+
   test("the same zod for the whole map: strict, with the defaults", () => {
     expect(settingsZod(fields).parse({ level: 3 })).toEqual({ greeting: "hi", tone: "calm", level: 3, verbose: false });
     expect(settingsZod(fields).safeParse({ level: 3, x: 1 }).success).toBe(false);
@@ -91,6 +99,13 @@ test("a value typed as text reads as its setting's type; what does not read so i
   expect(settingFromText({ type: "integer" }, " 3 ")).toBe(3);
   expect(settingFromText({ type: "integer" }, "-2")).toBe(-2);
   expect(settingFromText({ type: "integer" }, "three")).toBe("three");
+  // Past what a number holds: refused by the setting's bound, in its words.
+  for (const digits of ["9".repeat(30), "9".repeat(400)]) {
+    const huge = checkSettings(fields, { level: settingFromText({ type: "integer" }, digits) });
+    expect("issue" in huge && issueWords(fields, huge.issue)).toBe("Level must be at most 5");
+  }
+  const negative = checkSettings(fields, { level: settingFromText({ type: "integer" }, `-${"9".repeat(400)}`) });
+  expect("issue" in negative && issueWords(fields, negative.issue)).toBe("Level must be at least 1");
   expect(settingFromText({ type: "boolean" }, "true")).toBe(true);
   expect(settingFromText({ type: "boolean" }, "off")).toBe(false);
   expect(settingFromText({ type: "boolean" }, "maybe")).toBe("maybe");

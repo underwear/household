@@ -118,6 +118,10 @@ const settingSchema = z.strictObject({
 export type PluginSetting = z.infer<typeof settingSchema>;
 
 const SETTING_NAME = /^[a-z][a-zA-Z0-9]{0,39}$/;
+/** Names every object already has (`constructor`, `toString`, `valueOf`, …): a setting of such a name would read the inherited one. */
+const OBJECT_MEMBERS: readonly string[] = Object.getOwnPropertyNames(Object.prototype);
+/** Words that say a setting holds a secret: settings are plain text in household.yaml and shown, so none may. */
+const SECRET_WORDS = /password|secret|token|api.?key/i;
 const settingsSchema = z.strictObject({
   type: z.literal("object"),
   properties: z.record(z.string().regex(SETTING_NAME, "a setting's name is letters and digits, starting with a lower-case letter"), settingSchema).refine((properties) => Object.keys(properties).length <= 50, "at most 50 settings"),
@@ -250,6 +254,7 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
     const properties = (household as { settings?: { properties?: unknown } }).settings?.properties;
     if (properties && typeof properties === "object") {
       for (const [name, setting] of Object.entries(properties)) {
+        if (OBJECT_MEMBERS.includes(name)) throw new ManifestError(`household.settings.properties.${name}: a setting's name may not be one every object already has (constructor, toString, valueOf, …)`);
         if (setting && typeof setting === "object" && ["secret", "writeOnly", "format"].some((key) => Object.hasOwn(setting, key))) {
           throw new ManifestError(`household.settings.properties.${name.slice(0, 40)}: a plugin's settings can't be secret in this Household (they are kept in household.yaml as plain text and shown)`);
         }
@@ -260,6 +265,11 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   if (!parsed.success) throw new ManifestError(issueWords(parsed.error));
   const { household: own, engines, version, name } = parsed.data;
   const id = own.id;
+  for (const [setting, { title }] of Object.entries(own.settings?.properties ?? {})) {
+    if (SECRET_WORDS.test(setting) || (title !== undefined && SECRET_WORDS.test(title))) {
+      throw new ManifestError(`household.settings.properties.${setting}: its name or title says it holds a secret (a password, token or key); plugin settings are plain text in household.yaml and shown in the admin, so they can't hold one`);
+    }
+  }
   if (!PLUGIN_ID.test(id)) throw new ManifestError("household.id must be 3 to 40 characters: lower-case letters, digits and single dashes, starting with a letter");
   if (RESERVED_PLUGIN_IDS.includes(id) || context.reservedIds.has(id)) throw new ManifestError(`the id ${id} is reserved for Household`);
   // A bundled plugin ships inside Household, so it is always exactly this version: its `engines` (if any) is not

@@ -71,10 +71,11 @@ export function settingZod(setting: Shape): z.ZodType<string | number | boolean>
   const missing = (words: string) => (issue: { input?: unknown }) => (issue.input === undefined ? "is required" : words);
   if (setting.type === "boolean") return z.boolean({ error: missing("must be true or false") });
   if (setting.type === "integer") {
-    let number = z.number({ error: missing("must be a whole number") }).int({ error: "must be a whole number" });
+    // The bounds first: a number far past them (typed with twenty digits) is refused by its bound, not as "not whole".
+    let number = z.number({ error: missing("must be a whole number") });
     if (setting.minimum !== undefined) number = number.min(setting.minimum, { error: `must be at least ${setting.minimum}` });
     if (setting.maximum !== undefined) number = number.max(setting.maximum, { error: `must be at most ${setting.maximum}` });
-    return number;
+    return number.int({ error: "must be a whole number" });
   }
   if (setting.enum) {
     const options = setting.enum;
@@ -107,7 +108,9 @@ export interface SettingIssue {
 
 /** Settings checked: each declared one's value (its default where none is given), or the first thing wrong. */
 export function checkSettings(fields: readonly SettingField[], raw: unknown): { values: Record<string, unknown> } | { issue: SettingIssue } {
-  const parsed = settingsZod(fields).safeParse(raw ?? {});
+  // Read from a copy with no prototype: a name no setting has is never one every object inherits.
+  const own = raw && typeof raw === "object" && !Array.isArray(raw) ? Object.assign(Object.create(null) as Record<string, unknown>, raw) : raw ?? {};
+  const parsed = settingsZod(fields).safeParse(own);
   if (parsed.success) return { values: Object.fromEntries(Object.entries(parsed.data).filter(([, value]) => value !== undefined)) };
   const issue = parsed.error.issues[0]!;
   if (issue.code === "unrecognized_keys") return { issue: { problem: `it has no setting ${JSON.stringify(String(issue.keys[0]).slice(0, 40))}` } };
@@ -157,7 +160,11 @@ export function shownSettings(fields: readonly SettingField[], raw: unknown): { 
  */
 export function settingFromText(field: Pick<SettingField, "type">, text: string): string | number | boolean {
   const trimmed = text.trim();
-  if (field.type === "integer" && /^-?\d{1,16}$/.test(trimmed)) return Number(trimmed);
+  if (field.type === "integer" && /^-?\d+$/.test(trimmed)) {
+    // Past what a number holds: the largest there is, for the setting's bound to refuse in its words.
+    const number = Number(trimmed);
+    return Number.isFinite(number) ? number : Math.sign(number) * Number.MAX_VALUE;
+  }
   if (field.type === "boolean" && /^(true|on|yes)$/i.test(trimmed)) return true;
   if (field.type === "boolean" && /^(false|off|no)$/i.test(trimmed)) return false;
   return text;
