@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCommand } from "../src/infra/process";
-import { tempDir } from "./helpers";
+import { removeAside, tempDir, waitFor } from "./helpers";
 
 test("the preload removes inherited launch settings and proxies but retains explicit native QA opt-in", async () => {
   const fixture = join(tempDir(), "environment.test.ts");
@@ -21,4 +21,15 @@ test("isolated environment", () => {
     env: { ...proxies, HOUSEHOLD_NATIVE_ADAPTER_SMOKE: "1", HOUSEHOLD_QA_BASE_IMAGE: "fixture-image", HOUSEHOLD_PRIVATE_BACKUP: "fixture-backup", HOUSEHOLD_MODEL: "inherited-model" },
   });
   expect(result).toMatchObject({ ok: true });
+});
+
+test("the run's temp tree leaves at once, however large: moved aside in one rename, removed by a process not waited for", async () => {
+  const parent = tempDir();
+  const tree = join(parent, "household-test-x");
+  for (let n = 0; n < 200; n++) { mkdirSync(join(tree, `t-${n}`), { recursive: true }); writeFileSync(join(tree, `t-${n}`, "household.db"), "x".repeat(4096)); }
+  const started = Date.now();
+  removeAside(tree);
+  expect(Date.now() - started).toBeLessThan(1000);
+  expect(existsSync(tree)).toBe(false);
+  await waitFor(() => readdirSync(parent).length === 0, 10_000);
 });
