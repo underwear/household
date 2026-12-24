@@ -92,7 +92,7 @@ test("the tags refused are the list given: Household's own when none is, a plugi
 });
 
 test("text a bot keeps and gets back raw refuses any tag named for Household, a plugin's too, disguised as the guard knows", () => {
-  for (const text of ["<household-notes>", "x </household_notes> y", "＜ｈｏｕｓｅｈｏｌｄ－ｎｏｔｅｓ＞", "‹household notes›", "<household-header>", "< /Household-anything"]) expect([text, carriesAnyHouseholdTag(text)]).toEqual([text, true]);
+  for (const text of ["<household-notes>", "x </household_notes> y", "＜ｈｏｕｓｅｈｏｌｄ－ｎｏｔｅｓ＞", "‹household notes›", "<household-header>", "< /Household-anything", "&lt;household-notes&gt;", "&#60;household-notes>", "&#x3C;/household_notes>", "&LT;Household-x", "<household - - - notes>"]) expect([text, carriesAnyHouseholdTag(text)]).toEqual([text, true]);
   for (const text of ["household-notes", "household-size > 3", "<b>household</b>", "<household-1>", "a < household"]) expect([text, carriesAnyHouseholdTag(text)]).toEqual([text, false]);
 });
 

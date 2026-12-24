@@ -125,6 +125,8 @@ describe("the bundled HTTP channel", () => {
     expect(host.offOwner("platform", "http")).toEqual({ id: "http-channel", label: "HTTP channel" });
     expect(host.switchOf("httpChannels")).toEqual({ id: "http-channel", label: "HTTP channel" });
     expect(registry.refusal("http-endpoint")).toBe("channel kind http-endpoint is plugin HTTP channel's, which is off: turn it on first (Settings → Plugins, or `house plugin enable http-channel`)");
+    // It keeps no bots' data: a bot deleted while it is off leaves nothing pending for it.
+    expect(host.botDataKeepersOff()).toEqual([]);
     expect(host.switches()).toEqual([]);
   });
 });

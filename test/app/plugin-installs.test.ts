@@ -53,6 +53,10 @@ test("preview shows the copy; confirming by its digest installs that copy, off, 
   expect(record).toMatchObject({ id: "notes", digest: preview.digest, override: false });
   expect(readFileSync(join(pluginsDir(stateDir), "notes", "daemon.ts"), "utf8")).toBe("export const activate = () => undefined;\n");
   expect(store.plugins.get("notes")?.digest).toBe(preview.digest);
+  expect(store.plugins.get("notes")?.botData).toBe(false); // what it keeps of bots, known later without its code
+  const keeper = await installs.preview(source("diary", {}, { grants: ["storage"], provides: { botData: true } }));
+  installs.confirm(keeper.nonce, keeper.digest);
+  expect(store.plugins.get("diary")?.botData).toBe(true);
   expect(host.list().find((each) => each.id === "notes")).toMatchObject({ state: "disabled", enabled: false, source: "local" });
   expect(() => installs.confirm(preview.nonce, preview.digest)).toThrow("that preview is gone");
 });

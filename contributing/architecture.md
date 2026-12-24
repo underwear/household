@@ -54,6 +54,11 @@ web (own package) ──► /api of the daemon; types from src/
   platform, feature or plugin; its context tag and tools anywhere), so what differs is asked of its contribution.
   `bun run lint` adds `house/plugin-ctx-only` there (no `fetch`, sockets, workers, raw timers or `process`, and of
   `Bun` only its pure helpers: no servers, processes, files or shell).
+  A plugin's `ctx.storage` goes through `infra/plugin-sql.ts`: a token check, then a judgement of what SQLite compiled
+  of each statement (`EXPLAIN`, triggers' subprograms included; every build has it), so it reaches only its own tables (`p_<id>__*` and legacy grants). Known limits:
+  memory a statement makes from sizes computed as it runs (`printf` widths, `replace`, a recursive CTE) is not bounded,
+  and no heap limit is set on the shared connection; core must never write a table a plugin owns, or a trigger the
+  plugin hangs on it runs unjudged inside core's statement. The guard is for a trusted plugin's honest mistakes.
 - **app**: services and the daemon that wires them; the web API routes (`web-routes.ts`, typed by `web-views.ts`);
   MCP tools for bots (`*-tools.ts`).
 - **cli**: `cli/main.ts` and friends. Arguments in, app or infra calls out.

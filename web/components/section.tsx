@@ -38,7 +38,9 @@ function writeText(view: WriteView): string | undefined {
   if (view.queued) return "Waiting for the reload under way: the removal runs right after it. Kept VMs, on the Workspaces page, shows how it goes.";
   // Removed: what became of each VM and disk, said as it is when not both are gone.
   const partial = (view.outcomes ?? []).filter((outcome) => outcome.vm !== "deleted" || outcome.disk !== "deleted" || outcome.files === "pending");
-  if (partial.length) return `Removed from the config. ${partial.map(outcomeText).join(" ")}`;
+  const later = view.later?.length ? ` ${view.later.map((label) => `Plugin ${label}`).join(", ")} ${view.later.length === 1 ? "is" : "are"} off: what ${view.later.length === 1 ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${view.later.length === 1 ? "it is" : "each is"} next on (Settings → Plugins).` : "";
+  if (partial.length) return `Removed from the config. ${partial.map(outcomeText).join(" ")}${later}`;
+  if (later) return `Removed.${later}`;
   if (view.deleting?.length) return `Removed. The VM of ${view.deleting.join(", ")} could not be deleted yet: Household tries again on each reload, and its log says why.`;
   return undefined;
 }

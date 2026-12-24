@@ -114,7 +114,10 @@ export interface BotRef {
   title: string;
 }
 
-/** A plugin's `storage` (grant `storage`), the shape of a migration step's database: its own tables only (§4). */
+/**
+ * A plugin's `storage` (grant `storage`), the shape of a migration step's database: its own tables only (§4), every
+ * statement checked (`infra/plugin-sql.ts`). `run` takes several statements only without parameters; `query` one.
+ */
 export interface PluginSql {
   run(sql: string, params?: unknown[]): { changes: number };
   query<Row = unknown>(sql: string): { get(...params: unknown[]): Row | null; all(...params: unknown[]): Row[]; run(...params: unknown[]): { changes: number } };
@@ -136,7 +139,7 @@ export interface PluginContext {
   readonly settings: { get(): Record<string, unknown>; onChange(listener: (settings: Record<string, unknown>) => void): void };
   readonly houses: { list(): HouseRef[]; switchOn(house: string): boolean; bot(house: string, name: string): BotRef | undefined };
   readonly timers: { timeout(fn: () => void, ms: number): Cancel; interval(fn: () => void, ms: number): Cancel };
-  /** Grant `storage` (P3.5). */
+  /** Grant `storage`: Household's database, its own tables only; refused once this activation ends. */
   readonly storage?: PluginSql;
   /** Grant `listen`: never a core port, never before the core servers are bound. */
   readonly net?: { listen(bind: string, port: number, fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options?: ListenOptions): PluginServer };

@@ -5,6 +5,8 @@
  */
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
 
+import type { LegacyGrant } from "./plugin-host";
+
 /** A plugin Household ships: its manifest (package.json's value) and how to load its daemon entry. */
 export interface BundledPlugin {
   manifest: unknown;
@@ -17,10 +19,12 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
 ];
 
 /**
- * What a plugin keeps from before it was one, by its id: tables it may name though they are not `p_<id>_*`, and
- * workspace features it may describe. Granted here only, never by a manifest.
+ * What a plugin keeps from before it was one, by its id: tables it may name though they are not `p_<id>__*` (when its
+ * manifest lists them), other schema objects of those (their triggers, indexes), and workspace features it may describe.
+ * Granted here only, never by a manifest. Once granted, core never writes those tables again (P3.6): a trigger the plugin
+ * hangs on one would run inside core's statement, where the storage guard judges nothing (infra/plugin-sql.ts).
  */
-export const LEGACY_GRANTS: Readonly<Record<string, { tables?: readonly string[]; features?: readonly string[] }>> = {
+export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   // The HTTP channel's workspace switch, named as household.yaml has always had it (p3-design.md §5.3: no migration).
   "http-channel": { features: ["httpChannels"] },
 };

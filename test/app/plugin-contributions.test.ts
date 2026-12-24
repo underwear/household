@@ -10,7 +10,6 @@ import { callControl } from "../../src/infra/control-socket";
 import { waitFor } from "../helpers";
 import { FAKE_HARNESS, FIXTURE, fakeHarness, fixtureDatabase, householdFixture, type HouseholdFixture } from "./household-fixture";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import { PURGE_TRIES } from "../../src/app/bot-data";
 
 /** The deletions in force, as the daemon recorded them. */
 const intentsOf = (f: HouseholdFixture) => f.read((store) => JSON.parse(store.get("deletions.v1") ?? "[]") as { pet: string }[]);
@@ -216,26 +215,130 @@ test("a deleted bot's data a plugin keeps: archived beside memory.md, then clear
   }
 }, 60_000);
 
-test("a plugin's purge that keeps failing holds a deletion for its tries only: then its data is left pending for it, and the deletion is done", async () => {
+test("a purge that gives up while the plugin stays on: the row holds the name, drains at each reload, and frees it once drained", async () => {
   const f = await householdFixture();
   f.agents.set(FAKE_HARNESS, harness());
   f.runtime.output = () => "READY";
+  let broken = true;
   const stuck: BundledPlugin = {
     manifest: manifest("stuck", "Stuck", { grants: ["storage"], provides: { botData: true } }),
-    load: async () => ({ activate: () => ({ botData: { purge: () => { throw new Error("purge failed"); }, holds: () => [] } }) }),
+    load: async () => ({ activate: () => ({ botData: { purge: () => { if (broken) throw new Error("purge failed"); }, holds: () => [] } }) }),
   };
   const records = new SqliteStore(fixtureDatabase(f.paths.stateDir));
-  const daemon = await f.start({ plugins: { bundled: [stuck], records: records.plugins } });
+  // Given up at once (a day in production): the deletion is done, its data left pending for the plugin, which stays on.
+  const daemon = await f.start({ plugins: { bundled: [stuck], records: records.plugins }, purgeGiveUpMs: 0 });
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=delete`))!.status).toBe(200);
     const deleting = () => intentsOf(f).some((intent) => intent.pet === FIXTURE.bot);
-    for (let reload = 0; reload < PURGE_TRIES + 1 && deleting(); reload++) await f.reload();
+    for (let reload = 0; reload < 3 && deleting(); reload++) await f.reload();
     expect(deleting()).toBe(false);
     expect(records.plugins.pendingOf("stuck")).toMatchObject([{ house: FIXTURE.house, pet: FIXTURE.bot }]);
-    expect(f.lines.some((line) => line.includes(`bot ${FIXTURE.house}/${FIXTURE.bot}: its data in plugin Stuck is cleared when that plugin is next on`))).toBe(true);
+    expect(f.lines.some((line) => line.includes(`bot ${FIXTURE.house}/${FIXTURE.bot}: its data in plugin Stuck is cleared at the next reload`))).toBe(true);
+    // A new bot of the name would find the old one's data: refused, saying why and the way out.
+    const refused = (await addBot(f, FIXTURE.bot))!;
+    expect(refused.status).toBeGreaterThanOrEqual(400);
+    expect((refused.body as { error: string }).error).toBe(`'${FIXTURE.bot}': a deleted bot of this name still has data in plugin Stuck that could not be cleared yet; pick another name, or finish it first: \`house plugin pending stuck\` (Settings → Plugins) shows it, and finishing it without its archive clears it`);
+    // Drained at each reload while it is on: failing, it keeps the row and does not work fully, said with the way out.
+    await f.reload();
+    expect(await view(f, "stuck")).toMatchObject({ state: "degraded", reason: expect.stringContaining("could not finish a deleted bot's data") });
+    expect(records.plugins.pendingOf("stuck")).toHaveLength(1);
+    broken = false;
+    await f.reload();
+    expect(records.plugins.pendingOf("stuck")).toEqual([]);
+    expect((await addBot(f, FIXTURE.bot))!.status).toBe(201);
   } finally {
     await daemon.stop();
     records.close();
   }
 }, 60_000);
+
+test("a plugin off for a whole deletion: its row is written with the archive, and as it comes on it archives, then clears", async () => {
+  const f = await householdFixture();
+  f.agents.set(FAKE_HARNESS, harness());
+  f.runtime.output = () => "READY";
+  const calls: string[] = [];
+  const records = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  const daemon = await f.start({ plugins: { bundled: [notesPlugin(calls)], records: records.plugins } });
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "notes_add", arguments: { text: "keep this" } } });
+    expect((await f.api("POST", "/api/plugins/notes/disable", {}))!.status).toBe(200);
+    const removed = (await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`))!;
+    expect(removed.status).toBe(200);
+    // The reply names the plugins whose data of it is cleared later (§6.5).
+    expect((removed.body as { later?: string[] }).later).toEqual(["Notes"]);
+    const deleting = () => intentsOf(f).some((intent) => intent.pet === FIXTURE.bot);
+    await waitFor(() => !deleting(), 10_000);
+    expect(calls.filter((call) => !call.startsWith("add "))).toEqual([]);
+    const rows = records.plugins.pendingOf("notes");
+    const kept = rows[0]?.archive ?? "";
+    expect(rows.map(({ house, pet }) => `${house}/${pet}`)).toEqual([`${FIXTURE.house}/${FIXTURE.bot}`]);
+    expect(kept).toStartWith(`${FIXTURE.house}/${FIXTURE.bot}-`);
+    expect(f.lines.some((line) => line.includes(`bot ${FIXTURE.house}/${FIXTURE.bot}: its data in plugin Notes is archived and cleared when that plugin is next on`))).toBe(true);
+    // A plugin off holds no name: as it comes on, it drains first.
+    expect((await f.api("POST", "/api/plugins/notes/enable", {}))!.status).toBe(200);
+    expect(calls.filter((call) => !call.startsWith("add "))).toEqual([`archive ${FIXTURE.house}/${FIXTURE.bot}`, `purge ${FIXTURE.house}/${FIXTURE.bot}`]);
+    const archive = join(f.paths.stateDir, "homes", "archived", kept);
+    expect(readFileSync(join(archive, "notes.json"), "utf8")).toBe('["keep this"]');
+    expect(readFileSync(join(archive, "memory.md"), "utf8")).toContain(`# Memory of bot ${FIXTURE.bot}`);
+    expect(records.plugins.pendingOf("notes")).toEqual([]);
+  } finally {
+    await daemon.stop();
+    records.close();
+  }
+}, 60_000);
+
+test("with no plugin records to leave a deleted bot's data pending, the deletion waits, saying so with the plugin's label", async () => {
+  const f = await householdFixture();
+  f.agents.set(FAKE_HARNESS, harness());
+  f.runtime.output = () => "READY";
+  const daemon = await f.start({ plugins: { bundled: [notesPlugin([])] } });
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    expect((await f.api("POST", "/api/plugins/notes/disable", {}))!.status).toBe(200);
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=delete`))!.status).toBe(200);
+    await waitFor(() => f.lines.some((line) => line.includes(`plugin Notes still keeps data of ${FIXTURE.house}/${FIXTURE.bot}, and this Household keeps no plugin records`)), 10_000);
+    expect(intentsOf(f).some((intent) => intent.pet === FIXTURE.bot)).toBe(true);
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);
+
+test("a name whose deleted bot's data a plugin still keeps counts as left behind: removing it again plans its deletion", async () => {
+  const f = await householdFixture();
+  f.agents.set(FAKE_HARNESS, harness());
+  f.runtime.output = () => "READY";
+  const records = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  const daemon = await f.start({ plugins: { bundled: [notesPlugin([])], records: records.plugins } });
+  try {
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/ghost?files=delete`))!.status).toBe(404);
+    records.plugins.addPending({ plugin: "notes", house: FIXTURE.house, pet: "ghost", incarnation: "gone" });
+    const removed = (await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/ghost?files=delete`))!;
+    expect([removed.status, (removed.body as { outcomes: { pet: string; files?: string }[] }).outcomes]).toEqual([200, [expect.objectContaining({ pet: "ghost", files: "deleted" })]]);
+    expect(records.plugins.pendingOf("notes")).toEqual([]); // the plugin on cleared it as the deletion ended
+  } finally {
+    await daemon.stop();
+    records.close();
+  }
+}, 60_000);
+
+test("a workspace taken out of the config by hand: a name only a plugin's pending row still holds goes into its deletion plan", async () => {
+  const f = await householdFixture();
+  f.agents.set(FAKE_HARNESS, harness());
+  f.runtime.output = () => "READY";
+  const records = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  const daemon = await f.start({ plugins: { bundled: [notesPlugin([])], records: records.plugins } });
+  try {
+    expect((await f.api("DELETE", "/api/houses/gone?files=delete"))!.status).toBe(404);
+    records.plugins.addPending({ plugin: "notes", house: "gone", pet: "ghost", incarnation: "old" });
+    const removed = (await f.api("DELETE", "/api/houses/gone?files=delete"))!;
+    expect([removed.status, (removed.body as { outcomes?: { pet: string }[] }).outcomes?.map((each) => each.pet)]).toEqual([200, ["ghost"]]);
+  } finally {
+    await daemon.stop();
+    records.close();
+  }
+}, 60_000);
+
+/** Adds a bot through the API, as the admin and the CLI do. */
+const addBot = (f: HouseholdFixture, name: string) => f.api("POST", `/api/houses/${FIXTURE.house}/pets`, { name, title: name, agent: FAKE_HARNESS, key: "fake" });

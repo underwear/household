@@ -56,3 +56,27 @@ test("a deleted bot's data a plugin still keeps is one pending row per plugin an
     expect(store.plugins.pendingOf("diary")).toMatchObject([{ house: "work", pet: "sibling", createdAt: 8 }]);
   } finally { store.close(); }
 });
+
+test("pending rows: added once (said so), the owner's choice recorded on those not decided yet, an archive moved, removed, listed by workspace", () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    expect(store.plugins.addPending({ plugin: "notes", house: "work", pet: "one", incarnation: "i1", archive: "work/one-20261224T000000Z" }, 1)).toBe(true);
+    expect(store.plugins.addPending({ plugin: "notes", house: "work", pet: "one", incarnation: "i1" }, 2)).toBe(false);
+    store.plugins.addPending({ plugin: "notes", house: "home", pet: "two", incarnation: "i2" }, 3);
+    store.plugins.addPending({ plugin: "diary", house: "work", pet: "three" }, 4);
+    expect(store.plugins.pendingIn("work")).toEqual([{ plugin: "diary", pet: "three" }, { plugin: "notes", pet: "one" }]);
+    const [one, two] = store.plugins.pendingOf("notes");
+    const diary = store.plugins.pendingOf("diary")[0]!.id;
+    // Only the rows named, and only the plugin's own: another plugin's row named by mistake is left alone.
+    expect(store.plugins.finishWithoutArchive("notes", [one!.id, diary], "cli", 10)).toBe(1);
+    expect(store.plugins.pendingOf("notes")[1]!.withoutArchive).toBeUndefined();
+    expect(store.plugins.finishWithoutArchive("notes", [one!.id], "admin", 11)).toBe(0); // decided already: the first choice kept
+    expect(store.plugins.finishWithoutArchive("notes", [], "admin", 11)).toBe(0);
+    expect(store.plugins.pendingOf("notes")[0]).toMatchObject({ pet: "one", withoutArchive: { by: "cli", at: 10 } });
+    store.plugins.movePending(one!.id, "work/one-20261225T000000Z");
+    expect(store.plugins.pendingOf("notes")[0]!.archive).toBe("work/one-20261225T000000Z");
+    store.plugins.removePending(two!.id);
+    expect(store.plugins.pendingOf("notes").map((row) => row.pet)).toEqual(["one"]);
+    expect(store.plugins.pendingOf("diary")[0]!.withoutArchive).toBeUndefined();
+  } finally { store.close(); }
+});

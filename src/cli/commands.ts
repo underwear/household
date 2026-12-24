@@ -141,12 +141,19 @@ export async function filesChoice(flags: Pick<MoreValues, "keep-files" | "delete
  * What a removal's answer says, line by line, as it is: `done` first (what changed in the config, true either way),
  * then each VM's and disk's outcome; waiting behind a reload, only that.
  */
-export function removalLines(done: string, house: string, answer: Pick<WriteView, "queued" | "applying" | "outcomes" | "deleting">): string[] {
+export function removalLines(done: string, house: string, answer: Pick<WriteView, "queued" | "applying" | "outcomes" | "deleting" | "later">): string[] {
   if (answer.queued) return ["waiting for the reload under way: the removal runs right after it (`house kept` and `house logs` say how it went)"];
-  if (answer.outcomes?.length) return [done, ...answer.outcomes.map((outcome) => outcomeLine(house, outcome))];
-  if (answer.applying) return [done, "its VM and Docker disk are being deleted (`house kept` says how it goes)"];
-  if (answer.deleting?.length) return [done, `${answer.deleting.join(", ")}: VM not deleted yet; each reload tries again (\`house kept\` says how it goes)`];
-  return [done];
+  const later = answer.later?.length ? [laterLine(answer.later)] : [];
+  if (answer.outcomes?.length) return [done, ...answer.outcomes.map((outcome) => outcomeLine(house, outcome)), ...later];
+  if (answer.applying) return [done, "its VM and Docker disk are being deleted (`house kept` says how it goes)", ...later];
+  if (answer.deleting?.length) return [done, `${answer.deleting.join(", ")}: VM not deleted yet; each reload tries again (\`house kept\` says how it goes)`, ...later];
+  return [done, ...later];
+}
+
+/** The plugins that are off and keep bots' data: what they keep of a deleted bot is finished when each is next on. */
+export function laterLine(labels: readonly string[]): string {
+  const named = labels.map((label) => `plugin ${label}`).join(", ");
+  return `${named} ${labels.length === 1 ? "is" : "are"} off: what ${labels.length === 1 ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${labels.length === 1 ? "it is" : "each is"} next on (\`house plugin pending <id>\`)`;
 }
 
 /** A date as the CLI writes it: the day, in this machine's time zone (2026-12-03). */
