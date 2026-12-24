@@ -36,6 +36,8 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     tables: ["pet_memory", "pet_memory_history", "pet_memory_search"],
     objects: ["memory_insert", "memory_update", "memory_delete"],
     tag: "household-memory",
+    // TODO(v0.22.0): drop this alias of the old /memory paths: they answer for the one release memory became a plugin
+    // in (v0.21.0, p3-design.md §12), the web and the CLI using the plugin's paths already.
     botRoutes: [{ from: "memory", to: "plugins/memory/entries" }],
   },
 };

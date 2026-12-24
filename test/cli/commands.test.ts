@@ -108,7 +108,7 @@ test("a new memory entry is written at revision 0, a known one at its own: throu
 });
 
 test("the memory plugin off: `house bot memory` says so, and that the memory is kept", async () => {
-  const off = "plugin Memory is off; what it keeps is kept: turn it on first (Settings → Plugins, or `house plugin enable memory`)";
+  const off = "plugin Memory is off: the bots' memory is kept; turn it on first (Settings → Plugins, or `house plugin enable memory`)";
   const { paths } = await daemon({ "GET /api/houses/work/pets/sibling/plugins/memory/entries?": { status: 409, body: { error: off } } });
   await expect(runMore(paths, "pet", ["memory", "work", "sibling"], {})).rejects.toThrow(off);
 });

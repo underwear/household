@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { waitFor } from "../helpers";
+import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import { FIXTURE, fixtureDatabase, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 /*
@@ -169,7 +170,7 @@ test("the memory plugin off: no tools or block, its routes say the memory is kep
     expect(await messageWorker(f, "while off")).not.toContain("household-memory");
     // The admin and the CLI (the same API) are told why, by the plugin's paths and the old ones; the data untouched.
     for (const path of [newPath(FIXTURE.bot), oldPath(FIXTURE.bot), oldPath(FIXTURE.bot, "/core")]) {
-      expect((await f.api("GET", path))!).toEqual({ status: 409, body: { error: "plugin Memory is off; what it keeps is kept: turn it on first (Settings → Plugins, or `house plugin enable memory`)" } });
+      expect((await f.api("GET", path))!).toEqual({ status: 409, body: { error: "plugin Memory is off: the bots' memory is kept; turn it on first (Settings → Plugins, or `house plugin enable memory`)" } });
     }
     expect(measure(database)).toEqual(kept);
     // The bot deleted (its files kept) while memory is off: memory named as clearing it later, a pending row.
@@ -199,6 +200,42 @@ test("the memory plugin off: no tools or block, its routes say the memory is kep
     await f.reload();
     expect((await f.api("GET", newPath(FIXTURE.bot)))!.body).toEqual({ entries: [] });
     expect((await f.api("GET", newPath(FIXTURE.bot, "/core")))!.body).toMatchObject({ value: null, revision: 0 });
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);
+
+/** The bundled plugins, memory's first data step failing after it made its tables (a constraint broken: its transaction undone). */
+const failingMemory = (): BundledPlugin[] => bundledPlugins().map((plugin) => ((plugin.manifest as { household: { id: string } }).household.id !== "memory" ? plugin : {
+  manifest: plugin.manifest,
+  load: async () => {
+    const module = await plugin.load() as { migrations: readonly string[] };
+    return { ...module, migrations: [`${module.migrations[0]}\n  INSERT INTO pet_memory(house, pet, key, value, revision, updated, actor) VALUES (NULL, 'x', 'k', 'v', 1, '', 'pet');`] };
+  },
+}));
+
+test("memory's first data step failing on a database an older release left: the plugin failed, its routes 409 keeping the memory, the data and its owner version untouched; a bot deleted meanwhile is left pending", async () => {
+  const before = measure(FROM_MAIN);
+  const f = await householdFixture({ database: FROM_MAIN });
+  f.runtime.output = () => "READY";
+  const daemon = await f.start({ plugins: { bundled: failingMemory() } });
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    const database = fixtureDatabase(f.paths.stateDir);
+    const plugin = ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins.find((each) => each.id === "memory")!;
+    expect(plugin).toMatchObject({ state: "failed", reason: expect.stringContaining("could not be upgraded from version 0 to 1 (NOT NULL constraint failed: pet_memory.house): it is left as it was") });
+    expect(await tools(f, FIXTURE.bot)).toEqual([]);
+    for (const path of [newPath(FIXTURE.bot), oldPath(FIXTURE.bot, "/core")]) {
+      expect((await f.api("GET", path))!).toEqual({ status: 409, body: { error: "plugin Memory failed: the bots' memory is kept; `house plugin ls` says why" } });
+    }
+    expect(measure(database)).toEqual(before);
+    expect(ownerVersion(database, "memory")).toBeUndefined();
+    // A bot deleted while it cannot run: its memory left pending for it, nothing of it cleared.
+    const removed = (await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=delete`))!;
+    expect([removed.status, (removed.body as { later?: string[] }).later]).toEqual([200, ["Memory"]]);
+    await waitFor(() => !f.read((store) => JSON.parse(store.get("deletions.v1") ?? "[]") as { pet: string }[]).some((intent) => intent.pet === FIXTURE.bot), 10_000);
+    expect(f.read((store) => store.plugins.pendingOf("memory")).map((row) => `${row.house}/${row.pet}`)).toEqual([`${FIXTURE.house}/${FIXTURE.bot}`]);
+    expect(measure(database)).toEqual(before);
   } finally {
     await daemon.stop();
   }

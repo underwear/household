@@ -52,7 +52,7 @@ test("a bot's memory is the memory plugin's: the tab reads and writes it under t
       `DELETE ${at} {"key":"core","revision":1}`,
       `GET ${at}/core/history?before=3`,
     ]);
-    const off = "plugin Memory is off; what it keeps is kept: turn it on first (Settings → Plugins, or `house plugin enable memory`)";
+    const off = "plugin Memory is off: the bots' memory is kept; turn it on first (Settings → Plugins, or `house plugin enable memory`)";
     globalThis.fetch = (async () => Response.json({ error: off }, { status: 409 })) as unknown as typeof fetch;
     await expect(api.memories("work", "owl")).rejects.toThrow(off);
   } finally { globalThis.fetch = original; }

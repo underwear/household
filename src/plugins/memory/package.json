@@ -20,6 +20,6 @@
       "contextTag": "household-memory",
       "botData": true
     },
-    "data": { "tables": ["pet_memory", "pet_memory_history", "pet_memory_search"], "backup": { "kind": "database" } }
+    "data": { "tables": ["pet_memory", "pet_memory_history", "pet_memory_search"], "backup": { "kind": "database" }, "keeps": "the bots' memory" }
   }
 }

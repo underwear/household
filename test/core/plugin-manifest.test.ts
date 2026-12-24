@@ -137,6 +137,12 @@ test("memory's id, the name of a tag of Household's own, only with its legacy gr
   expect(CORE_TAGS).toContain("household-memory"); // the tag itself stays Household's own, refused in what bots send
 });
 
+test("what a plugin keeps is named in the owner's words (data.keeps): short printable text on one line", () => {
+  expect(validateManifest(manifest({ grants: ["storage"], data: { tables: ["p_notes__items"], keeps: "the bots' notes" } }), context).data).toEqual({ tables: ["p_notes__items"], keeps: "the bots' notes" });
+  expect(refusal(manifest({ grants: ["storage"], data: { keeps: "notes\u202e" } }))).toContain("data.keeps: must be printable text on one line");
+  expect(refusal(manifest({ grants: ["storage"], data: { keeps: "x".repeat(81) } }))).toContain("data.keeps");
+});
+
 test("no plugin's table prefix starts another's: what one id makes is never another's when that one is added later", () => {
   const ids = ["abc", "abc-d", "abc-de", "abc-d-e", "ab-cd", "abcd", "a1b", "a1b-2"];
   expect(ids.every((id) => PLUGIN_ID.test(id))).toBe(true);

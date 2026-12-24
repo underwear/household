@@ -217,7 +217,7 @@ class NotFound extends Error {
 }
 
 export interface PluginOwnerApiDeps {
-  host: Pick<PluginHost, "ownerRoutes" | "label" | "keepsData">;
+  host: Pick<PluginHost, "ownerRoutes" | "label" | "keptWords">;
   config: Pick<ConfigStore, "load">;
   /**
    * Whose bot-scoped data the agent `pet` of `house` uses when it is no bot of the config: a sideworker's parent (as
@@ -263,10 +263,11 @@ export function pluginOwnerApi(deps: PluginOwnerApiDeps) {
     if (!place) return undefined;
     const routes = deps.host.ownerRoutes(place.id);
     if (routes === undefined) return undefined;
-    // What it keeps is kept while it is off or failed, and said so (memory's notes, say).
-    const kept = deps.host.keepsData(place.id) ? "; what it keeps is kept" : "";
-    if (routes === "off") return json({ error: `plugin ${deps.host.label(place.id)} is off${kept}: turn it on first (Settings → Plugins, or \`house plugin enable ${place.id}\`)` }, 409);
-    if (routes === "failed") return json({ error: `plugin ${deps.host.label(place.id)} failed${kept}: \`house plugin ls\` says why` }, 409);
+    // What it keeps is kept while it is off or failed, and said so in its words ("the bots' memory is kept").
+    const keeps = deps.host.keptWords(place.id);
+    const kept = keeps ? `${keeps} is kept; ` : "";
+    if (routes === "off") return json({ error: `plugin ${deps.host.label(place.id)} is off: ${kept}turn it on first (Settings → Plugins, or \`house plugin enable ${place.id}\`)` }, 409);
+    if (routes === "failed") return json({ error: `plugin ${deps.host.label(place.id)} failed: ${kept}\`house plugin ls\` says why` }, 409);
     let bot: string | undefined;
     if (place.house !== undefined) {
       const house = (await deps.config.load()).houses.find((each) => each.name === place.house);

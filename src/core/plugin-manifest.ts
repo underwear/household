@@ -153,7 +153,8 @@ const householdSchema = z.strictObject({
   grants: z.array(z.enum(PLUGIN_GRANTS)).max(PLUGIN_GRANTS.length),
   provides: providesSchema.optional(),
   settings: settingsSchema.optional(),
-  data: z.strictObject({ tables: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/)).max(50).optional(), backup: backupSchema.optional() }).optional(),
+  // `keeps`: what it keeps, in the owner's words, as "<keeps> is kept" reads ("the bots' memory"): said while it is off.
+  data: z.strictObject({ tables: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/)).max(50).optional(), backup: backupSchema.optional(), keeps: text(80).optional() }).optional(),
 });
 
 /** The keys a plugin's package.json may have (H2): no `imports`, `exports`, `main`, dependencies or scripts. */

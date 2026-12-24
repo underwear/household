@@ -1845,10 +1845,15 @@ export class PluginHost {
     return undefined;
   }
 
-  /** Whether `id` keeps data (tables of its own, or bots' data), as its manifest says: kept while it is off. */
-  keepsData(id: string): boolean {
+  /**
+   * What `id` keeps (tables of its own, or bots' data), in the owner's words, as its manifest says (`data.keeps`, else
+   * "its data"): kept while it is off. Undefined for one that keeps nothing.
+   */
+  keptWords(id: string): string | undefined {
     const manifest = this.entries.get(id)?.manifest;
-    return !!manifest && (!!manifest.data?.tables?.length || manifest.provides.botData === true);
+    if (!manifest) return undefined;
+    if (manifest.data?.keeps) return manifest.data.keeps;
+    return manifest.data?.tables?.length || manifest.provides.botData === true ? "its data" : undefined;
   }
 
   /** The manifest of `id`, when it could be read. */

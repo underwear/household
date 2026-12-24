@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { PluginHost, PortBook } from "../../src/app/plugin-host";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
-import { pluginOwnerApi } from "../../src/app/plugin-routes";
+import { aliasedPath, pluginOwnerApi } from "../../src/app/plugin-routes";
 import type { BundledPlugin } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
 import type { PluginLib, PluginRoute } from "../../src/core/plugin";
@@ -20,7 +20,7 @@ const manifest = (id: string, household: Record<string, unknown> = {}) => ({
 });
 const bundled = (id: string, routes: (lib: PluginLib) => PluginRoute[] | unknown): BundledPlugin => ({ manifest: manifest(id), load: async () => ({ activate: (ctx: { lib: PluginLib }) => ({ routes: routes(ctx.lib) }) }) });
 
-async function setup(plugins: BundledPlugin[]) {
+async function setup(plugins: BundledPlugin[], aliases: { from: string; to: string }[] = []) {
   const stateDir = tempDir();
   // The config as read now: one workspace with its bot.
   const config = { load: async () => ({ houses: [{ name: "work", pets: [{ name: "sibling" }] }] }) } as unknown as Pick<ConfigStore, "load">;
@@ -36,7 +36,7 @@ async function setup(plugins: BundledPlugin[]) {
   const on = Object.fromEntries(plugins.map((each) => [(each.manifest as { household: { id: string } }).household.id, { enabled: true }]));
   await host.prepare(on);
   await host.activateAll();
-  const api = pluginOwnerApi({ host, config });
+  const api = pluginOwnerApi({ host, config, aliases });
   const call = async (method: string, path: string, init: RequestInit = {}) => {
     const answer = await api(new Request(`http://household${path}`, { method, ...init }));
     return answer ? { status: answer.status, body: await answer.text() } : undefined;
@@ -123,4 +123,39 @@ test("routes outside its place, or two of the same, fail the plugin at its activ
   expect(reason("squat")).toBe("its route GET /api/houses/:house/features: a route's path is under /api/plugins/squat/, or under plugins/squat/ of a bot's own API path");
   expect(reason("twice")).toBe("it has two routes GET /api/plugins/twice/:b");
   expect(reason("hosty")).toBe("its route PUT /api/plugins/hosty/settings: a route's path may not start with settings (Household's own)");
+});
+
+test("off or failed, a plugin that keeps data says it is kept, in its manifest's words (`data.keeps`), else as its data", async () => {
+  const keeping = (id: string, data: Record<string, unknown>): BundledPlugin => ({
+    manifest: { ...manifest(id, { grants: ["owner-api", "storage"], data }) },
+    load: async () => ({ activate: () => ({ routes: [{ method: "GET", path: `/api/plugins/${id}/items`, handle: async () => Response.json([]) }] }) }),
+  });
+  const { host, call } = await setup([keeping("diary", { tables: ["p_diary__pages"], keeps: "the bots' diaries" }), keeping("notes", { tables: ["p_notes__items"] })]);
+  await host.reconcile({ diary: { enabled: false }, notes: { enabled: false } });
+  expect(await call("GET", "/api/plugins/diary/items")).toEqual({ status: 409, body: JSON.stringify({ error: "plugin Diary is off: the bots' diaries is kept; turn it on first (Settings → Plugins, or `house plugin enable diary`)" }) });
+  expect(await call("GET", "/api/plugins/notes/items")).toEqual({ status: 409, body: JSON.stringify({ error: "plugin Notes is off: its data is kept; turn it on first (Settings → Plugins, or `house plugin enable notes`)" }) });
+  await host.reconcile({ diary: { enabled: true }, notes: { enabled: false } });
+  await host.strayError("diary", "abcd1234");
+  expect(await call("GET", "/api/plugins/diary/items")).toEqual({ status: 409, body: JSON.stringify({ error: "plugin Diary failed: the bots' diaries is kept; `house plugin ls` says why" }) });
+});
+
+test("a legacy bot path (memory's /memory) stands for the plugin's only as a whole segment, the rest of the path kept", () => {
+  const aliases = [{ from: "memory", to: "plugins/memory/entries" }];
+  const at = "/api/houses/work/pets/sibling";
+  expect(aliasedPath(`${at}/memory`, aliases)).toBe(`${at}/plugins/memory/entries`);
+  expect(aliasedPath(`${at}/memory/k/history`, aliases)).toBe(`${at}/plugins/memory/entries/k/history`);
+  for (const other of [`${at}/memoryx`, `${at}/memory-export`, `${at}/memoryx/k`, `${at}/instructions`, "/api/houses/work/memory", `${at}/plugins/memory/entries`, "/api/memory"]) {
+    expect(aliasedPath(other, aliases)).toBe(other);
+  }
+});
+
+test("through the owner's API, a legacy path keeps its query; one that only starts like it is not the plugin's", async () => {
+  const seen: string[] = [];
+  const { call } = await setup([bundled("notes", () => [
+    { method: "GET", path: "/api/houses/:house/pets/:pet/plugins/notes/entries", handle: async (request: Request) => { const url = new URL(request.url); seen.push(url.pathname + url.search); return Response.json({ entries: [] }); } },
+  ])], [{ from: "notes", to: "plugins/notes/entries" }]);
+  expect((await call("GET", "/api/houses/work/pets/sibling/notes?query=deploy&deleted=true"))!.status).toBe(200);
+  expect(seen).toEqual(["/api/houses/work/pets/sibling/plugins/notes/entries?query=deploy&deleted=true"]);
+  expect(await call("GET", "/api/houses/work/pets/sibling/notes-export")).toBeUndefined(); // the API's, not the plugin's
+  expect(await call("GET", "/api/houses/work/pets/sibling/notesx")).toBeUndefined();
 });
