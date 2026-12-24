@@ -135,7 +135,11 @@ export interface PluginContext {
   readonly signal: AbortSignal;
   readonly log: PluginLog;
   readonly lib: PluginLib;
-  /** Its own settings (`plugins.<id>.settings`) only. */
+  /**
+   * Its own settings (`plugins.<id>.settings`) only, each declared one's value or its default. A listener is told the
+   * new ones once per change, on the reload that applies it, while this activation lives: never after it is turned
+   * off. One that throws (or whose promise fails) makes only this plugin not work fully.
+   */
   readonly settings: { get(): Record<string, unknown>; onChange(listener: (settings: Record<string, unknown>) => void): void };
   readonly houses: { list(): HouseRef[]; switchOn(house: string): boolean; bot(house: string, name: string): BotRef | undefined };
   readonly timers: { timeout(fn: () => void, ms: number): Cancel; interval(fn: () => void, ms: number): Cancel };

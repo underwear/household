@@ -383,9 +383,10 @@ export class ConfigStore {
   /**
    * Sets what core reads of a plugin's section (`plugins.<id>.enabled`, `.settings`), in place: the rest of the section,
    * other plugins' and comments stay as written. Settings replace the ones there (checked by the caller against the
-   * plugin's manifest).
+   * plugin's manifest); given as a function, they are made from the ones written, read under the same lock as the
+   * write (a merge loses no change made meanwhile; what it throws is thrown, nothing written).
    */
-  async setPlugin(id: string, { enabled, settings }: { enabled?: boolean; settings?: Record<string, unknown> }): Promise<Household> {
+  async setPlugin(id: string, { enabled, settings }: { enabled?: boolean; settings?: Record<string, unknown> | ((written: unknown) => Record<string, unknown>) }): Promise<Household> {
     if (!/^[a-z][a-z0-9-]{1,38}[a-z0-9]$/.test(id)) throw new HouseholdError(`${JSON.stringify(id.slice(0, 40))} is not a plugin's id`);
     return this.edit((doc) => {
       if (!isMap(doc.getIn(["plugins"], true))) setIn(doc, ["plugins"], doc.createNode({}));
@@ -395,7 +396,10 @@ export class ConfigStore {
       const current = doc.getIn(["plugins", id, "enabled"], true);
       if (enabled !== undefined && isScalar(current)) current.value = enabled;
       else if (enabled !== undefined) setIn(doc, ["plugins", id, "enabled"], doc.createNode(enabled));
-      if (settings !== undefined) setIn(doc, ["plugins", id, "settings"], doc.createNode(settings));
+      if (settings !== undefined) {
+        const path = ["plugins", id, "settings"];
+        setPluginSettings(doc, path, typeof settings === "function" ? settings(jsAt(doc, path)) : settings);
+      }
       return [["plugins", id]];
     });
   }
@@ -1339,6 +1343,40 @@ function setFields(doc: Document, path: (string | number)[], fields: object): vo
     }
     doc.setIn([...path, key], doc.createNode(typeof value === "string" ? value.trim() : value));
   }
+}
+
+/** The plain value at `path` as the file reads (aliases resolved), or undefined. */
+function jsAt(doc: Document, path: string[]): unknown {
+  let value: unknown = doc.toJS();
+  for (const key of path) value = value && typeof value === "object" && Object.hasOwn(value, key) ? (value as Record<string, unknown>)[key] : undefined;
+  return value;
+}
+
+/**
+ * A plugin's settings replace the ones written, each in place: a value changed on its own line keeps the comment on
+ * it, one not given any more is removed, a new one added; none left removes the map.
+ */
+function setPluginSettings(doc: Document, path: string[], settings: Record<string, unknown>): void {
+  if (!isMap(doc.getIn(path, true))) setIn(doc, path, doc.createNode({}));
+  unshared(doc, path);
+  const map = doc.getIn(path, true);
+  if (!isMap(map)) return;
+  map.items = map.items.filter((pair) => Object.hasOwn(settings, String(isScalar(pair.key) ? pair.key.value : pair.key)));
+  for (const [name, value] of Object.entries(settings)) {
+    unshared(doc, [...path, name]);
+    const node = doc.getIn([...path, name], true);
+    if (isScalar(node) && (value === null || typeof value !== "object")) {
+      // The value changed, its comment kept; a tag or number format written for the old one (`!!str 2`, `0x2`) goes.
+      node.value = value;
+      node.tag = undefined;
+      node.format = undefined;
+    } else setIn(doc, [...path, name], doc.createNode(value));
+  }
+  if (map.items.length === 0) doc.deleteIn(path);
+  // What the file now says is what was meant, or nothing is written.
+  const written = jsAt(doc, path);
+  const sorted = (value: unknown) => JSON.stringify(Object.entries((value ?? {}) as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  if (sorted(written) !== sorted(settings)) throw new HouseholdError("the plugin's settings would not read back from household.yaml as given: nothing was changed");
 }
 
 /** A lifecycle replaces the one written whole (null removes it); a long message is written as a block. */

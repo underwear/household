@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CORE_TAGS } from "../../src/core/tags";
-import { ManifestError, ownTablePrefix, type ManifestContext, PLUGIN_ID, RESERVED_PLUGIN_IDS, parseManifestText, pluginSection, pluginSettings, satisfies, validateManifest, withinOneMinor } from "../../src/core/plugin-manifest";
+import { ManifestError, ownTablePrefix, type ManifestContext, PLUGIN_ID, RESERVED_PLUGIN_IDS, parseManifestText, pluginSection, satisfies, validateManifest, withinOneMinor } from "../../src/core/plugin-manifest";
 
 const context = { version: "0.21.3", reservedIds: new Set(["memory", "scouts"]), bundled: false };
 
@@ -58,10 +58,32 @@ describe("a plugin's manifest", () => {
     ["a legacy feature not granted", manifest({ provides: { features: ["httpChannels"] } }), "not one this plugin may bring"],
     ["a messenger allowed on any minor", manifest({ grants: ["messenger"], provides: { channelKinds: ["x-chat"], platforms: ["x"] } }, { engines: { household: ">=0.21.0 <1.0.0" } }), "within one minor version"],
     ["a label with a line break", manifest({ label: "No\ntes" }), "printable text on one line"],
-    ["a secret setting", manifest({ settings: { type: "object", properties: { token: { type: "string", secret: true } } } }), '"secret" is not allowed'],
+    ["a secret setting", manifest({ settings: { type: "object", properties: { token: { type: "string", secret: true } } } }), "household.settings.properties.token: a plugin's settings can't be secret in this Household"],
+    ["a write-only setting", manifest({ settings: { type: "object", properties: { token: { type: "string", writeOnly: true } } } }), "can't be secret in this Household"],
+    ["a password setting", manifest({ settings: { type: "object", properties: { token: { type: "string", format: "password" } } } }), "can't be secret in this Household"],
+    ["a setting named constructor (every object has one)", manifest({ settings: { type: "object", properties: { constructor: { type: "string" } } } }), "a setting's name may not be one every object already has"],
+    ["a setting named valueOf", manifest({ settings: { type: "object", properties: { valueOf: { type: "integer" } } } }), "a setting's name may not be one every object already has"],
+    ["a setting named toString", manifest({ settings: { type: "object", properties: { toString: { type: "boolean" } } } }), "a setting's name may not be one every object already has"],
+    ["a setting named like a key", manifest({ settings: { type: "object", properties: { apiKey: { type: "string" } } } }), "household.settings.properties.apiKey: its name or title says it holds a secret (a password, token or key); plugin settings are plain text in household.yaml and shown in the admin, so they can't hold one"],
+    ["a setting named like a password", manifest({ settings: { type: "object", properties: { adminPassword: { type: "string" } } } }), "says it holds a secret"],
+    ["a setting titled like a token", manifest({ settings: { type: "object", properties: { access: { type: "string", title: "Access token" } } } }), "household.settings.properties.access: its name or title says it holds a secret"],
+    ["a setting titled like a secret", manifest({ settings: { type: "object", properties: { shared: { type: "string", title: "Shared Secret" } } } }), "says it holds a secret"],
+    ...[
+      ["passwd"], ["passphrase"], ["apikey"], ["openaiApiKey"], ["token"], ["accessToken"], ["authToken"], ["bearer"], ["privateKey"],
+      ["githubToken"], ["apiToken"], ["botToken"], ["credential"], ["credentials"], ["level", "Bot token"], ["level", "API token"], ["level", "Credentials"],
+      ["level", "API-Key"], ["level", "api_key"], ["level", "Access token"], ["level", "Auth Token"], ["level", "Bearer"], ["level", "Token"], ["level", "Private key"], ["level", "Passphrase"],
+    ].map(([name, title]) => [`a setting ${title === undefined ? `named ${name}` : `titled ${title}`}`, manifest({ settings: { type: "object", properties: { [name!]: { type: "string", ...(title === undefined ? {} : { title }) } } } }), "says it holds a secret (a password, token or key); plugin settings are plain text in household.yaml and shown in the admin, so they can't hold one"] as const),
+    ["a default its setting does not take", manifest({ settings: { type: "object", properties: { level: { type: "integer", maximum: 3, default: 9 } } } }), "its default is not one of its values"],
     ["a nested setting", manifest({ settings: { type: "object", properties: { deep: { type: "object" } } } }), "household.settings.properties.deep.type"],
   ])("refused: %s", (_what, raw, words) => {
     expect(refusal(raw)).toContain(words);
+  });
+
+  test("a count of tokens is no secret: such settings pass", () => {
+    const named = (properties: Record<string, unknown>) => validateManifest(manifest({ settings: { type: "object", properties } }), context).settings?.properties;
+    expect(Object.keys(named({ maxTokens: { type: "integer" }, tokens: { type: "integer" }, tokenLimit: { type: "integer" }, keyboard: { type: "string" }, monkey: { type: "string" } })!)).toEqual(["maxTokens", "tokens", "tokenLimit", "keyboard", "monkey"]);
+    expect(named({ budget: { type: "integer", title: "Tokens per reply" }, cap: { type: "integer", title: "Token limit" }, most: { type: "integer", title: "Max tokens" } })).toBeDefined();
+    expect(named({ replyTokens: { type: "integer" }, tokensPerReply: { type: "integer" } })).toBeDefined();
   });
 
   test("its own tables, legacy names granted to its id, and an exact-minor messenger pass", () => {
@@ -96,23 +118,12 @@ describe("a plugin's manifest", () => {
   });
 });
 
-describe("a plugin's section and settings in household.yaml", () => {
-  const declared = { settings: { type: "object" as const, properties: { greeting: { type: "string" as const, default: "hi", maxLength: 10 }, count: { type: "integer" as const, minimum: 1, maximum: 5 }, loud: { type: "boolean" as const } }, required: ["count"] } };
-
+describe("a plugin's section in household.yaml", () => {
   test("enabled and settings are read; anything else is the plugin's", () => {
     expect(pluginSection({ enabled: true, settings: { a: 1 }, other: "x" })).toEqual({ enabled: true, settings: { a: 1 } });
     expect(pluginSection(undefined)).toEqual({});
     expect(() => pluginSection("on")).toThrow("must be a map");
     expect(() => pluginSection({ enabled: "yes" })).toThrow("true or false");
-  });
-
-  test("settings are checked against the manifest, with defaults", () => {
-    expect(pluginSettings(declared, { count: 2 })).toEqual({ greeting: "hi", count: 2 });
-    expect(() => pluginSettings(declared, {})).toThrow("its setting count is required");
-    expect(() => pluginSettings(declared, { count: 9 })).toThrow("its setting count must be at most 5");
-    expect(() => pluginSettings(declared, { count: 1, greeting: "x".repeat(11) })).toThrow("at most 10 characters");
-    expect(() => pluginSettings(declared, { count: 1, other: 1 })).toThrow('it has no setting "other"');
-    expect(() => pluginSettings(declared, { count: 1, loud: "yes" })).toThrow("must be true or false");
   });
 });
 

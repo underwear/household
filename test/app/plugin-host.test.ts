@@ -333,6 +333,97 @@ describe("activate, ctx and generations (M7)", () => {
     expect(heard).toEqual([{ level: 2 }]);
   });
 
+  test("a settings listener is told once per change, defaults filled in; a reload that changes nothing tells it nothing", async () => {
+    const heard: unknown[] = [];
+    const levels = { settings: { type: "object", properties: { level: { type: "integer", default: 1 }, tone: { type: "string", enum: ["calm", "loud"], default: "calm" } } } };
+    const { host } = setup({ bundled: [bundled("tuned", { activate: (ctx: PluginContext) => { heard.push(ctx.settings.get()); ctx.settings.onChange((settings) => heard.push(settings)); } }, levels)] });
+    await start(host, { tuned: { enabled: true } });
+    expect(heard).toEqual([{ level: 1, tone: "calm" }]);
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 2, tone: "calm" } } });
+    expect(heard).toEqual([{ level: 1, tone: "calm" }, { level: 2, tone: "calm" }]);
+    // Settings household.yaml has wrong: not told, it keeps the ones it has.
+    await host.reconcile({ tuned: { enabled: true, settings: { level: "x" } } });
+    expect(heard).toHaveLength(2);
+  });
+
+  test("a listener's promise that fails after its activation ended does not blame the next one", async () => {
+    const levels = { settings: { type: "object", properties: { level: { type: "integer", default: 1 } } } };
+    let fail: ((error: Error) => void) | undefined;
+    const { host } = setup({ bundled: [bundled("tuned", { activate: (ctx: PluginContext) => { ctx.settings.onChange(() => new Promise<void>((_resolve, reject) => { fail ??= reject; })); } }, levels)] });
+    await start(host, { tuned: { enabled: true } });
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
+    await host.reconcile({ tuned: { enabled: false, settings: { level: 2 } } });
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
+    expect(view(host, "tuned").state).toBe("active");
+    fail!(new Error("late"));
+    await Bun.sleep(10);
+    expect(view(host, "tuned").state).toBe("active");
+  });
+
+  test("turned on while Household runs: settings household.yaml has wrong fail it; right ones reach it, defaults filled in", async () => {
+    const levels = { settings: { type: "object", properties: { level: { type: "integer", maximum: 3 }, tone: { type: "string", enum: ["calm", "loud"], default: "calm" } } } };
+    const got: unknown[] = [];
+    const { host } = setup({ bundled: [bundled("tuned", { activate: (ctx: PluginContext) => { got.push(ctx.settings.get()); } }, levels)] });
+    await start(host, {});
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 9 } } });
+    expect(view(host, "tuned")).toMatchObject({ state: "failed", reason: "its settings in household.yaml: its setting level must be at most 3" });
+    expect(got).toEqual([]);
+    const other = setup({ bundled: [bundled("tuned", { activate: (ctx: PluginContext) => { got.push(ctx.settings.get()); } }, levels)] });
+    await start(other.host, {});
+    await other.host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
+    expect(view(other.host, "tuned").state).toBe("active");
+    expect(got).toEqual([{ level: 2, tone: "calm" }]);
+  });
+
+  test("one that failed for its settings is tried again once they are fixed, and only then", async () => {
+    const levels = { settings: { type: "object", properties: { level: { type: "integer", maximum: 3 } } } };
+    let activations = 0;
+    const { host, lines } = setup({ bundled: [bundled("tuned", { activate: () => { activations++; } }, levels)] });
+    const retries = () => lines.filter((line) => line === "info plugin Tuned: its settings in household.yaml changed: trying it again").length;
+    await start(host, { tuned: { enabled: true, settings: { level: 9 } } });
+    expect(view(host, "tuned")).toMatchObject({ state: "failed", reason: "its settings in household.yaml: its setting level must be at most 3" });
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 9 } } });
+    expect(view(host, "tuned").state).toBe("failed");
+    expect(retries()).toBe(0);
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 7 } } });
+    expect(retries()).toBe(1);
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 7 } } });
+    expect(retries()).toBe(1);
+    expect(view(host, "tuned")).toMatchObject({ state: "failed", reason: "its settings in household.yaml: its setting level must be at most 3" });
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
+    expect(view(host, "tuned")).toMatchObject({ state: "active" });
+    expect(view(host, "tuned").reason).toBeUndefined();
+    expect(activations).toBe(1);
+    expect(retries()).toBe(2);
+    // A plugin that failed for anything else is not tried again by a change of its settings.
+    const broken = setup({ bundled: [bundled("tuned", { activate: () => { throw new Error("no"); } }, levels)] });
+    await start(broken.host, { tuned: { enabled: true, settings: { level: 1 } } });
+    expect(view(broken.host, "tuned").state).toBe("failed");
+    const reason = view(broken.host, "tuned").reason;
+    await broken.host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
+    expect(view(broken.host, "tuned").reason).toBe(reason);
+  });
+
+  test("a settings listener that throws, or whose promise fails, makes only its plugin not work fully", async () => {
+    const heard: string[] = [];
+    const levels = { settings: { type: "object", properties: { level: { type: "integer", default: 1 } } } };
+    const { host, lines } = setup({ bundled: [
+      bundled("broken", { activate: (ctx: PluginContext) => { ctx.settings.onChange(() => { throw new Error("listener s3cret bug"); }); ctx.settings.onChange(() => { heard.push("broken's second"); }); } }, levels),
+      bundled("later", { activate: (ctx: PluginContext) => { ctx.settings.onChange(async () => { await Bun.sleep(1); throw new Error("async bug"); }); } }, levels),
+      bundled("calm", { activate: (ctx: PluginContext) => { ctx.settings.onChange((settings) => { heard.push(`calm ${String(settings.level)}`); }); } }, levels),
+    ] });
+    await start(host, on("broken", "later", "calm"));
+    await host.reconcile({ broken: { enabled: true, settings: { level: 2 } }, later: { enabled: true, settings: { level: 2 } }, calm: { enabled: true, settings: { level: 2 } } });
+    expect(heard).toEqual(["broken's second", "calm 2"]);
+    expect(view(host, "broken")).toMatchObject({ state: "degraded" });
+    expect(view(host, "broken").reason).not.toContain("s3cret");
+    await waitFor(() => view(host, "later").state === "degraded");
+    expect(view(host, "calm").state).toBe("active");
+    expect(lines.join("\n")).not.toContain("s3cret");
+  });
+
   test("disable: calls in flight are waited for, then deactivate; a describe-only plugin takes the short way", async () => {
     const order: string[] = [];
     const { host } = setup({ bundled: [

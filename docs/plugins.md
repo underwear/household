@@ -19,7 +19,8 @@ itself.**
   built-in plugin stays off until Household is updated.
 
 Adding a plugin is done in the terminal on the computer Household runs on, never from the web admin. The web admin
-lists every plugin under **Settings**, says whether each one works and why not, and turns plugins on and off.
+lists every plugin under **Settings**, says whether each one works and why not, turns plugins on and off, and changes
+their settings.
 
 ## Built-in plugins
 
@@ -64,6 +65,28 @@ through a plugin.
 
 Household never adds a plugin from a folder a bot can write to (a shared folder a bot has write access to), from bots'
 own homes, or from Household's own folders.
+
+## A plugin's settings
+
+A plugin may have settings of its own: a piece of text, a choice from a list, a whole number within limits, or an
+on/off switch. Most have a default, so a plugin works before you change any. Its settings are under its entry in
+**Settings → Plugins** and in `house plugin settings <id>`; `house plugin set <id> <name>=<value>` changes them from the
+terminal, and `house plugin set <id> <name> --reset` puts one back to its default. A value a setting doesn't take is
+refused, in that setting's own words, and nothing is saved. Only what you set is written: a setting you leave alone
+follows its default, even when a new version of the plugin changes it.
+
+Settings are kept in household.yaml under the plugin's name, as plain text; your comments there stay when you change
+one. A plugin that is on picks a change up without restarting, and one that is off keeps its settings for when it is
+on again. If household.yaml has a value a setting doesn't take, the plugin won't turn on, and says why; once you fix
+it, the plugin starts. One already on keeps the settings it had.
+
+A setting the plugin's version doesn't have is dropped the next time you change its settings (or with `--reset`), and
+you are told which. That happens when a newer version dropped one, and when you go back to an older version: a setting
+only the newer one has is lost then, and you set it again after updating.
+
+Settings aren't for secrets: they are plain text in household.yaml and shown in the admin, so never put a key or a
+password in one. Household refuses a plugin whose settings are named or titled as a password, a secret, a credential, an
+API key, a token or a private key (a count of tokens is fine).
 
 ## A plugin's workspace switch
 
@@ -150,7 +173,9 @@ plugin's code. After a restore, a local plugin that was on shows "code missing":
 - `house plugin ls`: every plugin, on or off, why one isn't working, and what each may do.
 - `house plugin add <folder> [--override] [--yes]`: add a local plugin (it starts off).
 - `house plugin enable <id>` and `house plugin disable <id>`: turn one on or off.
-- `house plugin set <id> <name>=<value>…`: change a plugin's settings.
+- `house plugin settings <id>`: a plugin's settings, what each takes, and its default.
+- `house plugin set <id> <name>=<value>…`: change a plugin's settings; `house plugin set <id> <name>… --reset` puts
+  them back to their defaults.
 - `house plugin remove <id>`: remove a local plugin's code; its data stays.
 - `house plugin pending <id> [--finish-without-archive] [--yes]`: what deleted bots' data a plugin still keeps; with
   `--finish-without-archive`, delete it without its archive after you confirm.

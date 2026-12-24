@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
-import { pluginSettings, type PluginManifest } from "../core/plugin-manifest";
+import type { PluginManifest } from "../core/plugin-manifest";
+import { checkSettings, issueWords, settingFields, shownSettings, type SettingField, type SettingIssue } from "../core/plugin-settings";
 import type { ConfigStore } from "../infra/config-store";
 import type { PluginRecord, PluginRecords } from "../infra/plugin-store";
 import { PluginFailure, type PendingView, type PluginHost, type PluginView } from "./plugin-host";
@@ -19,6 +20,7 @@ export const PLUGIN_ROUTES: readonly RouteEntry[] = [
   { method: "GET", pattern: /^\/api\/plugins$/ },
   { method: "POST", pattern: /^\/api\/plugins$/ },
   { method: "POST", pattern: /^\/api\/plugins\/[^/]+\/(?:enable|disable)$/ },
+  { method: "GET", pattern: /^\/api\/plugins\/[^/]+\/settings$/ },
   { method: "PUT", pattern: /^\/api\/plugins\/[^/]+\/settings$/ },
   { method: "DELETE", pattern: /^\/api\/plugins\/[^/]+$/ },
   { method: "GET", pattern: /^\/api\/plugins\/[^/]+\/pending$/ },
@@ -58,6 +60,32 @@ export interface PluginFinishView {
   applying?: true;
 }
 
+/**
+ * A plugin's settings (`GET`/`PUT /api/plugins/:id/settings`): what it declares, as fields the admin's form and
+ * `house plugin set` check a value with, and their values (household.yaml's, else each one's default).
+ */
+export interface PluginSettingsView {
+  plugin: PluginView;
+  fields: SettingField[];
+  values: Record<string, unknown>;
+  /** What is wrong with the ones household.yaml has, if anything (then each shown is its default where its own is wrong). */
+  problem?: string;
+  /** The ones household.yaml has, as written (no defaults): what a form starts from, so saving writes no default. */
+  written: Record<string, unknown>;
+  /**
+   * After a merged change: names household.yaml had that this version of the plugin does not take (one a newer version
+   * wrote, before a downgrade), dropped from it now (each cut to 40 characters).
+   */
+  dropped?: string[];
+  applying?: true;
+}
+
+/** A refused change of settings: in the words of the setting it is about (`field`, its name), if it is about one. */
+export interface PluginSettingsRefusal {
+  error: string;
+  field?: string;
+}
+
 /** What adding gave: a preview to confirm, or the plugin installed (off). */
 export type PluginAddView = { preview: PluginPreview } | { installed: Pick<PluginRecord, "id" | "version" | "digest"> };
 
@@ -67,23 +95,13 @@ const addBody = z.union([
   z.strictObject({ folder: z.string().min(1).max(4096), override: z.boolean().optional() }),
   z.strictObject({ nonce: z.string().max(64), confirm: z.string().max(100) }),
 ]);
-const settingsBody = z.strictObject({ settings: z.record(z.string(), z.unknown()), merge: z.boolean().optional() });
+/** Settings given typed (a whole number as a number); null removes one, back to its default. `merge`: the others stay as written. */
+const settingsBody = z.strictObject({ settings: z.record(z.string().max(100), z.unknown()), merge: z.boolean().optional() });
 /**
  * The owner's confirmed choice: the data of the rows they were shown (`rows`, their ids) deleted without the archive,
  * and no other (one added since they looked stays as it is).
  */
 const finishBody = z.strictObject({ withoutArchive: z.literal(true), rows: z.array(z.number().int().positive()).min(1).max(1000) });
-
-/** Values typed as text (`house plugin set n=3`) read as the setting's declared type: a whole number, true or false. */
-function typed(manifest: PluginManifest, given: Record<string, unknown>): Record<string, unknown> {
-  const declared = manifest.settings?.properties ?? {};
-  return Object.fromEntries(Object.entries(given).map(([name, value]) => {
-    const type = Object.hasOwn(declared, name) ? declared[name]!.type : undefined;
-    if (typeof value === "string" && type === "integer" && /^-?\d{1,15}$/.test(value.trim())) return [name, Number(value.trim())];
-    if (typeof value === "string" && type === "boolean" && /^(true|false)$/.test(value.trim())) return [name, value.trim() === "true"];
-    return [name, value];
-  }));
-}
 
 export interface PluginRoutesDeps {
   host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn">;
@@ -173,21 +191,52 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         return json({ plugin: viewOf(id)!, recorded, pending: deps.host.pending(id), ...(unclearable ? { forgotten: true as const } : {}), ...state } satisfies PluginFinishView);
       }
       if (action === "settings") {
-        const body = settingsBody.safeParse(await request.json().catch(() => undefined));
-        if (!body.success) return json({ error: "give the settings as a map of names to values" }, 400);
         const manifest: PluginManifest | undefined = deps.host.manifestOf(id);
         if (!manifest) return json({ error: `plugin ${deps.host.label(id)} cannot be read: see why in \`house plugin ls\`` }, 409);
-        // Merged into the ones written (`house plugin set` names only those it changes), or all of them (a form).
-        const section = (await deps.config.load()).plugins?.[id];
-        const written = section && typeof section === "object" && !Array.isArray(section) ? (section as { settings?: unknown }).settings : undefined;
-        const base = body.data.merge && written && typeof written === "object" && !Array.isArray(written) ? written as Record<string, unknown> : {};
-        const wanted = { ...base, ...typed(manifest, body.data.settings) };
-        let settings: Record<string, unknown>;
-        try { settings = pluginSettings(manifest, wanted); } catch (error) { return json({ error: `plugin ${manifest.label}: ${(error as Error).message}` }, 400); }
-        await deps.config.setPlugin(id, { settings: wanted });
+        const fields = settingFields(manifest);
+        if (request.method === "GET") {
+          const raw = writtenSettings((await deps.config.load()).plugins?.[id]);
+          return json({ plugin: viewOf(id)!, fields, ...shownSettings(fields, raw), written: plainMap(raw) } satisfies PluginSettingsView);
+        }
+        const body = settingsBody.safeParse(await request.json().catch(() => undefined));
+        if (!body.success) return json({ error: "give the settings as a map of names to values" }, 400);
+        const given = body.data.settings;
+        if (fields.length === 0 && Object.values(given).some((value) => value !== null)) return json({ error: `plugin ${manifest.label} has no settings` } satisfies PluginSettingsRefusal, 400);
+        // Merged into the ones written (`house plugin set` names only those it changes), or all of them (the form);
+        // null removes one, back to its default. Read and written under household.yaml's lock.
+        const declared = new Set(fields.map((field) => field.name));
+        let dropped: string[] = [];
+        let wanted: Record<string, unknown> = {};
+        let values: Record<string, unknown> = {};
+        try {
+          await deps.config.setPlugin(id, {
+            settings: (raw) => {
+              const written = plainMap(raw);
+              // Merging, a name written there that the plugin does not take (any more) is dropped, and said so.
+              dropped = body.data.merge ? Object.keys(written).filter((name) => !declared.has(name) && !Object.hasOwn(given, name)) : [];
+              // Built as a map: a name like __proto__ stays a name, never the object's prototype.
+              const next = new Map(body.data.merge ? Object.entries(written).filter(([name]) => declared.has(name)) : []);
+              for (const [name, value] of Object.entries(given)) {
+                if (value === null) next.delete(name);
+                else next.set(name, value);
+              }
+              wanted = Object.fromEntries(next);
+              const checked = checkSettings(fields, wanted);
+              if ("issue" in checked) throw new SettingsRefused(checked.issue);
+              values = checked.values;
+              return wanted;
+            },
+          });
+        } catch (error) {
+          if (!(error instanceof SettingsRefused)) throw error;
+          return json({ error: `plugin ${manifest.label}: ${issueWords(fields, error.issue)}`, ...(error.issue.field === undefined ? {} : { field: error.issue.field }) } satisfies PluginSettingsRefusal, 400);
+        }
         const state = await applied();
-        deps.log(`plugin ${id}: settings changed`);
-        return json({ plugin: viewOf(id), settings, ...state });
+        // Which ones, never their values (a name not declared, escaped and cut short).
+        const names = (list: string[]) => list.map((name) => (declared.has(name) ? name : JSON.stringify(name.slice(0, 40)))).join(", ");
+        const named = Object.keys(given).filter((name) => declared.has(name) || given[name] === null);
+        deps.log(`plugin ${id}: settings changed (${names(named)})${dropped.length ? `; dropped ones it does not take (${names(dropped)})` : ""}`);
+        return json({ plugin: viewOf(id)!, fields, values, written: wanted, ...(dropped.length ? { dropped: dropped.map((name) => name.slice(0, 40)) } : {}), ...state } satisfies PluginSettingsView);
       }
       if (action === "enable") {
         // On a plugin that failed (the breaker's, or its start's), turning it on means trying it again.
@@ -211,6 +260,17 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
   const routers = { admin: answer("admin"), cli: answer("cli") };
   return Object.assign((request: Request, surface: "admin" | "cli" = "admin") => routers[surface](request), { routes: PLUGIN_ROUTES });
 }
+
+/** A change of settings refused while household.yaml's lock is held: nothing written. */
+class SettingsRefused extends Error {
+  constructor(readonly issue: SettingIssue) { super(issue.problem); }
+}
+
+/** `plugins.<id>.settings` of a section as household.yaml has it. */
+const writtenSettings = (section: unknown): unknown => (section && typeof section === "object" && !Array.isArray(section) ? (section as { settings?: unknown }).settings : undefined);
+
+/** A map as written (anything else: none), copied. */
+const plainMap = (raw: unknown): Record<string, unknown> => (raw && typeof raw === "object" && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {});
 
 class NotFound extends Error {
   constructor(id?: string) { super(id === undefined ? "no such plugin" : `no plugin ${id}: \`house plugin ls\` lists them`); }

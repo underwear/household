@@ -256,7 +256,7 @@ describe("the owner's way out: finishing without the archive (API and CLI)", () 
     const said: string[] = [];
     const say = (line: string) => said.push(line);
     let between: (() => void) | undefined;
-    const request = async <T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> => {
+    const request = async <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<T> => {
       if (method === "POST") between?.();
       const answer = await call<T>(method, path, body, "cli");
       if (answer.status !== 200) throw new Error((answer.body as { error: string }).error);
@@ -447,7 +447,7 @@ describe("a plugin that no longer clears bots' data, with rows waiting (review M
     const config = new ConfigStore(paths.configFile, knownChannelKinds);
     const asked: string[] = [];
     const said: string[] = [];
-    const request = async <T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> => {
+    const request = async <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<T> => {
       if (method === "POST") { const done = await finish((body as { rows: number[] }).rows); return done.body as T; }
       return { plugin: { id: "notes", label: "Notes", state: "failed", pendingFailing: true, pendingUnclearable: true }, pending: records.pendingOf("notes").map((row) => ({ id: row.id, house: row.house, pet: row.pet, since: row.createdAt })) } as T;
     };
