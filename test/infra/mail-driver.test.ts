@@ -25,7 +25,7 @@ beforeAll(async () => {
   }
 });
 
-type Options = { noStarttls?: boolean; rejectStarttls?: boolean; wrongHost?: boolean; rejectRecipient?: boolean; rejectData?: boolean; dropDataAck?: boolean; rejectAppend?: boolean; oversized?: boolean; noMove?: boolean; noUidNext?: boolean; asciiOnly?: boolean; largeReply?: boolean; resetOn?: string };
+type Options = { noStarttls?: boolean; rejectStarttls?: boolean; wrongHost?: boolean; rejectRecipient?: boolean; rejectData?: boolean; dropDataAck?: boolean; rejectAppend?: boolean; oversized?: boolean; noMove?: boolean; noUidNext?: boolean; asciiOnly?: boolean; largeReply?: boolean; resetOn?: string; badOn?: string };
 async function fixture(protocol: "imap" | "smtp", security: "tls" | "starttls", options: Options = {}) {
   const tls = { cert: options.wrongHost ? wrongCert : cert, key: options.wrongHost ? wrongKey : key };
   const commands: { line: string; encrypted: boolean }[] = [], delivered: string[] = [], appended: string[] = [];
@@ -57,6 +57,8 @@ async function fixture(protocol: "imap" | "smtp", security: "tls" | "starttls", 
         const [tag, command, ...args] = line.split(" ");
         // The connection reset once a command was sent (the server may have carried it out): no answer comes.
         if (options.resetOn !== undefined && command === options.resetOn) { socket.resetAndDestroy(); return; }
+        // The command refused as malformed (BAD): the server answered, the connection holds.
+        if (options.badOn !== undefined && command === options.badOn) { socket.write(`${tag} BAD refused\r\n`); continue; }
         const upgrade = () => {
           if (options.rejectStarttls) { socket.write(protocol === "imap" ? `${tag} NO TLS unavailable\r\n` : "454 TLS unavailable\r\n"); return; }
           socket.write(protocol === "imap" ? `${tag} OK begin TLS\r\n` : "220 begin TLS\r\n");
@@ -355,7 +357,7 @@ test("every approved email and draft composes to the bytes pinned at its operati
   expect(composed).toEqual(pinnedCompose);
 }, 15000);
 
-test("a connection that breaks once a change was sent is the session's failure (it may have reached the mailbox); one that fails before the login is its connection's (nothing reached it)", async () => {
+test("a connection that breaks once a change was sent is the session's failure (it may have reached the mailbox); a BAD answer or an unreadable reply is not; one that fails before the login is its connection's (nothing reached it)", async () => {
   const code = (call: Promise<unknown>) => call.then(() => "done", (error: MailTransportError) => error.code);
   for (const command of ["CREATE", "APPEND"]) {
     const server = await fixture("imap", "tls", { resetOn: command });
@@ -366,6 +368,19 @@ test("a connection that breaks once a change was sent is the session's failure (
       expect(server.commands.some((each) => each.line.includes(command))).toBe(true);
     } finally { await server.close(); }
   }
+  // The server answers BAD: its own refusal, never a connection that broke.
+  const bad = await fixture("imap", "tls", { badOn: "CREATE" });
+  try {
+    expect(await code(drive(config(bad.endpoint), "mailboxes.create", { mailbox: "Receipts" }))).toBe("imap-operation");
+  } finally { await bad.close(); }
+  // A reply Household cannot read once logged in (a bug of its own, say): the generic failure, never the session's.
+  const odd = await fixture("imap", "tls");
+  try {
+    const source = readFileSync(new URL("../../src/infra/mail/driver.py", import.meta.url), "utf8").replace('ok(conn.create(quote_folder(conn, params["mailbox"])))', 'raise ValueError("unreadable reply")');
+    const proc = Bun.spawn(["python3", "-c", source], { stdin: new Blob([JSON.stringify({ config: config(odd.endpoint), operation: "mailboxes.create", params: { mailbox: "Receipts" } })]), stdout: "pipe", stderr: "pipe", timeout: 4000 });
+    expect(await new Response(proc.stdout).json()).toEqual({ error: "mail" });
+    expect(await proc.exited).toBe(1);
+  } finally { await odd.close(); }
   // TLS spoken to a server that waits for STARTTLS in plain text: the handshake fails before anything is sent.
   const plain = await fixture("imap", "starttls");
   try {
