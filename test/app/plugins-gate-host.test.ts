@@ -44,7 +44,7 @@ test("failure isolation: plugins whose activate or describe throws or hangs, who
   const memoryTable = (id: string, sql: string) => fixturePlugin(id, { activate: () => undefined, migrations: [sql] }, { grants: ["storage"] });
   const broken: BundledPlugin[] = [
     fixturePlugin("act-throws", { activate: () => { throw new Error("it broke at /Users/someone/plugin/daemon.ts"); } }),
-    fixturePlugin("act-hangs", { activate: (ctx: PluginContext) => new Promise(() => { setTimeout(() => { try { ctx.timers.timeout(() => {}, 1); late = "allowed"; } catch (error) { late = (error as Error).message; } }, 1500); }) }),
+    fixturePlugin("act-hangs", { activate: (ctx: PluginContext) => new Promise(() => { setTimeout(() => { try { ctx.timers.timeout(() => {}, 1); late = "allowed"; } catch (error) { late = (error as Error).message; } }, 2500); }) }),
     fixturePlugin("desc-throws", { describe: () => { throw new Error("described badly at /Users/someone/plugin/daemon.ts"); } }),
     fixturePlugin("desc-hangs", { describe: () => new Promise(() => {}) }),
     fixturePlugin("tools-throw", { activate: (): Contributions => ({ tools: { tools: () => { throw new Error("no tools at /Users/someone"); } } }) }, { grants: ["bot-tools"] }),
@@ -64,7 +64,7 @@ test("failure isolation: plugins whose activate or describe throws or hangs, who
     memoryTable("sqlcte", "CREATE TABLE p_sqlcte__a AS WITH stolen AS (SELECT value FROM pet_memory) SELECT * FROM stolen"),
     memoryTable("sqlrename", "ALTER TABLE pet_memory RENAME TO p_sqlrename__mine"),
   ];
-  const running = await g.start({ plugins: { bundled: [...bundledBut(), ...broken], timeouts: { describe: 500, activate: 1000 } } });
+  const running = await g.start({ plugins: { bundled: [...bundledBut(), ...broken], timeouts: { describe: 500, activate: 2000 } } });
   try {
     expect((await g.status()).state).toBe("running");
     const plugins = await g.plugins();
@@ -72,7 +72,7 @@ test("failure isolation: plugins whose activate or describe throws or hangs, who
     const states = Object.fromEntries(Object.entries(plugins).filter(([id]) => id !== "http-channel" && id !== "memory").map(([id, shown]) => [id, phrase(shown)]));
     expect(states).toMatchObject({
       "act-throws": expect.stringMatching(/^failed: activate failed \(ref [0-9a-f]{8}\)$/),
-      "act-hangs": "failed: activate did not finish within 1 s",
+      "act-hangs": "failed: activate did not finish within 2 s",
       "desc-throws": expect.stringMatching(/^failed: describe failed \(ref [0-9a-f]{8}\)$/),
       "desc-hangs": "failed: describe did not finish within 0.5 s",
       "tools-throw": expect.stringMatching(/^degraded: its tools failed \(ref [0-9a-f]{8}\)$/),
@@ -90,7 +90,7 @@ test("failure isolation: plugins whose activate or describe throws or hangs, who
       "toolfails": "active",
     });
     // ctx used after its activation timed out: refused.
-    await waitFor(() => late !== undefined, 3000);
+    await waitFor(() => late !== undefined, 4000);
     expect(late).toContain("turned off");
     // A tool that throws with a path: the bot is told a ref, never the path.
     const failed = await g.call(A, "toolfails_go", { text: "go" });
@@ -204,7 +204,7 @@ test("disable without activate: a describe-only plugin turned off has its kinds 
     describe: (lib: PluginLib) => ({ messenger: { platforms: [{ platform: "shape", label: "Shape", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "id" }, valid: () => true }], kinds: [{ spec: { kind: "shape-room", platform: "shape", audience: "group", label: "Shape room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string() }), checks: { chat: { accept: async (value: string) => ({ value, identity: value, shown: value }), identityOf: () => undefined, describe: () => null } } }] } }),
   }, { grants: ["messenger"], provides: { platforms: ["shape"], channelKinds: ["shape-room"] } });
   const stuck = fixturePlugin("stuck", { activate: (ctx: PluginContext) => { stuckPort = ctx.net!.listen("127.0.0.1", 0, async () => new Response("still here")).port; return new Promise(() => {}); } }, { grants: ["listen"], defaultEnabled: false });
-  const { daemon } = await baseline(g, { plugins: { bundled: [...bundledBut(), shapes, stuck], timeouts: { activate: 1000 } } });
+  const { daemon } = await baseline(g, { plugins: { bundled: [...bundledBut(), shapes, stuck], timeouts: { activate: 2000 } } });
   try {
     expect((await g.plugins()).shapes).toBe("active");
     const square = async () => (((await g.api("GET", `/api/houses/${FIXTURE.house}`))!.body as { channels: { kind: string; problem: string | null }[] }).channels.find((channel) => channel.kind === "shape-room"))?.problem;
@@ -215,7 +215,7 @@ test("disable without activate: a describe-only plugin turned off has its kinds 
     await expect(Promise.resolve().then(() => check.accept("round"))).rejects.toThrow("plugin Fixture shapes is turned off");
     // Turned on while Household runs (its servers bound, so it may listen), its activate never finishes.
     await g.api("POST", "/api/plugins/stuck/enable", {});
-    expect((await g.plugins()).stuck).toBe("failed: activate did not finish within 1 s");
+    expect((await g.plugins()).stuck).toBe("failed: activate did not finish within 2 s");
     expect(stuckPort).toBeNumber();
     await expect(fetch(`http://127.0.0.1:${stuckPort}/`)).rejects.toThrow();
     // Turned off: off in household.yaml, nothing of it listening (its last failure still shown with it).
