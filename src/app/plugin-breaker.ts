@@ -33,8 +33,8 @@ interface Entry {
 }
 
 interface Exit { at: number; startedAt: number; attributed: string[]; local: string[] }
-/** A start in progress: its process, when it began, the local plugins on as it began. */
-interface Start { pid: number; at: number; local: string[] }
+/** A start in progress: its process, when it began, the local plugins on as it began; `signalled`: a signal stops it. */
+interface Start { pid: number; at: number; local: string[]; signalled?: true }
 interface Marker {
   version: 1;
   plugins: Record<string, Entry>;
@@ -78,7 +78,7 @@ export class StartMarker {
         plugins[id] = { phase: typeof entry.phase === "string" ? entry.phase : "load", boot: Number(entry.boot) || 0, ...(typeof entry.pid === "number" ? { pid: entry.pid } : {}), deaths: entry.deaths, ...(typeof entry.reason === "string" ? { reason: entry.reason } : {}) };
       }
       const exits = Array.isArray(marker.exits) ? marker.exits.filter((exit) => exit && typeof exit.at === "number" && typeof exit.startedAt === "number").map((exit) => ({ at: exit.at, startedAt: exit.startedAt, attributed: Array.isArray(exit.attributed) ? exit.attributed.filter((id) => typeof id === "string") : [], local: Array.isArray(exit.local) ? exit.local.filter((id) => typeof id === "string") : [] })) : [];
-      const start = marker.start && typeof marker.start.pid === "number" && typeof marker.start.at === "number" ? { pid: marker.start.pid, at: marker.start.at, local: Array.isArray(marker.start.local) ? marker.start.local.filter((id) => typeof id === "string") : [] } : undefined;
+      const start = marker.start && typeof marker.start.pid === "number" && typeof marker.start.at === "number" ? { pid: marker.start.pid, at: marker.start.at, local: Array.isArray(marker.start.local) ? marker.start.local.filter((id) => typeof id === "string") : [], ...(marker.start.signalled === true ? { signalled: true as const } : {}) } : undefined;
       const fallback = marker.fallback && typeof marker.fallback.at === "number" ? { at: marker.fallback.at, ...(marker.fallback.again === true ? { again: true as const } : {}) } : undefined;
       return { version: 1, plugins, exits: exits.slice(-10), ...(start ? { start } : {}), ...(fallback ? { fallback } : {}) };
     } catch {
@@ -139,10 +139,24 @@ export class StartMarker {
   beginStart(local: readonly string[]): void {
     this.change((marker) => {
       const left = marker.start;
-      if (left && !Object.values(marker.plugins).some((entry) => entry.pid === left.pid)) {
+      // One a signal was stopping (a SIGKILL after a slow SIGTERM, say): no death of anything, its plugins' phases neither.
+      if (left?.signalled) {
+        for (const entry of Object.values(marker.plugins)) if (entry.pid === left.pid) delete entry.pid;
+      } else if (left && !Object.values(marker.plugins).some((entry) => entry.pid === left.pid)) {
         marker.exits = [...marker.exits, { at: left.at, startedAt: left.at, attributed: [], local: left.local }].slice(-10);
       }
       marker.start = { pid: this.pid, at: this.now(), local: [...local] };
+    });
+  }
+
+  /**
+   * A signal stops this process (its owner, its service manager): its start, if one is under way, and whatever phase a
+   * plugin is in are no death, even if the process is then killed before it has stopped. Written at once, synchronously.
+   */
+  signalled(): void {
+    this.change((marker) => {
+      if (marker.start?.pid === this.pid) marker.start.signalled = true;
+      for (const entry of Object.values(marker.plugins)) if (entry.pid === this.pid) delete entry.pid;
     });
   }
 

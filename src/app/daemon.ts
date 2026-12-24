@@ -3154,6 +3154,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const onSignal = (name: string) => {
     if (stopping) return events.info(`${name}: already stopping`);
     stopping = true;
+    // Before anything else: a start or a plugin's phase this stop interrupts is no death, even if a SIGKILL follows.
+    if (name !== "unexpected errors") { try { marker.signalled(); } catch { /* the marker cannot be written */ } }
     events.info(`${name}: stopping`);
     runtime.cancel(); // an image build or a pull is not waited for
     pets.stopWaiting();

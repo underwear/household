@@ -236,3 +236,31 @@ test("Household going on stopping soon after starting with the local plugins kep
     await stop(fifth);
   }
 }, 60_000);
+
+test("a SIGKILL that follows a slow SIGTERM during a start, twice, counts for nothing: every plugin stays on", async () => {
+  // Its load waits (a top-level await): the start is in its phase when the signals come.
+  const { dirs, paths } = household("slow", "await new Promise((resolve) => setTimeout(resolve, process.env.SLOW_SPARED ? 0 : 60_000));\nexport const activate = () => undefined;\n");
+  for (let kill = 0; kill < 2; kill++) {
+    const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined }, stdout: "pipe", stderr: "pipe" });
+    const deadline = Date.now() + 15_000;
+    const loading = () => { try { return (marker(paths.stateDir).plugins.slow as { phase?: string; pid?: number } | undefined)?.pid === proc.pid; } catch { return false; } };
+    while (!loading()) {
+      if (Date.now() > deadline || proc.exitCode !== null) { proc.kill(); throw new Error("it never loaded the plugin"); }
+      await Bun.sleep(20);
+    }
+    proc.kill("SIGTERM");
+    await Bun.sleep(100); // its stop waits for the load
+    proc.kill("SIGKILL");
+    await proc.exited;
+    expect(proc.signalCode).toBe("SIGKILL");
+  }
+  const third = await start(dirs, { SLOW_SPARED: "1" });
+  try {
+    expect(third.running).toBe(true);
+    expect((await callControl<StatusReport>(third.socket!, "/status"))!.plugins).toBeUndefined();
+    const plugins = (await callControl<{ status: number; body: { plugins: { id: string; state: string }[] } }>(third.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins;
+    expect(Object.fromEntries(plugins.map(({ id, state }) => [id, state]))).toEqual({ "http-channel": "active", memory: "active", slow: "active" });
+  } finally {
+    await stop(third);
+  }
+}, 60_000);

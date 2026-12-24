@@ -97,3 +97,19 @@ test("a start that failed with a plugin's failure naming it is that plugin's dea
   next.beginStart(["notes"]);
   expect(next.settle()).toEqual([]);
 });
+
+test("a start a signal was stopping, then killed before it stopped, counts for nothing: neither the start nor a plugin's phase", () => {
+  const stateDir = tempDir();
+  for (const pid of [71, 72]) {
+    const marker = new StartMarker(markerPath(stateDir), pid);
+    marker.beginStart(["slow"]);
+    marker.settle();
+    marker.enter("slow", "load");
+    marker.signalled();
+    marker.enter("slow", "describe"); // the start went on a little after the signal, then was killed
+  }
+  const third = new StartMarker(markerPath(stateDir), 73);
+  third.beginStart(["slow"]);
+  expect(third.settle()).toEqual([]);
+  expect(third.stopped("slow")).toBeUndefined();
+});
