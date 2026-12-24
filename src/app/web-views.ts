@@ -1,4 +1,4 @@
-import type { HouseFeatures, PreviewSettings } from "../core/house-features";
+import type { FeatureSwitches, PreviewSettings, RegisteredFeature } from "../core/house-features";
 // The JSON the web UI gets from the daemon's API: types only, so web/ can import them without bundling any code.
 import type { AgentModel } from "../core/agent";
 import type { ChannelKindSpec, PlatformSpec } from "../core/channels";
@@ -263,9 +263,13 @@ export interface ChannelView {
   issues?: { field: string | null; message: string }[];
 }
 
+/** A workspace switch as `GET /api/features` lists it: one of Household's own, or a plugin's. */
+export type FeatureView = RegisteredFeature;
+
 export interface HouseView {
   resources?: import("../core/resources").WorkspaceBudget;
-  features?: HouseFeatures;
+  /** Its switches: Household's own features, then those of the plugins on (`FeatureRegistry.switches`). */
+  features?: FeatureSwitches;
   preview?: PreviewSettings;
   sideworkerProfiles?: SideworkerProfile[];
   name: string;

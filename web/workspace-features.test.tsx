@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { WorkspaceFeatureSettings } from "./components/workspace-features";
+import { FeatureRegistry } from "../src/core/house-features";
+
+/** The features list as `GET /api/features` gives it with no plugin on. */
+const FEATURES = new FeatureRegistry().list();
 import { WorkspacePreviews, BotPreviews } from "./components/bot-previews";
 import { PreviewReachSettings } from "./components/workspace-features";
 import { Shell } from "./components/shell";
@@ -9,7 +13,7 @@ import { WorkspacePage } from "./components/workspace";
 import type { WorkspaceView, PreviewView } from "./api";
 
 const house: WorkspaceView = { name: "work", allow: [], owners: [], channels: [], pets: [] };
-const settings = (view: WorkspaceView) => renderToStaticMarkup(<WorkspaceFeatureSettings house={view} refresh={async () => {}} notify={() => {}} />);
+const settings = (view: WorkspaceView) => renderToStaticMarkup(<WorkspaceFeatureSettings known={FEATURES} house={view} refresh={async () => {}} notify={() => {}} />);
 
 test("workspace features: a switch each, with a line on what it does; one that is on leads to its own page", () => {
   const off = settings({ ...house, features: { scouts: false, preview: false, sideworkers: false, inboxes: false, httpChannels: false } });
@@ -26,6 +30,16 @@ test("workspace features: a switch each, with a line on what it does; one that i
   expect(on).toContain('href="/workspaces/work/sideworkers" class="text-link">Sideworker settings</a>');
   expect(on).toContain('href="/workspaces/work/inboxes" class="text-link">Inboxes</a>');
   expect(on).toContain('href="/workspaces/work/previews" class="text-link">Preview settings</a>');
+});
+
+test("workspace features: the list is the registry's; a plugin's switch shows with its own words, and no page of its own", () => {
+  const known = [...FEATURES, { name: "notes", label: "Notes", description: "Bots keep notes across sessions.", default: true, plugin: "notes" }];
+  const html = renderToStaticMarkup(<WorkspaceFeatureSettings known={known} house={{ ...house, features: { scouts: false, preview: false, sideworkers: true, inboxes: false, httpChannels: false, notes: true } }} refresh={async () => {}} notify={() => {}} />);
+  expect(html.match(/role="switch"/g)).toHaveLength(6);
+  expect(html).toContain(">Notes<");
+  expect(html).toContain("Bots keep notes across sessions.");
+  expect(html.indexOf(">Sideworkers<")).toBeLessThan(html.indexOf(">Notes<"));
+  expect(renderToStaticMarkup(<WorkspaceFeatureSettings known={FEATURES} house={house} refresh={async () => {}} notify={() => {}} />).match(/role="switch"/g)).toHaveLength(5);
 });
 
 test("workspace features warn before saving: a change restarts the running bots, each between its turns", () => {

@@ -2,7 +2,7 @@ import { roleOf } from "../core/agent-profile";
 import { houseInboxSchema, type HouseInbox } from "../core/house-inboxes";
 import { scoutBase, scoutBaseChanges, staleDraftMessage, type CapabilityDefinition, type ScoutAgent, type ScoutBase, type ScoutDefinition, type ScoutLimits } from "../core/scouts";
 import { CAPABILITY_TEMPLATES, GENERAL_SCOUT } from "../builtin-capabilities";
-import { houseFeatureSettingsSchema, type HouseFeatures, type PreviewSettings } from "../core/house-features";
+import { featureSettingsSchema, houseFeatureSettingsSchema, type FeatureSettings, type HouseFeatures, type PreviewSettings } from "../core/house-features";
 import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, gib, liveBudgetExcess, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
 import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
@@ -405,12 +405,13 @@ export class ConfigStore {
   }
 
   /**
-   * Sets the features this build has (`HOUSE_FEATURES`; any other name is refused) and the preview settings. Each switch
-   * given is set in place: the others, a feature this build does not have among them, stay as written, comments too.
-   * What another workspace shares by YAML alias is copied to it first (`unshared`): a save changes this workspace only.
+   * Sets the features this build has (`HOUSE_FEATURES`, or `names`: a features registry's, the plugins' on among them;
+   * any other name is refused) and the preview settings. Each switch given is set in place: the others, a feature this
+   * build does not have among them, stay as written, comments too. What another workspace shares by YAML alias is
+   * copied to it first (`unshared`): a save changes this workspace only.
    */
-  async setHouseFeatures(name: string, settings: { features: Partial<HouseFeatures>; preview: PreviewSettings }): Promise<Household> {
-    const value = houseFeatureSettingsSchema.parse(settings);
+  async setHouseFeatures(name: string, settings: { features: Partial<HouseFeatures> | FeatureSettings["features"]; preview: PreviewSettings }, names?: readonly string[]): Promise<Household> {
+    const value: FeatureSettings = (names ? featureSettingsSchema(names) : houseFeatureSettingsSchema).parse(settings);
     return this.edit((doc, household) => {
       const house = knownHouse(household, name);
       // Its own first: a switch or map shared by YAML alias with another workspace changes there not at all.

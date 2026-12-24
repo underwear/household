@@ -5,6 +5,7 @@ import { HouseholdError } from "../core/errors";
 import { QUEUED_UNAVAILABLE, type Channel } from "../core/channel";
 import type { MessengerContribution, MessengerDescription, Opened } from "../core/messenger";
 import type { House } from "../core/household";
+import type { RegisteredFeature } from "../core/house-features";
 import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { ManifestError, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -695,6 +696,17 @@ export class PluginHost {
         return z.NEVER;
       }
       return result.data;
+    });
+  }
+
+  /**
+   * The workspace switches of the plugins on (`provides.switch`, each named by its plugin's id), by id: what the features
+   * registry adds to Household's own. A plugin off or failed has none: its tools, context and prompt go with it anyway.
+   */
+  switches(): RegisteredFeature[] {
+    return this.sorted().flatMap((entry) => {
+      const own = entry.describeGen?.alive ? entry.manifest?.provides.switch : undefined;
+      return own ? [{ name: entry.id, label: own.label, description: own.description, default: own.default, plugin: entry.id }] : [];
     });
   }
 

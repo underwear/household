@@ -7,7 +7,7 @@ import type { HouseInboxes } from "./house-inboxes";
 import { pausedWords } from "../core/resource-state";
 import { defaultInboxTitle, houseInboxSchema, inboxSubscriberSchema, keepInboxCredentials, namesAddress, pollSourceSchema, type HouseInbox, type PollSource } from "../core/house-inboxes";
 import type { Previews } from "./previews";
-import { houseFeatures, previewSettings, houseFeatureSettingsSchema } from "../core/house-features";
+import { FeatureRegistry, houseFeatures, previewSettings } from "../core/house-features";
 import { sideworkerProfileProblems } from "./agents";
 import { sideworkerProfilesSchema } from "../infra/config-schema";
 import type { Sideworkers } from "./sideworkers";
@@ -51,7 +51,7 @@ import { botUsedBy, channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds,
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
-import type { AgentView, BotListenView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
+import type { AgentView, BotListenView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
 import type { CodeSignin } from "../core/credential-source";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
@@ -76,6 +76,8 @@ const RESERVED_SKILL = "Names starting with household- are Household's own skill
 const newSkill = (path: string) => /^([^/]+)\/SKILL\.md$/.exec(path)?.[1];
 
 export interface WebRoutesDeps {
+  /** The workspace switches there are now (`GET /api/features`): Household's own and the plugins' on. Core's alone when absent. */
+  features?: FeatureRegistry;
   resourceAllocations?(house: string): ResourceAllocation[];
   /** The parked data a restore set aside (app/parked.ts): listed, restored where it is used, or removed. */
   parked?: {
@@ -339,6 +341,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /** The parked data's service; refused where there is none. */
   const parked = () => { if (!deps.parked) throw new HouseholdError("parked data is not kept here"); return deps.parked; };
   const { auth, config, events } = deps;
+  const featureRegistry = deps.features ?? new FeatureRegistry();
   const host = deps.host ?? hostCapacity();
   const bootNow = async (house: string, pet: string) => await deps.currentBoot?.(house, pet).catch(() => null) ?? null;
   const loadEffective = async () => {
@@ -388,7 +391,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const implied = agentHosts(deps.agents, house, keys).filter((host) => !own.some((entry) => sameEndpoint(entry, host)));
     return {
       name: house.name,
-      features: houseFeatures(house),
+      features: featureRegistry.switches(house),
       preview: previewSettings(house),
       resources: workspaceBudget(house, deps.resourceAllocations?.(house.name)),
       sideworkerProfiles: house.sideworkerProfiles ?? [],
@@ -779,9 +782,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return json(await deps.messengers.memberDm(own.token!, member));
     }],
     ["POST", /^\/api\/onboarding\/setup$/, async ({ request }) => json(...await setUp(await bodyOf(request, setupBody)))],
+    // The workspace switches there are now, in the owner's words: the features page and `house features` list these.
+    ["GET", /^\/api\/features$/, async () => json(featureRegistry.list() satisfies FeatureView[])],
     ["PUT", at("/features"), async ({ request, params: [house] }) => {
-      const settings = await bodyOf(request, houseFeatureSettingsSchema);
-      return written(await config.setHouseFeatures(house!, settings), house!, "features changed");
+      const settings = await bodyOf(request, featureRegistry.settingsSchema());
+      return written(await config.setHouseFeatures(house!, settings, featureRegistry.names()), house!, "features changed");
     }],
     ["GET", at("/sideworkers"), async ({ params: [house] }) => {
       if (!findHouse(await config.load(), house!)) throw new NotFoundError("workspace not found");

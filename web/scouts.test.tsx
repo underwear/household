@@ -5,6 +5,10 @@ import { CapabilitiesPage, CapabilityPage, DraftDialog, ScoutsTabs, draftWarning
 import { SecretDialog } from "./components/secrets";
 import { Shell } from "./components/shell";
 import { WorkspaceFeatureSettings } from "./components/workspace-features";
+import { FeatureRegistry } from "../src/core/house-features";
+
+/** The features list as `GET /api/features` gives it with no plugin on. */
+const FEATURES = new FeatureRegistry().list();
 import { SkillsPage } from "./components/skills";
 import { capabilityPath, routeOf, scoutPath } from "./router";
 import type { WorkspaceView, SecretView } from "./api";
@@ -50,8 +54,8 @@ test("scouts off: no nav entry; pages say so; the feature switch links to its se
   for (const path of ["/workspaces/work/capabilities", "/workspaces/work/capabilities/heroku-prod", "/workspaces/work/scouts/prod-ops/access"]) expect(shell(house, path)).toMatch(active);
   expect(renderToStaticMarkup(<ScoutsPage {...props} house={off} />)).toContain("Turn on in Settings");
   expect(renderToStaticMarkup(<ScoutDetailPage {...props} house={off} name={scout.name} initial={initial} />)).not.toContain("Edit scout");
-  expect(renderToStaticMarkup(<WorkspaceFeatureSettings house={house} refresh={noop} notify={() => {}} />)).toContain("Scout settings");
-  expect(renderToStaticMarkup(<WorkspaceFeatureSettings house={off} refresh={noop} notify={() => {}} />)).not.toContain("Scout settings");
+  expect(renderToStaticMarkup(<WorkspaceFeatureSettings known={FEATURES} house={house} refresh={noop} notify={() => {}} />)).toContain("Scout settings");
+  expect(renderToStaticMarkup(<WorkspaceFeatureSettings known={FEATURES} house={off} refresh={noop} notify={() => {}} />)).not.toContain("Scout settings");
 });
 
 test("Scouts: two tabs, scout cards, a quiet line when none runs, recent runs; scouts without a harness are called out", () => {

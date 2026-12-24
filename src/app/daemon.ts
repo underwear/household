@@ -26,7 +26,7 @@ import { CapabilityTests } from "./capability-test";
 import { scoutsBlock } from "../core/scouts";
 import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
-import { featureEnabled } from "../core/house-features";
+import { FeatureRegistry } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
 import { previewTools } from "./previews";
 import type { FolderIdentities } from "../infra/microsandbox-paths";
@@ -1172,6 +1172,8 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     ...(deps.plugins?.timeouts ? { timeouts: deps.plugins.timeouts } : {}),
   });
+  // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
+  const features = new FeatureRegistry(() => plugins.switches());
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
   // their kinds' channels (`openChannels`, through this registry).
   channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind) });
@@ -2100,7 +2102,7 @@ export async function startDaemon(deps: DaemonDeps) {
         lastRead = written;
         seeConfig(written);
       }
-      const unused = [...configWarnings(channelRegistry.platforms(), agents, { ...written, pluginSections: written.pluginSections?.filter((id) => !plugins.knows(id)) }), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
+      const unused = [...configWarnings(channelRegistry.platforms(), agents, { ...written, pluginSections: written.pluginSections?.filter((id) => !plugins.knows(id)) }, (name) => features.has(name)), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
       for (const warning of unused) if (!keptUnused.has(warning)) events.warn(warning);
       keptUnused = new Set(unused);
       // Until it completes, this config is one a reload failed on: one that throws leaves it so.
@@ -2511,6 +2513,7 @@ export async function startDaemon(deps: DaemonDeps) {
         pausedBy: (house, household) => workspaceVerdict(house, household),
         approvalRoutes: (request, surface) => approvalRouter(request, surface),
         pluginRoutes: (request, surface) => pluginRouter(request, surface),
+        features,
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,
           house: (name) => appliedHousehold?.houses.find((house) => house.name === name),
@@ -2790,7 +2793,7 @@ export async function startDaemon(deps: DaemonDeps) {
         delivery,
         profileOfCaller: caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined),
         providers: toolProviders,
-        featureEnabled: (caller, feature) => featureEnabled(appliedHousehold?.houses, caller, feature),
+        featureEnabled: (caller, feature) => features.enabled(appliedHousehold?.houses, caller, feature),
         guard: { redact: (c, payload) => scouts.redactPayload(c, payload), replied: (c, text) => scouts.recordReply(c, text) },
         failed: toolFailureLog(failures),
         // Its incarnation as its request comes in: what it then writes into its home is bound to it (`homeAccess.bound`).

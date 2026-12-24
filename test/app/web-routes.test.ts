@@ -27,6 +27,7 @@ import { web, webChat } from "../../src/channel-adapters/web";
 import { WebAuth } from "../../src/app/web-auth";
 import { fieldErrors, webRoutes, withoutPaths, type WebRoutesDeps } from "../../src/app/web-routes";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
+import { FeatureRegistry } from "../../src/core/house-features";
 import type { HouseView, KeysView, KeyView, WriteView } from "../../src/app/web-views";
 import { ConfigStore } from "../../src/infra/config-store";
 import { HouseholdError } from "../../src/core/errors";
@@ -1283,6 +1284,31 @@ test("house feature settings require owner session, validate addresses, persist 
   expect((await env.call("PUT", path, { ...settings, features: { preview: "true" } })).status).toBe(400);
   expect((await env.call("PUT", path, { ...settings, preview: { ...settings.preview, publicHost: "localhost:8780" } })).status).toBe(400);
   expect((await env.call("PUT", "/api/houses/missing/features", settings)).status).toBe(404);
+});
+
+test("the features list comes from the registry: Household's own in the owner's order, then the plugins' on, each one a save may set", async () => {
+  const contributed = [{ name: "notes", label: "Notes", description: "Bots keep notes.", default: true, plugin: "notes" }];
+  let on = true;
+  const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ features: new FeatureRegistry(() => (on ? contributed : [])) }));
+  expect((await env.call("GET", "/api/features")).status).toBe(401);
+  await env.signIn();
+  const listed = await (await env.call("GET", "/api/features")).json() as { name: string; plugin?: string }[];
+  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "preview", "httpChannels", "notes"]);
+  expect(listed.at(-1)).toEqual(contributed[0]!);
+  const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
+  expect((await house()).features).toMatchObject({ notes: true, sideworkers: true });
+  const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
+  expect((await env.call("PUT", "/api/houses/work/features", { features: { notes: false }, preview })).status).toBe(200);
+  expect((await env.store.load()).houses[0]!.features).toMatchObject({ notes: false });
+  expect((await house()).features).toMatchObject({ notes: false });
+  // Its plugin off: no switch of that name, refused as any name this build does not have; what is written stays.
+  on = false;
+  expect((await (await env.call("GET", "/api/features")).json() as { name: string }[]).map((feature) => feature.name)).not.toContain("notes");
+  const refused = await env.call("PUT", "/api/houses/work/features", { features: { notes: true }, preview });
+  expect(refused.status).toBe(400);
+  expect((await refused.json()).error).toContain('Unrecognized key: "notes"');
+  expect((await house()).features).not.toHaveProperty("notes");
+  expect((await env.store.load()).houses[0]!.features).toMatchObject({ notes: false });
 });
 
 test("Slack onboarding requires a session and rejects invalid credentials without changing config", async () => {

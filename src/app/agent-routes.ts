@@ -13,27 +13,26 @@ import { HouseholdError } from "../core/errors";
 import { mayUseTool, type AgentProfile } from "../core/agent-profile";
 import type { FailureLog } from "./bot-errors";
 import type { Fence } from "./revocations";
-import type { HouseFeature } from "../core/house-features";
 
 /**
  * One source of the tools Household's MCP server serves bots: the chat's, memory, crons, scouts, the connectors, and
  * so on. `tools()` is asked once, as the agent API is built; its tools are listed in the order given, provider after
  * provider. One whose `tools()` throws offers none, the others carry on (`AgentRoutesOptions.health`); it is asked again
- * at the next `retry()`. With a `feature`, its tools are a workspace feature's (`HouseFeatures`): offered to a caller only while
- * that feature is on for it (`AgentRoutesOptions.featureEnabled`), after its profile allows the tool and before the
- * tool's own condition.
+ * at the next `retry()`. With a `feature`, its tools are a workspace switch's (`FeatureRegistry`: one of Household's own,
+ * or a plugin's): offered to a caller only while that switch is on for it (`AgentRoutesOptions.featureEnabled`), after its
+ * profile allows the tool and before the tool's own condition.
  *
  * App, not core: a provider hands out `McpTool`s (`infra/mcp-server`), with their calls into app services; core
- * imports no IO module. The pure question of whether a workspace feature is on for a caller is core's
- * (`featureEnabled` in `core/house-features.ts`).
+ * imports no IO module. The pure question of whether a workspace switch is on for a caller is core's
+ * (`FeatureRegistry.enabled` in `core/house-features.ts`: a bot's only for Household's own, any agent's for a plugin's).
  */
 export interface ToolProvider {
   /** Names it, one per provider, e.g. "memory", "scouts": for logs and, when it fails, status. */
   id: string;
   /** What it is, in the owner's words, as status says it when it is not working; its `id` unless given. */
   label?: string;
-  /** The workspace feature that switches its tools on, if any. */
-  feature?: HouseFeature;
+  /** The workspace switch that turns its tools on, if any: a feature of Household's own, or a plugin's (its id). */
+  feature?: string;
   /** The secret values it keeps, if any (a connector's tokens): what a log line on its failure is redacted of. */
   secrets?: () => readonly string[];
   tools(): McpTool<PetIdentity>[];
@@ -47,8 +46,8 @@ export interface AgentRoutesOptions {
   profileOfCaller: (caller: RelayedPet) => AgentProfile | undefined;
   /** Every tool served, provider by provider, in the order `tools/list` lists them. */
   providers: readonly ToolProvider[];
-  /** Whether a workspace feature is on for the caller; without it, no provider with a `feature` offers anything. */
-  featureEnabled?: (caller: PetIdentity, feature: HouseFeature) => boolean;
+  /** Whether a workspace switch is on for the caller; without it, no provider with a `feature` offers anything. */
+  featureEnabled?: (caller: PetIdentity, feature: string) => boolean;
   /** A scout's text checked before it leaves (`reply`, `edit_reply`, `network_request`, `send_file`), and its replies seen. */
   guard?: { redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller: PetIdentity, text: string): void };
   /** Where an unexpected tool failure goes (`toolFailureLog`). */
