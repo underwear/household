@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CORE_TAGS } from "../../src/core/tags";
-import { ManifestError, RESERVED_PLUGIN_IDS, parseManifestText, pluginSection, pluginSettings, satisfies, validateManifest, withinOneMinor } from "../../src/core/plugin-manifest";
+import { ManifestError, ownTablePrefix, PLUGIN_ID, RESERVED_PLUGIN_IDS, parseManifestText, pluginSection, pluginSettings, satisfies, validateManifest, withinOneMinor } from "../../src/core/plugin-manifest";
 
 const context = { version: "0.21.3", reservedIds: new Set(["memory", "scouts"]), bundled: false };
 
@@ -44,6 +44,7 @@ describe("a plugin's manifest", () => {
     ["an id with capitals", manifest({ id: "Notes" }), "household.id must be"],
     ["an id too short", manifest({ id: "ab" }), "household.id must be"],
     ["an id ending in a dash", manifest({ id: "notes-" }), "household.id must be"],
+    ["an id with two dashes in a row (its table prefix would start another's)", manifest({ id: "notes--x" }), "household.id must be"],
     ["a core id", manifest({ id: "plugin-host" }), "the id plugin-host is reserved"],
     ["a run-time reserved id (a feature, a core tool's prefix)", manifest({ id: "scouts" }), "the id scouts is reserved"],
     ["an entry outside the folder", manifest({ entry: { daemon: "./../x.ts" } }), "inside the plugin's folder"],
@@ -64,7 +65,8 @@ describe("a plugin's manifest", () => {
   });
 
   test("its own tables, legacy names granted to its id, and an exact-minor messenger pass", () => {
-    expect(validateManifest(manifest({ grants: ["storage"], data: { tables: ["p_notes_items"], backup: { kind: "database" } } }), context).data?.tables).toEqual(["p_notes_items"]);
+    expect(validateManifest(manifest({ grants: ["storage"], data: { tables: ["p_notes__items"], backup: { kind: "database" } } }), context).data?.tables).toEqual(["p_notes__items"]);
+    expect(refusal(manifest({ grants: ["storage"], data: { tables: ["p_notes_items"] } }))).toContain("its tables are named p_notes__…");
     expect(validateManifest(manifest({ grants: ["storage"], data: { tables: ["pet_memory"] } }), { ...context, legacyTables: ["pet_memory"] }).data?.tables).toEqual(["pet_memory"]);
     expect(validateManifest(manifest({ grants: ["messenger", "listen"], provides: { channelKinds: ["x-chat"], platforms: ["x"] } }), context).unstable).toBe(true);
   });
@@ -121,4 +123,13 @@ test("no plugin id is the name of one of Household's own tags: its context tag w
     expect([tag, RESERVED_PLUGIN_IDS.includes(id)]).toEqual([tag, true]);
     if (id.length >= 3) expect(refusal(manifest({ id }), { ...context, reservedIds: new Set() })).toBe(`the id ${id} is reserved for Household`);
   }
+});
+
+test("no plugin's table prefix starts another's: what one id makes is never another's when that one is added later", () => {
+  const ids = ["abc", "abc-d", "abc-de", "abc-d-e", "ab-cd", "abcd", "a1b", "a1b-2"];
+  expect(ids.every((id) => PLUGIN_ID.test(id))).toBe(true);
+  for (const one of ids) for (const other of ids) {
+    if (one !== other) expect([one, other, `${ownTablePrefix(other)}notes`.startsWith(ownTablePrefix(one))]).toEqual([one, other, false]);
+  }
+  expect(PLUGIN_ID.test("abc--d")).toBe(false);
 });

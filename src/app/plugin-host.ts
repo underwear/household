@@ -807,7 +807,7 @@ export class PluginHost {
   // ---- its data ----------------------------------------------------------------------------------------------------
 
   /**
-   * Whose schema objects `entry`'s SQL may name: its prefix's (`p_<id>_`, not a longer one another installed plugin has),
+   * Whose schema objects `entry`'s SQL may name: its prefix's (`p_<id>__`, which starts no other id's),
    * and the legacy tables its manifest lists that its id's grant gives it, with the grant's other objects and those
    * tables' FTS shadow tables.
    */
@@ -816,8 +816,7 @@ export class PluginHost {
     const grant = this.deps.legacy?.[entry.id];
     const tables = (entry.manifest?.data?.tables ?? []).filter((table) => !table.startsWith(prefix) && grant?.tables?.includes(table));
     const legacy = tables.length ? [...tables, ...(grant?.objects ?? [])] : [];
-    const others = this.installed().filter((manifest) => manifest.id !== entry.id).map((manifest) => ownTablePrefix(manifest.id));
-    return { label: entry.label, prefix, own: ownership(prefix, legacy, others) };
+    return { label: entry.label, prefix, own: ownership(prefix, legacy) };
   }
 
   /**

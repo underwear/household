@@ -58,12 +58,12 @@ describe("a plugin's data at the start", () => {
       manifest: manifest("notes"),
       load: async () => ({
         migrations: [
-          "CREATE TABLE p_notes_items (id INTEGER PRIMARY KEY, text TEXT)",
-          (sql: PluginSql) => { events.push("step 2"); sql.run("INSERT INTO p_notes_items (text) VALUES (?)", ["welcome"]); return undefined; },
+          "CREATE TABLE p_notes__items (id INTEGER PRIMARY KEY, text TEXT)",
+          (sql: PluginSql) => { events.push("step 2"); sql.run("INSERT INTO p_notes__items (text) VALUES (?)", ["welcome"]); return undefined; },
         ],
         activate: (ctx: PluginContext) => {
           seen.sql = ctx.storage;
-          seen.count = ctx.storage!.query<{ n: number }>("SELECT count(*) AS n FROM p_notes_items").get();
+          seen.count = ctx.storage!.query<{ n: number }>("SELECT count(*) AS n FROM p_notes__items").get();
           try { ctx.storage!.query("SELECT * FROM messages"); } catch (error) { seen.refused = (error as Error).message; }
           return undefined;
         },
@@ -74,16 +74,16 @@ describe("a plugin's data at the start", () => {
     expect(events).toEqual(["copy notes", "step 2"]);
     expect(storage.version("notes")).toBe(2);
     expect(seen.count).toEqual({ n: 1 });
-    expect(seen.refused).toBe(`plugin Notes's SQL: the table "messages" is not its own: its tables are named p_notes_…`);
+    expect(seen.refused).toBe(`plugin Notes's SQL: the table "messages" is not its own: its tables are named p_notes__…`);
     expect(lines).toContain("info plugin Notes: the database is copied aside to /backups/pre-migrate-notes before its data is upgraded (0 → 2)");
   });
 
   test("up to date, nothing is copied aside; a plugin with no migrations records no version", async () => {
     const { host, storage, events } = setup([
-      { manifest: manifest("notes"), load: async () => ({ migrations: ["CREATE TABLE p_notes_items (id INTEGER)"], activate: () => undefined }) },
+      { manifest: manifest("notes"), load: async () => ({ migrations: ["CREATE TABLE p_notes__items (id INTEGER)"], activate: () => undefined }) },
       { manifest: manifest("plain", { grants: [] }), load: async () => ({ activate: () => undefined }) },
     ]);
-    storage.migrate("notes", ["CREATE TABLE p_notes_items (id INTEGER)"]); // an earlier start migrated it
+    storage.migrate("notes", ["CREATE TABLE p_notes__items (id INTEGER)"]); // an earlier start migrated it
     await start(host, on("notes", "plain"));
     expect(events).toEqual([]);
     expect(view(host, "notes").state).toBe("active");
@@ -93,9 +93,9 @@ describe("a plugin's data at the start", () => {
 
   test("an owner newer than its code knows fails the plugin with the owner's words; nothing runs, nothing is copied", async () => {
     let activated = false;
-    const plugin = { manifest: manifest("notes"), load: async () => ({ migrations: ["CREATE TABLE p_notes_items (id INTEGER)"], activate: () => { activated = true; return undefined; } }) };
+    const plugin = { manifest: manifest("notes"), load: async () => ({ migrations: ["CREATE TABLE p_notes__items (id INTEGER)"], activate: () => { activated = true; return undefined; } }) };
     const { host, storage, events } = setup([plugin]);
-    storage.migrate("notes", ["CREATE TABLE p_notes_items (id INTEGER)", "ALTER TABLE p_notes_items ADD COLUMN text TEXT", "SELECT 1"]);
+    storage.migrate("notes", ["CREATE TABLE p_notes__items (id INTEGER)", "ALTER TABLE p_notes__items ADD COLUMN text TEXT", "SELECT 1"]);
     await start(host, on("notes"));
     expect(view(host, "notes")).toMatchObject({ state: "failed", reason: newerDataWords({ version: 3, known: 1 }) });
     expect(view(host, "notes").reason).toBe("its data is version 3, newer than this version of it knows (1): its data is left as it is; update the plugin (or Household), or restore a backup from before");
@@ -106,13 +106,13 @@ describe("a plugin's data at the start", () => {
 
   test("a step the guard refuses fails the plugin before it activates, its data as it was", async () => {
     let activated = false;
-    const { host, storage } = setup([{ manifest: manifest("notes"), load: async () => ({ migrations: ["CREATE TABLE p_notes_items (id INTEGER)", "DELETE FROM messages"], activate: () => { activated = true; return undefined; } }) }]);
+    const { host, storage } = setup([{ manifest: manifest("notes"), load: async () => ({ migrations: ["CREATE TABLE p_notes__items (id INTEGER)", "DELETE FROM messages"], activate: () => { activated = true; return undefined; } }) }]);
     await start(host, on("notes"));
     expect(view(host, "notes").state).toBe("failed");
     expect(view(host, "notes").reason).toContain(`the table "messages" is not its own`);
     expect(activated).toBe(false);
     expect(storage.version("notes")).toBe(0);
-    expect(storage.schema().has("p_notes_items")).toBe(false);
+    expect(storage.schema().has("p_notes__items")).toBe(false);
   });
 
   test("a function step that throws is the plugin's failure, with a ref, its words only in the log", async () => {
@@ -123,7 +123,7 @@ describe("a plugin's data at the start", () => {
   });
 
   test("when the database cannot be copied aside, nothing is migrated and the plugin fails", async () => {
-    const { host, storage } = setup([{ manifest: manifest("notes"), load: async () => ({ migrations: ["CREATE TABLE p_notes_items (id INTEGER)"], activate: () => undefined }) }], { copyFails: true });
+    const { host, storage } = setup([{ manifest: manifest("notes"), load: async () => ({ migrations: ["CREATE TABLE p_notes__items (id INTEGER)"], activate: () => undefined }) }], { copyFails: true });
     await start(host, on("notes"));
     expect(view(host, "notes")).toMatchObject({ state: "failed" });
     expect(view(host, "notes").reason).toMatch(/^its data is not upgraded: copying the database aside first failed \(ref [^)]+\); its data is left as it is$/);
@@ -133,7 +133,7 @@ describe("a plugin's data at the start", () => {
   test("migrations without the grant storage fail the plugin; without the grant it has no ctx.storage", async () => {
     let storageGiven: unknown = "unset";
     const { host } = setup([
-      { manifest: manifest("notes", { grants: [] }), load: async () => ({ migrations: ["CREATE TABLE p_notes_items (id INTEGER)"], activate: () => undefined }) },
+      { manifest: manifest("notes", { grants: [] }), load: async () => ({ migrations: ["CREATE TABLE p_notes__items (id INTEGER)"], activate: () => undefined }) },
       { manifest: manifest("plain", { grants: [] }), load: async () => ({ activate: (ctx: PluginContext) => { storageGiven = ctx.storage; return undefined; } }) },
     ]);
     await start(host, on("notes", "plain"));
@@ -148,8 +148,8 @@ describe("turned on while Household runs, and off", () => {
     const { host, storage, events } = setup([{
       manifest: manifest("notes"),
       load: async () => ({
-        migrations: ["CREATE TABLE p_notes_items (id INTEGER PRIMARY KEY, text TEXT)"],
-        activate: (ctx: PluginContext) => { seen.sql = ctx.storage; seen.statement = ctx.storage!.query("SELECT * FROM p_notes_items"); return undefined; },
+        migrations: ["CREATE TABLE p_notes__items (id INTEGER PRIMARY KEY, text TEXT)"],
+        activate: (ctx: PluginContext) => { seen.sql = ctx.storage; seen.statement = ctx.storage!.query("SELECT * FROM p_notes__items"); return undefined; },
       }),
     }]);
     await start(host, {});
@@ -158,11 +158,11 @@ describe("turned on while Household runs, and off", () => {
     expect(await host.reconcile(on("notes"))).toEqual(["plugin Notes turned on"]);
     expect(events).toEqual(["copy notes"]);
     expect(storage.version("notes")).toBe(1);
-    seen.sql!.run("INSERT INTO p_notes_items (text) VALUES ('x')");
+    seen.sql!.run("INSERT INTO p_notes__items (text) VALUES ('x')");
     expect(seen.statement!.all()).toEqual([{ id: 1, text: "x" }]);
     await host.reconcile({ notes: { enabled: false } });
-    expect(() => seen.sql!.run("INSERT INTO p_notes_items (text) VALUES ('y')")).toThrow("plugin Notes is turned off");
-    expect(() => seen.sql!.query("SELECT * FROM p_notes_items")).toThrow("plugin Notes is turned off");
+    expect(() => seen.sql!.run("INSERT INTO p_notes__items (text) VALUES ('y')")).toThrow("plugin Notes is turned off");
+    expect(() => seen.sql!.query("SELECT * FROM p_notes__items")).toThrow("plugin Notes is turned off");
     expect(() => seen.sql!.transaction(() => 1)).toThrow("plugin Notes is turned off");
     expect(() => seen.statement!.all()).toThrow("plugin Notes is turned off");
     // Its data stays as it was, for when it is on again.

@@ -5,7 +5,7 @@ import { MigrationRegistry, sqlTokens, type OwnerMigration, type OwnerProblem, t
 
 /*
  * A plugin's storage (p3-design.md §4, grant `storage`): Household's own database, through a guard that lets the plugin
- * name only its own schema objects (`p_<id>_*`, and the legacy names its id keeps), at run time and in its migration
+ * name only its own schema objects (`p_<id>__*`, and the legacy names its id keeps), at run time and in its migration
  * steps alike. The guard reads each statement's text as SQLite's tokens (`sqlTokens`) and refuses:
  * - any statement but SELECT, VALUES, WITH, INSERT, REPLACE, UPDATE, DELETE, CREATE, DROP and ALTER (so ATTACH, DETACH,
  *   PRAGMA, VACUUM, ANALYZE, REINDEX, EXPLAIN and transaction control), and ROLLBACK anywhere (`OR ROLLBACK`);
@@ -36,7 +36,7 @@ import { MigrationRegistry, sqlTokens, type OwnerMigration, type OwnerProblem, t
 export interface SqlScope {
   /** The plugin's label, for the owner's words. */
   label: string;
-  /** Its own objects' prefix (`p_<id>_`). */
+  /** Its own objects' prefix (`p_<id>__`). */
   prefix: string;
   /** Whether a schema object (its name in lower case) is the plugin's own. */
   own(name: string): boolean;
@@ -67,16 +67,14 @@ const BLOB_FUNCTIONS = new Set(["zeroblob", "randomblob"]);
 export const MAX_BLOB_BYTES = 1024 * 1024;
 
 /**
- * Whose a name is, for a plugin: `prefix`'s (but a longer prefix of another installed plugin's: `p_a_b_` is `a-b`'s, not
- * `a`'s), one of `legacy` (the tables and objects its id keeps from before it was a plugin), or the shadow table of a
- * legacy table.
+ * Whose a name is, for a plugin: `prefix`'s (`p_<id>__`, which starts no other id's), one of `legacy` (the tables and
+ * objects its id keeps from before it was a plugin), or the shadow table of a legacy table.
  */
-export function ownership(prefix: string, legacy: readonly string[], others: readonly string[] = []): (name: string) => boolean {
+export function ownership(prefix: string, legacy: readonly string[]): (name: string) => boolean {
   const kept = new Set(legacy.map((name) => name.toLowerCase()));
-  const longer = others.map((each) => each.toLowerCase()).filter((each) => each.length > prefix.length && each.startsWith(prefix));
   return (name) => {
     const lower = name.toLowerCase();
-    if (lower.startsWith(prefix)) return !longer.some((each) => lower.startsWith(each));
+    if (lower.startsWith(prefix)) return true;
     if (kept.has(lower)) return true;
     return SHADOW_SUFFIXES.some((suffix) => lower.endsWith(suffix) && kept.has(lower.slice(0, -suffix.length)));
   };

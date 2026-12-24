@@ -16,7 +16,7 @@ export interface BundledPlugin {
 export const bundledPlugins = (): readonly BundledPlugin[] => [];
 
 /**
- * What a plugin keeps from before it was one, by its id: tables it may name though they are not `p_<id>_*` (when its
+ * What a plugin keeps from before it was one, by its id: tables it may name though they are not `p_<id>__*` (when its
  * manifest lists them), other schema objects of those (their triggers, indexes), and workspace features it may describe.
  * Granted here only, never by a manifest.
  */
