@@ -15,6 +15,7 @@ import { parseManifestText } from "../core/plugin-manifest";
 import type { BundledPlugin } from "./plugins";
 import type { LocalLoad } from "./plugin-loader";
 import type { StartMarker } from "./plugin-breaker";
+import type { ToolProvider } from "./agent-routes";
 
 /*
  * The plugin host (p3-design.md §3): which plugins there are (bundled ones from the registry, local ones from their
@@ -128,6 +129,8 @@ interface Activation {
   wrappers: WeakMap<object, object>;
   servers: Set<PluginServer>;
   listeners: ((settings: Record<string, unknown>) => void)[];
+  /** Its tools as the agent API's provider (`toolProviders`): one object for the activation. */
+  provider?: ToolProvider;
 }
 
 /** Where the host's ports come from and go: the core's, reserved before any plugin runs, and those plugins hold. */
@@ -893,28 +896,45 @@ export class PluginHost {
   // ---- what plugins contribute -------------------------------------------------------------------------------------
 
   /**
-   * The tools of every plugin on, as the agent API serves them: each refused once its activation has ended, offered only
-   * where the plugin's workspace switch is on (for any role), called with the caller core resolved. A plugin whose
-   * `tools()` throws offers none and is degraded (asked again at the next listing).
+   * The tools of every plugin on, as the agent API's providers (`AgentRoutesOptions.providers`, asked live): one per plugin
+   * with tools, the same object for its whole activation, gone the moment it is turned off. Each is its plugin's switch's
+   * (`feature`: its id, for a plugin with `provides.switch`), so its tools are offered only where that is on, for any
+   * role. A plugin whose `tools()` throws, or gives tools it may not, offers none and is degraded; the agent API asks
+   * again at its next retry (a reload).
    */
-  mcpTools(): McpTool<{ house: string; pet: string }>[] {
-    const out: McpTool<{ house: string; pet: string }>[] = [];
-    for (const entry of this.sorted()) {
+  toolProviders(): ToolProvider[] {
+    return this.sorted().flatMap((entry) => {
       const activation = entry.activation;
-      const tools = activation?.contributions.tools;
-      if (!activation?.gen.alive || !tools) continue;
-      let listed: PluginTool[];
-      try {
-        listed = this.call(entry.id, activation.gen, "its tools", () => tools.tools());
-        const problem = this.toolsProblem(entry, listed);
-        if (problem) throw new PluginFailure(entry.label, problem);
-      } catch (error) {
-        this.degrade(entry, reasonOf(error));
-        continue;
-      }
-      for (const tool of listed) out.push(this.wrapTool(entry, activation.gen, tool));
+      if (!activation?.gen.alive || !activation.contributions.tools) return [];
+      activation.provider ??= {
+        id: `plugin:${entry.id}`,
+        label: `plugin ${entry.label}'s tools`,
+        ...(entry.manifest?.provides.switch ? { feature: entry.id } : {}),
+        tools: () => this.toolsOf(entry, activation),
+      };
+      return [activation.provider];
+    });
+  }
+
+  /** The plugins' tools, every provider's together (each one that fails offering none): for a look at what there is. */
+  mcpTools(): McpTool<{ house: string; pet: string }>[] {
+    return this.toolProviders().flatMap((provider) => { try { return provider.tools(); } catch { return []; } });
+  }
+
+  /** One activation's tools, checked and wrapped; its failure the plugin's (degraded) and thrown on. */
+  private toolsOf(entry: Entry, activation: Activation): McpTool<{ house: string; pet: string }>[] {
+    const tools = activation.contributions.tools;
+    if (!activation.gen.alive || !tools) throw new HouseholdError(offWords(entry.label));
+    let listed: PluginTool[];
+    try {
+      listed = this.call(entry.id, activation.gen, "its tools", () => tools.tools());
+      const problem = this.toolsProblem(entry, listed);
+      if (problem) throw new PluginFailure(entry.label, problem);
+    } catch (error) {
+      this.degrade(entry, reasonOf(error));
+      throw error;
     }
-    return out;
+    return listed.map((tool) => this.wrapTool(entry, activation.gen, tool));
   }
 
   private toolsProblem(entry: Entry, tools: unknown): string | undefined {
@@ -941,7 +961,8 @@ export class PluginHost {
       name: tool.name,
       description: tool.description,
       inputSchema: tool.inputSchema,
-      available: (caller) => gen.alive && this.switchOn(entry, this.deps.houses().find((house) => house.name === caller.house)) && callerOf?.(caller) !== undefined,
+      // Its plugin's switch is its provider's (`feature`); here, only that it is still on and the caller one core placed.
+      available: (caller) => gen.alive && callerOf?.(caller) !== undefined,
       call: async (caller, args, signal) => {
         if (!gen.alive) throw new HouseholdError(offWords(entry.label));
         const who = callerOf?.(caller);

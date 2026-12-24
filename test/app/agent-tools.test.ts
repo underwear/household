@@ -243,6 +243,33 @@ test("a provider whose tools cannot be made offers none, the others are listed a
   expect(await listed()).toEqual(["memory_get", "cron_list", "house_send"]);
 });
 
+test("live providers: one that appears is asked once and listed at once, one that goes is gone (its failure cleared); the static ones stay", async () => {
+  const tool = (name: string) => ({ name, description: name, inputSchema: { type: "object" as const, properties: {}, additionalProperties: false }, call: async () => name });
+  const directory = agentDirectory([{ house: "work", pet: "sibling" }], [], [{ house: "work", pet: "sibling", placement: "bot", sha256: "digest-sibling" }]);
+  const asked: string[] = [];
+  const marks: string[] = [];
+  const own = { id: "own", tools: () => { asked.push("own"); return [tool("memory_get")]; } };
+  const notes = { id: "plugin:notes", tools: () => { asked.push("notes"); return [tool("notes_add")]; } };
+  const broken = { id: "plugin:broken", tools: () => { asked.push("broken"); throw new Error("tools broke"); } };
+  let live: { id: string; tools: () => ReturnType<typeof tool>[] }[] = [];
+  const routes = agentRoutes({ delivery: { onPayload: async () => ({}) }, profileOfCaller: (caller) => directory.profileOfCaller(caller), providers: () => [own, ...live],
+    health: { failed: (provider) => marks.push(`failed ${provider.id}`), recovered: (provider) => marks.push(`recovered ${provider.id}`) } });
+  const listed = async () => ((await (await routes({ house: "work", pet: "sibling", placement: "bot", generation: "digest-sibling" } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }))).json()) as { result: { tools: Tools } }).result.tools.map((each) => each.name);
+  expect(await listed()).toEqual(["memory_get"]);
+  live = [notes, broken];
+  expect(await listed()).toEqual(["memory_get", "notes_add"]);
+  expect(await listed()).toEqual(["memory_get", "notes_add"]);
+  expect(asked).toEqual(["own", "notes", "broken"]); // each once, as it first appeared
+  expect(marks).toEqual(["failed plugin:broken"]);
+  live = [];
+  expect(await listed()).toEqual(["memory_get"]);
+  expect(marks).toEqual(["failed plugin:broken", "recovered plugin:broken"]); // gone: no longer said to fail
+  live = [notes];
+  routes.retry();
+  expect(await listed()).toEqual(["memory_get", "notes_add"]);
+  expect(asked).toEqual(["own", "notes", "broken", "notes"]); // back: asked anew
+});
+
 test("every tool call's work is fenced by its bot's admission as the call is taken: a revocation stops it, a recovery never revives it", async () => {
   const revocations = new Revocations();
   const directory = agentDirectory([{ house: "work", pet: "sibling" }], [], [{ house: "work", pet: "sibling", placement: "bot", sha256: "digest-sibling" }]);

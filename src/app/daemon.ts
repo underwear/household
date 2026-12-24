@@ -2776,10 +2776,8 @@ export async function startDaemon(deps: DaemonDeps) {
         { id: "crons", tools: () => (crons ? cronTools(crons) : []) },
         { id: "network", tools: () => networkTools({ list: (h, p) => networkRequests.list(h, p), request: async (h, p, d, r, port, signal) => { scouts.accessFact(h, p, d, "pending"); const result = await networkRequests.request(h, p, d, r, port, signal); scouts.accessFact(h, p, d, result.status); return result; } }) },
         { id: "environment", tools: () => environmentTools(environment) },
-        // The plugins' own (`<id>_*`), each bound to its activation: gone the moment it is turned off.
-        { id: "plugins", label: "plugins' tools", tools: () => plugins.mcpTools() },
       ];
-      coreToolNames = [...new Set(toolProviders.filter((provider) => provider.id !== "plugins").flatMap((provider) => {
+      coreToolNames = [...new Set(toolProviders.flatMap((provider) => {
         try { return provider.tools().map((tool) => tool.name); } catch { return []; }
       }))];
       coreToolPrefixes = [...new Set(coreToolNames.map((name) => name.split("_")[0]!.toLowerCase()))];
@@ -2792,7 +2790,9 @@ export async function startDaemon(deps: DaemonDeps) {
       agentHandle = agentRoutes({
         delivery,
         profileOfCaller: caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined),
-        providers: toolProviders,
+        // Household's own, then the plugins' on (`<id>_*`, one provider each, asked live): a plugin turned on brings its
+        // tools at once, one turned off takes them away.
+        providers: () => [...toolProviders, ...plugins.toolProviders()],
         featureEnabled: (caller, feature) => features.enabled(appliedHousehold?.houses, caller, feature),
         guard: { redact: (c, payload) => scouts.redactPayload(c, payload), replied: (c, text) => scouts.recordReply(c, text) },
         failed: toolFailureLog(failures),

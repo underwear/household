@@ -44,8 +44,12 @@ export interface AgentRoutesOptions {
   delivery: Pick<Delivery, "onPayload">;
   /** The caller's profile as Household placed it, or none: then it gets no tool, and its hook events are not taken. */
   profileOfCaller: (caller: RelayedPet) => AgentProfile | undefined;
-  /** Every tool served, provider by provider, in the order `tools/list` lists them. */
-  providers: readonly ToolProvider[];
+  /**
+   * Every tool served, provider by provider, in the order `tools/list` lists them. A getter is asked again at each
+   * request (live: a plugin turned on brings its provider, one turned off takes it away); each provider is still asked
+   * for its tools once, when it first appears, and again only at a `retry()` after it failed.
+   */
+  providers: readonly ToolProvider[] | (() => readonly ToolProvider[]);
   /** Whether a workspace switch is on for the caller; without it, no provider with a `feature` offers anything. */
   featureEnabled?: (caller: PetIdentity, feature: string) => boolean;
   /** A scout's text checked before it leaves (`reply`, `edit_reply`, `network_request`, `send_file`), and its replies seen. */
@@ -228,7 +232,23 @@ export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabl
       return false;
     }
   };
-  for (const provider of providers) ask(provider);
+  const current = typeof providers === "function" ? providers : () => providers;
+  /** The providers as the server's list was last made of: each one asked once, as it first appears. */
+  let known: readonly ToolProvider[] = [];
+  /** The providers there are now taken in: a new one asked, one gone forgotten (its failure with it). Whether any changed. */
+  const sync = (): boolean => {
+    const now = current();
+    if (now.length === known.length && now.every((provider, index) => provider === known[index])) return false;
+    for (const gone of known) {
+      if (now.includes(gone)) continue;
+      if (offered.has(gone) && offered.get(gone) === undefined) health?.recovered(gone);
+      offered.delete(gone);
+    }
+    for (const provider of now) if (!offered.has(provider)) ask(provider);
+    known = [...now];
+    return true;
+  };
+  sync();
   // Each request's caller, as the relay vouched for it, and the profile it was given: asked once, at the first tool
   // check, which comes after the request's body has been read and parsed. A caller not in it has none.
   const relayed = new WeakMap<PetIdentity, RelayedPet>();
@@ -251,7 +271,7 @@ export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabl
       return false;
     }
   };
-  const served = () => mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, providers.flatMap((provider) => (offered.get(provider) ?? []).map((tool) => ({ tool, provider }))).map(({ tool, provider }) => ({ ...tool, available: caller => {
+  const served = () => mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, known.flatMap((provider) => (offered.get(provider) ?? []).map((tool) => ({ tool, provider }))).map(({ tool, provider }) => ({ ...tool, available: caller => {
     // Its profile first, then the workspace feature of its provider, then the tool's own condition: each only narrows.
     const profile = profileFor(caller);
     const feature = provider.feature;
@@ -270,8 +290,8 @@ export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabl
   let mcp = served();
   // The providers that failed asked again; the server's list made afresh if one offers its tools now.
   const retry = () => {
-    let changed = false;
-    for (const provider of providers) {
+    let changed = sync();
+    for (const provider of known) {
       if (offered.get(provider) !== undefined) continue;
       if (ask(provider)) { health?.recovered(provider); changed = true; }
     }
@@ -283,7 +303,7 @@ export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabl
       const incarnation = incarnationOf?.(pet);
       const caller: PetIdentity = { house: pet.house, pet: pet.pet, ...(incarnation ? { incarnation } : {}) };
       relayed.set(caller, pet);
-      if (stale) { mcp = served(); stale = false; }
+      if (sync() || stale) { mcp = served(); stale = false; }
       return mcp(caller, request);
     }
     // Hook events report what the caller's own session did, into the mailbox Delivery holds under its name; they reach
