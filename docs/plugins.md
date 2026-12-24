@@ -21,6 +21,16 @@ itself.**
 Adding a plugin is done in the terminal on the computer Household runs on, never from the web admin. The web admin
 lists every plugin under **Settings**, says whether each one works and why not, and turns plugins on and off.
 
+## Built-in plugins
+
+- **Memory** keeps each bot's [memory](../instructions/#memory): durable notes across sessions, the `core` note it is
+  given at every start and the topic notes it looks up. It is on by default and brings a workspace switch,
+  **Memory**, also on by default. Turned off for a workspace, that workspace's bots and their sideworkers lose their
+  memory tools and notes; turned off altogether, every bot does. Either way the notes are kept as they are: with the
+  switch off you can still read and edit them, and with the plugin off the admin and `house bot memory` say it is off
+  and that the memory is kept. A bot deleted while it is off has its memory saved as `memory.md` in its archive and
+  cleared when the plugin is next on, as for any plugin.
+
 ## What Household checks, and what it can't
 
 Household reads a local plugin's files before any of its code runs, at `house plugin add` (before you confirm) and

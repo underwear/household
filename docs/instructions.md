@@ -25,6 +25,8 @@ A skill is a folder with a `SKILL.md` (a name, a line on when to use it, the ins
 
 Notes Household keeps for the bot outside its VM, so they [survive](../bots/#what-survives-what) restarts, new VMs and harness switches. One note, `core`, comes with every session; the bot looks up the rest when relevant. Memory is private to the bot and its [sideworkers](../sideworkers/), and it is notes, not orders: when one disagrees with what you say now, your words win.
 
+Memory is a [built-in plugin](../plugins/#built-in-plugins), on by default. A workspace that should not keep notes turns its **Memory** feature off: its bots and their sideworkers stop getting their notes and memory tools, and what they wrote is kept, still yours to read and edit.
+
 ## When the bot edits itself
 
 The bot can change its instructions, skills, shared skills, memory and environment scripts without asking. What limits it:
