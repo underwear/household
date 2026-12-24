@@ -248,12 +248,14 @@ test("house approvals over the control socket: listed with its workspace and bot
     expect(said).toContain(`Send: house approvals approve a1b2c3d4 --fingerprint ${fingerprint.slice(0, 16)}`);
     await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], {})).rejects.toThrow("approving takes the fingerprint of what you were shown");
     await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: "0123456789abcdef" })).rejects.toThrow("it changed since you saw it");
-    // The 16 characters shown, exactly: fewer (a prefix of it) or more are not what was shown.
-    for (const given of [fingerprint.slice(0, 8), fingerprint.slice(0, 15), fingerprint.slice(0, 17), fingerprint]) {
-      await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: given })).rejects.toThrow("the 16 characters");
+    // The 16 characters shown, or the whole 64 the admin shows, exactly: fewer (a prefix of it) or more are not what was shown.
+    for (const given of [fingerprint.slice(0, 8), fingerprint.slice(0, 15), fingerprint.slice(0, 17), fingerprint.slice(0, 63), `${fingerprint}0`]) {
+      for (const verb of ["approve", "deny"]) await expect(runApprovals(paths, "approvals", [verb, "a1b2c3d4"], { fingerprint: given })).rejects.toThrow("the 16 characters house approvals show a1b2c3d4 printed, or the full 64 the admin shows");
     }
-    // Nothing of this run carries it out (it was not asked for through a connector here): refused, saying so.
-    await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: fingerprint.slice(0, 16) })).rejects.toThrow("Nothing here can carry it out now");
+    // A whole fingerprint is compared whole: one that differs past the 16 shown is not it.
+    for (const verb of ["approve", "deny"]) await expect(runApprovals(paths, "approvals", [verb, "a1b2c3d4"], { fingerprint: `${fingerprint.slice(0, 63)}${fingerprint.endsWith("0") ? "1" : "0"}` })).rejects.toThrow("it changed since you saw it");
+    // Nothing of this run carries it out (it was not asked for through a connector here): refused, saying so; the short and the whole one alike.
+    for (const given of [fingerprint.slice(0, 16), fingerprint, fingerprint.toUpperCase()]) await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: given })).rejects.toThrow("Nothing here can carry it out now");
     expect(deps.records.approvals.get("a1b2c3d4-0000-4000-8000-000000000001")!.state).toBe("pending");
     expect((await status(paths.socket))!.approvals).toEqual({ waiting: 1, unreadable: 0 });
   } finally {
