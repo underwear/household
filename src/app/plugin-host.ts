@@ -109,6 +109,8 @@ export interface PluginView {
   breaker?: true;
   /** What it provides, by name (kinds, platforms, its switch, its context tag): reserved for it while it is installed. */
   provides: string[];
+  /** It declares settings (`GET /api/plugins/:id/settings` gives them): the admin shows its form. */
+  hasSettings?: true;
   /** Deleted bots' data it still keeps, waiting to be archived and cleared (`plugin_pending`), oldest first. */
   pending?: PendingView[];
   /** Finishing that data failed (as it was turned on, or at the last reload while on): finishing it without the archive is the way out. */
@@ -1810,6 +1812,7 @@ export class PluginHost {
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
         ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
+        ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(entry.drainFailed || entry.drainFailing ? { pendingFailing: true as const } : {}),
         ...(((entry.drainFailed || entry.drainFailing) && entry.drainNoHook) || (!entry.activation?.gen.alive && this.unclearableRows(entry.id)) ? { pendingUnclearable: true as const } : {}),

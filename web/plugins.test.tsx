@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PluginRow, PluginsSection } from "./components/plugins";
+import { PluginRow, PluginSettingsForm, PluginsSection, SettingsFields, settingsDraft, settingsFromDraft } from "./components/plugins";
 import type { PluginView } from "./api";
+import { settingFields } from "../src/core/plugin-settings";
 
 const plugin = (over: Partial<PluginView> = {}): PluginView => ({
   id: "notes", label: "Notes", description: "Keeps notes.", version: "1.0.0", source: "local", enabled: true, state: "active",
@@ -67,4 +68,64 @@ test("a plugin that gives no way to clear a bot's data: off, it offers to forget
   const on = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "degraded", pending, pendingFailing: true, pendingUnclearable: true })} onToggle={() => {}} onFinish={() => {}} />);
   expect(on).toContain("turn it off to forget these deletions");
   expect(on).not.toContain("Forget these deletions</button>");
+});
+
+/** A fixture plugin's settings: each kind the manifest's subset has. */
+const fields = settingFields({
+  settings: {
+    type: "object",
+    properties: {
+      greeting: { type: "string", title: "Greeting", description: "What it says first.", default: "hi", maxLength: 10 },
+      tone: { type: "string", title: "Tone", enum: ["calm", "loud"], default: "calm" },
+      level: { type: "integer", title: "Level", minimum: 1, maximum: 5 },
+      verbose: { type: "boolean", title: "Verbose", description: "Says more.", default: false },
+    },
+    required: ["level"],
+  },
+});
+const values = { greeting: "hi", tone: "calm", level: 2, verbose: false };
+
+test("a plugin with settings shows them on its row; one without does not", () => {
+  expect(renderToStaticMarkup(<PluginRow plugin={plugin({ hasSettings: true })} onToggle={() => {}} notify={() => {}} />)).toContain("Settings");
+  expect(renderToStaticMarkup(<PluginRow plugin={plugin()} onToggle={() => {}} notify={() => {}} />)).not.toContain("Settings");
+});
+
+test("the settings form is drawn from the schema: text, a choice, a whole number, a switch, each with its words", () => {
+  const html = renderToStaticMarkup(<PluginSettingsForm view={{ plugin: plugin(), fields, values }} onSaved={() => {}} notify={() => {}} />);
+  expect(html).toContain(">Greeting</label>");
+  expect(html).toContain('value="hi"');
+  expect(html).toContain("What it says first. Text, at most 10 characters; hi if left empty.");
+  expect(html).toContain("<select");
+  expect(html).toContain('<option value="loud">loud</option>');
+  expect(html).not.toContain("Not set"); // a choice with a default has no empty one
+  expect(html).toContain('inputMode="numeric"');
+  expect(html).toContain("A whole number from 1 to 5.");
+  expect(html).toContain('value="2"');
+  expect(html).toContain('role="switch" aria-checked="false"');
+  expect(html).toContain("Says more.");
+  expect(html).toContain(">Save settings</button>");
+  const wrong = renderToStaticMarkup(<PluginSettingsForm view={{ plugin: plugin(), fields, values, problem: "Level must be at most 5" }} onSaved={() => {}} notify={() => {}} />);
+  expect(wrong).toContain("household.yaml has a setting it does not take: Level must be at most 5. Its default is shown.");
+});
+
+test("the form's values go to the API typed; an empty field back to its default", () => {
+  expect(settingsDraft(fields, values)).toEqual({ greeting: "hi", tone: "calm", level: "2", verbose: false });
+  expect(settingsFromDraft(fields, { greeting: "", tone: "loud", level: " 4 ", verbose: true })).toEqual({ settings: { greeting: null, tone: "loud", level: 4, verbose: true } });
+});
+
+test.each([
+  [{ level: "9" }, "level", "Level must be at most 5"],
+  [{ level: "three" }, "level", "Level must be a whole number"],
+  [{ level: "" }, "level", "Level is required"],
+  [{ greeting: "x".repeat(11) }, "greeting", "Greeting must be at most 10 characters"],
+])("a bad value is refused under its field, in the field's own words: %j", (change, field, error) => {
+  const read = settingsFromDraft(fields, { ...settingsDraft(fields, values), ...change });
+  expect(read).toEqual({ field, error });
+  const html = renderToStaticMarkup(<SettingsFields fields={fields} draft={settingsDraft(fields, values)} error={read as { field: string; error: string }} onChange={() => {}} />);
+  expect(html).toContain(`<p id="${/id="([^"]+)-error"/.exec(html)![1]}-error" class="error">${error}</p>`);
+  // Under the field it is about: the error follows that field's label.
+  const label = fields.find((each) => each.name === field)!.label;
+  expect(html.indexOf(error)).toBeGreaterThan(html.indexOf(`>${label}</label>`));
+  const next = fields[fields.findIndex((each) => each.name === field) + 1];
+  if (next) expect(html.indexOf(error)).toBeLessThan(html.indexOf(`>${next.label}<`));
 });

@@ -129,7 +129,8 @@ test("settings changed while the plugin is off are written, and its old listener
 });
 
 test("a plugin with no settings has none to change", async () => {
-  const { call } = setup();
+  const { call, host } = setup();
+  expect(host.list().map(({ id, hasSettings }) => ({ id, hasSettings }))).toEqual([{ id: "bare", hasSettings: undefined }, { id: "tuned", hasSettings: true }]);
   expect((await call<PluginSettingsView>("GET", "/api/plugins/bare/settings")).body).toMatchObject({ fields: [], values: {} });
   expect(await call("PUT", "/api/plugins/bare/settings", { settings: { level: 1 } })).toEqual({ status: 400, body: { error: "plugin Bare has no settings" } });
 });
