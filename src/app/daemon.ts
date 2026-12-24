@@ -24,6 +24,8 @@ import { Capabilities, capabilityTools } from "./capabilities";
 import { mayDraft, ScoutDrafts, scoutDraftTools } from "./scout-drafts";
 import { CapabilityTests } from "./capability-test";
 import { scoutsBlock } from "../core/scouts";
+import { joinContext } from "../core/context";
+import { CORE_TAGS } from "../core/tags";
 import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
 import { FeatureRegistry } from "../core/house-features";
@@ -832,13 +834,15 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     askPerson: (house, pet, dialog, signal) => askRedactedDialog(dialog, text => scouts.redact(house, pet, text), shown => chat.ask(house, pet, shown, signal)),
     timezone: deps.crons ? () => timezone : undefined,
-    // Core memory, then the house's scouts: each part's revision in one, so a change to either sends both again.
+    // The context blocks, as a list: core memory, then each plugin's on (its switch on in the workspace, read for the bot
+    // whose data the agent uses: a sideworker's parent), then the house's scouts. Their revisions in one, so a change to
+    // any sends them all again. None for a scout run (nor a probe: no bot of the config).
     memoryContext: (house, pet) => {
       if (scouts.isScout({house,pet})) return {revision:0,text:""};
       const notes = memory?.context(house,pet);
       // Only pets call scouts: a sideworker gets its memory without them.
       const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find(each => each.name === house) ?? {}, pet);
-      return { revision: `${notes?.revision ?? "-"}:${Bun.hash(list)}`, text: (notes?.text ?? "") + list };
+      return joinContext([notes, ...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
     },
     attachments: new AttachmentFetcher((house, place, attachment, signal) => chat.download(house, place, attachment, signal), inboxes, events, () => timezone, undefined, (house, pet) => {
       // A scout's home is in its run's storage, not among the pets' homes.
@@ -885,7 +889,7 @@ export async function startDaemon(deps: DaemonDeps) {
     });
   }
   // A press on an approval's card that ended (decided in the admin…) is told so, whatever the messenger.
-  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, post) => approvalService.endedCard(house, post), known: channelRegistry });
+  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, post) => approvalService.endedCard(house, post), known: channelRegistry, tags: () => [...CORE_TAGS, ...plugins.contextTags()] });
   const houseMessages = new HouseMessages(house => {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
     return configured?.pets.filter(pet=>roleOf(pet)!=="scout").map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];

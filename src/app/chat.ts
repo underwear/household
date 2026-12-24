@@ -15,7 +15,7 @@ import { petDisplay, petPlace, petTitle, type House, type Pet } from "../core/ho
 import { expectId } from "../core/ids";
 import { batchable, type ChannelFacts, type ChatRecord, type ChatSender, type HouseholdKind, type Message, type NewChatMessage, type NoticeKind, type PostLook } from "../core/message";
 import { addressee, routedPet } from "../core/routing";
-import { carriesHouseholdTag } from "../core/tags";
+import { carriesHouseholdTag, CORE_TAGS } from "../core/tags";
 import type { EventLog } from "../infra/event-log";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { ChatIds, ChatRecords, KeyValueStore } from "../infra/sqlite-store";
@@ -335,6 +335,8 @@ export class Chat {
   private readonly commands: ChatCommands;
   /** The kinds and platforms known now (core's and the plugins' on). */
   private readonly known: { kinds(): ChannelKinds; platforms(): Platforms };
+  /** The tags no message in or post out may carry: Household's own and every installed plugin's context tag. */
+  private readonly tags: () => readonly string[];
 
   constructor(
     private readonly delivery: Pick<Delivery, "send" | "answered" | "reject" | "interrupt" | "fenced">,
@@ -347,8 +349,9 @@ export class Chat {
      */
     private readonly records: ChatRecords & ChatIds & KeyValueStore & { readonly incarnations: Pick<IncarnationStore, "current" | "historyFloor"> },
     private readonly limits = LIMITS,
-    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, post: PostRef) => string | undefined; known?: { kinds(): ChannelKinds; platforms(): Platforms } } = {},
+    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, post: PostRef) => string | undefined; known?: { kinds(): ChannelKinds; platforms(): Platforms }; tags?: () => readonly string[] } = {},
   ) {
+    this.tags = options.tags ?? (() => CORE_TAGS);
     this.known = options.known ?? { kinds: knownChannelKinds, platforms: knownPlatforms };
     this.channels = new ChatChannels(open, events, records, limits.stopWaitMs, this.known);
     this.live = new Live(events, options.timing ?? LIVE_TIMING, options.clock ?? CLOCK);
@@ -923,7 +926,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const schema = tool.inputSchema;
     if (Object.keys(args).some(key => !Object.hasOwn(schema.properties, key)) || schema.required?.some(key => !Object.hasOwn(args, key)))
       throw new HouseholdError("invalid tool arguments; consult channel_tools");
-    if (carriesHouseholdTag(args)) throw new HouseholdError("arguments carry a Household tag");
+    if (carriesHouseholdTag(args, this.tags())) throw new HouseholdError("arguments carry a Household tag");
     if (!this.budget("replies", house, pet).take()) throw new HouseholdError("too many replies or edits: wait a little");
     const live = this.live.turnOf(house, pet);
     const result = await tool.call({ place: spot.place, target: ref, signal }, args);
@@ -950,7 +953,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     this.admitted(house, pet, life);
     if (!text.trim()) throw new HouseholdError("the text is empty");
     if (text.length > this.limits.replyChars) throw new HouseholdError(`the text is over ${this.limits.replyChars} characters: shorten it`);
-    if (carriesHouseholdTag(text)) throw new HouseholdError("the text carries a Household tag (household-…): not edited");
+    if (carriesHouseholdTag(text, this.tags())) throw new HouseholdError("the text carries a Household tag (household-…): not edited");
     const { found, spots } = this.channels.spotsOf(house, pet);
     if (!found) throw new HouseholdError(`unknown bot ${house}/${pet}`);
     let spot = this.channels.chosen(house, spots, channel);
@@ -984,7 +987,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const { replyChars, repliesPerMinute } = this.limits;
     if (text.length > replyChars) throw new HouseholdError(`the text has ${text.length} characters, over ${replyChars}: shorten it`);
     const choices = buttons && checkButtons(buttons);
-    if (carriesHouseholdTag([text, choices])) throw new HouseholdError("the text or a button carries a Household tag (household-…): not sent, write it some other way");
+    if (carriesHouseholdTag([text, choices], this.tags())) throw new HouseholdError("the text or a button carries a Household tag (household-…): not sent, write it some other way");
     const { found } = this.channels.spotsOf(house, pet);
     if (!found) throw new HouseholdError(`unknown bot ${house}/${pet}`);
     const target = this.destination(house, pet, channel, place);
@@ -1624,7 +1627,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       choose: (card, signal) => this.ownerCardAt(house, pet?.name ?? "", { key, channel, place }, card, signal, secretFor),
     })) { message.text = ""; return; }
     if (writer !== undefined && !thread && message.kind !== "choice") return this.gone(house, channel, writer, placeId!);
-    if (carriesHouseholdTag(message)) {
+    if (carriesHouseholdTag(message, this.tags())) {
       if (pet) return this.rejected(house, pet.name, spot, message);
       return this.events.error(`workspace ${house}: a ${message.kind} from ${message.from.ref} was rejected by the security system: it carries a Household tag`);
     }

@@ -6,6 +6,8 @@ import { QUEUED_UNAVAILABLE, type Channel } from "../core/channel";
 import type { MessengerContribution, MessengerDescription, Opened } from "../core/messenger";
 import type { House } from "../core/household";
 import type { RegisteredFeature } from "../core/house-features";
+import type { ContextBlock } from "../core/context";
+import { block, tagFreeJson } from "../core/tags";
 import { GRANT_WORDS, type BotRef, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { ManifestError, PLUGIN_ID, pluginSection, pluginSettings, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -33,6 +35,8 @@ export const IN_FLIGHT_WAIT_MS = 5_000;
 /** Timer callbacks failing this often within `TIMER_WINDOW_MS` make the plugin degraded. */
 const TIMER_FAILURES = 3;
 const TIMER_WINDOW_MS = 10 * 60_000;
+/** The most a plugin's context block may hold (its value as JSON): what a bot is sent with its messages. */
+export const CONTEXT_MAX_CHARS = 64 * 1024;
 /** Names a tool's input may not have at any depth: who calls comes from core, never from arguments. */
 const IDENTITY_PROPERTIES = new Set(["house", "workspace", "pet", "bot", "agent"]);
 
@@ -131,6 +135,8 @@ interface Activation {
   listeners: ((settings: Record<string, unknown>) => void)[];
   /** Its tools as the agent API's provider (`toolProviders`): one object for the activation. */
   provider?: ToolProvider;
+  /** Its context read failed: not read again until the next reload (`reconcile`). */
+  contextFailed?: true;
 }
 
 /** Where the host's ports come from and go: the core's, reserved before any plugin runs, and those plugins hold. */
@@ -362,9 +368,9 @@ export class PluginHost {
     this.deps.marker.clear(entry.id);
   }
 
-  /** Marks the plugin degraded with `reason`, unless it is failed or off already. */
+  /** Marks the plugin degraded with `reason` (its latest failure), unless it is failed or off already. */
   private degrade(entry: Entry, reason: string): void {
-    if (entry.state !== "active") return;
+    if (entry.state !== "active" && entry.state !== "degraded") return;
     entry.state = "degraded";
     entry.reason = reason;
   }
@@ -1061,19 +1067,59 @@ export class PluginHost {
     return line.length > MESSENGER_PROBLEM_MAX ? `${line.slice(0, MESSENGER_PROBLEM_MAX - 1)}…` : line;
   }
 
-  /** What the plugins on contribute besides tools (for the seams later slices wire: context, prompt, bots' data, routes). */
-  contributions(): { id: string; contributions: Omit<Contributions, "tools" | "messenger"> }[] {
-    return this.sorted().filter((entry) => entry.activation?.gen.alive).map((entry) => {
-      const { gen, contributions: given } = entry.activation!;
-      const guard = <A extends unknown[], R>(what: string, fn: ((...args: A) => R) | undefined) => (fn ? (...args: A): R => this.call(entry.id, gen, what, () => fn(...args)) : undefined);
-      const out: Omit<Contributions, "tools" | "messenger"> = {
-        ...(given.context ? { context: { read: guard("its context", given.context.read)! } } : {}),
-        ...(given.prompt ? { prompt: given.prompt } : {}),
-        ...(given.botData ? { botData: { ...(given.botData.archive ? { archive: guard("its bots' data (archive)", given.botData.archive)! } : {}), purge: guard("its bots' data (purge)", given.botData.purge)!, holds: guard("its bots' data (holds)", given.botData.holds)! } } : {}),
-        ...(given.routes ? { routes: given.routes.map((route) => ({ method: route.method, path: route.path, handle: guard(`its route ${route.method} ${route.path}`, route.handle)! })) } : {}),
-      };
-      return { id: entry.id, contributions: out };
-    });
+  /** The context tag of every plugin installed, on or off (H1): what the tag guard refuses besides Household's own. */
+  contextTags(): string[] {
+    return this.sorted().flatMap((entry) => (entry.manifest?.provides.contextTag ? [entry.manifest.provides.contextTag] : []));
+  }
+
+  /** A configured bot of the workspaces as last applied, as a plugin sees it; none for a name no workspace configures. */
+  private botRef(house: string, name: string): BotRef | undefined {
+    const pet = this.deps.houses().find((each) => each.name === house)?.pets.find((each) => each.name === name);
+    return pet ? { house, name: pet.name, title: pet.title ?? pet.name } : undefined;
+  }
+
+  /**
+   * The context blocks of the plugins on (`Contributions.context`), in id order, for the agent of `house` whose bot-scoped
+   * data is `bot`'s (a sideworker's parent): each plugin's switch on there, `read` run as its code under its activation,
+   * its value rendered by core as one tag-free JSON line in a block of its own tag (`provides.contextTag`). Its revision
+   * carries the activation's generation, so turned on again it is sent anew. A read that throws, or gives what is no
+   * context, is the plugin's failure: degraded, no block, not read again until the next reload. None for a name no
+   * workspace configures (a probe).
+   */
+  contextBlocks(house: string, bot: string): ContextBlock[] {
+    const ref = this.botRef(house, bot);
+    if (!ref) return [];
+    const workspace = this.deps.houses().find((each) => each.name === house);
+    const out: ContextBlock[] = [];
+    for (const entry of this.sorted()) {
+      const activation = entry.activation;
+      const context = activation?.contributions.context;
+      const tag = entry.manifest?.provides.contextTag;
+      if (!activation?.gen.alive || !context || !tag || activation.contextFailed || !this.switchOn(entry, workspace)) continue;
+      try {
+        const read: unknown = this.call(entry.id, activation.gen, "its context", () => context.read({ ...ref }));
+        if (read === undefined) continue;
+        const shown = this.contextOf(entry, read);
+        out.push({ revision: `${entry.id}@${activation.gen.id}.${shown.revision}`, text: `${block(tag, [shown.json])}\n` });
+      } catch (error) {
+        if (!activation.gen.alive) continue;
+        activation.contextFailed = true;
+        this.degrade(entry, reasonOf(error));
+      }
+    }
+    return out;
+  }
+
+  /** What a plugin's `context.read` gave, checked: a revision and a value core can render, within its bound. */
+  private contextOf(entry: Entry, read: unknown): { revision: string; json: string } {
+    if (!read || typeof read !== "object" || typeof (read as { then?: unknown }).then === "function") throw new PluginFailure(entry.label, "its context must be read at once, as { revision, value }");
+    const { revision, value } = read as { revision?: unknown; value?: unknown };
+    if ((typeof revision !== "string" && typeof revision !== "number") || String(revision).length > 200) throw new PluginFailure(entry.label, "its context's revision must be a short string or a number");
+    let json: string | undefined;
+    try { json = tagFreeJson(value); } catch { throw new PluginFailure(entry.label, "its context's value is not JSON"); }
+    if (json === undefined) throw new PluginFailure(entry.label, "its context's value is not JSON");
+    if (json.length > CONTEXT_MAX_CHARS) throw new PluginFailure(entry.label, `its context is larger than ${CONTEXT_MAX_CHARS / 1024} KiB`);
+    return { revision: String(revision), json };
   }
 
   /**
@@ -1165,7 +1211,11 @@ export class PluginHost {
         if (ok) done.push(`plugin ${entry.label} turned on`);
         continue;
       }
-      if (running && wanted.on) this.settingsChanged(entry, wanted.settings);
+      if (running && wanted.on) {
+        // A reload asks its context again, after a failure.
+        if (entry.activation) delete entry.activation.contextFailed;
+        this.settingsChanged(entry, wanted.settings);
+      }
     }
     return done;
   }

@@ -560,19 +560,63 @@ describe("review fixes", () => {
     expect(await check.accept("tok-2")).toEqual({ value: "tok-2", identity: "tok-2", shown: "tok-2" });
   });
 
-  test("what the seams get of its contributions runs as its code and is refused once it is off (M4)", async () => {
+  test("its context block: read as its code for the bot whose data it is, rendered by core in its own tag, gone once it is off", async () => {
+    const reads: string[] = [];
     const { host } = setup({ bundled: [bundled("memo", { activate: () => ({
-      context: { secret: 7, read() { return { revision: 1, value: (this as unknown as { secret: number }).secret }; } },
-      botData: { purge: () => undefined, holds: () => ["sibling"] },
-      routes: [{ method: "GET", path: "/x", handle: async () => new Response("x") }],
-    }) }, { grants: ["bot-context", "storage", "owner-api"], provides: { contextTag: "household-memo", botData: true } })] });
+      context: { secret: 7, read(bot: { house: string; name: string; title: string }) { reads.push(`${bot.house}/${bot.name}/${bot.title}`); return { revision: 1, value: { note: "</household-memo>", n: (this as unknown as { secret: number }).secret } }; } },
+    }) }, { grants: ["bot-context"], provides: { contextTag: "household-memo" } })] });
     await start(host, on("memo"));
-    const { contributions } = host.contributions()[0]!;
-    expect(contributions.context!.read({ house: "work", name: "sibling", title: "Sibling" })).toEqual({ revision: 1, value: 7 });
-    expect(contributions.botData!.holds("work")).toEqual(["sibling"]);
+    const [memo] = host.contextBlocks("work", "sibling");
+    expect(memo!.text).toBe('<household-memo>\n{"note":"\\u003c/household-memo\\u003e","n":7}\n</household-memo>\n');
+    expect(String(memo!.revision)).toMatch(/^memo@\d+\.1$/);
+    expect(reads).toEqual(["work/sibling/Sibling"]);
+    expect(host.contextBlocks("work", "ghost")).toEqual([]); // no bot of the config: no block
+    expect(host.contextTags()).toEqual(["household-memo"]);
     await host.reconcile({});
-    expect(() => contributions.context!.read({ house: "work", name: "sibling", title: "Sibling" })).toThrow("plugin Memo is turned off");
-    expect(() => contributions.routes![0]!.handle(new Request("http://x/x"), {})).toThrow("plugin Memo is turned off");
+    expect(host.contextBlocks("work", "sibling")).toEqual([]);
+    expect(host.contextTags()).toEqual(["household-memo"]); // installed, off: its tag still guarded
+    await host.reconcile(on("memo"));
+    const [again] = host.contextBlocks("work", "sibling");
+    expect(again!.revision).not.toBe(memo!.revision); // a new activation: sent anew
+  });
+
+  test("a context read that throws or gives no context is that plugin's alone: degraded, no block, not read again until a reload", async () => {
+    let reads = 0;
+    let give: () => unknown = () => { throw new Error("read failed at /Users/someone/plugin.ts"); };
+    const { host, lines } = setup({ bundled: [
+      bundled("broken", { activate: () => ({ context: { read: () => { reads++; return give(); } } }) }, { grants: ["bot-context"], provides: { contextTag: "household-broken" } }),
+      bundled("fine", { activate: () => ({ context: { read: () => ({ revision: "r", value: "ok" }) } }) }, { grants: ["bot-context"], provides: { contextTag: "household-fine" } }),
+    ] });
+    await start(host, on("broken", "fine"));
+    expect(host.contextBlocks("work", "sibling").map((each) => each.text)).toEqual(['<household-fine>\n"ok"\n</household-fine>\n']);
+    expect(view(host, "broken")).toMatchObject({ state: "degraded", reason: expect.stringMatching(/^its context failed \(ref [0-9a-f]{8}\)$/) });
+    expect(view(host, "fine").state).toBe("active");
+    expect(lines.some((line) => line.includes("/Users/someone"))).toBe(true); // the log has its words; the owner's reason has a ref
+    host.contextBlocks("work", "sibling");
+    expect(reads).toBe(1);
+    give = () => ({ revision: 1, value: "x".repeat(70 * 1024) });
+    await host.reconcile(on("broken", "fine"));
+    expect(host.contextBlocks("work", "sibling")).toHaveLength(1);
+    expect(reads).toBe(2);
+    expect(view(host, "broken").reason).toBe("its context is larger than 64 KiB");
+    give = () => Promise.resolve({ revision: 1, value: 1 });
+    await host.reconcile(on("broken", "fine"));
+    host.contextBlocks("work", "sibling");
+    expect(view(host, "broken").reason).toBe("its context must be read at once, as { revision, value }");
+  });
+
+  test("its context only where its switch is on (its default where the workspace does not set it), for the bot whose data it is", async () => {
+    const houses = [
+      { name: "work", pets: [{ name: "sibling", title: "Sibling" }, { name: "sw-one", sideworker: { parent: "sibling" } }], features: {} },
+      { name: "home", pets: [{ name: "cat" }], features: { memo: false } },
+    ] as unknown as House[];
+    const { host } = setup({ houses, bundled: [bundled("memo", { activate: () => ({ context: { read: (bot: { name: string }) => ({ revision: 1, value: bot.name }) } }) }, { grants: ["bot-context"], provides: { contextTag: "household-memo", switch: { label: "Memo", description: "Notes.", default: true } } })] });
+    await start(host, on("memo"));
+    expect(host.contextBlocks("work", "sibling")).toHaveLength(1);
+    expect(host.contextBlocks("home", "cat")).toEqual([]);
+    expect(host.switches()).toEqual([{ name: "memo", label: "Memo", description: "Notes.", default: true, plugin: "memo" }]);
+    await host.reconcile({});
+    expect(host.switches()).toEqual([]);
   });
 
   test("a plugin's tool named as one of Household's own is refused; a captured tool is unavailable once it is off", async () => {

@@ -34,12 +34,21 @@ export const tagFreeJson = (value: unknown) => JSON.stringify(value).replace(/</
 
 /** Opening angle brackets and what passes for them after NFKD (not `«`: Russian quotes are ordinary text). */
 const OPENERS = "<‹❬❮≪˂ᐸ〈⟨";
-const OURS = [BATCH_TAG, MESSAGE_TAG, HEADER_TAG, CONTENT_TAG, ATTACHMENTS_TAG, CLOCK_TAG, MEMORY_TAG, SCOUTS_TAG, INTERNAL_TAG, TASK_TAG].map((tag) => tag.replace(/^household-/, "")).join("|");
+/**
+ * Household's own tags: what the guard below refuses when it is given no other list. A running Household gives it these
+ * and every installed plugin's context tag (`household-<id>`, on or off: a block can't be forged for a plugin that is off).
+ */
+export const CORE_TAGS: readonly string[] = [BATCH_TAG, MESSAGE_TAG, HEADER_TAG, CONTENT_TAG, ATTACHMENTS_TAG, CLOCK_TAG, MEMORY_TAG, SCOUTS_TAG, INTERNAL_TAG, TASK_TAG];
 /**
  * An opening bracket, maybe `/`, `household`, at most 3 characters that are no letter or digit (any dash, `_`,
- * `.`, `:`, `/`, spaces), one of our names. Only ours, and only after a bracket: `household-size > 3` is text.
+ * `.`, `:`, `/`, spaces), one of the names of `tags` (each without its `household-`). Only those, and only after a
+ * bracket: `household-size > 3` is text.
  */
-const TAG = new RegExp(String.raw`[${OPENERS}]\s*\/?\s*household[^\p{L}\p{N}]{0,3}(?:${OURS})`, "u");
+const tagPattern = (tags: readonly string[]) => {
+  const names = [...new Set(tags.filter((tag) => tag.startsWith("household-")).map((tag) => tag.slice("household-".length).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))];
+  return new RegExp(String.raw`[${OPENERS}]\s*\/?\s*household[^\p{L}\p{N}]{0,3}(?:${names.length ? names.join("|") : "(?!)"})`, "u");
+};
+const CORE_PATTERN = tagPattern(CORE_TAGS);
 
 /**
  * NFKD (fullwidth and other compatibility forms become plain ones), without combining marks, default-ignorable,
@@ -58,11 +67,16 @@ const fold = (text: string) =>
  * protects the header's JSON line only; what keeps a message's content inside its `household-content` is this
  * guard, the pet's instruction that everything inside it is the message, and `> ` quoting for relayed content.
  * A per-prompt nonce in the tags would harden that further (worth it once guests arrive; not built). An inbound
- * message that carries a tag is not given to a pet; a pet's reply that does is refused.
+ * message that carries a tag is not given to a pet; a pet's reply that does is refused. `tags`: the tags refused
+ * (`CORE_TAGS` and every installed plugin's context tag, as the caller is given them); Household's own when absent.
  */
-export function carriesHouseholdTag(value: unknown): boolean {
-  if (typeof value === "string") return TAG.test(fold(value));
-  if (Array.isArray(value)) return value.some(carriesHouseholdTag);
-  if (value && typeof value === "object") return Object.entries(value).some(([key, inner]) => carriesHouseholdTag(key) || carriesHouseholdTag(inner));
+export function carriesHouseholdTag(value: unknown, tags: readonly string[] = CORE_TAGS): boolean {
+  return carries(value, tags === CORE_TAGS ? CORE_PATTERN : tagPattern(tags));
+}
+
+function carries(value: unknown, pattern: RegExp): boolean {
+  if (typeof value === "string") return pattern.test(fold(value));
+  if (Array.isArray(value)) return value.some((each) => carries(each, pattern));
+  if (value && typeof value === "object") return Object.entries(value).some(([key, inner]) => carries(key, pattern) || carries(inner, pattern));
   return false;
 }

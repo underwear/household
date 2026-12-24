@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { block, carriesHouseholdTag } from "../../src/core/tags";
+import { block, carriesHouseholdTag, CORE_TAGS } from "../../src/core/tags";
 
 const caught = (texts: string[]) => texts.map((text) => [text, carriesHouseholdTag(text)]);
 const all = (texts: string[], value: boolean) => texts.map((text) => [text, value]);
@@ -80,4 +80,13 @@ test("not caught: other household- words, our names with no opening bracket befo
   ];
   expect(caught(texts)).toEqual(all(texts, false));
   expect(carriesHouseholdTag({ kind: "text", text: "hi", external: { message: 1 } })).toBe(false);
+});
+
+test("the tags refused are the list given: Household's own when none is, a plugin's context tag when the list has it", () => {
+  expect(carriesHouseholdTag("<household-notes>")).toBe(false);
+  expect(carriesHouseholdTag("<household-notes>", [...CORE_TAGS, "household-notes"])).toBe(true);
+  expect(carriesHouseholdTag({ deep: ["x </household_notes> y"] }, [...CORE_TAGS, "household-notes"])).toBe(true);
+  expect(carriesHouseholdTag("<household-header>", [...CORE_TAGS, "household-notes"])).toBe(true);
+  expect(carriesHouseholdTag("<household-header>", [])).toBe(false); // an empty list refuses nothing, never everything
+  expect(carriesHouseholdTag("<household-notesy>", ["household-notes"])).toBe(true); // as the guard is: a prefix of a name is enough
 });
