@@ -270,7 +270,7 @@ test("disconnecting any kind's connection cancels what waits for approval on it 
   const connectors = buildConnectors(base);
   try {
     for (const connector of connectors) connector.setHouses([HOUSE]);
-    const labels: Record<string, string> = { google: "Google", microsoft: "Microsoft To Do", mail: "Email", slack: "Slack", whatsapp: "WhatsApp" };
+    const labels: Record<string, string> = { google: "Google", microsoft: "Microsoft To Do", mail: "email", slack: "Slack", whatsapp: "WhatsApp" };
     const service = base.writes.service;
     let made = 0;
     /** A record waiting for approval on `connection` of `kind`, carried out by nothing here (never decided). */
@@ -294,7 +294,8 @@ test("disconnecting any kind's connection cancels what waits for approval on it 
       expect([kind, response?.status]).toEqual([kind, 200]);
       for (const id of gone) {
         const record = store.approvals.get(id)!;
-        expect([kind, record.state, record.detail, record.data.cause]).toEqual([kind, "cancelled", `Its ${labels[kind]} account was disconnected, so this change was cancelled; nothing was done.`, true]);
+        const what = record.keyNamespace === "smtp" ? "this email was cancelled; nothing was sent" : "this change was cancelled; nothing was done";
+        expect([kind, record.state, record.detail, record.data.cause]).toEqual([kind, "cancelled", `its ${labels[kind]} account was disconnected, so ${what}.`, true]);
       }
       expect([kind, store.approvals.get(other)!.state]).toEqual([kind, "pending"]);
       service.cancel(other, "done with it");
@@ -312,10 +313,12 @@ test("the start's check of a change from before: its connection gone cancels it,
   try {
     for (const connector of connectors) connector.setHouses([HOUSE]);
     base.store.set("house.connectors.slack.v1", JSON.stringify([{ id: "slack-1", house: "home", pets: ["alice"] }]));
-    const record = (connection: string) => ({ provider: "connector:slack", house: "home", connection });
+    const record = (connection: string) => ({ provider: "connector:slack", house: "home", connection, keyNamespace: "writes" as const });
     expect(connectionGone(connectors, record("slack-1"))).toBeUndefined();
-    expect(connectionGone(connectors, record("slack-2"))).toBe("Its Slack account was disconnected, so this change was cancelled; nothing was done.");
-    expect(connectionGone(connectors, { provider: "connector:whatsapp", house: "home", connection: "x" })).toBeUndefined();
+    expect(connectionGone(connectors, record("slack-2"))).toBe("its Slack account was disconnected, so this change was cancelled; nothing was done.");
+    expect(connectionGone(connectors, { provider: "connector:whatsapp", house: "home", connection: "x", keyNamespace: "writes" })).toBeUndefined();
+    // An email: said as one, its connector in a sentence's words.
+    expect(connectionGone(connectors, { provider: "connector:mail", house: "home", connection: "mail-9", keyNamespace: "smtp" })).toBe("its email account was disconnected, so this email was cancelled; nothing was sent.");
     health.degrade(connectorKey("slack"), "connector Slack", "it could not be started");
     expect(connectionGone(connectors, record("slack-2"))).toBeUndefined();
   } finally { for (const connector of connectors) connector.stop(); }

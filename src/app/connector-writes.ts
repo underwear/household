@@ -650,14 +650,15 @@ export class ConnectorWrites {
     try { this.approval?.settled?.(caller, view(w), written); } catch { /* the change's record is what counts */ }
   }
   /**
-   * A connection disconnected (`provider`'s connection `connection` in workspace `house`; `label`, its kind's name for
-   * the owner): every change asked on it and not decided yet, a connector's own (an email) included, is cancelled now,
-   * saying so on its record, its card and to its bot. One being decided ends by its decision's own check.
+   * A connection gone (`provider`'s connection `connection` in workspace `house`; `label`, its kind's name for the owner
+   * as in a sentence): disconnected, or connected again as a new connection (`how`). Every change asked on it and not
+   * decided yet, a connector's own (an email) included, is cancelled now, saying so on its record, its card and to its
+   * bot. One being decided ends by its decision's own check.
    */
-  connectionRemoved(provider: ConnectorProvider, house: string, connection: string, label: string): void {
-    const detail = connectionRemovedDetail(label);
+  connectionRemoved(provider: ConnectorProvider, house: string, connection: string, label: string, how: "disconnected" | "reconnected" = "disconnected"): void {
     for (const record of this.store.list({ house })) {
-      if (record.provider === providerOf(provider) && record.connection === connection && isWaiting(record)) this.service.cancelFor(record.id, detail);
+      if (record.provider !== providerOf(provider) || record.connection !== connection || !isWaiting(record)) continue;
+      this.service.cancelFor(record.id, connectionRemovedDetail(label, how, record.keyNamespace === "smtp" ? "email" : "change"));
     }
   }
   stop() {

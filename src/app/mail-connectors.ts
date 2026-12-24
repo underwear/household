@@ -263,7 +263,7 @@ export class MailConnectors {
     const items = this.connections();
     if (!items.some(c => c.house === house && c.id === id)) throw new HouseholdError("Mail connection not found");
     // What waits for approval on it (a change, an email) is cancelled first, saying why (its card, its record, its bot).
-    this.writes?.connectionRemoved("mail", house, id, "Email");
+    this.writes?.connectionRemoved("mail", house, id, "email");
     this.abort(id); this.store.set(KEY, JSON.stringify(items.filter(c => c.house !== house || c.id !== id)));
   }
   /** Whether its connection `id` of workspace `house` is kept now (the start's check of what waited: `connectionGone`). */

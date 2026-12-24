@@ -121,7 +121,7 @@ test("restart: a Slack upload waiting stays waiting, its file a blob; decided wh
 }, 15_000);
 
 test("a Slack connection disconnected while a change waits cancels it saying so: on its record, its card and to its bot, in this run and after a restart; nothing sent", async () => {
-  const GONE = "Its Slack account was disconnected, so this change was cancelled; nothing was done.";
+  const GONE = "its Slack account was disconnected, so this change was cancelled; nothing was done.";
   const dir = tempDir();
   const lines: string[] = [];
   const settled = (_caller: unknown, write: ConnectorWriteView) => void lines.push(connectorWriteResult(write, new Date()).line);

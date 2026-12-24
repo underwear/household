@@ -279,10 +279,17 @@ export function noProviderDetail(data: unknown): string {
 }
 
 /**
- * Why a change was cancelled when the connection it was asked on was disconnected (while it waited, or while Household
- * was stopped), naming its connector (`label`, the kind's name for the owner).
+ * Why a change was cancelled when the connection it was asked on went: disconnected (while it waited, or while
+ * Household was stopped), or connected again (a new connection in its place: what it was asked on is gone). `label`:
+ * its connector's name for the owner, as in a sentence («Google», «email»); `what`: an email sent, or any other change.
+ * Lower-case: a card puts it after «Not sent: ».
  */
-export const connectionRemovedDetail = (label: string): string => `Its ${label} account was disconnected, so this change was cancelled; nothing was done.`;
+export function connectionRemovedDetail(label: string, how: "disconnected" | "reconnected" = "disconnected", what: "change" | "email" = "change"): string {
+  const done = what === "email" ? "sent" : "done";
+  return how === "disconnected"
+    ? `its ${label} account was disconnected, so this ${what} was cancelled; nothing was ${done}.`
+    : `its ${label} account was connected again, so this ${what} was cancelled; nothing was ${done}. Ask again.`;
+}
 
 /**
  * What becomes of a record at a start (p2-design.md §4): an ended one stays as it is; one being prepared is cancelled;

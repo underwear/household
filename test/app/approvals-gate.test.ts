@@ -336,7 +336,7 @@ test("a Slack message across a restart, through the real chat: a fresh card wher
 }, 30_000);
 
 test("a Slack change whose connection was disconnected while Household was stopped is cancelled at the start, saying so: its card closed with why, no fresh card, nothing posted", async () => {
-  const GONE = "Its Slack account was disconnected, so this change was cancelled; nothing was done.";
+  const GONE = "its Slack account was disconnected, so this change was cancelled; nothing was done.";
   const f = await householdFixture();
   f.runtime.output = () => "READY";
   const received: Received[] = [];

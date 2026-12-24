@@ -122,10 +122,11 @@ export type ConnectorService = Omit<Connector, "provider" | "label">;
  * Why a change waiting from the run before can't wait on (`restoredCheck`): the connection it was asked on is gone
  * (disconnected while Household was stopped), its connector working and sure of it. Undefined otherwise.
  */
-export function connectionGone(connectors: readonly Connector[], record: Pick<StoredApproval, "provider" | "house" | "connection">): string | undefined {
+export function connectionGone(connectors: readonly Connector[], record: Pick<StoredApproval, "provider" | "house" | "connection" | "keyNamespace">): string | undefined {
   const kind = connectors.find((each) => `connector:${each.provider}` === record.provider);
   if (!kind || record.connection === undefined) return undefined;
-  return kind.connected?.(record.house, record.connection) === false ? connectionRemovedDetail(kind.label) : undefined;
+  if (kind.connected?.(record.house, record.connection) !== false) return undefined;
+  return connectionRemovedDetail(kind.provider === "mail" ? "email" : kind.label, "disconnected", record.keyNamespace === "smtp" ? "email" : "change");
 }
 
 /** A service and what the daemon reaches it by (tests make a kind over fakes with it). */
