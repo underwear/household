@@ -132,6 +132,8 @@ export interface WebRoutesDeps {
   channelKinds: ChannelKinds;
   /** What checks their fields a form gives (a bot token: its shape, with Telegram) and says what a value is. */
   checks: ChannelChecks;
+  /** Why a channel of a kind is refused now, when it is a plugin's that is off or failed (`ChannelRegistry.refusal`). */
+  kindRefusal?: (kind: string) => string | undefined;
   /** Finds a workspace member's DM with a bot, for a channel to it. */
   messengers: Pick<MessengerSetup, "memberDm">;
   /** Their platforms (what an owner's id is). */
@@ -1065,6 +1067,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["POST", at("/channels"), async ({ request, params: [name] }) => {
       const { kind, chat, slackMember, owner: callerOwns, name: shown, note, pets, default: first, forwardGeneral, ...own } = await bodyOf(request, newChannelBody);
       if (slackMember !== undefined && kind !== "slack-private") throw new HouseholdError("Slack member is only for Slack channels.");
+      // A plugin's kind while the plugin is off or failed: said so, before anything else is weighed.
+      const refused = deps.kindRefusal?.(kind);
+      if (refused) throw new HouseholdError(refused);
       generalForwarding(deps.channelKinds, kind, forwardGeneral);
       ownFields(kind, own, { chat });
       const household = await config.load();
@@ -1096,6 +1101,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // the edit is refused under the config's lock, never written over that one.
       const { index, channel: known } = config.findChannel(household, name!, chat!);
       const id = config.channelRef(household, name!, index);
+      const refused = deps.kindRefusal?.(known.kind);
+      if (refused) throw new HouseholdError(refused);
       // A secret field left empty (the form never had it) stays as it is.
       for (const field of deps.channelKinds.get(known.kind)?.fields ?? []) if (field.secret && !own[field.key]?.trim()) delete own[field.key];
       ownFields(known.kind, own);

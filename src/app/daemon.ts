@@ -449,7 +449,7 @@ const msbPin = (env: Readonly<Record<string, string>>, identities: FolderIdentit
 export async function startDaemon(deps: DaemonDeps) {
   const { paths, config, agents, network, pets, events, messages, records, history, openChannels } = deps;
   /** The kinds and platforms known now: core's and those the plugins on describe (attached to the plugin host below). */
-  const channelRegistry = deps.channels ?? new ChannelRegistry();
+  const channelRegistry = deps.channels ?? new ChannelRegistry(deps.channelChecks);
   /**
    * Who has lost access now (`Revocations`): every point that admits an agent's request checks it. The gateway's own,
    * one and the same: a gateway checking another set would admit what the daemon revokes.
@@ -1174,7 +1174,7 @@ export async function startDaemon(deps: DaemonDeps) {
   });
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
   // their kinds' channels (`openChannels`, through this registry).
-  channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap() });
+  channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind) });
   // Adding a local plugin (from the CLI only): never from a folder a bot can write, bots' homes or Household's own.
   const pluginInstalls = new PluginInstalls({
     stateDir: paths.stateDir, host: plugins, records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
@@ -2545,7 +2545,8 @@ export async function startDaemon(deps: DaemonDeps) {
         config,
         agents,
         channelKinds: channelRegistry.liveKinds,
-        checks: deps.channelChecks,
+        checks: channelRegistry.liveChecks,
+        kindRefusal: channelRegistry.refusal,
         messengers,
         platforms: channelRegistry.livePlatforms,
         apply: applyConfig,
@@ -3068,8 +3069,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   }));
   // An edit that moves the web or agent port onto one a plugin holds now is refused (p3-design.md §4).
   // The kinds the config is parsed with and the messengers channels open through: core's and the plugins' on.
-  const channelRegistry = new ChannelRegistry();
-  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents())(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
+  const checks = channelChecks(telegramApi);
+  const channelRegistry = new ChannelRegistry(checks);
+  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents(), undefined, channelRegistry.platforms)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
   const signalled = Promise.withResolvers<void>();
   let stopping = false;
   const onSignal = (name: string) => {
@@ -3128,7 +3130,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       channels: channelRegistry,
       reservations,
       writtenBots,
-      channelChecks: channelChecks(telegramApi),
+      channelChecks: checks,
       telegramApi,
       sessions: store,
       webAssets: () => (COMPILED ? readWebBundle(join(releaseShare(), "web")) : buildWebBundle(WEB_ENTRY)),

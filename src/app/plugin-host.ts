@@ -1233,6 +1233,20 @@ export class PluginHost {
     return this.sorted().filter((entry) => entry.manifest && entry.state !== "failed").map((entry) => entry.manifest!);
   }
 
+  /**
+   * Why a channel of `kind` cannot be saved now, when an installed plugin provides that kind but is off or failed (its
+   * kinds are known only while it is on), in the owner's words; undefined for any other kind.
+   */
+  kindRefusal(kind: string): string | undefined {
+    for (const entry of this.sorted()) {
+      if (!entry.manifest?.provides.channelKinds?.includes(kind) || entry.described) continue;
+      return entry.state === "failed"
+        ? `channel kind ${kind} is plugin ${entry.label}'s, which failed (\`house plugin ls\` says why): fix or try it again first`
+        : `channel kind ${kind} is plugin ${entry.label}'s, which is off: turn it on first (Settings → Plugins, or \`house plugin enable ${entry.id}\`)`;
+    }
+    return undefined;
+  }
+
   /** The manifest of `id`, when it could be read. */
   manifestOf(id: string): PluginManifest | undefined { return this.entries.get(id)?.manifest; }
 

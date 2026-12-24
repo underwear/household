@@ -2,7 +2,7 @@ import { httpDescription } from "../channel-adapters/http";
 import { slack, slackPrivate } from "../channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../channel-adapters/telegram";
 import { web, webChat } from "../channel-adapters/web";
-import { channelName, type ChannelKinds, type ChannelKindSpec, type PlatformSpec } from "../core/channels";
+import { channelName, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type PlatformSpec } from "../core/channels";
 import { describedKinds, type MessengerContribution, type MessengerDescription } from "../core/messenger";
 import { unknownFeatures } from "../core/house-features";
 import { shownName } from "../core/names";
@@ -74,11 +74,36 @@ function liveMap<V>(current: () => ReadonlyMap<string, V>): ReadonlyMap<string, 
 export class ChannelRegistry {
   private described: () => readonly MessengerDescription[] = () => [];
   private contributed: () => ReadonlyMap<string, MessengerContribution> = () => new Map();
-  /** The plugins' descriptions and messengers from now on (the plugin host's). */
-  attach(source: { described(): readonly MessengerDescription[]; messengers(): ReadonlyMap<string, MessengerContribution> }): void {
+  private refused: (kind: string) => string | undefined = () => undefined;
+
+  /** `coreChecks`: core's kinds' field checks (`channelChecks`); the plugins' come with what they describe. */
+  constructor(private readonly coreChecks: ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> = new Map()) {}
+
+  /**
+   * The plugins' descriptions and messengers from now on (the plugin host's), and why a kind no plugin on describes
+   * is refused (`refusal`: the plugin it needs is off or failed).
+   */
+  attach(source: { described(): readonly MessengerDescription[]; messengers(): ReadonlyMap<string, MessengerContribution>; refusal?(kind: string): string | undefined }): void {
     this.described = () => source.described();
     this.contributed = () => source.messengers();
+    this.refused = (kind) => source.refusal?.(kind);
   }
+
+  /**
+   * Every kind's field checks: core's, and those the plugins on describe (each runs as the plugin's code, through
+   * `PluginHost.call`: the host wrapped it), by kind then by field key.
+   */
+  readonly checks = (): ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> => {
+    const extra = this.described();
+    if (extra.length === 0) return this.coreChecks;
+    const all = new Map(this.coreChecks);
+    for (const description of extra) for (const { spec, checks } of description.kinds) if (!all.has(spec.kind)) all.set(spec.kind, new Map(Object.entries(checks)));
+    return all;
+  };
+  /** `checks()` as a map read at every use (the web routes'). */
+  readonly liveChecks: ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> = liveMap(() => this.checks());
+  /** Why a channel of `kind` cannot be saved now, when a plugin that is off or failed is the one that provides it. */
+  readonly refusal = (kind: string): string | undefined => (this.kinds().has(kind) ? undefined : this.refused(kind));
   readonly kinds = (): ChannelKinds => merged(this.described()).kinds;
   readonly platforms = (): Platforms => merged(this.described()).platforms;
   /** `kinds()` as a map that reads it at every use: for what is handed one map once (the web routes). */
@@ -229,9 +254,13 @@ export const hostProblems = (host: HostCapacity, houses: House[]) =>
   houses.flatMap((house) => house.pets.flatMap((pet) => beyondHost(petResources(pet), host).map((problem) => `bot ${house.name}/${pet.name}: ${problem}`)));
 
 /** The ConfigStore's check beyond the schema: the pets' agents and models, what they are given on this host, the owners. */
-export const configCheck = (agents: Agents, host: HostCapacity = hostCapacity()) => (household: Household) => [
+/**
+ * What an edit through Household must not add. `platforms`: those known now (a running Household's registry, with the
+ * plugins' on: an owner on an enabled plugin's platform is no problem); core's when not given.
+ */
+export const configCheck = (agents: Agents, host: HostCapacity = hostCapacity(), platforms: () => Platforms = knownPlatforms) => (household: Household) => [
   ...agentCheck(agents)(household),
   ...hostProblems(host, household.houses),
-  ...ownerProblems(knownPlatforms(), household.houses),
+  ...ownerProblems(platforms(), household.houses),
   ...botKeyProblems(household.houses),
 ];

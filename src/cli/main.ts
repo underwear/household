@@ -97,7 +97,7 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  add or remove an allowlist entry: host, host:port (443 when left out),
                                  '*.example.com' (its subdomains at any depth, not example.com itself), or
                                  '*' / '*:*' (any public host on 443 / any port; never private addresses)
-  house channel add <workspace> --kind telegram-dm|telegram-private|telegram-group|telegram-plain-group|slack-private [--app-token -] --chat <id> [--bots a,b] [--default a] [--name <name>] [--note <text>]
+  house channel add <workspace> --kind telegram-dm|telegram-private|telegram-group|telegram-plain-group|slack-private|<a plugin's kind> [--app-token -] --chat <id> [--bots a,b] [--default a] [--name <name>] [--note <text>] [--setting <field>=<value>]...
                                  a chat of the workspace: a private chat with a bot (its token from @BotFather, pasted
                                  when asked or piped in, never on the command line; checked with Telegram as the web UI does; chat:
                                  your Telegram user id), its bots (default: who gets unaddressed messages, and General
@@ -515,6 +515,14 @@ async function main(argv: string[]): Promise<void> {
     const pets = values.pets?.split(",").map((pet) => pet.trim()).filter(Boolean);
     const { kind, chat, default: first, name } = values;
     if (kind === "http-endpoint") throw new UsageError("an HTTP endpoint (beta) has its own commands: house endpoint add");
+    // A kind a plugin brings is known only to the running Household: added through its API, its plugin's checks run
+    // there (and a plugin that is off or failed is said so). Its fields are given with --setting <field>=<value>.
+    if (!knownChannelKinds().has(kind)) {
+      const fields = Object.fromEntries((values.setting ?? []).map((pair) => { const at = pair.indexOf("="); if (at <= 0) throw new UsageError("a channel field is --setting <field>=<value>"); return [pair.slice(0, at), pair.slice(at + 1)]; }));
+      await api(paths, "POST", `/api/houses/${encodeURIComponent(args[1]!)}/channels`, { ...fields, kind, chat: chat.trim(), ...(pets ? { pets } : {}), ...(first ? { default: first } : {}), ...(name ? { name } : {}), ...(values.note?.trim() ? { note: values.note.trim() } : {}) });
+      say(`workspace '${args[1]}' is in chat ${chat} (bots: ${pets?.join(", ") || "none yet"})`);
+      return;
+    }
     // The shell's history and the process list keep a command line: a bot token is pasted (hidden) or piped in.
     if (values.token !== undefined) throw new UsageError("a bot token never goes on the command line, where the shell's history and the process list keep it: leave --token out, and paste it when asked (hidden) or pipe it in");
     // A kind whose app also has an app-level token (Socket Mode) takes both as secrets.

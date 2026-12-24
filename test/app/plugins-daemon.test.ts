@@ -2,11 +2,12 @@ import { expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { startDaemon, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
-import { knownChannelKinds } from "../../src/app/kinds";
+import { ChannelRegistry, configCheck, knownChannelKinds } from "../../src/app/kinds";
+import { VERSION } from "../../src/app/version";
 import { PortBook } from "../../src/app/plugin-host";
 import type { BundledPlugin } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
-import type { PluginContext, PluginServer } from "../../src/core/plugin";
+import type { PluginContext, PluginLib, PluginServer } from "../../src/core/plugin";
 import { ConfigStore } from "../../src/infra/config-store";
 import { callControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
@@ -95,6 +96,62 @@ test("a plugin that fails its activation leaves the daemon running, and says why
     const status = await callControl<StatusReport>(paths.socket, "/status");
     expect(status!.state).toBe("running");
     expect(status!.plugins).toEqual([{ id: "broken", label: "Broken", state: "failed", reason: expect.stringMatching(/^activate failed \(ref [0-9a-f]{8}\)$/) }]);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+/** A messenger plugin (kind chat-room on platform chat) whose token check runs as its code. */
+function rooms(): BundledPlugin {
+  const [major, minor] = VERSION.split(".").map(Number) as [number, number];
+  return {
+    manifest: { name: "household-plugin-rooms", version: "1.0.0", type: "module", engines: { household: `>=${major}.${minor}.0 <${major}.${minor + 1}.0` }, household: { id: "rooms", label: "Rooms", description: "Chat rooms.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] } } },
+    load: async () => ({
+      describe: (lib: PluginLib) => ({
+        messenger: {
+          platforms: [{ platform: "chat", label: "Chat", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Chat user id" }, valid: (id: string) => /^[a-z]+$/.test(id) }],
+          kinds: [{
+            spec: { kind: "chat-room", platform: "chat", audience: "group", label: "Chat room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [{ key: "token", label: "Room token", secret: true }] },
+            schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }),
+            checks: { token: {
+              accept: async (value: string) => {
+                if (value === "boom") throw new Error("the check exploded at /Users/someone/rooms/check.ts");
+                if (!value.startsWith("room-")) throw lib.userError("a room token starts with room-");
+                return { value, identity: value, shown: "a room token" };
+              },
+              identityOf: (value: string) => (value.startsWith("room-") ? value : undefined),
+              describe: () => null,
+            } },
+          }],
+        },
+      }),
+      activate: () => ({ messenger: { reconcile: (wanted: { id: string }[]) => new Map(wanted.map(({ id }) => [id, { channel: new FakeChannel() }])) } }),
+    }),
+  };
+}
+
+test("a plugin kind's field checks run as its code when a channel is saved; its platform's owners are no problem while it is on; off, both are refused in words", async () => {
+  const { paths, deps } = setup([rooms()]);
+  const registry = new ChannelRegistry(new Map());
+  const config = new ConfigStore(paths.configFile, registry.kinds, configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }, registry.platforms));
+  await config.createHouse("work");
+  const daemon = await startDaemon({ ...deps, config, channels: registry });
+  const post = (body: Record<string, unknown>) => callControl<{ status: number; body: { error?: string } }>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/channels", body });
+  try {
+    expect((await post({ kind: "chat-room", chat: "lobby", token: "nope", pets: [] }))!).toEqual({ status: 400, body: { error: "a room token starts with room-" } });
+    const exploded = (await post({ kind: "chat-room", chat: "lobby", token: "boom", pets: [] }))!;
+    expect(exploded.status).toBe(400);
+    expect(exploded.body.error).toMatch(/^plugin Rooms: describe\.messenger\.kinds\[0\]\.checks\.token\.accept failed \(ref [0-9a-f]{8}\)$/);
+    expect((await post({ kind: "chat-room", chat: "lobby", token: "room-1", pets: [] }))!.status).toBe(201);
+    expect((await config.load()).houses[0]!.channels.find((channel) => channel.kind === "chat-room")).toMatchObject({ chat: "lobby", token: "room-1" });
+    // An owner on its platform, while it is on: taken as any owner is.
+    await config.addOwner("work", "chat", "boss");
+
+    await config.setPlugin("rooms", { enabled: false });
+    await callControl(paths.socket, "/reload");
+    expect((await post({ kind: "chat-room", chat: "hall", token: "room-2", pets: [] }))!).toEqual({ status: 400, body: { error: "channel kind chat-room is plugin Rooms's, which is off: turn it on first (Settings → Plugins, or `house plugin enable rooms`)" } });
+    // With no plugin on to provide its platform, a new owner there is refused as before.
+    await expect(config.addOwner("work", "chat", "other")).rejects.toThrow("unknown platform 'chat'");
   } finally {
     await daemon.stop();
   }
