@@ -2614,6 +2614,7 @@ export async function startDaemon(deps: DaemonDeps) {
         checks: channelRegistry.liveChecks,
         kindRefusal: channelRegistry.refusal,
         kindPlugin: channelRegistry.needs,
+        platformPlugin: (platform) => plugins.offOwner("platform", platform),
         messengers,
         platforms: channelRegistry.livePlatforms,
         apply: applyConfig,

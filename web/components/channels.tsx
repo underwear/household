@@ -84,6 +84,9 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
                     {/* One whose kind refuses its settings shows none of them, only that they need fixing (and why, below). */}
                     {channel.unavailable === "fields"
                       ? "Settings need fixing"
+                      // Its kind's plugin installed but not on: nothing of its own fields is known (why, below).
+                      : channel.needs
+                      ? `unavailable: plugin ${channel.needs.label} is ${channel.needs.failed ? "not working" : "off"}`
                       // plugin-ids: the HTTP endpoint's own summary, kept in web/ until plugins bring their views (p3-design.md §1)
                       : channel.kind === "http-endpoint"
                       ? endpointSummary(channel)
