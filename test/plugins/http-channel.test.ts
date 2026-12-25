@@ -715,7 +715,10 @@ test("closing waits for the log: the counts not said yet are written before the 
   const stalled = listenerOn(stuck, Date.now, 10, options({ flushMs: 1, drainMs: 50 }));
   const other = setup({ waitSeconds: 0 }, stalled);
   expect((await other.ask({ text: "hi" }, {})).status).toBe(401);
-  await other.channel.stop(); // the log never answers: a stop that waited for it would never end, so no clock is needed
+  // The log never answers: its drainMs (50) ends the stop, well before the 2000 ms default would.
+  const at = Date.now();
+  await other.channel.stop();
+  expect(Date.now() - at).toBeLessThan(1_500);
 });
 
 test("a request handled once the listener is closed is not counted: its counts are said already", async () => {

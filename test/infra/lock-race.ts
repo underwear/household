@@ -21,10 +21,13 @@ async function firstLine(stream: ReadableStream<Uint8Array>): Promise<string> {
  */
 export async function raceTakers(kind: "daemon" | "backup", dir: string, count = 8): Promise<string[]> {
   const runs = Array.from({ length: count }, () => Bun.spawn(["bun", taker, kind, dir], { stdin: "pipe", stdout: "pipe", stderr: "pipe" }));
-  const outputs = await Promise.all(runs.map((run) => firstLine(run.stdout)));
-  for (const run of runs) {
-    try { await run.stdin.end(); } catch { /* a refused taker has exited already */ }
+  try {
+    return await Promise.all(runs.map((run) => firstLine(run.stdout)));
+  } finally {
+    // Let go whatever happened (a read that failed too): no winner is left holding its lock.
+    for (const run of runs) {
+      try { await run.stdin.end(); } catch { /* a refused taker has exited already */ }
+    }
+    await Promise.all(runs.map((run) => run.exited));
   }
-  await Promise.all(runs.map((run) => run.exited));
-  return outputs;
 }

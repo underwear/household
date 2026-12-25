@@ -301,9 +301,12 @@ test.each([
   for (let run = 0; run < 2; run++) {
     const go = join(tempDir(), "go");
     const started = await start(dirs, { END_GO: go });
-    expect(started.running).toBe(true); // its start finished: the plugin ends it afterwards
-    expect(marker(paths.stateDir).running).toMatchObject({ pid: started.proc.pid, local: ["later"] });
-    writeFileSync(go, "");
+    try {
+      expect(started.running).toBe(true); // its start finished: the plugin ends it afterwards
+      expect(marker(paths.stateDir).running).toMatchObject({ pid: started.proc.pid, local: ["later"] });
+    } finally {
+      writeFileSync(go, ""); // ended whatever was found: never a daemon left running
+    }
     // Its end, waited for as it comes (the test's own time bounds it).
     await started.proc.exited;
   }

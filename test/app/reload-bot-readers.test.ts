@@ -224,18 +224,21 @@ test("an inbox's bot given to a channel: the channel reads it only once the inbo
 
 test("a slow delivery in another workspace's inbox, stopped by the same reload, never holds up a channel taking an inbox's bot", async () => {
   const { api, inboxReads, feedReads, reload, channelReads, violations } = await daemon(yaml({ group: false, inbox: X, home: true }));
-  // Home's DM takes half a minute per post: well past what the channel below takes to read, however slow the machine.
-  api.slow("sendMessage", 30_000, "444");
-  await waitFor(() => inboxReads.includes("222") && feedReads.length > 0, 5000);
-  await Bun.sleep(200); // the feed's run is posting its news now
-  const at = Date.now();
-  // Work's inbox goes, its group on the inbox's bot comes; home's feed goes too, mid-delivery.
-  expect(await reload(yaml({ group: true }) + `  home:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "${HOME}", chat: 2, pets: []}\n`)).toBe("applied");
-  await waitFor(() => channelReads("222").length > 0, 10_000);
-  expect(Date.now() - at).toBeLessThan(10_000); // not after the half-minute post
-  expect(api.conflicts).toEqual([]);
-  expect(violations).toEqual([]);
-  await api.stop(); // the post still under way ends with the fake's server (the daemon's stop waits for it)
+  try {
+    // Home's DM takes half a minute per post: well past what the channel below takes to read, however slow the machine.
+    api.slow("sendMessage", 30_000, "444");
+    await waitFor(() => inboxReads.includes("222") && feedReads.length > 0, 5000);
+    await Bun.sleep(200); // the feed's run is posting its news now
+    const at = Date.now();
+    // Work's inbox goes, its group on the inbox's bot comes; home's feed goes too, mid-delivery.
+    expect(await reload(yaml({ group: true }) + `  home:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "${HOME}", chat: 2, pets: []}\n`)).toBe("applied");
+    await waitFor(() => channelReads("222").length > 0, 10_000);
+    expect(Date.now() - at).toBeLessThan(10_000); // not after the half-minute post
+    expect(api.conflicts).toEqual([]);
+    expect(violations).toEqual([]);
+  } finally {
+    await api.stop(); // the post still under way ends with the fake's server (the daemon's stop waits for it)
+  }
 }, 15_000);
 
 test("a channel whose bot's old reader is slow to stop waits for it in the background: after the wait it says so and is not running, then reads by itself, no reload, the problem gone", async () => {

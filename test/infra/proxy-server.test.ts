@@ -382,9 +382,10 @@ test("an oversize request head is denied and logged", async () => {
 test("after a 403 the proxy drops the socket even if the client never sends its FIN", async () => {
   useRules([]);
   expect(await stubbornClient("CONNECT example.com:443 HTTP/1.1\r\n\r\n")).toContain(NOT_ALLOWED);
-  // Dropped once lingerMs (150) is over: looked at until then, as a busy machine can fire that timer late.
+  // Dropped once lingerMs (150) is over: looked at until then, as a busy machine can fire that timer late, but given up
+  // well before the 2000 ms default linger, which a proxy that ignored its setting would wait out.
   let open = await openConnections();
-  for (const deadline = Date.now() + 2000; open > 0 && Date.now() < deadline; open = await openConnections()) await Bun.sleep(20);
+  for (const deadline = Date.now() + 1000; open > 0 && Date.now() < deadline; open = await openConnections()) await Bun.sleep(20);
   expect(open).toBe(0);
 });
 
