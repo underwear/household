@@ -27,4 +27,8 @@ test("a source that declares no reminder days is never reminded of; what the sou
   expect(text).not.toContain("<script>");
   expect(text).not.toContain("<i>");
   expect(text).toContain("X &lt;b&gt;sign-in&lt;/b&gt; <b>k</b> (&lt;script&gt;a@b&lt;/script&gt;) ends tomorrow");
+  // Once it has ended, the service's name is escaped too.
+  const ended = signinReminder(forged, "k", { endsAt: now - DAY }, now, undefined)!.text;
+  expect(ended).toBe("X &lt;b&gt;sign-in&lt;/b&gt; <b>k</b> has ended: bots on it get no answers from &lt;i&gt;S&lt;/i&gt;. Sign in again: Keys → k → Sign in again, or <code>house key signin x-signin k</code>.");
+  expect(ended).not.toContain("<i>");
 });
