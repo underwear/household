@@ -5,7 +5,7 @@ import { daemonWatch } from "../../src/cli/telegram/setup-watch";
 import type { Contact, FoundGroup } from "../../src/core/onboarding";
 import { serveControl } from "../../src/infra/control-socket";
 import type { Paths } from "../../src/infra/paths";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 
 const stops: (() => Promise<void>)[] = [];
 /** Where the daemon's setup wait is, as `house onboard` finds it for a kind: its messenger plugin's setup. */
@@ -70,8 +70,7 @@ test("Ctrl-C while the daemon waits for a bot ends the daemon's wait before the 
   const { paths, calls } = await daemon([{ status: "waiting", needsGroup: false }]);
   const keys = interrupts();
   const watching = daemonWatch(paths, { path: PLUGIN_WATCH, everyMs: 5, interrupts: keys })("4242:token", { group: false, signal: new AbortController().signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" });
-  await Bun.sleep(30);
-  expect(keys.handlers.size).toBe(1);
+  await waitFor(() => keys.handlers.size === 1); // set once the daemon's wait is made: an answer over its socket
   keys.press();
   expect(await watching).toBe("timeout");
   expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/api/plugins/telegram/setup/watch/w1" });
@@ -83,13 +82,14 @@ test("Ctrl-C while the daemon waits for a bot ends the daemon's wait before the 
   const slow = await daemon([{ status: "waiting", needsGroup: false }], 1000);
   const later = interrupts();
   const stuck = daemonWatch(slow.paths, { path: PLUGIN_WATCH, everyMs: 5, cleanupMs: 50, interrupts: later })("4242:token", { group: false, signal: new AbortController().signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" });
-  await Bun.sleep(30);
+  await waitFor(() => later.handlers.size === 1);
   const at = Date.now();
   later.press();
   await stuck;
   await Bun.sleep(5);
   expect(later.exits).toEqual([130]);
-  expect(Date.now() - at).toBeLessThan(500);
+  // Below the DELETE's second: an exit that waited for its answer could not come sooner.
+  expect(Date.now() - at).toBeLessThan(1000);
   // A watch that ended by itself leaves no handler, and exits nothing.
   const done = await daemon([{ status: "ready", needsGroup: false, contact: { id: "1", name: "Oleg" } }]);
   const quiet = interrupts();

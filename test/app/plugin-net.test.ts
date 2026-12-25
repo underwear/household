@@ -607,10 +607,11 @@ describe("bounds", () => {
   });
 
   test("resolving counts in the request's time", async () => {
-    const { fetch, dials } = net({ dns: { "late.example.net": () => new Promise<string[]>((resolve) => setTimeout(() => resolve([API]), 1_000)) } });
+    // The name resolves only after ten seconds: a request cut at its 0.1 s ends well before that, however slow the machine.
+    const { fetch, dials } = net({ dns: { "late.example.net": () => new Promise<string[]>((resolve) => setTimeout(() => resolve([API]), 10_000)) } });
     const started = Date.now();
     expect(await rejection(fetch("https://late.example.net/echo", { timeoutMs: 100 }))).toBe("plugin Fixture could not reach late.example.net: the request took longer than 0.1 s");
-    expect(Date.now() - started).toBeLessThan(600);
+    expect(Date.now() - started).toBeLessThan(4_000);
     expect(dials).toEqual([]);
   });
 

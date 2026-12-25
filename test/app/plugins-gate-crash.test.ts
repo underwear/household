@@ -154,11 +154,14 @@ test("two crash loops soon after starting, from no plugin's code: the third star
 }, 60_000);
 
 test("a rejection nothing handled from a local plugin's code once Household runs: Household runs on, that plugin is failed by ref, the others work", async () => {
-  // Its activation leaves a timer whose promise fails after the start finished.
-  const { dirs } = household("stray", "export const activate = (ctx) => { ctx.timers.timeout(() => { void Promise.reject(new Error(\"a stray from the plugin\")); }, 300); return undefined; };\n");
-  const started = await start(dirs);
+  // Its activation leaves a timer whose promise fails once the test says so (`STRAY_GO` made), after the start finished:
+  // never on a time of its own, which a loaded machine may still be starting at (and a stray then ends the start).
+  const { dirs } = household("stray", "export const activate = (ctx) => { const stop = ctx.timers.interval(async () => { if (!(await Bun.file(process.env.STRAY_GO).exists())) return; stop(); void Promise.reject(new Error(\"a stray from the plugin\")); }, 25); return undefined; };\n");
+  const go = join(tempDir(), "go");
+  const started = await start(dirs, { STRAY_GO: go });
   try {
     expect(started.running).toBe(true);
+    writeFileSync(go, "");
     const plugins = async () => Object.fromEntries(((await callControl<{ status: number; body: { plugins: { id: string; state: string; reason?: string }[] } }>(started.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins).map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state]));
     const deadline = Date.now() + 5000;
     while ((await plugins()).stray === "active" && Date.now() < deadline) await Bun.sleep(25);
@@ -265,7 +268,13 @@ test("a SIGKILL that follows a slow SIGTERM during a start, twice, counts for no
       await Bun.sleep(20);
     }
     proc.kill("SIGTERM");
-    await Bun.sleep(100); // its stop waits for the load
+    // Its stop waits for the load: the SIGKILL comes once the SIGTERM is recorded (never on a time: a loaded machine
+    // may not have handled it yet, and a SIGKILL alone is a death).
+    const signalled = () => { try { return (marker(paths.stateDir).start as { signalled?: boolean } | undefined)?.signalled === true; } catch { return false; } };
+    while (!signalled()) {
+      if (Date.now() > deadline || proc.exitCode !== null) { proc.kill(); throw new Error("its SIGTERM was never recorded"); }
+      await Bun.sleep(20);
+    }
     proc.kill("SIGKILL");
     await proc.exited;
     expect(proc.signalCode).toBe("SIGKILL");
@@ -285,12 +294,19 @@ test.each([
   ["process.exit(0)", "process.exit(0)"],
   ["SIGKILL to itself", "process.kill(process.pid, \"SIGKILL\")"],
   ["abort()", "process.abort()"],
-])("a local plugin that ends Household with no trace of itself a few seconds after its start finished (%s), twice: the third start keeps the local plugins off (D-75)", async (_how, code) => {
-  const { dirs, paths } = household("later", `export const activate = (ctx) => { ctx.timers.timeout(() => ${code}, 2500); return undefined; };\n`);
+])("a local plugin that ends Household with no trace of itself after its start finished (%s), twice: the third start keeps the local plugins off (D-75)", async (_how, code) => {
+  // It ends Household once the test says so (`END_GO` made), after its start finished: never on a time of its own, which
+  // a loaded machine may still be starting at.
+  const { dirs, paths } = household("later", `export const activate = (ctx) => { const go = process.env.END_GO; if (go) ctx.timers.interval(async () => { if (await Bun.file(go).exists()) ${code}; }, 25); return undefined; };\n`);
   for (let run = 0; run < 2; run++) {
-    const started = await start(dirs);
-    expect(started.running).toBe(true); // its start finished: the plugin ends it afterwards
-    expect(marker(paths.stateDir).running).toMatchObject({ pid: started.proc.pid, local: ["later"] });
+    const go = join(tempDir(), "go");
+    const started = await start(dirs, { END_GO: go });
+    try {
+      expect(started.running).toBe(true); // its start finished: the plugin ends it afterwards
+      expect(marker(paths.stateDir).running).toMatchObject({ pid: started.proc.pid, local: ["later"] });
+    } finally {
+      writeFileSync(go, ""); // ended whatever was found: never a daemon left running
+    }
     // Its end, waited for as it comes (the test's own time bounds it).
     await started.proc.exited;
   }

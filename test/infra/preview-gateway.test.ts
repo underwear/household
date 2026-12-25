@@ -134,8 +134,11 @@ describe("preview isolation", () => {
       expect(refused.status).toBe(502);
       expect(dials).toBe(65); // initial reachability probe + 64 active
       await responses.pop()!.body!.cancel();
-      await Bun.sleep(10);
-      responses.push(await fetch(preview.url));
+      // Its place frees once the gateway has seen the connection close, through sockets: asked again until then (a
+      // refusal dials nothing).
+      let next = await fetch(preview.url);
+      for (const deadline = Date.now() + 2000; next.status === 502 && Date.now() < deadline; next = await fetch(preview.url)) await Bun.sleep(20);
+      responses.push(next);
       expect(responses.at(-1)!.status).toBe(200);
       expect(dials).toBe(66);
     } finally { for (const response of responses) await response.body?.cancel(); await preview.close(); await app.stop(true); }

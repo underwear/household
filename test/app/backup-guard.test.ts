@@ -10,6 +10,7 @@ import { runCommand } from "../../src/infra/process";
 import { rename } from "node:fs/promises";
 import { tempDir } from "../helpers";
 import { FakeRuntime } from "./fake-runtime";
+import { raceTakers } from "../infra/lock-race";
 
 const dead = () => false;
 const alive = () => true;
@@ -52,14 +53,12 @@ test("a holder whose lock was taken over (it slept past the limit) stops: it wri
 });
 
 test("a stale lock taken over by many processes at once: exactly one wins, the others are refused by it", async () => {
-  const taker = join(import.meta.dir, "backup-lock-taker.ts");
   // A few rounds: a race between takers shows only now and then.
   for (let round = 0; round < 6; round++) {
     const stateDir = tempDir();
     // Its holder failed and said so: stale for every taker at once.
     writeFileSync(join(stateDir, "backup.lock"), JSON.stringify({ pid: process.pid, nonce: "0".repeat(32), kind: "export", mode: "standalone", started: "2026-11-03T21:15:07.000Z", heartbeat: Date.now(), failed: true }));
-    const runs = Array.from({ length: 8 }, () => Bun.spawn(["bun", taker, stateDir], { stdout: "pipe", stderr: "pipe" }));
-    const outputs = await Promise.all(runs.map(async (run) => { await run.exited; return (await new Response(run.stdout).text()).trim(); }));
+    const outputs = await raceTakers("backup", stateDir);
     expect(outputs.filter((output) => output === "won")).toHaveLength(1);
     expect(outputs.filter((output) => output !== "won").every((output) => output.startsWith("refused: a backup is running"))).toBe(true);
     expect(readdirSync(stateDir)).toEqual([]);
