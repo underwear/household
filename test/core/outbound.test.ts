@@ -190,4 +190,10 @@ describe("HOUSEHOLD_OUTBOUND_ORIGINS", () => {
     expect(problems).toHaveLength(4);
     expect(parseOutboundOrigins(undefined)).toEqual({ origins: new Map(), problems: [] });
   });
+
+  test("a local name (.test, .local, localhost) is said to be one, which can never be an outbound host; left out", () => {
+    const { origins, problems } = parseOutboundOrigins("api.test=http://127.0.0.1:9911,Printer.Local:8443=http://127.0.0.1:1,nas=http://127.0.0.1:2");
+    expect(origins.size).toBe(0);
+    expect(problems).toEqual(["api.test", "printer.local", "nas"].map((host) => `HOUSEHOLD_OUTBOUND_ORIGINS: "${host}" is a local name (.test, .local, localhost, a one-label name and the like), and a local name can never be an outbound host: map a public name instead (api.example.org=http://127.0.0.1:port); left out`));
+  });
 });
