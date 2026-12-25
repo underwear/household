@@ -303,7 +303,7 @@ test('a Slack-launched scout stays in its origin channel, including owner cards 
  });
  config.houses[0]!.channels=[
   {kind:'telegram-private',chat:'123',token:'test',pets:['parent']},
-  {kind:'slack-private',chat:'TTEST:DTEST',token:'test',appToken:'test',pets:['parent']},
+  {kind:'slack-private',chat:'TTEST:DTEST',token:'test',fields:{appToken:'test'},pets:['parent']},
  ];
  const {id}=await scouts.spawn(parent,{scout:'helper',task:'Stay in Slack'});await settle();
  current='telegram-private:123';
@@ -380,7 +380,7 @@ test('a calling place that names another channel by its turn in the queue refuse
  const {scouts,config}=fixture(true,{place:(_h,_p,place)=>{asked.push(place);return asked.length===1
   ?{channel:'slack-private:T:D',origin:'pet:parent@slack-private:T:D',publicOrigin:'pet:parent@c2'}
   :{channel:'telegram-private:1',origin:'pet:parent@telegram-private:1',publicOrigin:'pet:parent@c2'};}});
- config.houses[0]!.channels.push({kind:'slack-private',chat:'T:D',token:'test',appToken:'test',pets:['parent']}); // still saved: Chat is what moved
+ config.houses[0]!.channels.push({kind:'slack-private',chat:'T:D',token:'test',fields:{appToken:'test'},pets:['parent']}); // still saved: Chat is what moved
  await expect(scouts.spawn(parent,{scout:'helper',task:'Test'})).rejects.toThrow('The calling conversation is no longer available');
  expect(asked).toEqual([undefined,'pet:parent@c2']); // checked again by the place it captured, not the pet's turn now
  expect(scouts.list('work')).toEqual([]);
@@ -394,7 +394,7 @@ test('a launch card that lands in another channel keeps the run\'s origin: the c
  });
  config.houses[0]!.channels=[
   {kind:'telegram-private',chat:'1',token:'test',pets:['parent']},
-  {kind:'slack-private',chat:'T:D',token:'test',appToken:'test',pets:['parent']},
+  {kind:'slack-private',chat:'T:D',token:'test',fields:{appToken:'test'},pets:['parent']},
  ];
  const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();
  expect(scouts.run('work',id)).toMatchObject({channel:'slack-private:T:D',originPlace:'pet:parent@slack-private:T:D',announcement:{place:'pet:parent@telegram-private:1',ref:'launch-card'}});
@@ -410,7 +410,7 @@ test('explicit scout places pin launch cards while later scout cards use its own
   place:()=>({channel:'slack-private:T:D',origin:'inbox@slack-private:T:D',publicOrigin:'inbox@c2'}),
   choose:async(caller,_card,_signal,_channel,origin)=>{chosen.push({pet:caller.pet,origin});return 'yes';},
  });
- config.houses[0]!.channels.push({kind:'slack-private',chat:'T:D',token:'test',appToken:'test',pets:['parent']});
+ config.houses[0]!.channels.push({kind:'slack-private',chat:'T:D',token:'test',fields:{appToken:'test'},pets:['parent']});
  const run=await scouts.spawn(parent,{scout:'helper',task:'test',place:'inbox@c2',placement:'thread'});await settle();
  expect(run.place).toBe(`pet:${run.id}@c2`);
  expect(chosen[0]).toEqual({pet:'parent',origin:'inbox@slack-private:T:D'});

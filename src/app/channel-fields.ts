@@ -90,7 +90,8 @@ async function slackApps(houses: House[], slackApi: string | undefined): Promise
   const findings: BotFinding[] = [];
   for (const house of houses) for (const channel of house.channels) {
     if (channel.kind !== "slack-private" || channel.unavailable) continue;
-    const { ok, text } = await checkSlackTokens(channel.token, channel.appToken, channel.chat, slackApi);
+    const appToken = channel.fields?.appToken;
+    const { ok, text } = await checkSlackTokens(channel.token, typeof appToken === "string" ? appToken : undefined, channel.chat, slackApi);
     findings.push({ ok, text: `workspace ${house.name}, Slack channel ${channel.name ?? channel.chat}: ${text}` });
   }
   return findings;

@@ -3,9 +3,16 @@
  * and seen by the daemon only as a `Connector`. A kind's name belongs here and in its own modules
  * (`app/<kind>-connector…`), not in the daemon.
  */
-import type { FailClosedShape } from "../core/connector-lists";
+import type { AdoptedBinding, FailClosedShape } from "../core/connector-lists";
+import { GOOGLE_FAIL_CLOSED, googleAdopted } from "../core/google-connectors";
+import { MAIL_FAIL_CLOSED, mailAdopted } from "../core/mail-connectors";
+import { MICROSOFT_FAIL_CLOSED, microsoftAdopted } from "../core/microsoft-connectors";
+import { SLACK_FAIL_CLOSED, slackAdopted } from "../core/slack-connectors";
+import { WHATSAPP_FAIL_CLOSED, whatsappAdopted } from "../core/whatsapp-connectors";
 import { ASKED_CHANGE, ASKED_EMAIL, askedFor, connectionRemovedDetail, type ApprovalOperationDescriptor } from "../core/approval-records";
 import type { ConnectorSummary } from "../core/connectors";
+import { connectorAccessSchema, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
+import { tabled, type RouteEntry } from "./route-table";
 import { HouseholdError } from "../core/errors";
 import type { House } from "../core/household";
 import type { PetIdentity } from "../infra/agent-api";
@@ -14,6 +21,7 @@ import { basisPreview, type StoredApproval } from "../infra/approval-store";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorProvider, ConnectorWrites } from "./connector-writes";
+import type { ConnectorBindings } from "./connector-host";
 import type { CallerGate } from "./revocations";
 import type { ToolProvider } from "./agent-routes";
 import { ProviderHealth, connectorKey, toolsKey } from "./provider-health";
@@ -83,6 +91,11 @@ export interface Connector {
   ending?(record: StoredApproval): string | undefined;
   /** Whether its connection `id` of workspace `house` is kept now; undefined while it can't tell (not working). */
   connected?(house: string, id: string): boolean | undefined;
+  /**
+   * The owner's choice of connection `id`'s bots and access (the generic access route, p4-design.md §3.2), checked as
+   * its own edit checks it, work under way through it stopped; its view after. One not working throws `ConnectorNotWorking`.
+   */
+  access?(house: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy): unknown;
   stop(): void;
 }
 
@@ -98,6 +111,8 @@ export interface ConnectorOptions {
   writes: ConnectorWrites;
   /** The caller's live incarnation: what a sign-in under way binds, and a write is stamped with. */
   incarnation: (caller: PetIdentity) => string | undefined;
+  /** Who uses each connection, and how: Household's records every kind reads and writes bindings through. */
+  bindings: ConnectorBindings;
   /** The admission every connector checks a caller against (`revocations`). */
   gate: CallerGate;
   /** The owner's cards for an email to send. */
@@ -131,10 +146,12 @@ export function connectionGone(connectors: readonly Connector[], record: Pick<St
 }
 
 /** A service and what the daemon reaches it by (tests make a kind over fakes with it). */
-export function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "closing" | "ending" | "connected"> & { accounts(caller: PetIdentity): { id: string }[]; connected?(house: string, id: string): boolean; repost?(ids: readonly string[]): Promise<void>; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined; ending?(record: StoredApproval): string | undefined }>(
+export function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "closing" | "ending" | "connected" | "access"> & { accounts(caller: PetIdentity): { id: string }[]; connected?(house: string, id: string): boolean; repost?(ids: readonly string[]): Promise<void>; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined; ending?(record: StoredApproval): string | undefined }>(
   service: S, routes: (service: S) => ConnectorRoutes, tools: (service: S) => McpTool<PetIdentity>[],
+  access?: (service: S, house: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => unknown,
 ): ConnectorService {
   return {
+    ...(access ? { access: (house: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => access(service, house, id, pets, writePolicy) } : {}),
     setHouses: (houses) => service.setHouses(houses),
     accounts: (caller) => service.accounts(caller),
     tools: () => tools(service),
@@ -168,17 +185,17 @@ export interface ConnectorKind {
 
 /** Every kind of connector, in the order they are told of a reload, forget a bot and stop. WhatsApp only with its store. */
 export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
-  const { store, writes, incarnation } = options;
+  const { store, writes, incarnation, bindings } = options;
   // Mail and Google share one pair of file stores, Slack and WhatsApp have their own each.
   let mailFiles: ConnectorFiles | undefined;
   const shared = () => (mailFiles ??= options.files());
   const whatsapp = options.whatsapp;
   return [
-    { provider: "google", label: "Google", approvals: GOOGLE_APPROVAL_OPERATIONS, build: (gate) => connector(new GoogleConnectors(store, { writes, files: shared(), incarnation, gate }), googleConnectorRoutes, googleConnectorTools) },
-    { provider: "microsoft", label: "Microsoft To Do", approvals: MICROSOFT_APPROVAL_OPERATIONS, build: (gate) => connector(new MicrosoftConnectors(store, { writes, incarnation, gate }), microsoftConnectorRoutes, microsoftConnectorTools) },
-    { provider: "mail", label: "Email", approvals: MAIL_APPROVAL_OPERATIONS, build: (gate) => connector(new MailConnectors(store, { files: shared(), approval: options.mailApproval, writes, incarnation, gate }), mailConnectorRoutes, mailConnectorTools) },
-    { provider: "slack", label: "Slack", approvals: SLACK_APPROVAL_OPERATIONS, build: (gate) => connector(new SlackConnectors(store, { files: options.files(), writes, incarnation, gate }), slackConnectorRoutes, slackConnectorTools) },
-    ...(whatsapp ? [{ provider: "whatsapp", label: "WhatsApp", approvals: WHATSAPP_APPROVAL_OPERATIONS, build: (gate) => connector(new WhatsAppConnectors(store, { data: whatsapp, files: options.files(), writes, log: options.log, incarnation, gate }), whatsappConnectorRoutes, whatsappConnectorTools) } satisfies ConnectorKind] : []),
+    { provider: "google", label: "Google", approvals: GOOGLE_APPROVAL_OPERATIONS, build: (gate) => connector(new GoogleConnectors(store, { writes, files: shared(), incarnation, gate, bindings }), googleConnectorRoutes, googleConnectorTools, (service, house, id, pets, policy) => service.setPets(house, id, pets, policy)) },
+    { provider: "microsoft", label: "Microsoft To Do", approvals: MICROSOFT_APPROVAL_OPERATIONS, build: (gate) => connector(new MicrosoftConnectors(store, { writes, incarnation, gate, bindings }), microsoftConnectorRoutes, microsoftConnectorTools, (service, house, id, pets, policy) => service.setPets(house, id, pets, policy)) },
+    { provider: "mail", label: "Email", approvals: MAIL_APPROVAL_OPERATIONS, build: (gate) => connector(new MailConnectors(store, { files: shared(), approval: options.mailApproval, writes, incarnation, gate, bindings }), mailConnectorRoutes, mailConnectorTools, (service, house, id, pets, policy) => service.setAccess(house, id, pets, policy)) },
+    { provider: "slack", label: "Slack", approvals: SLACK_APPROVAL_OPERATIONS, build: (gate) => connector(new SlackConnectors(store, { files: options.files(), writes, incarnation, gate, bindings }), slackConnectorRoutes, slackConnectorTools, (service, house, id, pets, policy) => service.setPets(house, id, pets, policy)) },
+    ...(whatsapp ? [{ provider: "whatsapp", label: "WhatsApp", approvals: WHATSAPP_APPROVAL_OPERATIONS, build: (gate) => connector(new WhatsAppConnectors(store, { data: whatsapp, files: options.files(), writes, log: options.log, incarnation, gate, bindings }), whatsappConnectorRoutes, whatsappConnectorTools, (service, house, id, pets, policy) => service.setAccess(house, id, { pets, ...(policy ? { writePolicy: policy } : {}) })) } satisfies ConnectorKind] : []),
   ];
 }
 
@@ -189,20 +206,27 @@ export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
  * `writePolicy` is read before its `sendPolicy` and `allowManage` (`mailWritePolicy`), so it is absent or read only.
  */
 export const LEGACY_CONNECTOR_LISTS: ReadonlyMap<string, FailClosedShape> = new Map<string, FailClosedShape>([
-  // The types: what 0.21's readers dereference (their `view`, `setHouses`, `boundBots`, `secretValues`), as 0.21 wrote it.
-  ["google", { fields: { writePolicy: "disabled" }, maybe: { writable: "strings" }, types: {
-    id: "string", house: "string", email: "string", services: "strings", connectedAt: "string", needsReconnect: "boolean", subject: "string", accessToken: "string", refreshToken: "string", expiresAt: "number",
-  } }],
-  ["microsoft", { fields: { writePolicy: "disabled" }, types: {
-    id: "string", house: "string", account: "string", displayName: "string", writable: "boolean", connectedAt: "string", needsReconnect: "boolean", subject: "string", clientId: "string", accessToken: "string", refreshToken: "string", expiresAt: "number",
-  } }],
-  ["whatsapp", { fields: { writePolicy: "disabled" }, types: { id: "string", house: "string", phone: "string", jid: "string", auth: "string", connectedAt: "string", needsReconnect: "boolean" } }],
-  ["slack", { fields: { writePolicy: "disabled", allowWrite: false }, types: {
-    id: "string", house: "string", teamId: "string", team: "string", userId: "string", user: "string", scopes: "strings", connectedAt: "string", needsReconnect: "boolean", token: "string",
-  } }],
-  ["mail", { fields: { sendPolicy: "disabled", allowManage: false }, ifPresent: { writePolicy: "disabled" }, maybe: { smtp: "object" }, types: {
-    id: "string", house: "string", revision: "string", connectedAt: "string", title: "string", email: "string", displayName: "string", draftsFolder: "string", trashFolder: "string", imap: "object",
-  } }],
+  // Each kind's types: what 0.21's readers dereference (their `view`, `setHouses`, `boundBots`, `secretValues`), as 0.21 wrote it.
+  ["google", GOOGLE_FAIL_CLOSED],
+  ["microsoft", MICROSOFT_FAIL_CLOSED],
+  ["whatsapp", WHATSAPP_FAIL_CLOSED],
+  ["slack", SLACK_FAIL_CLOSED],
+  ["mail", MAIL_FAIL_CLOSED],
+]);
+
+/** The field each save of a kind's entry renews, by kind (re-adoption tells an older Household's save by it). */
+export const LEGACY_CONNECTOR_REVISIONS: ReadonlyMap<string, string> = new Map([["mail", "revision"]]);
+
+/**
+ * How start-time re-adoption reads an entry an older Household wrote (p4-design.md §7.3), by kind: the bots it binds
+ * and its access, as that Household resolved them, and the account it is.
+ */
+export const LEGACY_CONNECTOR_ADOPTION: ReadonlyMap<string, (entry: Readonly<Record<string, unknown>>) => AdoptedBinding> = new Map([
+  ["google", googleAdopted],
+  ["microsoft", microsoftAdopted],
+  ["whatsapp", whatsappAdopted],
+  ["slack", slackAdopted],
+  ["mail", mailAdopted],
 ]);
 
 /** The approvals' providers declared (each kind's, `connector:<kind>`) and the operations they carry out by name. */
@@ -353,6 +377,12 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     ending: (record) => {
       try { return built?.ending?.(record); } catch { return undefined; }
     },
+    // Not working: refused, saying so (the generic route then lets the owner narrow through Household's records alone).
+    access: (house, id, pets, writePolicy) => {
+      if (!built || closed()) throw notWorking();
+      if (!built.access) throw new HouseholdError(`${kind.label}'s bots and access are changed on its own page`);
+      return built.access(house, id, pets, writePolicy);
+    },
     // Not working, it can't tell: what waits on it waits on, as for a connector not working.
     connected: (house, id) => {
       if (!built || closed()) return undefined;
@@ -393,3 +423,61 @@ const connectorToolsId = (provider: ConnectorProvider) => `connectors/${provider
  */
 export const connectorToolProviders = (connectors: readonly Connector[]): ToolProvider[] =>
   inOrder(connectors, TOOLS).map((connector) => ({ id: connectorToolsId(connector.provider), label: `connector ${connector.label}'s tools`, tools: () => connector.tools(), secrets: () => connector.secretValues() }));
+
+/** The one route that changes any connection's bots and access, whatever its kind (`connectorAccessRoutes`). */
+export const CONNECTOR_ACCESS_ROUTES: readonly RouteEntry[] = [
+  { method: "PATCH", pattern: /^\/api\/houses\/[^/]+\/connectors\/[a-z][a-z0-9]{1,30}\/[^/]+\/access$/ },
+];
+
+/** How far each access reaches: what a narrowing may only lower. */
+const REACH: Record<ConnectorWritePolicy, number> = { disabled: 0, approval: 1, auto: 2 };
+
+/**
+ * A kind's own binding fields made no wider than `policy` (Mail's sending and mailbox changes): off with read only; a
+ * policy kept no wider than it otherwise. What a narrowing through Household's records alone writes.
+ */
+function narrowedFields(fields: Readonly<Record<string, unknown>> | undefined, policy: ConnectorWritePolicy): Record<string, unknown> | undefined {
+  if (!fields) return undefined;
+  return Object.fromEntries(Object.entries(fields).map(([field, value]) => {
+    if (typeof value === "boolean") return [field, policy === "disabled" ? false : value];
+    const parsed = connectorWritePolicySchema.safeParse(value);
+    if (!parsed.success) return [field, value];
+    return [field, REACH[parsed.data] > REACH[policy] ? policy : parsed.data];
+  }));
+}
+
+/**
+ * `PATCH /api/houses/<workspace>/connectors/<kind>/<id>/access` with `{pets, writePolicy?}`: any connection's bots and
+ * access, for the admin and `house connector access` alike (parity). A kind that works checks and applies it as its own
+ * edit does (its bots it may bind, its work under way stopped). One that doesn't work can still be narrowed, through
+ * Household's records alone: only bots bound now, an access no wider, so the owner can always take access away.
+ */
+export function connectorAccessRoutes(connectors: readonly Connector[], bindings: ConnectorBindings) {
+  return tabled(CONNECTOR_ACCESS_ROUTES, async (request: Request): Promise<Response | undefined> => {
+    const match = /^\/api\/houses\/([^/]+)\/connectors\/([a-z][a-z0-9]{1,30})\/([^/]+)\/access$/.exec(new URL(request.url).pathname);
+    if (!match) return undefined;
+    const house = decodeURIComponent(match[1]!), kind = match[2]!, id = decodeURIComponent(match[3]!);
+    const found = connectors.find((each) => each.provider === kind);
+    if (!found) return Response.json({ error: `no connector kind ${kind}` }, { status: 404 });
+    let body: unknown;
+    try { body = await request.json(); } catch { throw new HouseholdError("The request body is not valid JSON"); }
+    const parsed = connectorAccessSchema.safeParse(body);
+    if (!parsed.success) throw new HouseholdError("bots must be a list of this workspace's bot names");
+    const { pets, writePolicy } = parsed.data;
+    const json = (value: unknown) => Response.json(value, { headers: { "cache-control": "no-store" } });
+    try {
+      return json(found.access ? found.access(house, id, pets, writePolicy) : (() => { throw new ConnectorNotWorking(`${found.label} can't change its bots here`); })());
+    } catch (error) {
+      if (!(error instanceof ConnectorNotWorking)) throw error;
+      // Not working: narrowed through Household's records alone, never widened.
+      const binding = bindings.binding(kind, house, id);
+      if (!binding) throw error;
+      const bound = bindings.bots(kind, house, id);
+      const policy = writePolicy ?? binding.writePolicy;
+      if (!pets.every((pet) => bound.includes(pet)) || REACH[policy] > REACH[binding.writePolicy]) throw new HouseholdError(`${found.label} isn't working now, so only taking bots or access away is possible until it works`);
+      const fields = narrowedFields(binding.fields, policy);
+      bindings.choose(kind, house, id, { account: binding.account, ...(binding.accountId !== undefined ? { accountId: binding.accountId } : {}), names: [...new Set(pets)], writePolicy: policy, ...(fields ? { fields } : {}) });
+      return json({ id, bots: bindings.bots(kind, house, id), access: policy, notWorking: true });
+    }
+  });
+}

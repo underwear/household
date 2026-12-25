@@ -1,5 +1,7 @@
 import { z } from "zod";
-import { connectorWritePolicySchema, type ConnectorWritePolicy } from "./connector-write-policy";
+import { adoptedPolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "./connector-write-policy";
+import { textOf, writtenNames } from "./connector-entries";
+import type { AdoptedBinding, FailClosedShape } from "./connector-lists";
 
 const line = z.string().max(1000).refine(v => !/[\x00-\x1f\x7f]/.test(v), "Use a single line");
 export const mailEndpointSchema = z.strictObject({
@@ -56,3 +58,31 @@ export interface MailSendView {
 }
 
 export const mailWritePolicy = (c: { writePolicy?: ConnectorWritePolicy; sendPolicy: MailSendPolicy; allowManage: boolean }): ConnectorWritePolicy => c.writePolicy ?? (c.sendPolicy !== "disabled" ? c.sendPolicy : c.allowManage ? "auto" : "disabled");
+
+/**
+ * An Email connection's entry in Household 0.21's list, as every writer leaves it from 0.22 on (§7.2): its bots, its
+ * sending and its mailbox changes fail-closed; its `writePolicy`, which `mailWritePolicy` reads before the others,
+ * absent or read only.
+ */
+export const MAIL_FAIL_CLOSED: FailClosedShape = { fields: { sendPolicy: "disabled", allowManage: false }, ifPresent: { writePolicy: "disabled" }, maybe: { smtp: "object" }, types: {
+  id: "string", house: "string", revision: "string", connectedAt: "string", title: "string", email: "string", displayName: "string", draftsFolder: "string", trashFolder: "string", imap: "object",
+} };
+
+/** The binding fields of an Email connection beyond its write policy, as Household keeps them (`connector_bindings.fields`). */
+export interface MailBindingFields { sendPolicy: MailSendPolicy; allowManage: boolean }
+
+/** Mail's own binding fields as kept, read fail-closed: sending off and no mailbox changes unless they say otherwise. */
+export const mailBindingFields = (fields: Readonly<Record<string, unknown>> | undefined): MailBindingFields => {
+  const send = fields?.sendPolicy;
+  return { sendPolicy: send === "approval" || send === "auto" ? send : "disabled", allowManage: fields?.allowManage === true };
+};
+
+/**
+ * What an entry an older Household wrote binds, as it resolved it: its write policy by `mailWritePolicy`, and its
+ * sending and mailbox changes as it had them (a value that is none of theirs: off).
+ */
+export const mailAdopted = (entry: Readonly<Record<string, unknown>>): AdoptedBinding => {
+  const fields = mailBindingFields(entry);
+  const writePolicy = entry.writePolicy === undefined ? mailWritePolicy(fields) : adoptedPolicy(entry.writePolicy, false);
+  return { names: writtenNames(entry), writePolicy, fields: { ...fields }, account: textOf(entry, "email", textOf(entry, "id")) };
+};

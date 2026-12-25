@@ -55,7 +55,7 @@ function withGoogle(received: Received[]) {
   };
   return (options: ConnectorOptions): ConnectorKind[] => connectorKinds(options).map((kind) => kind.provider !== "google" ? kind : {
     ...kind,
-    build: (gate) => connector(new GoogleConnectors(options.store, { client: { id: "client-id", secret: "client-secret" }, fetcher, writes: options.writes, files: options.files(), incarnation: options.incarnation, gate }), googleConnectorRoutes, googleConnectorTools),
+    build: (gate) => connector(new GoogleConnectors(options.store, { client: { id: "client-id", secret: "client-secret" }, fetcher, writes: options.writes, files: options.files(), incarnation: options.incarnation, gate, bindings: options.bindings }), googleConnectorRoutes, googleConnectorTools),
   });
 }
 
@@ -196,7 +196,7 @@ function withMail(submitted: { raw: string; recipients: string[] }[], outbox: Ma
   const files = { read: async (_caller: unknown, path: string) => Buffer.from(outbox.get(path) ?? ""), save: async () => "" };
   return (options: ConnectorOptions): ConnectorKind[] => connectorKinds(options).map((kind) => kind.provider !== "mail" ? kind : {
     ...kind,
-    build: (gate) => connector(new MailConnectors(options.store, { files, driver, approval: options.mailApproval, writes: options.writes, incarnation: options.incarnation, gate }), mailConnectorRoutes, mailConnectorTools),
+    build: (gate) => connector(new MailConnectors(options.store, { files, driver, approval: options.mailApproval, writes: options.writes, incarnation: options.incarnation, gate, bindings: options.bindings }), mailConnectorRoutes, mailConnectorTools),
   });
 }
 
@@ -281,7 +281,7 @@ function withSlack(received: Received[]) {
   };
   return (options: ConnectorOptions): ConnectorKind[] => connectorKinds(options).map((kind) => kind.provider !== "slack" ? kind : {
     ...kind,
-    build: (gate) => connector(new SlackConnectors(options.store, { fetcher, files: options.files(), writes: options.writes, incarnation: options.incarnation, gate }), slackConnectorRoutes, slackConnectorTools),
+    build: (gate) => connector(new SlackConnectors(options.store, { fetcher, files: options.files(), writes: options.writes, incarnation: options.incarnation, gate, bindings: options.bindings }), slackConnectorRoutes, slackConnectorTools),
   });
 }
 

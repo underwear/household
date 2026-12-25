@@ -78,3 +78,20 @@ test("a form's kind connects from the admin's form as JSON; a device code is sho
   await runConnectors(paths, "connector", ["rm", "work", "mail", "m1"], {});
   expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/api/houses/work/connectors/mail/m1" });
 });
+
+test("access: an account's bots and access through the one route every kind shares; what is left out stays; none takes every bot off", async () => {
+  const { paths, calls, said } = await daemon({
+    "GET /api/houses/work/connectors": [KINDS, KINDS, KINDS, KINDS, KINDS, KINDS],
+    "PATCH /api/houses/work/connectors/mail/m1/access": [{ ok: true }],
+  });
+  await runConnectors(paths, "connector", ["access", "work", "mail", "m1"], { access: "read" });
+  expect(calls.find((call) => call.method === "PATCH")).toEqual({ method: "PATCH", path: "/api/houses/work/connectors/mail/m1/access", body: { pets: ["owl"], writePolicy: "disabled" } });
+  expect(said.at(-1)).toBe("Email account m1: bots: owl  ask me first");
+  await runConnectors(paths, "connector", ["access", "work", "mail", "m1"], { pets: "none" });
+  expect(calls.filter((call) => call.method === "PATCH").at(-1)!.body).toEqual({ pets: [] });
+  await runConnectors(paths, "connector", ["access", "work", "mail", "m1"], { pets: "owl, hawk", access: "full" });
+  expect(calls.filter((call) => call.method === "PATCH").at(-1)!.body).toEqual({ pets: ["owl", "hawk"], writePolicy: "auto" });
+  await expect(runConnectors(paths, "connector", ["access", "work", "mail", "m1"], {})).rejects.toThrow("say what changes");
+  await expect(runConnectors(paths, "connector", ["access", "work", "mail", "m1"], { access: "all" })).rejects.toThrow("--access read, ask or full");
+  await expect(runConnectors(paths, "connector", ["access", "work", "mail", "m9"], { access: "read" })).rejects.toThrow("no Email account m9 in workspace 'work'");
+});

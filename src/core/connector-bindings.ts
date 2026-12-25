@@ -14,6 +14,21 @@ import { connectorOwner, profileOf } from "./agent-profile";
  * finishes, a bot under the name that is no longer that one (deleted, made again) is not bound (`stillChosen`).
  */
 
+/**
+ * A bot bound to a connection as Household keeps it (`connector_bindings.pets`, p4-design.md §3.2): its name and the
+ * incarnation it had when the owner chose it (or when Household took the choice in). Only that incarnation of the name
+ * is bound: a bot deleted and made again under it never inherits.
+ */
+export interface BoundPet { name: string; incarnation: string }
+
+/**
+ * The names bound to a connection that are still the bot chosen (`stillChosen`'s rule for stored bindings): each whose
+ * live incarnation now (`live`) is the one it was bound as. A name with none, or another, is bound to no one.
+ */
+export function liveBots(pets: readonly BoundPet[], live: (name: string) => string | undefined): string[] {
+  return [...new Set(pets.filter((pet) => live(pet.name) === pet.incarnation).map((pet) => pet.name))];
+}
+
 /** One agent of a workspace as a reload placed it: what the rule reads of it. */
 export type BindingPet = Parameters<typeof connectorOwner>[0];
 

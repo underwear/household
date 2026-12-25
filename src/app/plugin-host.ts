@@ -7,7 +7,8 @@ import { z } from "zod";
 import { brandOf, HouseholdError } from "../core/errors";
 import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel } from "../core/channel";
 import { DoneThen, MayHaveHappened, NotDone } from "../core/approval-records";
-import { inboxKey, parsePlaceKey, petPlaceKey, topicPlaceKey } from "../core/channels";
+import { channelName, inboxKey, parsePlaceKey, petPlaceKey, shownChatTitle, topicPlaceKey, type ChannelKindSpec } from "../core/channels";
+import { profileOf } from "../core/agent-profile";
 import { credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { timerMs } from "../core/clock";
 import { redactValues, sanitizeDescription, valuesRedactor } from "../core/redact";
@@ -21,7 +22,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginLib, type PluginNet, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -35,6 +36,7 @@ import type { LocalLoad } from "./plugin-loader";
 import type { StartMarker } from "./plugin-breaker";
 import { pluginSwitch, type ToolProvider } from "./agent-routes";
 import type { BotDataHook } from "./bot-data";
+import type { BotReservations } from "./bot-reservations";
 import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
 import { ownAddresses, systemResolve } from "../infra/public-resolve";
@@ -194,7 +196,10 @@ export interface PluginView {
   state: PluginState;
   reason?: string;
   grants: { grant: string; words: string }[];
-  /** A local plugin whose contract is not frozen yet (a messenger, D6): made for this minor version only. Never a bundled one. */
+  /**
+   * A local plugin using a part of a contract not frozen yet (a messenger's channel tools, `Channel.tools`): made for this
+   * minor version only. Never a bundled one.
+   */
   unstable: boolean;
   /** The ports its servers listen on now. */
   ports: number[];
@@ -453,6 +458,11 @@ export interface PluginHostDeps {
    * rules; `origins` are `HOUSEHOLD_OUTBOUND_ORIGINS`'.
    */
   outbound?: Partial<OutboundIO>;
+  /**
+   * The one lock per messenger bot (`BotReservations`), shared with core's readers: what plugins' `ctx.messenger` takes
+   * (grant `messenger`). None: nothing else reads bots, and a plugin's lock is granted at once.
+   */
+  reservations?: Pick<BotReservations, "hold" | "take">;
 }
 
 /**
@@ -547,7 +557,14 @@ function copyContributions(raw: unknown): Contributions {
     if (key === "tools") out.tools = { tools: bound(value, "tools") };
     else if (key === "context") out.context = { read: bound(value, "read") };
     else if (key === "botData") out.botData = { archive: bound(value, "archive"), purge: bound(value, "purge"), holds: bound(value, "holds") };
-    else if (key === "messenger") out.messenger = { reconcile: bound(value, "reconcile") };
+    else if (key === "messenger") {
+      const setup: unknown = value && typeof value === "object" ? (value as Record<string, unknown>).setup : undefined;
+      // Its setup's members read once, bound; anything else of it kept by name, for the check to refuse.
+      const setupCopy = setup === undefined ? undefined : setup && typeof setup === "object"
+        ? Object.fromEntries(propertyNames(setup).map((name) => [name, SETUP_MEMBERS.has(name) ? bound(setup, name) : (setup as Record<string, unknown>)[name]]))
+        : setup;
+      out.messenger = { reconcile: bound(value, "reconcile"), ...(setupCopy === undefined ? {} : { setup: setupCopy }) };
+    }
     else if (key === "prompt") {
       // Line ends as one: a CR (alone or before a line feed) is a line break, before its text is checked.
       const lines = (field: unknown) => (typeof field === "string" ? field.replace(/\r\n?/g, "\n") : field);
@@ -577,15 +594,17 @@ function identityProperty(schema: unknown, depth = 0): string | undefined {
  * its workspace only its name, switches, bots and its owners on the platforms the plugin provides: never the workspace's
  * keys, secrets, volumes or other channels (their tokens among them).
  */
-function narrowed(entry: { manifest?: PluginManifest }, wanted: readonly WantedChannel[]): PluginWantedChannel[] {
+function narrowed(entry: { manifest?: PluginManifest; described?: Described }, wanted: readonly WantedChannel[]): PluginWantedChannel[] {
   const platforms = new Set(entry.manifest?.provides.platforms ?? []);
+  // Its own kinds, by name: what its channels are called when the config names them not (`channelName`).
+  const kinds = new Map<string, ChannelKindSpec>((entry.described?.messenger?.kinds ?? []).map((kind) => [kind.spec.kind, kind.spec]));
   return wanted.map(({ id, house, key, config, mainPlace }) => ({
-    id, key, ...(mainPlace === undefined ? {} : { mainPlace }),
+    id, key, name: channelName(kinds, config), ...(mainPlace === undefined ? {} : { mainPlace }),
     config: structuredClone(config),
     house: {
       name: house.name,
       features: { ...house.features },
-      bots: (house.pets ?? []).map((pet) => ({ name: pet.name, title: pet.title ?? pet.name })),
+      bots: (house.pets ?? []).map((pet) => ({ name: pet.name, title: pet.title ?? pet.name, listedInChannel: profileOf(pet).listedInChannel })),
       owners: (house.people?.owners ?? []).filter((owner) => platforms.has(owner.platform)).map((owner) => ({ platform: owner.platform, id: owner.id })),
     },
   }));
@@ -593,6 +612,22 @@ function narrowed(entry: { manifest?: PluginManifest }, wanted: readonly WantedC
 
 /** The longest problem line a plugin's messenger may have logged and shown. */
 const MESSENGER_PROBLEM_MAX = 300;
+
+/** What a messenger's setup may have (`MessengerSetup`): each optional, each a function. */
+const SETUP_MEMBERS: ReadonlySet<string> = new Set(["watch", "checkChat", "botName", "resolveChat"]);
+
+/** A messenger's setup as core serves it (`PluginHost.messengerSetup`): each member run as the plugin's code, what it gives checked. */
+export interface WrappedSetup {
+  /** The plugin's own kinds of channel: the only ones its setup is asked about. */
+  kinds: readonly string[];
+  watch?: MessengerSetup["watch"];
+  checkChat?(token: string, chat: string, kind: string): Promise<SetupChat>;
+  botName?(token: string, kind: string): Promise<string>;
+  resolveChat?(fields: Record<string, string>, member: string, kind: string): Promise<{ chat: string; owner: string; url: string }>;
+}
+
+/** One line of a plugin's setup's text as the owner may be shown it: printable, at most `max` characters; empty when it is not text. */
+const setupLine = (value: unknown, max: number) => (typeof value === "string" ? sanitizeDescription(value, max) : "");
 
 /** The members every `Channel` has (core/channel.ts): what a plugin's channel must have to be taken as one. */
 const CHANNEL_METHODS = ["isSender", "start", "stop", "post", "notice", "setChoices", "resolve", "delivered", "react"] as const;
@@ -1401,6 +1436,14 @@ export class PluginHost {
     if (given.context !== undefined && typeof given.context?.read !== "function") return "its context contribution has no read()";
     if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
     if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
+    const setup: unknown = given.messenger?.setup;
+    if (setup !== undefined) {
+      if (!setup || typeof setup !== "object") return "its messenger's setup is not an object of functions";
+      for (const [name, member] of Object.entries(setup)) {
+        if (!SETUP_MEMBERS.has(name)) return `its messenger's setup has ${JSON.stringify(name.slice(0, 40))}, which is none of watch, checkChat, botName and resolveChat`;
+        if (member !== undefined && typeof member !== "function") return `its messenger's setup's ${name} is not a function`;
+      }
+    }
     if (given.prompt !== undefined && (typeof given.prompt?.title !== "string" || typeof given.prompt?.text !== "string" || !["bot", "bot-and-helpers"].includes(given.prompt?.for))) return "its prompt needs a title, a text and whom it is for (`bot` or `bot-and-helpers`)";
     if (given.prompt !== undefined && (!/^[^\p{Cc}\p{Cf}]{1,80}$/u.test(given.prompt.title) || !given.prompt.title.trim() || !given.prompt.text.trim() || given.prompt.text.length > PROMPT_MAX_CHARS || /(?:^|\n)[^\S\n]*(?:\n|$)/.test(given.prompt.text))) return `its prompt needs a title of one short line, and a text of at most ${PROMPT_MAX_CHARS} characters with no blank line`;
     if (given.prompt !== undefined && CORE_SECTION_TITLES.some((title) => title.toLowerCase() === given.prompt!.title.trim().toLowerCase())) return `its prompt's title ${given.prompt.title.trim()} is one of Household's own sections`;
@@ -1502,8 +1545,83 @@ export class PluginHost {
       ...(manifest.grants.includes("storage") && this.deps.storage ? { storage: this.storageOf(entry, activation) } : {}),
       ...(manifest.grants.includes("storage") && this.deps.kv ? { kv: this.kvOf(entry, gen) } : {}),
       ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, strict) } : {}),
+      ...(manifest.grants.includes("messenger") ? { messenger: this.messengerLocks(entry, gen, strict) } : {}),
     };
     return ctx;
+  }
+
+  /**
+   * `ctx.messenger` (grant `messenger`, p4-design.md §4.9): the bot lock, keyed `<platform>:<bot>` by core with the
+   * plugin's registered platform (its only one, or the platform of one of its own kinds it names), never one it says
+   * otherwise, so no plugin reaches another messenger's bots (H1). What the plugin gives (its reader's words and `stop`,
+   * `waiting`) runs as its code, checked; every lock it holds is let go at its drain's end.
+   */
+  // P4.2 must key bots from the live registry's platforms (`PlatformSpec.botOf`, wrapped), not core's: `WrittenBots`,
+  // Onboarding's `reserve`, the one-bot-one-workspace rule (`channelBotKey`, `botKeyProblems`, `checkFields`) and the
+  // chat watches. Until then the config's assignment of a plugin's bot is not weighed by `takeBot`, and `holdBot` takes
+  // the id the plugin names: P4.2 checks it equals `botOf` of the channel's credential.
+  private messengerLocks(entry: Entry, gen: Generation, strict: () => void): PluginMessenger {
+    const held = new Set<() => void>();
+    gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); });
+    const keyOf = (bot: PluginBot): string => {
+      const platforms = entry.manifest?.provides.platforms ?? [];
+      const id = typeof bot === "string" ? bot : bot && typeof bot === "object" ? (bot as { id?: unknown }).id : undefined;
+      if (typeof id !== "string" || !/^[^\s\p{Cc}\p{Cf}]{1,128}$/u.test(id)) throw new HouseholdError("a bot is named by its id: one word of at most 128 printable characters");
+      let platform: string | undefined;
+      if (typeof bot === "string") {
+        if (platforms.length !== 1) throw new HouseholdError("a plugin with several platforms names a bot with one of its own kinds ({ id, kind })");
+        platform = platforms[0];
+      } else {
+        const kind = (bot as { kind?: unknown }).kind;
+        platform = entry.described?.messenger?.kinds.find((each) => each.spec.kind === kind)?.spec.platform;
+        if (typeof kind !== "string" || platform === undefined || !platforms.includes(platform)) throw new HouseholdError("a bot is named with one of the plugin's own kinds of channel");
+      }
+      return `${platform}:${id}`;
+    };
+    // Its words as the owner reads them: one short line, else Household's own.
+    const fallback = `a channel of plugin ${entry.label}`;
+    const wordsOf = (reader: PluginBotReader) => () => {
+      if (!gen.alive) return fallback;
+      try {
+        const words: unknown = this.call(entry.id, gen, "its bot reader's words", () => reader.words());
+        const line = typeof words === "string" ? sanitizeDescription(words, 200) : "";
+        return line || fallback;
+      } catch { return fallback; }
+    };
+    const told = (fn: unknown, what: string) => (text: string) => {
+      if (typeof fn !== "function" || !gen.alive) return;
+      try { this.call(entry.id, gen, what, () => (fn as (text: string) => unknown)(text)); } catch { /* its own failure: said by the call */ }
+    };
+    const keep = (release: () => void) => {
+      let done = false;
+      const once = () => { if (done) return; done = true; held.delete(once); release(); };
+      held.add(once);
+      return once;
+    };
+    return Object.freeze({
+      holdBot: async (bot: PluginBot, reader: PluginBotReader, signal: AbortSignal, waiting?: (holder: string) => void) => {
+        strict();
+        const key = keyOf(bot);
+        if (typeof reader?.words !== "function") throw new HouseholdError("a bot's reader says who it is (words())");
+        const stopped = AbortSignal.any([signal, gen.controller.signal]);
+        if (!this.deps.reservations) return stopped.aborted ? undefined : keep(() => {});
+        const release = await this.deps.reservations.hold(key, { kind: "channel", words: wordsOf(reader) }, stopped, waiting === undefined ? undefined : told(waiting, "its wait for a bot"));
+        if (!release) return undefined;
+        // Granted as it ended: let go at once, nothing of it reads any more.
+        if (gen.finished) { release(); return undefined; }
+        return keep(release);
+      },
+      takeBot: async (bot: PluginBot, reader: PluginShortReader, signal: AbortSignal) => {
+        strict();
+        const key = keyOf(bot);
+        if ((reader?.kind !== "setup" && reader?.kind !== "watch") || typeof reader.stop !== "function") throw new HouseholdError("a reader for a while is a setup's or a watch's, with stop()");
+        if (signal.aborted) throw new HouseholdError("stopped before it took the bot");
+        if (!this.deps.reservations) return keep(() => {});
+        const release = await this.deps.reservations.take(key, { kind: reader.kind, stop: told(reader.stop.bind(reader), "its reader's stop") });
+        if (gen.finished) { release(); throw new HouseholdError(offWords(entry.label)); }
+        return keep(release);
+      },
+    });
   }
 
   /**
@@ -1843,6 +1961,8 @@ export class PluginHost {
           const instance = opened && typeof opened === "object" ? (opened as { channel?: unknown }).channel : undefined;
           if (instance === undefined) { out.set(channel.id, { problem: said(typeof problem === "string" ? problem : "it gave nothing for this channel") }); continue; }
           if (!isChannelShaped(instance)) { out.set(channel.id, { problem: said("it gave something that is not a channel") }); continue; }
+          // The host's own way in (the admin's writes and presses as the owner's) is Household's channels' alone (§4.2).
+          if (Reflect.has(instance, "host")) { out.set(channel.id, { problem: said("it gave a channel with a host input (`host`), which only Household's own channels have") }); continue; }
           // The plugin's own object is one workspace's for good (its wrappers change with each activation).
           const owner = this.channelOwners.get(instance);
           if (owner && (owner.plugin !== entry.id || owner.house !== channel.house.name)) { out.set(channel.id, { problem: said("it gave a channel it opened for another workspace") }); continue; }
@@ -1853,6 +1973,89 @@ export class PluginHost {
       },
     };
     return entry.messenger;
+  }
+
+  /**
+   * The setup of plugin `id`'s messenger (`Contributions.messenger.setup`, p4-design.md §4.9), as core serves it at
+   * `/api/plugins/<id>/setup/*`: each member run as the plugin's code under its activation (refused once it ends), for
+   * its own kinds only, what it gives checked and made plain text. "off" or "failed": installed, not on now; undefined:
+   * no such plugin, or one with no messenger setup.
+   */
+  messengerSetup(id: string): WrappedSetup | "off" | "failed" | undefined {
+    const entry = this.entries.get(id);
+    if (!entry?.manifest?.grants.includes("messenger")) return undefined;
+    const activation = entry.activation;
+    if (!activation?.gen.alive) return entry.state === "failed" ? "failed" : "off";
+    const setup = activation.contributions.messenger?.setup;
+    if (!setup) return undefined;
+    const { gen } = activation;
+    const kinds = (entry.described?.messenger?.kinds ?? []).map((kind) => kind.spec.kind);
+    const own = (kind: string) => { if (!kinds.includes(kind)) throw new HouseholdError(`plugin ${entry.label} sets up ${kinds.join(", ") || "no kind"}, not ${kind}`); };
+    const run = <T>(what: string, fn: () => T) => this.call(entry.id, gen, `its messenger's setup's ${what}`, fn);
+    const fail = (what: string) => new PluginFailure(entry.label, `its messenger's setup's ${what}`, entry.id);
+    const chatOf = (given: unknown, what: string): SetupChat => {
+      const chat = given && typeof given === "object" ? given as Record<string, unknown> : {};
+      const problems = Array.isArray(chat.problems) ? chat.problems.slice(0, 10).map((problem) => setupLine(problem, 300)).filter(Boolean) : undefined;
+      if (typeof chat.id !== "string" || !chat.id || chat.id.length > 200 || /[\p{Cc}\s]/u.test(chat.id) || !problems) throw fail(`${what} gave no chat (id, title, problems)`);
+      return { id: chat.id, title: shownChatTitle(typeof chat.title === "string" ? chat.title : ""), problems };
+    };
+    const wrapped: WrappedSetup = { kinds };
+    if (setup.watch) {
+      const watch = setup.watch;
+      wrapped.watch = async (token, options) => {
+        own(options.kind);
+        const said = (fn: () => void) => { if (gen.alive && !options.signal.aborted) fn(); };
+        const end: unknown = await run("watch", () => watch(token, {
+          kind: options.kind, group: options.group, signal: AbortSignal.any([options.signal, gen.controller.signal]), timeoutMs: options.timeoutMs,
+          onContact: (contact: SetupContact) => said(() => {
+            const id = contact && typeof contact === "object" ? contact.id : undefined;
+            if (typeof id !== "string" || !id || id.length > 200 || /[\p{Cc}\s]/u.test(id)) return;
+            const username = setupLine(contact.username, 100);
+            options.onContact({ id, name: setupLine(contact.name, 100) || id, ...(username ? { username } : {}) });
+          }),
+          onGroup: (chat: SetupChat) => said(() => { try { options.onGroup(chatOf(chat, "watch")); } catch { /* not a chat: nothing found */ } }),
+        }));
+        if (end !== "done" && end !== "timeout") throw fail("watch ended with neither done nor timeout");
+        return end;
+      };
+    }
+    if (setup.checkChat) {
+      const checkChat = setup.checkChat;
+      wrapped.checkChat = async (token, chat, kind) => { own(kind); return chatOf(await run("checkChat", () => checkChat(token, chat, kind)), "checkChat"); };
+    }
+    if (setup.botName) {
+      const botName = setup.botName;
+      wrapped.botName = async (token, kind) => {
+        own(kind);
+        const name = setupLine(await run("botName", () => botName(token, kind)), 100);
+        if (!name) throw fail("botName gave no name");
+        return name;
+      };
+    }
+    if (setup.resolveChat) {
+      const resolveChat = setup.resolveChat;
+      wrapped.resolveChat = async (fields, member, kind) => {
+        own(kind);
+        const given: unknown = await run("resolveChat", () => resolveChat({ ...fields }, member, kind));
+        const { chat, owner, url } = given && typeof given === "object" ? given as Record<string, unknown> : {};
+        const word = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 200 && !/[\p{Cc}\s]/u.test(value);
+        let link: URL | undefined;
+        try { link = typeof url === "string" && url.length <= 2000 ? new URL(url) : undefined; } catch { link = undefined; }
+        if (!word(chat) || !word(owner) || link?.protocol !== "https:") throw fail("resolveChat gave no chat, owner and https link");
+        return { chat: chat as string, owner: owner as string, url: link.href };
+      };
+    }
+    return wrapped;
+  }
+
+  /** The messenger setup of the plugin on that describes channel kind `kind` (`messengerSetup`), if any. */
+  setupFor(kind: string): WrappedSetup | undefined {
+    for (const entry of this.sorted()) {
+      if (!entry.described?.messenger?.kinds.some((each) => each.spec.kind === kind)) continue;
+      const setup = this.messengerSetup(entry.id);
+      return typeof setup === "object" ? setup : undefined;
+    }
+    return undefined;
   }
 
   /** The messengers of the plugins on, in id order: each the same object while it is on. */
@@ -2090,6 +2293,9 @@ export class PluginHost {
     if (known) return known;
     const methods = new Map<PropertyKey, unknown>();
     let said = false;
+    // Channel tools are not frozen (`Channel.tools`, @unstable): a local plugin offers them only with a one-minor range.
+    const toolsTaken = entry.manifest?.unstable === true;
+    let toolsSaid = false;
     const guardedOnMessage = (onMessage: unknown) => (...args: unknown[]) => {
       if (!gen.alive) {
         if (!said) { said = true; this.deps.log.warn(`plugin ${entry.id}: a call after it was turned off (a message from its old channel), dropped`); }
@@ -2101,6 +2307,12 @@ export class PluginHost {
     const target = instance;
     const wrapper = new Proxy({}, {
       get: (_own, property) => {
+        // Never a plugin's: the host's own input (refused at reconcile, and hidden here whatever the object does later).
+        if (property === "host") return undefined;
+        if (property === "tools" && !toolsTaken) {
+          if (!toolsSaid && Reflect.has(target, property)) { toolsSaid = true; this.deps.log.warn(`plugin ${entry.id}: its channel offers tools for bots, a part of the messenger contract not frozen yet: they are taken only from a plugin whose engines.household stays within one minor version`); }
+          return undefined;
+        }
         const value: unknown = Reflect.get(target, property, target);
         if (typeof value !== "function") return value;
         if (!methods.has(property)) {
@@ -2120,7 +2332,7 @@ export class PluginHost {
         }
         return methods.get(property);
       },
-      has: (_own, property) => Reflect.has(target, property),
+      has: (_own, property) => (property === "host" || (property === "tools" && !toolsTaken) ? false : Reflect.has(target, property)),
       set: () => false,
       defineProperty: () => false,
       deleteProperty: () => false,

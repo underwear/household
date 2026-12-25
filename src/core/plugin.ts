@@ -93,16 +93,34 @@ export interface FeatureSpec {
   default: boolean;
 }
 
+/**
+ * A channel of a kind as `house doctor` shows it to its kind's doctor check (`DescribedKind.doctor`): its name, chat and
+ * workspace, its fields that are no secret, and the workspace's owners on the plugin's platforms. Never a secret.
+ */
+export interface DoctorChannel {
+  name: string;
+  chat: string;
+  workspace: string;
+  fields: Readonly<Record<string, unknown>>;
+  owners: readonly { platform: string; id: string }[];
+}
+
 /** A channel kind a messenger plugin describes: its spec, the schema of its fields in household.yaml, and its field checks. */
 export interface DescribedKind {
   spec: ChannelKindSpec;
   schema: ZodType;
   checks?: Record<string, FieldCheck>;
+  /**
+   * `house doctor`'s look at one channel of this kind, from the config alone (static: synchronous, no IO, no ctx): a
+   * warning in the owner's words (one line, what to do about it), or undefined when there is nothing to say. Core names
+   * the channel and its workspace in front of it.
+   */
+  doctor?(channel: DoctorChannel): string | undefined;
 }
 
 /** What `describe(lib)` gives: static (no `ctx`, no IO), validated against the manifest's `provides` before the config is parsed. */
 export interface Described {
-  /** @unstable (D6): the messenger contribution is frozen at step 4. */
+  /** Its messenger (`messenger@1`, frozen: core/messenger.ts). */
   messenger?: { platforms: PlatformSpec[]; kinds: DescribedKind[] };
   features?: FeatureSpec[];
 }
@@ -253,6 +271,47 @@ export interface PluginNet {
   socket?(url: string | URL, options?: PluginSocketOptions): Promise<PluginSocket>;
 }
 
+/**
+ * A bot of the plugin's messenger as the bot lock names it: its id on the plugin's platform (what its credential names, a
+ * Telegram bot's number), or, for a plugin with several platforms, with one of its own kinds, whose platform it is on.
+ * The platform is always the plugin's registered one (p4-design.md §4.9): never taken from anything else it says.
+ */
+export type PluginBot = string | { id: string; kind: string };
+
+/** A reader of a bot for good (its channels' poller): who it is, in the owner's words, read live (one short line). */
+export interface PluginBotReader {
+  words(): string;
+}
+
+/**
+ * A reader of a bot for a while (a setup's watch for a new bot's first message, a list of the groups it is in): it gives
+ * way, `stop` ending its reads at once when something else is to read the bot (`why` said to whoever looks at it).
+ */
+export interface PluginShortReader {
+  kind: "setup" | "watch";
+  stop(why: string): void;
+}
+
+/**
+ * `ctx.messenger` (grant `messenger`): Household's one lock per messenger bot, shared with core's readers (an inbox that
+ * reads the same bot), keyed `<platform>:<bot>` by core. Every lock a plugin holds is let go at its drain's end.
+ */
+export interface PluginMessenger {
+  /**
+   * `reader`, for good, takes `bot`'s lock, waiting for whoever holds it with no end but `signal` (a reader for a while
+   * is stopped for it); `waiting` is told who holds it once it has waited a while, and whenever that changes. Resolves to
+   * the letting go (call it once the last read has settled), or undefined when `signal` stopped it first.
+   */
+  holdBot(bot: PluginBot, reader: PluginBotReader, signal: AbortSignal, waiting?: (holder: string) => void): Promise<(() => void) | undefined>;
+  /**
+   * A reader for a while takes `bot`'s lock: refused (a `lib.userError`, in the owner's words) while a reader for good
+   * holds or wants it; another reader for a while holding it is stopped first. Resolves to the letting go. (Whether the
+   * config gives the bot to a channel is weighed only for core's own kinds today: a plugin's bots are keyed from the live
+   * registry's platforms from P4.2.)
+   */
+  takeBot(bot: PluginBot, reader: PluginShortReader, signal: AbortSignal): Promise<() => void>;
+}
+
 /** A workspace as a plugin sees it: its name and its bots, nothing of its secrets or other plugins' sections. */
 export interface HouseRef {
   name: string;
@@ -342,6 +401,8 @@ export interface PluginContext {
   readonly kv?: PluginKv;
   /** Grant `listen` or `outbound`: what each of them gives (`PluginNet`). */
   readonly net?: PluginNet;
+  /** Grant `messenger`: its bots' one lock (`PluginMessenger`). */
+  readonly messenger?: PluginMessenger;
 }
 
 /** Who calls a plugin's tool, as core resolved it from the relay token (never from the tool's arguments). */
@@ -369,6 +430,43 @@ export interface PluginRoute {
   handle(request: Request, params: Record<string, string>): Promise<Response>;
 }
 
+/** A person who wrote to a new bot first, as its messenger tells them: their id there (an owner's), their name, their handle. */
+export interface SetupContact {
+  id: string;
+  name: string;
+  username?: string;
+}
+
+/** A chat a new bot is in, and what still keeps it from being a channel of the kind asked (none: it is ready). */
+export interface SetupChat {
+  id: string;
+  title: string;
+  problems: string[];
+}
+
+/**
+ * A messenger's setup (p4-design.md §4.9): what connecting a new bot asks of its messenger, served by core at
+ * `/api/plugins/<id>/setup/*` for the plugin's own kinds only, each request's credential checked first by the kind's
+ * field check. Every member is optional; each resolves within its own bound, and what it gives is checked by core.
+ */
+export interface MessengerSetup {
+  /**
+   * Watches a new bot (`token`, a credential of a channel of `kind`) for the first person to write to it in private
+   * (`onContact`) and, with `group`, the group it is added to (`onGroup`), until `timeoutMs` or `signal`. It takes the
+   * bot's lock itself, as a reader for a while (`ctx.messenger.takeBot`), and gives way when told to.
+   */
+  watch?(token: string, options: { kind: string; group: boolean; signal: AbortSignal; timeoutMs: number; onContact(contact: SetupContact): void; onGroup(chat: SetupChat): void }): Promise<"done" | "timeout">;
+  /** What the chat `chat` the bot is in still needs to be a channel of `kind`. */
+  checkChat?(token: string, chat: string, kind: string): Promise<SetupChat>;
+  /** The bot's name as people find it in the messenger (an @username). */
+  botName?(token: string, kind: string): Promise<string>;
+  /**
+   * The chat of member `member` (their id on the platform) with the bot, from the channel's own fields as a form gives
+   * them (its tokens): the channel's chat, the member's id as an owner's, and an https link that opens the chat.
+   */
+  resolveChat?(fields: Record<string, string>, member: string, kind: string): Promise<{ chat: string; owner: string; url: string }>;
+}
+
 /** What `activate` gives back, as data: registered whole or not at all. Each needs its grant. */
 export interface Contributions {
   tools?: { tools(): PluginTool[] };
@@ -376,8 +474,8 @@ export interface Contributions {
   prompt?: { title: string; for: "bot" | "bot-and-helpers"; text: string };
   botData?: { archive?(bot: BotRef): { file: string; text: string } | undefined; purge(bot: BotRef): void; holds(house: string): string[] };
   routes?: PluginRoute[];
-  /** @unstable (D6): one call per messenger over all of its kinds' channels (P3.1's `MessengerContribution`). */
-  messenger?: { reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, unknown> };
+  /** One call per messenger over all of its kinds' channels (`MessengerContribution`; `messenger@1`, frozen), and its setup. */
+  messenger?: { reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, unknown>; setup?: MessengerSetup };
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */

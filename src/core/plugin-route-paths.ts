@@ -1,7 +1,8 @@
 /*
  * Where a plugin's owner routes (`Contributions.routes`, grant `owner-api`) live: under its own id, never anywhere else
  * of the API, and always behind the owner's sign-in (the API's, which every `/api/` path has). Two places:
- * - `/api/plugins/<id>/…`: the plugin's own (not `enable`, `disable`, `settings` or `pending`: the host's);
+ * - `/api/plugins/<id>/…`: the plugin's own (not `enable`, `disable`, `settings`, `pending` or `setup`: the host's, its
+ *   messenger's setup served by core);
  * - `/api/houses/:house/pets/:pet/plugins/<id>/…`: a bot's, the workspace and bot resolved by core before the plugin is
  *   called (a bot of the config, or 404).
  * The rest is literal segments and `:name` parameters. Pure: the dispatch is app/plugin-routes.ts.
@@ -11,7 +12,7 @@
 export type RouteSegment = { literal: string } | { param: string };
 
 /** The host's own words under `/api/plugins/<id>/`: no plugin route may start with one. */
-const HOST_ACTIONS = new Set(["enable", "disable", "settings", "pending"]);
+const HOST_ACTIONS = new Set(["enable", "disable", "settings", "pending", "setup"]);
 const LITERAL = /^[A-Za-z0-9._~-]{1,64}$/;
 const PARAM = /^:[a-z][a-zA-Z0-9]{0,30}$/;
 

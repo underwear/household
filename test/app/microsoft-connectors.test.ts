@@ -12,6 +12,7 @@ import { microsoftClient, microsoftText, type MicrosoftFetch } from "../../src/i
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
+import { expectOlderReadersBindNoBot, recordedBindings, restartedBots, unmarked } from "./connector-list-fixtures";
 
 const caller = { house: "home", pet: "alice" };
 test("Microsoft modes gate mutations and cancel a pending write when access changes", async () => {
@@ -97,7 +98,7 @@ function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   const writes = new ConnectorWrites(store, approval);
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new MicrosoftConnectors(store, { client: { id: "client-id" }, fetcher, now: () => now, writes, incarnation: (c) => lives.get(c.pet), gate });
+  const service = new MicrosoftConnectors(store, { client: { id: "client-id" }, fetcher, now: () => now, writes, incarnation: (c) => lives.get(c.pet), gate, bindings: recordedBindings(store, (_house, pet) => lives.get(pet)) });
   service.setHouses([house, { ...house, name: "other" }]);
   const advance = (ms = 5000) => { now += ms; };
   const begin = (write = false) => service.begin("home", { pets: ["alice"], write }, "session");
@@ -456,4 +457,27 @@ test("an approved To Do change stopped after its token and before its request go
   const outcome = await executor.execute(context, { displayName: "New list" }, [], stopped).then(() => "done", (error: unknown) => error);
   expect(outcome).toBeInstanceOf(NotDone);
   expect(s.calls.slice(posts).some((each) => each.url.endsWith("/todo/lists"))).toBe(false);
+});
+
+test("N1, M6: every write (a new connection, an access edit, a reconnect, a refresh) leaves Microsoft's list as v0.21 and v0.20 read it, bound to no bot; a restart keeps every binding; a write of real names throws, nothing written", async () => {
+  const s = setup();
+  const placed = s.house.pets;
+  const first = await s.connect(true);
+  expectOlderReadersBindNoBot(s.store, "microsoft", placed);
+  s.service.setPets("home", first, ["alice", "bob"], "approval");
+  expectOlderReadersBindNoBot(s.store, "microsoft", placed);
+  const again = await s.service.begin("home", { pets: ["alice", "bob"], write: true, writePolicy: "approval", connection: first }, "session");
+  s.advance();
+  await s.service.poll("home", again.id, "session");
+  const second = s.service.list("home").connections.at(-1)!.id;
+  expect(second).not.toBe(first);
+  expectOlderReadersBindNoBot(s.store, "microsoft", placed);
+  s.advance(4 * 3600_000);
+  await s.service.request(caller, second, "todo.lists.list", {});
+  expect(s.refreshes()).toBe(1);
+  expectOlderReadersBindNoBot(s.store, "microsoft", placed);
+  expect(restartedBots(s.store, [s.house], "microsoft", (_house, pet) => s.lives.get(pet))).toEqual({ adopted: 0, bots: { [second]: ["alice", "bob"] } });
+  const raw = unmarked(s.store, "microsoft", ["alice"]);
+  expect(() => s.service.setHouses([s.house])).toThrow("Household was about to store the bots or access of a microsoft connection in its list (an entry names bots); nothing was written");
+  expect(s.store.get("house.connectors.microsoft.v1")).toBe(raw);
 });

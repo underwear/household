@@ -126,8 +126,8 @@ test("the import scan (H2): the running Household refuses each, by file and line
       const answer = await preview(g, folder("export const activate = () => undefined;\n", more));
       expect([what, answer.status, answer.body.error]).toEqual([what, 400, expect.stringContaining(words)]);
     }
-    // Its engines: a range Household cannot read, or one wider than a minor for a messenger (its contract not frozen yet).
-    for (const [engines, words] of [["banana", "engines.household is not a version range Household reads"], [">=0.0.0", "a messenger plugin's engines.household must stay within one minor version"]] as const) {
+    // Its engines: a range Household cannot read. (A messenger's may be wider than a minor: `messenger@1` is frozen.)
+    for (const [engines, words] of [["banana", "engines.household is not a version range Household reads"]] as const) {
       const bad = folder("export const describe = () => ({}); export const activate = () => undefined;\n", {}, { grants: ["messenger"], provides: { platforms: ["probe"], channelKinds: ["probe-room"] } });
       writeFileSync(join(bad, "package.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(bad, "package.json"), "utf8")) as object, engines: { household: engines } }));
       const refusedEngines = await preview(g, bad);

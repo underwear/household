@@ -14,6 +14,7 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { WhatsAppNotConnected, type WhatsAppClient, type WhatsAppClientOptions } from "../../src/infra/whatsapp/client";
 import { WHATSAPP_APPROVAL_OPERATIONS, type WhatsAppWire } from "../../src/infra/whatsapp/operations";
 import { tempDir, waitFor } from "../helpers";
+import { recordedBindings } from "./connector-list-fixtures";
 
 const caller = { house: "home", pet: "alice" };
 const house: House = { name: "home", pets: [{ name: "alice" }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
@@ -50,7 +51,7 @@ function run(dir: string, approval?: ConnectorWriteApproval) {
   };
   const outbox = new Map([["outbox/plan.pdf", new Uint8Array([1, 2, 3])]]);
   const files = { read: async (_c: unknown, path: string) => { const bytes = outbox.get(path); if (!bytes) throw new Error("gone"); return bytes; }, save: async () => "" };
-  const whatsapp = new WhatsAppConnectors(store, { data: store.whatsapp, files, writes, factory, incarnation: () => "life-1" });
+  const whatsapp = new WhatsAppConnectors(store, { data: store.whatsapp, files, writes, factory, incarnation: () => "life-1", bindings: recordedBindings(store, () => "life-1") });
   whatsapp.setHouses([house]);
   const lineage = runLineageFile(join(dir, "approvals.run"));
   /** The start's claim, as the daemon makes it, with WhatsApp's operations declared. */
@@ -180,7 +181,7 @@ test("approved, a WhatsApp send whose number is still being looked up when its b
     expect(await s.decide(asked.id)).toEqual({ taken: "approved" });
     await lookingUp;
     // Unbound behind its back (no abort of its work), or every WhatsApp link and its work stopped.
-    if (scene === "unbound") s.edit((c) => Object.assign(c, { pets: [] }));
+    if (scene === "unbound") s.store.connectorBindings.put({ ...s.store.connectorBindings.get("whatsapp", "home", id)!, pets: [] });
     // The owner saves its access as it was: work under way through it stops, its link stays online.
     else if (scene === "access saved") s.whatsapp.setAccess("home", id, { pets: ["alice"], writePolicy: "approval" });
     else s.whatsapp.stop();

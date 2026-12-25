@@ -166,12 +166,15 @@ function slackMessenger({ state, events }: Pick<ChannelDeps, "state" | "events">
       const nextSlackBots = new Map<string, SlackBot>();
       const slackHeld = new Map<string, string>();
       const slackApps = new Map<string, string>();
-      for (const { id, house, key, config } of wanted) {
+      for (const { id, house, key, config: read } of wanted) {
         const refuse = (problem: string) => void results.set(id, { problem });
-        if (!isSlackBotToken(config.token) || !config.appToken || !isSlackAppToken(config.appToken)) {
+        // Its app token is one of its kind's own fields (`ChannelConfig.fields`), as a plugin's would be.
+        const appToken = read.fields?.appToken;
+        if (!isSlackBotToken(read.token) || typeof appToken !== "string" || !isSlackAppToken(appToken)) {
           refuse("Slack requires a bot token (xoxb-…) and Socket Mode app token (xapp-…)");
           continue;
         }
+        const config = { ...read, appToken };
         const holder = slackHeld.get(config.token);
         if (holder && holder !== house.name) { refuse(`its Slack bot is workspace ${holder}'s`); continue; }
         slackHeld.set(config.token, house.name);

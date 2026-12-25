@@ -48,7 +48,7 @@ test("household.yaml's credentials: keys, workspace secrets, channel tokens, wha
     houses: [{
       name: "work", network: { allow: [] }, pets: [], people: { owners: [] },
       secrets: [{ name: "gh", value: "secret-value" }],
-      channels: [{ kind: "telegram", token: "bot-token", chat: "1", pets: [] }, { kind: "slack", token: "xoxb-token", appToken: "xapp-token", chat: "T:D", pets: [] }],
+      channels: [{ kind: "telegram", token: "bot-token", chat: "1", pets: [] }, { kind: "slack", token: "xoxb-token", fields: { appToken: "xapp-token" }, chat: "T:D", pets: [] }],
       inboxes: [
         { source: { kind: "telegram-bot", token: "123:inbox-token" } },
         { source: { kind: "rss", url: "https://feed.example", headers: { authorization: "Bearer header-token" } } },

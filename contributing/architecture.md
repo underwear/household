@@ -453,15 +453,18 @@ read-only in the admin); one whose fields its kind refuses pauses its workspace.
 
 Kinds and platforms are names, not closed lists in core: what core asks of a kind is the spec's to say (`callerOwner`,
 `maxBots`, `builtin`), and the platforms are its kinds'. Kept in a read config, a channel's fields beyond those core
-names are its `fields`. The messenger seam (`core/messenger.ts`, unstable until Telegram moves) is a
+names are its `fields`. The messenger seam (`core/messenger.ts`, frozen as `messenger@1` with its six evolution rules
+written there: additive optional members only, nothing retyped or removed within the major, tolerant input both ways,
+`messenger@2` for a break, and the contract suite travelling with it; `Channel.tools()` alone stays unstable, taken only
+from a plugin made for one minor version; `host` is never a plugin channel's) is a
 `MessengerDescription` (its platforms, and its kinds with their schemas and field checks: a plugin's `describe`) and a
 `MessengerContribution` (`reconcile`: every reload, it opens all the channels of its kinds the config wants, each the
 same instance while its connection is). The HTTP endpoints' messenger is the bundled plugin `src/plugins/http-channel/`
 (its `describe` gives the kind, platform and token check, and the `httpChannels` switch it keeps, legacy-granted and a
 bot's only as Household's own; its `activate` the messenger, listening through `ctx.net.listen`); Telegram's, Slack's
 and the web chat's are core's, in `app/channels.ts`. A plugin's messenger is told less than core's: each
-channel's own config (a copy) and of its workspace only its name, switches, bots and owners on the plugin's platforms
-(`PluginWantedChannel`, made by the host), never the workspace's secrets or other channels' tokens. A kind says what core asks of it (`feature`: the switch its
+channel's own config (a copy) and name, and of its workspace only its name, switches, bots (each with whether people see
+it as the channel's own, `listedInChannel`) and owners on the plugin's platforms (`PluginWantedChannel`, made by the host), never the workspace's secrets or other channels' tokens. A kind says what core asks of it (`feature`: the switch its
 channels need; `beta`; a field's `generated`), so core and the admin never name the plugin's kind. With the plugin off
 its channels read as of a kind no one knows, said to need it (`ChannelRegistry.needs`, `unavailableWords`). What reads
 household.yaml with no daemon to ask (the CLI's own reads, `house doctor`) describes the bundled plugins the config
@@ -487,6 +490,19 @@ Every reader lets the lock go itself, once its last read has settled; stopping i
 of a bot is ever under way, whatever reloads, failures and slow reads come in whatever order, and no reload waits on a
 lock. A reader that takes a bot over says the subscription it wants (`allowed_updates`): Telegram keeps the last one a
 reader gave. `house onboard` watches a new bot through the daemon's own setup wait when a daemon runs.
+A messenger plugin takes the same lock through `ctx.messenger` (grant `messenger`): `holdBot` (a reader for good) and
+`takeBot` (a reader for a while); core keys it `<platform>:<bot>` with the plugin's registered platform (its only one,
+or the platform of one of its own kinds it names), never one it says otherwise (H1), and lets every lock it holds go at
+its drain's end. Its setup (`Contributions.messenger.setup`: `watch`, `checkChat`, `botName`, `resolveChat`) is served
+by core at `/api/plugins/<id>/setup/*` (`app/messenger-setup-routes.ts`, a path no plugin route may take): each
+credential checked first by its kind's field check, what the plugin gives checked and made plain text (`WrappedSetup`
+in `app/plugin-host.ts`), the wait for a new bot's first message core's `Onboarding` over the plugin's `watch`, which
+reads the bot under its own lock. `house doctor` runs each bundled plugin's static check of its own channels
+(`DescribedKind.doctor`, `pluginDoctorFindings` in `app/bundled-kinds.ts`), wrapped: told no secret, one plain line,
+redacted, the channel named by core. A post refused for now (`RateLimited`, read by its brand) reaches the bot in core's
+words (`Chat.publish`). The contract suite (`test/plugins/messenger-contract.ts`) checks O1–O8 and the tolerances on a
+channel over a fake platform; `test/channel-adapters/messenger-contract.test.ts` runs it on Telegram, Slack, the HTTP
+endpoint and a fixture plugin (`test/plugins/fixture-messenger.ts`), each known gap marked with the slice that closes it.
 Today: Telegram (several kinds), Slack, the built-in web chat, and the HTTP endpoint (a bundled plugin's).
 Slack's client is Household's own, with no Slack SDK: the Web API over `fetch` and Socket Mode over a WebSocket
 (`channel-adapters/slack/api.ts`, `socket.ts`), both through a transport shaped as the plugin host's `ctx.net`
@@ -659,6 +675,31 @@ providers again (`AgentRoutes.retry`).
 Status (`degraded`), `house doctor`, `house connector ls` and the admin's Connectors page (`ConnectorSummary.trouble`)
 show the marks.
 
+A connection's bots and write policy (its binding) live in Household's own records, `ConnectorBindings`
+(`app/connector-host.ts`, table `connector_bindings` of the optional owner `connector-host`, which Household 0.21 and
+0.20 leave alone): each bot as `{name, incarnation}`, stamped when chosen, and only that incarnation is bound
+(`liveBots`), at every call and every claim, so a bot deleted and made again never inherits. The records answer
+fail-closed (no bot, read only) while they can't be read, or until the first reload of a start took in what older
+Households chose: every kind still keeps its connections in its legacy list (`house.connectors.<kind>.v1`), each entry's
+binding fields fail-closed with the mark (`core/connector-lists.ts`); each kind's list write goes through
+`guardedConnectorList`, which throws before writing an entry naming bots. So an entry whose binding fields are anything
+else was written by an older Household after a downgrade: re-adoption (`ConnectorBindings.adopt`, one transaction, before
+any connector hears of the workspaces) takes it in, stamped now, and closes it again; a connection gone from its list
+loses its binding; an unreadable list changes nothing (kept verbatim in `connectors.unreadable.v1` until it reads again
+or is gone). Until a start took the lists in, a bot's deletion also takes its name off every entry that is still an older
+Household's choice (`ConnectorBindings.forget`, as that Household's `forgetBot` did), so re-adoption never binds a bot made
+again under the name. A kind whose every save renews a field (Mail's `revision`, `LEGACY_CONNECTOR_REVISIONS`) keeps it in
+the binding's `fields`: an older Household's save that left the fail-closed values as they showed reads as a choice too
+(no bots, read only). The other kinds have no such field: a save there that leaves exactly the mark and read only can't be
+told from no save, and the records hold the choice made in this Household. A list that can't be read while a bot is
+deleted before re-adoption isn't cleaned of its name (nothing of it can be told); re-adoption then changes nothing for
+that kind either, and the kind isn't working until its list reads again. While a downgrade to
+a pre-0.22 Household is supported, connections stay in their legacy list (a kind may not move them elsewhere, or "gone
+from the list" would drop every binding); re-adoption, the guard and the mark retire together, by an appended
+`connector-host` step. Any connection's bots and access change through one route
+(`PATCH …/connectors/<kind>/<id>/access`, `connectorAccessRoutes`): the kind's own edit when it works, a narrowing
+through the records alone when it doesn't.
+
 A connection's bots (its bindings) are the owner's: they change on the owner's edit and on a bot's deletion (each
 service's `forgetBot`, which also drops the bot from sign-ins and pairings under way), never on a reload. One rule
 (`connectionCallers` in `core/connector-bindings.ts`, asked through `mayUse` by every service's tools) says who can use
@@ -669,7 +710,8 @@ nothing of it); a new binding needs a bot that can be bound now. A pairing that 
 why. A sign-in under way binds each bot as it was when
 chosen (`chosenIncarnations`): one deleted or made again under its name meanwhile is not bound (`stillChosen`). A
 reload cancels work under way through a connection only when it lost a caller, and drops a removed workspace's
-connections. A binding is something a bot leaves behind: a bot taken out of the config by hand with only bindings left
+connections and their bindings (`ConnectorBindings.follow`; a kind not running keeps them in `connector_pending`, to
+forget once it does). A binding is something a bot leaves behind: a bot taken out of the config by hand with only bindings left
 can still be deleted, which removes them.
 
 Each connection has an owner-chosen write policy (`core/connector-write-policy.ts`): read only, ask first, or full
