@@ -1522,6 +1522,9 @@ test("sign-ins by source id: the generic routes, and the old ones as aliases of 
   const device = await body(await call("POST", "/api/sources/codex-chatgpt/signin", { key: "chatgpt", note: "family plan" }));
   expect(device).toMatchObject({ key: "chatgpt", flow: "device", url: "https://auth.example/device", code: "ABCD-12345" });
   expect(await body(await call("GET", "/api/sources/codex-chatgpt/signin/chatgpt"))).toEqual({ flow: "device", id: device.id, status: "waiting", progress: null });
+  // A DELETE naming another sign-in leaves this one waiting.
+  expect((await call("DELETE", "/api/sources/codex-chatgpt/signin/chatgpt?id=someone-else")).status).toBe(200);
+  expect(await body(await call("GET", "/api/sources/codex-chatgpt/signin/chatgpt"))).toEqual({ flow: "device", id: device.id, status: "waiting", progress: null });
   expect((await call("POST", "/api/sources/codex-chatgpt/signin", { key: "chatgpt", note: 7 })).status).toBe(400);
   // Started again: the one waiting is replaced; the old route reads the new one by its id.
   const again = await body(await call("POST", "/api/onboarding/codex/login", { name: "chatgpt" }));

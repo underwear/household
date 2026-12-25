@@ -65,6 +65,6 @@ A key's provider belongs to the harnesses that take it. When `household.yaml` ha
 
 Add keys under **Household → Settings → Keys** and pick one on a bot's **Harness** tab. A sign-in gives a link to open on any device; an API key comes from the [Claude Console](https://platform.claude.com/settings/keys) or [OpenAI Platform](https://platform.openai.com/api-keys).
 
-Sign-ins are made by the running Household, whether you start one in the admin, with `house key signin` (`house key claude` and `house key codex` still work) or in `house onboard`: Household is the one place that holds and renews them, so a sign-in at the terminal and a renewal never get in each other's way. If Household isn't running, `house key signin` starts it in the background first, as `house onboard` does.
+Sign-ins are made by the running Household, whether you start one in the admin, with `house key signin claude-signin <name>` or `house key signin codex-chatgpt <name>` (`house key claude` and `house key codex` still work) or in `house onboard`: Household is the one place that holds and renews them, so a sign-in at the terminal and a renewal never get in each other's way. If Household isn't running, `house key signin` starts it in the background first, as `house onboard` does.
 
 Before a Claude sign-in ends, Household reminds you in the bots' chats; once it has, press **Sign in again**. Do the same after a [restore](../backup/).

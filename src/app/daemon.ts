@@ -3218,7 +3218,6 @@ export async function startDaemon(deps: DaemonDeps) {
       await chatWatches.stopAll();
       onboarding.stopAll();
       sourceSignins.stopAll();
-    sourceSignins.stopAll();
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
       subscriptionKeys.stop();
       stopLapses();
