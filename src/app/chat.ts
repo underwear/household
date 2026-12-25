@@ -349,6 +349,8 @@ export class Chat {
   private readonly endedCards = new Set<string>();
   /** Presses through a channel on a post another channel made, logged this run (`postKey`): each once. */
   private readonly strayPresses = new Set<string>();
+  /** Reactions through a channel on a post or message another channel made, logged this run (`postKey`): each once. */
+  private readonly strayReactions = new Set<string>();
   /** Channels (`house/key`) that gave a message with a ref Household refuses, logged this run: each once. */
   private readonly badRefs = new Set<string>();
   /** The channels (`house/key`) that gave a kind of message this Household does not know: said once each (`messenger@1`, rule 4). */
@@ -1645,6 +1647,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     }
     // A reaction is where the message it is on was, and for whom (the channel may not know); an edit is for whom the message it changes was.
     const on = message.kind === "reaction" ? routable(this.records.recordByRef(house, message.on, id)) : undefined;
+    // A reaction on a post or message only another channel made (D11, p4-design.md §4.3) has nothing left to say: dropped,
+    // the log saying so once, naming neither the ref nor the other channel.
+    if (message.kind === "reaction" && !on && this.madeElsewhere(house, key, id, message.on as PostRef)) return this.strayReaction(house, key, config, message.on);
     const original = message.kind === "text" && message.edits !== undefined ? routable(this.records.recordByRef(house, message.edits, id)) : undefined;
     const quoted = message.kind === "text" && message.replyTo !== undefined ? routable(this.records.recordByRef(house, message.replyTo, id)) : undefined;
     const placeId = message.kind === "reaction" ? on?.place : message.place;
@@ -2084,6 +2089,14 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       return;
     }
     await this.resolve(house, key, channel, choice.answersTo, "No longer relevant");
+  }
+
+  /** A reaction through channel `key` on `ref`, which another channel made: dropped, said once per channel and ref. */
+  private strayReaction(house: string, key: string, config: ChannelConfig, ref: MessageRef | PostRef): void {
+    const at = postKey(house, key, ref);
+    if (this.strayReactions.has(at)) return;
+    keep(this.strayReactions, at, () => this.strayReactions.add(at));
+    this.events.error(`workspace ${house}: a reaction through channel ${channelName(this.known.kinds(), config)} on a post or message that channel did not make was ignored`);
   }
 
   /**

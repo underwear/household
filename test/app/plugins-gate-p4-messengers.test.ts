@@ -118,6 +118,8 @@ test("Errors: a Telegram call that fails says so with no path; ctx.net's failure
   try {
     await waitFor(() => g.lines.some((line) => line.includes("plugin telegram") && line.includes("polling failed")), DELIVERED_MS);
     // What Telegram's code is told by ctx.net of a request that failed (its token in the path): the host, nothing more.
+    // The plugin's own logged words are deliberately stricter ("Telegram getUpdates failed: unreachable"): no path, no
+    // token, and no host either.
     const told = await rejection(spied[0]!.ctx.net!.fetch!(`https://api.telegram.org/bot${TG_TOKEN}/getMe`));
     expect(told).toContain("api.telegram.org");
     for (const words of [told, ...g.lines.filter((line) => /telegram/i.test(line))]) {
@@ -267,7 +269,7 @@ test("H1 trust, relayed: Telegram's owner is trusted only through Telegram's cha
   }
 }, 60_000);
 
-test("P4.1a scoping: another messenger's press naming a Telegram card's or live message's post is dropped, its reaction on them told without them (the card stays open, the turn goes on); its reply naming another channel's post or message is delivered without it; a reaction on its own message keeps its target", async () => {
+test("P4.1a scoping: another messenger's press or reaction naming a Telegram card's or live message's post, or a reaction on Telegram's message, is dropped (the card stays open, the turn goes on); its reply naming another channel's post or message is delivered without it; a reaction on its own message keeps its target", async () => {
   const g = await seeded({ rooms: true });
   const platform = new RoomsPlatform();
   const service = new LedgerService();
@@ -298,23 +300,17 @@ test("P4.1a scoping: another messenger's press naming a Telegram card's or live 
     deliver({ type: "forged-press", answersTo: card.ref });
     deliver({ type: "forged-press", answersTo: live });
     await waitFor(() => g.lines.filter((line) => line.includes("a press through channel Rooms chat on a post that channel did not make was ignored")).length === 2, 5_000);
-    // Its reactions naming them, and the owner's Telegram message: what is on none of its own is told with no target,
-    // nothing of Telegram's posts or message reaching A. (p4-design.md §4.3 and §11 say such a reaction is dropped; P4.1a
-    // tells it without its target, as chat.test.ts asserts: a difference P4.11a reported, left to the design's owner.)
+    // Its reactions naming them, and the owner's Telegram message: on nothing of its own, they have nothing left to say,
+    // so they are dropped (p4-design.md §4.3), said once each; nothing reaches A.
     let next = 100;
     for (const [emoji, on] of [["👍", card.ref], ["🛑", live], ["👀", ownersMessage]] as const) deliver({ type: "reaction", id: next++, on, emoji });
-    await waitFor(() => newToA().filter((header) => header.includes('"kind":"reaction"')).length === 3, DELIVERED_MS);
-    for (const header of newToA()) {
-      expect(header).not.toContain('"on":');
-      expect(header).not.toContain("Ledger");
-      expect(header).not.toContain("Bash");
-      expect(header).not.toContain("a long job");
-    }
-    // A message of Rooms' own; a reaction on it keeps its target.
+    await waitFor(() => g.lines.filter((line) => line.includes("a reaction through channel Rooms chat on a post or message that channel did not make was ignored")).length === 3, 5_000);
+    // A message of Rooms' own; a reaction on it keeps its target (and is the only reaction A is told of).
     deliver({ type: "message", id: 50, text: "first in the room" });
     await waitFor(() => g.given(VM_A, "first in the room") !== undefined, DELIVERED_MS);
     deliver({ type: "reaction", id: next++, on: "m:50", emoji: "🎉" });
     await waitFor(() => newToA().some((header) => header.includes("🎉")), DELIVERED_MS);
+    expect(newToA().filter((header) => header.includes('"kind":"reaction"'))).toHaveLength(1);
     expect(newToA().find((header) => header.includes("🎉"))).toContain('"on":{"id":"m');
     expect(newToA().find((header) => header.includes("🎉"))).toContain('"excerpt":"first in the room"');
     // Its replies naming its own message, Telegram's post (A's live message) and the owner's Telegram message: each
