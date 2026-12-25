@@ -312,6 +312,8 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
     if (options.mayRenew?.() === false) throw new RenewalsClosed();
     const vm = await deps.launch();
     try {
+      // A stop that began while the VM booted: it closes unused, before the refresh token goes in.
+      if (options.mayRenew?.() === false) throw new RenewalsClosed();
       const account = await renew(vm.exec, current, (fresh) => store.saveCredentials(name, fresh, now()));
       // Tokens for another account would hand the bots someone else's connectors: kept, never published.
       if (account && account.orgId !== org) { state.foreign.add(name); throw new Error("another account"); }
@@ -356,7 +358,8 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         later(credentials.expiresAt - RENEW_BEFORE_MS - now(), () => keep(name, org, false));
       }
     } catch (error) {
-      if (stopped || error instanceof RenewalsClosed) return;
+      // Household is stopping: nothing to schedule, and no failure to say (a renewal cut by the stop is the stop's).
+      if (stopped || error instanceof RenewalsClosed || options.mayRenew?.() === false) return;
       state.retryAt.set(name, now() + RETRY_MS);
       // A token still alive goes on being used until it runs out; renewal is tried again meanwhile.
       const stored = await store.credentials(name).catch(() => undefined);

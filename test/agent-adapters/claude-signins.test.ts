@@ -108,6 +108,32 @@ test("once Household is stopping (mayRenew false) a due token boots no renewal V
   keeper.stop();
 });
 
+test("a stop that begins while the renewal VM boots: the VM closes before the refresh token goes in; a renewal failing during a stop logs nothing", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  let open = true;
+  const commands: string[] = [];
+  let closed = 0;
+  const launch = async (): Promise<SigninVm> => {
+    open = false; // the stop's first step, while the VM boots
+    return { exec: async (command) => { commands.push(command.join(" ")); return { ok: false, output: "" }; }, close: async () => { closed++; } };
+  };
+  const logs: string[] = [];
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, log: (text) => logs.push(text), mayRenew: () => open }, { store, state: new SigninState(), launch });
+  await Bun.sleep(1300);
+  expect([commands, closed, logs]).toEqual([[], 1, []]);
+  keeper.stop();
+  // Closed after the refresh token went in, the renewal failing (its VM removed by the stop): no "renewal failed" line.
+  const failing = new SigninStore(join(tempDir(), "claude-auth"));
+  await failing.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  let stopping = false;
+  const quiet: string[] = [];
+  const second = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, log: (text) => quiet.push(text), mayRenew: () => !stopping }, { store: failing, state: new SigninState(), launch: async () => ({ exec: async () => { stopping = true; return { ok: false, output: "" }; }, close: async () => {} }) });
+  await Bun.sleep(1300);
+  expect(quiet).toEqual([]);
+  second.stop();
+});
+
 test("a token that runs out while a failed renewal backs off is withdrawn as it does and renewed at once, not when the backoff ends", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));
   await store.save("claude", credentials("old", Date.now() + 1500), account);
