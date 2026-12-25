@@ -1,6 +1,7 @@
 {
   "version": "1.2.3",
   "registry": "ghcr.io/underwear",
+  "revision": "0123456789abcdef0123456789abcdef01234567",
   "images": {
     "household-agent-a": {
       "index": "sha256:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",

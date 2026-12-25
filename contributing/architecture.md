@@ -189,9 +189,13 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   config or layer blob that doesn't match its digest, and layers that don't match the config's `diff_ids` (measured
   against a registry serving tampered blobs). A checkout at a clean release tag pins by that release's published lock
   (asset `release-images.json`, in `SHA256SUMS`), building if the pull fails; any other checkout builds locally with
-  Docker (`app/agent-images.ts`; `HOUSEHOLD_BUILD_IMAGES=1` forces a build). `images.yml` never pushes a release's
-  tag again: one published from another commit is refused, and a rerun at the same commit builds nothing. GHCR keeps
-  untagged manifests, and installed releases pull them by digest: never put a cleanup policy on these packages.
+  Docker (`app/agent-images.ts`; `HOUSEHOLD_BUILD_IMAGES=1` forces a build). `images.yml` never pushes over an existing
+  tag: each build leg attests its image's provenance, and an existing tag counts as the release's only when this run
+  pushed it (a rerun: its `digest-*` artifacts name the same digests) or, for a dispatch on a released tag, when that
+  release's `release-images.json` names it, and always only with provenance attested by `images.yml` at the tag's
+  commit (`gh attestation verify`); a fresh run refuses any other. The lock records that commit, and `build-release.ts`
+  refuses a lock of another. GHCR keeps untagged manifests, and installed releases pull them by digest: never put a
+  cleanup policy on these packages.
 - **Identity and launch.** A VM carries two hashes. *Identity* (image, mounts, gateway host and ports) changing means
   a new VM (`recreate`); *launch* (environment: prompt, model, effort, mode, placeholders, token) changing means the
   same VM restarts with the new environment (`relaunch`). `petChange()` decides; reconcile follows it only. A running

@@ -14,7 +14,7 @@ const git = async (root: string, ...args: string[]) => {
 const D = (c: string) => `sha256:${c.repeat(64)}`;
 const IMAGE = "household-agent-x";
 const LOCK: ImageLock = {
-  version: "1.0.0", registry: "ghcr.io/underwear",
+  version: "1.0.0", registry: "ghcr.io/underwear", revision: "a".repeat(40),
   images: { [IMAGE]: { index: D("0"), platforms: { amd64: { manifest: D("1"), config: D("2") }, arm64: { manifest: D("3"), config: D("4") } } } },
 };
 const sha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");

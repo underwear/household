@@ -3,7 +3,7 @@ import { formatImageLock, imageArch, isPlaceholderLock, parseImageLock, pinnedIm
 
 const D = (c: string) => `sha256:${c.repeat(64)}`;
 const LOCK: ImageLock = {
-  version: "1.2.3", registry: "ghcr.io/underwear",
+  version: "1.2.3", registry: "ghcr.io/underwear", revision: "a".repeat(40),
   images: {
     "household-agent-b": { index: D("5"), platforms: { amd64: { manifest: D("6"), config: D("7") }, arm64: { manifest: D("8"), config: D("9") } } },
     "household-agent-a": { index: D("0"), platforms: { amd64: { manifest: D("1"), config: D("2") }, arm64: { manifest: D("3"), config: D("4") } } },
@@ -32,6 +32,8 @@ test("anything but exactly a lock is refused: a tag for a digest, a missing arch
     { ...LOCK, images: { "some-image": image } },
     { ...LOCK, tag: "v1.2.3" },
     { images: LOCK.images },
+    { ...LOCK, revision: undefined },
+    { ...LOCK, revision: "v1.2.3" },
     { ...LOCK, registry: "ghcr.io/x:tag" },
     { ...LOCK, version: "v1.2.3" },
     [],

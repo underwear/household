@@ -20,8 +20,10 @@ const lockedImage = z.object({ index: digest, platforms: z.object({ amd64: platf
 const imageLock = z.object({
   version: z.string().regex(/^\d+\.\d+\.\d+$/).optional(),
   registry: z.string().regex(/^[a-z0-9.-]+(:\d+)?(\/[a-z0-9._-]+)+$/).optional(),
+  /** The commit the images were built from (the release tag's). */
+  revision: z.string().regex(/^[0-9a-f]{40}$/).optional(),
   images: z.record(z.string().regex(IMAGE_NAME), lockedImage),
-}).strict().refine((lock) => Object.keys(lock.images).length === 0 || (lock.version !== undefined && lock.registry !== undefined), "a lock with images names its release version and registry");
+}).strict().refine((lock) => Object.keys(lock.images).length === 0 || (lock.version !== undefined && lock.registry !== undefined && lock.revision !== undefined), "a lock with images names its release version, registry and commit");
 export type ImageLock = z.infer<typeof imageLock>;
 
 /** A lock read from JSON (embedded, or a release asset): refused unless it is exactly a lock. */
@@ -71,5 +73,5 @@ export type ImageSource =
 /** `lock` as the file holds it: images sorted, two-space JSON, a final newline. */
 export function formatImageLock(lock: ImageLock): string {
   const images = Object.fromEntries(Object.keys(lock.images).sort().map((name) => [name, lock.images[name]!]));
-  return `${JSON.stringify({ ...(lock.version ? { version: lock.version } : {}), ...(lock.registry ? { registry: lock.registry } : {}), images }, null, 2)}\n`;
+  return `${JSON.stringify({ ...(lock.version ? { version: lock.version } : {}), ...(lock.registry ? { registry: lock.registry } : {}), ...(lock.revision ? { revision: lock.revision } : {}), images }, null, 2)}\n`;
 }

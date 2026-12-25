@@ -32,12 +32,16 @@ jobs:
 
   images:
     needs: test
+    # What images.yml's jobs use: its build legs push and attest provenance (an OIDC token, attestations).
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/images.yml
     with:
       tag: ${{ github.ref_name }}
+      commit: ${{ github.sha }}
 
   binaries:
     needs: [test, images]
@@ -63,8 +67,9 @@ jobs:
           path: image-lock
       - run: |
           test -n "$HOUSEHOLD_GOOGLE_CLIENT_SECRET"
-          bun scripts/build-release.ts ${{ matrix.platform }} --image-lock image-lock/release-images.json
+          bun scripts/build-release.ts "$PLATFORM" --image-lock image-lock/release-images.json
         env:
+          PLATFORM: ${{ matrix.platform }}
           HOUSEHOLD_GOOGLE_CLIENT_SECRET: ${{ secrets.HOUSEHOLD_GOOGLE_CLIENT_SECRET }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
