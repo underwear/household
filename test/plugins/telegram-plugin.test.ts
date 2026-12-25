@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
-import { BotReservations } from "../../src/app/bot-reservations";
+import { BotReservations, WrittenBots } from "../../src/app/bot-reservations";
+import { ConfigStore } from "../../src/infra/config-store";
 import { openChannels } from "../../src/app/channels";
 import { Chat } from "../../src/app/chat";
 import { Dialogs } from "../../src/app/dialogs";
-import { ChannelRegistry, inboxBotKey } from "../../src/app/kinds";
+import { ChannelRegistry, inboxBotKey, knownChannelKinds } from "../../src/app/kinds";
 import type { Channel, InboundMessage, SenderRef } from "../../src/core/channel";
 import { channelKey, type ChannelConfig } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
@@ -212,4 +213,21 @@ test("HOUSEHOLD_TELEGRAM_API, for one more release, stands for Telegram's outbou
   expect(outboundOriginsText({ HOUSEHOLD_TELEGRAM_API: api, HOUSEHOLD_OUTBOUND_ORIGINS: "api.example.org=http://127.0.0.1:1" }, LEGACY_GRANTS)).toBe(`api.example.org=http://127.0.0.1:1,api.telegram.org=${api}`);
   expect(outboundOriginsText({ HOUSEHOLD_TELEGRAM_API: api, HOUSEHOLD_OUTBOUND_ORIGINS: "api.telegram.org=http://127.0.0.1:2" }, LEGACY_GRANTS)).toBe("api.telegram.org=http://127.0.0.1:2");
   expect(outboundOriginsText({}, LEGACY_GRANTS)).toBeUndefined();
+});
+
+test("with Telegram's plugin off, a Telegram channel's bot is still its: an inbox on it is refused, and nothing else is given it", async () => {
+  const path = join(tempDir(), "household.yaml");
+  const yaml = `houses:\n  work:\n    network: {allow: []}\n    features: {inboxes: true}\n    channels:\n      - {kind: telegram-dm, token: "${TOKEN}", chat: ${OWNER}, pets: []}\n`;
+  await Bun.write(path, yaml);
+  // Read with core's kinds alone (the plugin off, or not there): the channel is closed, its kind unknown.
+  const off = new ConfigStore(path, knownChannelKinds);
+  const [house] = (await off.load()).houses;
+  expect(house!.channels[0]!.unavailable).toEqual({ cause: "kind" });
+  // An inbox on the same bot (another token of it, too) is refused as it is with the plugin on.
+  const inbox = { name: "feed", title: "Feed", enabled: true, intervalSeconds: 3600, channel: String(OWNER), pets: [], quiet: [], delivery: "announce", initial: "new", source: { kind: "telegram-bot", token: "4242:zzzzzzzzzzzzzzzzzzzzzzzzzzzz" } };
+  await expect(off.putInbox("work", inbox as never, true)).rejects.toThrow("Telegram bot is already used by a channel or another inbox");
+  // The config as written gives the bot that channel: no reader for a while is granted it (`WrittenBots`, core's kinds).
+  const written = new WrittenBots();
+  written.set((await off.load()).houses);
+  expect(written.usedBy(BOT)).toBe("workspace work's channel telegram-dm");
 });

@@ -174,14 +174,25 @@ export const inboxBotKey = (source: { kind: string; token?: unknown }): string |
   return bot === undefined ? undefined : `telegram:${bot}`;
 };
 
+/**
+ * The bot of a Telegram channel this build cannot read now (its plugin off or missing), keyed as an inbox of that bot is
+ * (`inboxBotKey`): undefined for any other kind.
+ */
+// plugin-ids: the Telegram inbox source stays core's until step 5 (P5.7): it weighs Telegram's channels' bots with the plugin off
+const CLOSED_TELEGRAM_KINDS: ReadonlySet<string> = new Set(["telegram-private", "telegram-dm", "telegram-group", "telegram-plain-group"]);
+const closedTelegramBot = (channel: { kind: string; token: string }) => (CLOSED_TELEGRAM_KINDS.has(channel.kind) ? inboxBotKey({ kind: "telegram-bot", token: channel.token }) : undefined);
+
 /** What in `houses` uses each bot (`channelBotKey`, `inboxBotKey`), in words: "workspace work's channel DM"; the first, by bot. */
 export function botAssignments(houses: readonly House[], known: KnownBots = CORE_KNOWN): Map<string, string> {
   const used = new Map<string, string>();
   const kinds = known.kinds();
   for (const house of houses) {
     for (const channel of house.channels) {
-      // One this build cannot read runs no bot: its token is only what the file holds there.
-      const bot = kinds.get(channel.kind)?.builtin || channel.unavailable ? undefined : channelBotKey(known, channel.kind, channel.token);
+      // One this build cannot read runs no bot now: its token is only what the file holds there. But a Telegram channel
+      // closed while its plugin is off (or missing) holds its bot all the same, keyed as an inbox keys it, so nothing else
+      // takes the bot meanwhile (core's own reader of Telegram's bots, the inbox, until step 5).
+      const closed = channel.unavailable && channel.unavailable.cause !== "fields" ? closedTelegramBot(channel) : undefined;
+      const bot = kinds.get(channel.kind)?.builtin ? undefined : channel.unavailable ? closed : channelBotKey(known, channel.kind, channel.token);
       if (bot !== undefined && !used.has(bot)) used.set(bot, `workspace ${house.name}'s channel ${channelName(kinds, channel)}`);
     }
     for (const inbox of house.inboxes ?? []) {
