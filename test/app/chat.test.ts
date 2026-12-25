@@ -3,7 +3,7 @@ import { HOUSEHOLD_BRAND, HouseholdError } from "../../src/core/errors";
 import { PAUSED_FENCE } from "../../src/app/delivery";
 import { scoutDecision } from "../../src/app/scouts";
 import { SecretRequests } from "../../src/app/secret-requests";
-import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
+import { telegramPrivate } from "../plugins/telegram-kit";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { Chat, OPEN_PLACE, type Opened, type OwnerCard } from "../../src/app/chat";
@@ -14,7 +14,7 @@ import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/att
 import { DownloadRefused, RateLimited, type Choices, type InboundMessage, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
 import { channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { knownChannelKinds } from "../../src/app/kinds";
-import { httpRegistry } from "../plugins/http-channel-kit";
+import { bundledRegistry } from "../plugins/http-channel-kit";
 import { headAndTail, oneLine } from "../../src/core/excerpt";
 import type { House } from "../../src/core/household";
 import { promptText, type Message, type MessageDraft } from "../../src/core/message";
@@ -144,8 +144,8 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
       permissionWaitMs: 30_000,
       stopWaitMs,
     },
-    // The kinds a daemon with the bundled plugins on knows: core's and the HTTP endpoint's.
-    { timing: { chatGapMs: 10 }, known: httpRegistry(), ...(commands ? { commands } : {}), ...(endedCard ? { endedCard } : {}), ...(tags ? { tags } : {}) },
+    // The kinds a daemon with the bundled plugins on knows: core's, Telegram's and the HTTP endpoint's.
+    { timing: { chatGapMs: 10 }, known: bundledRegistry(), ...(commands ? { commands } : {}), ...(endedCard ? { endedCard } : {}), ...(tags ? { tags } : {}) },
   );
   return { chat, calls, opened, byKey, lines, records, stops, headers, webs, delivery };
 }
@@ -899,6 +899,8 @@ test("a channel that cannot open says why, and opens on a later reload", async (
     new EventLog(join(tempDir(), "events.jsonl"), () => {}),
     new Dialogs(new EventLog(join(tempDir(), "events.jsonl"), () => {})),
     new SqliteStore(":memory:"),
+    undefined,
+    { known: bundledRegistry() },
   );
   await late.setHouses([work()]);
   expect(late.problem("work", KEY)).toBe(problem);

@@ -43,6 +43,10 @@ test("Household running: the owner commands go through it, with the platforms it
     expect((await g.config.load()).houses.find((each) => each.name === FIXTURE.house)!.people.owners).toContainEqual({ platform: "http", id: "kitchen" });
     expect(await house(dirs, "owner", "rm", FIXTURE.house, "http", "kitchen")).toMatchObject({ code: 0, out: `http kitchen is no owner of workspace '${FIXTURE.house}'\n` });
     expect((await g.config.load()).houses.find((each) => each.name === FIXTURE.house)!.people.owners).not.toContainEqual({ platform: "http", id: "kitchen" });
+    // The plugin turned off: the refusal names it and how to turn it on, as with Household stopped.
+    expect(await house(dirs, "plugin", "disable", "http-channel")).toMatchObject({ code: 0 });
+    const off = await house(dirs, "owner", "add", FIXTURE.house, "http", "kitchen");
+    expect([off.code, off.err]).toEqual([1, expect.stringContaining("platform 'http' is plugin HTTP channel's, which is off: turn it on first (Settings → Plugins, or `house plugin enable http-channel`), then add the owner")]);
   } finally {
     await daemon.stop();
   }

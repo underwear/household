@@ -1,4 +1,4 @@
-import type { Update } from "../src/channel-adapters/telegram/updates";
+import type { Update } from "../src/plugins/telegram/updates.ts";
 
 export interface BotCall {
   method: string;

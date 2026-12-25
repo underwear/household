@@ -12,7 +12,7 @@ import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { slackHtml } from "../../src/channel-adapters/slack/html";
 import { pieces } from "../../src/channel-adapters/slack/render";
-import { splitFormatted, telegramHtml } from "../../src/channel-adapters/telegram/html";
+import { splitFormatted, telegramHtml } from "../../src/plugins/telegram/html.ts";
 import { HouseholdError } from "../../src/core/errors";
 
 const caller = { house: "home", pet: "alice" };

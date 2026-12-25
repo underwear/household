@@ -56,9 +56,15 @@ function headline(view: ApprovalView): string {
   return title?.kind === "title" ? title.parts.map((part) => ("value" in part ? oneLine(part.value) : part.text)).join("") : view.operation;
 }
 
-/** One line of `house approvals`. */
+/** Where one stands, in a word, before the reason it gives (which says what was done itself). */
+const STATE_WORD: Record<ApprovalView["state"], string> = {
+  preparing: "being prepared", pending: "waiting", executing: "being carried out", done: "done", failed: "failed",
+  unknown: "may have happened", denied: "denied", cancelled: "cancelled", expired: "expired",
+};
+
+/** One line of `house approvals`: one that is not waiting says why it ended when its record does (its connection disconnected). */
 export function approvalLine(view: ApprovalView, now = Date.now()): string {
-  const when = view.state === "pending" ? expiresIn(view, now) : STATE_WORDS[view.state];
+  const when = view.state === "pending" ? expiresIn(view, now) : view.detail ? `${STATE_WORD[view.state]}: ${oneLine(view.detail)}` : STATE_WORDS[view.state];
   return `${shortId(view.id)}  ${who(view)}  ${view.providerLabel}  ${oneLine(headline(view))}  ${when}`;
 }
 

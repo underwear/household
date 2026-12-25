@@ -1,0 +1,17 @@
+{
+  "name": "household-plugin-telegram",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "telegram",
+    "label": "Telegram",
+    "description": "Talk to your bots in Telegram: a private chat with a bot of yours (plain, or a thread per bot), or a group (with a topic per bot, or one shared conversation).",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["messenger", "outbound", "storage"],
+    "outbound": { "hosts": ["api.telegram.org"] },
+    "provides": { "platforms": ["telegram"], "channelKinds": ["telegram-dm", "telegram-group", "telegram-plain-group", "telegram-private"] }
+  }
+}

@@ -30,6 +30,23 @@ export async function written(write: Promise<unknown>): Promise<string | undefin
   }
 }
 
+/**
+ * The plugins that keep bots' data and can't run now, as a removal says them: those off (finished when each is next on),
+ * then the local ones whose code was removed (finished when each is added back). An older daemon gave labels only.
+ */
+function laterText(view: WriteView): string {
+  const plugins: { id?: string; label: string; removed?: true }[] = view.laterPlugins ?? (view.later ?? []).map((label) => ({ label }));
+  const said = (group: { label: string }[], removed: boolean) => {
+    if (group.length === 0) return "";
+    const one = group.length === 1;
+    const now = removed ? `${one ? "was" : "were"} removed` : `${one ? "is" : "are"} off`;
+    // A removed one is added back on this computer only, with the CLI (the admin doesn't list it any more).
+    const when = removed ? "added back on this computer (house plugin add)" : "next on (Settings → Plugins)";
+    return ` ${group.map(({ label }) => `Plugin ${label}`).join(", ")} ${now}: what ${one ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${one ? "it is" : "each is"} ${when}.`;
+  };
+  return said(plugins.filter((plugin) => !plugin.removed), false) + said(plugins.filter((plugin) => plugin.removed), true);
+}
+
 /** What a done write says beside its pause, if anything: still applying, queued, or what became of what it removed. */
 function writeText(view: WriteView): string | undefined {
   // Saved; the reload is still going (a bot starting holds it): not a failure, but not done yet either.
@@ -38,7 +55,7 @@ function writeText(view: WriteView): string | undefined {
   if (view.queued) return "Waiting for the reload under way: the removal runs right after it. Kept VMs, on the Workspaces page, shows how it goes.";
   // Removed: what became of each VM and disk, said as it is when not both are gone.
   const partial = (view.outcomes ?? []).filter((outcome) => outcome.vm !== "deleted" || outcome.disk !== "deleted" || outcome.files === "pending");
-  const later = view.later?.length ? ` ${view.later.map((label) => `Plugin ${label}`).join(", ")} ${view.later.length === 1 ? "is" : "are"} off: what ${view.later.length === 1 ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${view.later.length === 1 ? "it is" : "each is"} next on (Settings → Plugins).` : "";
+  const later = laterText(view);
   if (partial.length) return `Removed from the config. ${partial.map(outcomeText).join(" ")}${later}`;
   if (later) return `Removed.${later}`;
   if (view.deleting?.length) return `Removed. The VM of ${view.deleting.join(", ")} could not be deleted yet: Household tries again on each reload, and its log says why.`;

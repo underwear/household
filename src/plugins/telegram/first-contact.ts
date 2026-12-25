@@ -1,6 +1,6 @@
-import type { Contact, FoundGroup } from "../../core/onboarding";
-import { BotApi, TelegramError } from "./bot-api";
-import { pause } from "./pause";
+import type { SetupChat as FoundGroup, SetupContact as Contact } from "../../plugin-api/index.ts";
+import { BotApi, isTelegramError } from "./bot-api.ts";
+import type { TelegramRuntime } from "./runtime.ts";
 
 type Chat = { id: number; type: string; title?: string };
 interface Update {
@@ -44,11 +44,11 @@ const contactOf = (from: NonNullable<NonNullable<Update["message"]>["from"]>): C
  * supergroup is found, a plain group seen later does not take its place. Resolves "done" once it has the owner and, with `group`, a group with no problems; "timeout" at
  * `timeoutMs` or when `signal` aborts. What was read is confirmed to Telegram, so the daemon does not get it later.
  */
-export async function watchSetup(token: string, { apiBase, timeoutMs = 180_000, signal, group = false, onContact, onGroup }: {
-  apiBase?: string; timeoutMs?: number; signal?: AbortSignal; group?: boolean;
+export async function watchSetup(runtime: TelegramRuntime, token: string, { timeoutMs = 180_000, signal, group = false, onContact, onGroup }: {
+  timeoutMs?: number; signal?: AbortSignal; group?: boolean;
   onContact: (contact: Contact) => void; onGroup?: (found: FoundGroup) => void;
 }): Promise<"done" | "timeout"> {
-  const api = new BotApi(token, apiBase);
+  const api = new BotApi(runtime, token);
   const deadline = Date.now() + timeoutMs;
   let contact: Contact | undefined;
   let found: FoundGroup | undefined;
@@ -90,8 +90,8 @@ export async function watchSetup(token: string, { apiBase, timeoutMs = 180_000, 
       updates = await api.call<Update[]>("getUpdates", { offset, timeout: wait, allowed_updates: ["message", "my_chat_member"] }, { timeoutMs: (wait + 10) * 1000, signal });
     } catch (error) {
       if (signal?.aborted) return "timeout";
-      if (!(error instanceof TelegramError && error.code === 0)) throw error;
-      await pause(Math.min(pauseMs, Math.max(0, deadline - Date.now())), signal);
+      if (!(isTelegramError(error) && error.code === 0)) throw error;
+      await runtime.pause(Math.min(pauseMs, Math.max(0, deadline - Date.now())), signal);
       pauseMs = Math.min(pauseMs * 2, 30_000);
       continue;
     }
@@ -112,4 +112,4 @@ export async function watchSetup(token: string, { apiBase, timeoutMs = 180_000, 
 }
 
 /** `groupProblems` for bot `token`. */
-export const checkGroup = (token: string, chat: string, apiBase?: string) => groupProblems(new BotApi(token, apiBase), chat);
+export const checkGroup = (runtime: TelegramRuntime, token: string, chat: string) => groupProblems(new BotApi(runtime, token), chat);

@@ -3,7 +3,7 @@ import type { OwnerCard } from "../../src/app/chat";
 import { CONFIRM_CHOICES, NETWORK_CHOICES, NETWORK_TTL_MS, NetworkRequests, networkCard, requestDomain, requestPort, type NetworkRequestOptions, type NetworkStep } from "../../src/app/network-requests";
 import type { NetworkPolicy } from "../../src/core/network-policy";
 import type { Screened } from "../../src/infra/public-resolve";
-import { telegramHtml } from "../../src/channel-adapters/telegram/html";
+import { telegramHtml } from "../../src/plugins/telegram/html.ts";
 import { fakeClock } from "../helpers";
 
 /** What the stub DNS screen answers for a domain; any other resolves to GitHub's public address. */

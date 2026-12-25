@@ -1,9 +1,7 @@
-import { knownChannelKinds } from "../../src/app/kinds";
 import { afterEach, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { knownAgents } from "../../src/app/agents";
 import { BotReservations, WrittenBots } from "../../src/app/bot-reservations";
-import { openChannels } from "../../src/app/channels";
 import { startDaemon, type ApiAnswer, type ApiCall, type StatusReport } from "../../src/app/daemon";
 import { channelProblemFindings } from "../../src/app/doctor";
 import { channelProblemLines } from "../../src/cli/status";
@@ -14,6 +12,8 @@ import type { Poller } from "../../src/infra/inbox-pollers";
 import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeTelegram } from "../fake-telegram";
+import { telegramDaemonDeps } from "../plugins/telegram-kit";
+import { withBundledKinds } from "../plugins/http-channel-kit";
 import { tempDir, waitFor } from "../helpers";
 import { FakeRuntime } from "./fake-runtime";
 import { testServices } from "./test-services";
@@ -55,7 +55,9 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
   const services = testServices(paths, runtime);
   const store = new SqliteStore(":memory:");
   const events = new EventLog(paths.eventLog, () => {});
-  const writtenBots = new WrittenBots();
+  // Telegram's channels open through its plugin (the daemon's host), over the fake Bot API.
+  const telegram = telegramDaemonDeps(api.url, { state: store, events });
+  const writtenBots = new WrittenBots(telegram.channels);
   const reservations = new BotReservations(waitMs, (bot) => writtenBots.usedBy(bot));
   /** Each inbox read of a bot, by its id, as it began; where in the calls each ended; the inbox reads under way, by bot. */
   const inboxReads: string[] = [];
@@ -114,7 +116,7 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
     }
   };
   // The daemon's own config store; a reload can be held between its read of the config and its apply (`holdReloads`).
-  const config = new ConfigStore(paths.configFile, knownChannelKinds);
+  const config = new ConfigStore(paths.configFile, telegram.channels.kinds);
   let gate: Promise<void> | undefined;
   let held = 0;
   const loadWithDigest = config.loadWithDigest.bind(config);
@@ -127,7 +129,7 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
   const running = await startDaemon({
     paths, config, agents: knownAgents(), host: { cpus: 8, memoryMiB: 16384 }, network: services.network(), revocations: services.revocations, pets: services.pets, events,
     messages: store, records: store, history: { search: async () => ({ records: [], more: false }) },
-    openChannels: openChannels({ state: store, events, telegramApi: api.url, reservations }), channelChecks: new Map(), telegramApi: api.url, sessions: store, inboxPoller, reservations, writtenBots,
+    ...telegram, channelChecks: new Map(), sessions: store, inboxPoller, reservations, writtenBots,
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html>"), type: "text/html;charset=utf-8" }]]),
   });
   stops.push(() => running.stop());
@@ -185,7 +187,8 @@ test("a channel removed and its bot given to an existing inbox: the inbox reads 
   // The reload fails on the way, after its channels changed: the group's channel has stopped; the bot is the inbox's
   // in this config, so no list takes it either.
   expect(await reload(yaml({ group: false, inbox: X }), true)).toBe("failed");
-  expect(await listToken(X)).toContain("reads this bot");
+  // Refused by the token's check (Telegram's, the plugin's: an inbox's bot serves only it), before any lock is asked.
+  expect(await listToken(X)).toContain("inbox updates reads");
   // Applied: the inbox takes the bot, the channel having stopped.
   expect(await reload(yaml({ group: false, inbox: X }))).toBe("applied");
   await waitFor(() => inboxReads.includes("222"), 5000);
@@ -198,7 +201,7 @@ test("a channel removed and its bot given to an existing inbox: the inbox reads 
 test("an inbox removed while a list of its bot's groups waits: the bot is free only once the inbox's config goes", async () => {
   const { api, inboxReads, reload, listToken, violations } = await daemon(yaml({ group: false, inbox: Y }));
   await waitFor(() => inboxReads.includes("333"), 5000);
-  expect(await listToken(Y)).toContain("inbox updates reads this bot");
+  expect(await listToken(Y)).toContain("inbox updates reads");
   expect(await reload(yaml({ group: false }))).toBe("applied");
   expect(await listToken(Y)).toBe("listed");
   await waitFor(() => api.calls.some((each) => each.method === "getUpdates" && each.bot === "333" && each.params.allowed_updates?.includes("my_chat_member")));
@@ -459,7 +462,7 @@ test("a CLI-style write through its own config store, then a reload asked for wh
   const first = askReload();
   await waitFor(hold.reached, 5000); // a reload under way
   // `house channel add` writes the config itself, then asks for a reload, which queues behind the one under way.
-  await new ConfigStore(paths.configFile, knownChannelKinds).addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] });
+  await new ConfigStore(paths.configFile, withBundledKinds).addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] });
   const second = askReload();
   // Stopped at the request, not when the queued reload gets to run (the one under way still waits): waited for, as the
   // request crosses the control socket and reads the config first.
@@ -487,7 +490,7 @@ test("a queued request for a bot a CLI-style write gives away, asked for while a
   const hold = holdReloads();
   const first = askReload();
   await waitFor(hold.reached, 5000);
-  await new ConfigStore(paths.configFile, knownChannelKinds).addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] });
+  await new ConfigStore(paths.configFile, withBundledKinds).addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] });
   const second = askReload();
   expect(await queued).toBe("workspace work's channel Telegram Bot Group uses this bot now: the setup cannot watch it");
   hold.open();

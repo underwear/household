@@ -335,6 +335,46 @@ test("a revoked app-level token while running: said once per change, the channel
   for (const line of [...errors, ...infos]) expect(line).not.toContain(APP.slice(5));
 }, 10_000);
 
+test("an outage while running: said once as it starts and once as it ends, never each try; the channel's problem meanwhile", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  let down = false;
+  fake.on("apps.connections.open", () => (down ? new Response("down", { status: 503 }) : undefined));
+  const errors: string[] = [], infos: string[] = [];
+  const bot = new SlackBot({ token: BOT, appToken: APP, state: new Map(), log: { info: message => infos.push(message), error: message => errors.push(message) }, api: new SlackWebApi(BOT, fake.api), socket: () => new SlackSocketMode({ appToken: APP, apiBase: fake.api, clientPingTimeoutMs: 30, maxReconnectMs: 30 }) });
+  const channel = new SlackChannel(bot, "TTEST:DTEST");
+  channel.start(async () => {});
+  stops.push(() => channel.stop());
+  await waitFor(() => infos.length === 1);
+  const asked = () => fake.http.filter(request => request.path === "/api/apps.connections.open").length;
+  down = true;
+  const before = asked();
+  fake.sockets[0]!.ws.close(1001);
+  await waitFor(() => asked() > before + 4, 3000);
+  expect(errors).toEqual(["Slack can't be reached; Household keeps reconnecting"]);
+  expect(channel.readerProblem()).toBe("Slack can't be reached; Household keeps reconnecting");
+  down = false;
+  await waitFor(() => fake.sockets.length === 2, 3000);
+  await waitFor(() => channel.readerProblem() === undefined);
+  expect(infos).toEqual(["Slack Socket Mode connected to 127.0.0.1", "Slack is reachable again: Socket Mode connected"]);
+  expect(errors).toHaveLength(1);
+}, 10_000);
+
+test("Slack unreachable from the first start: said once, the channel's problem, until it connects", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  fake.on("auth.test", () => new Response("down", { status: 503 }));
+  const errors: string[] = [];
+  const bot = new SlackBot({ token: BOT, appToken: APP, state: new Map(), log: { info() {}, error: message => errors.push(message) }, api: new SlackWebApi(BOT, fake.api), socket: () => new SlackSocketMode({ appToken: APP, apiBase: fake.api }) });
+  const channel = new SlackChannel(bot, "TTEST:DTEST");
+  channel.start(async () => {});
+  stops.push(() => channel.stop());
+  await waitFor(() => errors.length === 1);
+  expect(channel.readerProblem()).toBe("Slack connection failed (check the bot and app tokens, and that Socket Mode is on); Household tries again every 30 s");
+  await channel.stop();
+  expect(channel.readerProblem()).toBeUndefined();
+});
+
 test("a token refused from the first start: said once, the channel's problem, and the bot's 30 s retry as before", async () => {
   const fake = fakeSlack();
   stops.push(() => fake.stop());

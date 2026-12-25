@@ -1,5 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { SeenChats, TelegramBot, TelegramChannel, watchChats } from "../../src/channel-adapters/telegram";
+import { SeenChats, watchChats as watchWith, type WatchChatsOptions } from "../../src/plugins/telegram/chats.ts";
+import { TelegramBot } from "../../src/plugins/telegram/bot.ts";
+import { TelegramChannel } from "../../src/plugins/telegram/channel.ts";
+import { testRuntime } from "./telegram-kit";
+
+/** The setup's list of a bot's chats over the Bot API at `api` (a fake's), as the plugin runs it. */
+const watchChats = (api: string) => (token: string, options: WatchChatsOptions) => watchWith(testRuntime(api), token, options);
 import type { InboundMessage } from "../../src/core/channel";
 import { fakeTelegram } from "../fake-telegram";
 import { waitFor } from "../helpers";
@@ -120,9 +126,8 @@ test("a running bot keeps the groups its poller sees, for a form to list, from w
   const lines: string[] = [];
   const state = new Map<string, string>();
   const bot = new TelegramBot({
-    name: "house work", token: TOKEN, apiBase: api.url, retryMs: 10, pollSeconds: 1,
-    log: { info: (line) => lines.push(line), error: (line) => lines.push(`ERROR ${line}`) },
-    state: { get: (key) => state.get(key), set: (key, value) => void state.set(key, value) },
+    name: "house work", token: TOKEN, retryMs: 10, pollSeconds: 1,
+    runtime: testRuntime(api.url, { log: { info: (line) => lines.push(line), error: (line) => lines.push(`ERROR ${line}`) }, state: { get: (key) => state.get(key), set: (key, value) => void state.set(key, value) } }),
   });
   const channel = new TelegramChannel(bot, OWNER, "house work", "dm");
   stops.push(() => channel.stop());

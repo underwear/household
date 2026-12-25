@@ -200,7 +200,7 @@ test("internal prompts are labelled separately from human instructions and escap
 });
 
 test("the actual channel reply format survives prompt serialization, with markup escaped only in JSON", async () => {
-  const { telegramPrivate } = await import("../../src/channel-adapters/telegram/kind");
+  const { telegramPrivate } = await import("../plugins/telegram-kit");
   const header: Header = { event: { kind: "message", id: "m1" }, from: oleg, channel: { ...dm, replyFormat: telegramPrivate.replyFormat } };
   const rendered = promptText(message("hello", header));
   const line = rendered.split("\n")[2]!;
