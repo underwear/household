@@ -300,8 +300,9 @@ export const ASKED_EMAIL: AskedFor = { what: "email", done: "sent" };
 export function askedFor(preview: ApprovalPreview | undefined, otherwise: AskedFor = ASKED_CHANGE): AskedFor {
   if (preview === undefined) return otherwise;
   if (preview.kind !== "message") return ASKED_CHANGE;
+  // Its words when they are a plain short name («email», «WhatsApp message», «file on Slack»), «message» otherwise.
   const what = preview.what.replace(/^(?:an?|the)\s+/i, "").trim();
-  return { what: what || "message", done: "sent" };
+  return { what: /^[\p{L}\p{N}][\p{L}\p{N} .&'-]{0,39}$/u.test(what) ? what : "message", done: "sent" };
 }
 
 /**
