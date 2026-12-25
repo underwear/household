@@ -382,16 +382,21 @@ export interface LegacyGrant {
 
 /**
  * `HOUSEHOLD_OUTBOUND_ORIGINS` as the daemon reads it (`env`'s), with each legacy variable a grant names
- * (`LegacyGrant.originEnv`) that is set taken as its host's override, unless the overrides name that host already.
+ * (`LegacyGrant.originEnv`) that is set taken as its host's override, unless the overrides name that host already. Such a
+ * variable takes one origin only (`http://127.0.0.1:<port>`): one with a `,` (more entries smuggled in) is left out, and
+ * said (`problems`).
  */
-export function outboundOriginsText(env: Readonly<Record<string, string | undefined>>, legacy: Readonly<Record<string, LegacyGrant>>): string | undefined {
+export function outboundOriginsText(env: Readonly<Record<string, string | undefined>>, legacy: Readonly<Record<string, LegacyGrant>>): { text: string | undefined; problems: string[] } {
   const given = env.HOUSEHOLD_OUTBOUND_ORIGINS;
   const named = new Set((given ?? "").split(",").map((part) => part.slice(0, part.indexOf("=")).trim().toLowerCase()).filter(Boolean));
+  const problems: string[] = [];
   const aliased = Object.values(legacy).flatMap((grant) => grant.originEnv ?? []).flatMap(({ name, host }) => {
     const value = env[name]?.trim();
-    return value && !named.has(host) ? [`${host}=${value}`] : [];
+    if (!value || named.has(host)) return [];
+    if (value.includes(",")) { problems.push(`${name}: it takes one local test server (http://127.0.0.1:<port>), not a list: left out`); return []; }
+    return [`${host}=${value}`];
   });
-  return aliased.length ? [given, ...aliased].filter(Boolean).join(",") : given;
+  return { text: aliased.length ? [given, ...aliased].filter(Boolean).join(",") : given, problems };
 }
 
 /**

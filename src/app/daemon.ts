@@ -3258,8 +3258,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const history = new HistoryRunner(paths.database, HISTORY_LIMITS.timeoutMs);
   // Plugins' named hosts sent to local test servers (development and QA, the legacy variables standing for theirs): said
   // at the start, and by doctor and status.
-  const outboundOrigins = parseOutboundOrigins(outboundOriginsText(process.env, LEGACY_GRANTS));
-  for (const problem of outboundOrigins.problems) events.error(problem);
+  const originsText = outboundOriginsText(process.env, LEGACY_GRANTS);
+  const outboundOrigins = parseOutboundOrigins(originsText.text);
+  for (const problem of [...originsText.problems, ...outboundOrigins.problems]) events.error(problem);
   if (outboundOrigins.origins.size) events.warn(outboundOverridesLine([...outboundOrigins.origins.keys()].map((key) => key.replace(/:443$/, ""))));
   const reservedPorts = new Set<number>();
   // The plugins' ports (the core's reserved before any plugin runs) and the crash-loop breaker's marker.

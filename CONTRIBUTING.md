@@ -99,6 +99,8 @@ the plugin still asks for `https://api.example.org/…` and every other rule hol
 warn while it is set. Tests use `DaemonDeps.outbound` instead, which replaces only the resolver and the dialer.
 `HOUSEHOLD_TELEGRAM_API=http://127.0.0.1:9911` (the old way to point Telegram at a fake Bot API) still works for one
 more release: it stands for `HOUSEHOLD_OUTBOUND_ORIGINS="api.telegram.org=…"` unless that names Telegram's host already.
+It now takes only a local server's origin (`http://127.0.0.1:<port>`): a path, another host or a list is left out, and
+said in the log.
 
 ## Where things live
 

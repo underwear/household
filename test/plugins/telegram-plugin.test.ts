@@ -20,6 +20,9 @@ import { telegramDescription, telegramHost } from "./telegram-kit";
 import { outboundOriginsText } from "../../src/app/plugin-host";
 import { LEGACY_GRANTS } from "../../src/app/plugins";
 import { parseOutboundOrigins } from "../../src/core/outbound";
+import { validateManifest } from "../../src/core/plugin-manifest";
+import { VERSION } from "../../src/app/version";
+import telegramManifest from "../../src/plugins/telegram/package.json" with { type: "json" };
 
 /*
  * Telegram as a bundled plugin (p4-design.md §4.10, P4.2): turned off and on again, its bots' lock beside an inbox's,
@@ -206,13 +209,18 @@ test("an upgrade from main's data: the same bot polls from the same offset, its 
   expect(records.get("telegram.4242.offset")).toBe("5");
 });
 
-test("HOUSEHOLD_TELEGRAM_API, for one more release, stands for Telegram's outbound override unless the overrides name its host already", () => {
+test("HOUSEHOLD_TELEGRAM_API, for one more release, stands for Telegram's outbound override unless the overrides name its host already; one origin only", () => {
   const api = "http://127.0.0.1:9911";
-  expect(outboundOriginsText({ HOUSEHOLD_TELEGRAM_API: api }, LEGACY_GRANTS)).toBe(`api.telegram.org=${api}`);
-  expect(parseOutboundOrigins(outboundOriginsText({ HOUSEHOLD_TELEGRAM_API: api }, LEGACY_GRANTS)).origins.get("api.telegram.org:443")).toEqual({ scheme: "http", address: "127.0.0.1", port: 9911 });
-  expect(outboundOriginsText({ HOUSEHOLD_TELEGRAM_API: api, HOUSEHOLD_OUTBOUND_ORIGINS: "api.example.org=http://127.0.0.1:1" }, LEGACY_GRANTS)).toBe(`api.example.org=http://127.0.0.1:1,api.telegram.org=${api}`);
-  expect(outboundOriginsText({ HOUSEHOLD_TELEGRAM_API: api, HOUSEHOLD_OUTBOUND_ORIGINS: "api.telegram.org=http://127.0.0.1:2" }, LEGACY_GRANTS)).toBe("api.telegram.org=http://127.0.0.1:2");
-  expect(outboundOriginsText({}, LEGACY_GRANTS)).toBeUndefined();
+  const text = (env: Record<string, string>) => outboundOriginsText(env, LEGACY_GRANTS);
+  expect(text({ HOUSEHOLD_TELEGRAM_API: api })).toEqual({ text: `api.telegram.org=${api}`, problems: [] });
+  expect(parseOutboundOrigins(text({ HOUSEHOLD_TELEGRAM_API: api }).text).origins.get("api.telegram.org:443")).toEqual({ scheme: "http", address: "127.0.0.1", port: 9911 });
+  expect(text({ HOUSEHOLD_TELEGRAM_API: api, HOUSEHOLD_OUTBOUND_ORIGINS: "api.example.org=http://127.0.0.1:1" }).text).toBe(`api.example.org=http://127.0.0.1:1,api.telegram.org=${api}`);
+  expect(text({ HOUSEHOLD_TELEGRAM_API: api, HOUSEHOLD_OUTBOUND_ORIGINS: "api.telegram.org=http://127.0.0.1:2" }).text).toBe("api.telegram.org=http://127.0.0.1:2");
+  expect(text({})).toEqual({ text: undefined, problems: [] });
+  // A list smuggled in through it (another host sent to a local server): left out, and said.
+  expect(text({ HOUSEHOLD_TELEGRAM_API: `${api},api.example.org=http://127.0.0.1:3` })).toEqual({ text: undefined, problems: ["HOUSEHOLD_TELEGRAM_API: it takes one local test server (http://127.0.0.1:<port>), not a list: left out"] });
+  // Anything but a local server's origin is refused by the overrides' own parse, as for any override.
+  expect(parseOutboundOrigins(text({ HOUSEHOLD_TELEGRAM_API: "https://example.org/bot" }).text).origins.size).toBe(0);
 });
 
 test("with Telegram's plugin off, a Telegram channel's bot is still its: an inbox on it is refused, and nothing else is given it", async () => {
@@ -230,4 +238,22 @@ test("with Telegram's plugin off, a Telegram channel's bot is still its: an inbo
   const written = new WrittenBots();
   written.set((await off.load()).houses);
   expect(written.usedBy(BOT)).toBe("workspace work's channel telegram-dm");
+});
+
+test("its manifest connects to Telegram's own host alone: exactly api.telegram.org, port 443", () => {
+  const manifest = telegramManifest as { household: { grants: string[]; outbound: { hosts: string[] } } };
+  expect(manifest.household.outbound.hosts).toEqual(["api.telegram.org"]);
+  const validated = validateManifest(telegramManifest, { version: VERSION, reservedIds: new Set(), bundled: true });
+  expect(validated.outbound).toEqual([{ host: "api.telegram.org", port: 443, wildcard: false }]);
+});
+
+test("every bot token it holds is marked for redaction as its bot is made: Household's lines never show it", async () => {
+  const api = fakeTelegram(TOKEN);
+  stops.push(api.stop);
+  const tg = await telegramHost(api.url);
+  stops.push(() => tg.stop());
+  expect(tg.host.redactMarked(`failed ${TOKEN}`)).toContain(TOKEN);
+  // Opening a channel makes its bot: its token is marked by the bot's slot.
+  tg.host.messengers()[0]!.reconcile([{ id: `work/${channelKey(dm)}`, house: workspace([dm]), key: channelKey(dm), config: dm }], new Set());
+  expect(tg.host.redactMarked(`failed ${TOKEN}`)).not.toContain(TOKEN.split(":")[1]!);
 });
