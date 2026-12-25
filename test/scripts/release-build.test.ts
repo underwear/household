@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { RELEASE_BUILD_ENV, releaseBuildArgv } from "../../scripts/release-build-flags";
+import { normalizeReleaseModes, RELEASE_BUILD_ENV, releaseBuildArgv, releaseTarArgv } from "../../scripts/release-build-flags";
 import { tempDir } from "../helpers";
 
 const REPO = join(import.meta.dir, "../..");
@@ -36,6 +36,33 @@ test("with the release's flags and environment a package resolves to its product
   expect(compile({ ...process.env, ...RELEASE_BUILD_ENV }, "release")).toEqual(["node_modules/fixture/production.js"]);
   expect(compile({ ...process.env, NODE_ENV: "development" }, "other")).toEqual(["node_modules/fixture/development.js"]);
 }, 60_000);
+
+test("the release archive's modes are the same under a strict umask: directories and executables 755, other files 644", () => {
+  const dist = tempDir(), name = "household-v0.0.0-test";
+  const umask = process.umask(0o077);
+  let listing: string;
+  try {
+    mkdirSync(join(dist, name, "bin"), { recursive: true });
+    mkdirSync(join(dist, name, "share", "builtin-skills"), { recursive: true });
+    writeFileSync(join(dist, name, "bin", "house"), "#!/bin/sh\n", { mode: 0o755 });
+    writeFileSync(join(dist, name, "share", "builtin-skills", "SKILL.md"), "skill\n");
+    symlinkSync("house", join(dist, name, "bin", "house-link"));
+    normalizeReleaseModes(join(dist, name));
+    expect(Bun.spawnSync(releaseTarArgv(name), { cwd: dist, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
+    listing = Bun.spawnSync(["tar", "-tvzf", `${name}.tar.gz`], { cwd: dist, stdout: "pipe" }).stdout.toString();
+  } finally {
+    process.umask(umask);
+  }
+  const modes = Object.fromEntries(listing.trim().split("\n").map((line) => [line.trim().split(/\s+/).find((word) => word.startsWith(name))!.replace(/\/$/, ""), line.slice(0, 10)]));
+  expect(modes).toMatchObject({
+    [name]: "drwxr-xr-x",
+    [`${name}/bin`]: "drwxr-xr-x",
+    [`${name}/bin/house`]: "-rwxr-xr-x",
+    [`${name}/share/builtin-skills`]: "drwxr-xr-x",
+    [`${name}/share/builtin-skills/SKILL.md`]: "-rw-r--r--",
+  });
+  expect(modes[`${name}/bin/house-link`]).toStartWith("l");
+});
 
 /** A plugin folder made for the release-build test: its manifest and `files`. */
 function pluginFolder(id: string, files: Record<string, string>): string {

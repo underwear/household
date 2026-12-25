@@ -1,6 +1,8 @@
-// How the release compiles `house` (scripts/build-release.ts), shared with the test that checks what it bundles
-// (test/scripts/release-build.test.ts).
-//
+// How the release compiles `house` and packs its archive (scripts/build-release.ts), shared with the test that checks
+// what it bundles and packs (test/scripts/release-build.test.ts).
+import { chmodSync, lstatSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+
 // `--production`, with NODE_ENV=production in the build's environment: minified, and packages resolve without the
 // `development` export condition. Without them `bun build` bundles packages' development builds (micromark's, for
 // one: assertions that throw, and `debug("micromark")`, which writes every character it parses to stderr when DEBUG
@@ -20,4 +22,25 @@ export function releaseBuildArgv(options: { target: string; googleSecret: string
     "--define", `HOUSEHOLD_BUNDLED_GOOGLE_SECRET=${JSON.stringify(options.googleSecret)}`,
     options.entry ?? "src/cli/main.ts", "--outfile", options.outfile, ...(options.metafile ? [`--metafile=${options.metafile}`] : []),
   ];
+}
+
+/**
+ * The release's files with the same modes whatever the umask of the machine that built it (a strict one, 077, would
+ * leave everything but what the build chmods 600 or 700, and tar keeps that): directories and executables (any
+ * execute bit) 755, every other file 644. Links are left as they are.
+ */
+export function normalizeReleaseModes(dir: string): void {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) { chmodSync(path, 0o755); normalizeReleaseModes(path); }
+    else chmodSync(path, lstatSync(path).mode & 0o111 ? 0o755 : 0o644);
+  }
+  chmodSync(dir, 0o755);
+}
+
+/** The command that packs the release folder `name` (in the current directory) into `<name>.tar.gz`, on `platform`. */
+export function releaseTarArgv(name: string, platform: NodeJS.Platform = process.platform): string[] {
+  // macOS tar would add its extended attributes, which Linux tar warns about.
+  return ["tar", ...(platform === "darwin" ? ["--no-xattrs", "--no-mac-metadata"] : []), "-czf", `${name}.tar.gz`, name];
 }
