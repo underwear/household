@@ -298,8 +298,9 @@ test("P4.1a scoping: another messenger's press naming a Telegram card's or live 
     deliver({ type: "forged-press", answersTo: card.ref });
     deliver({ type: "forged-press", answersTo: live });
     await waitFor(() => g.lines.filter((line) => line.includes("a press through channel Rooms chat on a post that channel did not make was ignored")).length === 2, 5_000);
-    // Its reactions naming them, and the owner's Telegram message: what is on none of its own is told with no target
-    // (nothing of Telegram's posts or message reaches A; p4-design.md §4.3 says dropped: reported, see the gate's notes).
+    // Its reactions naming them, and the owner's Telegram message: what is on none of its own is told with no target,
+    // nothing of Telegram's posts or message reaching A. (p4-design.md §4.3 and §11 say such a reaction is dropped; P4.1a
+    // tells it without its target, as chat.test.ts asserts: a difference P4.11a reported, left to the design's owner.)
     let next = 100;
     for (const [emoji, on] of [["👍", card.ref], ["🛑", live], ["👀", ownersMessage]] as const) deliver({ type: "reaction", id: next++, on, emoji });
     await waitFor(() => newToA().filter((header) => header.includes('"kind":"reaction"')).length === 3, DELIVERED_MS);
