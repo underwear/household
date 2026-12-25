@@ -1,0 +1,60 @@
+[
+  {
+    "id": "4ac07dce-9a3c-41f0-b760-bd4b6c66067d",
+    "operation": "gmail.messages.send",
+    "clientRequestId": "e1d1dab9dfbd64ed8f728d2db57a479dd7f50dd25f818d371b969a883e7ba2dd",
+    "lockKey": null,
+    "request": {
+      "method": "POST",
+      "url": "https://www.googleapis.com/gmail/v1/users/me/messages/send",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"raw\":\"VG86IEFubiBFeGFtcGxlIDxhbm5AZXhhbXBsZS50ZXN0PiwgIkJvYiwgSnIuIiA8Ym9iQGV4YW1wbGUudGVzdD4NCkNjOiA9P1VURi04P0I_MElIUXU5QzYwTEE9Pz0gPGNjQGV4YW1wbGUudGVzdD4NClN1YmplY3Q6ID0_VVRGLTg_Qj8wSi9SZ05DNDBMTFF0ZEdDPz0NCk1JTUUtVmVyc2lvbjogMS4wDQpDb250ZW50LVR5cGU6IG11bHRpcGFydC9hbHRlcm5hdGl2ZTsgYm91bmRhcnk9ImhvdXNlaG9sZC1jZmNjZTk5NTlhZmQ5NjFmODU0ZmZkMzNmZGZjNjU5NzU0YmQ3ZDkxZTQ0NzE0YWUiDQoNCi0taG91c2Vob2xkLWNmY2NlOTk1OWFmZDk2MWY4NTRmZmQzM2ZkZmM2NTk3NTRiZDdkOTFlNDQ3MTRhZQ0KQ29udGVudC1UeXBlOiB0ZXh0L3BsYWluOyBjaGFyc2V0PVVURi04DQpDb250ZW50LVRyYW5zZmVyLUVuY29kaW5nOiBiYXNlNjQNCg0KVEdsdVpTQnZibVVLYkdsdVpTQjBkMjg9DQotLWhvdXNlaG9sZC1jZmNjZTk5NTlhZmQ5NjFmODU0ZmZkMzNmZGZjNjU5NzU0YmQ3ZDkxZTQ0NzE0YWUNCkNvbnRlbnQtVHlwZTogdGV4dC9odG1sOyBjaGFyc2V0PVVURi04DQpDb250ZW50LVRyYW5zZmVyLUVuY29kaW5nOiBiYXNlNjQNCg0KUEhBK1NHazhMM0ErDQotLWhvdXNlaG9sZC1jZmNjZTk5NTlhZmQ5NjFmODU0ZmZkMzNmZGZjNjU5NzU0YmQ3ZDkxZTQ0NzE0YWUtLQ\"}"
+    }
+  },
+  {
+    "id": "b4e6305a-6a68-478c-831f-e619740a608a",
+    "operation": "gmail.drafts.send",
+    "clientRequestId": "f32895e05fc6911d0ea20cfd914fea43fdd931e696b886291117f7d50bd841a3",
+    "lockKey": "gmail-draft:fixture-subject/draft-7",
+    "request": {
+      "method": "POST",
+      "url": "https://www.googleapis.com/gmail/v1/users/me/messages/send",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"raw\":\"RnJvbTogb3duZXJAZXhhbXBsZS5jb20NClRvOiBBbm4gPGFubkBleGFtcGxlLm9yZz4NClN1YmplY3Q6ID0_VVRGLTg_Qj9Vc09wYzNWdHc2az0_PQ0KTUlNRS1WZXJzaW9uOiAxLjANCkNvbnRlbnQtVHlwZTogbXVsdGlwYXJ0L21peGVkOyBib3VuZGFyeT0iaG91c2Vob2xkLTU0ZTFlYzRmNzE0ZTdkN2I1NTIyMTRlZjcxMGUxMGUyZGY2ZTgzYWVlYzIxYzc3ZSINCg0KLS1ob3VzZWhvbGQtNTRlMWVjNGY3MTRlN2Q3YjU1MjIxNGVmNzEwZTEwZTJkZjZlODNhZWVjMjFjNzdlDQpDb250ZW50LVR5cGU6IHRleHQvcGxhaW47IGNoYXJzZXQ9VVRGLTgNCkNvbnRlbnQtVHJhbnNmZXItRW5jb2Rpbmc6IGJhc2U2NA0KDQpVMlZsSUhSb1pTQkRWZz09DQotLWhvdXNlaG9sZC01NGUxZWM0ZjcxNGU3ZDdiNTUyMjE0ZWY3MTBlMTBlMmRmNmU4M2FlZWMyMWM3N2UNCkNvbnRlbnQtVHlwZTogYXBwbGljYXRpb24vcGRmOyBuYW1lPSJjdi5wZGYiDQpDb250ZW50LURpc3Bvc2l0aW9uOiBhdHRhY2htZW50OyBmaWxlbmFtZT0iY3YucGRmIg0KQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogYmFzZTY0DQoNCkpWQkVSaTB4TGpRZ2RHaGxJR1pwZUhSMWNtVW5jeUJoZEhSaFkyaHRaVzUwDQotLWhvdXNlaG9sZC01NGUxZWM0ZjcxNGU3ZDdiNTUyMjE0ZWY3MTBlMTBlMmRmNmU4M2FlZWMyMWM3N2UtLQ\",\"threadId\":\"thread-7\"}"
+    }
+  },
+  {
+    "id": "c716d553-65b6-4f9e-a190-63ff67fef480",
+    "operation": "drive.files.upload",
+    "clientRequestId": "65a43b050fa8e69dd2100f0f2f00b5ebfa67534a77005e4f5e43c39093f12112",
+    "lockKey": null,
+    "request": {
+      "method": "POST",
+      "url": "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
+      "headers": {
+        "content-type": "application/json; charset=UTF-8",
+        "x-upload-content-type": "application/pdf",
+        "x-upload-content-length": "8"
+      },
+      "body": "{\"name\":\"Naturgy.pdf\",\"parents\":[\"folder-1\"]}"
+    }
+  },
+  {
+    "id": "4c5b8b2e-ae2a-45a4-b7f2-0757c257fcbd",
+    "operation": "calendar.events.insert",
+    "clientRequestId": "3e710f51bfae1bb6cdfd6f90e0077c3f724c82bbb3fcb947e812030052431fde",
+    "lockKey": null,
+    "request": {
+      "method": "POST",
+      "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=none",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"summary\":\"Lunch\",\"start\":{\"date\":\"2026-03-01\"},\"end\":{\"date\":\"2026-03-02\"},\"attendees\":[{\"email\":\"ann@example.test\"}]}"
+    }
+  }
+]
