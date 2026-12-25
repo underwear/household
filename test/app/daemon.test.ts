@@ -3178,6 +3178,31 @@ test("as a process: once started, an error nothing handles is logged under a ref
   }
 }, 20_000);
 
+test("as a process: every exit cancels the runtime's lasting commands too (a renewal's), after the stop or with no stop to wait for", async () => {
+  const withPet = "daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: sk-ant-oat01-process}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude}\n";
+  const logs = { clean: join(tempDir(), "cancels"), starting: join(tempDir(), "cancels"), crash: join(tempDir(), "cancels") };
+  const clean = await daemonProcess(undefined, false, { CANCEL_LOG: logs.clean });
+  const starting = await daemonProcess(withPet, true, { CANCEL_LOG: logs.starting });
+  const crash = await daemonProcess(withPet, true, { CANCEL_LOG: logs.crash, THROW_AT_START: "1" });
+  const cancels = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").trim().split("\n") : []);
+  try {
+    await reaches(clean.paths.socket, clean.proc, "running");
+    clean.proc.kill("SIGTERM");
+    expect(await clean.proc.exited).toBe(0);
+    expect(cancels(logs.clean)).toEqual(["plain", "all"]); // at the signal (a renewal spared), then at the end of the stop
+    await reaches(starting.paths.socket, starting.proc, "starting");
+    starting.proc.kill("SIGINT");
+    expect(await starting.proc.exited).toBe(0);
+    expect(cancels(logs.starting)).toEqual(["plain", "all"]); // stopped while starting
+    expect(await crash.proc.exited).toBe(1);
+    expect(cancels(logs.crash).at(-1)).toBe("all"); // the crash guard's exit
+  } finally {
+    clean.proc.kill(); // exact PIDs: only these test daemons, if a check above failed
+    starting.proc.kill();
+    crash.proc.kill();
+  }
+}, 20_000);
+
 test("as a process: a second start against a running daemon fails at the state dir's lock, before its database opens: no file, approval, mail send or scout run of the first changes", async () => {
   const first = await daemonProcess();
   try {

@@ -3259,7 +3259,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     log: (line) => events.error(line),
     redact: (text) => (running ? running.redact(text) : startRedact(text)),
     stop: () => { exitCode = 1; onSignal("unexpected errors"); return stopped.promise; },
-    exit: (code) => process.exit(code),
+    // The crash stop's exit too (its stop done or out of time): no lasting msb command outlives the process.
+    exit: (code) => { runtime.cancel(true); process.exit(code); },
     started: () => started,
     attribute: (error) => pluginOfStack(error instanceof Error ? error.stack : undefined, { stateDir: paths.stateDir, known: (id) => running?.plugins.knows(id) ?? (bundledIds.has(id) || existsSync(join(pluginsDir(paths.stateDir), id))) }),
     died: (id) => marker.died(id),
@@ -3329,6 +3330,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     instance.release();
     if (!stopping) throw error;
     events.info(`stopped while starting (${(error as Error).message})`);
+    runtime.cancel(true); // a renewal of a start cut short: no msb command outlives the process
     process.exit(0);
   }
   running = daemon;
@@ -3341,11 +3343,11 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   await signalled.promise;
   try {
     await daemon.stop();
-    runtime.cancel(true); // a renewal still running past the stop's wait: nothing saves its tokens any more
     // A stop for unexpected errors (a crash loop: exit 1) is no clean one: the exit it just recorded must stay, so two in
     // a row soon after starting keep the plugins they point at off (p3-design.md §3.6).
     if (exitCode === 0) try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }
   } finally {
+    runtime.cancel(true); // a renewal still running past the stop's wait (or a stop that failed): nothing saves its tokens now
     strays.remove();
     history.stop();
     store.close();
