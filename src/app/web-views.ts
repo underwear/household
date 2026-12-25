@@ -127,13 +127,13 @@ export interface SigninView {
   renewedAt: number | null;
 }
 
-/** A code sign-in under way, as the old routes answer it (TODO(v0.23): goes with them): the link to open; the code it shows goes back with `id`. */
+/** A code sign-in under way, as the old routes answer it (TODO(v0.24): goes with them): the link to open; the code it shows goes back with `id`. */
 export interface CodeSigninView {
   id: string;
   url: string;
 }
 
-/** A code sign-in's start while its VM comes up, as the old routes answer it (TODO(v0.23): goes with them). */
+/** A code sign-in's start while its VM comes up, as the old routes answer it (TODO(v0.24): goes with them). */
 export interface CodeSigninProgressView {
   progress: { phase: "image" | "booting" | "login"; since: number; startedAt: number } | null;
   /** Its link is out, waiting for the code. */
@@ -397,7 +397,7 @@ export interface WriteView {
   paused?: string;
 }
 
-/** A device sign-in started, as the old routes answer it (TODO(v0.23): goes with them): where to go and the code to enter there. */
+/** A device sign-in started, as the old routes answer it (TODO(v0.24): goes with them): where to go and the code to enter there. */
 export interface DeviceLoginView {
   id: string;
   url: string;

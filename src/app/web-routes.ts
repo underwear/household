@@ -797,7 +797,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       await sourceSignins().cancelKey(source!, key!, signin ?? undefined);
       return json({});
     }],
-    // TODO(v0.23): remove these aliases; the web, `house key signin` and `house onboard` use `/api/sources/…` since v0.22.
+    // TODO(v0.24): remove these aliases; `house key signin` and `house onboard` use `/api/sources/…` since v0.22, the web since v0.23.
     // The routes before sign-ins were found by source id, for one release (`LEGACY_SIGNIN_WORDS`): a device sign-in's
     // under `/api/onboarding/<word>/login`, a code sign-in's under `/api/keys/<word>/signin` and `/api/keys/:key/<word>-signin`.
     ["POST", /^\/api\/onboarding\/([a-z]+)\/login$/, async ({ params: [word], request }) => {
