@@ -435,10 +435,12 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
 }
 
 /** What a manifest names that its grants' words show (`grantWords`). */
-export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides">): GrantNames => ({
+export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect">): GrantNames => ({
   outbound: (manifest.outbound ?? []).map(formatOutboundEntry),
   connectors: manifest.provides.connectors ?? [],
   sourceHosts: [...new Set((manifest.provides.credentialSources ?? []).flatMap((source) => source.hosts))],
+  browserHosts: manifest.connect?.browserHosts ?? [],
+  pasteRedirects: manifest.connect?.pasteRedirects ?? [],
 });
 
 /**

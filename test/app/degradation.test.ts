@@ -106,7 +106,7 @@ test("without its harness, at a reload and across a restart, the daemon runs; th
   const accounts = async (pet: string) => JSON.parse((await f.mcp(pet, { method: "tools/call", params: { name: "household_connectors_google_accounts", arguments: {} } })).result.content[0].text);
   const send = (pet: string, text: string) => callControl<{ queued?: number; waiting?: boolean }>(f.paths.socket, "/send", { house: FIXTURE.house, pet, text });
   const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
-  const doctorSays = async () => (await doctor({ paths: f.paths, config: f.config, agents: f.agents, run: healthy, msb: healthy, released: async () => "released", messengers: { checkBots: async () => [] } }))
+  const doctorSays = async () => (await doctor({ paths: f.paths, config: f.config, agents: f.agents, run: healthy, msb: healthy, messengers: { checkBots: async () => [] } }))
     .filter(({ text }) => text.startsWith("bot ")).map(({ ok, text }) => [ok, text.slice(0, text.indexOf(" (known harnesses"))]);
   const needsHarness = (pet: string) => `bot ${FIXTURE.house}/${pet}: unavailable, needs its harness: unknown harness '${FAKE_HARNESS}'`;
 
@@ -263,7 +263,7 @@ test("a disabled bot keeps its connector bindings of every connector across relo
   })));
   const every = (connections: string[][]) => Object.fromEntries(kinds.map((kind) => [kind, connections]));
   const accounts = async () => JSON.parse((await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "household_connectors_google_accounts", arguments: {} } })).result.content[0].text);
-  const config = new ConfigStore(f.paths.configFile, knownChannelKinds);
+  const config = new ConfigStore(f.paths.configFile, knownChannelKinds, []);
   const daemon = await f.start();
   try {
     await waitFor(() => f.runtime.containers.get(VM)?.state === "running", 5000);
@@ -325,7 +325,7 @@ test("a bot removed from household.yaml by hand keeps its VM and Docker disk, st
     expect(await relay(old)).toBe(200);
     // By hand: no daemon check sees it, a reload finds it gone.
     f.runtime.calls = [];
-    await new ConfigStore(f.paths.configFile, knownChannelKinds).removePet(FIXTURE.house, FIXTURE.bot);
+    await new ConfigStore(f.paths.configFile, knownChannelKinds, []).removePet(FIXTURE.house, FIXTURE.bot);
     await callControl(f.paths.socket, "/reload");
     expect(f.runtime.containers.get(VM)?.state).toBe("stopped");
     expect(f.runtime.disks.has(petScopedDisk(FIXTURE.house, FIXTURE.bot, "test"))).toBe(true);

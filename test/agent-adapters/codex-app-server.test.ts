@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { keyUse } from "../../src/core/agent";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,24 +15,24 @@ import { waitFor } from "../helpers";
 test("subscription reference contains metadata only and refuses invalid keys without repeating them", () => {
   expect(codexAccountId("codex-chatgpt:account_123")).toBe("account_123");
   for (const bad of ["codex-chatgpt:", "codex-chatgpt:../file", "sk-secret", "codex-chatgpt:a\nb"]) expect(codexAccountId(bad)).toBeUndefined();
-  const use = codexAppServer.useKey("openai", "codex-chatgpt:account_123");
+  const use = keyUse(codexAppServer, "openai", "codex-chatgpt:account_123");
   expect(use).toMatchObject({ kind: "subscription", env: { HOUSEHOLD_CODEX_ACCOUNT: "account_123" }, wire: [{ target: { host: "chatgpt.com", port: 443 }, header: "authorization", prefix: "Bearer " }] });
   if ("problem" in use) throw new Error(use.problem);
   expect(use.env).not.toHaveProperty("OPENAI_API_KEY");
   const claims = JSON.parse(Buffer.from(createPlaceholderJwt("account_123").split(".")[1]!, "base64url").toString());
   expect(claims["https://api.openai.com/auth"].chatgpt_account_id).toBe("account_123");
-  expect(JSON.stringify(codexAppServer.useKey("openai", "sk-secret"))).not.toContain("sk-secret");
+  expect(JSON.stringify(keyUse(codexAppServer, "openai", "sk-secret"))).not.toContain("sk-secret");
 });
 
 test("API keys use an API-only placeholder and Terra is the economical default", () => {
   expect(codexAppServer.defaultModel).toBe("gpt-6.1-terra");
-  expect(codexAppServer.useKey("openai", "sk-proj-real-test-key")).toEqual({ kind: "API key", env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: PLACEHOLDER_API_KEY }, wire: [{ target: { host: "api.openai.com", port: 443 }, header: "authorization", prefix: "Bearer " }] });
-  expect(JSON.stringify(codexAppServer.useKey("openai", "sk-proj-real-test-key"))).not.toContain("real-test-key");
+  expect(keyUse(codexAppServer, "openai", "sk-proj-real-test-key")).toEqual({ kind: "API key", env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: PLACEHOLDER_API_KEY }, wire: [{ target: { host: "api.openai.com", port: 443 }, header: "authorization", prefix: "Bearer " }] });
+  expect(JSON.stringify(keyUse(codexAppServer, "openai", "sk-proj-real-test-key"))).not.toContain("real-test-key");
 });
 
 test("a value that is no OpenAI key points to the ChatGPT sign-in through Household, never to typing a subscription reference (refused when typed)", () => {
   for (const value of ["hunter2", "codex-chatgpt:not valid!"]) {
-    expect(codexAppServer.useKey("openai", value)).toEqual({ problem: "not an OpenAI key: an OpenAI API key (sk-…), or a ChatGPT subscription signed in through Household (`house key codex <name>`, or Sign in on the admin's Keys page)" });
+    expect(keyUse(codexAppServer, "openai", value)).toEqual({ problem: "not an OpenAI key: an OpenAI API key (sk-…), or a ChatGPT subscription signed in through Household (`house key codex <name>`, or Sign in on the admin's Keys page)" });
   }
 });
 
@@ -117,7 +118,7 @@ test("a Codex packet's field of the wrong type reads as missing, and a control r
   expect(await codexAppServer.isReady(exec(JSON.stringify({ ready: "yes" })))).toEqual({ ready: false });
   expect(await codexAppServer.dialogVisible(exec(JSON.stringify({ ready: true, dialog: "yes" })))).toBeUndefined();
   expect(await codexAppServer.send(exec(JSON.stringify({ ready: true, dialog: false, sent: "yes" })), "hi", () => true)).toEqual({ status: "stuck", reason: "Codex did not acknowledge the input" });
-  await expect(codexAppServer.listModels!(exec(JSON.stringify({ authType: "apiKey", accountId: null, models: [{ id: "gpt-6-sol" }] })), { name: "api", provider: "openai", value: "sk-test-key" })).rejects.toThrow("unavailable for this account");
+  await expect(codexAppServer.listModels!(exec(JSON.stringify({ authType: "apiKey", accountId: null, models: [{ id: "gpt-6-sol" }] })), { provider: "openai", kind: "API key" })).rejects.toThrow("unavailable for this account");
 });
 
 const cleanups: (() => Promise<unknown>)[] = [];

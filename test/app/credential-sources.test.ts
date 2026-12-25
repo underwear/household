@@ -10,7 +10,7 @@ import { codexSubscription } from "../../src/agent-adapters/codex-app-server/cre
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
 import { namesSource, type CredentialSource, type CredentialKeys, type LiveCredentialSource } from "../../src/core/credential-source";
 import type { AgentKey } from "../../src/core/keys";
-import { tempDir } from "../helpers";
+import { fakeSourceUse, tempDir } from "../helpers";
 
 /** The registered source whose sign-in `key` names, as the daemon and the backup tell it (`namesSource`). */
 const credentialSourceOf = (sources: readonly CredentialSource[], key: Pick<AgentKey, "provider" | "value">) => sources.find((source) => namesSource(source, key));
@@ -21,8 +21,8 @@ test("the registry registers each sign-in harness's own source, and only for the
   const agents = knownAgents();
   const sources = knownCredentialSources(agents);
   expect(sources).toEqual([claudeSignin, codexSubscription]);
-  // Each one's marker is its harness's own.
-  for (const source of sources) expect(agents.get(source.harness)?.subscription).toBe(source.marker);
+  // Each one's marker is the one its harness's use of it names.
+  for (const source of sources) expect(agents.get(source.harness)?.accepts?.find((use) => use.source === source.id)?.marker).toBe(source.marker);
   // A harness this Household does not run has no source here.
   expect(knownCredentialSources(new Map([[claudeSignin.harness, agents.get(claudeSignin.harness)!]]))).toEqual([claudeSignin]);
   expect(knownCredentialSources(new Map())).toEqual([]);
@@ -100,9 +100,9 @@ test("configKeys reads and saves the config's keys", async () => {
 // Harnesses of no vendor, each with a sign-in marker; only one has a source registered.
 const base = knownAgents().get(claudeSignin.harness)!;
 const account = (prefix: string) => (value: string) => value.startsWith(prefix) ? value.slice(prefix.length) || undefined : undefined;
-const kept: AgentAdapter = { ...base, name: "kept", subscription: { prefix: "kept-signin:", account: account("kept-signin:"), label: "Kept sign-in", withoutToken: "refuse" } };
-const orphanRefuse: AgentAdapter = { ...base, name: "orphan-refuse", subscription: { prefix: "orphan-r:", account: account("orphan-r:"), label: "Orphan subscription", withoutToken: "refuse" } };
-const orphanEmpty: AgentAdapter = { ...base, name: "orphan-empty", subscription: { prefix: "orphan-e:", account: account("orphan-e:"), label: "Orphan sign-in", withoutToken: "empty" } };
+const kept: AgentAdapter = { ...base, name: "kept", accepts: [fakeSourceUse("kept", { prefix: "kept-signin:", account: account("kept-signin:"), label: "Kept sign-in" }, "refuse")] };
+const orphanRefuse: AgentAdapter = { ...base, name: "orphan-refuse", accepts: [fakeSourceUse("orphan-refuse", { prefix: "orphan-r:", account: account("orphan-r:"), label: "Orphan subscription" }, "refuse")] };
+const orphanEmpty: AgentAdapter = { ...base, name: "orphan-empty", accepts: [fakeSourceUse("orphan-empty", { prefix: "orphan-e:", account: account("orphan-e:"), label: "Orphan sign-in" }, "empty")] };
 const use: KeyUse = { kind: "sign-in", env: {}, wire: [{ target: { host: "api.example.com", port: 443 }, header: "authorization", prefix: "Bearer " }] };
 const placed = (agent: AgentAdapter, key: string): PlacedPet => ({ house: "work", pet: key, agent, key, keyUse: use, model: "opus" });
 const keys = [
@@ -111,7 +111,7 @@ const keys = [
   { name: "orphan-e", provider: "anthropic" as const, value: "orphan-e:acct-3" },
 ];
 const keptSource: CredentialSource = {
-  id: "kept", harness: kept.name, marker: kept.subscription!, provider: "anthropic", service: "Kept", folder: "kept-auth",
+  id: "kept", harness: kept.name, marker: kept.accepts![0]!.marker, provider: "anthropic", service: "Kept", folder: "kept-auth",
   backup: { kind: "excluded", label: "Kept sign-in", why: "test" },
   start: (): LiveCredentialSource => ({
     refresh: async (options) => { for (const { name } of options.keys) await options.onToken(name, "kept-token"); return { stop() {} }; },

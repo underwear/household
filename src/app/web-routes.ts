@@ -3,6 +3,7 @@ import type { ConnectorSummary } from "../core/connectors";
 import { placementOf, profileOf, roleOf } from "../core/agent-profile";
 import { currentRoom, ownerSamples } from "../core/metrics";
 import { googleOAuthCookieName } from "./google-connector-routes";
+import { CONNECTOR_KIND_SEGMENT, oauthCookieName, signedInPath } from "../core/connect-flows";
 import type { HouseInboxes } from "./house-inboxes";
 import { pausedWords } from "../core/resource-state";
 import { defaultInboxTitle, houseInboxSchema, inboxSubscriberSchema, keepInboxCredentials, namesAddress, pollSourceSchema, type HouseInbox, type PollSource } from "../core/house-inboxes";
@@ -38,7 +39,7 @@ import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
-import { agentHosts, agentOf, DEFAULT_AGENT, typedKeyProblem, type Agents } from "./agents";
+import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, typedKeyProblem, type Agents } from "./agents";
 import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
@@ -69,6 +70,9 @@ import { join } from "node:path";
 import type { PetAvailability, VolumesView } from "./web-views";
 import { removeBot, removeKeptVm, removeWorkspace, StaleRemovalError, type DeletionOutcome, type FilesChoice, type Removal, type RemovalDeps } from "./deletions";
 import { homeVolume } from "./homes";
+
+/** A connector kind's sign-in callback (core's frame for plugins' kinds, p4-design.md §3.3). */
+const CALLBACK_PATH = new RegExp(`^/api/connectors/${CONNECTOR_KIND_SEGMENT}/callback$`);
 
 const RESERVED_SKILL = "Names starting with household- are Household's own skills";
 /** The skill a newly written file starts, when it is a skill's SKILL.md. */
@@ -903,7 +907,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { files } = await petSkills(house!, pet!); const b = await bodyOf(request, z.strictObject({path:z.string(), revision:z.string()}));
       return json(await files.delete(b.path, b.revision));
     }],
-    ["GET", /^\/api\/me$/, async () => json({ version: deps.version, state: deps.state(), agents, channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, noteMax: NOTE_MAX, host } satisfies MeView)],
+    ["GET", /^\/api\/me$/, async () => json({ version: deps.version, state: deps.state(), agents, channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, reservedEnv: deps.config.reservedEnv, noteMax: NOTE_MAX, host } satisfies MeView)],
     ["GET", /^\/api\/agents\/([^/]+)\/models$/, async ({ request, params: [agent] }) => {
       const key = new URL(request.url).searchParams.get("key");
       if (!key) throw new HouseholdError("choose a key before loading native models");
@@ -1210,6 +1214,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         after: query.get("after") ?? undefined,
         limit: Math.min(count(query, "limit") ?? 300, 2000),
         filter: { house: query.get("house") || undefined, pet: query.get("pet") || undefined, kinds: kinds as LogKind[] | undefined, problems: query.get("problems") === "true", query: query.get("q") || undefined },
+        expected: expectedMissesOf(deps.agents),
       }));
     }],
     ["GET", at("/pets/([^/]+)/logs"), async ({ request, params: [house, pet] }) => {
@@ -1391,14 +1396,21 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     // Cookies do not tell ports apart; their names do.
     const cookie = sessionCookieName(url.port);
     if (url.pathname === "/login" && request.method === "GET") {
-      const session = auth.signIn(url.searchParams.get("token") ?? "");
+      const token = url.searchParams.get("token");
+      const session = token ? auth.signIn(token) : undefined;
+      // Signed in already (a browser with the admin open), a link without a token goes on: the CLI's sign-in link for a
+      // connector's flow (`next`, only a flow's begin link: never an open redirect). The link authenticates nothing.
+      const signedIn = session !== undefined || (!token && auth.signedIn(cookieValue(request.headers.get("cookie"), cookie)));
       // To the UI either way, so the token leaves the address bar; a failed link says so there.
-      const headers = new Headers({ location: session ? "/" : "/?signin=failed", "cache-control": "no-store" });
+      const headers = new Headers({ location: signedIn ? signedInPath(url.searchParams.get("next")) : "/?signin=failed", "cache-control": "no-store" });
       if (session) headers.set("set-cookie", sessionCookie(cookie, session));
       return new Response(null, { status: 303, headers });
     }
     if (!url.pathname.startsWith("/api/")) return undefined;
-    const session = cookieValue(request.headers.get("cookie"), cookie) ?? (url.pathname === "/api/connectors/google/callback" && request.method === "GET" ? cookieValue(request.headers.get("cookie"), googleOAuthCookieName(url.port)) : undefined);
+    // A provider's redirect back to a connector's callback comes with the sign-in's own cookie (path-scoped to it), as
+    // the dashboard's is SameSite=Strict: accepted there and nowhere else.
+    const callback = request.method === "GET" ? (url.pathname === "/api/connectors/google/callback" ? googleOAuthCookieName(url.port) : CALLBACK_PATH.test(url.pathname) ? oauthCookieName(url.port) : undefined) : undefined;
+    const session = cookieValue(request.headers.get("cookie"), cookie) ?? (callback ? cookieValue(request.headers.get("cookie"), callback) : undefined);
     if (url.pathname === "/api/logout" && request.method === "POST") {
       auth.signOut(session);
       return new Response(null, { status: 204, headers: { "set-cookie": clearedCookie(cookie) } });

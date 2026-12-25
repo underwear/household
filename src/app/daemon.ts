@@ -96,6 +96,7 @@ import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { ConnectorBindingStore } from "../infra/connector-binding-store";
 import { adoptedLine, ConnectorBindings, connectorRecordLines } from "./connector-host";
+import { PluginConnectors } from "./plugin-connectors";
 import type { AgentRecordStore } from "../infra/agent-record-store";
 import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
 import { drainPending, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
@@ -110,7 +111,7 @@ import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
 import { cronTools } from "./cron-tools";
-import { subscriptionMarker, type AgentAdapter } from "../core/agent";
+import { sourceUseOf, type AgentAdapter } from "../core/agent";
 import { DEFAULT_AGENT, knownAgents, knownCredentialSources, lapseNoticeTargets, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
@@ -260,7 +261,7 @@ export interface DaemonDeps {
    */
   outbound?: { resolve?: Resolve; dialer?: OutboundDialer; ownAddresses?: () => string[]; origins?: ReadonlyMap<string, OutboundOrigin> };
   plugins?: {
-    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number };
+    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; devicePoll?: number };
     /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
     hostEnv?: Readonly<Record<string, string>>;
   };
@@ -872,7 +873,7 @@ export async function startDaemon(deps: DaemonDeps) {
       chat.onDelivery(update);
       if (update.kind === "delivered" && update.messages.some(message => message.origin === "chat")) sideworkers.humanMessage(update.house, update.pet);
     },
-    askPerson: (house, pet, dialog, signal) => askRedactedDialog(dialog, text => scouts.redact(house, pet, text), shown => chat.ask(house, pet, shown, signal)),
+    askPerson: (house, pet, dialog, signal, limitMs) => askRedactedDialog(dialog, text => scouts.redact(house, pet, text), shown => chat.ask(house, pet, shown, signal, limitMs)),
     timezone: deps.crons ? () => timezone : undefined,
     // The context blocks, as a list: each plugin's on (memory's among them: its switch on in the workspace, read for the bot
     // whose data the agent uses: a sideworker's parent), then the house's scouts. Their revisions in one, so a change to
@@ -1069,17 +1070,24 @@ export async function startDaemon(deps: DaemonDeps) {
   const declared = declaredApprovals(kinds);
   const connectors = buildConnectors(connectorOptions, kinds);
   connectorSecrets = () => connectors.flatMap((connector) => connector.secretValues());
+  /**
+   * Core's frame around plugins' connector kinds (p4-design.md §3): made once the plugin host is (it reads the kinds the
+   * plugins describe and contribute), each kind a `Connector` beside core's own.
+   */
+  let pluginConnectors: PluginConnectors | undefined;
+  /** Every connector there is now: core's kinds, then the plugins' (installed, on or off). */
+  const allConnectors = () => [...connectors, ...(pluginConnectors?.list() ?? [])];
   /** Every kind of connector's routes, in the order they are asked; each with its summary for `/connectors`, if it has one. */
   const connectorRouters = listed(connectors).map((connector) => connector.routes);
   /** Any connection's bots and access, whatever its kind (the admin and `house connector access` alike). */
-  const connectorAccess = connectorAccessRoutes(connectors, connectorBindings);
+  const connectorAccess = connectorAccessRoutes(allConnectors, connectorBindings);
   /** The admin's Approvals (web and `house approvals`): every decision through the approvals' service. */
   const approvalRouter = approvalRoutes({
     store: records.approvals, service: approvalService,
     // A connector's change in its connector's words; any other record (an email) as its fingerprinted basis shows it.
     preview: (record) => connectorWrites.previewOf(record) ?? basisPreview(record),
-    label: (provider) => connectors.find((connector) => `connector:${connector.provider}` === provider)?.label ?? provider,
-    ending: (record) => connectors.find((connector) => `connector:${connector.provider}` === record.provider)?.ending?.(record),
+    label: (provider) => allConnectors().find((connector) => `connector:${connector.provider}` === provider)?.label ?? provider,
+    ending: (record) => allConnectors().find((connector) => `connector:${connector.provider}` === record.provider)?.ending?.(record),
     title: (house, agent) => {
       const pet = appliedHousehold?.houses.find(({ name }) => name === house)?.pets.find(({ name }) => name === agent);
       return pet ? petTitle(pet) : agent;
@@ -1089,7 +1097,7 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The bots bound to any connection of the workspace, of every connector: a failure if one cannot say. */
   const boundToConnections = (house: string) => {
     const bound: string[] = [];
-    everyConnector(connectors, (connector) => { bound.push(...connector.boundBots(house)); });
+    everyConnector(allConnectors(), (connector) => { bound.push(...connector.boundBots(house)); });
     return bound;
   };
   const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
@@ -1178,7 +1186,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const backup = [...backupFindings(paths.stateDir).map(({ text }) => text), ...(holds?.status() ?? [])]; return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
-      ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => kinds.find((kind) => kind.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
+      ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       ...(() => {
         const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
@@ -1262,7 +1270,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const agent = placed.find((each) => each.house === caller.house && each.pet === caller.pet);
       return agent ? { bot: memoryOwnerIn(placed, caller.house, caller.pet), role: roleOf(agent) } : undefined;
     },
-    ...(deps.plugins?.timeouts ? { timeouts: deps.plugins.timeouts } : {}),
+    ...(deps.plugins?.timeouts ? { timeouts: (({ devicePoll: _, ...host }) => host)(deps.plugins.timeouts) } : {}),
     // A plugin turned on while its previous run was still finishing (p4-design.md §2.6 c): a reload turns it on.
     windowClosed: () => { void reload().catch((error: unknown) => logFailure(() => `plugins: the reload that turns a plugin on failed: ${loggable(error)}`)); },
     ...(deps.outbound ? { outbound: deps.outbound } : {}),
@@ -1271,7 +1279,28 @@ export async function startDaemon(deps: DaemonDeps) {
     // reads, each stored by a plugin only fail-closed (N1).
     kv: records,
     connectorLists: new Map([...LEGACY_CONNECTOR_LISTS].map(([kind, shape]) => [legacyConnectorKey(kind), shape])),
+    // Plugins' connector kinds, through core's frame (made right below): registered as each is turned on.
+    connectors: {
+      register: (plugin) => {
+        if (!pluginConnectors) throw new HouseholdError("Household's connectors are not up yet");
+        return pluginConnectors.register(plugin, () => coreToolNames);
+      },
+      removed: (plugin, house, kind, connection, how) => pluginConnectors?.removed(plugin, house, kind, connection, how),
+      relabel: (plugin, house, kind, connection, account) => pluginConnectors?.relabel(plugin, house, kind, connection, account),
+    },
   });
+  pluginConnectors = new PluginConnectors({
+    kinds: () => plugins.connectorKinds(), bindings: connectorBindings, writes: connectorWrites, gate: revocations, files: connectorOptions.files, incarnation: incarnationOf,
+    webOrigin: () => (web ? `http://127.0.0.1:${web.port}` : undefined),
+    mark: (plugin, slot, value) => plugins.markFor(plugin, slot, value),
+    unmark: (plugin, slot) => plugins.releaseFor(plugin, slot),
+    trouble: (plugin, reason) => plugins.troubleFor(plugin, reason),
+    redact: (text) => pluginRedact(redactSecrets(text, loggedSecrets())),
+    log: (line) => events.info(line),
+    ...(deps.plugins?.timeouts?.devicePoll !== undefined ? { devicePollMs: deps.plugins.timeouts.devicePoll } : {}),
+  });
+  // A plugin's kind's operations, described: what titles a generic card of a change of its.
+  connectorWrites.describeOperations((provider, operation) => plugins.connectorKinds().find((each) => each.kind === provider)?.described?.operations.find((each) => each.id === operation)?.description);
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
@@ -1491,7 +1520,7 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The bots placed on sign-in `key` that never run without its token (`withoutToken: "refuse"`). */
   const refusingOn = (key: string) => placed.filter((pet) => {
     const value = appliedHousehold?.keys.find((each) => each.name === key)?.value;
-    return pet.key === key && value !== undefined && subscriptionMarker(pet.agent, value)?.withoutToken === "refuse";
+    return pet.key === key && value !== undefined && sourceUseOf(pet.agent, value)?.withoutToken === "refuse";
   });
   /** Each sign-in whose token went, with its grace period's timer. */
   const lapsing = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1529,7 +1558,7 @@ export async function startDaemon(deps: DaemonDeps) {
         // Whichever step found it gone (this one, or a reload or grant meanwhile): their chats are told, never holding up
         // the queue (a messenger slow or failing). A bot of a paused workspace is said to be paused instead, not this.
         const gone = lapseNoticeTargets(waiting(), heldHouses);
-        const label = (pet: PlacedPet) => subscriptionMarker(pet.agent, household.keys.find((each) => each.name === key)?.value ?? "")?.label ?? "sign-in";
+        const label = (pet: PlacedPet) => sourceUseOf(pet.agent, household.keys.find((each) => each.name === key)?.value ?? "")?.marker.label ?? "sign-in";
         for (const pet of gone) {
           events.info(`bot ${pet.house}/${pet.pet}: unavailable: key '${key}' (${label(pet)}) has no token; its chat is told`);
           void chat.notice(pet.house, pet.pet, signinLapsedNotice(lifecycleTitle(pet.house, pet.pet), key, label(pet)), "notice", "home")
@@ -1566,6 +1595,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // reload updates it, and never keeps the others' callers as they were. Who has no access is refused by every
     // connector meanwhile all the same (`revocations`).
     for (const connector of connectors) connector.setHouses(live);
+    pluginConnectors?.setHouses(live);
     // The tool providers that failed asked again: a connector made or working again since offers its tools at once.
     agentHandle?.retry();
   };
@@ -1968,7 +1998,7 @@ export async function startDaemon(deps: DaemonDeps) {
     { scope: "inbox audiences", forgetBot: (house, pet) => houseInboxes.forgetBot(house, pet, records.keysWithPrefix(`house.inboxes.v1.${house}/`).map((key) => key.slice(`house.inboxes.v1.${house}/`.length))) },
     { scope: "sideworker names", forgetBot: (house, pet) => sideworkers.forgetBot(house, pet) },
     // Every connector's connections: a deleted bot bound to none (its sends and work under way cancelled).
-    { scope: "connector bindings", forgetBot: (house, pet, incarnation) => everyConnector(connectors, (connector) => connector.forgetBot(house, pet, incarnation)) },
+    { scope: "connector bindings", forgetBot: (house, pet, incarnation) => everyConnector(allConnectors(), (connector) => connector.forgetBot(house, pet, incarnation)) },
     { scope: "history allowance", forgetBot: (house, pet) => histories.forgetBot(house, pet) },
     { scope: "previews", forgetBot: (house, pet) => previews.closePet({ house, pet }, "its bot was deleted") },
     { scope: "metrics", forgetBot: (house, pet) => monitoring?.forgetBot(house, pet) },
@@ -2514,7 +2544,7 @@ export async function startDaemon(deps: DaemonDeps) {
           placed: (house, agent) => placed.some((each) => each.house === house && each.pet === agent && each.enabled !== false),
           active: (house, agent) => active.name(house, agent),
           revoked: (caller) => revocations.revoked(caller),
-          connection: (record) => connectionGone(connectors, record),
+          connection: (record) => connectionGone(allConnectors(), record),
         }));
         // Each gets a fresh card where its last one was, when it still can (its old card then points to it): a
         // connector's change through the writes, a connector's own (an email) through it.
@@ -2680,9 +2710,10 @@ export async function startDaemon(deps: DaemonDeps) {
             const answer = await route(request);
             if (answer) return answer;
           }
-          return undefined;
+          // A plugin's kind: core's frame answers its paths (its flows, its callback, its list, disconnecting).
+          return pluginConnectors?.routes(request);
         },
-        connectorSummaries: house => connectorRouters.flatMap((route) => (route.summary ? [route.summary(house)] : [])),
+        connectorSummaries: house => [...connectorRouters.flatMap((route) => (route.summary ? [route.summary(house)] : [])), ...(pluginConnectors?.list() ?? []).map((connector) => connector.routes.summary!(house))],
         homePlace: (house, pet) => chat.homePlace(house, pet),
         availability: (house, pet) => {
           const named = (each: UnplacedPet) => each.house === house && each.pet === pet;
@@ -2935,7 +2966,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // Every tool bots are served, provider by provider, in the order they are listed.
       const toolProviders: ToolProvider[] = [
         { id: "chat", tools: () => chatTools(chat, histories) },
-        { id: "connector-writes", tools: () => connectorWriteTools(connectorWrites, caller => connectors.flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))) },
+        { id: "connector-writes", tools: () => connectorWriteTools(connectorWrites, caller => allConnectors().flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))) },
         ...connectorToolProviders(connectors),
         { id: "inboxes", feature: "inboxes", tools: () => inboxTools(deps.inboxEvents, houseInboxes) },
         { id: "scout-secrets", feature: "scouts", tools: () => [scoutSecretRequests.tool()] },
@@ -2987,7 +3018,7 @@ export async function startDaemon(deps: DaemonDeps) {
         profileOfCaller: caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined),
         // Household's own, then the plugins' on (`<id>_*`, one provider each, asked live): a plugin turned on brings its
         // tools at once, one turned off takes them away.
-        providers: () => [...toolProviders, ...plugins.toolProviders()],
+        providers: () => [...toolProviders, ...(pluginConnectors?.toolProviders() ?? []), ...plugins.toolProviders()],
         featureEnabled: (caller, feature) => features.enabled(appliedHousehold?.houses, caller, feature),
         guard: { redact: (c, payload) => scouts.redactPayload(c, payload), replied: (c, text) => scouts.recordReply(c, text) },
         failed: toolFailureLog(failures),
@@ -3166,6 +3197,7 @@ export async function startDaemon(deps: DaemonDeps) {
       approvalService.stop();
       connectorWrites.stop();
       for (const connector of connectors) connector.stop();
+      pluginConnectors?.stop();
       await houseInboxes.stop();
       lifecycles?.stop();
       stopSweeping();

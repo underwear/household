@@ -5,6 +5,7 @@ import type { OwnerCard } from "../src/app/chat";
 export async function secretCard(action: "create" | "update" | "delete"): Promise<OwnerCard<SecretDecision>> {
   let card!: OwnerCard<SecretDecision>;
   const requests = new SecretRequests({
+    reservedEnv: [],
     house: () => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "pet" }], channels: [], people: { owners: [] } }),
     secrets: () => action === "create" ? [] : [{ name: "weather", value: "SYNTHETIC_PRIVATE_VALUE", env: "WEATHER_TOKEN", hosts: [{ host: "api.example.com", port: 443 }], header: "authorization" }],
     save: async () => {}, update: async () => {}, remove: async () => {},

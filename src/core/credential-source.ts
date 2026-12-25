@@ -10,9 +10,9 @@ import type { Endpoint } from "./network-policy";
  * keeps, or one its source has no token for, gets none: its hosts stay closed ("no key for host"), and nothing a bot
  * holds is ever more than a placeholder.
  *
- * A harness adapter with a sign-in declares its source; `app/agents.ts` registers it, and the rest of Household finds
- * sources there, by their declaration alone. What a source declares here is data and pure functions, read without
- * starting it (a backup does); `start` gives what does the IO.
+ * A harness adapter with a sign-in declares its use of its source (`AgentAdapter.accepts`); `app/agents.ts` registers
+ * the source, and the rest of Household finds sources there, by their declaration alone. What a source declares here is
+ * data and pure functions, read without starting it (a backup does); `start` gives what does the IO.
  */
 
 /** What a source's keys are kept fresh with: its keys bots run on, and where their tokens go. */
@@ -165,7 +165,7 @@ export interface CredentialSource {
   readonly id: string;
   /** The harness whose keys it keeps. */
   readonly harness: string;
-  /** Its keys' marker: the harness's own (`AgentAdapter.subscription`). */
+  /** Its keys' marker: the one its harness's use of it names (`SourceUse.marker`). */
   readonly marker: SubscriptionMarker;
   /** The provider of its keys. */
   readonly provider: Provider;

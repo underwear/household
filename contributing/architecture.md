@@ -180,9 +180,24 @@ Each bot is one microVM run by microsandbox, version pinned in `infra/microsandb
 is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `StorageRuntime` views);
 `MicrosandboxRuntime` implements it. `app/pet-plane.ts` (`PetPlane`) reconciles wanted bots with running VMs.
 
-- **Images.** Each adapter folder is a Docker build context. A release publishes the images; a release install pulls
-  them, a checkout whose adapter context differs from the release tag builds locally with Docker
-  (`app/agent-images.ts`; `HOUSEHOLD_BUILD_IMAGES=1` forces a build).
+- **Images.** Each adapter folder is a Docker build context. A release publishes the images and their **image lock**
+  (`core/image-lock.ts`): per image, the index digest and each arch's manifest and config digests, read by
+  `scripts/image-lock.ts` in `images.yml`'s last job and embedded by `scripts/build-release.ts` over the committed
+  placeholder `app/release-images.json` (a checkout's: no images). A compiled Household pulls only
+  `<registry>/<image>@<manifest digest>`, and `MicrosandboxRuntime.pullPinned` checks what msb holds against both
+  digests before a VM boots from it; it never builds and never pulls a tag. msb 0.7.13 itself refuses a manifest,
+  config or layer blob that doesn't match its digest, and layers that don't match the config's `diff_ids` (measured
+  against a registry serving tampered blobs). A checkout at a clean release tag pins by that release's published lock
+  (asset `release-images.json`, in `SHA256SUMS`), building if the pull fails; any other checkout builds locally with
+  Docker (`app/agent-images.ts`; `HOUSEHOLD_BUILD_IMAGES=1` forces a build). `images.yml` never pushes over an existing
+  tag: each build leg attests its image's provenance, and an existing tag counts as the release's, on any run (a
+  rerun of all jobs, a new run of the same tag), only when every arch of it is attested by `images.yml` of this
+  repository at the tag's commit on GitHub's runners, under this image's name, its config saying its slot's arch, and
+  labelled with the commit (`gh attestation verify`). Where this run has digests of its own, or a dispatch finds the
+  release's `release-images.json`, they must agree too. The commit is always the run's own `github.sha` (what GitHub
+  writes into every attestation as its source), and the tag must name it. The lock records that commit, and
+  `build-release.ts` refuses a lock of another. GHCR keeps untagged manifests, and installed releases pull them by digest: never put a
+  cleanup policy on these packages.
 - **Identity and launch.** A VM carries two hashes. *Identity* (image, mounts, gateway host and ports) changing means
   a new VM (`recreate`); *launch* (environment: prompt, model, effort, mode, placeholders, token) changing means the
   same VM restarts with the new environment (`relaunch`). `petChange()` decides; reconcile follows it only. A running
@@ -352,9 +367,18 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
 
 `AgentAdapter` (`core/agent.ts`) is everything Household needs from a harness: its image context and home, its
 environment for a launch (`env(PetContext)`), models and reasoning efforts, permission modes, its own declared
-settings, the providers and keys it accepts (`useKey` → `KeyUse`, which names the hosts and headers its key goes to),
-readiness and idle checks, translating its hook or protocol events into neutral `AgentEvent`s, sending a prompt,
-interrupting, and reading or answering its dialogs.
+settings, the providers and keys it accepts, readiness and idle checks, translating its hook or protocol events into
+neutral `AgentEvent`s, sending a prompt, interrupting, and reading or answering its dialogs.
+
+What a harness knows of keys is declared, never computed from a value: its key kinds (`KeyKindSpec`: a provider, what
+people call the kind, the value's prefix and length, the placeholders its bot holds and where the gateway puts the
+value) and its uses of credential sources (`SourceUse`: the source's marker, the placeholders for an account, the wire,
+what its bots do without a token). Core's `matchKey` turns a key into its `KeyUse` from these; no harness code sees a
+key's value, and model discovery (`listModels`) is told only the key's provider, kind and account. Other harness
+specifics are declared the same way rather than branched on in core: the environment variable prefixes it keeps for
+itself (`reservedEnv`, which no workspace secret may take), its own transport envelope around an accepted prompt
+(`sameSubmission`), the answers the log treats as expected (`expectedMisses`, exact host and path) and its own limit on
+a dialog's wait (`dialogWaitMs`, which Household's wait stays below).
 
 Registered in `knownAgents()` (`app/agents.ts`). Today: `claude-code-tmux` (interactive Claude Code in tmux, hooks
 posted to the relay) and `codex-app-server` (Codex's app-server over JSON-RPC).
@@ -753,6 +777,58 @@ it through the same `ApprovalService`, and everything shown of it (its cards in 
 bot's send status) is read from its record's basis. Every interface lists connectors the same way
 (`ConnectorSummary`, `GET /api/houses/<workspace>/connectors`, made by each routes module).
 
+### Plugins' connector kinds (the connector contract, p4-design.md §3)
+
+A plugin with the grant `connector` describes each kind it provides statically (`DescribedConnector` in
+`core/plugin.ts`: its flows, its operations with strict `lib.z` schemas, one approval descriptor per write operation,
+an unmarked operation being a write) and contributes its operations and its flows' provider steps at `activate`
+(`ConnectorContribution`). `core/connector-contract.ts` holds the static rules both are checked against (the host runs
+the plugin's code, inside `call`, and hands the results there: an operation's JSON Schema is made of the very schema the
+described copy wraps, and must be strict all the way down: every object `additionalProperties: false`, no records,
+patterns, `any` or `custom`; one that can't be made is refused). Core's frame is `app/plugin-connectors.ts` (`PluginConnectors`), one `Connector` per installed
+plugin kind beside core's own (the daemon's `allConnectors`), reading the kinds live (`PluginHost.connectorKinds`, each
+call into the plugin through its `run`, async ones under a deadline):
+
+- **Registration** is the host's (`PluginHostDeps.connectors.register`, after the contributions are checked and the
+  bots' data drained, before the plugin counts as on): the removed workspaces' accounts in `connector_pending` forgotten
+  through the plugin first (a failure fails it, the rows kept), then each descriptor bound to core's executor with owner
+  `plugin:<id>` (`ApprovalService.bind` refuses another owner's key, which fails the plugin), and the generated tools'
+  names checked against core's. What it bound goes at the generation's end.
+- **Flows** (`core/connect-flows.ts` for the pure checks): core makes `state` and the PKCE verifier, fixes the redirect
+  (the admin's loopback callback, or the `pasteRedirects` page the paste flow names, `redirect`, required when the
+  manifest has several), tells `authorize` and a device `start` the access chosen (never the bots) so write scopes are
+  asked only when needed, checks the URL `authorize` gives against
+  `browserHosts`, the state, the challenge and `redirect_uri` (else the flow is refused and the plugin degraded), and
+  keeps the flow as a record in memory: ten minutes, at most twenty per kind, used once, bound to the session that may
+  finish it. The callback (`/api/connectors/<kind>/callback`) is authenticated by the dashboard session or the
+  path-scoped `household_oauth_<port>` cookie set at begin (`web-routes.ts` accepts that cookie on that path only), and
+  answers fixed text. From the control socket an oauth flow gets a one-time link, `/login?next=/api/connectors/<kind>/
+  begin/<token>`: `/login` goes on to `next` only for a signed-in browser and only for that path shape
+  (`signedInPath`), and the begin route binds the record to the browser's session. A pasted address is checked by core
+  (`checkedPaste`) before `exchange` gets its code. A device flow's polls are core's timers, cleared at stop. A form's
+  secret fields are marked for redaction before the plugin sees them, and let go (redacted an hour more) once the flow
+  is over; a flow's failure is shown through the same redaction. A binding comes only from a flow's result, with
+  the flow's own bots (`stillChosen`) and access; a reconnect moves its connection's binding only onto the same
+  `accountId`; a fresh flow onto an account already connected drops the old connection's binding and cancels what waited
+  on it once the plugin no longer lists it. `ctx.connectors` only narrows (`removed`) or renames (`relabel`).
+- **Tools and the pipeline**: `household_connectors_<kind>_{accounts,operations,request}`, core's descriptions with
+  the kind's `notes`, a tool provider per kind and activation. The deadlines of async calls are
+  `CONNECTOR_DEADLINES_MS` (`core/connector-contract.ts`). A request: the caller from the relay's identity
+  (`connectorOwner`), its binding at the live incarnation, the operation and a strict parse, the connection as the
+  plugin lists it (`needsReconnect`, the service), the budget (`callsPerMinute`, bursts of 10); a read's answer capped at
+  `maxResultBytes` and fenced; a write through the access and the writable service, the plugin's synchronous `validate`
+  under any access, then `ConnectorWrites` (a durable record from the plugin's `prepare` and its descriptor when the
+  owner is asked; at once, its request built by the descriptor, with full access: its last check requires full access still, its files' bytes count against the approvals' memory caps
+  while it runs, and a call stopped meanwhile sends nothing). The executor re-checks the binding,
+  the access, the account and the service right before the claim, then the plugin's `recheck`, then rebuilds the request
+  from the record's id and hands it to `execute` as `built`. Lock keys are prefixed `connector:<kind>/`. Files go
+  through core's `ConnectorFiles` (outbox reads of at most 50 MiB, inbox saves named by core).
+- **Narrowing**: one controller per (kind, workspace, connection, agent) with a call under way, aborted when the owner
+  takes a bot off or lowers the access, a bot is deleted, a reload loses the caller, the connection is disconnected or
+  removed; `OperationCall.signal` is that, the call's own, and the plugin's generation.
+- **Off**: its tools go at once; `/connectors` lists its accounts from the bindings alone with `needsPlugin`; access
+  stays editable; disconnecting answers 409. Durable records of a kind are carried over across updates in P4.6.
+
 ## Other subsystems
 
 - **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Source kinds are
@@ -861,6 +937,15 @@ change them in the repository. Calling details of a tool belong in its MCP descr
   is refused.
 - **Version**: one, `version` in `package.json`. A release is a `vX.Y.Z` tag matching it
   (`.github/workflows/release.yml`).
+- **A release whose images job refuses an existing tag.** Rerunning a release (failed jobs or all of them), or
+  running `images.yml` again for the same tag at the same commit, keeps what is there: those images are attested at
+  that commit. It refuses a `household-agent-*:<tag>` tag that is not: one pushed from another commit (the tag moved, a
+  dry run at another commit), by an older workflow without attestations, or by hand; and a `<tag>-<arch>` tag attested
+  at another commit (one with no valid attestation at all is simply built over). Then
+  either bump the patch version and tag again (the safe way: nothing published is touched), or, only when no release
+  of that tag was ever published and nothing installed can have pulled it, delete those tags (and their per-arch
+  tags) from the GHCR packages by hand and run again. Never delete a tag or an untagged manifest of a published
+  release: installed Households pull it by digest.
 
 ## Logs
 

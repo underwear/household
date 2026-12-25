@@ -1,5 +1,5 @@
 import type { z, ZodType } from "zod";
-import type { DoneThen, MayHaveHappened, NotDone } from "./approval-records";
+import type { ApprovalBlob, ApprovalContext, ApprovalOperationDescriptor, DoneThen, MayHaveHappened, NotDone } from "./approval-records";
 import type { DownloadRefused, RateLimited, SeenChat, StatusGone } from "./channel";
 import type { ChannelKindSpec, FieldCheck, PlatformSpec } from "./channels";
 import type { PluginWantedChannel } from "./messenger";
@@ -38,6 +38,9 @@ export interface GrantNames {
   outbound?: readonly string[];
   connectors?: readonly string[];
   sourceHosts?: readonly string[];
+  /** Where its connect flows send the owner's browser, and the pages a pasted address may come from (`household.connect`). */
+  browserHosts?: readonly string[];
+  pasteRedirects?: readonly string[];
 }
 
 /**
@@ -46,7 +49,11 @@ export interface GrantNames {
  */
 export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
   if (grant === "outbound" && names.outbound?.length) return `connects from this computer to: ${names.outbound.join(", ")}`;
-  if (grant === "connector" && names.connectors?.length) return `connects accounts bots can use (${names.connectors.join(", ")})`;
+  if (grant === "connector" && names.connectors?.length) {
+    const browser = names.browserHosts?.length ? `; signs in on: ${names.browserHosts.join(", ")}` : "";
+    const pasted = names.pasteRedirects?.length ? `; takes a pasted address from: ${names.pasteRedirects.join(", ")}` : "";
+    return `connects accounts bots can use (${names.connectors.join(", ")})${browser}${pasted}`;
+  }
   if (grant === "credential-source" && names.sourceHosts?.length) return `provides secret values for bots' requests to: ${names.sourceHosts.join(", ")}`;
   return GRANT_WORDS[grant];
 }
@@ -123,6 +130,162 @@ export interface Described {
   /** Its messenger (`messenger@1`, frozen: core/messenger.ts). */
   messenger?: { platforms: PlatformSpec[]; kinds: DescribedKind[] };
   features?: FeatureSpec[];
+  /** Its connector kinds (grant `connector`), one per `provides.connectors` entry (p4-design.md §3.1). */
+  connectors?: DescribedConnector[];
+}
+
+// ---- connectors (p4-design.md §3) ----------------------------------------------------------------------------------
+
+/** How an account of a connector kind is connected (§3.3): every flow's frame is core's, its provider steps the plugin's. */
+export type ConnectFlowKind = "oauth" | "paste" | "device" | "form";
+
+/**
+ * A field of a connect flow, as core renders it in the admin and asks it in the terminal, and checks it before the
+ * plugin is given it. A `secret` string is write-only: never shown again, never logged, never in a command's arguments.
+ */
+export type FormField = { key: string; label: string; hint?: string } & (
+  | { type: "string"; secret?: true; multiline?: true; maxLength?: number }
+  | { type: "enum"; options: { value: string; label: string }[] }
+  | { type: "enums"; options: { value: string; label: string }[] }
+  | { type: "boolean" });
+
+/**
+ * One way a kind connects an account. `reconnect`: offered on a connection's row, to sign in to it again. `redirect`
+ * (a `paste` flow's only): the page its sign-in ends on, one of the manifest's `household.connect.pasteRedirects`;
+ * required when the manifest names more than one, else that one.
+ */
+export interface ConnectFlowSpec {
+  kind: ConnectFlowKind;
+  label: string;
+  fields?: FormField[];
+  reconnect?: boolean;
+  redirect?: string;
+}
+
+/**
+ * The access the owner chose in a flow's last step (read only, ask me first, full access), as a flow's provider steps
+ * are told it so they ask the provider for write permissions only when they are needed. Never the bots: those are
+ * Household's alone.
+ */
+export type ConnectAccess = "disabled" | "approval" | "auto";
+
+/**
+ * One operation a connector carries out for bots, declared statically. Unmarked, an operation is a write: it changes
+ * the account, and goes through the connection's access (read only, ask first, full access) and the owner's cards.
+ */
+export interface ConnectorOperationSpec {
+  id: string;
+  access?: "read" | "write";
+  /** The connection's service it needs (`ConnectionView.services`), if the kind has services. */
+  service?: string;
+  description: string;
+  /** Strict, made with `lib.z`; no `house`, `workspace`, `pet`, `bot` or `agent` at any depth: who calls is core's. */
+  params: ZodType;
+  /** It moves a whole file: `upload` reads one from the bot's outbox, `download` saves one into its inbox (`OperationCall.files`). */
+  files?: "upload" | "download";
+}
+
+/** A connector kind as `describe` gives it: static, known without activation. */
+export interface DescribedConnector {
+  /** In `provides.connectors`. Its tools are `household_connectors_<kind>_accounts`, `…_operations` and `…_request`. */
+  kind: string;
+  /** Its name for the owner ("Google"). */
+  label: string;
+  connect: ConnectFlowSpec[];
+  operations: ConnectorOperationSpec[];
+  /** Exactly one per write operation, its id the operation's, its provider `connector:<kind>`. */
+  approvals: ApprovalOperationDescriptor[];
+  /** Calls a bot may make in a minute (bursts of up to 10); 10 unless said. */
+  callsPerMinute?: number;
+  /** At most 1000 characters, added to core's tool descriptions as "About <label>: …". */
+  notes?: string;
+  /** The most a read's answer may be, as JSON (at most 1 MiB; 256 KiB unless said): a larger one is refused. */
+  maxResultBytes?: number;
+}
+
+/** A connection a flow made, as the plugin gives it back: its id, the account as its owner knows it, and its stable identity. */
+export interface NewConnection {
+  connection: string;
+  account: string;
+  accountId: string;
+}
+
+/**
+ * A flow's provider steps (§3.3). Core makes `state`, the PKCE verifier and its challenge, and the redirect; checks
+ * the URL `authorize` gives (its host, its `state`, its challenge, its `redirect_uri`), and a pasted address before
+ * `exchange` sees only its code. The plugin never sees the bots chosen, and binds nothing: core binds the bots and the
+ * access from the flow. It is told the access (`authorize`, `start`), only so it asks the provider for write
+ * permissions when they are needed.
+ */
+export interface ConnectHandlers {
+  /** `oauth`, `paste`: synchronous, no IO. `access`: what the owner chose, so write scopes are asked only for it. */
+  authorize?(a: { house: string; fields: Record<string, unknown>; access: ConnectAccess; state: string; challenge: string; redirectUri: string }): URL | string;
+  exchange?(a: { house: string; fields: Record<string, unknown>; code: string; verifier: string; redirectUri: string; signal: AbortSignal }): Promise<NewConnection>;
+  /** `device`: the code the owner enters at `verificationUri` (https, on a `household.connect.browserHosts` host). */
+  start?(a: { house: string; fields: Record<string, unknown>; access: ConnectAccess; signal: AbortSignal }): Promise<{ userCode: string; verificationUri: string; intervalS: number; expiresInS: number; handle: string }>;
+  poll?(handle: string, signal: AbortSignal): Promise<"pending" | NewConnection>;
+  /** `form`: its fields, secret ones included (given once, and redacted from then on). */
+  submit?(a: { house: string; fields: Record<string, unknown>; signal: AbortSignal }): Promise<NewConnection>;
+}
+
+/** A connection as the plugin keeps it: never its tokens. `writable`: the services it may change (its grants). */
+export interface ConnectionView {
+  id: string;
+  account: string;
+  accountId: string;
+  services: string[];
+  writable: string[];
+  needsReconnect?: boolean;
+  /** What is wrong with it, in the owner's words (one short line). */
+  trouble?: string;
+}
+
+/** Who calls an operation, and through which connection, as core resolved it (the relay's identity, never arguments). */
+export interface OperationCall {
+  caller: { house: string; bot: string; agent: string; role: "bot" | "sideworker" };
+  connection: string;
+  accountId: string;
+  /** Aborted when the caller loses the connection (the owner narrows it, the bot is deleted, …), its call ends, or the plugin is turned off. */
+  signal: AbortSignal;
+  /** An operation with `files`: the bot's outbox to read from (a path relative to it), its inbox to save into (core names the file). */
+  files?: { read(path: string, maxBytes: number): Promise<Uint8Array>; save(name: string, bytes: Uint8Array): Promise<string> };
+}
+
+/**
+ * A connector kind as `activate` gives it (grant `connector`): its operations and flows. Core owns the bot tools, the
+ * bindings and the access, approvals, budgets and the result's fence (D5).
+ */
+export interface ConnectorContribution {
+  kind: string;
+  /** Its connections in a workspace, from its own data: synchronous, no IO. */
+  connections(house: string): ConnectionView[];
+  flows: Partial<Record<ConnectFlowKind, ConnectHandlers>>;
+  disconnect(house: string, id: string, signal: AbortSignal): Promise<void>;
+  /** A removed workspace's connection: its tokens dropped, no provider call needed. Without it, `disconnect`. */
+  forget?(house: string, id: string, signal: AbortSignal): Promise<void>;
+  read(call: OperationCall, operation: string, params: unknown): Promise<unknown>;
+  write: {
+    /** Synchronous: throws a `lib.userError` for a change it will not put to anyone (before the owner is asked). */
+    validate?(call: OperationCall, operation: string, params: unknown, policy: "approval" | "auto"): void;
+    /** What is approved: the descriptor's content, its blobs, and what the bot's status shows. Its parameters as they are unless given. */
+    prepare?(call: OperationCall, operation: string, params: unknown): Promise<{ content: unknown; blobs: ApprovalBlob[]; review: Record<string, unknown> }>;
+    recheck?(context: ApprovalContext, content: unknown, signal: AbortSignal): Promise<void>;
+    /** Sends `built` (the descriptor's request), unchanged apart from its authorization, and only its declared follow-ups. */
+    execute(context: ApprovalContext, content: unknown, blobs: readonly ApprovalBlob[], built: unknown, signal: AbortSignal): Promise<unknown>;
+    /** One open approval per key (core prefixes it with the kind), a second refused with `words`. Synchronous. */
+    lockKey?(call: OperationCall, operation: string, params: unknown): { key: string; words: string } | undefined;
+  };
+}
+
+/**
+ * `ctx.connectors` (grant `connector`): what a plugin may tell core of its own kinds' connections. Both only narrow or
+ * rename: a plugin never creates or moves a binding (those come from flows core began).
+ */
+export interface PluginConnectors {
+  /** A connection gone (revoked at the provider, say): its binding goes, what waited on it is cancelled. */
+  removed(house: string, kind: string, connection: string, how?: "disconnected" | "reconnected"): void;
+  /** A connection's account as its owner knows it, renamed. */
+  relabel(house: string, kind: string, connection: string, account: string): void;
 }
 
 /** A plugin's log: prefixed with its id, and redacted of every secret Household knows before it is written. */
@@ -403,6 +566,8 @@ export interface PluginContext {
   readonly net?: PluginNet;
   /** Grant `messenger`: its bots' one lock (`PluginMessenger`). */
   readonly messenger?: PluginMessenger;
+  /** Grant `connector`: what it may tell core of its kinds' connections (`PluginConnectors`). */
+  readonly connectors?: PluginConnectors;
 }
 
 /** Who calls a plugin's tool, as core resolved it from the relay token (never from the tool's arguments). */
@@ -490,6 +655,8 @@ export interface Contributions {
    * which stays what is used where no daemon runs the plugin. Added in step 4 (P4.2) under the evolution rules: optional.
    */
   messenger?: { reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, unknown>; setup?: MessengerSetup; checks?: Record<string, Record<string, FieldCheck>> };
+  /** Its connector kinds (grant `connector`), one per kind it describes (`ConnectorContribution`). */
+  connectors?: ConnectorContribution[];
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */

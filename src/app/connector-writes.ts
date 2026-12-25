@@ -16,7 +16,10 @@ import { MICROSOFT_OPERATIONS } from "../infra/microsoft/operations";
 import { MAIL_OPERATIONS } from "../infra/mail/operations";
 import { WHATSAPP_OPERATIONS } from "../infra/whatsapp/operations";
 
-export type ConnectorProvider = "google" | "slack" | "microsoft" | "mail" | "whatsapp";
+/** The connector kinds core runs itself, until each moves into a plugin (p4-design.md §3.10). */
+export type CoreConnectorProvider = "google" | "slack" | "microsoft" | "mail" | "whatsapp";
+/** A connector's kind: one of core's, or a plugin's (`provides.connectors`). */
+export type ConnectorProvider = string;
 export interface ConnectorWriteView {
   id: string; provider: ConnectorProvider; connection: string; account: string; operation: string;
   params: unknown; state: "pending" | "executing" | "succeeded" | "denied" | "cancelled" | "unknown";
@@ -147,11 +150,15 @@ export function paramFacts(params: unknown, keys?: readonly string[]): ApprovalF
  * A change no preview of its connector describes fully (a record from before previews, an operation with no words
  * of its own, a parameter its preview does not show): the operation's own first sentence, then every parameter.
  */
-function genericPreview(write: ConnectorWriteView): ApprovalPreview {
-  const registry: Record<string, { description: string }> = { google: GOOGLE_OPERATIONS, slack: SLACK_OPERATIONS, microsoft: MICROSOFT_OPERATIONS, mail: MAIL_OPERATIONS, whatsapp: WHATSAPP_OPERATIONS }[write.provider];
-  const action = registry[write.operation]?.description.split(/\.\s/)[0] ?? write.operation;
+function genericPreview(write: ConnectorWriteView, words?: OperationWords): ApprovalPreview {
+  const registry: Record<string, { description: string }> | undefined = ({ google: GOOGLE_OPERATIONS, slack: SLACK_OPERATIONS, microsoft: MICROSOFT_OPERATIONS, mail: MAIL_OPERATIONS, whatsapp: WHATSAPP_OPERATIONS } as Record<string, Record<string, { description: string }>>)[write.provider];
+  const description = registry?.[write.operation]?.description ?? words?.(write.provider, write.operation);
+  const action = description?.split(/\.\s/)[0] ?? write.operation;
   return { kind: "change", where: write.label ?? write.account, action, facts: paramFacts(write.params), shown: Object.keys((write.params ?? {}) as object) };
 }
+
+/** An operation's description by its kind and id, for a kind core does not run itself (a plugin's). */
+export type OperationWords = (provider: string, operation: string) => string | undefined;
 
 /**
  * Whether `preview` shows every parameter the change carries (`shown`): what it leaves out falls back to the generic
@@ -360,6 +367,8 @@ export function repostCards<V extends { id: string }>(options: {
 export class ConnectorWrites {
   private jobs = new Map<string, Promise<unknown>>();
   private stopped = false;
+  /** The operations' words of the kinds core does not run itself (plugins'), for a card none of their own describes. */
+  private words?: OperationWords;
   /** Where every approval is kept (a connector's own changes and the emails it sends alike). */
   readonly store: ApprovalStore;
   /** The approvals' service every connector's changes and emails go through. */
@@ -389,6 +398,8 @@ export class ConnectorWrites {
       },
     }, owner);
   }
+  /** Where a plugin's kind's operations are described (their first sentence titles a generic card). */
+  describeOperations(words: OperationWords): void { this.words = words; }
   /** Every change of this service, as kept now (another provider's records are not its own). */
   private writes(filter?: { house: string; agent: string }): Write[] {
     return this.store.list(filter).flatMap((record) => writeOf(record) ?? []);
@@ -520,7 +531,7 @@ export class ConnectorWrites {
         const basis = basisOf({
           provider: record.provider, operation: record.operation, operationVersion: record.operationVersion, house: record.house, agent: record.agent,
           ...(record.incarnation !== undefined ? { incarnation: record.incarnation } : {}), ...(record.connection !== undefined ? { connection: record.connection } : {}),
-          accountId: record.accountId, account: record.account, preview: w.preview ?? genericPreview(view(w)), content: JSON.parse(JSON.stringify(w.params ?? null)) as unknown, blobs: [],
+          accountId: record.accountId, account: record.account, preview: w.preview ?? genericPreview(view(w), this.words), content: JSON.parse(JSON.stringify(w.params ?? null)) as unknown, blobs: [],
         });
         this.service.prepared(w.id, { basis, fingerprint: createHash("sha256").update(basis).digest("hex") });
       }
@@ -558,7 +569,7 @@ export class ConnectorWrites {
       const own = durable.descriptor.preview(content, blobs);
       if (own && showsAll(own, w.params)) preview = own;
     } catch { /* the generic card */ }
-    w.preview = preview ?? genericPreview(view(w));
+    w.preview = preview ?? genericPreview(view(w), this.words);
     // Its files count against the caps (refused past one, nothing kept), then are kept apart from the database.
     this.service.hold(w.id, prepared.blobs.reduce((total, blob) => total + blob.bytes.length, 0));
     this.service.putBlobs(w.id, prepared.blobs);
@@ -643,7 +654,7 @@ export class ConnectorWrites {
     // A durable change whose basis is gone (an export scrubbed it) has no words of its own left: never its
     // parameters shown as fields instead.
     if (!w || (record.durable && w.preview === undefined)) return undefined;
-    return basisPreview(record) ?? w.preview ?? genericPreview(view(w));
+    return basisPreview(record) ?? w.preview ?? genericPreview(view(w), this.words);
   }
   /** Its card says how the change ended; a card that cannot be written to keeps its answer. */
   private settle(caller: PetIdentity, w: Write, written?: (ref: string) => void) {

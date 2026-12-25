@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { keyUse } from "../../src/core/agent";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { ClaudeSignins, SigninState, SigninStore, signinReminder, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
@@ -198,7 +199,7 @@ test("a renewal that comes back for another account is kept but never published,
 });
 
 test("a sign-in without a token yet still places its bots, with an empty secret on a managed rule (the gateway answers 503 until it has one)", () => {
-  const use = claudeCodeTmux.useKey("anthropic", "claude-signin:org-1");
+  const use = keyUse(claudeCodeTmux, "anthropic", "claude-signin:org-1");
   if ("problem" in use) throw new Error(use.problem);
   const placed = [{ house: "work", pet: "sibling", agent: claudeCodeTmux, key: "claude", keyUse: use, model: "opus" }];
   const keys = [{ name: "claude", provider: "anthropic" as const, value: "claude-signin:org-1" }];
@@ -207,7 +208,7 @@ test("a sign-in without a token yet still places its bots, with an empty secret 
   expect(rules.length).toBeGreaterThan(0);
   expect(rules.every((rule) => rule.managed === true)).toBe(true);
   // A plain key's rules are not: its file missing is a 403.
-  const plain = claudeCodeTmux.useKey("anthropic", "sk-ant-api03-plain");
+  const plain = keyUse(claudeCodeTmux, "anthropic", "sk-ant-api03-plain");
   if ("problem" in plain) throw new Error(plain.problem);
   expect(petKeys([{ ...placed[0]!, key: "api", keyUse: plain }], [{ name: "api", provider: "anthropic", value: "sk-ant-api03-plain" }]).pets[0]!.credentials.some((rule) => rule.managed)).toBe(false);
   expect(petKeys(placed, keys, new Map([["claude", "sk-ant-oat01-live"]])).secrets).toEqual({ "key.claude": "sk-ant-oat01-live" });

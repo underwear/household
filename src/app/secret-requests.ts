@@ -44,6 +44,8 @@ export interface SecretRequestOptions {
   choose?(house: string, pet: string, card: OwnerCard<SecretDecision>, signal: AbortSignal): Promise<SecretDecision | undefined>;
   notify(house: string, pet: string, text: string): void;
   log(text: string): void;
+  /** The environment variable name prefixes the harnesses keep for themselves (`envProblem`): the config store's. */
+  reservedEnv: readonly string[];
   clock?: Clock;
   waitMs?: number;
 }
@@ -118,7 +120,7 @@ export class SecretRequests {
     if (args.header !== undefined && (typeof args.header !== "string" || !/^[a-z0-9-]{1,64}$/i.test(args.header))) throw new HouseholdError("header must be a header name: 1–64 letters, digits or hyphens");
     if (action !== "create") return this.change(house, pet, args, action as "update" | "delete");
     const header = typeof args.header === "string" ? args.header.toLowerCase() : DEFAULT_SECRET_HEADER;
-    if (typeof args.env !== "string" || envProblem(args.env)) throw new HouseholdError("env must be a non-reserved uppercase environment variable name (A–Z, 0–9, _; up to 64 characters)");
+    if (typeof args.env !== "string" || envProblem(args.env, this.options.reservedEnv)) throw new HouseholdError("env must be a non-reserved uppercase environment variable name (A–Z, 0–9, _; up to 64 characters)");
     if (!Array.isArray(args.domains) || args.domains.length < 1 || args.domains.length > 16 || args.domains.some(domain => typeof domain !== "string" || domain.length > 253 || "problem" in secretHost(domain))) throw new HouseholdError("domains must contain 1–16 exact hostnames, optionally with ports");
     const hosts = [...new Set(args.domains.map(domain => formatHosts([secretHost(domain) as { host: string; port: number }])[0]!))];
     const env = args.env;
@@ -176,7 +178,7 @@ export class SecretRequests {
     if (action === "delete" && [args.header, args.env, args.domains].some(v => v !== undefined)) throw new HouseholdError("delete only accepts name and reason");
     if (args.header !== undefined) fields.header = (args.header as string).toLowerCase();
     if (args.env !== undefined) {
-      if (typeof args.env !== "string" || envProblem(args.env)) throw new HouseholdError("env must be a non-reserved uppercase environment variable name");
+      if (typeof args.env !== "string" || envProblem(args.env, this.options.reservedEnv)) throw new HouseholdError("env must be a non-reserved uppercase environment variable name");
       fields.env = args.env;
       if (this.options.secrets(house).some(s => s.name !== existing.name && s.env === fields.env)) return { status: "refused", message: "That env is already used." };
     }

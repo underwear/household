@@ -6,7 +6,7 @@ import { codexAppServer } from "../agent-adapters/codex-app-server";
 import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
 import { claudeCodeTmux } from "../agent-adapters/claude-code-tmux";
 import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
-import { DEFAULT_HARNESS, placedKeyUse, subscriptionMarker, type AgentAdapter, type KeyUse, type SubscriptionMarker } from "../core/agent";
+import { DEFAULT_HARNESS, keyUse, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type KeyUse, type SubscriptionMarker } from "../core/agent";
 import type { CredentialSource } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
 import { HouseholdError } from "../core/errors";
@@ -30,13 +30,20 @@ export function knownAgents(): Agents {
 }
 
 /**
- * The credential sources this build knows, each its harness's own (the sign-ins its marker names), of the harnesses
- * in `agents`, in this order. A harness with sign-ins declares its source; it is one more entry here. A sign-in key
- * no source here keeps never gets a token: its hosts stay closed.
+ * The credential sources this build knows, each its harness's own (the sign-ins its marker names, `SourceUse`), of the
+ * harnesses in `agents`, in this order. A harness with sign-ins declares its use of its source; the source is one more
+ * entry here. A sign-in key no source here keeps never gets a token: its hosts stay closed.
  */
 export function knownCredentialSources(agents: Agents = knownAgents()): CredentialSource[] {
-  return [claudeSignin, codexSubscription].filter((source) => agents.get(source.harness)?.subscription === source.marker);
+  // Temporary until P6.2/P6.5a: a source is its harness's use by its id and the very marker object both name.
+  return [claudeSignin, codexSubscription].filter((source) => agents.get(source.harness)?.accepts?.some((use) => use.source === source.id && use.marker === source.marker));
 }
+
+/** The environment variable name prefixes the harnesses of `agents` keep for themselves (`AgentAdapter.reservedEnv`), each once. */
+export const reservedEnvOf = (agents: Agents = knownAgents()): string[] => [...new Set([...agents.values()].flatMap((agent) => agent.reservedEnv ?? []))];
+
+/** The answers the harnesses of `agents` take in their stride (`AgentAdapter.expectedMisses`). */
+export const expectedMissesOf = (agents: Agents = knownAgents()): ExpectedMiss[] => [...agents.values()].flatMap((agent) => agent.expectedMisses ?? []);
 
 /**
  * A pet from the config together with the adapter that runs it, the model it runs (one of the adapter's) and the
@@ -235,9 +242,9 @@ export function readiness(placed: readonly PlacedPet[], keys: readonly AgentKey[
   const unready: UnplacedPet[] = [];
   const own = placed.filter((pet) => {
     const value = keys.find((each) => each.name === pet.key)?.value;
-    const marker = value === undefined ? undefined : subscriptionMarker(pet.agent, value);
-    if (marker?.withoutToken !== "refuse" || tokens.get(pet.key)) return true;
-    unready.push({ house: pet.house, pet: pet.pet, state: unavailableState("key", `key '${pet.key}': ${marker.label} is not signed in (no token)`) });
+    const signin = value === undefined ? undefined : sourceUseOf(pet.agent, value);
+    if (signin?.withoutToken !== "refuse" || tokens.get(pet.key)) return true;
+    unready.push({ house: pet.house, pet: pet.pet, state: unavailableState("key", `key '${pet.key}': ${signin.marker.label} is not signed in (no token)`) });
     return false;
   });
   const held = withoutHelpersOf(own, unready);
@@ -257,9 +264,9 @@ export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly Agent
   const out = new Map<string, SignedOutKey>();
   for (const pet of placed) {
     const value = keys.find((each) => each.name === pet.key)?.value;
-    const marker = value === undefined ? undefined : subscriptionMarker(pet.agent, value);
-    if (!marker || hasToken(pet.key)) continue;
-    const entry = out.get(pet.key) ?? out.set(pet.key, { key: pet.key, label: marker.label, bots: [] }).get(pet.key)!;
+    const signin = value === undefined ? undefined : sourceUseOf(pet.agent, value);
+    if (!signin || hasToken(pet.key)) continue;
+    const entry = out.get(pet.key) ?? out.set(pet.key, { key: pet.key, label: signin.marker.label, bots: [] }).get(pet.key)!;
     entry.bots.push(`${pet.house}/${pet.pet}`);
   }
   return [...out.values()];
@@ -321,7 +328,7 @@ export function agentOf(agents: Agents, pet: Pet, keys: AgentKey[], house?: stri
   // A key of a provider no harness takes (`taken`) is said to be of none: never by the name its file holds.
   const key = keyFor(keys, pet.key, agent.providers, name, house, [...agents.values()].flatMap((each) => each.providers));
   if ("problem" in key) return { needs: "key", problem: key.problem };
-  const use = agent.useKey(key.provider, key.value);
+  const use = keyUse(agent, key.provider, key.value);
   if ("problem" in use) return { needs: "key", problem: `key '${key.name}': ${use.problem}` };
   return { agent, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(mode === undefined ? {} : { mode }), ...settings, key, use };
 }
@@ -383,7 +390,7 @@ export function agentHosts(agents: Agents, house: House, keys: AgentKey[]): Endp
 export function keyKind(agents: Agents, key: AgentKey): string | undefined {
   for (const agent of agents.values()) {
     if (!agent.providers.includes(key.provider)) continue;
-    const use = agent.useKey(key.provider, key.value);
+    const use = keyUse(agent, key.provider, key.value);
     if (!("problem" in use)) return use.kind;
   }
   return undefined;
@@ -397,7 +404,7 @@ export function subscriptionOf(agents: Agents, key: Pick<AgentKey, "value"> & Pa
   for (const agent of agents.values()) {
     // A key of a provider the harness does not take is never its sign-in (one no harness takes is nobody's).
     if (key.provider !== undefined && !agent.providers.includes(key.provider)) continue;
-    const marker = subscriptionMarker(agent, key.value);
+    const marker = sourceUseOf(agent, key.value)?.marker;
     if (marker) return { agent, marker, account: marker.account(key.value) };
   }
   return undefined;
@@ -405,7 +412,7 @@ export function subscriptionOf(agents: Agents, key: Pick<AgentKey, "value"> & Pa
 
 /**
  * Why a key's value the owner typed (`house key add`, the admin's Keys page, onboarding) is not one, or nothing: a
- * reference Household writes itself for a sign-in it keeps (a harness's `subscription` marker), which only that
+ * reference Household writes itself for a sign-in it keeps (the marker of a source its harness accepts, `SourceUse`), which only that
  * sign-in may write; or the placeholder a bot holds in place of a key. Either is refused as it is typed, never left to
  * fail once a bot runs on it.
  */
@@ -418,7 +425,7 @@ export function typedKeyProblem(agents: Agents, value: string): string | undefin
     // One made per account is no value the harness takes as a key: asked before its acceptance is.
     if (agent.isPlaceholder?.(typed)) return placeholder;
     for (const provider of agent.providers) {
-      const use = agent.useKey(provider, typed);
+      const use = keyUse(agent, provider, typed);
       if (!("problem" in use) && Object.values(use.env).includes(typed)) return placeholder;
     }
   }

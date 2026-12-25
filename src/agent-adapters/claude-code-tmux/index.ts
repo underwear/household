@@ -1,7 +1,6 @@
-import type { AgentAdapter, CommitGuard, Exec, KeyUse, ScreenChoice, ScreenDialog, SendResult, SubmissionWait } from "../../core/agent";
-import type { Provider } from "../../core/keys";
+import type { AgentAdapter, CommitGuard, Exec, KeyKindSpec, ScreenChoice, ScreenDialog, SendResult, SourceUse, SubmissionWait } from "../../core/agent";
 import { HOME } from "./actions";
-import { parseSigninMarker, SIGNIN_MARKER, SIGNIN_SCOPES } from "./signin";
+import { SIGNIN_MARKER, SIGNIN_SCOPES } from "./signin";
 import { readAnthropicAllowance } from "./allowance";
 import { answerFor, askOf } from "./dialogs";
 import { translateHook } from "./translate";
@@ -23,26 +22,36 @@ const ANTHROPIC = { host: "api.anthropic.com", port: 443 };
 /** Where claude calls the account's claude.ai connectors (`/v1/mcp/<server>`), on the same token. */
 const MCP_PROXY = { host: "mcp-proxy.anthropic.com", port: 443 };
 
+const BEARER = { header: "authorization", prefix: "Bearer " };
+
 /**
- * An Anthropic key by its value: a sign-in Household holds (`claude-signin:`, connectors and all), a subscription's
- * OAuth token (`claude setup-token`'s: inference only), or an API key.
+ * The Anthropic keys it runs on, by their values: a subscription's OAuth token (`claude setup-token`'s: inference only),
+ * or an API key. A sign-in Household holds is `SIGNIN_USE`.
  */
-function useKey(provider: Provider, value: string): KeyUse | { problem: string } {
-  if (provider !== "anthropic") return { problem: `claude-code-tmux runs on anthropic keys, not ${provider}` };
-  if (parseSigninMarker(value)) {
-    // A token from the env has no scopes claude can read: it is told the sign-in's, so it loads the connectors.
-    // The connectors' proxy gets the token only for a bot that turned them on (core/agent.ts placedKeyUse).
-    return { kind: "sign-in", accountConnectors: true, env: { CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN, CLAUDE_CODE_OAUTH_SCOPES: SIGNIN_SCOPES },
-      wire: [{ target: ANTHROPIC, header: "authorization", prefix: "Bearer " }], connectorWire: [{ target: MCP_PROXY, header: "authorization", prefix: "Bearer " }] };
-  }
-  if (value.startsWith("sk-ant-oat")) {
-    return { kind: "subscription", env: { CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN }, wire: [{ target: ANTHROPIC, header: "authorization", prefix: "Bearer " }] };
-  }
-  if (value.startsWith("sk-ant-api")) {
-    return { kind: "API key", env: { ANTHROPIC_API_KEY: PLACEHOLDER_API_KEY }, wire: [{ target: ANTHROPIC, header: "x-api-key", prefix: "" }] };
-  }
-  return { problem: "not an Anthropic key: a Household sign-in (`house key claude`), a subscription token (sk-ant-oat01-…, from `claude setup-token`) or an API key (sk-ant-api03-…)" };
-}
+const KEY_KINDS: KeyKindSpec[] = [
+  { provider: "anthropic", kind: "subscription", match: { prefix: "sk-ant-oat" }, env: { CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN }, wire: [{ target: ANTHROPIC, ...BEARER }] },
+  { provider: "anthropic", kind: "API key", match: { prefix: "sk-ant-api" }, env: { ANTHROPIC_API_KEY: PLACEHOLDER_API_KEY }, wire: [{ target: ANTHROPIC, header: "x-api-key", prefix: "" }] },
+];
+
+/**
+ * A sign-in Household holds (`claude-signin:`), connectors and all. A token from the env has no scopes claude can read:
+ * it is told the sign-in's, so it loads the connectors. The connectors' proxy gets the token only for a bot that turned
+ * them on (core/agent.ts placedKeyUse).
+ */
+const SIGNIN_USE: SourceUse = {
+  source: "claude-signin", marker: SIGNIN_MARKER, kind: "sign-in", accountConnectors: true, withoutToken: "empty",
+  env: () => ({ CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN, CLAUDE_CODE_OAUTH_SCOPES: SIGNIN_SCOPES }),
+  wire: [{ target: ANTHROPIC, ...BEARER }], connectorWire: [{ target: MCP_PROXY, ...BEARER }],
+};
+
+/**
+ * Claude's whole-paste transport envelope: a prompt pasted whole may come back as `<pasted_content id="…">…</pasted_content>`,
+ * the id possibly repeated on the closing tag. Only a complete, matching pair is unwrapped; content tags never are.
+ */
+const PASTE_ENVELOPE = /^<pasted_content id=(["'])([^"']+)\1>([\s\S]*)<\/pasted_content(?: id=\1\2\1)?>$/;
+
+/** The limit of its PermissionRequest hook (claude-settings.json's `timeout`, in seconds): how long a dialog may wait. */
+const PERMISSION_HOOK_TIMEOUT_S = 1860;
 
 const PANE = "=main:0.0";
 const CAPTURE = ["tmux", "capture-pane", "-p", "-e", "-t", PANE];
@@ -474,8 +483,15 @@ export const claudeCodeTmux: AgentAdapter = {
   settings: SETTINGS,
   allowance: { target: ANTHROPIC, read: readAnthropicAllowance },
   providers: ["anthropic"],
-  subscription: SIGNIN_MARKER,
-  useKey,
+  keys: KEY_KINDS,
+  accepts: [SIGNIN_USE],
+  keyProblem: "not an Anthropic key: a Household sign-in (`house key claude`), a subscription token (sk-ant-oat01-…, from `claude setup-token`) or an API key (sk-ant-api03-…)",
+  reservedEnv: ["ANTHROPIC_", "CLAUDE_"],
+  // Both as core compares them: the envelope's content is compared the same way (trimmed: the rest is normalized).
+  sameSubmission: (typed, accepted) => { const paste = PASTE_ENVELOPE.exec(accepted); return paste !== null && typed === paste[3]!.trim(); },
+  // claude asks for its account's managed settings on every start, and an account with none gets a 404.
+  expectedMisses: [{ status: 404, method: "GET", host: "api.anthropic.com", path: "/api/claude_code/settings" }],
+  dialogWaitMs: PERMISSION_HOOK_TIMEOUT_S * 1000,
   credentialHeaders: [{ target: ANTHROPIC, headers: ["authorization", "x-api-key"] }, { target: MCP_PROXY, headers: ["authorization", "x-api-key"] }],
   async isReady(exec, mode) {
     const { ok, output } = await exec(CAPTURE);

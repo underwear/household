@@ -135,7 +135,7 @@ export function App() {
         )}
         {route.page === "backup" && <BackupPage notify={notify} />}
         {route.page === "workspace" && house && <WorkspacePage key={house.name} house={house} tab={route.tab} bot={route.bot} known={me} keys={keys} capacity={capacity} refresh={refresh} notify={notify} />}
-        {route.page === "capability" && house && <CapabilityPage key={`${house.name}/${route.capability}`} house={house} name={route.capability} refresh={refresh} notify={notify} />}
+        {route.page === "capability" && house && <CapabilityPage key={`${house.name}/${route.capability}`} house={house} name={route.capability} reservedEnv={me.reservedEnv} refresh={refresh} notify={notify} />}
         {route.page === "scout-draft" && house && <ScoutDraftPage key={`${house.name}/${route.draft}`} house={house} id={route.draft} refresh={refresh} notify={notify} />}
         {route.page === "scout" && house && <ScoutDetailPage key={`${house.name}/${route.scout}`} house={house} name={route.scout} tab={route.tab} agents={me.agents} keys={keys} refresh={refresh} notify={notify} />}
         {route.page === "bot" && house && pet && <BotDetailPage key={`${house.name}/${pet.name}`} house={house} pet={pet} tab={route.tab} agents={me.agents} platforms={me.platforms} kinds={me.channelKinds} keys={keys} capacity={capacity} refresh={refresh} notify={notify} />}

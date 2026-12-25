@@ -3,7 +3,7 @@ import { PetInstructions } from "../infra/pet-instructions";
 import { HouseSkills, houseSkillsRoot } from "../infra/house-skills";
 import { join } from "node:path";
 import { DockerCli } from "../infra/docker-cli";
-import { releasedImageFor } from "./agent-images";
+import { imageSources } from "./agent-images";
 import { MicrosandboxRuntime } from "../infra/microsandbox-runtime";
 import { PetTokenRegistry } from "../infra/pet-token-registry";
 import type { Paths } from "../infra/paths";
@@ -177,7 +177,7 @@ export function microvmRuntime(paths: Paths, pinned?: BorrowedPin, msb: { env?: 
   const guard = new MsbIsolationGuard(paths, () => effectiveMsbFiles({ env, options, snapshot: storage.snapshot(), ...(executable ? { executable } : {}), ...(storage.msbEnv ? { pin: storage.msbEnv.MSB_CONFIG_PATH } : {}) }), pinned?.reach);
   const runtime = new MicrosandboxRuntime({
     msb: executable ?? null, ...(reachable instanceof Error ? { msbRefusal: `${reachable.message}: Household runs no msb command` } : {}),
-    builder: new DockerCli(), released: (tag, contextDir) => releasedImageFor(tag, contextDir),
+    builder: new DockerCli(), images: imageSources(),
     homesDir: homesRoot(paths), proxyPort: ports.proxy, relayPort: ports.relay, storage, isolation: guard,
     ...(freezes ? { freezes } : {}),
   });

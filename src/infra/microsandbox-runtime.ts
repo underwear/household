@@ -15,6 +15,7 @@ import { containedFile, folderSize, freeAt, imageUse, type FolderSize, type MsbD
 import { fileIdentity, MicrosandboxStorageWatch, touchPin, type FolderIdentities, type MicrosandboxSnapshot } from "./microsandbox-paths";
 import type { MsbReach } from "./microsandbox-isolation";
 import { HouseholdError } from "../core/errors";
+import type { ImageSource, PinnedImage } from "../core/image-lock";
 import type { DiskUse, HostFree } from "../core/metrics";
 import { collectCommand } from "./process";
 import type { HomeVolume } from "../core/names";
@@ -36,7 +37,7 @@ const OVER_JOB = ["completed", "failed", "cancelled", "exited", "killed", "timed
  * What Household reads of msb's JSON answers (`--format json`), each field as loose as the code that reads it: what
  * that code checks itself stays `unknown` here. Anything else in an answer is ignored.
  */
-const msbImage = z.object({ config: z.object({ digest: z.string().optional() }).nullish() });
+const msbImage = z.object({ digest: z.string().optional(), config: z.object({ digest: z.string().optional() }).nullish() });
 /**
  * A VM's root filesystem source (`image`, msb 0.7.13's `RootfsSource`, packages/microsandbox-types/rust/lib/domain.rs
  * L72-L171): an OCI image with the backing of its writable upper (`root_disk`: none for msb's managed ext4 upper), a
@@ -139,8 +140,8 @@ export interface MicrosandboxOptions {
   relayPort: number;
   cpus?: number;
   run?: MicrosandboxRun;
-  /** The registry reference of the released image for a build context, or undefined to build it here. */
-  released?: (tag: string, contextDir: string) => Promise<string | undefined>;
+  /** Where an agent image comes from (`app/agent-images.ts`): pinned, built here, or not obtainable. None: built here. */
+  images?: (tag: string, contextDir: string) => Promise<ImageSource>;
   /** The wait before a pull's second try, doubled before its third. */
   pullRetryMs?: number;
   /** Where msb keeps its VMs' folders and its volumes (as resolved at the start, `storage`, unless a test says). */
@@ -160,6 +161,34 @@ export interface MicrosandboxOptions {
 }
 
 const PULL_ATTEMPTS = 3;
+
+/** A pinned image whose bytes are not the ones its release was built with: refused, never booted, never built around. */
+export class ImageMismatch extends HouseholdError {
+  constructor(readonly ref: string) { super(`the image Household downloaded is not the one this release was built with (${ref}): refused`); }
+}
+
+/** A pinned image whose state msb's answer does not tell: refused (never booted), and nothing of it removed. */
+export class ImageUnreadable extends HouseholdError {
+  constructor(readonly ref: string) { super(`microsandbox's description of the image ${ref} was not understood, so it cannot be verified: refused (is microsandbox the pinned version?)`); }
+}
+
+/** What msb holds of a pinned image (`pinState`). */
+export type PinState = "verified" | "absent" | "mismatch" | "unreadable";
+
+/**
+ * A pinned image as `msb image inspect <pin.ref> --format json` answered: `verified` when msb's digest of it (the arch's
+ * manifest) and its config digest are the pin's; `absent` when msb holds none by that reference; `mismatch` when it
+ * names other digests; `unreadable` when the answer says neither (not JSON, or without both digests).
+ */
+export function pinState(inspect: { ok: boolean; stdout: string }, pin: PinnedImage): PinState {
+  if (!inspect.ok) return "absent";
+  let value: unknown;
+  try { value = JSON.parse(inspect.stdout); } catch { return "unreadable"; }
+  const parsed = msbImage.safeParse(value);
+  const manifest = parsed.success ? parsed.data.digest : undefined, config = parsed.success ? parsed.data.config?.digest : undefined;
+  if (manifest === undefined || config === undefined) return "unreadable";
+  return manifest === pin.manifest && config === pin.config ? "verified" : "mismatch";
+}
 /** A host folder mounted in a VM, whether only for reading, and the VM's name (`mountedShares` says it). */
 export interface MountedShare { path: string; readOnly: boolean; vm?: string }
 
@@ -367,40 +396,61 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
   }
 
   /**
-   * The image a VM boots from: the release's, pulled from its registry, when `released` names one, else built here
-   * (also when the pull fails, so a release with no published images still runs where Docker is).
+   * The image a VM boots from (`images` says where it comes from): pinned by digest, pulled by that digest and checked
+   * against it; or built here (a development checkout). A pinned image that cannot be had is refused with words: only
+   * a checkout (`buildable`) builds instead; a compiled Household never builds and never pulls a tag.
    */
   async prepareImage(tag: string, contextDir: string, fetching?: () => void): Promise<{ ref: string; id: string }> {
     await this.ready();
-    const released = await this.options.released?.(tag, contextDir);
+    const source = (await this.options.images?.(tag, contextDir)) ?? { kind: "build" };
     // Built here (a development checkout): mostly cached, so not said to be a download.
-    if (!released) return { ref: tag, id: await this.buildImage(tag, contextDir) };
-    let pullError: string;
-    try { return { ref: released, id: await this.pull(released, fetching) }; }
-    catch (error) { pullError = (error as Error).message; }
+    if (source.kind === "build") return { ref: tag, id: await this.buildImage(tag, contextDir) };
+    if (source.kind === "unavailable") throw new HouseholdError(source.reason);
+    let pullError: Error;
+    try { return { ref: source.pin.ref, id: await this.pullPinned(source.pin, fetching) }; }
+    catch (error) { pullError = error as Error; }
+    if (!source.buildable || pullError instanceof ImageMismatch || pullError instanceof ImageUnreadable) throw pullError;
     try { return { ref: tag, id: await this.buildImage(tag, contextDir) }; }
-    catch (error) { throw new Error(`${pullError}; building it here failed too: ${(error as Error).message}`); }
+    catch (error) { throw new Error(`${pullError.message}; building it here failed too: ${(error as Error).message}`); }
   }
 
-  /** Pulls a registry image unless cached (release tags are not moved), retrying a registry's passing refusals. */
-  private async pull(ref: string, fetching?: () => void): Promise<string> {
-    const digest = async () => {
-      const cached = await this.msb(["image", "inspect", ref, "--format", "json"]);
-      return cached.ok ? this.json(msbImage, cached.stdout).config?.digest : undefined;
+  /**
+   * What msb holds of a pinned image (`pinState`): only `verified` is ever booted.
+   */
+  async checkPinned(pin: PinnedImage): Promise<PinState> {
+    return pinState(await this.msb(["image", "inspect", pin.ref, "--format", "json"]), pin);
+  }
+
+  /**
+   * A pinned image, ready to boot: what msb holds by its digest reference (an offline start needs nothing more), else
+   * pulled by that digest (msb checks every blob against it), retrying a registry's passing refusals; either way checked
+   * against the pin's manifest and config digests before it is used. Resolves to its config digest.
+   */
+  async pullPinned(pin: PinnedImage, fetching?: () => void): Promise<string> {
+    // Another image under the digest reference: refused, and it goes, so the next try can pull the right one.
+    const refuse = async () => {
+      await this.msb(["image", "remove", pin.ref]).catch(() => undefined);
+      return new ImageMismatch(pin.ref);
     };
-    const have = await digest();
-    if (have) return have;
+    const have = await this.checkPinned(pin);
+    if (have === "verified") return pin.config;
+    if (have === "mismatch") throw await refuse();
+    if (have === "unreadable") throw new ImageUnreadable(pin.ref);
     fetching?.();
     let reason = "";
     for (let attempt = 0; attempt < PULL_ATTEMPTS; attempt++) {
       if (attempt) await Bun.sleep((this.options.pullRetryMs ?? 3000) * attempt);
-      const result = await this.msb(["pull", "--quiet", ref], { timeoutMs: 30 * 60_000 });
-      const pulled = result.ok ? await digest() : undefined;
-      if (pulled) return pulled;
+      const result = await this.msb(["pull", "--quiet", pin.ref], { timeoutMs: 30 * 60_000 });
+      if (result.ok) {
+        const got = await this.checkPinned(pin);
+        if (got === "verified") return pin.config;
+        if (got === "mismatch") throw await refuse();
+        if (got === "unreadable") throw new ImageUnreadable(pin.ref);
+      }
       reason = result.stderr.trim().split("\n")[0] ?? "";
       if (this.running.signal.aborted) break;
     }
-    throw new Error(`could not pull ${ref}${reason ? ` (${reason})` : ""}`);
+    throw new HouseholdError(`could not download the image ${pin.ref}${reason ? ` (${reason})` : ""}: bots on it cannot start until it can be downloaded`);
   }
 
   async buildImage(tag: string, contextDir: string): Promise<string> {

@@ -96,7 +96,7 @@ test("offline, the CLI reads an HTTP endpoint as the daemon does: listed, remove
   expect(kept.err).toContain("workspace 'work' has no channel of chat 'homepod'");
   expect(kept.text()).toBe(yaml("plugins:\n  http-channel: {enabled: false}"));
   // Nor by an id another process gave it (the admin's: ids are salted per process): out of date, kept with its owner.
-  const idOf = async (file: string) => { const store = new ConfigStore(file, knownChannelKinds); return store.channelRef(await store.load(), "work", 0); };
+  const idOf = async (file: string) => { const store = new ConfigStore(file, knownChannelKinds, []); return store.channelRef(await store.load(), "work", 0); };
   const byId = await offline(yaml("plugins:\n  http-channel: {enabled: false}"), "channel", "rm", "work", idOf);
   expect(byId.code).toBe(1);
   expect(byId.err).toContain("the page is out of date");

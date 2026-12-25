@@ -1,7 +1,7 @@
 import type { AgentEvent } from "./agent-events";
 import type { Allowance } from "./allowance";
 import type { DialogAnswer, DialogQuestion } from "./dialog";
-import type { AgentKey, Provider } from "./keys";
+import type { Provider } from "./keys";
 import type { Endpoint } from "./network-policy";
 
 /** Runs a command inside the pet's container. A command that hangs counts as failed (`ok: false`). */
@@ -101,7 +101,7 @@ export interface AllowanceReader {
 /**
  * A key value that names an account Household signed in to, instead of holding a credential: `prefix`, then the
  * account. Household keeps that account's tokens itself and gives the gateway the current one; the value never
- * reaches a bot.
+ * reaches a bot. It is its credential source's (`CredentialSource.marker`).
  */
 export interface SubscriptionMarker {
   readonly prefix: string;
@@ -109,18 +109,135 @@ export interface SubscriptionMarker {
   account(value: string): string | undefined;
   /** What people call such a key, in messages. */
   readonly label: string;
+}
+
+/** Where the gateway puts a key's value: on requests to `target`, header `header` becomes `prefix` + the value. */
+export interface Wire { target: Endpoint; header: string; prefix: string }
+
+/**
+ * A literal credential a harness runs on, told by the shape of its value (core matches it: the harness never sees a
+ * value): what people call it, the placeholders its bot holds instead, and where the gateway puts the real value.
+ */
+export interface KeyKindSpec {
+  /** One of the harness's `providers`. */
+  provider: Provider;
+  /** What people call such a key: `subscription`, `API key`. */
+  kind: string;
+  /** A value of this kind starts with `prefix` and is this long (in UTF-16 units), bounds included. */
+  match: { prefix: string; minLength?: number; maxLength?: number };
+  /** The bot's environment for it: placeholders in the shape of such a key, never the value. */
+  env: Readonly<Record<string, string>>;
+  wire: readonly Wire[];
+}
+
+/** How a harness runs on the keys of a credential source (its sign-ins), whose tokens Household keeps. */
+export interface SourceUse {
+  /** The source's id (`CredentialSource.id`). */
+  source: string;
+  /**
+   * Its keys' marker: the source's own (`CredentialSource.marker`), the same object. Temporary: named here while the
+   * sources are built in with their harnesses, and a source is told its use by this identity; P6.2/P6.5a resolve a
+   * marker by the source's id instead, and this field goes.
+   */
+  marker: SubscriptionMarker;
+  /** What people call such a key: `sign-in`, `subscription`. */
+  kind: string;
+  /** The bot's environment for a key of `account` (no secret: an organisation's or account's id): placeholders only. */
+  env(account: string): Readonly<Record<string, string>>;
+  wire: readonly Wire[];
+  /** `KeyUse.connectorWire`. */
+  connectorWire?: readonly Wire[];
+  /** `KeyUse.accountConnectors`. */
+  accountConnectors?: boolean;
   /**
    * A bot on such a key while Household holds no token for it (being renewed, or ended): `empty` places it with an
    * empty credential, which the provider refuses until a token comes; `refuse` leaves it unavailable instead (`needs:
    * key`) until a reload finds a token, while the rest is placed.
    */
-  readonly withoutToken: "empty" | "refuse";
+  withoutToken: "empty" | "refuse";
 }
 
-/** `agent`'s own marker when `value` is one of its markers; undefined for any other value. */
-export function subscriptionMarker(agent: Pick<AgentAdapter, "subscription">, value: string): SubscriptionMarker | undefined {
-  const marker = agent.subscription;
-  return marker && value.startsWith(marker.prefix) ? marker : undefined;
+/**
+ * The source use of `agent` whose marker `value` starts with (its account well-formed or not: a marker is never a
+ * credential); undefined for any other value.
+ */
+export function sourceUseOf(agent: Pick<AgentAdapter, "accepts">, value: string): SourceUse | undefined {
+  return agent.accepts?.find((use) => value.startsWith(use.marker.prefix));
+}
+
+/** A key as a harness's model discovery is told of it: its provider, its kind and its account (a sign-in's), never its value. */
+export interface ModelsKey { provider: Provider; kind: string; account?: string }
+
+/** How `agent` runs on a key, and the account it names when it is one of its sources' sign-ins. */
+export interface KeyMatch { use: KeyUse; account?: string }
+
+const copyWire = (wire: readonly Wire[]) => wire.map(({ target, header, prefix }) => ({ target: { ...target }, header, prefix }));
+const fits = ({ prefix, minLength, maxLength }: KeyKindSpec["match"], value: string) =>
+  value.startsWith(prefix) && (minLength === undefined || value.length >= minLength) && (maxLength === undefined || value.length <= maxLength);
+
+/**
+ * How `agent` runs on a key of `provider` whose value is `value`, from what it declares: a sign-in of one of its
+ * sources (`accepts`: the value starts with the source's marker, its account well-formed), else the first of its key
+ * kinds for that provider whose shape the value has. Otherwise why not, never repeating the value.
+ *
+ * Temporary until P6.2/P6.5a: the markers are the ones the harness's uses carry (`SourceUse.marker`), and a source is
+ * matched to its use by object identity (`knownCredentialSources`); then core resolves a marker by its source's id,
+ * from the installed sources, on or off.
+ */
+export function matchKey(agent: Pick<AgentAdapter, "name" | "providers" | "keys" | "accepts" | "keyProblem">, provider: Provider, value: string): KeyMatch | { problem: string } {
+  if (!agent.providers.includes(provider)) return { problem: `${agent.name} runs on ${agent.providers.join(" or ")} keys, not ${provider}` };
+  for (const use of agent.accepts ?? []) {
+    if (!value.startsWith(use.marker.prefix)) continue;
+    const account = use.marker.account(value);
+    // A marker is never a credential, its account malformed or not: no key kind may take it (`sourceUseOf` agrees).
+    if (account === undefined) return { problem: agent.keyProblem };
+    return {
+      use: { kind: use.kind, ...(use.accountConnectors === undefined ? {} : { accountConnectors: use.accountConnectors }), env: { ...use.env(account) }, wire: copyWire(use.wire), ...(use.connectorWire ? { connectorWire: copyWire(use.connectorWire) } : {}) },
+      account,
+    };
+  }
+  const kind = agent.keys.find((each) => each.provider === provider && fits(each.match, value));
+  if (kind) return { use: { kind: kind.kind, env: { ...kind.env }, wire: copyWire(kind.wire) } };
+  return { problem: agent.keyProblem };
+}
+
+/** `matchKey`'s use alone. */
+export function keyUse(agent: Pick<AgentAdapter, "name" | "providers" | "keys" | "accepts" | "keyProblem">, provider: Provider, value: string): KeyUse | { problem: string } {
+  const found = matchKey(agent, provider, value);
+  return "problem" in found ? found : found.use;
+}
+
+/** A prompt as core compares it: no control characters, every run of whitespace one space, trimmed. */
+const submitted = (text: string) => text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").replace(/\s+/g, " ").trim();
+
+/**
+ * Whether a prompt its agent says it accepted (`accepted`) is the one Household typed (`typed`): the same text, as
+ * core compares them, or the same submission as the harness says (`AgentAdapter.sameSubmission`).
+ */
+export function sameSubmission(agent: Pick<AgentAdapter, "sameSubmission">, typed: string, accepted: string): boolean {
+  const expected = submitted(typed);
+  const actual = submitted(accepted);
+  return expected === actual || agent.sameSubmission?.(expected, actual) === true;
+}
+
+/** An answer a harness gets on every start and takes in its stride: no problem in the log. Exact host and path. */
+export interface ExpectedMiss {
+  status: number;
+  method: string;
+  /** A host, `:port` optional (443 by default), as an allowlist names one. */
+  host: string;
+  /** The path, from its `/`, without a query. */
+  path: string;
+}
+
+/** Whether a logged request (`target`: host, `:port` when not 443, path) is one of `misses`. */
+export function expectedMiss(misses: readonly ExpectedMiss[], request: { status: number; method: string; target: string }): boolean {
+  return misses.some((miss) => {
+    if (miss.status !== request.status || miss.method !== request.method) return false;
+    const [host, port = "443"] = miss.host.split(":");
+    const targets = port === "443" ? [`${host}${miss.path}`, `${host}:443${miss.path}`] : [`${host}:${port}${miss.path}`];
+    return targets.includes(request.target);
+  });
 }
 
 /**
@@ -184,13 +301,13 @@ export interface AgentAdapter {
   readonly instructionOverrides?: readonly string[];
   /** Where earlier Household versions linked the document, relative to the home: links that are retired now. */
   readonly formerInstructionsFiles?: readonly string[];
-  /** Agent-specific environment: CA trust, Household's URLs and instructions, the model (the key's placeholder is `useKey`'s). */
+  /** Agent-specific environment: CA trust, Household's URLs and instructions, the model (the key's placeholders are its kind's). */
   env(context: PetContext): Record<string, string>;
   /** Picker seeds (also the strict allowed ids when acceptsModel is absent), and the default model. */
   readonly models: readonly string[];
   readonly defaultModel: string;
-  /** Optional native picker. The trusted key scopes discovery; its secret must never be sent to the pet. */
-  listModels?(exec: Exec, key: AgentKey): Promise<AgentModel[]>;
+  /** Optional native picker, for a key of this kind and account (never its value): it says whether its VM runs on it. */
+  listModels?(exec: Exec, key: ModelsKey): Promise<AgentModel[]>;
   /** Explicit offline model ids accepted beyond picker seeds; availability is still verified by the agent. */
   acceptsModel?(id: string): boolean;
   /** Static capabilities when native discovery is unavailable. */
@@ -207,19 +324,38 @@ export interface AgentAdapter {
   readonly settings?: readonly AgentSetting[];
   /** How its provider reports a subscription's allowance; absent: it cannot be metered (nothing is refused). */
   readonly allowance?: AllowanceReader;
-  /** The marker of the sign-ins Household holds for its keys; absent: its keys are all credentials. */
-  readonly subscription?: SubscriptionMarker;
   /** The providers whose keys it runs on (a pet of it runs on one key of one of them). */
   readonly providers: readonly Provider[];
+  /** The literal credentials it runs on, tried in this order (`matchKey`). */
+  readonly keys: readonly KeyKindSpec[];
+  /** The credential sources whose sign-ins it runs on; absent: none, its keys are all credentials. */
+  readonly accepts?: readonly SourceUse[];
   /**
-   * How it runs on a key of one of its providers, by the key's value: what kind of key that is, the placeholder
-   * the pet holds instead, and where the gateway puts the real value. A value it cannot tell says why (never
-   * repeating the value).
+   * What a key of one of its providers that is none of its kinds or sign-ins is told: what such a key looks like and
+   * where one comes from. Never a value.
    */
-  useKey(provider: Provider, value: string): KeyUse | { problem: string };
+  readonly keyProblem: string;
   /**
-   * Whether `value` is a placeholder it gives a pet in place of a key that `useKey` itself would not take (one made
-   * per account, say): typed as a key, it is refused. Absent: its placeholders are all values `useKey` takes.
+   * Prefixes of environment variable names it sets or reads itself: no workspace secret may take one (core reserves
+   * its own names beside them).
+   */
+  readonly reservedEnv?: readonly string[];
+  /**
+   * Whether a prompt it says it accepted is the one typed though the texts differ (as core compares them, both
+   * normalized: `sameSubmission`): its own transport envelope around it, say. Absent: only the same text is.
+   */
+  sameSubmission?(typed: string, accepted: string): boolean;
+  /** Answers it gets on every start and takes in its stride: the log shows them as no problem. */
+  readonly expectedMisses?: readonly ExpectedMiss[];
+  /**
+   * The longest its own hook waits for the answer to a dialog Household puts to its person: Household's wait ends
+   * `DIALOG_MARGIN_MS` before it, so its answer comes first (never sooner than `DIALOG_MIN_WAIT_MS`: `dialogLimit`).
+   * Absent: it sets no limit of its own.
+   */
+  readonly dialogWaitMs?: number;
+  /**
+   * Whether `value` is a placeholder it gives a pet in place of a key that none of its kinds matches (one made per
+   * account, say): typed as a key, it is refused. Absent: its placeholders are all values its kinds match.
    */
   isPlaceholder?(value: string): boolean;
   /**
@@ -337,6 +473,22 @@ export interface PetContext {
   /** The agent's own settings the config sets (each one of its `settings`, a valid option); absent when none. */
   settings?: Readonly<Record<string, string>>;
 }
+
+/** How long before a harness's own dialog limit (`AgentAdapter.dialogWaitMs`) Household's wait for its person ends. */
+export const DIALOG_MARGIN_MS = 30_000;
+
+/**
+ * The least a dialog is put to its person for, whatever its harness declares: a harness whose own limit leaves less
+ * than this after the margin still gets it (a card with no time to answer would only be refused at once).
+ */
+export const DIALOG_MIN_WAIT_MS = 5_000;
+
+/**
+ * The longest Household may wait for a person's answer to a dialog of `agent`: its harness's own limit less the margin,
+ * at least `DIALOG_MIN_WAIT_MS`; undefined, as long as it likes, when the harness declares no finite limit.
+ */
+export const dialogLimit = (agent: Pick<AgentAdapter, "dialogWaitMs">): number | undefined =>
+  agent.dialogWaitMs === undefined || !Number.isFinite(agent.dialogWaitMs) ? undefined : Math.max(DIALOG_MIN_WAIT_MS, agent.dialogWaitMs - DIALOG_MARGIN_MS);
 
 /** The harness of a bot whose config names none (the claude-code-tmux adapter's name). */
 export const DEFAULT_HARNESS = "claude-code-tmux";

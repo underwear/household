@@ -256,7 +256,7 @@ describe("describe (§3.2 step 8, describe callbacks)", () => {
     ["its kind is built in", { describe: (lib: PluginLib) => { const d = kind(lib); (d.messenger!.kinds[0]!.spec as { builtin?: true }).builtin = true; return d; } }, messenger, "its kind chat-room may not be built in"],
     ["its platform has an implicit owner", { describe: (lib: PluginLib) => { const d = kind(lib); d.messenger!.platforms[0]!.implicitOwner = "admin"; return d; } }, messenger, "its platform chat may not have an implicit owner"],
     ["its kind is on a platform it does not provide", { describe: (lib: PluginLib) => { const d = kind(lib); (d.messenger!.kinds[0]!.spec as { platform: string }).platform = "telegram"; return d; } }, messenger, "its kind chat-room is on the platform telegram, which it does not provide"],
-    ["it provides kinds but exports no describe", { activate: () => undefined }, messenger, "it provides kinds, platforms or features but exports no describe"],
+    ["it provides kinds but exports no describe", { activate: () => undefined }, messenger, "it provides kinds, platforms, features or connectors but exports no describe"],
     ["it exports nothing", {}, {}, "its daemon entry exports neither describe nor activate"],
   ])("failed when %s", async (_what, module, household, reason) => {
     const { host, lines } = setup({ bundled: [bundled("chatty", module, household)] });

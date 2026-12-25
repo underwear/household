@@ -11,7 +11,7 @@ import { tempDir } from "../helpers";
 function fixture() {
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, "keys:\n  secret: {provider: anthropic, value: private-secret}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: secret}\n      other: {key: secret, environment: {setup: other-script}}\n");
-  const config = new ConfigStore(path, knownChannelKinds);
+  const config = new ConfigStore(path, knownChannelKinds, []);
   const calls: unknown[][] = [];
   const result = { status: "complete" as const, logPath: "/home/pet/environment/setup.log", statusPath: "/home/pet/environment/setup.status" };
   const environment = petEnvironment(config, {
@@ -33,7 +33,7 @@ test("saved environment tools persist only the authenticated pet and run latest 
   expect(before).toEqual({ setup: null, onStart: null, lastRun: result, onStartLastRun: null });
   expect(JSON.stringify(before)).not.toContain("private-secret");
   expect((await call("environment_update", { setup: script })).isError).toBeUndefined();
-  expect((await new ConfigStore(path, knownChannelKinds).load()).houses[0]!.pets[0]!.environment?.setup).toBe(script);
+  expect((await new ConfigStore(path, knownChannelKinds, []).load()).houses[0]!.pets[0]!.environment?.setup).toBe(script);
   await call("environment_setup");
   expect(calls).toEqual([["work", "sibling", script, "setup"]]);
   expect((await config.load()).houses[0]!.pets[1]!.environment?.setup).toBe("other-script");

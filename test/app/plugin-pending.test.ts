@@ -200,7 +200,7 @@ describe("the owner's way out: finishing without the archive (API and CLI)", () 
     records.addPending({ plugin: "notes", house: "work", pet: "old", incarnation: "i1", archive: "work/old-20261201T000000Z" }, Date.UTC(2026, 11, 1));
     const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
     writeFileSync(paths.configFile, "plugins:\n  notes:\n    enabled: true\n");
-    const config = new ConfigStore(paths.configFile, knownChannelKinds);
+    const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
     await start(host, (await config.load()).plugins ?? {});
     expect(view(host, "notes").state).toBe("failed");
     const log: string[] = [];
@@ -457,7 +457,7 @@ describe("a plugin that no longer clears bots' data, with rows waiting (review M
   test("CLI: the prompt says the deletions are forgotten and the data stays, where a new bot of the name may see it", async () => {
     const { records, finish } = await noHook();
     const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
-    const config = new ConfigStore(paths.configFile, knownChannelKinds);
+    const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
     const asked: string[] = [];
     const said: string[] = [];
     const request = async <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<T> => {

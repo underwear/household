@@ -261,7 +261,7 @@ async function writtenSetup() {
   writeFileSync(file, `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "777:${"D".repeat(35)}", chat: "1", pets: []}\n`);
   // Telegram's kinds are its plugin's: the written config's bots told apart by the live registry, with it on.
   const registry = bundledRegistry();
-  const store = new ConfigStore(file, registry.kinds);
+  const store = new ConfigStore(file, registry.kinds, []);
   const written = new WrittenBots(registry);
   const reservations = new BotReservations(1_000, (bot) => written.usedBy(bot));
   await followWrittenConfig(store, written, reservations);

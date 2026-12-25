@@ -8,7 +8,7 @@ import type { KeyView, SecretView, SigninView } from "./web-views";
 import { formatHosts, secretPlaceholder } from "../core/secrets";
 import { shownName } from "../core/names";
 import { keyKind, subscriptionOf, type Agents, type PlacedPet } from "./agents";
-import { subscriptionMarker } from "../core/agent";
+import { keyUse, sourceUseOf } from "../core/agent";
 import { keySecret, ownSecret } from "./gateway";
 import type { CredentialRule } from "../core/egress";
 import { describeCredential, keyCredentialKind, keyScope, secretScope, type CredentialTimesView } from "./credentials";
@@ -29,8 +29,8 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
   const secrets: Record<string, string> = {};
   const pets = placed.map(({ house, pet, agent, key, keyUse, secrets: placedSecrets = [] }) => {
     let value = keys.find((each) => each.name === key)?.value;
-    // A marker of the bot's harness is never a credential: its account's current token, which Household keeps, goes in its place.
-    const marker = value === undefined ? undefined : subscriptionMarker(agent, value);
+    // A marker of a source the bot's harness accepts is never a credential: its account's current token, which Household keeps, goes in its place.
+    const marker = value === undefined ? undefined : sourceUseOf(agent, value);
     if (marker?.withoutToken === "empty") {
       // A sign-in between tokens (renewing, or ended) still places its bots: the gateway answers them 503 until it has one.
       value = resolved.get(key) ?? "";
@@ -91,7 +91,7 @@ function signinView(info: KeySignin | undefined): SigninView | null {
 function keyUseOf(agents: Agents, key: AgentKey) {
   for (const agent of agents.values()) {
     if (!agent.providers.includes(key.provider)) continue;
-    const use = agent.useKey(key.provider, key.value);
+    const use = keyUse(agent, key.provider, key.value);
     if (!("problem" in use)) return use;
   }
   return undefined;
