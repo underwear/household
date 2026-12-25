@@ -1647,9 +1647,10 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     }
     // A reaction is where the message it is on was, and for whom (the channel may not know); an edit is for whom the message it changes was.
     const on = message.kind === "reaction" ? routable(this.records.recordByRef(house, message.on, id)) : undefined;
-    // A reaction on a post or message only another channel made (D11, p4-design.md §4.3) has nothing left to say: dropped,
-    // the log saying so once, naming neither the ref nor the other channel.
-    if (message.kind === "reaction" && !on && this.madeElsewhere(house, key, id, message.on as PostRef)) return this.strayReaction(house, key, config, message.on);
+    // A reaction on a post or message only another channel made (D11, p4-design.md §4.3; this channel keeps no record of
+    // it, routable or not, as for a press) has nothing left to say: dropped, the log saying so once, naming neither the ref
+    // nor the other channel.
+    if (message.kind === "reaction" && !this.records.recordByRef(house, message.on, id) && this.madeElsewhere(house, key, id, message.on as PostRef)) return this.strayReaction(house, key, config, message.on);
     const original = message.kind === "text" && message.edits !== undefined ? routable(this.records.recordByRef(house, message.edits, id)) : undefined;
     const quoted = message.kind === "text" && message.replyTo !== undefined ? routable(this.records.recordByRef(house, message.replyTo, id)) : undefined;
     const placeId = message.kind === "reaction" ? on?.place : message.place;
