@@ -611,20 +611,27 @@ test("a provider's feature is one of Household's own or a plugin's switch: a typ
   expect([own.feature, plugin.feature, typo.feature] as unknown[]).toEqual(["scouts", "notes", "scoutz"]);
 });
 
-test("the daemon's own config store and a bot's secret_request refuse a variable a harness keeps, before any owner card", async () => {
+test("the daemon's own config store and a bot's secret_request, new or update, refuse a variable a harness keeps, before any owner card", async () => {
   const f = await householdFixture();
   // The fixture's store is the daemon's (`daemonConfig`, through `householdConfig`): it carries the harnesses' names.
   expect(f.config.reservedEnv).toEqual(expect.arrayContaining(["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_"]));
   await expect(f.config.addSecret(FIXTURE.house, "base", { value: "x", hosts: ["api.example.com"], env: "ANTHROPIC_BASE_URL" })).rejects.toThrow("ANTHROPIC_BASE_URL is set by Household or the agent itself");
+  // A secret the bots share, for an update to ask to move to such a variable (once a first start migrated the config).
+  await (await f.start()).stop();
+  await f.config.addSecret(FIXTURE.house, "weather", { value: "x", hosts: ["api.example.com"], env: "WEATHER_TOKEN" });
   const daemon = await f.start();
   try {
     const before = f.channel?.calls.length ?? 0;
     const asked = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "secret_request", arguments: { name: "base", env: "ANTHROPIC_BASE_URL", domains: ["api.example.com"], reason: "to call the API" } } });
     expect(JSON.stringify(asked)).toContain("env must be a non-reserved uppercase environment variable name");
     await Bun.sleep(50);
-    // Refused as it was asked: no card went to the owner, nothing was saved.
+    // An update that moves an existing secret to such a variable, likewise.
+    const moved = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "secret_request", arguments: { action: "update", name: "weather", env: "ANTHROPIC_BASE_URL", reason: "to call the API" } } });
+    expect(JSON.stringify(moved)).toContain("env must be a non-reserved uppercase environment variable name");
+    await Bun.sleep(50);
+    // Refused as they were asked: no card went to the owner, nothing was saved or changed.
     expect((f.channel?.calls ?? []).slice(before).filter((call) => call.includes("secret"))).toEqual([]);
-    expect((await f.config.load()).houses.find((house) => house.name === FIXTURE.house)!.secrets ?? []).toEqual([]);
+    expect(((await f.config.load()).houses.find((house) => house.name === FIXTURE.house)!.secrets ?? []).map(({ name, env }) => [name, env])).toEqual([["weather", "WEATHER_TOKEN"]]);
   } finally {
     await daemon.stop();
   }
