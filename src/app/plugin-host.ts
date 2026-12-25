@@ -1638,7 +1638,9 @@ export class PluginHost {
   // `holdBot` takes only a bot one of the channels its messenger was asked to open runs on (`toldBots`).
   private messengerLocks(entry: Entry, gen: Generation, strict: () => void): PluginMessenger {
     const held = new Set<() => void>();
-    gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); });
+    // At the drain's end: every lock it holds let go, and the bots its channels were told of forgotten (a next activation
+    // holds only those its own reconcile is told of).
+    gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); entry.toldBots = undefined; });
     const keyOf = (bot: PluginBot): string => {
       const platforms = entry.manifest?.provides.platforms ?? [];
       const id = typeof bot === "string" ? bot : bot && typeof bot === "object" ? (bot as { id?: unknown }).id : undefined;

@@ -42,7 +42,7 @@ interface Setup {
   bundled?: BundledPlugin[];
   houses?: House[];
   loader?: (load: LocalLoad) => Promise<unknown>;
-  timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number };
+  timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number };
   stateDir?: string;
   records?: MemoryRecords;
   pid?: number;
@@ -1279,6 +1279,23 @@ describe("ctx.messenger: the bot lock with the plugin's registered platform (p4-
     tell(["43"]);
     await expect(ctx.messenger!.holdBot("42", { words: () => "x" }, forever)).rejects.toThrow("only for a channel the plugin was asked to open");
     (await ctx.messenger!.holdBot("43", { words: () => "poller" }, forever))!();
+  });
+
+  test("the bots it was told of are forgotten when its activation ends: on again, it holds only those its new reconcile names", async () => {
+    let ctx: PluginContext | undefined;
+    const env = setup({ reservations: new BotReservations(50), bundled: [bundled("rooms", {
+      describe: (lib: PluginLib) => ({ messenger: { platforms: [platform("room")], kinds: [kind(lib, "room-chat", "room")] } }),
+      activate: (given: PluginContext) => { ctx = given; return { messenger: { reconcile: () => new Map() } }; },
+    }, { grants: ["messenger"], provides: { platforms: ["room"], channelKinds: ["room-chat"] } })], timeouts: { refreshWindow: 0 } });
+    await start(env.host, on("rooms"));
+    env.host.messengers()[0]!.reconcile(channelsOn("room-chat", ["42"]), new Set());
+    (await ctx!.messenger!.holdBot("42", { words: () => "poller" }, forever))!();
+    await env.host.disable("rooms");
+    await env.host.reconcile({ rooms: { enabled: true } });
+    // The new activation, before any reconcile of its own: bot 42 is none of its channels'.
+    await expect(ctx!.messenger!.holdBot("42", { words: () => "poller" }, forever)).rejects.toThrow("only for a channel the plugin was asked to open");
+    env.host.messengers()[0]!.reconcile(channelsOn("room-chat", ["42"]), new Set());
+    (await ctx!.messenger!.holdBot("42", { words: () => "poller" }, forever))!();
   });
 
   test("the reload window: while it is asked again, a channel of the call before or of this one still gets its bot", async () => {
