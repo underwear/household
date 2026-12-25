@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync, statSync, utimesSync, writeFileS
 import { join } from "node:path";
 import { holdInstanceLock, instanceLockFile, SAME_BOOT_MS, type PidState } from "../../src/infra/instance-lock";
 import { tempDir } from "../helpers";
+import { raceTakers } from "./lock-race";
 
 const BOOT = Date.parse("2026-12-23T07:00:00Z");
 const as = (pid: number, states: Record<number, PidState> = {}, boot = BOOT) => ({ pid, boot: () => boot, pidState: (other: number) => states[other] ?? "dead" });
@@ -91,9 +92,7 @@ test("a stale lock taken over by many at once: exactly one wins, the others are 
   const dir = tempDir();
   // A holder of the boot before (a power cut): stale for every taker.
   writeFileSync(instanceLockFile(dir), JSON.stringify({ pid: 1, boot: 0, nonce: "0".repeat(32), holder: "daemon", started: "2026-01-01T00:00:00.000Z" }));
-  const taker = join(import.meta.dir, "instance-lock-taker.ts");
-  const runs = Array.from({ length: 8 }, () => Bun.spawn(["bun", taker, dir], { stdout: "pipe", stderr: "pipe" }));
-  const outputs = await Promise.all(runs.map(async (run) => { await run.exited; return (await new Response(run.stdout).text()).trim(); }));
+  const outputs = await raceTakers("daemon", dir);
   expect(outputs.filter((output) => output === "won")).toHaveLength(1);
   expect(outputs.filter((output) => output.startsWith("refused: a daemon is already running"))).toHaveLength(7);
   expect(readdirSync(dir).filter((name) => name.includes(".stale-"))).toEqual([]);

@@ -6,8 +6,7 @@ import { join } from "node:path";
 import { CLOCK_LEEWAY_MS, elapsedSince, sweepTemporaries } from "../../src/infra/file-lock";
 import { ageOf, tryMutex } from "../../src/infra/takeover-lock";
 import { tempDir } from "../helpers";
-
-const taker = join(import.meta.dir, "lock-taker.ts");
+import { raceTakers } from "./lock-race";
 
 /** Each lock, with a lock in its file that every taker judges stale, and what its refusal starts with. */
 const locks = {
@@ -17,12 +16,6 @@ const locks = {
   backup: { file: "backup.lock", stale: { pid: process.pid, nonce: "0".repeat(32), kind: "export", mode: "standalone", started: "2026-11-03T21:15:07.000Z", heartbeat: Date.now(), failed: true }, refused: "refused: a backup is running" },
 };
 
-/** Eight takers of `kind`'s lock in `dir` at once: what each printed. */
-async function race(kind: keyof typeof locks, dir: string): Promise<string[]> {
-  const runs = Array.from({ length: 8 }, () => Bun.spawn(["bun", taker, kind, dir], { stdout: "pipe", stderr: "pipe" }));
-  return Promise.all(runs.map(async (run) => { await run.exited; return (await new Response(run.stdout).text()).trim(); }));
-}
-
 for (const kind of ["daemon", "backup"] as const) {
   const { file, stale, refused } = locks[kind];
 
@@ -30,7 +23,7 @@ for (const kind of ["daemon", "backup"] as const) {
     for (let round = 0; round < 8; round++) {
       const dir = tempDir();
       writeFileSync(join(dir, file), JSON.stringify(stale));
-      const outputs = await race(kind, dir);
+      const outputs = await raceTakers(kind, dir);
       expect(outputs.filter((output) => output === "won")).toHaveLength(1);
       expect(outputs.filter((output) => output !== "won").every((output) => output.startsWith(refused))).toBe(true);
       // Released by its winner: nothing left, no mutex, no temporary file.
@@ -46,7 +39,7 @@ for (const kind of ["daemon", "backup"] as const) {
       writeFileSync(mutex, "f".repeat(32));
       const old = new Date(Date.now() - 60_000);
       utimesSync(mutex, old, old);
-      const outputs = await race(kind, dir);
+      const outputs = await raceTakers(kind, dir);
       expect(outputs.filter((output) => output === "won")).toHaveLength(1);
       expect(outputs.filter((output) => output !== "won").every((output) => output.startsWith(refused))).toBe(true);
       expect(readdirSync(dir)).toEqual([]);
