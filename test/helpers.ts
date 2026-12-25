@@ -1,5 +1,6 @@
-import { afterAll } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { afterAll, mock } from "bun:test";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
+import osDefault, * as osModule from "node:os";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { channelKey, inboxKey, parsePlaceKey, petPlaceKey } from "../src/core/channels";
@@ -25,11 +26,11 @@ for (const name of Object.keys(process.env)) {
 const root = mkdtempSync(join(tmpdir(), "household-test-"));
 
 // Tests must not write into the home folder of whoever runs them either: its ~/.codex or ~/.claude holds a real
-// sign-in. What the tests start with this environment (node:child_process, or Bun.spawn given `{ ...process.env }`)
-// gets a home of the run's own instead, and no Codex, Claude or XDG folder of the machine's. Bun's os.homedir() and a
-// Bun.spawn without `env` keep the home the run started with, so the guard below fails the run when anything appeared
-// in that real home. The opt-in end-to-end tests drive the machine's own Docker, microsandbox and Claude, which need
-// its home: those runs keep it, unguarded.
+// sign-in. The run gets a home of its own in its temp tree, with no Codex, Claude or XDG folder of the machine's: in
+// HOME, for what the tests start; in os.homedir() (`node:os` and `os`, mocked: Bun's own keeps the home the process
+// started with); and for a Bun.spawn or Bun.spawnSync without `env`, which would get the environment the process
+// started with, not process.env. The guard in afterAll is the backstop. The opt-in end-to-end tests drive the
+// machine's own Docker, microsandbox and Claude, which need its home: those runs keep it, unguarded.
 const testHome = join(root, "home");
 const realHome = homedir();
 const keepsRealHome = ["E2E_MICROVM", "E2E_CLAUDE_TMUX", "HOUSEHOLD_NATIVE_ADAPTER_SMOKE"].some(name => process.env[name]);
@@ -38,17 +39,45 @@ if (!keepsRealHome) {
   mkdirSync(testHome, { recursive: true });
   process.env.HOME = testHome;
   for (const name of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) delete process.env[name];
+  const home = () => process.env.HOME ?? testHome;
+  osDefault.homedir = home; // require("os"), for what is not ESM
+  const os = () => ({ ...osModule, default: { ...osDefault, homedir: home }, homedir: home });
+  mock.module("node:os", os);
+  mock.module("os", os);
+  const { spawn, spawnSync } = Bun;
+  Object.assign(Bun, {
+    spawn: (...args: unknown[]) => Reflect.apply(spawn, Bun, withEnv(args)),
+    spawnSync: (...args: unknown[]) => Reflect.apply(spawnSync, Bun, withEnv(args)),
+  });
 }
+
+/** Bun.spawn's arguments (`(cmd, options?)` or `({ cmd, ... })`) with `env` process.env where they give none. */
+function withEnv([first, second, ...rest]: unknown[]): unknown[] {
+  const env = (options: unknown) => ({ ...(options as object | undefined), env: (options as { env?: unknown } | undefined)?.env ?? process.env });
+  return first !== null && typeof first === "object" && !Array.isArray(first) ? [env(first), second, ...rest] : [first, env(second), ...rest];
+}
+
+/** What may not appear in the real home: where Codex, Claude, Household, microsandbox and XDG tools keep their state. */
+const GUARDED = new Set([".codex", ".claude", ".config", ".local", ".household", ".microsandbox", ".cache"]);
+/** What other programs on a busy machine make there meanwhile: temp files, backups, histories, locks. */
+const TRANSIENT = /\.tmp\b|\.tmp$|^\.#|~$|\.(bak|swp|swo|lock|old)$|_history$|\.sw[a-z]$/;
 
 afterAll(() => {
   removeAside(root);
   if (!realHomeBefore) return;
-  const added = [...homeEntries(realHome)].filter(name => !realHomeBefore.has(name));
-  if (added.length > 0) throw new Error(`The tests created ${added.map(name => join(realHome, name)).join(", ")} in the real home folder: give the code under test a tempDir() (or a home from tempDir()) instead`);
+  const added = [...homeEntries(realHome)].filter(name => !realHomeBefore.has(name) && !TRANSIENT.test(name));
+  const guarded = added.filter(name => GUARDED.has(name) || (name.startsWith(".claude") && isDirectory(join(realHome, name))));
+  const others = added.filter(name => !guarded.includes(name));
+  if (others.length > 0) process.stderr.write(`warning: ${others.map(name => join(realHome, name)).join(", ")} appeared in the real home folder during the run (a test, or another program?)\n`);
+  if (guarded.length > 0) throw new Error(`${guarded.map(name => join(realHome, name)).join(", ")} appeared in the real home folder during the run: give the code under test a tempDir() (or a home from tempDir()) instead`);
 });
 
 function homeEntries(home: string): Set<string> {
   try { return new Set(readdirSync(home)); } catch { return new Set(); }
+}
+
+function isDirectory(path: string): boolean {
+  try { return lstatSync(path).isDirectory(); } catch { return false; }
 }
 
 /** `dir` gone from where it was at once (renamed aside), and removed by an `rm -rf` this process does not wait for. */
