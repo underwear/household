@@ -1344,7 +1344,7 @@ test("a Slack DM channel is saved to the DM Slack gives when it is saved: one th
   slack.dms.set("U123", "DONE");
   expect((await call("POST", "/api/houses/work/channels", channel)).status).toBe(201);
   const work = (await store.load()).houses[0]!;
-  expect(work.channels.find((each) => each.kind === "slack-private")).toMatchObject({ chat: "TTEST:DONE", token: SLACK_BOT, appToken: SLACK_APP });
+  expect(work.channels.find((each) => each.kind === "slack-private")).toMatchObject({ chat: "TTEST:DONE", token: SLACK_BOT, fields: { appToken: SLACK_APP } });
   expect(work.people.owners).toContainEqual({ platform: "slack", id: "TTEST:U123" });
   expect(slack.calls.filter((method) => method === "conversations.open")).toHaveLength(3); // found once, then again at each save
 });
@@ -1755,7 +1755,7 @@ test("a channel whose settings its kind refuses (B11's fixtures) shows what is w
   // Slack's refused app token: given again, by its id as read now.
   expect(await patch((await view())[3]!.id, { token: "", appToken: "xapp-short" })).toEqual([400, "Expected a Slack app-level token (xapp-…) with connections:write."]);
   expect(await patch((await view())[3]!.id, { token: "", appToken: SLACK_APP })).toEqual([200, null]);
-  expect((await store.load()).houses[0]!.channels[3]).toMatchObject({ kind: "slack-private", token: SLACK_BOT, appToken: SLACK_APP });
+  expect((await store.load()).houses[0]!.channels[3]).toMatchObject({ kind: "slack-private", token: SLACK_BOT, fields: { appToken: SLACK_APP } });
   // Telegram's refused token, likewise; its chat (refused in the DM) names the channel and is never changed by an edit.
   expect(await patch((await view())[4]!.id, { token: OTHER_BOT })).toEqual([200, null]);
   expect((await store.load()).houses[0]!.channels[4]).toMatchObject({ kind: "telegram-group", token: OTHER_BOT, chat: "-1001234567890" });

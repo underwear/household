@@ -427,7 +427,7 @@ test("trust comes from the channel's ref of the sender and the house's owners, n
 test("a messenger that takes everyone for anyone makes no owner of another platform's sender: only channels on the platform of the one a message came through are asked", async () => {
   const { chat, calls, opened } = setup();
   // A DM (Telegram's) and a channel of another messenger whose `isSender` says yes to everything; an owner on each.
-  const SLOPPY: ChannelConfig = { kind: "slack-private", token: "xoxb-sloppy", appToken: "xapp-sloppy", chat: "T1:D1", pets: ["sibling"] };
+  const SLOPPY: ChannelConfig = { kind: "slack-private", token: "xoxb-sloppy", fields: { appToken: "xapp-sloppy" }, chat: "T1:D1", pets: ["sibling"] };
   const house = { ...work([DM, SLOPPY]), people: { owners: [{ platform: "telegram", id: "1" }, { platform: "slack", id: "U1" }] } };
   await chat.setHouses([house]);
   const [dm, sloppy] = [opened[0]!, opened[1]!];
@@ -459,7 +459,7 @@ test("a messenger that takes everyone for anyone makes no owner of another platf
  * both fakes mint `post-<n>` and `status-<n>`. Every sender of the other one is its platform's owner (`isSender` says
  * yes to all): its owner presses, so only the channel, never trust, keeps the DM's posts from it.
  */
-const OTHER: ChannelConfig = { kind: "slack-private", token: "xoxb-other", appToken: "xapp-other", chat: "T1:D1", pets: ["sibling"] };
+const OTHER: ChannelConfig = { kind: "slack-private", token: "xoxb-other", fields: { appToken: "xapp-other" }, chat: "T1:D1", pets: ["sibling"] };
 const OTHER_SIBLING = petPlaceKey("sibling", channelKey(OTHER));
 const twoMessengers = (): House => ({ ...work([DM, OTHER]), people: { owners: [{ platform: "telegram", id: "1" }, { platform: "slack", id: "U1" }] } });
 /** The log lines of presses through a channel on a post it did not make. */
