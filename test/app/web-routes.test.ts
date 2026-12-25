@@ -25,7 +25,8 @@ import { ConfigInvalid } from "../../src/infra/config-schema";
 import { configCheck } from "../../src/app/kinds";
 import { http, httpEndpoint, httpFeatures, withHttpChecks, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
 import { slack, slackPrivate } from "../../src/channel-adapters/slack";
-import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../../src/channel-adapters/telegram";
+import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup, telegramSetupDeps } from "../plugins/telegram-kit";
+import { bundledRegistry } from "../plugins/http-channel-kit";
 import { web, webChat } from "../../src/channel-adapters/web";
 import { WebAuth } from "../../src/app/web-auth";
 import { fieldErrors, webRoutes, withoutPaths, type WebRoutesDeps } from "../../src/app/web-routes";
@@ -118,6 +119,9 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   const deletions = new Deletions(new SqliteStore(":memory:"));
   /** The reload queue as removals see it: whether a job runs, and what they wait for. */
   const removalQueue = { busy: false, hold: Promise.resolve() as Promise<unknown> };
+  // Telegram's token checks as its activation gives them (asking the fake Bot API), and its setup's wait when given.
+  const checks = withHttpChecks(channelChecks(slack.url), telegram.url);
+  const made = onboarding?.(store, telegram.url);
   const server = serveWeb({
     port: 0,
     assets: ASSETS,
@@ -142,9 +146,9 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       agents: knownAgents(),
       channelKinds: withHttpKinds(),
       platforms: withHttpPlatforms(),
-      checks: withHttpChecks(channelChecks(telegram.url, slack.url)),
+      checks,
       features: httpFeatures(),
-      messengers: messengerSetup(telegram.url, slack.url),
+      messengers: messengerSetup(slack.url),
       apply: async () => {
         applied.push("reload");
         await applyHold;
@@ -164,7 +168,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       events: new EventLog(join(dir, "events.jsonl"), (line) => logged.push(line)),
       host: HOST,
       applyWaitMs: 200,
-      onboarding: onboarding?.(store, telegram.url),
+      ...(made ? { onboarding: made, setupRoutes: telegramSetupDeps(telegram.url).routes(store, () => made, { kinds: withHttpKinds(), platforms: withHttpPlatforms(), checks }) } : {}),
       ...more?.(telegram.url, store),
     }),
   });
@@ -288,8 +292,9 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
     agents: expect.arrayContaining([{ name: "claude-code-tmux", terminal: true, dynamicModels: false, modelOptions: expect.any(Array), models: ["opus", "sonnet", "haiku", "fable"], defaultModel: "opus", modes: [{ id: "auto", label: "Auto" }, { id: "manual", label: "Manual" }, { id: "acceptEdits", label: "Accept edits" }, { id: "plan", label: "Plan" }, { id: "bypassPermissions", label: "Bypass permissions" }, { id: "dontAsk", label: "Don't ask" }], defaultMode: "bypassPermissions", settings: [expect.objectContaining({ key: "claudeAiConnectors", checkbox: true, petOnly: true, defaultLabel: "disabled" }), { key: "subagentModel", label: "Subagent model", description: expect.any(String), options: [{ id: "opus", label: "opus" }, { id: "sonnet", label: "sonnet" }, { id: "haiku", label: "haiku" }, { id: "fable", label: "fable" }], defaultLabel: "the bot's own model" }], providers: ["anthropic"] }]),
     // The kinds, with their own fields, as their adapters describe them; the web chat's is built in (no form offers it).
     // Their own fields' schemas stay on the server: a form renders the fields as they are.
-    channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, webChat, httpEndpoint].map(({ schema: _schema, ...spec }) => spec),
-    platforms: [telegram, slack, web, http].map(({ valid: _valid, botOf: _bot, ...spec }) => spec), // its checks stay on the server
+    // The bundled messengers' first (Telegram's, then the HTTP channel's), then core's.
+    channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, telegramPrivate, httpEndpoint, slackPrivate, webChat].map(({ schema: _schema, ...spec }) => spec),
+    platforms: [telegram, http, slack, web].map(({ valid: _valid, botOf: _bot, ...spec }) => spec), // its checks stay on the server
     providers: ["anthropic", "openai"],
     noteMax: 200,
     host: HOST, // the most one pet may be given
@@ -390,14 +395,14 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     ["POST", "/api/houses/work/pets", { name: "chair" }, 400, "bot work/chair: no key: name the key it runs on (key:; one of: claude)"], // always named
     ["POST", "/api/houses/work/channels", { kind: "telegram-private", token: BOT, chat: "abc" }, 400, "must be a Telegram chat id"],
     ["POST", "/api/houses/work/channels", { kind: "web", chat: "admin" }, 400, "Web chat is built in: every workspace has it, and it is not added or changed as a channel"],
-    ["POST", "/api/houses/work/channels", { kind: "whatsapp", chat: "1" }, 400, "unknown channel kind 'whatsapp' (known: telegram-dm, telegram-group, telegram-plain-group, slack-private, telegram-private, http-endpoint)"],
+    ["POST", "/api/houses/work/channels", { kind: "whatsapp", chat: "1" }, 400, "unknown channel kind 'whatsapp' (known: telegram-dm, telegram-group, telegram-plain-group, telegram-private, http-endpoint, slack-private)"],
     ["POST", "/api/houses/work/owners", { platform: "web", id: "admin" }, 400, "Web chat's owner is built in"],
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: " " }, 400, "is not a person's id"],
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: "@oleg" }, 400, "'@oleg' is not a Telegram user id (A number; @userinfobot tells yours)"], // the platform's check
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: "9007199254740992" }, 400, "is not a Telegram user id"], // past 2^53 - 1
-    ["POST", "/api/houses/work/owners", { platform: "Telegram", id: "1" }, 400, "unknown platform 'Telegram' (known: telegram, slack, http)"],
+    ["POST", "/api/houses/work/owners", { platform: "Telegram", id: "1" }, 400, "unknown platform 'Telegram' (known: telegram, http, slack)"],
     // What this build doesn't have is refused when saved, in the words it always had (a config may hold it: B12).
-    ["PATCH", "/api/houses/work/owners/whatsapp/1", { note: "Vera" }, 400, "unknown platform 'whatsapp' (known: telegram, slack, http)"],
+    ["PATCH", "/api/houses/work/owners/whatsapp/1", { note: "Vera" }, 400, "unknown platform 'whatsapp' (known: telegram, http, slack)"],
     ["PATCH", "/api/keys/claude", { provider: "mistral", value: "x" }, 400, "unknown provider 'mistral' (known: anthropic, openai)"],
     ["PUT", "/api/houses/work/features", { features: { teleport: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }, 400, '✖ Unrecognized key: "teleport"\n  → at features'],
     ["POST", "/api/houses/work/owners", { id: "7" }, 400, "platform"],
@@ -1424,8 +1429,7 @@ test("workspace resources API reports reservations and validates edits against p
 
 /** The setup's Telegram waits, read from the fake Bot API; sign-ins as `deviceLogin` gives them. */
 const onboardingOf = (deviceLogin?: ConstructorParameters<typeof Onboarding>[0]["deviceLogin"]) => (store: ConfigStore, telegramApi: string) => new Onboarding({
-  watch: messengerSetup(telegramApi).watch,
-  checkGroup: messengerSetup(telegramApi).checkGroup,
+  ...telegramSetupDeps(telegramApi).onboarding,
   apply: async () => { await store.load(); },
   ...(deviceLogin ? { deviceLogin } : {}),
 });
@@ -1470,8 +1474,9 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   telegram.push({ my_chat_member: { chat: { id: -1009876543210, type: "supergroup", title: "Home" }, new_chat_member: { status: "member" } } } as never, OTHER_BOT);
   const started = await call("POST", "/api/onboarding/telegram", { house: "lab", kind: "telegram-group", token: ` ${OTHER_BOT} ` });
   expect(started.status).toBe(201);
-  const listen = await started.json() as { id: string; bot: string; link: string };
-  expect(listen).toMatchObject({ bot: "@fake_bot", link: "https://t.me/fake_bot" });
+  // The path it had before Telegram was a plugin answers as the plugin's setup (its answer: the wait and the bot's name).
+  const listen = await started.json() as { id: string; bot: string };
+  expect(listen).toMatchObject({ bot: "@fake_bot" });
   expect(JSON.stringify(listen)).not.toContain(OTHER_BOT); // the token stays in the daemon
   const status = async () => await (await call("GET", `/api/onboarding/telegram/${listen.id}`)).json() as { status: string; contact?: unknown; group?: { problems: string[] } };
   for (let i = 0; i < 100 && !(await status()).group; i++) await Bun.sleep(20);
@@ -1554,8 +1559,9 @@ test("setup: a bot Household runs already is not listened to (its updates are th
 
 /** The chat lists over the routes: the bot `running` names (`telegram:<id>`) is one work's DM channel runs (its channels see `seen`). */
 function chatWatchesOf(running: string, seen: SeenChat[] = []) {
-  // As the daemon has them: the lock asks what the written config gives a channel or an inbox, followed write by write.
-  const written = new WrittenBots();
+  // As the daemon has them: the lock asks what the written config gives a channel or an inbox, followed write by write,
+  // its bots told apart by the live registry (Telegram's plugin on).
+  const written = new WrittenBots(bundledRegistry());
   const reservations = new BotReservations(undefined, (bot) => written.usedBy(bot));
   /** The bots work's channels run, as applied. */
   const applied = new Set([running]);
@@ -1563,7 +1569,7 @@ function chatWatchesOf(running: string, seen: SeenChat[] = []) {
     void followWrittenConfig(store, written, reservations);
     const watches = new ChatWatches({ reservations, live: (house, bot) => (house === "work" && applied.has(bot) ? { chats: seen, running: true } : undefined), taken: () => ["-77"], owners: () => ["100200300"] });
     servers.push({ stop: () => watches.stopAll() });
-    return { chatWatches: watches, chatWatchers: messengerSetup(telegramApi).chatWatchers };
+    return { chatWatches: watches, chatWatchers: telegramSetupDeps(telegramApi).chatWatchers };
   };
   return { more, reservations, applied };
 }

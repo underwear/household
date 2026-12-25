@@ -19,12 +19,12 @@ export interface OnboardDeps {
   checkBot(token: string, household: Household, house: string, kind: string, chat?: string): Promise<{ own: Record<string, string>; also: AlsoChannel[]; bot: string }>;
   /** A Slack app's two tokens checked, and the DM of member `member` with it: the channel's chat and its owner. */
   checkSlack(tokens: { token: string; appToken: string }, member: string, household: Household, house: string): Promise<{ own: Record<string, string>; also: AlsoChannel[]; chat: string; owner: string }>;
-  /** A configured bot's @username, when Telegram tells. */
-  botName(token: string): Promise<string | undefined>;
+  /** A configured bot's @username (of workspace `house`'s channel of `kind`), when its messenger tells. */
+  botName(token: string, house: string, kind: string): Promise<string | undefined>;
   /** Watches a new bot for its owner and, with `group`, its group, for a few minutes (or until `signal` aborts). */
   watch: WatchBot;
-  /** What a group the bot is in still needs. */
-  checkGroup(token: string, chat: string): Promise<FoundGroup>;
+  /** What a group the bot is in still needs, as workspace `house`'s channel of `kind`. */
+  checkGroup(token: string, chat: string, house: string, kind: string): Promise<FoundGroup>;
   /** Household's own ChatGPT sign-in, saved as key `name`. */
   codexLogin(name: string): Promise<void>;
   /** A Claude sign-in through the daemon (it boots the sign-in VM), saved as key `name`. */
@@ -137,8 +137,10 @@ ${dim("(as a login service, more bots, secrets, scouts):")}
 /** Where to say hi, by the channel's kind; undefined for none. */
 function whereToWrite(channel: Connected | undefined): string | undefined {
   if (!channel) return undefined;
+  // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   if (channel.kind === "telegram-group") return "write in your Telegram group: each bot has its own topic there.";
   if (channel.kind === "slack-private") return "write to it in your DM with the Slack app.";
+  // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   return `write to ${channel.bot ?? "your bot"} in Telegram${channel.kind === "telegram-private" ? ": it answers in its own thread." : "."}`;
 }
 
@@ -146,7 +148,7 @@ function whereToWrite(channel: Connected | undefined): string | undefined {
 async function present(deps: OnboardDeps, household: Household): Promise<string[]> {
   const lines = household.keys.length ? [`keys: ${household.keys.map((key) => `${key.name} (${key.provider})`).join(", ")}`] : [];
   for (const house of household.houses) {
-    const channels = await Promise.all(house.channels.map((channel) => channelName(deps, channel)));
+    const channels = await Promise.all(house.channels.map((channel) => channelName(deps, house.name, channel)));
     const pets = house.pets.map((pet) => pet.name).join(", ") || "no bots";
     lines.push(`workspace ${house.name}: ${channels.length ? `${channels.join(", ")}, ` : ""}${pets}`);
   }
@@ -154,10 +156,10 @@ async function present(deps: OnboardDeps, household: Household): Promise<string[
 }
 
 /** A channel in a word or two: a Telegram one by its bot's @username, when Telegram tells; else its kind's label. */
-async function channelName(deps: OnboardDeps, channel: House["channels"][number]): Promise<string> {
+async function channelName(deps: OnboardDeps, house: string, channel: House["channels"][number]): Promise<string> {
   // One this build cannot read: its token is only what the file holds there, and is never sent to Telegram.
   const token = channel.unavailable ? undefined : (channel as { token?: string }).token;
-  const bot = channel.kind.startsWith("telegram") && token ? await deps.botName(token).catch(() => undefined) : undefined;
+  const bot = channel.kind.startsWith("telegram") && token ? await deps.botName(token, house, channel.kind).catch(() => undefined) : undefined;
   return bot ?? CHANNELS.find((each) => each.kind === channel.kind)?.label ?? shownKind(channel.kind);
 }
 
@@ -291,7 +293,7 @@ async function channelOf(deps: OnboardDeps, house: string, outcome: Outcome): Pr
   const present = at < 0 ? undefined : findHouse(shownFrom, house)!.channels[at];
   const id = at < 0 ? undefined : config.channelRef(shownFrom, house, at);
   if (present && id) {
-    const shown = await channelName(deps, present);
+    const shown = await channelName(deps, house, present);
     const label = CHANNELS.find((each) => each.kind === present.kind)?.label ?? shownKind(present.kind);
     const telegram = present.kind.startsWith("telegram");
     const keep = await choose(t, `'${house}' talks through ${shown}.`, [
@@ -349,6 +351,7 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
   const { terminal: t, config } = deps;
   const { token, bot, own, also } = await until(t, () => t.secret("Bot token (hidden): "), async (value) => ({ token: value, ...(await deps.checkBot(value, await config.load(), house, chosen.kind)) }));
   t.say(`${green("✓")} ${bot}.`);
+  // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   const needsGroup = chosen.kind === "telegram-group";
   const identity = token.split(":")[0];
   const running = (await config.load()).houses.some((each) => each.channels.some((channel) => !channel.unavailable && (channel as { token?: string }).token?.split(":")[0] === identity));
@@ -400,7 +403,7 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
         if (!TELEGRAM_GROUP_ID.test(value)) throw new Error("a negative number starting with -100, like -1001234567890");
         return value;
       });
-      group = await deps.checkGroup(token, typed);
+      group = await deps.checkGroup(token, typed, house, chosen.kind);
     }
     // Asked again until the group has what it needs, or another group's id is typed; Ctrl-C leaves, with what is saved so far.
     while (group.problems.length) {
@@ -409,12 +412,13 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
         if (value && !TELEGRAM_GROUP_ID.test(value)) throw new Error("a negative number starting with -100, like -1001234567890");
         return value;
       });
-      group = await deps.checkGroup(token, other || group.id);
+      group = await deps.checkGroup(token, other || group.id, house, chosen.kind);
     }
     t.say(`${green("✓")} group ${inline(group.title)} is ready.`);
     t.say();
     chat = group.id;
   }
+  // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   await config.addChannel(house, { kind: chosen.kind, ...own, chat }, also, { platform: "telegram", id });
   outcome.added.push(`${bot} with owner ${contact ? inline(contact.name) : id}`);
   return { label: chosen.label, kind: chosen.kind, chat, bot };

@@ -4,8 +4,8 @@ import { saveThroughDaemon } from "../../src/app/export";
 import { runCommand } from "../../src/infra/process";
 import { HouseholdError } from "../../src/core/errors";
 import { BackupLock } from "../../src/infra/backup-lock";
-import { ChannelRegistry } from "../../src/app/kinds";
-import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
+import { telegramOrigins, telegramPrivate } from "../plugins/telegram-kit";
+import { bundledRegistry } from "../plugins/http-channel-kit";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -81,7 +81,8 @@ function setup() {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, `daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\n`);
   // The kinds the daemon knows (core's, and the plugins' on, as it attaches its plugin host): what the config is read with.
-  const registry = new ChannelRegistry();
+  // Before it starts, the bundled messengers' as they describe themselves (Telegram's kinds: a config written first).
+  const registry = bundledRegistry();
   const config = new ConfigStore(paths.configFile, registry.kinds);
   const runtime = new FakeRuntime();
   const agents = knownAgents();
@@ -3054,9 +3055,9 @@ test("a house whose token is not a bot's runs without a chat, says so in the log
   await config.createHouse("work");
   await connect(config, "work", "not-a-bot-token");
   const state = new SqliteStore(":memory:");
-  const telegramApi = "http://127.0.0.1:1"; // nothing answers: the channel only fails to poll
-  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ state, events: deps.events, telegramApi }) });
-  const problem = "its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather)";
+  // Telegram's plugin opens it; nothing answers at its Bot API: the channel only fails to poll.
+  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ state, events: deps.events, messengers: deps.channels.messengers, needs: deps.channels.needs, kinds: deps.channels.kinds }), outbound: { origins: telegramOrigins("http://127.0.0.1:1") } });
+  const problem = "plugin Telegram: its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather)";
   try {
     expect(lines.some((line) => line.includes(`ERROR workspace work, channel Telegram Bot DM (threaded): ${problem}`))).toBe(true);
     const missing = await callControl<ReloadReport>(paths.socket, "/reload");
@@ -3076,10 +3077,10 @@ test("a bot serves one house, whatever its token", async () => {
     await connect(config, house, token);
   }
   const state = new SqliteStore(":memory:");
-  const telegramApi = "http://127.0.0.1:1"; // nothing answers: these channels only fail to poll
-  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ state, events: deps.events, telegramApi }) });
+  // Telegram's plugin opens them; nothing answers at its Bot API: these channels only fail to poll.
+  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ state, events: deps.events, messengers: deps.channels.messengers, needs: deps.channels.needs, kinds: deps.channels.kinds }), outbound: { origins: telegramOrigins("http://127.0.0.1:1") } });
   try {
-    expect(lines.some((line) => line.includes("ERROR workspace home, channel Telegram Bot DM (threaded): its bot is workspace work's, and a bot serves one workspace; no chat there"))).toBe(true);
+    expect(lines.some((line) => line.includes("ERROR workspace home, channel Telegram Bot DM (threaded): plugin Telegram: its bot is workspace work's, and a bot serves one workspace; no chat there"))).toBe(true);
     expect((await status(paths.socket))!.subjects.map((s) => subjectHouse(s.subject))).toEqual(["work", "home"]);
   } finally {
     await daemon.stop();

@@ -1,7 +1,6 @@
-import type { Attachment, AttachmentKind, FileRef } from "../../core/attachment";
-import type { External, InboundMessage, MessageRef, PostRef, SenderRef } from "../../core/channel";
-import { pressedIndex, type InlineKeyboard } from "./keyboard";
-import { richMessageText } from "./rich-text";
+import type { Attachment, AttachmentKind, External, FileRef, InboundMessage, MessageRef, PostRef, SenderRef } from "../../plugin-api/index.ts";
+import { pressedIndex, type InlineKeyboard } from "./keyboard.ts";
+import { richMessageText } from "./rich-text.ts";
 
 /** The parts of a Bot API Update that Household reads. */
 export interface Update {

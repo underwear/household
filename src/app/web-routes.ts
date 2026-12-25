@@ -45,16 +45,16 @@ import { channelScope, describeCredential, type CredentialTimes, type GeneratedT
 import { failureAnswer } from "../infra/failures";
 import type { RouteEntry } from "./route-table";
 export type { RouteEntry } from "./route-table";
-import { botUsedBy, channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds, type Platforms } from "./kinds";
+import { channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds, type Platforms } from "./kinds";
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
-import type { AgentView, BotListenView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
+import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
 import type { CodeSignin } from "../core/credential-source";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
-import { DEFAULT_BOT, SETUP_FEATURES, PROVIDERS as SETUP_PROVIDERS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize } from "../core/onboarding";
+import { DEFAULT_BOT, SETUP_FEATURES, PROVIDERS as SETUP_PROVIDERS, defaultBotSize } from "../core/onboarding";
 import { assertName } from "../core/names";
 import type { AlsoChannel } from "../infra/config-store";
 import type { Allowance } from "../core/allowance";
@@ -228,9 +228,6 @@ const nameBody = z.strictObject({ name: z.string() });
 const codeBody = z.strictObject({ code: z.string().min(1).max(1100) });
 const hostBody = z.strictObject({ host: z.string() });
 const hostsBody = z.strictObject({ hosts: z.array(z.string()).min(1).max(50) });
-const ONBOARDING_KINDS = ["telegram-private", "telegram-dm", "telegram-group"];
-// `house`: the workspace the bot is for: a new one's name, not made yet (a bot serves one workspace).
-const botBody = z.strictObject({ house: z.string(), kind: z.string(), token: z.string() });
 const slackBody = z.strictObject({ house: z.string(), token: z.string(), appToken: z.string(), member: z.string() });
 // What the setup page gathered, made at once: a key (one there is, or a pasted one), a new workspace and its budget,
 // and its channel (a Telegram bot watched, with its owner and, for a group, the group found; or a Slack app and its
@@ -664,14 +661,21 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (body.channel && "telegram" in body.channel) {
       const { listen, owner, chat } = body.channel.telegram;
       const { token, kind, group: found } = onboarding().bot(listen);
-      if (!TELEGRAM_USER_ID.test(owner.trim())) throw new HouseholdError("a Telegram id is a number, like 123456789 (@userinfobot tells it)");
-      const group = kind === "telegram-group";
+      // Its kind's plugin (off meanwhile: said so), and the owner as an id of its platform (its own words for one).
+      const refused = deps.kindRefusal?.(kind);
+      if (refused) throw new HouseholdError(refused);
+      const spec = deps.channelKinds.get(kind);
+      const platform = spec && deps.platforms.get(spec.platform);
+      if (!spec || !platform) throw new HouseholdError(`no messenger sets up channels of kind ${shownKind(kind)} now`);
+      const problem = ownerProblem(deps.platforms, { platform: platform.platform, id: owner.trim() });
+      if (problem) throw new HouseholdError(problem);
+      const group = spec.audience === "group";
       // A group's id is the one found for the bot, checked; typed only for a bot Household runs already (not watched).
       const groupId = found?.id ?? chat?.trim() ?? "";
       if (group && found?.problems.length) throw new HouseholdError(`the group ${found.title} is not ready: ${found.problems.join("; ")}`);
-      if (group && !TELEGRAM_GROUP_ID.test(groupId)) throw new HouseholdError("the bot's group was not found yet: add the bot to it, or write anything there");
+      if (group && !groupId) throw new HouseholdError("the bot's group was not found yet: add the bot to it, or write anything there");
       const { own, also } = await checkFields(deps.channelKinds, deps.checks, kind, { token }, { household, house, ref, platforms: deps.platforms });
-      channel = { fields: { kind, ...own, chat: group ? groupId : owner.trim() }, also, owner: { platform: "telegram", id: owner.trim() }, listen };
+      channel = { fields: { kind, ...own, chat: group ? groupId : owner.trim() }, also, owner: { platform: platform.platform, id: owner.trim() }, listen };
     } else if (body.channel && "slack" in body.channel) {
       const { token, appToken, member } = body.channel.slack;
       const { own, also } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house, ref, platforms: deps.platforms });
@@ -704,13 +708,6 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     events.info(`web: workspace ${house} set up: key ${keyName}, ${channel ? `a ${channel.fields.kind} channel, ` : ""}bot ${pet}`);
     const state = await applied();
     return [{ house: await viewOf(after, house), ...state }, 201];
-  };
-  /** A setup's wait for a bot's first message, by its id. */
-  const listenPath = /^\/api\/onboarding\/telegram\/([^/]+)$/;
-  /** A wait of core's own onboarding kinds, by its id: a plugin's wait (its own setup routes') is none of these routes'. */
-  const coreWait = (id: string) => {
-    if (!ONBOARDING_KINDS.includes(onboarding().bot(id).kind)) throw new NotFoundError("no such wait for a bot (it ended, or Household restarted): enter the token again");
-    return id;
   };
   const routes: Route[] = [
     ["POST", /^\/api\/onboarding\/codex\/login$/, async ({ request }) => {
@@ -760,46 +757,6 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["DELETE", /^\/api\/onboarding\/codex\/login\/([^/]+)$/, async ({ params: [id] }) => {
       onboarding().cancelLogin(id!);
       return json({});
-    }],
-    // A bot token for a new channel: checked as a channel's (its Threaded Mode too, for threads), then its first message is waited for.
-    ["POST", /^\/api\/onboarding\/telegram$/, async ({ request }) => {
-      const { house, kind, token } = await bodyOf(request, botBody);
-      if (!ONBOARDING_KINDS.includes(kind)) throw new HouseholdError(`setup connects ${ONBOARDING_KINDS.join(" or ")}, not ${kind}`);
-      const household = await config.load();
-      const { own } = await checkFields(deps.channelKinds, deps.checks, kind, { token }, { household, house, ref, platforms: deps.platforms });
-      const check = deps.checks.get(kind)?.get("token");
-      const value = own.token!;
-      const bot = check?.describe(value) ?? "your bot";
-      // A bot Household runs already: its updates are the daemon's, so nobody is listened for here.
-      const identity = check?.identityOf(value);
-      const running = identity !== undefined && household.houses.some((each) => each.channels.some((channel) => {
-        // One this build cannot read runs no bot: what its fields hold is not weighed.
-        const theirs = channel.unavailable ? undefined : (channel as unknown as Record<string, unknown>).token;
-        return typeof theirs === "string" && check?.identityOf(theirs) === identity;
-      }));
-      const id = onboarding().listen(value, house, kind, bot, !running);
-      return json({ id, bot, link: `https://t.me/${bot.replace(/^@/, "")}` } satisfies BotListenView, 201);
-    }],
-    ["GET", listenPath, async ({ params: [id] }) => json(onboarding().status(coreWait(id!)))],
-    // The wait is no longer looked at (`house onboard` left, or went on without it): it stops reading the bot.
-    ["DELETE", listenPath, async ({ params: [id] }) => {
-      onboarding().finish(coreWait(id!));
-      return json({});
-    }],
-    ["POST", /^\/api\/onboarding\/telegram\/([^/]+)\/again$/, async ({ params: [id] }) => {
-      // Watched again only while the config as written gives the bot nothing (a channel saved meanwhile, its reload
-      // failed or under way, reads it, or is about to).
-      const { token, kind } = onboarding().bot(coreWait(id!));
-      const bot = channelBotKey(liveBots, kind, token);
-      const used = bot === undefined ? undefined : botUsedBy((await config.load()).houses, bot, liveBots);
-      if (used) throw new HouseholdError(`${used} uses this bot now: the setup cannot watch it`);
-      onboarding().relisten(id!);
-      return json(onboarding().status(id!));
-    }],
-    // The bot's group asked about again, after its settings changed.
-    ["POST", /^\/api\/onboarding\/telegram\/([^/]+)\/check$/, async ({ params: [id] }) => {
-      await onboarding().recheck(coreWait(id!));
-      return json(onboarding().status(id!));
     }],
     // A Slack app's tokens checked, and its owner's DM with it found: nothing is written yet.
     ["POST", /^\/api\/onboarding\/slack$/, async ({ request }) => {

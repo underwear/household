@@ -1,11 +1,14 @@
 import { HouseholdError } from "../../src/core/errors";
 import { afterEach, expect, test, spyOn } from "bun:test";
-import { TelegramBot, TelegramChannel, type TelegramBotOptions } from "../../src/channel-adapters/telegram";
-import { BotApi, TelegramError } from "../../src/channel-adapters/telegram/bot-api";
-import { splitText } from "../../src/channel-adapters/telegram/split";
-import { renderStatus } from "../../src/channel-adapters/telegram/status";
-import { pause } from "../../src/channel-adapters/telegram/pause";
-import type { Update } from "../../src/channel-adapters/telegram/updates";
+import { TelegramBot, type TelegramBotOptions } from "../../src/plugins/telegram/bot.ts";
+import { TelegramChannel } from "../../src/plugins/telegram/channel.ts";
+import { BotApi, telegramError, type TelegramError } from "../../src/plugins/telegram/bot-api.ts";
+import type { TelegramRuntime, TelegramState } from "../../src/plugins/telegram/runtime.ts";
+import { pluginLib } from "../../src/app/plugin-host";
+import { testRuntime } from "./telegram-kit";
+import { splitText } from "../../src/plugins/telegram/split.ts";
+import { renderStatus } from "../../src/plugins/telegram/status.ts";
+import type { Update } from "../../src/plugins/telegram/updates.ts";
 import type { FileRef } from "../../src/core/attachment";
 import { DownloadRefused, RateLimited, StatusGone, type External, type InboundMessage, type MessageRef, type PostRef, type SenderRef } from "../../src/core/channel";
 import { fakeTelegram } from "../fake-telegram";
@@ -34,19 +37,19 @@ afterEach(async () => {
   for (const stop of stops.splice(0).reverse()) await stop();
 });
 
-function setup(options: Partial<TelegramBotOptions> = {}) {
+/** What a test may set of a bot: its options, its records and log, and where its Bot API is (the fake's unless said). */
+type SetupOptions = Partial<Omit<TelegramBotOptions, "runtime">> & { apiBase?: string; state?: TelegramState; log?: TelegramRuntime["log"] };
+
+function setup(options: SetupOptions = {}) {
   const api = fakeTelegram(TOKEN);
   const state = new Map<string, string>();
   const lines: string[] = [];
-  const log = { info: (line: string) => lines.push(line), error: (line: string) => lines.push(`ERROR ${line}`) };
+  const { apiBase, state: givenState, log: givenLog, ...rest } = options;
+  const log = givenLog ?? { info: (line: string) => lines.push(line), error: (line: string) => lines.push(`ERROR ${line}`) };
   const received: InboundMessage[] = [];
-  /** A bot as the daemon makes one (one poller), for the chats given (the owner's private chat unless said). */
-  const bot = () =>
-    new TelegramBot({
-      name: "house work", token: TOKEN, log, apiBase: api.url, retryMs: 10, pollSeconds: 1,
-      state: { get: (key) => state.get(key), set: (key, value) => void state.set(key, value) },
-      ...options,
-    });
+  const runtime = testRuntime(apiBase ?? api.url, { log, state: givenState ?? { get: (key) => state.get(key), set: (key, value) => void state.set(key, value) } });
+  /** A bot as the plugin makes one (one poller), for the chats given (the owner's private chat unless said). */
+  const bot = () => new TelegramBot({ name: "house work", token: TOKEN, runtime, retryMs: 10, pollSeconds: 1, ...rest });
   /** The owner's private chat with a bot of its own. */
   const open = (chat = OWNER, on = bot()) => {
     const channel = new TelegramChannel(on, chat, "house work");
@@ -597,7 +600,7 @@ test("a failure's envelope is checked field by field, and its description loses 
   let body: unknown = {};
   const server = Bun.serve({ port: 0, fetch: () => Response.json(body, { status: 400 }) });
   try {
-    const api = new BotApi(token, `http://127.0.0.1:${server.port}`);
+    const api = new BotApi(testRuntime(`http://127.0.0.1:${server.port}`), token);
     const fail = (answer: unknown): Promise<TelegramError> => { body = answer; return api.call("sendMessage", {}).then(() => { throw new Error("it did not fail"); }, (error: unknown) => error as TelegramError); };
     // A code that is no integer is not Telegram's: the HTTP status stands for it. A retry_after that is no number is none.
     const odd = await fail({ ok: false, error_code: "429; drop table", description: "Too Many Requests", parameters: { retry_after: "soon" } });
@@ -860,6 +863,7 @@ test("a wait Telegram asks for (retry_after) never overflows a timer into an at-
   // Past what a timer takes (2^31 - 1 ms): it waits that long at most, so it is still waiting here, until stopped.
   const stop = new AbortController();
   let done = false;
+  const pause = testRuntime("http://127.0.0.1:1").pause;
   const long = pause(1e10 * 1000, stop.signal).then(() => { done = true; });
   await Bun.sleep(50);
   expect(done).toBe(false);
@@ -1265,7 +1269,7 @@ test("a lost create response leaves one topic and a durable stop instead of crea
   const call = owner.api.call.bind(owner.api);
   const stub = spyOn(owner.api, "call").mockImplementation(async (method, params, options) => {
     const result = await call(method, params, options);
-    if (method === "createForumTopic") throw new TelegramError(method, 0, "no answer in time");
+    if (method === "createForumTopic") throw telegramError(pluginLib(), method, 0, "no answer in time");
     return result as any;
   });
   try {

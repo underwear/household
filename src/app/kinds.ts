@@ -1,5 +1,4 @@
 import { slack, slackPrivate } from "../channel-adapters/slack";
-import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../channel-adapters/telegram";
 import { web, webChat } from "../channel-adapters/web";
 import { channelName, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type PlatformSpec } from "../core/channels";
 import { describedKinds, type MessengerContribution, type MessengerDescription } from "../core/messenger";
@@ -20,9 +19,9 @@ export type Platforms = ReadonlyMap<string, PlatformSpec>;
  * messenger in `openChannels`); a plugin's come with what it describes (`ChannelRegistry.attach`), as the HTTP
  * endpoint's do.
  */
-const KINDS: ChannelKindSpec[] = [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, webChat];
+const KINDS: ChannelKindSpec[] = [slackPrivate, webChat];
 /** Their platforms' descriptions (what an owner's id is), one per platform, from the platform's adapter package. */
-const PLATFORM_SPECS: PlatformSpec[] = [telegram, slack, web];
+const PLATFORM_SPECS: PlatformSpec[] = [slack, web];
 
 /** Exactly one description for every platform a kind is on: checked once, when the build starts. */
 function registry(): { kinds: ChannelKinds; platforms: Platforms } {
@@ -39,14 +38,22 @@ const REGISTRY = registry();
 export const knownChannelKinds = (): ChannelKinds => REGISTRY.kinds;
 export const knownPlatforms = (): Platforms => REGISTRY.platforms;
 
-/** Core's kinds and platforms with `extra`'s (the plugins' on now): a plugin's never replaces one of core's. */
+/**
+ * Core's kinds and platforms with `extra`'s (the plugins' on now): a plugin's never replaces one of core's. The plugins'
+ * come first, in the order they are given (the bundled messengers' in their registry's order: Telegram's first), so what
+ * the admin offers first (a new channel's kind, an owner's platform) stays what it was before they were plugins.
+ */
 function merged(extra: readonly MessengerDescription[]): { kinds: ChannelKinds; platforms: Platforms } {
   if (extra.length === 0) return REGISTRY;
-  const kinds = new Map(REGISTRY.kinds), platforms = new Map(REGISTRY.platforms);
+  const kinds = new Map<string, ChannelKindSpec>(), platforms = new Map<string, PlatformSpec>();
   for (const description of extra) {
-    for (const platform of description.platforms) if (!platforms.has(platform.platform)) platforms.set(platform.platform, platform);
-    for (const spec of describedKinds(description)) if (!kinds.has(spec.kind) && platforms.has(spec.platform)) kinds.set(spec.kind, spec);
+    for (const platform of description.platforms) if (!REGISTRY.platforms.has(platform.platform) && !platforms.has(platform.platform)) platforms.set(platform.platform, platform);
   }
+  for (const [name, platform] of REGISTRY.platforms) platforms.set(name, platform);
+  for (const description of extra) {
+    for (const spec of describedKinds(description)) if (!REGISTRY.kinds.has(spec.kind) && !kinds.has(spec.kind) && platforms.has(spec.platform)) kinds.set(spec.kind, spec);
+  }
+  for (const [name, spec] of REGISTRY.kinds) kinds.set(name, spec);
   return { kinds, platforms };
 }
 
@@ -163,6 +170,7 @@ export const channelBotKey = (known: KnownBots, kind: string, token: string): st
 export const inboxBotKey = (source: { kind: string; token?: unknown }): string | undefined => {
   if (source.kind !== "telegram-bot" || typeof source.token !== "string") return undefined;
   const bot = /^([1-9]\d{0,19}):\S+$/.exec(source.token.trim())?.[1];
+  // plugin-ids: the Telegram inbox source stays core's until step 5 (P5.7); its lock is keyed as the plugin's channels key theirs
   return bot === undefined ? undefined : `telegram:${bot}`;
 };
 

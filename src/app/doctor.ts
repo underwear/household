@@ -6,8 +6,8 @@ import { outboundOverridesLine } from "../core/outbound";
 import { parseManifestText, PLUGIN_ID, pluginSection } from "../core/plugin-manifest";
 import { readPluginManifest } from "../infra/plugin-sources";
 import { bundledPlugins, type BundledPlugin } from "./plugins";
-import { channelName, channelProblemLine, platformOf } from "../core/channels";
-import { sameOwner, type Household } from "../core/household";
+import { channelName, channelProblemLine } from "../core/channels";
+import type { Household } from "../core/household";
 import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
@@ -178,14 +178,10 @@ export async function doctor({ paths, config, agents, run, messengers, released,
         // kind a local plugin on brings is the daemon's to read (its code is not run here).
         const local = installed.some((each) => each.on && each.kinds.includes(channel.kind));
         if ((channel.unavailable?.cause === "kind" || channel.unavailable?.cause === "plugin") && !local) findings.push({ ok: true, warning: true, text: `channel ${channelName(kinds, channel)} of workspace ${house.name}: ${unavailableWords(channel, registry.needs)}` });
-        if (channel.unavailable) continue;
-        const platform = platformOf(kinds, channel.kind);
-        if ((channel.kind !== "telegram-private" && channel.kind !== "telegram-dm") || !platform || house.people.owners.some((owner) => sameOwner(owner, { platform, id: channel.chat }))) continue;
-        const text = `channel ${channelName(kinds, channel)} of workspace ${house.name}: its chat ${channel.chat} is not among the owners, so its person is a guest there (\`house owner add ${house.name} ${platform} ${channel.chat}\` if they are yours)`;
-        findings.push({ ok: true, warning: true, text });
       }
     }
-    // What the bundled messenger plugins on say of their own channels (a static check each, wrapped: p4-design.md §4.10).
+    // What the bundled messenger plugins on say of their own channels (a static check each, wrapped: p4-design.md §4.10):
+    // Telegram's private chats whose person is no owner among them.
     for (const text of pluginDoctorFindings(bundledRead, household.houses, kinds)) findings.push({ ok: true, warning: true, text });
     // A shared folder that overlaps Household's own (`protectedFolderList`) or reaches msb's files (`msbIsolation`):
     // its bots stay off.

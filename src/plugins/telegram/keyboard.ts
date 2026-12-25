@@ -1,4 +1,4 @@
-import type { Choices, LinkButton } from "../../core/channel";
+import type { Choices, LinkButton } from "../../plugin-api/index.ts";
 
 export interface InlineKeyboard {
   inline_keyboard: ({ text: string; callback_data: string } | { text: string; url: string })[][];

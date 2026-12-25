@@ -1,12 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { BotReservations } from "../../src/app/bot-reservations";
-import { chatWatchers } from "../../src/app/channel-fields";
-import { openChannels } from "../../src/app/channels";
 import { Chat } from "../../src/app/chat";
 import { ChatWatches, type WatchedBot } from "../../src/app/chat-watches";
 import { Dialogs } from "../../src/app/dialogs";
-import { channelBotKey, CORE_KNOWN, knownChannelKinds } from "../../src/app/kinds";
 import { Onboarding } from "../../src/app/onboarding";
 import type { SeenChat } from "../../src/core/channel";
 import type { ChannelConfig, WatchChats } from "../../src/core/channels";
@@ -15,6 +12,8 @@ import { NotFoundError } from "../../src/infra/config-store";
 import { EventLog } from "../../src/infra/event-log";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeTelegram } from "../fake-telegram";
+import { telegramChannels } from "../plugins/telegram-kit";
+import { bundledRegistry } from "../plugins/http-channel-kit";
 import { tempDir, waitFor } from "../helpers";
 
 const TOKEN = "123456:secret-part-of-the-token-0000000";
@@ -178,7 +177,7 @@ test("the setup's wait for a bot and a list of its groups take it from each othe
     },
     checkGroup: async (_token, chat) => ({ id: chat, title: "Home", problems: [] }),
     apply: async () => {},
-    reserve: async (kind, token, stop) => reservations.take(channelBotKey(CORE_KNOWN, kind, token)!, { kind: "setup", stop: (why) => void stop(why) }),
+    reserve: async (_kind, _token, stop) => reservations.take(BOT, { kind: "setup", stop: (why) => void stop(why) }),
   });
   stops.push(() => onboarding.stopAll());
   const listen = onboarding.listen(TOKEN, "lab", "telegram-dm", "@bot");
@@ -222,14 +221,16 @@ test("with the daemon's chat and a Bot API that answers a second reader with a 4
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
   const delivery = { send: () => ({ activity: "idle" as const, queued: 1 }), answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
   const reservations = new BotReservations();
-  const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url, reservations }), events, new Dialogs(events), records);
+  const tg = await telegramChannels(api.url, { state: records, events, reservations }, stops);
+  const chat = new Chat(delivery, tg.open, events, new Dialogs(events), records, undefined, { known: tg.registry });
   stops.push(() => chat.stop());
   const made = new ChatWatches({ reservations, live: (house, bot) => chat.seenChats(house, bot), taken: () => [], owners: () => [String(OLEG)] });
   stops.push(() => made.stopAll());
   const dm: ChannelConfig = { kind: "telegram-dm", token: TOKEN, chat: String(OLEG), pets: ["sibling"] };
   const house = (name: string, channels: ChannelConfig[]): House => ({ name, network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [{ platform: "telegram", id: String(OLEG) }] }, channels });
   const reload = (houses: House[]) => chat.setHouses(houses);
-  const watcher = chatWatchers(api.url).get("telegram-plain-group")!;
+  // The plugin's list of a bot's chats (its setup's watchChats), as the daemon's chat-watch routes take it.
+  const watcher = tg.host.chatWatchers().get("telegram-plain-group")!;
 
   // A new bot: workspace work watches it, and sees the group the owner adds it to.
   await reload([house("work", []), house("home", [])]);
@@ -258,8 +259,10 @@ async function writtenSetup() {
   const { WrittenBots, followWrittenConfig } = await import("../../src/app/bot-reservations");
   const file = join(tempDir(), "household.yaml");
   writeFileSync(file, `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "777:${"D".repeat(35)}", chat: "1", pets: []}\n`);
-  const store = new ConfigStore(file, knownChannelKinds);
-  const written = new WrittenBots();
+  // Telegram's kinds are its plugin's: the written config's bots told apart by the live registry, with it on.
+  const registry = bundledRegistry();
+  const store = new ConfigStore(file, registry.kinds);
+  const written = new WrittenBots(registry);
   const reservations = new BotReservations(1_000, (bot) => written.usedBy(bot));
   await followWrittenConfig(store, written, reservations);
   const made = new ChatWatches({ reservations, live: () => undefined, taken: () => [], owners: () => [] });

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { knownAgents } from "../../src/app/agents";
-import { configCheck, knownChannelKinds } from "../../src/app/kinds";
+import { configCheck } from "../../src/app/kinds";
+import { withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-kit";
 import { onboard, type OnboardDeps } from "../../src/cli/onboard";
 import type { Terminal } from "../../src/cli/terminal";
 import { houseFeatures } from "../../src/core/house-features";
@@ -42,7 +43,7 @@ function scripted(script: string[]) {
 
 function setup(overrides: Partial<OnboardDeps> = {}) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
-  const config = new ConfigStore(paths.configFile, knownChannelKinds, configCheck(knownAgents()));
+  const config = new ConfigStore(paths.configFile, withBundledKinds, configCheck(knownAgents(), undefined, withBundledPlatforms, withBundledKinds));
   const calls: string[] = [];
   const deps: Omit<OnboardDeps, "terminal"> = {
     config, capacity: { cpus: 8, memoryMiB: 16384 },

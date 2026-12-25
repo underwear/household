@@ -8,7 +8,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { buildWebBundle } from "../src/infra/web-bundle";
 import { api, ApiError, outOfDate, OUT_OF_DATE, type HarnessView, type WorkspaceView, type KeyView, type BotView } from "./api";
 import { written } from "./components/section";
-import { telegram, telegramGroup, telegramPrivate } from "../src/channel-adapters/telegram";
+import { telegram, telegramGroup, telegramPrivate } from "../src/plugins/telegram/kind.ts";
 import { ChannelDialog, ChannelsPage, forwardingSent } from "./components/channels";
 import { BotChannels } from "./components/bot-channels";
 import { Dialog, firstFocus } from "./components/dialog";

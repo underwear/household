@@ -367,6 +367,31 @@ export interface LegacyGrant {
    * (`house.connectors.google.v1`), reached by `get`, `set` and `delete` alone, and prefixes (`telegram.`), listed too.
    */
   kv?: { keys?: readonly string[]; prefixes?: readonly string[] };
+  /**
+   * The daemon's environment variables that sent its service to a local test server before it was a plugin
+   * (`HOUSEHOLD_TELEGRAM_API`), each now standing for the outbound override of `host` (`HOUSEHOLD_OUTBOUND_ORIGINS`), for
+   * one more release; one the overrides name already is left to them.
+   */
+  originEnv?: readonly { name: string; host: string }[];
+  /**
+   * The owner's API paths it answered before it was a plugin, as paths of its own now (`from` and `to` under `/api/`, the
+   * rest of the path kept): answered there, for one more release.
+   */
+  ownRoutes?: readonly { from: string; to: string }[];
+}
+
+/**
+ * `HOUSEHOLD_OUTBOUND_ORIGINS` as the daemon reads it (`env`'s), with each legacy variable a grant names
+ * (`LegacyGrant.originEnv`) that is set taken as its host's override, unless the overrides name that host already.
+ */
+export function outboundOriginsText(env: Readonly<Record<string, string | undefined>>, legacy: Readonly<Record<string, LegacyGrant>>): string | undefined {
+  const given = env.HOUSEHOLD_OUTBOUND_ORIGINS;
+  const named = new Set((given ?? "").split(",").map((part) => part.slice(0, part.indexOf("=")).trim().toLowerCase()).filter(Boolean));
+  const aliased = Object.values(legacy).flatMap((grant) => grant.originEnv ?? []).flatMap(({ name, host }) => {
+    const value = env[name]?.trim();
+    return value && !named.has(host) ? [`${host}=${value}`] : [];
+  });
+  return aliased.length ? [given, ...aliased].filter(Boolean).join(",") : given;
 }
 
 /**
@@ -2205,9 +2230,14 @@ export class PluginHost {
     return map;
   }
 
-  /** What the plugins on describe of their messengers (wrapped): the kinds and platforms the config is parsed with. */
+  /**
+   * What the plugins on describe of their messengers (wrapped): the kinds and platforms the config is parsed with. The
+   * bundled ones' in their registry's order (what the admin offers first), then local ones' by id.
+   */
   messengerDescriptions(): MessengerDescription[] {
-    return this.described().flatMap(({ described }) => (described.messenger ? [{ platforms: described.messenger.platforms, kinds: described.messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) }] : []));
+    const order = new Map(this.deps.bundled.map((each, index) => [PluginHost.idOf(each.manifest), index]));
+    const rank = (id: string) => order.get(id) ?? Number.MAX_SAFE_INTEGER;
+    return [...this.described()].sort((a, b) => rank(a.id) - rank(b.id) || a.id.localeCompare(b.id)).flatMap(({ described }) => (described.messenger ? [{ platforms: described.messenger.platforms, kinds: described.messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) }] : []));
   }
 
   /** A problem a plugin's messenger states, as core may log and show it: its plugin named, redacted, at most 300 characters. */

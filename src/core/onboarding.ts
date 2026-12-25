@@ -108,6 +108,7 @@ const BOTFATHER = "In Telegram, open [@BotFather](https://t.me/BotFather), send 
 
 export const CHANNELS: ChannelOption[] = [
   {
+    // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Telegram's kinds until plugins bring their own setup (step 5)
     kind: "telegram-group", recommended: true,
     label: "Telegram group with topics",
     description: "A Telegram group of yours with Topics on: a topic per bot, scout and sideworker. Others you add can talk to the bots as guests.",
@@ -119,6 +120,7 @@ export const CHANNELS: ChannelOption[] = [
     ],
   },
   {
+    // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Telegram's kinds until plugins bring their own setup (step 5)
     kind: "telegram-private", beta: true,
     label: "Telegram, a thread per bot",
     description: "Your private chat with a Telegram bot, with a thread per bot. Uses Telegram's bot Threaded Mode, which is still in beta.",
@@ -130,6 +132,7 @@ export const CHANNELS: ChannelOption[] = [
     ],
   },
   {
+    // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Telegram's kinds until plugins bring their own setup (step 5)
     kind: "telegram-dm",
     label: "Telegram, one plain chat",
     description: "An ordinary private chat. Every bot answers there; call one by name (“Chef, …”) or reply to its message.",

@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
+import { telegramPrivate } from "../plugins/telegram-kit";
 import { Chat } from "../../src/app/chat";
 import { Dialogs } from "../../src/app/dialogs";
 import { History, HISTORY_LIMITS } from "../../src/app/history";

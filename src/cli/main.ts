@@ -9,7 +9,7 @@ import { DEFAULT_AGENT, keyKind, knownAgents, knownCredentialSources, typedKeyPr
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
-import { attachBundled, offBundled } from "../app/bundled-kinds";
+import { attachBundled, offBundled, type BundledRead } from "../app/bundled-kinds";
 import { channelChecks, checkFields, messengerSetup } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
 import { releasedImageFor } from "../app/agent-images";
@@ -22,7 +22,7 @@ import { askDaemonMicrosandbox, microvmRuntime } from "../app/runtime-services";
 import { attachPet } from "../app/attach";
 import { HouseholdError, OwnerError } from "../core/errors";
 import { callerOwner, channelName, defaultPet, shownKind } from "../core/channels";
-import { findHouse, petDisplay } from "../core/household";
+import { findHouse, petDisplay, type Household } from "../core/household";
 import { formatEndpoint } from "../core/network-policy";
 import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
@@ -175,25 +175,46 @@ async function signInByDevice(sources: readonly StartedSource[], name: string, n
   await device.flow.inTerminal(name, say, note);
 }
 
-async function startOnboarding(paths: Paths, config: ConfigStore, sources: readonly StartedSource[]): Promise<void> {
+async function startOnboarding(paths: Paths, config: ConfigStore, sources: readonly StartedSource[], registry: ChannelRegistry, withPlugins: () => Promise<BundledRead[]>): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
-  const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API;
-  const messengers = messengerSetup(telegramApi);
+  const messengers = messengerSetup();
+  const read = await withPlugins();
+  const daemonUp = async () => (await callControl(paths.socket, "/status")) !== undefined;
+  /**
+   * Where the setup of the plugin whose kind `kind` is answers `what` (`/api/plugins/<id>/setup/…`): a messenger plugin's
+   * setup runs in the daemon (its token asked of its service there), which is started first when it does not run yet.
+   */
+  const setupPath = async (kind: string, what: string) => {
+    const plugin = read.find((each) => each.kinds.includes(kind));
+    if (!plugin?.on) throw new HouseholdError(plugin ? `plugin ${plugin.label} is ${plugin.failed ? "not working (`house plugin ls` says why)" : `off: turn it on first (\`house plugin enable ${plugin.id}\`)`}` : `no messenger sets up channels of kind ${kind}`);
+    if (!(await daemonUp())) await runDaemon(paths);
+    return `/api/plugins/${encodeURIComponent(plugin.id)}/setup/${what}`;
+  };
+  // Core's kinds' checks and the plugins' as they describe them (a token's shape): the daemon asks the service.
+  const checks = () => new Map([...channelChecks(), ...registry.checks()]);
+  const ref = (household: Household, house: string, index: number) => config.channelRef(household, house, index);
   await onboard({
     terminal: consoleTerminal(), config, capacity: hostCapacity(),
     async checkBot(token, household, house, kind, chat) {
-      const checked = await checkFields(knownChannelKinds(), channelChecks(telegramApi), kind, { token }, { household, house, ...(chat ? { chat } : {}), ref: (read, house, index) => config.channelRef(read, house, index) });
-      return { ...checked, bot: await messengers.botName(checked.own.token ?? token) };
+      // Whose bot it is and the workspace's other channels on it, from the config; then the daemon asks the messenger
+      // (the bot, its Threaded Mode) and says its name.
+      const checked = await checkFields(registry.kinds(), checks(), kind, { token }, { household, house, ...(chat ? { chat } : {}), ref, platforms: registry.platforms() });
+      const { name } = await api<{ name: string }>(paths, "POST", await setupPath(kind, "bot-name"), { house, kind, token: checked.own.token ?? token });
+      return { ...checked, bot: name };
     },
-    botName: (token) => messengers.botName(token, 3000),
+    // A configured bot's name, from the daemon when it runs (nothing is started for it).
+    botName: async (token, house, kind) => {
+      if (!(await daemonUp())) return undefined;
+      return (await api<{ name: string }>(paths, "POST", await setupPath(kind, "bot-name"), { house, kind, token })).name;
+    },
     async checkSlack(tokens, member, household, house) {
-      const checked = await checkFields(knownChannelKinds(), channelChecks(telegramApi), "slack-private", tokens, { household, house, ref: (read, house, index) => config.channelRef(read, house, index) });
+      const checked = await checkFields(registry.kinds(), checks(), "slack-private", tokens, { household, house, ref, platforms: registry.platforms() });
       const found = await messengers.memberDm(checked.own.token!, member);
       return { ...checked, chat: found.chat, owner: found.owner };
     },
-    // With a daemon running, its own setup wait watches the bot (one reader per bot); without one, nothing else reads it.
-    watch: async (token, options) => ((await callControl(paths.socket, "/status")) !== undefined ? daemonWatch(paths)(token, options) : messengers.watch(token, options)),
-    checkGroup: messengers.checkGroup,
+    // The daemon's own setup wait watches the bot (one reader per bot), under its plugin's setup.
+    watch: async (token, options) => daemonWatch(paths, { path: (kind) => setupPath(kind, "watch") })(token, options),
+    checkGroup: async (token, chat, house, kind) => api(paths, "POST", await setupPath(kind, "check-chat"), { house, kind, token, chat }),
     codexLogin: (name) => signInByDevice(sources, name),
     claudeSignin: (name, terminal) => signInClaude(terminal, paths, name),
     claudeHere: async () => Bun.which("claude") !== null,
@@ -219,7 +240,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, sources: reado
 
 async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
-    paths, config, agents: knownAgents(), run: runCommand, messengers: messengerSetup(process.env.HOUSEHOLD_TELEGRAM_API),
+    paths, config, agents: knownAgents(), run: runCommand, messengers: messengerSetup(),
     released: (tag, contextDir) => releasedImageFor(tag, contextDir), systemTmp: tmpdir(),
   });
   for (const { ok, text, warning } of findings) say(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);
@@ -412,7 +433,7 @@ async function main(argv: string[]): Promise<void> {
   // to ask) those of the bundled plugins the config wants on, as the daemon knows them.
   const registry = new ChannelRegistry();
   // Its platforms too: an owner on a platform of a bundled plugin on is checked as the daemon checks it.
-  const config = householdConfig(paths.configFile, configCheck(knownAgents(), undefined, registry.platforms), undefined, registry.kinds);
+  const config = householdConfig(paths.configFile, configCheck(knownAgents(), undefined, registry.platforms, registry.kinds), undefined, registry.kinds);
   const withPlugins = () => attachBundled(registry, async () => (await householdConfig(paths.configFile).load()).plugins);
   // The credential sources, started once for this process: its one refresher of the logins Household keeps on the host
   // (a device sign-in renews an expired one).
@@ -421,7 +442,7 @@ async function main(argv: string[]): Promise<void> {
   const { command, args } = normalizeCommand(givenCommand, givenArgs);
 
   if (command === "start" && args.length === 0) return runDaemon(paths);
-  if (command === "onboard" && args.length === 0) return startOnboarding(paths, config, sources);
+  if (command === "onboard" && args.length === 0) return startOnboarding(paths, config, sources, registry, withPlugins);
   if (command === "update" && args.length <= 1) { await update({ tag: args[0] }); return; }
   if (command === "status" && args.length === 0) return status(paths);
   if (command === "dashboard" && args.length === 0) return dashboard(paths, !values["no-open"]);
@@ -530,14 +551,15 @@ async function main(argv: string[]): Promise<void> {
     await withPlugins();
     const spec = registry.kinds().get(kind);
     if (spec?.callerOwner !== undefined) throw new UsageError(`a channel of kind ${kind} (${spec.label}) has its own commands, which ask whom its callers speak as: house endpoint add`);
+    // The shell's history and the process list keep a command line: a bot token is pasted (hidden) or piped in, whatever
+    // the kind, said before anything is asked of a daemon.
+    if (values.token !== undefined) throw new UsageError("a bot token never goes on the command line, where the shell's history and the process list keep it: leave --token out, and paste it when asked (hidden) or pipe it in");
     // A kind a plugin brings is known only to the running Household: added through its API, its plugin's checks run
     // there (and a plugin that is off or failed is said so). Its fields are given with --setting <field>=<value>.
     if (!knownChannelKinds().has(kind)) {
       say(await addPluginChannel(paths, args[1]!, { kind, chat, ...(pets ? { pets } : {}), ...(first ? { default: first } : {}), ...(name ? { name } : {}), ...(values.note ? { note: values.note } : {}), ...(values.setting ? { setting: values.setting } : {}) }));
       return;
     }
-    // The shell's history and the process list keep a command line: a bot token is pasted (hidden) or piped in.
-    if (values.token !== undefined) throw new UsageError("a bot token never goes on the command line, where the shell's history and the process list keep it: leave --token out, and paste it when asked (hidden) or pipe it in");
     // A kind whose app also has an app-level token (Socket Mode) takes both as secrets.
     const twoTokens = knownChannelKinds().get(kind)?.fields.some((field) => field.key === "appToken") === true;
     if (values["app-token"] !== undefined && (values["app-token"] !== "-" || !twoTokens)) throw new UsageError(twoTokens ? "an app-level token never goes on the command line, where the shell's history and the process list keep it: give --app-token - and paste it when asked (hidden), or pipe both tokens in, one per line" : `--app-token is not one of ${kind}'s`);
@@ -546,7 +568,7 @@ async function main(argv: string[]): Promise<void> {
     // The web's checks: the token's shape, then Telegram (the bot, Threaded Mode), one bot per house by its id.
     if (twoTokens && !values["app-token"]) throw new UsageError("this kind needs its app-level token too: give --app-token - and paste it when asked (hidden). You can also configure it through Channels in the admin.");
     const given = twoTokens ? await appTokens() : { token: await readStdin() };
-    const { own, also } = await checkFields(knownChannelKinds(), channelChecks(process.env.HOUSEHOLD_TELEGRAM_API), kind, given, { household, house: args[1]!, ref: (read, house, index) => config.channelRef(read, house, index) });
+    const { own, also } = await checkFields(knownChannelKinds(), channelChecks(), kind, given, { household, house: args[1]!, ref: (read, house, index) => config.channelRef(read, house, index) });
     await config.addChannel(args[1]!, { kind, ...own, chat: chat.trim(), pets, default: first, name, note: values.note?.trim() || undefined }, also);
     say(`workspace '${args[1]}' is in chat ${chat} (bots: ${pets?.join(", ") || "none yet"})`);
     return notifyDaemon(paths);

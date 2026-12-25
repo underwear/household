@@ -12,7 +12,7 @@ import { runCommand } from "../../src/infra/process";
 import { MICROSANDBOX_VERSION } from "../../src/infra/microsandbox-runtime";
 import { tempDir, waitFor } from "../helpers";
 import { FIXTURE } from "./household-fixture";
-import { A, B, CORE_A, ENDPOINT, ENDPOINT_TOKEN, GUEST, OWNER, QUEUED_THROUGH_ENDPOINT, S, VM_A, VM_B, VM_S, configSnapshot, localPlugin, exported, baseline, live, LIVE, LIVE_HTTP_OFF, endpointProblem, gateFixture, given, snapshot, spiedPlugins, unchanged, unspy, type Gate, type Source, type Spied } from "./plugins-gate-fixture";
+import { A, B, CORE_A, ENDPOINT, ENDPOINT_TOKEN, GUEST, OWNER, QUEUED_THROUGH_ENDPOINT, S, VM_A, VM_B, VM_S, configSnapshot, localPlugin, exported, baseline, live, LIVE, LIVE_HTTP_OFF, endpointProblem, gateFixture, given, noPilots, snapshot, spiedPlugins, unchanged, unspy, type Gate, type Source, type Spied } from "./plugins-gate-fixture";
 
 /*
  * The step-3 gate's scenarios (p3-design.md §10) for the pilots on and off in a running Household, on the gate's seed
@@ -46,7 +46,7 @@ export function gateRows(source: Source): void {
       const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
       for (const variant of source === "bundled" ? ["none bundled", "both off"] as const : ["both off"] as const) {
         if (variant === "both off") { await g.config.setPlugin("http-channel", { enabled: false }); await g.config.setPlugin("memory", { enabled: false }); }
-        const running = await g.start(variant === "none bundled" ? { plugins: { bundled: [] } } : {});
+        const running = await g.start(variant === "none bundled" ? { plugins: { bundled: noPilots() } } : {});
         try {
           unchanged(g, before);
           // Household runs: its status, its API, the admin's page.
@@ -58,7 +58,7 @@ export function gateRows(source: Source): void {
           expect((await fetch((status.web as { url: string }).url)).status).toBe(200);
           // `house doctor`: nothing wrong (its runtime answers as the pinned one); the endpoint and its owner said, as warnings.
           const msb = async (args: string[]) => ({ ok: true, stdout: args[0] === "--version" ? `msb ${MICROSANDBOX_VERSION}` : "", stderr: "" });
-          const findings = await doctor({ paths: g.paths, config: g.config, agents: g.agents, run: healthy, msb, released: async () => "released", messengers: { checkBots: async () => [] }, ...(variant === "none bundled" ? { bundled: [] } : {}) });
+          const findings = await doctor({ paths: g.paths, config: g.config, agents: g.agents, run: healthy, msb, released: async () => "released", messengers: { checkBots: async () => [] }, ...(variant === "none bundled" ? { bundled: noPilots() } : {}) });
           expect(findings.filter(({ ok }) => !ok)).toEqual([]);
           const warned = findings.filter((finding) => (finding as { warning?: true }).warning).map(({ text }) => text);
           expect(warned).toContainEqual(variant === "none bundled"

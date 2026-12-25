@@ -3,7 +3,6 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { householdConfig } from "../../src/app/kinds";
 import { messengerSetupRoutes, onboardingSetups } from "../../src/app/messenger-setup-routes";
-import { knownChannelKinds } from "../../src/app/kinds";
 import { Onboarding } from "../../src/app/onboarding";
 import { routeSegments } from "../../src/core/plugin-route-paths";
 import { tempDir, waitFor } from "../helpers";
@@ -50,9 +49,11 @@ describe("a messenger plugin's setup, served by core", () => {
     expect(await call("POST", "/api/plugins/rooms/setup/bot-name", { house: "work", kind: "rooms-chat", token: TOKEN })).toEqual({ status: 200, body: { name: "@rooms_bot <b>(the bot)</b>" } });
     expect(await call("POST", "/api/plugins/rooms/setup/check-chat", { house: "work", kind: "rooms-chat", token: TOKEN, chat: "r-closed" })).toEqual({ status: 200, body: { id: "r-closed", title: "Room r-closed", problems: ["the room is closed to bots"] } });
     expect(await call("POST", "/api/plugins/rooms/setup/resolve-chat", { house: "work", kind: "rooms-chat", fields: { token: TOKEN }, member: "u7" })).toEqual({ status: 200, body: { chat: "dm-u7", owner: "u7", url: "https://rooms.example/dm/u7" } });
-    // Its own kinds only; an unknown workspace; a body that is not the route's.
+    // Its own kinds only; a new workspace's name (the setup makes it at its end), never one that is no name; a body that
+    // is not the route's.
     expect(await call("POST", "/api/plugins/rooms/setup/bot-name", { house: "work", kind: "telegram-private", token: TOKEN })).toMatchObject({ status: 400, body: { error: "plugin Rooms sets up rooms-chat, not telegram-private" } });
-    expect(await call("POST", "/api/plugins/rooms/setup/bot-name", { house: "nowhere", kind: "rooms-chat", token: TOKEN })).toMatchObject({ status: 404 });
+    expect(await call("POST", "/api/plugins/rooms/setup/bot-name", { house: "nowhere", kind: "rooms-chat", token: TOKEN })).toMatchObject({ status: 200 });
+    expect(await call("POST", "/api/plugins/rooms/setup/bot-name", { house: "No/where", kind: "rooms-chat", token: TOKEN })).toMatchObject({ status: 400, body: { error: expect.stringContaining("invalid workspace name") } });
     // The kind is weighed before anything else of the request.
     expect(await call("POST", "/api/plugins/rooms/setup/bot-name", { house: "nowhere", kind: "telegram-private", token: TOKEN })).toMatchObject({ status: 400, body: { error: "plugin Rooms sets up rooms-chat, not telegram-private" } });
     expect(await call("POST", "/api/plugins/rooms/setup/bot-name", { house: "work", kind: "rooms-chat", token: TOKEN, extra: 1 })).toMatchObject({ status: 400 });
@@ -105,28 +106,21 @@ describe("a messenger plugin's setup, served by core", () => {
     expect(await call("POST", "/api/plugins/rooms/setup/bot-name", { house: "work", kind: "rooms-chat", token: TOKEN })).toMatchObject({ status: 409, body: { error: expect.stringContaining("plugin Rooms is off") } });
   });
 
-  test("core's onboarding sends a plugin's kind to its setup, core's kinds to core's messengers, and refuses any other: a plugin's credential never reaches a core service", async () => {
+  test("core's onboarding sends a plugin's kind to its setup, and refuses any other: a plugin's credential never reaches anything but its plugin", async () => {
     const { host } = await setupApi();
-    const asked: string[] = [];
-    const core = {
-      watch: async (token: string) => { asked.push(`core watch ${token}`); return "timeout" as const; },
-      checkGroup: async (token: string, chat: string) => { asked.push(`core check ${token}`); return { id: chat, title: "", problems: [] }; },
-    };
-    const setups = onboardingSetups({ setupFor: (kind) => host.setupFor(kind), offOwner: (kind) => host.offOwner("kind", kind), coreKinds: knownChannelKinds, core });
+    const setups = onboardingSetups({ setupFor: (kind) => host.setupFor(kind), offOwner: (kind) => host.offOwner("kind", kind) });
     const options = (kind: string) => ({ kind, group: false, signal: AbortSignal.timeout(5_000), timeoutMs: 50, onContact() {}, onGroup() {} });
     // Its own kind: the plugin's setup (it times out here, nobody writes).
     expect(await setups.watch(TOKEN, options("rooms-chat"))).toBe("timeout");
     expect(await setups.checkGroup(TOKEN, "r1", "rooms-chat")).toMatchObject({ id: "r1", title: "Room r1" });
-    // A core kind: core's.
-    await setups.watch("123:core", options("telegram-private"));
-    await setups.checkGroup("123:core", "-100", "telegram-group");
-    expect(asked).toEqual(["core watch 123:core", "core check 123:core"]);
+    // A kind no plugin on sets up (core's own kinds have no watch now): refused.
+    await expect(setups.watch("123:core", options("slack-private"))).rejects.toThrow("no messenger sets up channels of kind slack-private");
+    await expect(setups.checkGroup("123:core", "-100", "slack-private")).rejects.toThrow("no messenger sets up channels of kind slack-private");
     // The plugin off: its kind is refused, said with its plugin; never core's messengers.
     await host.disable("rooms");
     await expect(setups.watch(TOKEN, options("rooms-chat"))).rejects.toThrow("plugin Rooms is off");
     await expect(setups.checkGroup(TOKEN, "r1", "rooms-chat")).rejects.toThrow("plugin Rooms is off");
     await expect(setups.watch(TOKEN, options("nobody-chat"))).rejects.toThrow("no messenger sets up channels of kind nobody-chat");
-    expect(asked).toHaveLength(2);
   });
 
   test("what a plugin's watch tells after it was turned off (while it drains) reaches nobody", async () => {

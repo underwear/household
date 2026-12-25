@@ -1,7 +1,6 @@
-import type { SeenChat } from "../../core/channel";
-import type { WatchChats } from "../../core/channels";
-import { BotApi, TelegramError } from "./bot-api";
-import { pause } from "./pause";
+import type { SeenChat } from "../../plugin-api/index.ts";
+import { BotApi, isTelegramError, telegramError } from "./bot-api.ts";
+import type { TelegramRuntime } from "./runtime.ts";
 
 /** How many chats are kept, and how much of a title (it is cut again where it is shown). */
 const MAX_CHATS = 200;
@@ -110,55 +109,56 @@ export class SeenChats {
   }
 }
 
+/** How a list of a bot's chats is asked for (the setup's `watchChats`): Household holds the bot's lock meanwhile. */
+export interface WatchChatsOptions { signal: AbortSignal; timeoutMs: number; maxUpdates: number; seen: (chats: SeenChat[]) => void }
+
 /**
- * The chats bot `token` sees, read with getUpdates while no channel runs it (`WatchChats`): what Telegram kept for it
- * (up to a day back) first, then what comes, until the time or the updates allowed are used up or `signal` aborts.
- * What it read is confirmed to Telegram as it goes and once more at the end, so a channel made afterwards does not get
- * it again: the messages written to make a group show here never reach a bot later. A 409 (another client polls this
- * bot) ends it with that error, confirming nothing (that would cut the other's poll short); a network failure is
+ * The chats bot `token` sees, read with getUpdates while no channel runs it (the setup's `watchChats`): what Telegram
+ * kept for it (up to a day back) first, then what comes, until the time or the updates allowed are used up or `signal`
+ * aborts. What it read is confirmed to Telegram as it goes and once more at the end, so a channel made afterwards does
+ * not get it again: the messages written to make a group show here never reach a bot later. A 409 (another client polls
+ * this bot) ends it with that error, confirming nothing (that would cut the other's poll short); a network failure is
  * waited out (1 s doubling to 30 s).
  */
-export function watchChats(apiBase?: string): WatchChats {
-  return async (token, { signal, timeoutMs, maxUpdates, seen }) => {
-    const api = new BotApi(token, apiBase);
-    const chats = new SeenChats();
-    const deadline = Date.now() + timeoutMs;
-    let offset = 0;
-    let read = 0;
-    let wait = 1000;
-    try {
-      while (!signal.aborted) {
-        const left = deadline - Date.now();
-        if (left <= 0) return "timeout";
-        if (read >= maxUpdates) return "full";
-        const seconds = Math.max(0, Math.min(POLL_SECONDS, Math.floor(left / 1000)));
-        let updates: unknown;
-        try {
-          updates = await api.call<unknown>("getUpdates", { offset, timeout: seconds, limit: Math.min(100, maxUpdates - read), allowed_updates: WATCHED }, { timeoutMs: (seconds + 10) * 1000, signal });
-        } catch (error) {
-          if (signal.aborted) return "stopped";
-          if (!(error instanceof TelegramError && error.code === 0)) {
-            if (error instanceof TelegramError && error.code === 409) offset = 0; // another client's: never cut its poll short
-            throw error;
-          }
-          await pause(Math.min(wait, Math.max(0, deadline - Date.now())), signal); // cancelling never waits it out
-          wait = Math.min(wait * 2, 30_000);
-          continue;
+export async function watchChats(runtime: TelegramRuntime, token: string, { signal, timeoutMs, maxUpdates, seen }: WatchChatsOptions): Promise<"timeout" | "full" | "stopped"> {
+  const api = new BotApi(runtime, token);
+  const chats = new SeenChats();
+  const deadline = Date.now() + timeoutMs;
+  let offset = 0;
+  let read = 0;
+  let wait = 1000;
+  try {
+    while (!signal.aborted) {
+      const left = deadline - Date.now();
+      if (left <= 0) return "timeout";
+      if (read >= maxUpdates) return "full";
+      const seconds = Math.max(0, Math.min(POLL_SECONDS, Math.floor(left / 1000)));
+      let updates: unknown;
+      try {
+        updates = await api.call<unknown>("getUpdates", { offset, timeout: seconds, limit: Math.min(100, maxUpdates - read), allowed_updates: WATCHED }, { timeoutMs: (seconds + 10) * 1000, signal });
+      } catch (error) {
+        if (signal.aborted) return "stopped";
+        if (!(isTelegramError(error) && error.code === 0)) {
+          if (isTelegramError(error) && error.code === 409) offset = 0; // another client's: never cut its poll short
+          throw error;
         }
-        wait = 1000;
-        if (!Array.isArray(updates)) throw new TelegramError("getUpdates", 0, "unreadable answer");
-        for (const update of updates) {
-          const id = fields(update)?.update_id;
-          if (Number.isSafeInteger(id)) offset = Math.max(offset, (id as number) + 1);
-          chats.see(update, Date.now());
-          read++;
-        }
-        seen(chats.list());
+        await runtime.pause(Math.min(wait, Math.max(0, deadline - Date.now())), signal); // cancelling never waits it out
+        wait = Math.min(wait * 2, 30_000);
+        continue;
       }
-      return "stopped";
-    } finally {
-      // The last read confirmed (the next getUpdates with its offset does that); what it answers is left for later.
-      if (offset > 0) await api.call("getUpdates", { offset, timeout: 0, limit: 1 }, { timeoutMs: CONFIRM_MS }).catch(() => undefined);
+      wait = 1000;
+      if (!Array.isArray(updates)) throw telegramError(runtime.lib, "getUpdates", 0, "unreadable answer");
+      for (const update of updates) {
+        const id = fields(update)?.update_id;
+        if (Number.isSafeInteger(id)) offset = Math.max(offset, (id as number) + 1);
+        chats.see(update, Date.now());
+        read++;
+      }
+      seen(chats.list());
     }
-  };
+    return "stopped";
+  } finally {
+    // The last read confirmed (the next getUpdates with its offset does that); what it answers is left for later.
+    if (offset > 0) await api.call("getUpdates", { offset, timeout: 0, limit: 1 }, { timeoutMs: CONFIRM_MS }).catch(() => undefined);
+  }
 }

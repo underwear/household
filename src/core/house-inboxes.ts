@@ -181,6 +181,7 @@ export class InboxPollError extends Error {}
  */
 export function inboxBotFindings(houses: House[]): { house: string; bot: string; message: string; reason: string }[] {
   // A channel this build cannot read runs no bot: its token is only what the file holds there.
+  // plugin-ids: the Telegram inbox source stays core's until step 5 (P5.7): it weighs Telegram's channels' bots
   const used = new Set(houses.flatMap(h => h.channels.filter(c => !c.unavailable && (c.kind === "telegram-private" || c.kind === "telegram-dm" || c.kind === "telegram-group" || c.kind === "telegram-plain-group")).map(c => c.token.split(":")[0])));
   const found: { house: string; bot: string; message: string; reason: string }[] = [];
   for (const house of houses) for (const [index, inbox] of (house.inboxes ?? []).entries()) {

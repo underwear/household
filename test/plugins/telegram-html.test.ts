@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { telegramHtml, splitFormatted } from "../../src/channel-adapters/telegram/html";
+import { telegramHtml, splitFormatted } from "../../src/plugins/telegram/html.ts";
 
 test("HTML decodes entities once and keeps UTF16 offsets in nested formatting", () => {
   const value = telegramHtml('😀 <b>A &amp; <i>B</i></b> &lt; &quot; &#x1f600; &amp;lt;');

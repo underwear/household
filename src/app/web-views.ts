@@ -360,12 +360,10 @@ export interface DeviceLoginView {
   code: string;
 }
 
-/** A Telegram bot checked for the setup, and the wait for its first message (by `id`). */
+/** A messenger's new bot checked for the setup, and the wait for its first message (by `id`): its plugin's setup's answer. */
 export interface BotListenView {
   id: string;
   bot: string;
-  /** Opens the chat with the bot. */
-  link: string;
 }
 
 export type { LoginStatus as DeviceLoginStatus, ListenStatus as BotListenStatus } from "./onboarding";
