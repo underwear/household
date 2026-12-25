@@ -8,18 +8,22 @@ import type { PluginContext, PluginLib, PluginSocket } from "../../src/core/plug
 import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
 import { SlackWebApi } from "../../src/channel-adapters/slack/api";
 import { SlackSocketMode } from "../../src/channel-adapters/slack/socket";
+import { bunTransport, type SlackTransport } from "../../src/channel-adapters/slack/transport";
 import { TelegramBot, TelegramChannel } from "../../src/channel-adapters/telegram";
 import { keyboard } from "../../src/channel-adapters/telegram/keyboard";
 import type { FileRef } from "../../src/core/attachment";
 import type { InboundMessage, Place, PostRef } from "../../src/core/channel";
-import type { ChannelConfig } from "../../src/core/channels";
+import { channelKey, petPlaceKey, type ChannelConfig } from "../../src/core/channels";
+import { Chat } from "../../src/app/chat";
+import { Dialogs } from "../../src/app/dialogs";
+import { FakeChannel } from "../app/fake-channel";
 import type { House } from "../../src/core/household";
 import { EventLog } from "../../src/infra/event-log";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeTelegram } from "../fake-telegram";
 import { tempDir, waitFor } from "../helpers";
 import { roomsHost } from "../plugins/rooms-kit";
-import { httpChannelHost } from "../plugins/http-channel-kit";
+import { httpChannelHost, withHttpKinds } from "../plugins/http-channel-kit";
 import { ROOMS_MAX_DOWNLOAD, ROOMS_NOTICE } from "../plugins/fixture-messenger";
 import { messengerContract, type ContractRig, type Person } from "../plugins/messenger-contract";
 import { fakeSlack, rawSocketServer } from "./slack-fake";
@@ -43,7 +47,7 @@ const TG_PEOPLE: Record<Person, { id: number; is_bot: false; first_name: string 
 messengerContract({
   name: "Telegram",
   noticeMarker: "🏠 Household:",
-  gaps: { O7: "P4.2: a post's 429 beyond 30 s is thrown as Telegram's own error, not RateLimited (status calls already map it)" },
+  configured: async () => ({ kinds: knownChannelKinds, channel: { kind: "telegram-group", token: TG_TOKEN, chat: String(TG_GROUP), pets: ["sibling"] } }),
   async open(): Promise<ContractRig> {
     const api = fakeTelegram(TG_TOKEN);
     const state = new Map<string, string>();
@@ -71,6 +75,7 @@ messengerContract({
       bigFile: () => ({ kind: "document", file: "BIGFILE" as FileRef, name: "big.bin", size: 21 * 1024 * 1024 }),
       // Its long poll hangs: Telegram answers nothing for a minute.
       stall: async () => { await waitFor(() => api.sent("getUpdates").length > 0); api.slow("getUpdates", 60_000); await Bun.sleep(1_200); },
+      uploaded: async () => new Uint8Array(await (api.messages.findLast((message) => message.document)!.document as Blob).arrayBuffer()),
       extraField: () => openChannels({ state: new SqliteStore(":memory:"), events: eventLog(), telegramApi: api.url })([workHouse([{ kind: "telegram-group", token: TG_TOKEN, chat: String(TG_GROUP), pets: [], fields: { futureSetting: "on" } }])]).get("work")?.get(`telegram-group:${TG_GROUP}`),
       close: async () => { await channel.stop(); api.stop(); },
     };
@@ -86,6 +91,7 @@ const SLACK_PEOPLE: Record<Person, string> = { a: "UANN", b: "UBOB" };
 messengerContract({
   name: "Slack",
   noticeMarker: "🏠 *Household*",
+  configured: async () => ({ kinds: knownChannelKinds, channel: { kind: "slack-private", token: SLACK_BOT, appToken: SLACK_APP, chat: "TTEST:DTEST", pets: ["sibling"] } }),
   // Per the review (p4-design.md §4.6): parseInbound drops what a message shares, so nothing relayed reaches a bot.
   notApplicable: { O4: "a shared message's content never reaches a bot (the typed text alone does): there is no relayed content to mark" },
   gaps: { O6: "P4.3b: its socket waits up to 30 s for a peer's close frame (its own transport); ctx.net.socket's close wait is at most 1 s" },
@@ -94,7 +100,10 @@ messengerContract({
     const raw = rawSocketServer({ onOpen: (connection) => connection.text(JSON.stringify({ type: "hello", num_connections: 1, debug_info: { host: "applink-raw" }, connection_info: { app_id: "ATEST" } })) });
     const fake = fakeSlack({ socketUrl: () => `ws://127.0.0.1:${raw.port}/link/` });
     const state = new SqliteStore(":memory:");
-    const bot = new SlackBot({ token: SLACK_BOT, appToken: SLACK_APP, state, log: { info() {}, error() {} }, api: new SlackWebApi(SLACK_BOT, fake.api), socket: () => new SlackSocketMode({ appToken: SLACK_APP, apiBase: fake.api }) });
+    // Slack's file host goes to the fake too (its upload URL), as the Slack client's own tests send it.
+    const real = bunTransport();
+    const transport: SlackTransport = { fetch: (url, init) => real.fetch(String(url).replace("https://files.slack.com", `http://127.0.0.1:${fake.port}`), init), socket: (url, init) => real.socket(url, init) };
+    const bot = new SlackBot({ token: SLACK_BOT, appToken: SLACK_APP, state, log: { info() {}, error() {} }, api: new SlackWebApi(SLACK_BOT, fake.api), socket: () => new SlackSocketMode({ appToken: SLACK_APP, apiBase: fake.api }), transport });
     const channel = new SlackChannel(bot, "TTEST:DTEST");
     const received: InboundMessage[] = [];
     channel.start(async (message) => void received.push(message));
@@ -123,6 +132,7 @@ messengerContract({
       bigFile: () => ({ kind: "document", file: "slack.TTEST.DTEST.file.FBIG1" as FileRef, name: "big.bin", size: 21 * 1024 * 1024 }),
       // Its socket's peer answers no close frame: stop() waits at most its close wait, then cuts the connection.
       stall: async () => {},
+      uploaded: async () => Uint8Array.from(Buffer.from(fake.http.findLast((call) => call.path.startsWith("/upload/"))!.body.replace(/^bytes:/, ""), "hex")),
       extraField: () => openChannels({ state: new SqliteStore(":memory:"), events: eventLog() })([workHouse([{ kind: "slack-private", token: SLACK_BOT, chat: "TTEST:DTEST", pets: [], fields: { appToken: SLACK_APP, futureSetting: "on" } }])]).get("work")?.get("slack-private:TTEST:DTEST"),
       close: async () => { raw.stop(); await channel.stop(); fake.stop(); },
     };
@@ -156,14 +166,17 @@ const freePort = () => { const server = Bun.serve({ port: 0, hostname: "127.0.0.
 messengerContract({
   name: "HTTP endpoint (bundled plugin)",
   noticeMarker: "",
+  configured: async () => ({ kinds: withHttpKinds, channel: { kind: "http-endpoint", token: HTTP_TOKENS.a, chat: "homepod", port: 8790, replyText: "Got it.", pets: ["sibling"] } }),
   notApplicable: {
     O1: "one-way: it shows no buttons (a post with choices is refused), so nothing is pressed",
     O2: "one-way: nothing is pressed",
     O4: "a request carries its caller's own text only",
     O7: "it calls no platform: it answers the requests it is sent",
     O8: "it takes no files and sends none",
-    O3: "one-way: it posts only into the answer of the request a turn answers, and shows no card; Household's words about that request join the answer as plain text",
   },
+  // It shows no cards, so this is no question of authority; but an owner reading a one-way answer cannot tell Household's
+  // words from the bot's. Its answer's format stays as it is for now (a marker for it is in the backlog).
+  gaps: { O3: "no slice yet: Household's notices are appended to a one-way answer as plain text, so an owner cannot tell Household's words from the bot's" },
   async open(): Promise<ContractRig> {
     const port = freePort();
     const house = { name: "work", features: { httpChannels: true }, network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [] }, channels: [] } as unknown as House;
@@ -201,6 +214,7 @@ const ROOMS_PEOPLE: Record<Person, { id: string; name: string }> = { a: { id: "u
 messengerContract({
   name: "Rooms (fixture messenger plugin)",
   noticeMarker: ROOMS_NOTICE,
+  configured: async () => { const kit = await roomsHost(); return { kinds: () => kit.registry.kinds(), channel: { kind: "rooms-chat", token: ROOMS_TOKEN, chat: "r1", pets: ["sibling"] }, close: kit.stop }; },
   async open(): Promise<ContractRig> {
     const house = { name: "work", features: {}, network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [] }, channels: [] } as unknown as House;
     const kit = await roomsHost({ houses: () => [house] });
@@ -226,6 +240,7 @@ messengerContract({
       // Its long poll takes two seconds to notice a stop.
       stall: async () => { kit.platform.pollEndMs = 2_000; },
       extraField: () => messenger.reconcile(wanted({ futureSetting: "on" }), new Set()).get("work/rooms-chat:r1"),
+      uploaded: async () => kit.platform.uploads.at(-1)!,
       close: async () => { await channel.stop(); await kit.stop(); },
     };
   },
@@ -278,5 +293,41 @@ test("O6 with ctx.net.socket: a messenger plugin's stop that waits for its socke
   } finally {
     await host.stopAll();
     raw.stop();
+  }
+}, 15_000);
+
+// ---- O1 host-enforced (P4.1a): a plugin channel's press naming another channel's post is dropped by core ----------
+
+test("O1 host-enforced: a messenger plugin's press naming another channel's post is dropped, never reaching the bot; that channel's own press does", async () => {
+  const DM: ChannelConfig = { kind: "telegram-private", token: "telegram-work", chat: "1", pets: ["sibling"] };
+  const ROOM: ChannelConfig = { kind: "rooms-chat", token: ROOMS_TOKEN, chat: "r1", pets: ["sibling"] };
+  const house = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [{ platform: "telegram", id: "1" }, { platform: "rooms", id: "u1" }] }, channels: [DM, ROOM] } as unknown as House;
+  const kit = await roomsHost({ houses: () => [house] });
+  const rooms = kit.host.messengerMap().get("rooms-chat")!.reconcile([{ id: "work/rooms-chat:r1", house, key: channelKey(ROOM), config: ROOM }], new Set()).get("work/rooms-chat:r1")!.channel!;
+  const dm = new FakeChannel();
+  dm.isSender = () => true;
+  const sent: string[] = [];
+  const lines: string[] = [];
+  const events = new EventLog(join(tempDir(), "events.jsonl"), (line) => lines.push(line));
+  const chat = new Chat({
+    send: (_house, pet, draft) => { sent.push(`${pet}: ${draft.text}`); return { activity: "idle", queued: 1 }; },
+    answered() {}, fenced: () => undefined, reject: () => true, interrupt: async () => ({ status: "stopped" }),
+  }, () => new Map([["work", new Map([[channelKey(DM), { channel: dm }], [channelKey(ROOM), { channel: rooms }]])]]), events, new Dialogs(events), new SqliteStore(":memory:"), undefined, { known: { kinds: () => kit.registry.kinds(), platforms: () => kit.registry.platforms() } });
+  try {
+    await chat.setHouses([house]);
+    await waitFor(() => kit.platform.listeners.has("1111"), 5_000);
+    const reply = await chat.reply("work", "sibling", "Pasta?", [["Pasta"]], "c1");
+    const post = dm.calls.length ? `post-${dm.calls.length}` : "";
+    expect(reply.channel).toBe("c1");
+    // The plugin's channel names the DM's post: core drops it, says so once, and the bot hears nothing.
+    kit.platform.deliver("1111", { type: "forged-press", room: "r1", answersTo: post, user: { id: "u1", name: "Ann" } });
+    await waitFor(() => lines.some((line) => line.includes("on a post that channel did not make was ignored")), 5_000);
+    expect(sent).toEqual([]);
+    // The DM's own press on it goes to the bot.
+    await dm.press(post, 0, "Pasta", { place: petPlaceKey("sibling", channelKey(DM)) });
+    expect(sent.map((line) => line.startsWith("sibling:"))).toEqual([true]);
+  } finally {
+    await chat.stop();
+    await kit.stop();
   }
 }, 15_000);

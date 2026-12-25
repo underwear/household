@@ -15,6 +15,8 @@ export class RoomsPlatform {
   readonly posted = new Map<number, { room: string; text: string; buttons?: Choices }>();
   /** The next answers to a send: a number is a rate limit for that many seconds (the platform's 429). */
   readonly refusals: number[] = [];
+  /** The bytes of each file the bot sent, in order. */
+  readonly uploads: Uint8Array[] = [];
   /** Files people sent, by id: their bytes. */
   readonly files = new Map<string, Uint8Array>();
   /** The bots it knows, by token: their id and name. */
@@ -44,7 +46,9 @@ export class RoomsPlatform {
 export type RoomUpdate =
   | { type: "message"; room: string; id: number; user: { id: string; name: string }; text: string; forwardedFrom?: string; file?: { id: string; size: number; name: string } }
   | { type: "press"; room: string; message: number; user: { id: string; name: string }; data: string }
-  | { type: "future"; room: string; id: number; user: { id: string; name: string } };
+  | { type: "future"; room: string; id: number; user: { id: string; name: string } }
+  /** A misbehaving plugin's press: it names whatever post it likes (another channel's), not one from the envelope. */
+  | { type: "forged-press"; room: string; answersTo: string; user: { id: string; name: string } };
 
 /** The largest file the platform lets a bot download: the kind's `maxDownload`. */
 export const ROOMS_MAX_DOWNLOAD = 1024;
@@ -116,6 +120,10 @@ export function roomsPlugin(platform: RoomsPlatform): HouseholdPlugin {
             await this.onMessage({ kind: "choice", ref: `m:${update.message}:press` as MessageRef, from, external: {}, answersTo: `p:${update.message}` as PostRef, index, label: shown[index]! });
             return;
           }
+          if (update.type === "forged-press") {
+            await this.onMessage({ kind: "choice", ref: `m:forged:${update.answersTo}` as MessageRef, from, external: {}, answersTo: update.answersTo as PostRef, index: 0, label: "Pasta" });
+            return;
+          }
           if (update.type === "future") {
             await this.onMessage({ kind: "unsupported", ref: `m:${update.id}` as MessageRef, from, external: {}, what: "something new" });
             return;
@@ -157,6 +165,7 @@ export function roomsPlugin(platform: RoomsPlatform): HouseholdPlugin {
         }
         async sendAttachment(place: Place, attachment: OutgoingAttachment): Promise<PostRef> {
           platform.calls.push({ method: "file", room: this.room, text: `${attachment.name}:${attachment.bytes.byteLength}` });
+          platform.uploads.push(Uint8Array.from(attachment.bytes));
           return this.send(place, attachment.caption ?? attachment.name);
         }
       }

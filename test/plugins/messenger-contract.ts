@@ -2,8 +2,13 @@ import { describe, expect, test } from "bun:test";
 import type { Attachment } from "../../src/core/attachment";
 import { rateLimitedMs, refShaped, type Channel, type InboundMessage, type Place, type PostRef } from "../../src/core/channel";
 import { isBranded } from "../../src/core/errors";
+import type { ChannelKinds } from "../../src/core/channels";
 import type { Opened } from "../../src/core/messenger";
-import { waitFor } from "../helpers";
+import { ConfigStore } from "../../src/infra/config-store";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { stringify } from "yaml";
+import { tempDir, waitFor } from "../helpers";
 
 /*
  * The messenger contract suite (`messenger@1`, p4-design.md §4.2): what every messenger must hold, checked on a channel
@@ -18,6 +23,13 @@ import { waitFor } from "../helpers";
  */
 
 export type Obligation = "O1" | "O2" | "O3" | "O4" | "O5" | "O6" | "O7" | "O8" | "T1" | "T2";
+
+/**
+ * Rule 3's reach, decided: a messenger tolerates what the contract's types carry that it does not know (a `PlaceKind`,
+ * an `InboundMessage` field, a key of `ChannelConfig.fields` it is handed). Its kinds' config schemas may still refuse
+ * a key they do not name: household.yaml is the owner's, and a refused key makes that channel cleanly unavailable (its
+ * fields' problem, said in the owner's words), never a crash. T2 checks both halves.
+ */
 
 /** A person of the fake platform: `a` and `b`, two different people. */
 export type Person = "a" | "b";
@@ -49,6 +61,8 @@ export interface ContractRig {
   stall?(): Promise<void>;
   /** Opens the channel again with an extra field its kind's schema does not name: what its messenger gives for it. */
   extraField?(): Opened | undefined;
+  /** The bytes the platform received of the last file the channel sent (`sendAttachment`). */
+  uploaded?(): Promise<Uint8Array>;
   close(): Promise<void>;
 }
 
@@ -61,6 +75,11 @@ export interface ContractSubject {
   gaps?: Partial<Record<Obligation, string>>;
   /** Obligations that cannot apply to it, each with why: their tests are skipped. */
   notApplicable?: Partial<Record<Obligation, string>>;
+  /**
+   * Its kinds as household.yaml is read with them, and one channel of a kind of its as a YAML flow mapping (an extra key
+   * is added to it): T2's config half.
+   */
+  configured?(): Promise<{ kinds: () => ChannelKinds; channel: Record<string, unknown>; close?(): Promise<void> }>;
 }
 
 /** How long a channel's `stop()` may take (O6). */
@@ -161,6 +180,12 @@ export function messengerContract(subject: ContractSubject): void {
       expect(isBranded(refused, "DownloadRefused")).toBe(true);
     });
 
+    obligation("O8", "bytes: a file it sends is the bytes core gives, as they are", async (rig) => {
+      const bytes = new Uint8Array([0, 1, 2, 250, 251, 252, 10, 13, 0]);
+      await rig.channel.sendAttachment!(rig.place, { kind: "document", name: "note.bin", bytes, caption: "a note" });
+      expect([...await rig.uploaded!()]).toEqual([...bytes]);
+    });
+
     obligation("T1", "tolerant input: a place of a kind it does not know is taken as a topic, or refused alone", async (rig) => {
       const future = { id: `${rig.place.id}.future`, kind: "future-kind", title: "Elsewhere" } as unknown as Place;
       const outcome = await rig.channel.notice(future, "hello").then((refs) => ({ refs }), (error: unknown) => ({ error }));
@@ -176,5 +201,19 @@ export function messengerContract(subject: ContractSubject): void {
       expect(opened?.problem).toBeUndefined();
       expect(opened?.channel).toBeDefined();
     });
+
+    const t2 = subject.notApplicable?.T2 ? test.skip : test;
+    t2("T2 a key its kind's config schema does not name, in household.yaml: the channel is cleanly unavailable, never a crash", async () => {
+      const setup = await subject.configured!();
+      try {
+        const path = join(tempDir(), "household.yaml");
+        const channel = { ...setup.channel, futureSetting: "on" };
+        writeFileSync(path, stringify({ houses: { work: { network: { allow: [] }, pets: { sibling: {} }, channels: [channel] } } }), { mode: 0o600 });
+        const read = await new ConfigStore(path, setup.kinds).load();
+        const [only] = read.houses[0]!.channels;
+        expect(only?.unavailable?.cause).toBe("fields");
+        expect(JSON.stringify(only?.unavailable)).toContain("futureSetting");
+      } finally { await setup.close?.(); }
+    }, 20_000);
   });
 }
