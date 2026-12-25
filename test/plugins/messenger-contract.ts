@@ -209,7 +209,7 @@ export function messengerContract(subject: ContractSubject): void {
         const path = join(tempDir(), "household.yaml");
         const channel = { ...setup.channel, futureSetting: "on" };
         writeFileSync(path, stringify({ houses: { work: { network: { allow: [] }, pets: { sibling: {} }, channels: [channel] } } }), { mode: 0o600 });
-        const read = await new ConfigStore(path, setup.kinds).load();
+        const read = await new ConfigStore(path, setup.kinds, []).load();
         const [only] = read.houses[0]!.channels;
         expect(only?.unavailable?.cause).toBe("fields");
         expect(JSON.stringify(only?.unavailable)).toContain("futureSetting");

@@ -4,7 +4,7 @@ import { HouseholdError, OwnerError } from "../core/errors";
 import { blueprintNetwork, capabilityKind, scoutLimits, scoutNetwork, scoutProblems, blueprintCapabilities, routineBlocker, type CapabilityDefinition, type ScoutDefinition } from "../core/scouts";
 import { formatAllowEntry } from "../core/network-policy";
 import { CAPABILITY_TEMPLATES } from "../builtin-capabilities";
-import { capabilityDefinitionSchema, scoutAgentSchema, scoutDefinitionSchema, scoutLimitsSchema } from "../infra/config-schema";
+import { scoutAgentSchema, scoutDefinitionSchema, scoutLimitsSchema } from "../infra/config-schema";
 import { ConfigStore, NotFoundError, ScoutRevisionError, capabilityDefinitionInput, scoutDefinitionInput } from "../infra/config-store";
 import { isReservedSkillPath, SkillFileError } from "../infra/house-skills";
 import type { ScoutStorage } from "../infra/scout-storage";
@@ -208,7 +208,7 @@ export function scoutRoutes(deps: ScoutRoutesDeps): Router & { routes: readonly 
       if (area === "capabilities") {
         if (!name) {
           if (request.method === "GET") return json({ capabilities: capabilities.filter(c => !c.owner).map(capabilityView), drafts: deps.capabilities.drafts(houseName).map(draftView) });
-          if (request.method === "POST") { const value = await body(request, capabilityDefinitionSchema); if (capabilities.some(c => c.name === value.name)) throw new HouseholdError(`A capability named ${value.name} already exists`); const { owner: _owner, ...shared } = value; return json(await deps.capabilities.save(houseName, { ...shared, keys: [] }), 201); }
+          if (request.method === "POST") { const value = await body(request, deps.config.schemas.capabilityDefinition); if (capabilities.some(c => c.name === value.name)) throw new HouseholdError(`A capability named ${value.name} already exists`); const { owner: _owner, ...shared } = value; return json(await deps.capabilities.save(houseName, { ...shared, keys: [] }), 201); }
           return json({ error: "Not found" }, 404);
         }
         const capability = capabilities.find(c => c.name === name);
@@ -216,7 +216,7 @@ export function scoutRoutes(deps: ScoutRoutesDeps): Router & { routes: readonly 
         if (!tail) {
           if (request.method === "GET") return json({ capability: capabilityView(capability), history: deps.capabilities.history(houseName, name).map(revision => ({ ...revision, definition: capabilityDefinitionInput(revision.definition) })).reverse(), drafts: deps.capabilities.drafts(houseName).filter(d => d.capability === name).map(draftView) });
           if (request.method === "PUT") {
-            const value = await body(request, capabilityDefinitionSchema);
+            const value = await body(request, deps.config.schemas.capabilityDefinition);
             if (value.name !== name) throw new HouseholdError("A capability's name cannot be changed");
             // Keys are added and removed on their own (they create and remove secrets), its blueprint is fixed: a save keeps both.
             const { owner: _owner, ...fields } = value;

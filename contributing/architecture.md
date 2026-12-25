@@ -367,9 +367,18 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
 
 `AgentAdapter` (`core/agent.ts`) is everything Household needs from a harness: its image context and home, its
 environment for a launch (`env(PetContext)`), models and reasoning efforts, permission modes, its own declared
-settings, the providers and keys it accepts (`useKey` → `KeyUse`, which names the hosts and headers its key goes to),
-readiness and idle checks, translating its hook or protocol events into neutral `AgentEvent`s, sending a prompt,
-interrupting, and reading or answering its dialogs.
+settings, the providers and keys it accepts, readiness and idle checks, translating its hook or protocol events into
+neutral `AgentEvent`s, sending a prompt, interrupting, and reading or answering its dialogs.
+
+What a harness knows of keys is declared, never computed from a value: its key kinds (`KeyKindSpec`: a provider, what
+people call the kind, the value's prefix and length, the placeholders its bot holds and where the gateway puts the
+value) and its uses of credential sources (`SourceUse`: the source's marker, the placeholders for an account, the wire,
+what its bots do without a token). Core's `matchKey` turns a key into its `KeyUse` from these; no harness code sees a
+key's value, and model discovery (`listModels`) is told only the key's provider, kind and account. Other harness
+specifics are declared the same way rather than branched on in core: the environment variable prefixes it keeps for
+itself (`reservedEnv`, which no workspace secret may take), its own transport envelope around an accepted prompt
+(`sameSubmission`), the answers the log treats as expected (`expectedMisses`, exact host and path) and its own limit on
+a dialog's wait (`dialogWaitMs`, which Household's wait stays below).
 
 Registered in `knownAgents()` (`app/agents.ts`). Today: `claude-code-tmux` (interactive Claude Code in tmux, hooks
 posted to the relay) and `codex-app-server` (Codex's app-server over JSON-RPC).

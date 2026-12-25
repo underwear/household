@@ -19,7 +19,7 @@ afterAll(() => telegram.stop());
 
 async function setup(run: DoctorDeps["run"], images?: DoctorDeps["images"]) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
-  const config = new ConfigStore(paths.configFile, withBundledKinds);
+  const config = new ConfigStore(paths.configFile, withBundledKinds, []);
   const check = () => doctor({ paths, config, agents: knownAgents(), run, messengers: messengerSetup(), msb: (args) => run([MSB, ...args]), ...(images ? { images } : {}) });
   return { paths, config, check };
 }
@@ -190,7 +190,7 @@ test("each Slack app in plain words; Telegram's bots, a plugin's, are the daemon
   const slack = slackApi({ [xoxb("dm")]: { team: "TTEST", im: true }, [xoxb("room")]: { team: "TTEST", im: false }, [xoxb("elsewhere")]: { team: "TOTHER", im: true } });
   try {
     const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
-    const config = new ConfigStore(paths.configFile, withBundledKinds);
+    const config = new ConfigStore(paths.configFile, withBundledKinds, []);
     await config.addKey("claude", { provider: "anthropic", value: "sk-ant-oat01-doctor-test" });
     for (const name of ["work", "home"]) {
       await config.createHouse(name);

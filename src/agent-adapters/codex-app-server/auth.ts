@@ -10,8 +10,8 @@ export function parseSubscriptionMarker(value: string): string | undefined {
 }
 export const codexAccountId = parseSubscriptionMarker;
 
-/** How the harness tells a key of a subscription Household holds from a credential (`AgentAdapter.subscription`). */
-export const SUBSCRIPTION_MARKER: SubscriptionMarker = { prefix: SUBSCRIPTION_PREFIX, account: parseSubscriptionMarker, label: "ChatGPT subscription", withoutToken: "refuse" };
+/** How a key of a subscription Household holds is told from a credential (the source's marker, `SourceUse.marker`). */
+export const SUBSCRIPTION_MARKER: SubscriptionMarker = { prefix: SUBSCRIPTION_PREFIX, account: parseSubscriptionMarker, label: "ChatGPT subscription" };
 
 const PLACEHOLDER_SIGNATURE = "household-not-a-real-signature";
 

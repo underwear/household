@@ -100,7 +100,7 @@ test("an inbox's kept credential is resolved under the config's lock, against th
   const { CONFIG_VERSION } = await import("../../src/infra/config-migrations");
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-private, chat: "100", token: "4242:${"A".repeat(35)}", pets: []}\n`);
-  const config = new ConfigStore(path, knownChannelKinds);
+  const config = new ConfigStore(path, knownChannelKinds, []);
   const inbox = (password: string) => houseInboxSchema.parse({ name: "mail", title: "Mail", channel: "100", pets: [], source: { kind: "imap", host: "imap.example.com", port: 993, username: "me@example.com", password } });
   await config.putInbox("work", inbox("old-password"), true);
   // The owner rotates it while holding the config's lock; an edit made from a form opened before (its password left

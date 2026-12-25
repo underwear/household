@@ -33,7 +33,7 @@ export interface WorkspacePageProps {
   /** On the Chat page: the bot whose conversation is open. */
   bot?: string;
   /** What this Household knows: the harnesses a bot may run, the kinds of channel and their platforms, how long a note may be. */
-  known: Pick<MeView, "agents" | "channelKinds" | "platforms" | "noteMax">;
+  known: Pick<MeView, "agents" | "channelKinds" | "platforms" | "noteMax" | "reservedEnv">;
   /** The Household's keys (a bot runs on one). */
   keys: KeyView[];
   /** The host and every workspace's bots: what a new bot's CPU and RAM are weighed against. */
@@ -104,7 +104,7 @@ export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh,
           )}
         </Page>
       )}
-      {tab === "secrets" && <SecretsPage key={house.name} house={house.name} allow={house.allow} noteMax={known.noteMax} refresh={refresh} notify={notify} />}
+      {tab === "secrets" && <SecretsPage key={house.name} house={house.name} allow={house.allow} noteMax={known.noteMax} reservedEnv={known.reservedEnv} refresh={refresh} notify={notify} />}
       {tab === "volumes" && <VolumesPage key={house.name} house={house} notify={notify} />}
       {tab === "resources" && <ResourcesPage key={house.name} house={house} host={capacity.host} refresh={refresh} notify={notify} />}
       {tab === "settings" && (

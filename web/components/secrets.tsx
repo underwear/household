@@ -41,7 +41,7 @@ function HostsLine({ hosts }: { hosts: string[] }) {
  * Workspace · Secrets: the owner's own tokens (GitHub, npm, …). Bots hold a placeholder in a variable;
  * the gateway puts the value in its place, in one header, only on requests to the secret's hosts.
  */
-export function SecretsPage({ house, allow, noteMax, refresh, notify }: { house: string; /** The workspace's network, to flag hosts bots cannot reach. */ allow: AllowView[]; noteMax?: number; refresh: () => Promise<void>; notify: Notify }) {
+export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notify }: { house: string; /** The workspace's network, to flag hosts bots cannot reach. */ allow: AllowView[]; noteMax?: number; /** `MeView.reservedEnv`. */ reservedEnv?: readonly string[]; refresh: () => Promise<void>; notify: Notify }) {
   const [secrets, setSecrets] = useState<SecretView[]>();
   const [error, setError] = useState<string>();
   const [editing, setEditing] = useState<{ secret?: SecretView; preset?: string }>();
@@ -150,6 +150,7 @@ export function SecretsPage({ house, allow, noteMax, refresh, notify }: { house:
           allow={allow}
           taken={(secrets ?? []).map(({ name }) => name)}
           noteMax={noteMax}
+          reservedEnv={reservedEnv}
           secret={editing.secret}
           preset={editing.preset}
           onClose={() => setEditing(undefined)}
@@ -171,7 +172,7 @@ const VALUE_HINTS: Record<string, string> = { github: "ghp_…", npm: "npm_…",
  * who gets it (every bot, or only scouts with some capabilities); a note, and the header under «Advanced».
  * Gateway rules update immediately; placeholder variables refresh at the next VM start.
  */
-export function SecretDialog({ house, allow, taken = [], noteMax, secret, preset: initialPreset, onClose, save }: { house: string; /** The workspace's network, to flag hosts bots cannot reach. */ allow?: AllowView[]; /** The names already in use. */ taken?: string[]; noteMax?: number; secret?: SecretView; /** A new one's preset, chosen from the empty list. */ preset?: string; onClose: () => void; save: (name: string, fields: SecretFields) => Promise<void> }) {
+export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = [], secret, preset: initialPreset, onClose, save }: { house: string; /** The workspace's network, to flag hosts bots cannot reach. */ allow?: AllowView[]; /** The names already in use. */ taken?: string[]; noteMax?: number; /** `MeView.reservedEnv`. */ reservedEnv?: readonly string[]; secret?: SecretView; /** A new one's preset, chosen from the empty list. */ preset?: string; onClose: () => void; save: (name: string, fields: SecretFields) => Promise<void> }) {
   const start = SECRET_PRESETS.find(({ id }) => id === initialPreset);
   const [capabilities, setCapabilities] = useState<{ name: string }[]>();
   const [capabilityError, setCapabilityError] = useState<string>();
@@ -194,7 +195,7 @@ export function SecretDialog({ house, allow, taken = [], noteMax, secret, preset
     setEnv(found.env);
     if (!name || SECRET_PRESETS.some(({ id }) => id === name)) setName(found.id);
   };
-  const envError = env && envProblem(env.trim());
+  const envError = env && envProblem(env.trim(), reservedEnv);
   const hostList = hostsOf(hosts);
   const nameError = !secret && taken.includes(name.trim()) ? `${name.trim()} already exists in ${house}.` : undefined;
   const blocked = allow && audience === "bots" ? blockedHosts(hostList, allow) : [];

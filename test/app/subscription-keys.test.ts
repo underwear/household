@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { keyUse } from "../../src/core/agent";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { SubscriptionKeys } from "../../src/app/subscription-keys";
@@ -12,7 +13,7 @@ import { keySecret } from "../../src/app/gateway";
 import { tempDir } from "../helpers";
 
 const key = { name: "codex", provider: "openai" as const, value: "codex-chatgpt:account" };
-const use = codexAppServer.useKey(key.provider, key.value);
+const use = keyUse(codexAppServer, key.provider, key.value);
 if ("problem" in use) throw new Error(use.problem);
 const pet: PlacedPet = { house: "work", pet: "sibling", agent: codexAppServer, key: key.name, keyUse: use, model: "gpt-6.1-terra" };
 

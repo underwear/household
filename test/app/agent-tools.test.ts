@@ -309,7 +309,7 @@ async function relayList(f: HouseholdFixture, token: string) {
 const WORKER_VM = `household.${FIXTURE.house}.${FIXTURE.worker}`;
 const workerIdentity = { house: FIXTURE.house, pet: FIXTURE.worker };
 /** Adds a bot under the sideworker's name the way a hand edit of household.yaml does: no daemon check sees it. */
-const byHand = (f: HouseholdFixture) => new ConfigStore(f.paths.configFile, knownChannelKinds).addPet(FIXTURE.house, FIXTURE.worker, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
+const byHand = (f: HouseholdFixture) => new ConfigStore(f.paths.configFile, knownChannelKinds, []).addPet(FIXTURE.house, FIXTURE.worker, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
 
 test("a bot configured by hand under a live sideworker's name is held back, with no token, tools or memory, until the sideworker is closed; then it works", async () => {
   const f = await householdFixture();
@@ -504,7 +504,7 @@ test("a bot configured by hand under a running scout's id is held back until the
   const { daemon, scout } = await started(f);
   try {
     const run = f.tokens.tokenFor({ house: FIXTURE.house, pet: scout });
-    await new ConfigStore(f.paths.configFile, knownChannelKinds).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds, []).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     const reloaded = await callControl<{ warnings: string[] }>(f.paths.socket, "/reload");
     expect(reloaded!.warnings.some((line) => line.includes(`bot ${scout} clashes with running scout ${scout} of`))).toBe(true);
     expect(f.gateway.policy.tokens.filter((entry) => entry.pet === scout).map((entry) => entry.placement)).toEqual([`scout/${FIXTURE.bot}`]);
@@ -524,7 +524,7 @@ test("a scout's approved thread deletion runs before a bot held back under its i
   const f = await householdFixture();
   const { daemon, scout } = await started(f);
   try {
-    await new ConfigStore(f.paths.configFile, knownChannelKinds).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds, []).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     await callControl(f.paths.socket, "/reload");
     const channel = f.channel!;
     // What the name was placed as when its thread was removed.
@@ -554,7 +554,7 @@ test("an ended scout's thread is not deleted once another agent has been placed 
   const f = await householdFixture();
   const { daemon, scout } = await started(f);
   try {
-    await new ConfigStore(f.paths.configFile, knownChannelKinds).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds, []).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/scout-runs/${scout}`))!.status).toBe(200);
     await waitFor(() => f.gateway.policy.tokens.find((entry) => entry.pet === scout)?.placement === "bot", 5000);
     const channel = f.channel!, posted = channel.calls.length;
@@ -577,7 +577,7 @@ test("a thread deletion approved while a reload placing a bot under the scout's 
     const channel = f.channel!, thread = petPlaceKey(scout, FIXTURE_CHANNEL);
     await channel.placeLink({ id: thread, kind: "pet-thread", title: scout });
     // A bot is configured under its id, and the reload that places it is under way (it waits at the gateway).
-    await new ConfigStore(f.paths.configFile, knownChannelKinds).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds, []).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     const gate = Promise.withResolvers<void>();
     const publish = f.gateway.reconcile.bind(f.gateway);
     const reconcile = spyOn(f.gateway, "reconcile").mockImplementationOnce(async (...args) => { await gate.promise; return publish(...args); });
@@ -609,4 +609,30 @@ test("a provider's feature is one of Household's own or a plugin's switch: a typ
   // @ts-expect-error a feature Household does not have, and no plugin's switch
   const typo: ToolProvider = { id: "scouts", feature: "scoutz", tools };
   expect([own.feature, plugin.feature, typo.feature] as unknown[]).toEqual(["scouts", "notes", "scoutz"]);
+});
+
+test("the daemon's own config store and a bot's secret_request, new or update, refuse a variable a harness keeps, before any owner card", async () => {
+  const f = await householdFixture();
+  // The fixture's store is the daemon's (`daemonConfig`, through `householdConfig`): it carries the harnesses' names.
+  expect(f.config.reservedEnv).toEqual(expect.arrayContaining(["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_"]));
+  await expect(f.config.addSecret(FIXTURE.house, "base", { value: "x", hosts: ["api.example.com"], env: "ANTHROPIC_BASE_URL" })).rejects.toThrow("ANTHROPIC_BASE_URL is set by Household or the agent itself");
+  // A secret the bots share, for an update to ask to move to such a variable (once a first start migrated the config).
+  await (await f.start()).stop();
+  await f.config.addSecret(FIXTURE.house, "weather", { value: "x", hosts: ["api.example.com"], env: "WEATHER_TOKEN" });
+  const daemon = await f.start();
+  try {
+    const before = f.channel?.calls.length ?? 0;
+    const asked = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "secret_request", arguments: { name: "base", env: "ANTHROPIC_BASE_URL", domains: ["api.example.com"], reason: "to call the API" } } });
+    expect(JSON.stringify(asked)).toContain("env must be a non-reserved uppercase environment variable name");
+    await Bun.sleep(50);
+    // An update that moves an existing secret to such a variable, likewise.
+    const moved = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "secret_request", arguments: { action: "update", name: "weather", env: "ANTHROPIC_BASE_URL", reason: "to call the API" } } });
+    expect(JSON.stringify(moved)).toContain("env must be a non-reserved uppercase environment variable name");
+    await Bun.sleep(50);
+    // Refused as they were asked: no card went to the owner, nothing was saved or changed.
+    expect((f.channel?.calls ?? []).slice(before).filter((call) => call.includes("secret"))).toEqual([]);
+    expect(((await f.config.load()).houses.find((house) => house.name === FIXTURE.house)!.secrets ?? []).map(({ name, env }) => [name, env])).toEqual([["weather", "WEATHER_TOKEN"]]);
+  } finally {
+    await daemon.stop();
+  }
 });

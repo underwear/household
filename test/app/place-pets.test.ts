@@ -6,6 +6,7 @@ import type { AgentKey } from "../../src/core/keys";
 import type { Household, Pet } from "../../src/core/household";
 import { HouseholdError } from "../../src/core/errors";
 import type { ResourceNeed } from "../../src/core/resource-state";
+import { fakeSourceUse } from "../helpers";
 
 // A harness of the test's own, built on a real adapter for what placing does not look at.
 const base = knownAgents().get("claude-code-tmux")!;
@@ -150,7 +151,7 @@ describe("placing bot by bot (placeEffective)", () => {
 });
 
 describe("readiness from one snapshot of the sign-ins' tokens", () => {
-  const signin = (withoutToken: "empty" | "refuse"): AgentAdapter => ({ ...fake, subscription: { prefix: "sub:", account: (value) => value.slice(4), label: "Test sign-in", withoutToken } });
+  const signin = (withoutToken: "empty" | "refuse"): AgentAdapter => ({ ...fake, accepts: [fakeSourceUse("test-signin", { prefix: "sub:", account: (value) => value.slice(4), label: "Test sign-in" }, withoutToken)] });
   const placedOn = (agent: AgentAdapter, ...pets: Pet[]) => placePets(new Map([["fake", fake]]), household(...pets)).placed.map((pet) => ({ ...pet, agent, key: "sub" }));
   const withSub = [...keys, { name: "sub", provider: "anthropic", value: "sub:acct" } satisfies AgentKey];
 

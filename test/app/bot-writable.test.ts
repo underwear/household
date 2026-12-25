@@ -33,7 +33,7 @@ function fakeMsb(path: string) {
 async function household() {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: realpathSync(tempDir()) });
   writeFileSync(paths.configFile, "keys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
-  const config = new ConfigStore(paths.configFile, knownChannelKinds);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "fake" });
   const shared = realpathSync(tempDir());
@@ -126,7 +126,7 @@ test("when the folders bots can write to cannot be told, nothing guesses: the in
   expect(unknown).toBeInstanceOf(Error);
   expect((unknown as Error).message).toStartWith("can't tell which folders bots can write to:");
   await expect(microvmRuntime(paths, undefined, { env: { ...process.env, HOUSEHOLD_MSB: fakeMsb(join(realpathSync(tempDir()), "bin", "msb")) } }).listContainers("x")).rejects.toThrow("can't tell which folders bots can write to");
-  const findings = await doctor({ paths, config: new ConfigStore(paths.configFile, knownChannelKinds), agents: knownAgents(), messengers: messengerSetup("http://127.0.0.1:1"),
+  const findings = await doctor({ paths, config: new ConfigStore(paths.configFile, knownChannelKinds, []), agents: knownAgents(), messengers: messengerSetup("http://127.0.0.1:1"),
     run: async () => ({ ok: true, stdout: "", stderr: "" }) });
   expect(findings).toContainEqual({ ok: false, text: expect.stringContaining("microsandbox: can't tell which folders bots can write to") });
 });

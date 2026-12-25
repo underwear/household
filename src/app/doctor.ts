@@ -11,7 +11,7 @@ import type { Household } from "../core/household";
 import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
-import { placePets, signedOutLine, type Agents, type PlacedPet } from "./agents";
+import { placePets, reservedEnvOf, signedOutLine, type Agents, type PlacedPet } from "./agents";
 import type { MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { ChannelRegistry, configWarnings, workspaceOwnerProblems } from "./kinds";
@@ -173,7 +173,7 @@ export async function doctor({ paths, config, agents, run, messengers, images = 
     registry.attach({ described: () => describedHere, messengers: () => new Map(), needs: (kind) => offBundled(installed, "kind", kind) });
     const kinds = registry.kinds(), platforms = registry.platforms();
     // Read again with them, as the daemon reads it: an HTTP endpoint's fields are checked too, not kept unread.
-    if (describedHere.length) household = await new ConfigStore(paths.configFile, () => kinds).load().catch(() => household!);
+    if (describedHere.length) household = await new ConfigStore(paths.configFile, () => kinds, reservedEnvOf()).load().catch(() => household!);
     const { placed: pets, unavailable } = placePets(agents, household, kinds);
     const houses = household.houses.map((house) => house.name).join(", ") || "none";
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });
