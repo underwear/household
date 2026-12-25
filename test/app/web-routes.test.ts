@@ -1504,6 +1504,20 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   expect((await call("GET", `/api/onboarding/telegram/${listen.id}`)).status).toBe(404); // the watch is over
 });
 
+test("setup: core's onboarding routes reach only waits of core's onboarding kinds; a plugin's wait is its own routes'", async () => {
+  let made: Onboarding | undefined;
+  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, (store: ConfigStore, api: string) => (made = onboardingOf()(store, api)));
+  await signIn();
+  expect((await call("GET", "/api/onboarding/telegram/nothing")).status).toBe(404);
+  const plugin = made!.listen("room-token-aaaa-1111", "lab", "rooms-chat", "@rooms_bot", false);
+  for (const [method, path] of [["GET", ""], ["POST", "/again"], ["POST", "/check"], ["DELETE", ""]] as const) {
+    const answer = await call(method, `/api/onboarding/telegram/${plugin}${path}`);
+    expect([method, path, answer.status, (await answer.json() as { error: string }).error]).toEqual([method, path, 404, "no such wait for a bot (it ended, or Household restarted): enter the token again"]);
+  }
+  // Still there: none of those reached it.
+  expect(made!.bot(plugin).kind).toBe("rooms-chat");
+});
+
 test("setup: a pasted key is saved with the rest; a write that fails takes back the workspace and the key", async () => {
   const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
   await signIn();

@@ -5,6 +5,7 @@ import type { Household } from "../core/household";
 import { channelName } from "../core/channels";
 import { NotFoundError, type ConfigStore } from "../infra/config-store";
 import { checkFields, type ChannelChecks } from "./channel-fields";
+import type { FoundGroup, WatchBot } from "../core/onboarding";
 import type { Onboarding } from "./onboarding";
 import { PluginFailure, type PluginHost, type WrappedSetup } from "./plugin-host";
 import { tabled, type RouteEntry } from "./route-table";
@@ -41,6 +42,44 @@ async function bodyOf<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
   const parsed = schema.safeParse(raw);
   if (!parsed.success) throw new HouseholdError(`the request's body is not what this route takes: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "body"} ${issue.message}`).join("; ")}`);
   return parsed.data;
+}
+
+/**
+ * How core's onboarding watches a new bot and checks its group, by the kind of its channel: a plugin's kind by its
+ * plugin's setup; one of core's own kinds (`coreKinds`) by core's messengers; any other is refused, the plugin it needs
+ * named (off, or not working), so a credential of a plugin's kind never reaches a core messenger's service.
+ */
+export function onboardingSetups(deps: {
+  setupFor(kind: string): WrappedSetup | undefined;
+  offOwner(kind: string): { id: string; label: string; failed?: boolean } | undefined;
+  coreKinds(): { has(kind: string): boolean };
+  core: { watch: WatchBot; checkGroup(token: string, chat: string): Promise<FoundGroup> };
+}): { watch: WatchBot; checkGroup(token: string, chat: string, kind: string): Promise<FoundGroup> } {
+  const refusal = (kind: string) => {
+    const plugin = deps.offOwner(kind);
+    return new HouseholdError(plugin ? `plugin ${plugin.label} is ${plugin.failed ? "not working (`house plugin ls` says why)" : `off: turn it on first (\`house plugin enable ${plugin.id}\`)`}` : `no messenger sets up channels of kind ${kind}`);
+  };
+  return {
+    watch: async (token, options) => {
+      const kind = options.kind;
+      const setup = kind === undefined ? undefined : deps.setupFor(kind);
+      if (!setup) {
+        if (kind !== undefined && !deps.coreKinds().has(kind)) throw refusal(kind);
+        return deps.core.watch(token, options);
+      }
+      if (!setup.watch) throw new HouseholdError("this messenger's setup does not watch a new bot");
+      return setup.watch(token, { kind: kind!, group: options.group, signal: options.signal, timeoutMs: options.timeoutMs ?? 10 * 60_000, onContact: options.onContact, onGroup: options.onGroup });
+    },
+    checkGroup: async (token, chat, kind) => {
+      const setup = deps.setupFor(kind);
+      if (!setup) {
+        if (!deps.coreKinds().has(kind)) throw refusal(kind);
+        return deps.core.checkGroup(token, chat);
+      }
+      if (!setup.checkChat) throw new HouseholdError("this messenger's setup does not check a chat");
+      return setup.checkChat(token, chat, kind);
+    },
+  };
 }
 
 /** The setup routes of the messenger plugins (`MESSENGER_SETUP_ROUTES`): a plugin with no setup, or none of that id, is not theirs. */

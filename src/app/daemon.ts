@@ -145,7 +145,7 @@ import { Revocations } from "./revocations";
 import { PluginHost, PortBook } from "./plugin-host";
 import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
-import { messengerSetupRoutes } from "./messenger-setup-routes";
+import { messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
@@ -2537,19 +2537,9 @@ export async function startDaemon(deps: DaemonDeps) {
   const messengers = messengerSetup(deps.telegramApi);
   const onboarding = new Onboarding({
     ...(deviceLogin ? { deviceLogin: (name: string) => deviceLogin.flow.start(name) } : {}),
-    // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9); core's by core's messengers.
-    watch: (token, options) => {
-      const setup = options.kind === undefined ? undefined : plugins.setupFor(options.kind);
-      if (!setup) return messengers.watch(token, options);
-      if (!setup.watch) throw new HouseholdError("this messenger's setup does not watch a new bot");
-      return setup.watch(token, { kind: options.kind!, group: options.group, signal: options.signal, timeoutMs: options.timeoutMs ?? 10 * 60_000, onContact: options.onContact, onGroup: options.onGroup });
-    },
-    checkGroup: (token, chat, kind) => {
-      const setup = plugins.setupFor(kind);
-      if (!setup) return messengers.checkGroup(token, chat);
-      if (!setup.checkChat) throw new HouseholdError("this messenger's setup does not check a chat");
-      return setup.checkChat(token, chat, kind);
-    },
+    // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), core's own kinds by core's
+    // messengers, any other refused: a plugin's credential never reaches a core messenger's service.
+    ...onboardingSetups({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind), coreKinds: knownChannelKinds, core: messengers }),
     // A plugin's kind of group is watched for its group too; core's kinds as ever (undefined).
     needsGroup: (kind) => (plugins.setupFor(kind) ? channelRegistry.kinds().get(kind)?.audience === "group" : undefined),
     reserve: async (kind, token, stop) => {

@@ -705,6 +705,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
   /** A setup's wait for a bot's first message, by its id. */
   const listenPath = /^\/api\/onboarding\/telegram\/([^/]+)$/;
+  /** A wait of core's own onboarding kinds, by its id: a plugin's wait (its own setup routes') is none of these routes'. */
+  const coreWait = (id: string) => {
+    if (!ONBOARDING_KINDS.includes(onboarding().bot(id).kind)) throw new NotFoundError("no such wait for a bot (it ended, or Household restarted): enter the token again");
+    return id;
+  };
   const routes: Route[] = [
     ["POST", /^\/api\/onboarding\/codex\/login$/, async ({ request }) => {
       const { name } = await bodyOf(request, nameBody);
@@ -773,16 +778,16 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const id = onboarding().listen(value, house, kind, bot, !running);
       return json({ id, bot, link: `https://t.me/${bot.replace(/^@/, "")}` } satisfies BotListenView, 201);
     }],
-    ["GET", listenPath, async ({ params: [id] }) => json(onboarding().status(id!))],
+    ["GET", listenPath, async ({ params: [id] }) => json(onboarding().status(coreWait(id!)))],
     // The wait is no longer looked at (`house onboard` left, or went on without it): it stops reading the bot.
     ["DELETE", listenPath, async ({ params: [id] }) => {
-      onboarding().finish(id!);
+      onboarding().finish(coreWait(id!));
       return json({});
     }],
     ["POST", /^\/api\/onboarding\/telegram\/([^/]+)\/again$/, async ({ params: [id] }) => {
       // Watched again only while the config as written gives the bot nothing (a channel saved meanwhile, its reload
       // failed or under way, reads it, or is about to).
-      const { token, kind } = onboarding().bot(id!);
+      const { token, kind } = onboarding().bot(coreWait(id!));
       const bot = channelBotKey(kind, token);
       const used = bot === undefined ? undefined : botUsedBy((await config.load()).houses, bot);
       if (used) throw new HouseholdError(`${used} uses this bot now: the setup cannot watch it`);
@@ -791,7 +796,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     // The bot's group asked about again, after its settings changed.
     ["POST", /^\/api\/onboarding\/telegram\/([^/]+)\/check$/, async ({ params: [id] }) => {
-      await onboarding().recheck(id!);
+      await onboarding().recheck(coreWait(id!));
       return json(onboarding().status(id!));
     }],
     // A Slack app's tokens checked, and its owner's DM with it found: nothing is written yet.

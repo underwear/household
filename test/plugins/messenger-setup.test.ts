@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { householdConfig } from "../../src/app/kinds";
-import { messengerSetupRoutes } from "../../src/app/messenger-setup-routes";
+import { messengerSetupRoutes, onboardingSetups } from "../../src/app/messenger-setup-routes";
+import { knownChannelKinds } from "../../src/app/kinds";
 import { Onboarding } from "../../src/app/onboarding";
 import { routeSegments } from "../../src/core/plugin-route-paths";
 import { tempDir, waitFor } from "../helpers";
@@ -102,6 +103,44 @@ describe("a messenger plugin's setup, served by core", () => {
     expect(await call("GET", `/api/plugins/rooms/setup/watch/${started!.body.id as string}`)).toMatchObject({ body: { status: "manual" } });
     await host.disable("rooms");
     expect(await call("POST", "/api/plugins/rooms/setup/bot-name", { house: "work", kind: "rooms-chat", token: TOKEN })).toMatchObject({ status: 409, body: { error: expect.stringContaining("plugin Rooms is off") } });
+  });
+
+  test("core's onboarding sends a plugin's kind to its setup, core's kinds to core's messengers, and refuses any other: a plugin's credential never reaches a core service", async () => {
+    const { host } = await setupApi();
+    const asked: string[] = [];
+    const core = {
+      watch: async (token: string) => { asked.push(`core watch ${token}`); return "timeout" as const; },
+      checkGroup: async (token: string, chat: string) => { asked.push(`core check ${token}`); return { id: chat, title: "", problems: [] }; },
+    };
+    const setups = onboardingSetups({ setupFor: (kind) => host.setupFor(kind), offOwner: (kind) => host.offOwner("kind", kind), coreKinds: knownChannelKinds, core });
+    const options = (kind: string) => ({ kind, group: false, signal: AbortSignal.timeout(5_000), timeoutMs: 50, onContact() {}, onGroup() {} });
+    // Its own kind: the plugin's setup (it times out here, nobody writes).
+    expect(await setups.watch(TOKEN, options("rooms-chat"))).toBe("timeout");
+    expect(await setups.checkGroup(TOKEN, "r1", "rooms-chat")).toMatchObject({ id: "r1", title: "Room r1" });
+    // A core kind: core's.
+    await setups.watch("123:core", options("telegram-private"));
+    await setups.checkGroup("123:core", "-100", "telegram-group");
+    expect(asked).toEqual(["core watch 123:core", "core check 123:core"]);
+    // The plugin off: its kind is refused, said with its plugin; never core's messengers.
+    await host.disable("rooms");
+    await expect(setups.watch(TOKEN, options("rooms-chat"))).rejects.toThrow("plugin Rooms is off");
+    await expect(setups.checkGroup(TOKEN, "r1", "rooms-chat")).rejects.toThrow("plugin Rooms is off");
+    await expect(setups.watch(TOKEN, options("nobody-chat"))).rejects.toThrow("no messenger sets up channels of kind nobody-chat");
+    expect(asked).toHaveLength(2);
+  });
+
+  test("what a plugin's watch tells after it was turned off (while it drains) reaches nobody", async () => {
+    const rooms = await roomsHost({ inFlight: 300 });
+    stops.push(rooms.stop);
+    const contacts: unknown[] = [];
+    const watching = rooms.host.setupFor("rooms-chat")!.watch!(TOKEN, { kind: "rooms-chat", group: false, signal: new AbortController().signal, timeoutMs: 5_000, onContact: (contact) => void contacts.push(contact), onGroup() {} });
+    await waitFor(() => rooms.platform.listeners.has("1111"));
+    const off = rooms.host.disable("rooms");
+    // Ended, its watch still in flight (draining, its signal not fired yet): the person writes.
+    rooms.platform.deliver("1111", { type: "message", room: "dm-u7", id: 1, user: { id: "u7", name: "Ann" }, text: "hi" });
+    await off;
+    await watching.catch(() => undefined);
+    expect(contacts).toEqual([]);
   });
 
   test("`setup` under a plugin's own path is core's: no plugin route may take it", () => {
