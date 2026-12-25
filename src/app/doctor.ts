@@ -3,7 +3,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isHouseFeature } from "../core/house-features";
 import { outboundOverridesLine } from "../core/outbound";
-import { parseManifestText, PLUGIN_ID, pluginSection } from "../core/plugin-manifest";
+import { parseManifestText, PLUGIN_ID, pluginSection, sectionWarning } from "../core/plugin-manifest";
 import { readPluginManifest } from "../infra/plugin-sources";
 import { bundledPlugins, type BundledPlugin } from "./plugins";
 import { channelName, channelProblemLine } from "../core/channels";
@@ -212,6 +212,11 @@ export async function doctor({ paths, config, agents, run, images = async () => 
     // A plugin's own section (`plugins.<id>`) is read by the host, as the daemon says: only the others are kept unread.
     const sections = household.pluginSections?.filter((id) => !installed.some((each) => each.id === id));
     for (const text of configWarnings(known, agents, { ...household, pluginSections: sections }, features)) findings.push({ ok: true, warning: true, text });
+    // Words a plugin's own section holds that Household does not read (a typo, a newer release's): the plugin works on.
+    for (const each of installed) {
+      const warning = sectionWarning(household.plugins && Object.hasOwn(household.plugins, each.id) ? household.plugins[each.id] : undefined);
+      if (warning) findings.push({ ok: true, warning: true, text: `plugin ${each.label}: ${warning}` });
+    }
     for (const house of household.houses) {
       for (const channel of house.channels) {
         // One this build cannot read: said as the daemon says it (its fields' problem is the workspace's, above). One of a
@@ -346,7 +351,8 @@ export const outboundFindings = (status: Pick<StatusReport, "outboundOverrides">
 
 /** The plugins not working: failed (a problem) or degraded (a warning), each with why (`StatusReport.plugins`). */
 export const pluginFindings = (status: Pick<StatusReport, "plugins">): Finding[] =>
-  (status.plugins ?? []).filter((plugin) => plugin.state === "failed" || plugin.state === "degraded").map((plugin): Finding => (plugin.state === "failed" ? { ok: false, text: pluginLine(plugin) } : { ok: true, warning: true, text: pluginLine(plugin) }));
+  // A section's unread words are said from the config itself (above), not twice.
+  (status.plugins ?? []).filter((plugin) => plugin.state === "failed" || plugin.state === "degraded").map(({ warning: _warning, ...plugin }): Finding => (plugin.state === "failed" ? { ok: false, text: pluginLine(plugin) } : { ok: true, warning: true, text: pluginLine(plugin) }));
 
 export function degradedFindings(status: Pick<StatusReport, "degraded">): Finding[] {
   return (status.degraded ?? []).map((trouble): Finding => ({ ok: false, text: `${troubleLine(trouble)} (the daemon's log says what failed; house reload tries again)` }));

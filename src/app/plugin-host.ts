@@ -24,7 +24,7 @@ import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
 import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors } from "../core/plugin";
-import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
+import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
@@ -220,6 +220,8 @@ export interface PluginView {
   unstable: boolean;
   /** The ports its servers listen on now. */
   ports: number[];
+  /** Words its section in household.yaml holds that Household does not read (`sectionWarning`): it works on. */
+  warning?: string;
   /** A local plugin that replaces a bundled one of its id. */
   override?: true;
   /** Kept off by the crash-loop breaker: turning it on tries again. */
@@ -319,6 +321,8 @@ interface Entry {
   build?: string;
   /** Failed for a broken section of its own in household.yaml (`plugins.<id>`): it counts as wanted on, not turned off. */
   sectionProblem?: true;
+  /** Words its section holds that Household does not read (`sectionWarning`): said, the plugin working on. */
+  sectionWarning?: string;
   /** Its connector operations' parameters as JSON Schema, by kind and operation, made as `describe`'s copy was. */
   connectorSchemas?: Map<string, Map<string, unknown>>;
 }
@@ -366,10 +370,11 @@ export class PortBook {
 }
 
 /** What `house status` and `house doctor` say of a plugin not working, or listening on ports (`StatusReport.plugins`). */
-export function pluginLine(plugin: { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true }): string {
+export function pluginLine(plugin: { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; warning?: string }): string {
   const ports = plugin.ports?.length ? `; listens on port${plugin.ports.length === 1 ? "" : "s"} ${plugin.ports.join(", ")}` : "";
-  if (plugin.state === "failed" || plugin.state === "degraded") return `plugin ${plugin.label}: ${plugin.state}: ${plugin.reason ?? "see the log"}${plugin.breaker ? " (`house plugin enable " + plugin.id + "` tries it again)" : ""}${ports}`;
-  return `plugin ${plugin.label}${ports}`;
+  const warning = plugin.warning ? `; ${plugin.warning}` : "";
+  if (plugin.state === "failed" || plugin.state === "degraded") return `plugin ${plugin.label}: ${plugin.state}: ${plugin.reason ?? "see the log"}${plugin.breaker ? " (`house plugin enable " + plugin.id + "` tries it again)" : ""}${ports}${warning}`;
+  return `plugin ${plugin.label}${plugin.warning ? `: ${plugin.warning}` : ""}${ports}`;
 }
 
 /**
@@ -1239,12 +1244,24 @@ export class PluginHost {
 
   /** Whether the config's sections want `entry` on: `plugins.<id>.enabled`, else its manifest's default (bundled only). */
   private wants(entry: Entry, sections: Readonly<Record<string, unknown>> | undefined): { on: boolean; settings?: unknown; problem?: string } {
+    const raw = sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined;
+    this.noteSection(entry, sectionWarning(raw));
     try {
-      const section = pluginSection(sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined);
+      const section = pluginSection(raw);
       return { on: section.enabled ?? entry.manifest?.defaultEnabled ?? false, ...(section.settings === undefined ? {} : { settings: section.settings }) };
     } catch (error) {
       return { on: false, problem: (error as Error).message };
     }
+  }
+
+  /**
+   * Words of its section Household does not read: kept for status, and said in the log once as they become so (at a
+   * start, or a reload that adds or changes them), never at every reload. The plugin works on either way.
+   */
+  private noteSection(entry: Entry, warning: string | undefined): void {
+    if (warning !== undefined && warning !== entry.sectionWarning) this.deps.log.warn(`plugin ${entry.label}: ${warning}`);
+    if (warning === undefined) delete entry.sectionWarning;
+    else entry.sectionWarning = warning;
   }
 
   // ---- the start ---------------------------------------------------------------------------------------------------
@@ -3126,7 +3143,7 @@ export class PluginHost {
         grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, manifest ? grantNamesOf(manifest) : {}) })),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
-        ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
+        ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(manifest?.grants.includes("outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),

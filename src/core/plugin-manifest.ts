@@ -449,8 +449,19 @@ export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provid
  * plugin's own business and kept as written; a section that is not a map, or whose `enabled` is not a switch, is
  * refused (the plugin is failed then, the YAML left as written).
  */
-/** What a plugin's section (`plugins.<id>`) holds: nothing else. */
+/** What a plugin's section (`plugins.<id>`) holds; any other word is kept and unread (`sectionWarning`). */
 const SECTION_KEYS: ReadonlySet<string> = new Set(["enabled", "settings"]);
+
+/**
+ * The words a plugin's section holds that Household does not read (a typo, `enabld: true`, or a newer release's), said
+ * as a warning: the plugin works on as the rest of its section says, never failed or turned off for them. Undefined when
+ * there are none, or the section is not a map (`pluginSection` says that).
+ */
+export function sectionWarning(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const unknown = Object.keys(raw).filter((key) => !SECTION_KEYS.has(key));
+  return unknown.length ? `its section in household.yaml has ${unknown.map((key) => `'${shownName(key, "key")}'`).join(", ")}, which Household does not read: only enabled and settings` : undefined;
+}
 
 /**
  * A plugin not working, in the owner's words: with its problem when it is known (`problem`), else where to read it.
@@ -462,9 +473,6 @@ export function pluginSection(raw: unknown): { enabled?: boolean; settings?: unk
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== "object" || Array.isArray(raw)) throw new HouseholdError("its section in household.yaml must be a map (enabled, settings)");
   const section = raw as Record<string, unknown>;
-  // A word it does not read (`enabld: true`) is a mistake said, never a setting quietly left out.
-  const unknown = Object.keys(section).filter((key) => !SECTION_KEYS.has(key));
-  if (unknown.length) throw new HouseholdError(`its section in household.yaml has ${unknown.map((key) => `'${shownName(key, "key")}'`).join(", ")}, which Household does not read: only enabled and settings`);
   if (section.enabled !== undefined && typeof section.enabled !== "boolean") throw new HouseholdError("its enabled in household.yaml must be true or false");
   return { ...(section.enabled === undefined ? {} : { enabled: section.enabled as boolean }), ...(section.settings === undefined ? {} : { settings: section.settings }) };
 }

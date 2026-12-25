@@ -417,19 +417,30 @@ test("an HTTP endpoint with no daemon to ask: read as the bundled HTTP channel p
   ]);
 });
 
+test("a word a plugin's section does not hold (a typo) is a warning naming it: the plugin works on, its channel and owner too", async () => {
+  const { paths, config, check } = await setup(healthy);
+  await house(config);
+  const endpoint = `      - {kind: http-endpoint, name: HomePod, token: "s3cret-endpoint-token-0123", chat: homepod, port: 8790, replyText: "Got it.", pets: [sibling]}\n`;
+  const written = (await Bun.file(paths.configFile).text()).replace("    channels:\n", `    channels:\n${endpoint}`).replace("        telegram:", "        http: [homepod]\n        telegram:");
+  writeFileSync(paths.configFile, `${written}plugins:\n  http-channel: {enabld: true}\n`);
+  chmodSync(paths.configFile, 0o600);
+  const findings = (await check()).filter((finding) => finding.text.includes("HTTP channel"));
+  expect(findings).toEqual([{ ok: true, warning: true, text: "plugin HTTP channel: its section in household.yaml has 'enabld', which Household does not read: only enabled and settings" }]);
+});
+
 test("a plugin not working is said so, with its problem, never 'off' with the enable command: its section unreadable here, or failed in the running daemon", async () => {
   const { paths, config, check } = await setup(healthy);
   await house(config);
   const endpoint = `      - {kind: http-endpoint, name: HomePod, token: "s3cret-endpoint-token-0123", chat: homepod, port: 8790, replyText: "Got it.", pets: [sibling]}\n`;
   const written = (await Bun.file(paths.configFile).text()).replace("    channels:\n", `    channels:\n${endpoint}`).replace("        telegram:", "        http: [homepod]\n        telegram:");
   const lines = async () => (await check()).map((finding) => finding.text).filter((text) => text.includes("HTTP channel"));
-  // A word its section does not hold (a typo): the plugin fails, as the daemon has it.
-  writeFileSync(paths.configFile, `${written}plugins:\n  http-channel: {enabld: true}\n`);
+  // A section it cannot read (enabled not true or false): the plugin fails, as the daemon has it.
+  writeFileSync(paths.configFile, `${written}plugins:\n  http-channel: {enabled: "yes"}\n`);
   chmodSync(paths.configFile, 0o600);
-  const typo = "its section in household.yaml has 'enabld', which Household does not read: only enabled and settings";
+  const broken = "its enabled in household.yaml must be true or false";
   expect(await lines()).toEqual([
-    `workspace work: owner 1 is on platform 'http' of plugin HTTP channel, which is not working (${typo}): it is kept as written, and makes nobody an owner until the plugin is on`,
-    `channel HomePod of workspace work: unavailable: it needs plugin HTTP channel, which is not working (${typo}); it stays in the config as it is, its history kept, and opens once the plugin is on`,
+    `workspace work: owner 1 is on platform 'http' of plugin HTTP channel, which is not working (${broken}): it is kept as written, and makes nobody an owner until the plugin is on`,
+    `channel HomePod of workspace work: unavailable: it needs plugin HTTP channel, which is not working (${broken}); it stays in the config as it is, its history kept, and opens once the plugin is on`,
   ]);
   // Its section fine, but failed in the running daemon: its reason, from the daemon's status.
   writeFileSync(paths.configFile, written);

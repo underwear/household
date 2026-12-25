@@ -723,10 +723,21 @@ describe("turning a local plugin on again while Household runs (§3.3)", () => {
     const other = setup({ bundled: [bundled("tuned", { activate: () => undefined })] });
     await start(other.host, { tuned: "on" });
     expect(view(other.host, "tuned")).toMatchObject({ state: "failed", reason: "its section in household.yaml must be a map (enabled, settings)" });
-    // A word it does not hold (a typo of enabled): failed with that word, never on or off by a guess.
-    const typo = setup({ bundled: [bundled("tuned", { activate: () => undefined }, { defaultEnabled: true })] });
-    await start(typo.host, { tuned: { enabld: true } });
-    expect(view(typo.host, "tuned")).toMatchObject({ state: "failed", reason: "its section in household.yaml has 'enabld', which Household does not read: only enabled and settings" });
+  });
+
+  test("a word its section does not hold (a typo, a newer release's) keeps the plugin working: said in its view, and in the log once as it becomes so", async () => {
+    const warning = "its section in household.yaml has 'enabld', which Household does not read: only enabled and settings";
+    const { host, lines } = setup({ bundled: [bundled("tuned", { activate: () => undefined }, { defaultEnabled: true })] });
+    await start(host, { tuned: { enabld: true } });
+    expect(view(host, "tuned")).toMatchObject({ state: "active", enabled: true, warning });
+    const said = () => lines.filter((line) => line.includes("enabld"));
+    expect(said()).toEqual([`warn plugin Tuned: ${warning}`]);
+    // The same at a reload: not said again; still in its view.
+    await host.reconcile({ tuned: { enabld: true } });
+    expect([said().length, view(host, "tuned").warning, view(host, "tuned").state]).toEqual([1, warning, "active"]);
+    // Fixed: gone from its view.
+    await host.reconcile({ tuned: { enabled: true } });
+    expect([view(host, "tuned").warning, view(host, "tuned").state]).toEqual([undefined, "active"]);
   });
 
   test("a bundled plugin's defaultEnabled is honoured; a local one starts off", async () => {
