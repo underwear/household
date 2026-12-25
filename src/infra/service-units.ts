@@ -1,10 +1,12 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
+import { runCommand } from "./process";
 
 /*
  * The user services installed to run `house start` (the launchd agent and the systemd user unit `docs/operating.md`
  * shows), as their files say: how long each gives Household to stop before it kills it. Only the per-user places those
- * examples use are read, and only text: a service elsewhere, or a binary plist, is not found (nothing is said of it).
+ * examples use are read, and only regular files of at most 1 MiB (never a link, a FIFO or a device). A binary plist is
+ * read as `plutil` converts it to XML; one that cannot be converted is not found (nothing is said of it).
  */
 
 /** A service of `house start`, and what its file says of its stop. */
@@ -27,14 +29,47 @@ export interface ServiceStop {
 /** systemd's `DefaultTimeoutStopSec`. */
 const SYSTEMD_DEFAULT_S = 90;
 
-/** The files of `folder` with `suffix`, as text; none when it cannot be read. */
-function texts(folder: string, suffix: string): { file: string; text: string }[] {
+/** The most of a service file read. */
+const MAX_BYTES = 1024 * 1024;
+
+/** `file`'s bytes when it is a regular file of at most `MAX_BYTES` (no link followed, nothing blocking); else none. */
+function regularFile(file: string): Buffer | undefined {
+  try {
+    const seen = lstatSync(file);
+    if (!seen.isFile() || seen.size > MAX_BYTES) return undefined;
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.size > MAX_BYTES) return undefined;
+      const bytes = Buffer.alloc(MAX_BYTES + 1);
+      let length = 0;
+      for (let read; length <= MAX_BYTES && (read = readSync(fd, bytes, length, bytes.length - length, null)) > 0;) length += read;
+      return length > MAX_BYTES ? undefined : bytes.subarray(0, length);
+    } finally { closeSync(fd); }
+  } catch { return undefined; }
+}
+
+/** Converts a binary plist to XML text (`plutil`, bounded); none when it cannot. */
+export type PlistToXml = (file: string) => Promise<string | undefined>;
+const plutil: PlistToXml = async (file) => {
+  const result = await runCommand(["plutil", "-convert", "xml1", "-o", "-", file], { timeoutMs: 5_000 });
+  return result.ok && result.stdout.length <= MAX_BYTES ? result.stdout : undefined;
+};
+
+/** The files of `folder` with `suffix`, as text (binary plists as `toXml` converts them); none when one cannot be read. */
+async function texts(folder: string, suffix: string, toXml?: PlistToXml): Promise<{ file: string; text: string }[]> {
   let names: string[];
   try { names = readdirSync(folder).filter((name) => name.endsWith(suffix)).sort(); } catch { return []; }
-  return names.flatMap((name) => {
+  const out: { file: string; text: string }[] = [];
+  for (const name of names) {
     const file = join(folder, name);
-    try { return [{ file, text: readFileSync(file, "utf8") }]; } catch { return []; }
-  });
+    const bytes = regularFile(file);
+    if (!bytes) continue;
+    const binary = bytes.subarray(0, 6).toString("latin1") === "bplist";
+    const text = binary ? await toXml?.(file) : bytes.toString("utf8");
+    if (text !== undefined) out.push({ file, text });
+  }
+  return out;
 }
 
 /** A systemd time span (`180`, `3min`, `2min 30s`, `infinity`) in seconds; undefined when it is none. */
@@ -53,9 +88,9 @@ export function systemdSeconds(value: string): number | undefined {
 }
 
 /** The services of `house start` installed for the user whose home is `home`, on `platform`. */
-export function installedServices(home: string, platform: NodeJS.Platform): ServiceStop[] {
+export async function installedServices(home: string, platform: NodeJS.Platform, toXml: PlistToXml = plutil): Promise<ServiceStop[]> {
   if (platform === "darwin") {
-    return texts(join(home, "Library", "LaunchAgents"), ".plist").flatMap(({ file, text }) => {
+    return (await texts(join(home, "Library", "LaunchAgents"), ".plist", toXml)).flatMap(({ file, text }) => {
       // Ours: it runs `house … start`, by itself or through `/bin/sh -c 'exec "…/house" start'`.
       if (!/\/house"?\s+start\b|<string>[^<]*\/house<\/string>\s*<string>start<\/string>/.test(text)) return [];
       const timeout = /<key>ExitTimeOut<\/key>\s*<integer>(\d+)<\/integer>/.exec(text);
@@ -64,7 +99,7 @@ export function installedServices(home: string, platform: NodeJS.Platform): Serv
     });
   }
   if (platform !== "linux") return [];
-  return texts(join(home, ".config", "systemd", "user"), ".service").flatMap(({ file, text }) => {
+  return (await texts(join(home, ".config", "systemd", "user"), ".service")).flatMap(({ file, text }) => {
     const settings = new Map<string, string>();
     let stateDir: string | undefined;
     for (const line of text.split(/\r?\n/)) {

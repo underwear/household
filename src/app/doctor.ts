@@ -154,7 +154,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
   );
   // Only a service of this Household: a dev run on its own state folder is told nothing of the one the machine runs.
   const ours = (stateDir: string | undefined) => resolve(stateDir ?? join(services!.home, ".local", "state", "household")) === resolve(paths.stateDir);
-  if (services) findings.push(...serviceStopFindings(installedServices(services.home, services.platform).filter((service) => ours(service.stateDir))));
+  if (services) findings.push(...serviceStopFindings((await installedServices(services.home, services.platform)).filter((service) => ours(service.stateDir))));
 
   const mode = (statSync(paths.configFile, { throwIfNoEntry: false })?.mode ?? 0) & 0o777;
   if (mode & 0o077) findings.push({ ok: false, text: `config: others can read it (mode ${mode.toString(8)}), and it holds keys and bot tokens; chmod 600 ${paths.configFile}` });

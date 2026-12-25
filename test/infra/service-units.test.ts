@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { installedServices, systemdSeconds } from "../../src/infra/service-units";
 import { serviceStopFindings } from "../../src/app/doctor";
@@ -17,18 +17,18 @@ test("the stop bound a service must give covers the stop's wait for renewals, wi
   expect(SERVICE_STOP_TIMEOUT_S * 1000).toBeGreaterThan(STOP_RENEWAL_WAIT_MS);
 });
 
-test("the documented launchd agent and systemd unit give a stop enough time, and send it to Household alone: no warning", () => {
+test("the documented launchd agent and systemd unit give a stop enough time, and send it to Household alone: no warning", async () => {
   const mac = tempDir();
   writeFileSync(join(launchAgents(mac), "dev.agents-household.house.plist"), example("xml").replaceAll("YOU", "someone"));
   const linux = tempDir();
   writeFileSync(join(userUnits(linux), "household.service"), example("ini"));
-  const found = [...installedServices(mac, "darwin"), ...installedServices(linux, "linux")];
+  const found = [...await installedServices(mac, "darwin"), ...await installedServices(linux, "linux")];
   expect(found.map(({ manager, timeoutS, set }) => [manager, timeoutS, set])).toEqual([["launchd", 150, true], ["systemd", 150, true]]);
   expect(found[1]!.signalsAll).toBe(false);
   expect(serviceStopFindings(found)).toEqual([]);
 });
 
-test("a service from before (no stop timeout, systemd's signal to everything): a warning each, saying what to add", () => {
+test("a service from before (no stop timeout, systemd's signal to everything): a warning each, saying what to add", async () => {
   const mac = tempDir();
   const agents = launchAgents(mac);
   writeFileSync(join(agents, "household.plist"), example("xml").replace("  <key>ExitTimeOut</key><integer>150</integer>\n", "").replace("<key>PATH</key>", "<key>HOUSEHOLD_STATE_DIR</key><string>/srv/household</string>\n    <key>PATH</key>"));
@@ -36,12 +36,12 @@ test("a service from before (no stop timeout, systemd's signal to everything): a
   writeFileSync(join(agents, "other.plist"), "<plist><dict><key>ProgramArguments</key><array><string>/usr/bin/true</string></array></dict></plist>");
   writeFileSync(join(agents, "binary.plist"), "bplist00\u0000house start");
   writeFileSync(join(agents, "direct.plist"), "<plist><dict><key>ProgramArguments</key><array><string>/Users/someone/.household/bin/house</string><string>start</string></array><key>ExitTimeOut</key><integer>60</integer></dict></plist>");
-  const mac$ = installedServices(mac, "darwin");
+  const mac$ = await installedServices(mac, "darwin");
   expect(mac$.map(({ file, timeoutS, set, stateDir }) => [file.split("/").pop(), timeoutS, set, stateDir])).toEqual([["direct.plist", 60, true, undefined], ["household.plist", undefined, false, "/srv/household"]]);
   const linux = tempDir();
   writeFileSync(join(userUnits(linux), "household.service"), "[Service]\nExecStart=%h/.household/bin/house start\nEnvironment=\"HOUSEHOLD_STATE_DIR=/old\" PATH=/usr/bin\nEnvironment=HOUSEHOLD_STATE_DIR=%h/state\nRestart=always\n");
   writeFileSync(join(userUnits(linux), "short.service"), "[Service]\nExecStart=/opt/house start\nTimeoutStopSec=2min\nKillMode=mixed\n");
-  const linux$ = installedServices(linux, "linux");
+  const linux$ = await installedServices(linux, "linux");
   expect(linux$.map(({ file, timeoutS, set, signalsAll, stateDir }) => [file.split("/").pop(), timeoutS, set, signalsAll, stateDir])).toEqual([["household.service", 90, false, true, join(linux, "state")], ["short.service", 120, true, false, undefined]]);
   const texts = serviceStopFindings([...mac$, ...linux$]).map(({ ok, warning, text }) => ({ ok, warning, text: text.replace(/^service \/\S+\//, "service …/") }));
   expect(texts).toEqual([
@@ -51,9 +51,43 @@ test("a service from before (no stop timeout, systemd's signal to everything): a
     { ok: true, warning: true, text: "service …/short.service: gives Household 120 s to stop, and a stop waits up to 2 minutes for a sign-in renewal to save its new tokens: add TimeoutStopSec=150 under [Service], then systemctl --user daemon-reload" },
   ]);
   // Nowhere to look on another system, or in a home with no services.
-  expect([installedServices(mac, "win32"), installedServices(tempDir(), "darwin"), installedServices(tempDir(), "linux")]).toEqual([[], [], []]);
+  expect([await installedServices(mac, "win32"), await installedServices(tempDir(), "darwin"), await installedServices(tempDir(), "linux")]).toEqual([[], [], []]);
 });
 
 test("systemd's time spans, as systemd reads them", () => {
   expect(["180", "180s", "3min", "2min 30s", "1h", "infinity", "", "soon", "3 fortnights"].map(systemdSeconds)).toEqual([180, 180, 180, 150, 3600, Number.POSITIVE_INFINITY, undefined, undefined, undefined]);
+});
+
+test("a binary plist is read as plutil converts it: the documented agent saved binary gives no warning; one that cannot be converted, a link or a FIFO is not read", async () => {
+  const mac = tempDir();
+  const agents = launchAgents(mac);
+  const xml = example("xml").replaceAll("YOU", "someone");
+  writeFileSync(join(agents, "binary.plist"), "bplist00 (binary of the documented agent)");
+  writeFileSync(join(agents, "broken.plist"), "bplist00 (not convertible)");
+  const asked: string[] = [];
+  const toXml = async (file: string) => { asked.push(file.split("/").pop()!); return file.endsWith("binary.plist") ? xml : undefined; };
+  const found = await installedServices(mac, "darwin", toXml);
+  expect(asked).toEqual(["binary.plist", "broken.plist"]);
+  expect(found.map(({ file, timeoutS, set }) => [file.split("/").pop(), timeoutS, set])).toEqual([["binary.plist", 150, true]]);
+  expect(serviceStopFindings(found)).toEqual([]);
+  // Never read: a link (to a device that never ends, or to a plist), a FIFO, a file past 1 MiB.
+  const other = tempDir();
+  const quiet = launchAgents(other);
+  writeFileSync(join(other, "real.plist"), xml);
+  symlinkSync(join(other, "real.plist"), join(quiet, "linked.plist"));
+  symlinkSync("/dev/zero", join(quiet, "zero.plist"));
+  Bun.spawnSync(["mkfifo", join(quiet, "fifo.plist")]);
+  writeFileSync(join(quiet, "huge.plist"), xml + " ".repeat(1024 * 1024));
+  expect(await installedServices(other, "darwin", toXml)).toEqual([]);
+});
+
+test.skipIf(!Bun.which("plutil"))("with the system's plutil, the documented agent saved as a binary plist reads as itself", async () => {
+  const mac = tempDir();
+  const file = join(launchAgents(mac), "household.plist");
+  writeFileSync(file, example("xml").replaceAll("YOU", "someone"));
+  expect(Bun.spawnSync(["plutil", "-convert", "binary1", file]).exitCode).toBe(0);
+  expect(readFileSync(file).subarray(0, 6).toString("latin1")).toBe("bplist");
+  const found = await installedServices(mac, "darwin");
+  expect(found.map(({ timeoutS, set }) => [timeoutS, set])).toEqual([[150, true]]);
+  expect(serviceStopFindings(found)).toEqual([]);
 });
