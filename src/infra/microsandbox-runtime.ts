@@ -167,17 +167,27 @@ export class ImageMismatch extends HouseholdError {
   constructor(readonly ref: string) { super(`the image Household downloaded is not the one this release was built with (${ref}): refused`); }
 }
 
+/** A pinned image whose state msb's answer does not tell: refused (never booted), and nothing of it removed. */
+export class ImageUnreadable extends HouseholdError {
+  constructor(readonly ref: string) { super(`microsandbox's description of the image ${ref} was not understood, so it cannot be verified: refused (is microsandbox the pinned version?)`); }
+}
+
+/** What msb holds of a pinned image (`pinState`). */
+export type PinState = "verified" | "absent" | "mismatch" | "unreadable";
+
 /**
  * A pinned image as `msb image inspect <pin.ref> --format json` answered: `verified` when msb's digest of it (the arch's
- * manifest) and its config digest are the pin's; `absent` when msb holds none by that reference; `mismatch` otherwise.
+ * manifest) and its config digest are the pin's; `absent` when msb holds none by that reference; `mismatch` when it
+ * names other digests; `unreadable` when the answer says neither (not JSON, or without both digests).
  */
-export function pinState(inspect: { ok: boolean; stdout: string }, pin: PinnedImage): "verified" | "absent" | "mismatch" {
+export function pinState(inspect: { ok: boolean; stdout: string }, pin: PinnedImage): PinState {
   if (!inspect.ok) return "absent";
   let value: unknown;
-  try { value = JSON.parse(inspect.stdout); } catch { return "mismatch"; }
+  try { value = JSON.parse(inspect.stdout); } catch { return "unreadable"; }
   const parsed = msbImage.safeParse(value);
-  if (!parsed.success) return "mismatch";
-  return parsed.data.digest === pin.manifest && parsed.data.config?.digest === pin.config ? "verified" : "mismatch";
+  const manifest = parsed.success ? parsed.data.digest : undefined, config = parsed.success ? parsed.data.config?.digest : undefined;
+  if (manifest === undefined || config === undefined) return "unreadable";
+  return manifest === pin.manifest && config === pin.config ? "verified" : "mismatch";
 }
 /** A host folder mounted in a VM, whether only for reading, and the VM's name (`mountedShares` says it). */
 export interface MountedShare { path: string; readOnly: boolean; vm?: string }
@@ -385,16 +395,15 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     let pullError: Error;
     try { return { ref: source.pin.ref, id: await this.pullPinned(source.pin, fetching) }; }
     catch (error) { pullError = error as Error; }
-    if (!source.buildable || pullError instanceof ImageMismatch) throw pullError;
+    if (!source.buildable || pullError instanceof ImageMismatch || pullError instanceof ImageUnreadable) throw pullError;
     try { return { ref: tag, id: await this.buildImage(tag, contextDir) }; }
     catch (error) { throw new Error(`${pullError.message}; building it here failed too: ${(error as Error).message}`); }
   }
 
   /**
-   * What msb holds of a pinned image: `verified` when its digest and config digest are the pin's, `absent` when it holds
-   * none by that reference, `mismatch` when what it holds is another image (never booted).
+   * What msb holds of a pinned image (`pinState`): only `verified` is ever booted.
    */
-  async checkPinned(pin: PinnedImage): Promise<"verified" | "absent" | "mismatch"> {
+  async checkPinned(pin: PinnedImage): Promise<PinState> {
     return pinState(await this.msb(["image", "inspect", pin.ref, "--format", "json"]), pin);
   }
 
@@ -412,6 +421,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     const have = await this.checkPinned(pin);
     if (have === "verified") return pin.config;
     if (have === "mismatch") throw await refuse();
+    if (have === "unreadable") throw new ImageUnreadable(pin.ref);
     fetching?.();
     let reason = "";
     for (let attempt = 0; attempt < PULL_ATTEMPTS; attempt++) {
@@ -421,6 +431,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
         const got = await this.checkPinned(pin);
         if (got === "verified") return pin.config;
         if (got === "mismatch") throw await refuse();
+        if (got === "unreadable") throw new ImageUnreadable(pin.ref);
       }
       reason = result.stderr.trim().split("\n")[0] ?? "";
       if (this.running.signal.aborted) break;

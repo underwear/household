@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { builtLock, imageSources, LOCK_ASSET, publishedLock } from "../../src/app/agent-images";
+import { builtLock, imageSources, imageStatusLine, LOCK_ASSET, LOCK_FETCH_MS, LOCK_MAX_BYTES, publishedLock } from "../../src/app/agent-images";
 import { formatImageLock, isPlaceholderLock, parseImageLock, type ImageLock } from "../../src/core/image-lock";
 import { runCommand } from "../../src/infra/process";
 import { tempDir } from "../helpers";
@@ -112,4 +112,30 @@ test("publishedLock reads the sum line in either sha256sum form", async () => {
   const lock = formatImageLock(LOCK);
   const site = downloads(published(lock, `${sha256(lock)} *${LOCK_ASSET}\n`));
   expect(await publishedLock("1.0.0", "https://downloads.test", site.fetchImpl)).toEqual(LOCK);
+});
+
+test("publishedLock gives each file 15 s, a stalled body included, and reads at most 64 KiB: a slow or oversized answer is no lock", async () => {
+  expect(LOCK_FETCH_MS).toBe(15_000);
+  expect(LOCK_MAX_BYTES).toBe(64 * 1024);
+  const lock = formatImageLock(LOCK);
+  const files = published(lock);
+  const signals: (AbortSignal | undefined)[] = [];
+  // No answer until aborted, or headers at once and a body that never ends.
+  const hanging = (async (_url: string | URL | Request, init?: RequestInit) => { signals.push(init?.signal ?? undefined); return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted")))); }) as typeof fetch;
+  const stalled = (async () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode("{")); } }))) as unknown as typeof fetch;
+  for (const fetchImpl of [hanging, stalled]) {
+    const started = Date.now();
+    expect(await publishedLock("1.0.0", "https://downloads.test", fetchImpl, { timeoutMs: 50 })).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(5_000);
+  }
+  expect(signals.every((signal) => signal instanceof AbortSignal)).toBe(true);
+  // Over the cap (a padded file whose sum is right all the same): refused; under it, read.
+  const padded = lock + " ".repeat(LOCK_MAX_BYTES);
+  expect(await publishedLock("1.0.0", "https://downloads.test", downloads(published(padded)).fetchImpl)).toBeUndefined();
+  expect(await publishedLock("1.0.0", "https://downloads.test", downloads(files).fetchImpl)).toEqual(LOCK);
+}, 10_000);
+
+test("an image microsandbox describes in a way not understood is a failure in doctor, said as such, not as another image", () => {
+  const pin = { ref: `ghcr.io/underwear/${IMAGE}@${D("3")}`, manifest: D("3"), config: D("4"), index: D("0") };
+  expect(imageStatusLine({ harness: "x", source: { kind: "pinned", pin }, state: "unreadable" })).toEqual({ ok: false, text: `image of x: pinned ${D("3").slice(0, 19)}…: microsandbox's description of it was not understood, so it cannot be verified (is microsandbox the pinned version?)` });
 });

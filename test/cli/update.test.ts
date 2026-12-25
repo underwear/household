@@ -18,7 +18,7 @@ function installed(tags: string[]) {
 }
 
 /** A release archive of `tag` and its SHA256SUMS, served by a fake fetch; `corrupt` breaks the checksum. */
-async function release(tag: string, { corrupt = false, runs = true, script }: { corrupt?: boolean; runs?: boolean; script?: string } = {}) {
+async function release(tag: string, { corrupt = false, runs = true, script, pinned = true }: { corrupt?: boolean; runs?: boolean; script?: string; pinned?: boolean } = {}) {
   const dir = tempDir();
   const name = `household-${tag}-${platform}`;
   mkdirSync(join(dir, name, "bin"), { recursive: true });
@@ -31,7 +31,7 @@ async function release(tag: string, { corrupt = false, runs = true, script }: { 
     asked.push(url);
     if (url.endsWith("/latest")) return Response.json({ tag_name: tag });
     if (url.endsWith(`/${tag}/${name}.tar.gz`)) return new Response(bytes);
-    if (url.endsWith(`/${tag}/SHA256SUMS`)) return new Response(`${sum}  ${name}.tar.gz\n`);
+    if (url.endsWith(`/${tag}/SHA256SUMS`)) return new Response(`${sum}  ${name}.tar.gz\n${pinned ? `${"a".repeat(64)}  release-images.json\n` : ""}`);
     return new Response("not found", { status: 404 });
   }) as unknown as typeof fetch;
   return { fetchImpl, asked };
@@ -100,4 +100,14 @@ test("by default the pre-download is the new house's own `images pull`", async (
   expect(await Bun.file(record).text()).toBe("images pull\n");
   expect(said).toContain("  pulled");
   expect(readlinkSync(join(home, "current"))).toBe(join("releases", "v9.9.9"));
+});
+
+test("a release from before images were pinned (no lock in its SHA256SUMS: a rollback) is installed without the pre-download", async () => {
+  const { home, binary } = installed(["v0.1.0"]);
+  const { fetchImpl } = await release("v0.0.5", { pinned: false });
+  const asked: string[] = [], said: string[] = [];
+  await update({ binary, tag: "v0.0.5", fetchImpl, downloads: "https://dl.test", log: (text) => said.push(text), prepull: async (house) => { asked.push(house); return { ok: true, output: "" }; } });
+  expect(asked).toEqual([]);
+  expect(said.some((line) => line.includes("harness images"))).toBe(false);
+  expect(readlinkSync(join(home, "current"))).toBe(join("releases", "v0.0.5"));
 });

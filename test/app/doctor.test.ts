@@ -198,7 +198,7 @@ test("each bot once, Telegram's before Slack's, in plain words: threads on and o
     // The whole report, so the bots' lines keep their place in it: after the keys, before the daemon.
     expect(findings).toEqual([
       { ok: true, text: "images built here: this is a development checkout (claude-code-tmux, codex-app-server)" },
-    { ok: true, text: "docker: OrbStack, Docker 29.4.0" },
+      { ok: true, text: "docker: OrbStack, Docker 29.4.0" },
       { ok: true, text: "microsandbox: 0.7.13, virtualization ready" },
       { ok: true, text: "python3: ready (skills, instructions and inbox files)" },
       { ok: true, text: "openssl: OpenSSL 4.0.3 29 Sep 2026" },

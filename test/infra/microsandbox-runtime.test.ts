@@ -3,7 +3,7 @@ import { Lapsed } from "../../src/infra/runtime";
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { MAIN_JOB_LABEL, FrozenError, ImageMismatch, MicrosandboxRuntime, pinState, type MicrosandboxRun } from "../../src/infra/microsandbox-runtime";
+import { MAIN_JOB_LABEL, FrozenError, ImageMismatch, ImageUnreadable, MicrosandboxRuntime, pinState, type MicrosandboxRun } from "../../src/infra/microsandbox-runtime";
 import type { ImageSource, PinnedImage } from "../../src/core/image-lock";
 import { FreezeState } from "../../src/infra/freezes";
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript } from "../../src/infra/environment-setup";
@@ -637,8 +637,24 @@ test("pinState: verified only when both digests are the pin's; nothing held is a
   expect(pinState({ ok: false, stdout: "" }, PIN)).toBe("absent");
   expect(pinState(answer({ digest: PIN.manifest, config: { digest: D("e") } }), PIN)).toBe("mismatch");
   expect(pinState(answer({ digest: D("e"), config: { digest: PIN.config } }), PIN)).toBe("mismatch");
-  expect(pinState(answer({ config: { digest: PIN.config } }), PIN)).toBe("mismatch");
-  expect(pinState({ ok: true, stdout: "not json" }, PIN)).toBe("mismatch");
+  // An answer that says neither (not JSON, or without both digests) is no mismatch: it tells nothing.
+  expect(pinState(answer({ config: { digest: PIN.config } }), PIN)).toBe("unreadable");
+  expect(pinState(answer({ digest: PIN.manifest, config: null }), PIN)).toBe("unreadable");
+  expect(pinState(answer([]), PIN)).toBe("unreadable");
+  expect(pinState({ ok: true, stdout: "not json" }, PIN)).toBe("unreadable");
+});
+
+test("an image msb describes in a way not understood is refused in plain words, nothing of it removed, nothing built around it", async () => {
+  for (const source of [{ kind: "pinned", pin: PIN }, { kind: "pinned", pin: PIN, buildable: true }] as ImageSource[]) {
+    // Held already, or just pulled: either way the answer is not understood.
+    for (const held of [true, false]) {
+      const env = pulling([{ ok: true }], { source, served: { digest: undefined, config: PIN.config } as unknown as { digest: string; config: string }, ...(held ? { held: { digest: undefined, config: PIN.config } as unknown as { digest: string; config: string } } : {}) });
+      await expect(env.runtime.prepareImage("house-agent:test", "/context")).rejects.toThrow(new ImageUnreadable(PIN.ref));
+      expect(env.calls.filter(({ command }) => command[2] === "remove")).toEqual([]);
+      expect(env.cached.has(PIN.ref)).toBe(true);
+      expect(env.exports()).toBe(0);
+    }
+  }
 });
 
 test("resident maxima survive staged shrink and a new runtime instance; stopped VMs release them", async () => {

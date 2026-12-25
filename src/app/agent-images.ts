@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import { imageArch, isPlaceholderLock, parseImageLock, pinnedImage, type ImageLock, type ImageSource } from "../core/image-lock";
 import { runCommand } from "../infra/process";
-import { pinState } from "../infra/microsandbox-runtime";
+import { pinState, type PinState } from "../infra/microsandbox-runtime";
 import { COMPILED } from "../infra/release";
 import embeddedLock from "./release-images.json" with { type: "json" };
 import { REPO_ROOT, VERSION } from "./version";
@@ -34,7 +34,9 @@ export interface ImageSourceOptions {
 }
 
 /** How long a checkout waits for its release's published lock before it builds instead. */
-const LOCK_FETCH_MS = 15_000;
+export const LOCK_FETCH_MS = 15_000;
+/** The most of a published lock (or its SHA256SUMS) read: a lock is a few KB. */
+export const LOCK_MAX_BYTES = 64 * 1024;
 
 /**
  * Where each agent image comes from, asked per image (`tag`, its build context `contextDir`). The release lock a
@@ -84,11 +86,28 @@ async function atRelease(contextDir: string, { root, version, run }: { root: str
 /**
  * The image lock published with release `version` (`<downloads>/v<version>/release-images.json`), when it downloads,
  * matches its line in the release's SHA256SUMS, and is that release's; undefined otherwise (an older release has none).
+ * Each file is given `timeoutMs` (body included) and read up to `maxBytes`: a slow or endless answer is no lock.
  */
-export async function publishedLock(version: string, downloads: string, fetchImpl: typeof fetch = fetch): Promise<ImageLock | undefined> {
-  const get = async (file: string) => {
-    const response = await fetchImpl(`${downloads}/v${version}/${file}`, { signal: AbortSignal.timeout(LOCK_FETCH_MS) }).catch(() => undefined);
-    return response?.ok ? new Uint8Array(await response.arrayBuffer().catch(() => new ArrayBuffer(0))) : undefined;
+export async function publishedLock(version: string, downloads: string, fetchImpl: typeof fetch = fetch, { timeoutMs = LOCK_FETCH_MS, maxBytes = LOCK_MAX_BYTES } = {}): Promise<ImageLock | undefined> {
+  const read = async (file: string, signal: AbortSignal): Promise<Uint8Array | undefined> => {
+    try {
+      const response = await fetchImpl(`${downloads}/v${version}/${file}`, { signal });
+      if (!response.ok || !response.body) return undefined;
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      for await (const chunk of response.body) {
+        size += chunk.byteLength;
+        if (size > maxBytes) return undefined;
+        chunks.push(chunk);
+      }
+      return Buffer.concat(chunks);
+    } catch { return undefined; }
+  };
+  // The deadline holds whatever the answer does (a body that stalls included).
+  const get = (file: string) => {
+    const signal = AbortSignal.timeout(timeoutMs);
+    const expired = new Promise<undefined>((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
+    return Promise.race([read(file, signal), expired]);
   };
   const [bytes, sums] = await Promise.all([get(LOCK_ASSET), get("SHA256SUMS")]);
   if (!bytes?.length || !sums) return undefined;
@@ -105,7 +124,7 @@ export interface ImageStatus {
   harness: string;
   source: ImageSource;
   /** A pinned image, as msb holds it (`pinState`); `unknown` when msb could not be asked. */
-  state?: "verified" | "absent" | "mismatch" | "unknown";
+  state?: PinState | "unknown";
 }
 
 /** Each harness's image source and, when pinned, what msb holds of it (`inspect`: `msb image inspect <ref> --format json`). */
@@ -129,6 +148,7 @@ export function imageStatusLine({ harness, source, state }: ImageStatus): { ok: 
   const pinned = `image of ${harness}: pinned ${short(source.pin.manifest)}`;
   if (state === "verified") return { ok: true, text: `${pinned}, downloaded and verified` };
   if (state === "absent") return { ok: true, text: `${pinned}, not downloaded yet: downloaded and verified when a bot first starts on it (or now: \`house images pull\`)` };
+  if (state === "unreadable") return { ok: false, text: `${pinned}: microsandbox's description of it was not understood, so it cannot be verified (is microsandbox the pinned version?)` };
   if (state === "mismatch") return { ok: false, text: `${pinned}: what microsandbox holds is not the image this release was built with; it is refused (\`house images pull\` downloads the right one)` };
   return { ok: true, text: `${pinned}, not checked: microsandbox could not be asked` };
 }
