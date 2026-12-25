@@ -18,11 +18,11 @@ function installed(tags: string[]) {
 }
 
 /** A release archive of `tag` and its SHA256SUMS, served by a fake fetch; `corrupt` breaks the checksum. */
-async function release(tag: string, { corrupt = false, runs = true } = {}) {
+async function release(tag: string, { corrupt = false, runs = true, script }: { corrupt?: boolean; runs?: boolean; script?: string } = {}) {
   const dir = tempDir();
   const name = `household-${tag}-${platform}`;
   mkdirSync(join(dir, name, "bin"), { recursive: true });
-  writeFileSync(join(dir, name, "bin", "house"), runs ? `#!/bin/sh\necho household ${tag}\n` : "#!/bin/sh\nexit 3\n", { mode: 0o755 });
+  writeFileSync(join(dir, name, "bin", "house"), script ?? (runs ? `#!/bin/sh\necho household ${tag}\n` : "#!/bin/sh\nexit 3\n"), { mode: 0o755 });
   Bun.spawnSync(["tar", "-czf", `${name}.tar.gz`, name], { cwd: dir });
   const bytes = new Uint8Array(await Bun.file(join(dir, `${name}.tar.gz`)).arrayBuffer());
   const sum = corrupt ? "0".repeat(64) : new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
@@ -72,4 +72,32 @@ test("the environment can name where releases are downloaded from; the option wi
   const again = installed(["v0.1.0"]), served = await release("v9.9.9");
   await update({ binary: again.binary, fetchImpl: served.fetchImpl, downloads: "https://dl.test", log: () => {} }, { HOUSEHOLD_DOWNLOADS: "https://mirror.test" });
   expect(served.asked.filter((url) => url.includes("mirror.test"))).toEqual([]);
+});
+
+test("the new release's images are downloaded and verified by its own house before it is made current; a failure still installs it, said", async () => {
+  const { home, binary } = installed(["v0.1.0"]);
+  const { fetchImpl } = await release("v9.9.9");
+  const said: string[] = [];
+  const seen: { house: string; current: string }[] = [];
+  const prepull = async (house: string) => { seen.push({ house, current: readlinkSync(join(home, "current")) }); return { ok: true, output: "✓ image of x: pinned sha256:aaaa…, downloaded and verified" }; };
+  await update({ binary, fetchImpl, downloads: "https://dl.test", log: (text) => said.push(text), prepull });
+  expect(seen).toEqual([{ house: join(home, "releases", "v9.9.9", "bin", "house"), current: join("releases", "v0.1.0") }]);
+  expect(said).toContain("  ✓ image of x: pinned sha256:aaaa…, downloaded and verified");
+  expect(readlinkSync(join(home, "current"))).toBe(join("releases", "v9.9.9"));
+
+  const offline = installed(["v0.1.0"]), served = await release("v9.9.9"), told: string[] = [];
+  await update({ binary: offline.binary, fetchImpl: served.fetchImpl, downloads: "https://dl.test", log: (text) => told.push(text), prepull: async () => ({ ok: false, output: "✗ image of x: could not download the image" }) });
+  expect(told).toContain("! Its images could not all be downloaded now: they download when Household next starts");
+  expect(readlinkSync(join(offline.home, "current"))).toBe(join("releases", "v9.9.9"));
+});
+
+test("by default the pre-download is the new house's own `images pull`", async () => {
+  const { home, binary } = installed(["v0.1.0"]);
+  const record = join(tempDir(), "args");
+  const { fetchImpl } = await release("v9.9.9", { script: `#!/bin/sh\nif [ "$1" = images ]; then echo "$@" > ${record}; echo pulled; else echo household v9.9.9; fi\n` });
+  const said: string[] = [];
+  await update({ binary, fetchImpl, downloads: "https://dl.test", log: (text) => said.push(text) });
+  expect(await Bun.file(record).text()).toBe("images pull\n");
+  expect(said).toContain("  pulled");
+  expect(readlinkSync(join(home, "current"))).toBe(join("releases", "v9.9.9"));
 });

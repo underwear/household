@@ -3,7 +3,8 @@ import { Lapsed } from "../../src/infra/runtime";
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { MAIN_JOB_LABEL, FrozenError, MicrosandboxRuntime, type MicrosandboxRun } from "../../src/infra/microsandbox-runtime";
+import { MAIN_JOB_LABEL, FrozenError, ImageMismatch, MicrosandboxRuntime, pinState, type MicrosandboxRun } from "../../src/infra/microsandbox-runtime";
+import type { ImageSource, PinnedImage } from "../../src/core/image-lock";
 import { FreezeState } from "../../src/infra/freezes";
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript } from "../../src/infra/environment-setup";
 import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } from "../../src/infra/guest-services";
@@ -534,55 +535,110 @@ test("a VM this runtime is starting or stopping shows so, its last boot's main j
   expect((await stopping.container("pet"))!.state).toBe("stopped");
 });
 
-function pulling(pulls: { ok: boolean; stderr?: string }[], released: string | null = "ghcr.io/underwear/house-agent:v1.0.0") {
+const D = (c: string) => `sha256:${c.repeat(64)}`;
+/** The pinned image the tests' lock names: its arch's manifest digest `a…`, config digest `b…`. */
+const PIN: PinnedImage = { ref: `ghcr.io/underwear/house-agent@${D("a")}`, manifest: D("a"), config: D("b"), index: D("c") };
+
+/**
+ * A runtime whose registry hands out `served` (msb's digest and config digest of what a pull of the pin's reference
+ * leaves) on each pull that succeeds; `pulls` say which do. `source`: what `images` says (pinned by default).
+ */
+function pulling(pulls: { ok: boolean; stderr?: string }[], { source = { kind: "pinned", pin: PIN } as ImageSource, served = { digest: PIN.manifest, config: PIN.config }, held }: { source?: ImageSource; served?: { digest: string; config: string }; held?: { digest: string; config: string } } = {}) {
   const env = setup();
-  const cached = new Map<string, string>();
+  const cached = new Map<string, { digest: string; config: string }>(held ? [[PIN.ref, held]] : []);
   const outcomes = [...pulls];
   const run: MicrosandboxRun = async (command, options) => {
     if (command[1] === "pull") {
       const outcome = outcomes.shift() ?? { ok: false };
       env.calls.push({ command, options });
-      if (outcome.ok) cached.set(command.at(-1)!, "sha256:pulled");
+      if (outcome.ok) cached.set(command.at(-1)!, served);
       return { ok: outcome.ok, stdout: "", stderr: outcome.stderr ?? "", code: outcome.ok ? 0 : 1 };
     }
     if (command[1] === "image" && command[3]?.startsWith("ghcr.io/")) {
       env.calls.push({ command, options });
-      const digest = cached.get(command[3]);
-      return digest ? { ok: true, stdout: JSON.stringify({ config: { digest } }), stderr: "" } : { ok: false, stdout: "", stderr: "image not found" };
+      if (command[2] === "remove") { cached.delete(command[3]); return { ok: true, stdout: "", stderr: "" }; }
+      const image = cached.get(command[3]);
+      return image ? { ok: true, stdout: JSON.stringify({ digest: image.digest, config: { digest: image.config } }), stderr: "" } : { ok: false, stdout: "", stderr: "image not found" };
     }
     return env.run(command, options);
   };
-  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run, pullRetryMs: 1, released: async () => released ?? undefined });
-  return { ...env, runtime, pulls: () => env.calls.filter(({ command }) => command[1] === "pull").length };
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run, pullRetryMs: 1, images: async () => source });
+  const msbCalls = (verb: string) => env.calls.filter(({ command }) => command[1] === verb || (command[1] === "image" && command[2] === verb));
+  return { ...env, runtime, cached, pulls: () => msbCalls("pull").length, pulled: () => msbCalls("pull").map(({ command }) => command.at(-1)) };
 }
 
-test("a released image is pulled from its registry, not built, and a cached one is not pulled again", async () => {
+test("a pinned image is pulled by its digest only, checked, not built; a held one is checked and not pulled again (an offline start)", async () => {
   const env = pulling([{ ok: true }]);
-  expect(await env.runtime.prepareImage("house-agent:test", "/context")).toEqual({ ref: "ghcr.io/underwear/house-agent:v1.0.0", id: "sha256:pulled" });
-  expect(await env.runtime.prepareImage("house-agent:test", "/context")).toEqual({ ref: "ghcr.io/underwear/house-agent:v1.0.0", id: "sha256:pulled" });
-  expect(env.pulls()).toBe(1);
+  expect(await env.runtime.prepareImage("house-agent:test", "/context")).toEqual({ ref: PIN.ref, id: PIN.config });
+  expect(await env.runtime.prepareImage("house-agent:test", "/context")).toEqual({ ref: PIN.ref, id: PIN.config });
+  expect(env.pulled()).toEqual([PIN.ref]);
   expect(env.exports()).toBe(0);
+  // Another runtime (a restart) with no network: what msb holds by the digest reference is enough.
+  const offline = pulling([], { held: { digest: PIN.manifest, config: PIN.config } });
+  expect(await offline.runtime.prepareImage("house-agent:test", "/context")).toEqual({ ref: PIN.ref, id: PIN.config });
+  expect(offline.pulls()).toBe(0);
+});
+
+test("a pulled image whose digest or config digest is not the pin's is refused and removed: never booted, never built around", async () => {
+  for (const served of [{ digest: PIN.manifest, config: D("e") }, { digest: D("f"), config: PIN.config }]) {
+    // A checkout too (buildable): a mismatch is no failure to download, so nothing is built in its place.
+    for (const source of [{ kind: "pinned", pin: PIN }, { kind: "pinned", pin: PIN, buildable: true }] as ImageSource[]) {
+      const env = pulling([{ ok: true }], { source, served });
+      await expect(env.runtime.prepareImage("house-agent:test", "/context")).rejects.toThrow(new ImageMismatch(PIN.ref));
+      expect(env.cached.has(PIN.ref)).toBe(false);
+      expect(env.exports()).toBe(0);
+      expect(env.pulls()).toBe(1);
+    }
+  }
+  // One held that is not the pin's: refused and removed, so the next start pulls it again.
+  const held = pulling([{ ok: true }], { held: { digest: PIN.manifest, config: D("e") } });
+  await expect(held.runtime.prepareImage("house-agent:test", "/context")).rejects.toThrow(ImageMismatch);
+  expect(held.pulls()).toBe(0);
+  expect(await held.runtime.prepareImage("house-agent:test", "/context")).toEqual({ ref: PIN.ref, id: PIN.config });
+  expect(held.pulled()).toEqual([PIN.ref]);
 });
 
 test("a registry's passing refusal is retried", async () => {
   const env = pulling([{ ok: false, stderr: "OCI API error: retry-after" }, { ok: true }]);
-  expect((await env.runtime.prepareImage("house-agent:test", "/context")).ref).toBe("ghcr.io/underwear/house-agent:v1.0.0");
+  expect((await env.runtime.prepareImage("house-agent:test", "/context")).ref).toBe(PIN.ref);
   expect(env.pulls()).toBe(2);
 });
 
-test("an image that cannot be pulled is built here; one with no release is built without trying", async () => {
-  const failing = pulling([], "ghcr.io/underwear/house-agent:v1.0.0");
+test("a release's pinned image that cannot be downloaded leaves its bots unavailable with words: no build, no tag", async () => {
+  const env = pulling([{ ok: false, stderr: "offline\nmore" }, { ok: false, stderr: "offline" }, { ok: false, stderr: "offline" }]);
+  await expect(env.runtime.prepareImage("house-agent:test", "/context")).rejects.toThrow(`could not download the image ${PIN.ref} (offline): bots on it cannot start until it can be downloaded`);
+  expect(env.pulled()).toEqual([PIN.ref, PIN.ref, PIN.ref]);
+  expect(env.exports()).toBe(0);
+  // Not obtainable at all (a compiled Household without its lock): said, and msb is not even asked.
+  const none = pulling([], { source: { kind: "unavailable", reason: "this Household was compiled without its image lock" } });
+  await expect(none.runtime.prepareImage("house-agent:test", "/context")).rejects.toThrow("this Household was compiled without its image lock");
+  expect(none.pulls()).toBe(0);
+  expect(none.exports()).toBe(0);
+});
+
+test("a checkout's pinned image that cannot be pulled is built here; one with no lock is built without trying", async () => {
+  const failing = pulling([], { source: { kind: "pinned", pin: PIN, buildable: true } });
   expect(await failing.runtime.prepareImage("house-agent:test", "/context")).toEqual({ ref: "house-agent:test", id: "sha256:new" });
   expect(failing.pulls()).toBe(3);
-  const local = pulling([], null);
+  const local = pulling([], { source: { kind: "build" } });
   expect(await local.runtime.prepareImage("house-agent:test", "/context")).toEqual({ ref: "house-agent:test", id: "sha256:new" });
   expect(local.pulls()).toBe(0);
 });
 
-test("when neither the pull nor the build works, the error says both", async () => {
-  const env = pulling([{ ok: false, stderr: "denied\nmore" }, { ok: false, stderr: "denied" }, { ok: false, stderr: "denied" }]);
+test("when neither the pull nor the build works in a checkout, the error says both", async () => {
+  const env = pulling([{ ok: false, stderr: "denied\nmore" }, { ok: false, stderr: "denied" }, { ok: false, stderr: "denied" }], { source: { kind: "pinned", pin: PIN, buildable: true } });
   env.builder.buildImage = async () => { throw new Error("docker build  failed: no docker"); };
-  await expect(env.runtime.prepareImage("house-agent:test", "/context")).rejects.toThrow("could not pull ghcr.io/underwear/house-agent:v1.0.0 (denied); building it here failed too: docker build  failed: no docker");
+  await expect(env.runtime.prepareImage("house-agent:test", "/context")).rejects.toThrow(`could not download the image ${PIN.ref} (denied): bots on it cannot start until it can be downloaded; building it here failed too: docker build  failed: no docker`);
+});
+
+test("pinState: verified only when both digests are the pin's; nothing held is absent; anything else a mismatch", () => {
+  const answer = (value: unknown) => ({ ok: true, stdout: JSON.stringify(value) });
+  expect(pinState(answer({ digest: PIN.manifest, config: { digest: PIN.config } }), PIN)).toBe("verified");
+  expect(pinState({ ok: false, stdout: "" }, PIN)).toBe("absent");
+  expect(pinState(answer({ digest: PIN.manifest, config: { digest: D("e") } }), PIN)).toBe("mismatch");
+  expect(pinState(answer({ digest: D("e"), config: { digest: PIN.config } }), PIN)).toBe("mismatch");
+  expect(pinState(answer({ config: { digest: PIN.config } }), PIN)).toBe("mismatch");
+  expect(pinState({ ok: true, stdout: "not json" }, PIN)).toBe("mismatch");
 });
 
 test("resident maxima survive staged shrink and a new runtime instance; stopped VMs release them", async () => {
