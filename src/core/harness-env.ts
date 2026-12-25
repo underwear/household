@@ -1,0 +1,67 @@
+/*
+ * The checks on a plugin harness's environment (p6-design.md §2.5, D5): what its driver's `env(context)` gives is
+ * checked by core before anything is launched with it. A harness never sees a key's or a secret's value (D4), so this is
+ * no value scan: the names it may not set, and the size. What it may not set is what would reroute its bot's traffic
+ * around the gateway (any proxy variable), what core sets itself (the relay token, the key's placeholders, its other
+ * names), and any name that reads as a credential or an endpoint (a key, a token, a secret, a base URL), which a
+ * harness has no business setting: its keys reach its bot only as core's placeholders, through its declared kinds.
+ * Pure.
+ */
+import { AGENT_TOOL_ENV } from "./install-env";
+
+/** The most a harness's environment may be, names and values in UTF-8 (`HOUSEHOLD_INSTRUCTIONS` carries the system prompt). */
+export const HARNESS_ENV_MAX_BYTES = 512 * 1024;
+
+/** A variable's name as a harness may set one: a letter or `_` first, then letters, digits and `_`, at most 64. */
+export const HARNESS_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+/** The variable the relay's per-bot token is given in (core sets it last). */
+export const RELAY_TOKEN_VARIABLE = "HOUSEHOLD_PET_TOKEN";
+
+/** The variables core's skill links are given in (app/pet-plane.ts `skillLinks`). */
+export const SKILL_LINK_VARIABLES: readonly string[] = ["HOUSEHOLD_SKILLS_DIRECTORY", "HOUSEHOLD_SKILLS_LINKS", "HOUSEHOLD_WORKSPACE_SKILLS", "HOUSEHOLD_WORKSPACE_SKILLS_LINKS"];
+
+/** What core sets in every launch beside the harness (its tools' variables, its skill links): never a harness's. */
+export const CORE_LAUNCH_NAMES: ReadonlySet<string> = new Set([...Object.keys(AGENT_TOOL_ENV), ...SKILL_LINK_VARIABLES]);
+
+/** Any proxy variable, either case (`HTTPS_PROXY`, `no_proxy`, `ALL_PROXY`, `FTP_PROXY`): where traffic goes is core's. */
+const PROXY = /(?:^|_)PROXY$/i;
+
+/**
+ * Names that read as a credential or an endpoint (`…_API_KEY`, `…_TOKEN`, `…_SECRET`, `…_BASE_URL`): a harness sets
+ * none of them. A key reaches a bot only as the placeholder of a kind the harness declares (core sets it), and a base
+ * URL is where a placeholder would be sent.
+ */
+const CREDENTIAL_OR_ENDPOINT = /(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|AUTH_HEADER|BASE_URL|API_BASE|API_URL|ENDPOINT)$/i;
+
+/** What a harness's environment is checked against: the names core sets itself, and the key placeholders' names. */
+export interface HarnessEnvRules {
+  /** The names core sets in every launch beside the harness (its tools' and skills' variables): never the harness's. */
+  coreNames: ReadonlySet<string>;
+  /** The names of the placeholders of every key kind and source use the harness declares: core sets them, after. */
+  keyNames: ReadonlySet<string>;
+}
+
+/**
+ * Why `env` (what a harness's `env(context)` gave) may not be launched, naming the variable and never its value; undefined
+ * when it passes. `env` comes from plugin code: anything but a plain object of strings is refused.
+ */
+export function harnessEnvProblem(env: unknown, rules: HarnessEnvRules): string | undefined {
+  if (!env || typeof env !== "object" || Array.isArray(env) || (Object.getPrototypeOf(env) !== Object.prototype && Object.getPrototypeOf(env) !== null)) return "its environment is not a map of variables";
+  let bytes = 0;
+  const encoder = new TextEncoder();
+  for (const name of Object.keys(env)) {
+    const shown = JSON.stringify(name.slice(0, 64));
+    if (!HARNESS_ENV_NAME.test(name)) return `its environment sets ${shown}, which is no variable's name (letters, digits and _, not starting with a digit, at most 64)`;
+    const value: unknown = (env as Record<string, unknown>)[name];
+    if (typeof value !== "string") return `its environment sets ${name} to something that is not text`;
+    if (value.includes("\0")) return `its environment sets ${name} to text with a NUL character`;
+    if (PROXY.test(name)) return `its environment sets ${name}, and where its bots' traffic goes is Household's alone (through its gateway)`;
+    if (name === RELAY_TOKEN_VARIABLE || rules.coreNames.has(name)) return `its environment sets ${name}, which Household sets itself`;
+    if (rules.keyNames.has(name)) return `its environment sets ${name}, the placeholder of one of its keys, which Household sets itself from the key the bot runs on`;
+    if (CREDENTIAL_OR_ENDPOINT.test(name)) return `its environment sets ${name}, which reads as a key, a token or where requests go: a harness's keys reach its bots only as Household's placeholders, through the kinds it declares`;
+    bytes += encoder.encode(name).length + encoder.encode(value).length;
+    if (bytes > HARNESS_ENV_MAX_BYTES) return `its environment is larger than ${HARNESS_ENV_MAX_BYTES / 1024} KiB`;
+  }
+  return undefined;
+}

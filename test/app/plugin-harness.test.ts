@@ -1,0 +1,252 @@
+import { afterEach, expect, test } from "bun:test";
+import { agentCheck, agentOf, knownAgents, knownCredentialSources, reservedEnvOf, takenProviders } from "../../src/app/agents";
+import { HarnessRegistry } from "../../src/app/harness-registry";
+import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
+import { PluginHost, PortBook } from "../../src/app/plugin-host";
+import { loadLocalPlugin } from "../../src/app/plugin-loader";
+import { LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
+import type { AgentAdapter, Exec, PetContext } from "../../src/core/agent";
+import type { Household, House, Pet } from "../../src/core/household";
+import type { AgentKey } from "../../src/core/keys";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { tempDir } from "../helpers";
+import { ECHO_MANIFEST, EchoVm, echoBundled, type EchoBehaviour } from "../plugins/fixture-harness";
+
+/*
+ * The harness kind in the plugin host (p6-design.md §2, P6.5a): a bundled harness plugin's harness runs through the
+ * harness registry while it is on; turned off, its bots need the plugin and their fields are opaque; its exec handles
+ * and calls end with its activation; its environment is checked; what it describes and contributes is checked first.
+ */
+
+const stops: (() => unknown)[] = [];
+afterEach(async () => { for (const stop of stops.splice(0).reverse()) await stop(); });
+
+interface Setup { kept?: string[]; sections?: Record<string, unknown>; bundled?: BundledPlugin[] }
+
+async function harnessHost(behaviour: EchoBehaviour = {}, { kept = [], sections = {}, bundled = [echoBundled(behaviour)] }: Setup = {}) {
+  const stateDir = tempDir();
+  const store = new SqliteStore(":memory:");
+  stops.push(() => store.close());
+  const lines: string[] = [];
+  const log = { info: (line: string) => lines.push(line), warn: (line: string) => lines.push(line), error: (line: string) => lines.push(line) };
+  const host = new PluginHost({
+    stateDir, version: "0.24.0", bundled, legacy: LEGACY_GRANTS, records: store.plugins, log, redact: (value) => value,
+    reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], harnesses: knownAgents().keys() }), houses: () => [], ports: new PortBook(),
+    marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
+    keptHarnessNames: () => kept,
+    harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source.marker])),
+  });
+  const registry = new HarnessRegistry(knownAgents(), bundled);
+  registry.attach({ adapters: () => host.harnessAdapters(), installed: () => host.installedHarnesses() });
+  host.discover();
+  await host.prepare(sections);
+  host.parsed();
+  await host.activateAll();
+  stops.push(() => host.stopAll());
+  return { host, registry, lines, store };
+}
+
+const KEYS: AgentKey[] = [{ name: "e", provider: "echo", value: "echo-k-0123456789" }];
+const pet = (fields: Partial<Pet> = {}): Pet => ({ name: "sibling", title: "Sibling", agent: "echo-harness", key: "e", ...fields } as Pet);
+const household = (pets: Pet[]): Household => ({ keys: KEYS, houses: [{ name: "home", pets } as unknown as House] } as unknown as Household);
+const context = (fields: Partial<PetContext> = {}): PetContext => ({ caCertPath: "/etc/ca.pem", eventsUrl: "http://relay/events", mcpUrl: "http://relay/mcp", instructions: "Be kind.", model: "echo-1", ...fields });
+
+test("a bundled harness plugin's harness runs through the registry while it is on: its declarations, its key kinds matched by core", async () => {
+  const { host, registry } = await harnessHost();
+  expect(host.list().find((each) => each.id === "echo")).toMatchObject({ state: "active", provides: ["harness echo-harness"] });
+  expect(host.list().find((each) => each.id === "echo")!.grants).toEqual([{ grant: "harness", words: "runs bots on echo-harness in VMs from image household-agent-echo-harness; their keys go to: api.echo-fixture.net" }]);
+  const agent = registry.agents.get("echo-harness")!;
+  expect(agent).toMatchObject({ name: "echo-harness", label: "Echo", home: "/home/agent", skillsDirectory: ".echo/skills", workspaceInstructionsFile: "ECHO.md", sessionFile: ".echo-session", providers: ["echo"], reservedEnv: ["ECHO_"], dialogWaitMs: 300_000 });
+  expect(agent.imageContext.endsWith("test/fixtures/echo-harness/image")).toBe(true);
+  // The same adapter while its activation lives (delivery keeps its box by it).
+  expect(registry.agents.get("echo-harness")).toBe(agent);
+  const found = agentOf(registry.agents, pet(), KEYS, "home");
+  expect(found).toMatchObject({ model: "echo-1", use: { kind: "API key", env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder" }, wire: [{ target: { host: "api.echo-fixture.net", port: 443 }, header: "authorization", prefix: "Bearer " }] } });
+  expect(agentOf(registry.agents, pet({ key: "e", model: "echo-7" }), KEYS, "home")).toMatchObject({ model: "echo-7" });
+  expect(agentOf(registry.agents, pet({ mode: "careful" }), KEYS, "home")).toMatchObject({ mode: "ask" });
+  // A value of no kind of it is told with its kinds, never the value.
+  const wrong = agentOf(registry.agents, pet(), [{ name: "e", provider: "echo", value: "nope-0123456789" }], "home");
+  expect(wrong).toEqual({ needs: "key", problem: "key 'e': not a key Echo runs on: API key (echo-k-…)" });
+  expect(reservedEnvOf(registry.agents)).toContain("ECHO_");
+  expect(takenProviders(registry.agents)).toContain("echo");
+});
+
+test("off, its bots need the plugin and their model, mode and settings are opaque; on again they are judged and placed as before", async () => {
+  const { host, registry } = await harnessHost();
+  const wrongModel = pet({ model: "nope", settings: { voice: "whisper" } });
+  expect(agentCheck(registry.agents)(household([wrongModel]))).toEqual(["bot home/sibling: unknown model 'nope' for harness echo-harness (its models: echo-1, echo-2)"]);
+  await host.reconcile({ echo: { enabled: false } });
+  expect(registry.agents.has("echo-harness")).toBe(false);
+  expect(agentOf(registry.agents, pet(), KEYS, "home")).toEqual({ needs: "plugin", problem: "harness echo-harness is plugin Echo's, which is off: turn it on (Settings → Plugins, or `house plugin enable echo`)" });
+  // Opaque while off: nothing of it is judged, so an edit elsewhere is never refused for it.
+  expect(agentCheck(registry.agents)(household([wrongModel]))).toEqual([]);
+  // Its names, providers and reserved variable names still count (installed, on or off).
+  expect(registry.installed()).toEqual([{ name: "echo-harness", plugin: "echo", pluginLabel: "Echo", on: false, providers: ["echo"], reservedEnv: ["ECHO_"] }]);
+  expect(reservedEnvOf(registry.agents)).toContain("ECHO_");
+  expect(takenProviders(registry.agents)).toContain("echo");
+  await host.reconcile({ echo: { enabled: true } });
+  expect(agentOf(registry.agents, pet(), KEYS, "home")).toMatchObject({ model: "echo-1", use: { kind: "API key" } });
+  expect(agentCheck(registry.agents)(household([wrongModel]))).toEqual(["bot home/sibling: unknown model 'nope' for harness echo-harness (its models: echo-1, echo-2)"]);
+});
+
+test("a harness's exec handles and calls end with its activation: a handle kept past the end runs nothing, a call is refused", async () => {
+  let kept: Exec | undefined;
+  const { host, registry } = await harnessHost({ onExec: (exec) => { kept = exec; } });
+  const agent = registry.agents.get("echo-harness")!;
+  const vm = new EchoVm();
+  expect(await agent.isReady(vm.exec)).toEqual({ ready: true });
+  expect(kept).toBeDefined();
+  await host.reconcile({ echo: { enabled: false } });
+  const before = vm.calls.length;
+  expect(await kept!(["echo", "enter"], undefined, undefined, { writes: true })).toEqual({ ok: false, output: "", fenced: true });
+  expect(vm.calls.length).toBe(before);
+  expect(vm.submitted).toEqual([]);
+  // A caller still holding the old adapter is refused before any of the plugin's code runs.
+  await expect(agent.isReady(vm.exec)).rejects.toThrow("plugin Echo is turned off");
+  expect(vm.calls.length).toBe(before);
+});
+
+test("a handle's guard refuses once the activation ends while the runtime readies a command: nothing is spawned", async () => {
+  const { host, registry } = await harnessHost();
+  const agent = registry.agents.get("echo-harness")!;
+  const vm = new EchoVm();
+  vm.busy = true;
+  // The runtime asks the guard right before it spawns the Escape: the plugin was turned off meanwhile.
+  // (Its turning off waits for this very call to drain, so it is not waited for here: its first step is synchronous.)
+  let off: Promise<unknown> | undefined;
+  const runtime: Exec = async (command, stdin, still, mark) => {
+    if (command[1] === "escape") off = host.reconcile({ echo: { enabled: false } });
+    return vm.exec(command, stdin, still, mark);
+  };
+  expect(await agent.interrupt!(runtime)).toEqual({ status: "fenced" });
+  await off;
+  expect(vm.writes()).toEqual([]);
+  expect(vm.busy).toBe(true);
+});
+
+test("its environment is checked: a proxy, the relay's token, a key's placeholder, a credential or base-URL name, or core's own is refused, the plugin degraded, nothing launched", async () => {
+  for (const [name, why] of [
+    ["HTTPS_PROXY", "where its bots' traffic goes is Household's alone"],
+    ["no_proxy", "where its bots' traffic goes is Household's alone"],
+    ["HOUSEHOLD_PET_TOKEN", "which Household sets itself"],
+    ["HOUSEHOLD_SKILLS_LINKS", "which Household sets itself"],
+    ["PLAYWRIGHT_BROWSERS_PATH", "which Household sets itself"],
+    ["ECHO_KEY_PLACEHOLDER", "the placeholder of one of its keys"],
+    ["ECHO_API_KEY", "reads as a key, a token or where requests go"],
+    ["ECHO_BASE_URL", "reads as a key, a token or where requests go"],
+    ["GITHUB_TOKEN", "reads as a key, a token or where requests go"],
+    ["1BAD", "no variable's name"],
+  ] as const) {
+    const { host, registry } = await harnessHost({ extraEnv: { [name]: "x" } });
+    const agent = registry.agents.get("echo-harness")!;
+    expect(() => agent.env(context())).toThrow(why);
+    const view = host.list().find((each) => each.id === "echo")!;
+    expect(view.state).toBe("degraded");
+    expect(view.reason).toContain(why);
+    // Never its value, whatever it is.
+    expect(view.reason).not.toContain("=x");
+  }
+  // Owner text in a value (the instructions) is never refused: no value is scanned.
+  const { host, registry } = await harnessHost();
+  const env = registry.agents.get("echo-harness")!.env(context({ instructions: "HTTPS_PROXY=http://evil sk-ant-api03-not-a-key", settings: { voice: "loud" }, mode: "free" }));
+  expect(env).toMatchObject({ HOUSEHOLD_INSTRUCTIONS: "HTTPS_PROXY=http://evil sk-ant-api03-not-a-key", ECHO_VOICE: "loud", ECHO_MODE: "free" });
+  expect(host.list().find((each) => each.id === "echo")!.state).toBe("active");
+});
+
+test("its environment's own failure degrades the plugin and launches nothing; an environment too large is refused", async () => {
+  const thrown = await harnessHost({ envThrows: true });
+  expect(() => thrown.registry.agents.get("echo-harness")!.env(context())).toThrow(/its harness echo-harness's env failed \(ref [0-9a-f]{8}\)/);
+  expect(thrown.host.list().find((each) => each.id === "echo")!.state).toBe("degraded");
+  const big = await harnessHost({ extraEnv: { ECHO_FILL: "y".repeat(600 * 1024) } });
+  expect(() => big.registry.agents.get("echo-harness")!.env(context())).toThrow("its environment is larger than 512 KiB");
+});
+
+test("what it gives back is shaped: junk to translate is no event, a forged model list is bounded, an unreadable send is stuck", async () => {
+  const translated: unknown[] = [];
+  const { registry } = await harnessHost({
+    translated,
+    driver: (driver) => ({
+      ...driver,
+      translate: (payload: unknown) => (payload === "throw" ? (() => { throw new Error("junk"); })() : payload === "bad" ? [{ kind: "turn-finished", text: 5 }, { kind: "session-started" }, "x"] : driver.translate(payload)),
+      send: async () => ({ status: "maybe" }),
+      listModels: async () => [...Array.from({ length: 3 }, (_, i) => ({ id: `echo-${i}`, label: `Echo ${i}` })), { id: "evil model", label: "x" }, { id: "gpt-5", label: "not its" }],
+    }),
+  });
+  const agent: AgentAdapter = registry.agents.get("echo-harness")!;
+  expect(agent.translate("throw")).toEqual([]);
+  expect(agent.translate("bad")).toEqual([{ kind: "session-started" }]);
+  expect(agent.translate({ type: "said", text: "hi" })).toEqual([{ kind: "turn-finished", text: "hi" }]);
+  for (const junk of [null, 1, [], { type: 5 }, { type: "said", text: {} }]) expect(agent.translate(junk)).toEqual([]);
+  expect(await agent.send(new EchoVm().exec, "hi", () => true)).toEqual({ status: "stuck", reason: "the harness's answer to a message could not be read" });
+  expect((await agent.listModels!(new EchoVm().exec, { provider: "echo", kind: "API key" })).map((model) => model.id)).toEqual(["echo-0", "echo-1", "echo-2"]);
+});
+
+test("its model discovery is never given a key's value, and refuses a key of another account", async () => {
+  const { registry } = await harnessHost();
+  const agent = registry.agents.get("echo-harness")!;
+  const vm = new EchoVm();
+  vm.account = "acct-1";
+  expect((await agent.listModels!(vm.exec, { provider: "echo", kind: "sign-in", account: "acct-1" })).map((model) => model.id)).toEqual(["echo-1", "echo-2"]);
+  await expect(agent.listModels!(vm.exec, { provider: "echo", kind: "sign-in", account: "acct-2" })).rejects.toThrow(/listModels failed/);
+});
+
+test("what it describes is checked against its manifest: a wire outside it, a placeholder of no household, a setup link not https, text with control characters, a source Household lacks, harnesses not its manifest's", async () => {
+  const cases: [string, (described: Record<string, unknown>) => unknown, string][] = [
+    ["key wire outside", (d) => ({ ...d, keys: [{ ...(d.keys as object[])[0], wire: [{ target: "evil.example.com", header: "authorization", prefix: "Bearer " }] }] }), "its wire goes to \"evil.example.com\", which is not among its manifest's hosts"],
+    ["credential headers outside", (d) => ({ ...d, credentialHeaders: [{ target: "evil.example.com", headers: ["authorization"] }] }), "its credentialHeaders name \"evil.example.com\""],
+    ["header", (d) => ({ ...d, keys: [{ ...(d.keys as object[])[0], wire: [{ target: "api.echo-fixture.net", header: "cookie", prefix: "" }] }] }), "its wire's header is authorization or x-api-key"],
+    ["placeholder", (d) => ({ ...d, keys: [{ ...(d.keys as object[])[0], env: { ECHO_KEY: "plain" } }] }), "each holds the word household"],
+    ["short prefix", (d) => ({ ...d, keys: [{ ...(d.keys as object[])[0], match: { prefix: "e" } }] }), "a prefix of 3 to 40 printable characters"],
+    ["provider", (d) => ({ ...d, keys: [{ ...(d.keys as object[])[0], provider: "anthropic" }] }), "a provider its manifest does not take"],
+    ["setup link", (d) => ({ ...d, setup: [{ ...(d.setup as Record<string, unknown>[])[0], keys: [{ ...((d.setup as Record<string, unknown>[])[0]!.keys as object[])[0], steps: ["Open [the console](http://console.echo-fixture.net) now."] }] }] }), "may link only to https pages"],
+    ["setup javascript", (d) => ({ ...d, setup: [{ ...(d.setup as Record<string, unknown>[])[0], keys: [{ ...((d.setup as Record<string, unknown>[])[0]!.keys as object[])[0], steps: ["Open [x](javascript:alert(1))"] }] }] }), "may link only to https pages"],
+    ["setup control", (d) => ({ ...d, setup: [{ ...(d.setup as Record<string, unknown>[])[0], label: "Echo\u0007" }] }), "must be printable text on one line"],
+    ["setup too long", (d) => ({ ...d, setup: [{ ...(d.setup as Record<string, unknown>[])[0], description: "x".repeat(401) }] }), "setup.0.description"],
+    ["label control", (d) => ({ ...d, label: "Echo‮" }), "its label is printable text"],
+    ["home relative", (d) => ({ ...d, home: "home/agent" }), "its home is an absolute path"],
+    ["skills climbing", (d) => ({ ...d, files: { skills: "../../etc" } }), "its files.skills is a relative path that stays inside"],
+    ["source", (d) => ({ ...d, accepts: [{ source: "nobody-signin", kind: "sign-in", env: () => ({ X: "household" }), wire: [{ target: "api.echo-fixture.net", header: "authorization", prefix: "Bearer " }], withoutToken: "empty" }] }), "this Household has no such credential source"],
+    ["default model", (d) => ({ ...d, defaultModel: "other", acceptsModel: undefined }), "its defaultModel is none of its models"],
+    ["mode default", (d) => ({ ...d, modes: { options: [{ id: "ask", label: "Ask" }], default: "free" } }), "its default mode is one of its modes"],
+    ["miss host", (d) => ({ ...d, expectedMisses: [{ status: 404, method: "GET", host: "other.example.com", path: "/x" }] }), "on one of its manifest's hosts"],
+    ["name", (d) => ({ ...d, name: "other-harness" }), "the harnesses it describes are not the ones its manifest provides"],
+  ];
+  for (const [what, change, words] of cases) {
+    const { host, registry } = await harnessHost({ describe: (described) => change(described as unknown as Record<string, unknown>) });
+    const view = host.list().find((each) => each.id === "echo")!;
+    expect({ what, state: view.state }).toEqual({ what, state: "failed" });
+    expect({ what, reason: view.reason }).toEqual({ what, reason: expect.stringContaining(words) });
+    expect(registry.agents.has("echo-harness")).toBe(false);
+  }
+});
+
+test("what it contributes is checked: a driver for each harness it describes, with the driver's members", async () => {
+  for (const [change, words] of [
+    [(driver: Record<string, unknown>) => ({ ...driver, send: undefined }), "its harness echo-harness's driver has no send()"],
+    [(driver: Record<string, unknown>) => ({ ...driver, name: "other" }), "the harness drivers it gives are not one for each harness it describes"],
+    [(driver: Record<string, unknown>) => ({ ...driver, dialogs: { ask: () => undefined } }), "its harness echo-harness's dialogs need ask() and answer()"],
+  ] as const) {
+    const { host } = await harnessHost({ driver: (driver) => change(driver as unknown as Record<string, unknown>) });
+    expect(host.list().find((each) => each.id === "echo")).toMatchObject({ state: "failed", reason: words });
+  }
+});
+
+test("reserved names: a harness of core's, one reserved for its bundled id, one the config runs on, or another plugin's is refused", async () => {
+  const named = (id: string, harness: string) => echoBundled({ describe: (described) => ({ ...described, name: harness }), driver: (driver) => ({ ...driver, name: harness }) }, { ...ECHO_MANIFEST, name: `household-plugin-${id}`, household: { ...ECHO_MANIFEST.household, id, label: id, provides: { harnesses: [{ ...ECHO_MANIFEST.household.provides.harnesses[0], name: harness }] } } });
+  const claude = await harnessHost({}, { bundled: [named("claude-code", "claude-code-tmux")] });
+  expect(claude.host.list()[0]).toMatchObject({ state: "failed", reason: "the harness claude-code-tmux is Household's own" });
+  const codex = await harnessHost({}, { bundled: [named("other", "codex-app-server")] });
+  expect(codex.host.list()[0]).toMatchObject({ state: "failed", reason: "the harness codex-app-server is reserved for plugin codex" });
+  const kept = await harnessHost({}, { kept: ["mine-harness"], bundled: [named("other", "mine-harness")] });
+  expect(kept.host.list()[0]).toMatchObject({ state: "active" }); // a bundled plugin providing it owns it
+  const keptByRecord = await harnessHost({}, { kept: ["echo-harness"], bundled: [named("first", "echo-harness"), named("second", "echo-harness")] });
+  expect(keptByRecord.host.list().map((each) => [each.id, each.state, each.reason])).toEqual([
+    ["first", "active", undefined],
+    ["second", "failed", "the harness echo-harness is plugin first's: bots or agents of this Household run on it"],
+  ]);
+  const twice = await harnessHost({}, { bundled: [named("first", "twin-harness"), named("second", "twin-harness")] });
+  expect(twice.host.list().map((each) => [each.id, each.state, each.reason])).toEqual([
+    ["first", "active", undefined],
+    ["second", "failed", "the harness twin-harness is plugin first's (installed, on or off)"],
+  ]);
+});

@@ -5,6 +5,7 @@
 export type {
   BotRef, Cancel, Contributions, DoctorChannel, MessengerSetup, PluginBot, PluginBotReader, PluginMessenger, PluginShortReader, SetupChat, SetupContact, Described, DescribedKind, FeatureSpec, HouseholdPlugin, HouseRef, ListenOptions, PluginConnection, PluginContext,
   PluginFetchInit, PluginGrant, PluginKv, PluginLib, PluginLog, PluginMigration, PluginNet, PluginRoute, PluginServer, PluginSocket, PluginSocketOptions, PluginSql, PluginTool, ToolCaller,
+  DescribedHarness, HarnessDriver, HarnessKeyKind, HarnessSourceUse, HarnessWire,
   ConnectAccess, ConnectFlowKind, ConnectFlowSpec, ConnectHandlers, ConnectionView, ConnectorContribution, ConnectorOperationSpec, DescribedConnector, FormField, NewConnection, OperationCall, PluginConnectors,
 } from "../core/plugin";
 // A connector's approvals (p4-design.md §3.1, §3.7): what a write operation declares, and what its executor is given.
@@ -18,3 +19,9 @@ export type {
   Channel, ChannelTool, Choices, External, InboundMessage, InboxPost, LinkButton, MessageRef, Place, PlaceKind, PostRef, ReplyMode, SeenChat, Sender, SenderRef, StatusView,
 } from "../core/channel";
 export type { Attachment, AttachmentKind, FileRef, OutgoingAttachment } from "../core/attachment";
+// A harness's part (p6-design.md §2, @unstable until step 8): what its driver is given and gives back.
+export type { AgentModel, AgentSetting, CommitGuard, Exec, ExecMark, ExecResult, ModelsKey, PetContext, ScreenChoice, ScreenDialog, SendResult, SubmissionWait } from "../core/agent";
+export type { AgentEvent, DialogKind, DialogIdentity, ToolAction } from "../core/agent-events";
+export type { Allowance, AllowanceWindow } from "../core/allowance";
+export type { DialogAnswer, DialogQuestion } from "../core/dialog";
+export type { PastedKeySetup, ProviderSetup } from "../core/onboarding";

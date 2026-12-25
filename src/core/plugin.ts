@@ -3,6 +3,11 @@ import type { ApprovalBlob, ApprovalContext, ApprovalOperationDescriptor, DoneTh
 import type { DownloadRefused, RateLimited, SeenChat, StatusGone } from "./channel";
 import type { ChannelKindSpec, FieldCheck, PlatformSpec } from "./channels";
 import type { PluginWantedChannel } from "./messenger";
+import type { AgentModel, AgentSetting, CommitGuard, Exec, ModelsKey, PetContext, ScreenChoice, ScreenDialog, SendResult, SubmissionWait } from "./agent";
+import type { AgentEvent } from "./agent-events";
+import type { Allowance } from "./allowance";
+import type { DialogAnswer, DialogQuestion } from "./dialog";
+import type { ProviderSetup } from "./onboarding";
 
 /*
  * The contract between Household and a plugin (p3-design.md §2–§4): what a plugin's daemon entry exports, what it is
@@ -11,7 +16,7 @@ import type { PluginWantedChannel } from "./messenger";
  */
 
 /** What a plugin may ask for in its manifest (`household.grants`), each shown to the owner in their words. */
-export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source"] as const;
+export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source", "harness"] as const;
 export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
 
 /** A grant as the owner reads it (§7.2): an intent, never a boundary against the plugin itself. */
@@ -25,6 +30,7 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   outbound: "connects from this computer to the hosts it names",
   connector: "connects accounts bots can use",
   "credential-source": "provides secret values for bots' requests",
+  harness: "runs bots in VMs",
 };
 
 /**
@@ -41,6 +47,8 @@ export interface GrantNames {
   /** Where its connect flows send the owner's browser, and the pages a pasted address may come from (`household.connect`). */
   browserHosts?: readonly string[];
   pasteRedirects?: readonly string[];
+  /** Its harnesses (`provides.harnesses`): their names, the image each runs from, the hosts their keys go to. */
+  harnesses?: readonly { name: string; image: string; wire: readonly string[] }[];
 }
 
 /**
@@ -55,6 +63,9 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
     return `connects accounts bots can use (${names.connectors.join(", ")})${browser}${pasted}`;
   }
   if (grant === "credential-source" && names.sourceHosts?.length) return `provides secret values for bots' requests to: ${names.sourceHosts.join(", ")}`;
+  if (grant === "harness" && names.harnesses?.length) {
+    return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${harness.wire.join(", ")}`).join("; ");
+  }
   return GRANT_WORDS[grant];
 }
 
@@ -132,6 +143,114 @@ export interface Described {
   features?: FeatureSpec[];
   /** Its connector kinds (grant `connector`), one per `provides.connectors` entry (p4-design.md §3.1). */
   connectors?: DescribedConnector[];
+  /** Its harnesses (grant `harness`, @unstable), one per `provides.harnesses` entry (p6-design.md §2.2). */
+  harnesses?: DescribedHarness[];
+}
+
+// ---- harnesses (p6-design.md §2) ----------------------------------------------------------------------------------
+
+/**
+ * Where the gateway puts a key's value, as a harness declares it: on requests to `target` (a host of its manifest's
+ * `provides.harnesses[].wire`, `:port` when not 443), header `header` becomes `prefix` + the value. The value never
+ * reaches the plugin: core matches keys and the gateway swaps the placeholder.
+ */
+export interface HarnessWire { target: string; header: "authorization" | "x-api-key"; prefix: string }
+
+/**
+ * A literal credential a harness runs on, told by the shape of its value (core matches it): what people call it, the
+ * placeholders its bot holds instead (each containing `household`), and where the gateway puts the real value.
+ */
+export interface HarnessKeyKind {
+  /** One of its manifest's `providers`. */
+  provider: string;
+  kind: string;
+  /** A value of this kind starts with `prefix` (at least 3 characters) and is this long, bounds included. */
+  match: { prefix: string; minLength?: number; maxLength?: number };
+  env: Readonly<Record<string, string>>;
+  wire: readonly HarnessWire[];
+}
+
+/** How a harness runs on the sign-ins of a credential source Household has (by its id), whose tokens core keeps. */
+export interface HarnessSourceUse {
+  source: string;
+  kind: string;
+  /** The bot's placeholders for a key of `account` (no secret: an organisation's or account's id). */
+  env(account: string): Readonly<Record<string, string>>;
+  wire: readonly HarnessWire[];
+  /** Joined to its wire only for a bot that turned the account's connectors on (a setting with `needsAccountConnectors`), never a scout. */
+  connectorWire?: readonly HarnessWire[];
+  accountConnectors?: boolean;
+  /** A bot on such a key while Household holds no token: placed with an empty credential, or unavailable. */
+  withoutToken: "empty" | "refuse";
+}
+
+/**
+ * A harness as `describe` gives it (grant `harness`): static data and pure functions, known without activation, what
+ * the config check and placement read. Every function runs as the plugin's code (`PluginHost.call`); a throw makes the
+ * plugin degraded. Paths are relative (to `home`, or to the working directory) and never climb out.
+ */
+export interface DescribedHarness {
+  /** In its manifest's `provides.harnesses`. */
+  name: string;
+  /** What people call it: "Claude Code". */
+  label: string;
+  /** What it is in a line, beside its name where a harness is chosen. */
+  description?: string;
+  /** What setup offers for its providers (core checks every line: printable, capped, https links only). */
+  setup?: readonly ProviderSetup[];
+  /** The agent user's home in the guest: an absolute path. */
+  home: string;
+  files: {
+    /** Where its user skills are found, relative to `home`. */
+    skills?: string;
+    /** Where its project skills are found, relative to the working directory. */
+    workspaceSkills?: string;
+    /** The project instruction file it reads in its working directory. */
+    instructions?: string;
+    instructionOverrides?: readonly string[];
+    formerInstructions?: readonly string[];
+    /** Its resume pointer, relative to `home`. */
+    session?: string;
+  };
+  /** A fixed command that puts a person into its session (no caller input). */
+  attach?: readonly string[];
+  terminalSnapshot?: readonly string[];
+  models: readonly string[];
+  defaultModel: string;
+  acceptsModel?(id: string): boolean;
+  modelOptions?(model: string): AgentModel;
+  acceptsReasoningEffort?(model: string, effort: string): boolean;
+  modes?: { options: readonly { id: string; label: string; description?: string }[]; default: string; aliases?: Readonly<Record<string, string>> };
+  settings?: readonly AgentSetting[];
+  keys: readonly HarnessKeyKind[];
+  accepts?: readonly HarnessSourceUse[];
+  credentialHeaders: readonly { target: string; headers: readonly string[] }[];
+  allowance?: { target: string; read(headers: Readonly<Record<string, string>>): Allowance | undefined };
+  sameSubmission?(typed: string, accepted: string): boolean;
+  expectedMisses?: readonly { status: number; method: string; host: string; path: string }[];
+  dialogWaitMs?: number;
+}
+
+/**
+ * A harness's live driver, as `activate` gives it (grant `harness`, @unstable): today's agent adapter's methods. Every
+ * `Exec` it is given runs in its bot's VM only and is bound to the activation: once the plugin is turned off it runs
+ * nothing (`fenced`). What it gives back is checked by core; what it parses (`translate`, `dialogs`, the bridge's
+ * answers) comes from the bot, which is untrusted.
+ */
+export interface HarnessDriver {
+  name: string;
+  /** Its bot's environment beside core's: checked by core (names, never core's own or a key's, the size). */
+  env(context: PetContext): Record<string, string>;
+  isReady(exec: Exec, mode?: string): Promise<{ ready: boolean; output?: string; warning?: string }>;
+  isIdle?(exec: Exec): Promise<boolean>;
+  translate(payload: unknown): AgentEvent[];
+  dialogs?: { ask(payload: unknown): DialogQuestion | undefined; answer(payload: unknown, answer: DialogAnswer): unknown };
+  send(exec: Exec, text: string, canSubmit: () => boolean, wait?: SubmissionWait): Promise<SendResult>;
+  interrupt?(exec: Exec, still?: CommitGuard): Promise<{ status: "stopped" | "idle" | "failed" | "fenced"; leftover?: string }>;
+  dialogVisible(exec: Exec): Promise<boolean | undefined>;
+  screenDialog?: { read(exec: Exec): Promise<ScreenDialog | undefined>; choose(exec: Exec, dialog: ScreenDialog, key: string, still?: CommitGuard): Promise<ScreenChoice> };
+  /** Its models for a key of this kind and account (never its value), from its VM. */
+  listModels?(exec: Exec, key: ModelsKey): Promise<AgentModel[]>;
 }
 
 // ---- connectors (p4-design.md §3) ----------------------------------------------------------------------------------
@@ -657,6 +776,8 @@ export interface Contributions {
   messenger?: { reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, unknown>; setup?: MessengerSetup; checks?: Record<string, Record<string, FieldCheck>> };
   /** Its connector kinds (grant `connector`), one per kind it describes (`ConnectorContribution`). */
   connectors?: ConnectorContribution[];
+  /** Its harnesses' drivers (grant `harness`, @unstable), one per harness it describes. */
+  harnesses?: HarnessDriver[];
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */

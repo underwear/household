@@ -7,7 +7,7 @@ import type { House, Household, Owner } from "../core/household";
 import { beyondHost, petResources, type HostCapacity, type ResourceAllocation } from "../core/resources";
 import { ConfigStore } from "../infra/config-store";
 import { hostCapacity } from "../infra/host";
-import { agentCheck, reservedEnvOf, type Agents } from "./agents";
+import { agentCheck, reservedEnvOf, takenProviders, type Agents } from "./agents";
 import { notWorking } from "../core/plugin-manifest";
 
 export type { ChannelKinds };
@@ -304,7 +304,7 @@ export function configWarnings(platforms: Pick<Platforms, "has"> & Partial<Pick<
       ? `workspace ${house}: feature '${shownName(feature, "feature")}' is plugin ${owner.label}'s switch; the plugin is ${owner.failed ? notWorking(owner.problem) : "off"}: it is kept as written, and applies once the plugin is on`
       : `workspace ${house}: feature '${shownName(feature, "feature")}' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored`;
   };
-  const taken = new Set([...agents.values()].flatMap((agent) => agent.providers));
+  const taken = new Set(takenProviders(agents));
   // Each of its plugins sections by its name when that is a plain name; Household reads nothing in them.
   const plugins = (sections: string[] | undefined) => (sections?.length ? [`plugins sections kept as written, Household reads nothing in them: ${sections.map((name) => shownName(name, "section")).join(", ")}`] : []);
   return [

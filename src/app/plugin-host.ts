@@ -40,6 +40,11 @@ import type { BotDataHook } from "./bot-data";
 import type { BotReservations } from "./bot-reservations";
 import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
+import type { AgentAdapter, SubscriptionMarker } from "../core/agent";
+import { describedHarnessProblem } from "../core/harness-contract";
+import type { HarnessDriver } from "../core/plugin";
+import type { InstalledHarness } from "./agents";
+import { composeHarness } from "./plugin-harnesses";
 import { ownAddresses, systemResolve } from "../infra/public-resolve";
 
 /*
@@ -342,6 +347,8 @@ interface Activation {
   leaving: Promise<void>[];
   /** Its connector kinds are registered (`PluginHostDeps.connectors.register` resolved). */
   connectorsRegistered?: true;
+  /** Its harnesses as core runs them (`harnessAdapters`): one adapter per harness for the activation. */
+  harnesses?: Map<string, AgentAdapter>;
 }
 
 /** Where the host's ports come from and go: the core's, reserved before any plugin runs, and those plugins hold. */
@@ -414,6 +421,11 @@ export interface LegacyGrant {
    * rest of the path kept): answered there, for one more release.
    */
   ownRoutes?: readonly { from: string; to: string }[];
+  /**
+   * The harness names it keeps from before it was a plugin (`claude-code-tmux`): no other id may provide one (a local
+   * plugin added in its place with `--override` may), while core still does too.
+   */
+  harnesses?: readonly string[];
 }
 
 /**
@@ -471,7 +483,15 @@ export interface PluginHostDeps {
    * The names core has: channel kinds and platforms (no plugin may describe one), connector kinds it implements, and
    * credential sources (its sign-ins' ids and their markers' names), none of which a plugin may provide (D15).
    */
-  coreNames(): { kinds: Iterable<string>; platforms: Iterable<string>; connectors?: Iterable<string>; credentialSources?: Iterable<string> };
+  coreNames(): { kinds: Iterable<string>; platforms: Iterable<string>; connectors?: Iterable<string>; credentialSources?: Iterable<string>; harnesses?: Iterable<string> };
+  /**
+   * The harness names Household keeps something of, read at each check: the config's `agent` fields and the live agent
+   * records' launches (p6-design.md §2.1). Each stays reserved for the plugin that provides it (a bundled one, else the
+   * local plugin whose record names it), and for no one when none does.
+   */
+  keptHarnessNames?(): Iterable<string>;
+  /** The credential sources a harness may run on the sign-ins of, by id, each with its keys' marker (core's today). */
+  harnessSources?(): ReadonlyMap<string, SubscriptionMarker>;
   /**
    * The connector kinds Household keeps something of, read once at the host's start: a `connector:<kind>` approval, or
    * a `house.connectors.<kind>.v1` list (D15). Each stays reserved for the plugin that provides it (a bundled one, else
@@ -720,6 +740,7 @@ function copyContributions(raw: unknown): Contributions {
     }
     else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle") })) : value;
     else if (key === "connectors") out.connectors = Array.isArray(value) ? [...value].map(copyConnector) : value;
+    else if (key === "harnesses") out.harnesses = Array.isArray(value) ? [...value].map(copyDriver) : value;
     else out[key] = value;
   }
   return out as Contributions;
@@ -743,6 +764,26 @@ function copyConnector(raw: unknown): unknown {
     flows: flows && typeof flows === "object"
       ? Object.freeze(Object.fromEntries(["oauth", "paste", "device", "form"].flatMap((kind) => { const handlers: unknown = (flows as Record<string, unknown>)[kind]; return handlers === undefined ? [] : [[kind, members(handlers, ["authorize", "exchange", "start", "poll", "submit"])]]; })))
       : flows,
+  });
+}
+
+/** A harness driver's members (`HarnessDriver`): read once each, functions bound to their object. */
+const DRIVER_MEMBERS = ["env", "isReady", "isIdle", "translate", "send", "interrupt", "dialogVisible", "listModels"] as const;
+const DRIVER_REQUIRED = ["env", "isReady", "translate", "send", "dialogVisible"] as const;
+
+/** A harness driver `activate` gave, copied (`copyContributions`): its known members read once, its dialogs' too. */
+function copyDriver(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const own = raw as Record<string, unknown>;
+  const members = (value: unknown, names: readonly string[]) => value && typeof value === "object"
+    ? Object.freeze(Object.fromEntries(names.flatMap((name) => { const member = bound(value, name); return member === undefined ? [] : [[name, member]]; })))
+    : value;
+  const dialogs: unknown = own.dialogs, screen: unknown = own.screenDialog;
+  return Object.freeze({
+    name: own.name,
+    ...Object.fromEntries(DRIVER_MEMBERS.flatMap((name) => { const member = bound(raw, name); return member === undefined ? [] : [[name, member]]; })),
+    ...(dialogs === undefined ? {} : { dialogs: members(dialogs, ["ask", "answer"]) }),
+    ...(screen === undefined ? {} : { screenDialog: members(screen, ["read", "choose"]) }),
   });
 }
 
@@ -1084,7 +1125,7 @@ export class PluginHost {
     // What an id kept from before it was a plugin is the bundled plugin's, or a local one's added explicitly over it
     // (`--override`): never a local plugin's that merely took the id.
     const legacy = id && (bundled || override) ? this.deps.legacy?.[id] : undefined;
-    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) };
+    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(override ? { override } : {}), ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) };
   }
 
   /** A manifest's `household.id` before it is validated (for the legacy grants of its id). */
@@ -1108,8 +1149,59 @@ export class PluginHost {
   }
 
   /** The names a manifest provides, each reserved for its id while it is installed (H1, D15). */
-  static names(manifest: PluginManifest): { kinds: string[]; platforms: string[]; connectors: string[]; sources: string[] } {
-    return { kinds: manifest.provides.channelKinds ?? [], platforms: manifest.provides.platforms ?? [], connectors: manifest.provides.connectors ?? [], sources: (manifest.provides.credentialSources ?? []).map((source) => source.id) };
+  static names(manifest: PluginManifest): { kinds: string[]; platforms: string[]; connectors: string[]; sources: string[]; harnesses: string[] } {
+    return { kinds: manifest.provides.channelKinds ?? [], platforms: manifest.provides.platforms ?? [], connectors: manifest.provides.connectors ?? [], sources: (manifest.provides.credentialSources ?? []).map((source) => source.id), harnesses: (manifest.provides.harnesses ?? []).map((harness) => harness.name) };
+  }
+
+  /**
+   * Who may provide harness `name`, which Household keeps something of (`keptHarnessNames`): the id a legacy grant keeps
+   * it for, else the bundled plugin whose manifest provides it, else the local plugin whose record names it (installed or
+   * removed); undefined when none does (the name is then no one's).
+   */
+  private keptHarnessOwner(name: string): string | undefined {
+    const legacy = Object.entries(this.deps.legacy ?? {}).find(([, grant]) => grant.harnesses?.includes(name))?.[0];
+    if (legacy) return legacy;
+    for (const bundled of this.deps.bundled) {
+      const harnesses = (bundled.manifest as { household?: { provides?: { harnesses?: unknown } } } | undefined)?.household?.provides?.harnesses;
+      if (Array.isArray(harnesses) && harnesses.some((harness) => (harness as { name?: unknown } | null)?.name === name)) return PluginHost.idOf(bundled.manifest);
+    }
+    let records: PluginRecord[] = [];
+    try { records = [...this.deps.records.list(), ...(this.deps.records.removedRecords?.() ?? [])]; } catch { /* unknown: no local owner */ }
+    const owners = new Set(records.filter((record) => record.harnesses?.includes(name)).map((record) => record.id));
+    return owners.size === 1 ? [...owners][0] : undefined;
+  }
+
+  /** Why `manifest` may not provide its harnesses (p6-design.md §2.1): reserved names, core's, kept ones; or undefined. */
+  private harnessClash(manifest: PluginManifest): string | undefined {
+    const own = PluginHost.names(manifest).harnesses;
+    if (own.length === 0) return undefined;
+    const core = new Set(this.deps.coreNames().harnesses ?? []);
+    let kept: Set<string>;
+    try { kept = new Set(this.deps.keptHarnessNames?.() ?? []); }
+    catch (error) { this.deps.log.error(`plugins: the harness names Household keeps could not be read (${this.redact((error as Error).message)}): every harness plugin is refused until they can be`); return "its harnesses can't be checked: Household's records of the harnesses it keeps can't be read"; }
+    for (const name of own) {
+      const reserved = Object.entries(this.deps.legacy ?? {}).find(([, grant]) => grant.harnesses?.includes(name))?.[0];
+      if (reserved !== undefined && reserved !== manifest.id) return `the harness ${name} is reserved for plugin ${reserved}`;
+      if (core.has(name)) return `the harness ${name} is Household's own`;
+      if (kept.has(name)) {
+        const owner = this.keptHarnessOwner(name);
+        if (owner !== manifest.id) return `the harness ${name} is ${owner ? `plugin ${this.label(owner)}'s` : "taken"}: bots or agents of this Household run on it${owner ? "" : ", and no one plugin (installed or removed) is its"}`;
+      }
+    }
+    // A local plugin in place of a bundled one runs on that one's image: only the harnesses that one provides (the
+    // bundled one's own manifest passes by itself).
+    const bundled = this.bundledManifest(manifest.id);
+    const theirs = bundled ? PluginHost.names(bundled).harnesses : [];
+    const extra = own.find((name) => !theirs.includes(name));
+    if (extra) return `the harness ${extra} is not one of the plugin it replaces: a plugin added in place of Household's own runs on that one's image, so only its harnesses`;
+    return undefined;
+  }
+
+  /** The manifest of the bundled plugin of id `id`, validated; undefined when there is none or it is broken. */
+  private bundledManifest(id: string): PluginManifest | undefined {
+    const raw = this.deps.bundled.find((each) => PluginHost.idOf(each.manifest) === id)?.manifest;
+    if (raw === undefined) return undefined;
+    try { return this.validate(raw, true); } catch { return undefined; }
   }
 
   /**
@@ -1151,6 +1243,8 @@ export class PluginHost {
       if (owner !== manifest.id) return `the connector kind ${kind} is ${owner ? `plugin ${this.label(owner)}'s` : "taken"}: Household keeps its accounts or waiting changes${owner ? "" : ", and no one plugin (installed or removed) is theirs"}`;
     }
     for (const source of own.sources) if (coreSources.has(source)) return `the credential source ${source} is Household's own`;
+    const harness = this.harnessClash(manifest);
+    if (harness) return harness;
     for (const other of others) {
       if (other.id === manifest.id) continue;
       const theirs = PluginHost.names(other);
@@ -1162,6 +1256,8 @@ export class PluginHost {
       if (connector) return `the connector kind ${connector} is plugin ${other.label}'s (installed, on or off)`;
       const source = own.sources.find((name) => theirs.sources.includes(name));
       if (source) return `the credential source ${source} is plugin ${other.label}'s (installed, on or off)`;
+      const named = own.harnesses.find((name) => theirs.harnesses.includes(name));
+      if (named) return `the harness ${named} is plugin ${other.label}'s (installed, on or off)`;
       // Tools are named `<id>_…` (dashes as underscores): one id's start may not be another's (`a_` and `a_b_`), or a
       // tool of one could take a name the other's would have.
       if (manifest.grants.includes("bot-tools") && other.grants.includes("bot-tools")) {
@@ -1353,7 +1449,7 @@ export class PluginHost {
     delete entry.reason;
     if (typeof plugin.describe !== "function") {
       if (typeof plugin.activate !== "function") { this.failRun(entry, "its daemon entry exports neither describe nor activate"); return false; }
-      if (manifest.provides.channelKinds?.length || manifest.provides.platforms?.length || manifest.provides.features?.length || manifest.provides.connectors?.length) { this.failRun(entry, "it provides kinds, platforms, features or connectors but exports no describe"); return false; }
+      if (manifest.provides.channelKinds?.length || manifest.provides.platforms?.length || manifest.provides.features?.length || manifest.provides.connectors?.length || manifest.provides.harnesses?.length) { this.failRun(entry, "it provides kinds, platforms, features, connectors or harnesses but exports no describe"); return false; }
       return true;
     }
     this.deps.marker.enter(entry.id, "describe");
@@ -1444,6 +1540,18 @@ export class PluginHost {
     for (const connector of connectors ?? []) {
       // The JSON Schema made of the very schema the copy wraps (`operation.params` is the copy's: found by identity).
       const problem = describedConnectorProblem(connector, hosts, (params) => entry.connectorSchemas?.get(connector.kind)?.get(connector.operations.find((operation) => operation.params === params)?.id ?? ""));
+      if (problem) return problem;
+    }
+    // Its harnesses (p6-design.md §2.2): exactly the ones its manifest provides, each by the contract's rules.
+    const harnesses: unknown = (described as Described).harnesses;
+    if (harnesses !== undefined && !manifest.grants.includes("harness")) return "it describes harnesses without the grant harness";
+    if (harnesses !== undefined && !Array.isArray(harnesses)) return "its harnesses must be a list";
+    const harnessList = (harnesses ?? []) as unknown[];
+    if (!sameSet(harnessList.map((harness) => (harness as { name?: unknown } | null)?.name as string), (manifest.provides.harnesses ?? []).map((harness) => harness.name))) return "the harnesses it describes are not the ones its manifest provides";
+    const sources = new Set(this.deps.harnessSources?.().keys() ?? []);
+    for (const harness of harnessList) {
+      const declared = manifest.provides.harnesses!.find((each) => each.name === (harness as { name: string }).name)!;
+      const problem = describedHarnessProblem(harness, declared, sources);
       if (problem) return problem;
     }
     const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest && !other.clashed).map((other) => other.manifest!);
@@ -1621,6 +1729,7 @@ export class PluginHost {
     const plugin = entry.module!;
     if (typeof plugin.activate !== "function") {
       if (entry.described?.connectors?.length) { this.failRun(entry, "it describes connectors but exports no activate"); return; }
+      if (entry.described?.harnesses?.length) { this.failRun(entry, "it describes harnesses but exports no activate"); return; }
       this.registered(entry.id);
       return;
     }
@@ -1698,7 +1807,7 @@ export class PluginHost {
     if (typeof contributions !== "object") return "activate gave something that is not its contributions";
     const manifest = entry.manifest!;
     const given = contributions as Contributions;
-    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"], ["connectors", "connector"]];
+    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"], ["connectors", "connector"], ["harnesses", "harness"]];
     for (const key of Object.keys(given)) if (!needs.some(([known]) => known === key)) return `activate gave ${JSON.stringify(key.slice(0, 40))}, which is no contribution`;
     for (const [key, grant] of needs) if (given[key] !== undefined && !manifest.grants.includes(grant)) return `it contributes ${key} without the grant ${grant}`;
     if (given.context !== undefined && manifest.provides.contextTag === undefined) return "it contributes context without a context tag (provides.contextTag)";
@@ -1712,6 +1821,21 @@ export class PluginHost {
     if (given.connectors !== undefined || described.length) {
       const problem = connectorContributionsProblem(given.connectors ?? [], described);
       if (problem) return problem;
+    }
+    // Its harnesses' drivers: one for each harness it described, each with the driver's members (p6-design.md §2.3).
+    const harnesses = entry.described?.harnesses ?? [];
+    if (given.harnesses !== undefined || harnesses.length) {
+      const drivers: unknown = given.harnesses ?? [];
+      if (!Array.isArray(drivers)) return "its harnesses must be a list of drivers";
+      const names = drivers.map((driver) => (driver as { name?: unknown } | null)?.name);
+      if (names.length !== harnesses.length || !harnesses.every((harness) => names.filter((name) => name === harness.name).length === 1)) return "the harness drivers it gives are not one for each harness it describes";
+      for (const driver of drivers as Record<string, unknown>[]) {
+        for (const member of DRIVER_REQUIRED) if (typeof driver[member] !== "function") return `its harness ${String(driver.name)}'s driver has no ${member}()`;
+        for (const member of ["isIdle", "interrupt", "listModels"] as const) if (driver[member] !== undefined && typeof driver[member] !== "function") return `its harness ${String(driver.name)}'s driver's ${member} is not a function`;
+        const dialogs = driver.dialogs as Record<string, unknown> | undefined, screen = driver.screenDialog as Record<string, unknown> | undefined;
+        if (dialogs !== undefined && (typeof dialogs?.ask !== "function" || typeof dialogs?.answer !== "function")) return `its harness ${String(driver.name)}'s dialogs need ask() and answer()`;
+        if (screen !== undefined && (typeof screen?.read !== "function" || typeof screen?.choose !== "function")) return `its harness ${String(driver.name)}'s screen dialog needs read() and choose()`;
+      }
     }
     const setup: unknown = given.messenger?.setup;
     if (setup !== undefined) {
@@ -2593,6 +2717,62 @@ export class PluginHost {
     return line.length > MESSENGER_PROBLEM_MAX ? `${line.slice(0, MESSENGER_PROBLEM_MAX - 1)}…` : line;
   }
 
+  // ---- harnesses (p6-design.md §2) ---------------------------------------------------------------------------------
+
+  /**
+   * The folder harness `name` of `entry` builds its image from: its bundled plugin's folder and the manifest's
+   * `image.context`; for a local plugin in place of a bundled one (which declares no image), the bundled one's.
+   */
+  private imageContextOf(entry: Entry, name: string): string | undefined {
+    const bundled = this.deps.bundled.find((each) => PluginHost.idOf(each.manifest) === entry.id);
+    const manifest = entry.source === "bundled" ? entry.manifest : this.bundledManifest(entry.id);
+    const image = manifest?.provides.harnesses?.find((harness) => harness.name === name)?.image;
+    const folder = bundled?.folder?.();
+    return image && "context" in image && folder ? join(folder, image.context.slice(2)) : undefined;
+  }
+
+  /**
+   * The harnesses of the plugins on, as core runs them (`composeHarness`), by name: each the same adapter while its
+   * activation lives, every call into it run as the plugin's code under that activation, its exec handles bound to it.
+   */
+  harnessAdapters(): ReadonlyMap<string, AgentAdapter> {
+    const out = new Map<string, AgentAdapter>();
+    for (const entry of this.sorted()) {
+      const activation = entry.activation;
+      if (!activation?.gen.alive || !entry.described?.harnesses?.length || entry.clashed) continue;
+      if (!activation.harnesses) {
+        const made = new Map<string, AgentAdapter>();
+        const markers = this.deps.harnessSources?.() ?? new Map<string, SubscriptionMarker>();
+        for (const described of entry.described.harnesses) {
+          const driver = (activation.contributions.harnesses ?? []).find((each) => each.name === described.name) as HarnessDriver | undefined;
+          const declared = entry.manifest?.provides.harnesses?.find((each) => each.name === described.name);
+          const context = this.imageContextOf(entry, described.name);
+          if (!driver || !declared || context === undefined) continue;
+          const { gen } = activation;
+          made.set(described.name, composeHarness(described, driver, declared, {
+            plugin: entry.id, label: entry.label,
+            run: (what, fn) => this.call(entry.id, gen, `its harness ${described.name}'s ${what.replace(/^its /, "")}`, fn),
+            alive: () => gen.alive,
+            degrade: (reason) => { if (gen.alive) { this.deps.log.warn(`plugin ${entry.label}: harness ${described.name}: ${reason}`); this.degrade(entry, reason); } },
+          }, context, (source) => markers.get(source)));
+        }
+        activation.harnesses = made;
+      }
+      for (const [name, adapter] of activation.harnesses) if (!out.has(name)) out.set(name, adapter);
+    }
+    return out;
+  }
+
+  /** Every installed plugin's harnesses (one that failed for claiming another's names reserves none), on or off. */
+  installedHarnesses(): InstalledHarness[] {
+    const on = this.harnessAdapters();
+    return this.sorted().flatMap((entry) => (entry.clashed ? [] : (entry.manifest?.provides.harnesses ?? []).map((harness) => ({
+      name: harness.name, plugin: entry.id, pluginLabel: entry.label, on: on.has(harness.name) && !!entry.activation?.harnesses?.has(harness.name),
+      ...(entry.state === "failed" ? { failed: true, ...(entry.reason ? { problem: entry.reason } : {}) } : {}),
+      providers: harness.providers, reservedEnv: harness.reservedEnv ?? [],
+    }))));
+  }
+
   /** The context tag of every plugin installed, on or off (H1): what the tag guard refuses besides Household's own. */
   contextTags(): string[] {
     return this.sorted().flatMap((entry) => (entry.manifest?.provides.contextTag ? [entry.manifest.provides.contextTag] : []));
@@ -3136,7 +3316,7 @@ export class PluginHost {
     return this.sorted().map((entry) => {
       const manifest = entry.manifest;
       const pending = this.pending(entry.id);
-      const provides = manifest ? [...(manifest.provides.channelKinds ?? []).map((kind) => `kind ${kind}`), ...(manifest.provides.platforms ?? []).map((platform) => `platform ${platform}`), ...(manifest.provides.connectors ?? []).map((kind) => `connector ${kind}`), ...(manifest.provides.switch ? [`switch ${entry.id}`] : []), ...(manifest.provides.contextTag ? [`context ${manifest.provides.contextTag}`] : [])] : [];
+      const provides = manifest ? [...(manifest.provides.channelKinds ?? []).map((kind) => `kind ${kind}`), ...(manifest.provides.platforms ?? []).map((platform) => `platform ${platform}`), ...(manifest.provides.connectors ?? []).map((kind) => `connector ${kind}`), ...(manifest.provides.harnesses ?? []).map((harness) => `harness ${harness.name}`), ...(manifest.provides.switch ? [`switch ${entry.id}`] : []), ...(manifest.provides.contextTag ? [`context ${manifest.provides.contextTag}`] : [])] : [];
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
         source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : {}),
