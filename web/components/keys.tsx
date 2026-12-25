@@ -7,12 +7,19 @@ import { Dialog, useDialog } from "./dialog";
 import { CheckList, SelectField, TextField } from "./fields";
 import { Cell, List, ListRow, Section } from "./layout";
 import { RowActions, written } from "./section";
-import { SigninLine, signinAccount } from "./claude-signin";
-import { AddKeyDialog } from "./add-key";
+import { SigninLine, signinAccount } from "./signin";
+import { AddKeyDialog, signinMethod } from "./add-key";
+import type { SetupCatalog } from "../../src/core/onboarding";
 import { CredentialLine, credentialDates } from "./credential";
 
-/** A key Household signed in itself (Claude's or ChatGPT's): signed in again (it holds no token to paste). */
-const signedIn = (key: KeyView) => key.signin !== null || key.kind === "sign-in" || (key.accountConnectors && key.provider === "openai");
+/** A key Household signed in itself (through a credential source): signed in again (it holds no token to paste). */
+const signedIn = (key: KeyView) => key.signin !== null || key.source !== null;
+
+/** The sign-in a key is, or its provider's would be (as setup offers it): its service and its account's connectors. */
+const signinOf = (setup: SetupCatalog, key: KeyView) => {
+  const input = signinMethod(setup, key)?.input;
+  return input?.kind === "signin" ? input : undefined;
+};
 
 export interface KeysSectionProps {
   keys: KeyView[];
@@ -20,6 +27,8 @@ export interface KeysSectionProps {
   houses: string[];
   /** The providers a key may be of. */
   providers: MeView["providers"];
+  /** What setup offers: the providers and the ways to give one a key (Add key, Sign in again). */
+  setup: SetupCatalog;
   noteMax?: number;
   /** Refetches after a write. */
   refresh: () => Promise<void>;
@@ -31,7 +40,7 @@ export interface KeysSectionProps {
  * tells its value apart (never the value: write-only, Edit replaces it), its note and the bots on it; add, edit,
  * remove (not while a bot runs on it).
  */
-export function KeysSection({ keys, houses, providers, noteMax, refresh, notify }: KeysSectionProps) {
+export function KeysSection({ keys, houses, providers, setup, noteMax, refresh, notify }: KeysSectionProps) {
   const dialog = useDialog();
   /** The key being edited. */
   const [editing, setEditing] = useState<KeyView>();
@@ -90,7 +99,7 @@ export function KeysSection({ keys, houses, providers, noteMax, refresh, notify 
             <Cell lines>
               {key.signin ? (
                 <>
-                  <span>Signed in · {signinAccount(key.signin)}</span>
+                  <span>Signed in · {signinAccount(key.signin, signinOf(setup, key)?.service ?? "its")}</span>
                   <SigninLine signin={key.signin} />
                 </>
               ) : signedIn(key) ? (
@@ -101,7 +110,7 @@ export function KeysSection({ keys, houses, providers, noteMax, refresh, notify 
                   {credentialDates(key.createdAt, key.updatedAt) && <span className="hint">{credentialDates(key.createdAt, key.updatedAt)}</span>}
                 </>
               )}
-              {key.provider === "anthropic" && !key.accountConnectors && key.kind !== null && <span className="hint">No claude.ai connectors on this kind of key.</span>}
+              {!key.accountConnectors && key.kind !== null && !signedIn(key) && signinOf(setup, key)?.connectors && <span className="hint">No {signinOf(setup, key)!.connectors} on this kind of key.</span>}
               <UsedIn pets={key.pets} />
               <AllowanceLine allowance={key.allowance} allowOverage={key.allowOverage} />
             </Cell>
@@ -121,7 +130,7 @@ export function KeysSection({ keys, houses, providers, noteMax, refresh, notify 
       {adding && (
         <AddKeyDialog
           keys={keys}
-          providers={providers}
+          setup={setup}
           again={adding === "new" ? undefined : adding}
           onClose={() => setAdding(undefined)}
           onDone={async (name, warning) => { setAdding(undefined); notify(warning ?? (adding === "new" ? `Key ${name} added` : `Key ${name} signed in again`), warning !== undefined); await refresh(); }}
@@ -204,15 +213,15 @@ export function KeyDialog({ houses = [], providers, noteMax, keyView, onClose, s
         onConfirm: async () => { if (moved) throw new Error(moved); await save(name.trim(), { ...(keyView && provider === keyView.provider ? {} : { provider }), ...(keyView && !value.trim() ? {} : { value: value.trim() }), note: note.trim() || null, houses: only.length ? only : null, allowOverage }); },
         children: (
           <>
-            {!keyView && <TextField label="Name" mono value={name} onChange={setName} placeholder="claude" />}
+            {!keyView && <TextField label="Name" mono value={name} onChange={setName} placeholder="work" />}
             {keyView && signedIn(keyView) ? (
               <p className="hint">A sign-in: its tokens stay with Household. To change the account, use Sign in again.</p>
             ) : (
               <>
                 <SelectField label="Provider" value={provider} onChange={setProvider} options={[...(keyView && !providers.includes(keyView.provider) ? [{ value: keyView.provider, label: `${keyView.provider} (no harness takes it)` }] : []), ...providers.map((each) => ({ value: each, label: each }))]} />
                 <TextField label={keyView ? "New value" : "Value"} mono type="password" value={value} onChange={setValue} error={moved}
-                  placeholder={keyView ? `Saved: ${credentialWords(keyView.credential)}` : provider === "anthropic" ? "sk-ant-oat01-… or sk-ant-api03-…" : provider === "openai" ? "sk-…" : "Key or token"}
-                  hint={keyView ? "Leave empty to keep the current one for the same provider; another provider takes the value again. Household never shows a saved value: keep your own copy." : <KeyHelp provider={provider} />}
+                  placeholder={keyView ? `Saved: ${credentialWords(keyView.credential)}` : "Key or token"}
+                  hint={keyView ? "Leave empty to keep the current one for the same provider; another provider takes the value again. Household never shows a saved value: keep your own copy." : "Use a key issued by your provider: Add key on the Keys page says how to get one."}
                 />
               </>
             )}
@@ -233,41 +242,6 @@ export function KeyDialog({ houses = [], providers, noteMax, keyView, onClose, s
   );
 }
 
-
-/** Acquisition instructions for the credential formats Household currently accepts. */
-function KeyHelp({ provider }: { provider: string }) {
-  if (provider === "anthropic")
-    return (
-      <span className="key-help">
-        <span>
-          <strong>Claude subscription:</strong> run <code>claude setup-token</code> and paste the token it prints.{" "}
-          <a className="text-link" href="https://code.claude.com/docs/en/authentication#generate-a-long-lived-token" target="_blank" rel="noreferrer">
-            How
-          </a>
-        </span>
-        <span>
-          <strong>API key:</strong> create one in the{" "}
-          <a className="text-link" href="https://platform.claude.com/settings/keys" target="_blank" rel="noreferrer">
-            Claude Console
-          </a>
-          .
-        </span>
-      </span>
-    );
-  if (provider === "openai")
-    return (
-      <span className="key-help">
-        <span>
-          <strong>API key:</strong> create one on the{" "}
-          <a className="text-link" href="https://platform.openai.com/api-keys" target="_blank" rel="noreferrer">
-            OpenAI Platform
-          </a>
-          .
-        </span>
-      </span>
-    );
-  return <>Use a key issued by your provider.</>;
-}
 
 /** Which workspaces a key or secret is for; none ticked: every workspace. */
 export function WorkspacesField({ houses, checked, onChange }: { houses: string[]; checked: string[]; onChange: (houses: string[]) => void }) {

@@ -67,4 +67,6 @@ Add keys under **Household → Settings → Keys** and pick one on a bot's **Har
 
 Sign-ins are made by the running Household, whether you start one in the admin, with `house key signin claude-signin <name>` or `house key signin codex-chatgpt <name>` (`house key claude` and `house key codex` still work) or in `house onboard`: Household is the one place that holds and renews them, so a sign-in at the terminal and a renewal never get in each other's way. If Household isn't running, `house key signin` starts it in the background first, as `house onboard` does.
 
+For a key you paste, the admin's setup and `house onboard` show the steps to get one (for a Claude subscription token, the command to run on any computer); neither runs a program for you.
+
 Before a Claude sign-in ends, Household reminds you in the bots' chats; once it has, press **Sign in again**. Do the same after a [restore](../backup/).

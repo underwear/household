@@ -8,6 +8,7 @@ import { beyondHost, petResources, type HostCapacity, type ResourceAllocation } 
 import { ConfigStore } from "../infra/config-store";
 import { hostCapacity } from "../infra/host";
 import { agentCheck, reservedEnvOf, type Agents } from "./agents";
+import { notWorking } from "../core/plugin-manifest";
 
 export type { ChannelKinds };
 /** The platforms this build has, by name (a config may name any: `Owner.platform`). */
@@ -79,7 +80,7 @@ export class ChannelRegistry {
   private described: () => readonly MessengerDescription[] = () => [];
   private contributed: () => ReadonlyMap<string, MessengerContribution> = () => new Map();
   private refused: (kind: string) => string | undefined = () => undefined;
-  private needed: (kind: string) => { id: string; label: string; failed?: boolean } | undefined = () => undefined;
+  private needed: (kind: string) => { id: string; label: string; failed?: boolean; problem?: string } | undefined = () => undefined;
   private active: () => ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> = () => new Map();
 
   /** `coreChecks`: core's kinds' field checks (`channelChecks`); the plugins' come with what they describe. */
@@ -89,7 +90,7 @@ export class ChannelRegistry {
    * The plugins' descriptions and messengers from now on (the plugin host's), and why a kind no plugin on describes
    * is refused (`refusal`: the plugin it needs is off or failed).
    */
-  attach(source: { described(): readonly MessengerDescription[]; messengers(): ReadonlyMap<string, MessengerContribution>; refusal?(kind: string): string | undefined; needs?(kind: string): { id: string; label: string; failed?: boolean } | undefined; checks?(): ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> }): void {
+  attach(source: { described(): readonly MessengerDescription[]; messengers(): ReadonlyMap<string, MessengerContribution>; refusal?(kind: string): string | undefined; needs?(kind: string): { id: string; label: string; failed?: boolean; problem?: string } | undefined; checks?(): ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> }): void {
     this.described = () => source.described();
     this.active = () => source.checks?.() ?? new Map();
     this.contributed = () => source.messengers();
@@ -101,7 +102,7 @@ export class ChannelRegistry {
    * The plugin a kind no one knows now is of, installed but not on (off, or failed): its id and label, for the words an
    * unavailable channel of it is said with (`unavailableWords`). Undefined for a kind known now, or no plugin's.
    */
-  readonly needs = (kind: string): { id: string; label: string; failed?: boolean } | undefined => (this.kinds().has(kind) ? undefined : this.needed(kind));
+  readonly needs = (kind: string): { id: string; label: string; failed?: boolean; problem?: string } | undefined => (this.kinds().has(kind) ? undefined : this.needed(kind));
 
   /**
    * Every kind's field checks: core's, and those the plugins on describe or give at activation (each runs as the
@@ -300,7 +301,7 @@ export function configWarnings(platforms: Pick<Platforms, "has"> & Partial<Pick<
   const featureLine = (house: string, feature: string) => {
     const owner = features.switchOf?.(feature);
     return owner
-      ? `workspace ${house}: feature '${shownName(feature, "feature")}' is plugin ${owner.label}'s switch; the plugin is ${owner.failed ? "not working (\`house plugin ls\` says why)" : "off"}: it is kept as written, and applies once the plugin is on`
+      ? `workspace ${house}: feature '${shownName(feature, "feature")}' is plugin ${owner.label}'s switch; the plugin is ${owner.failed ? notWorking(owner.problem) : "off"}: it is kept as written, and applies once the plugin is on`
       : `workspace ${house}: feature '${shownName(feature, "feature")}' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored`;
   };
   const taken = new Set([...agents.values()].flatMap((agent) => agent.providers));
@@ -318,7 +319,7 @@ export function configWarnings(platforms: Pick<Platforms, "has"> & Partial<Pick<
         if (platforms.has(owner.platform)) return [];
         // A platform of a plugin installed but not on (H1: no other plugin may take it meanwhile): said by the plugin.
         const plugin = features.platformOf?.(owner.platform);
-        if (plugin) return [`workspace ${house.name}: owner ${index + 1} is on platform '${shownName(owner.platform, "platform")}' of plugin ${plugin.label}, which is ${plugin.failed ? "not working (\`house plugin ls\` says why)" : "off"}: it is kept as written, and makes nobody an owner until the plugin is on`];
+        if (plugin) return [`workspace ${house.name}: owner ${index + 1} is on platform '${shownName(owner.platform, "platform")}' of plugin ${plugin.label}, which is ${plugin.failed ? notWorking(plugin.problem) : "off"}: it is kept as written, and makes nobody an owner until the plugin is on`];
         return [`workspace ${house.name}: owner ${index + 1} is on a platform this Household doesn't have, '${shownName(owner.platform, "platform")}' (one removed, or the config is from a newer Household): it is kept as written, and makes nobody an owner`];
       }),
       ...unknownFeatures(house, features.known).map((feature) => featureLine(house.name, feature)),
@@ -334,9 +335,9 @@ export function configWarnings(platforms: Pick<Platforms, "has"> & Partial<Pick<
  */
 export interface FeatureNames {
   known?: (name: string) => boolean;
-  switchOf?: (name: string) => { label: string; failed?: boolean } | undefined;
+  switchOf?: (name: string) => { label: string; failed?: boolean; problem?: string } | undefined;
   /** Whose platform a name no messenger has now is: a plugin installed but not on (its label, and whether it failed). */
-  platformOf?: (name: string) => { label: string; failed?: boolean } | undefined;
+  platformOf?: (name: string) => { label: string; failed?: boolean; problem?: string } | undefined;
 }
 
 /** A pet given more than `host` has, one line per resource: its VM could not start there. */

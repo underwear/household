@@ -4,12 +4,12 @@ import { SideworkerProfiles, SideworkerProfileDialog } from "./components/sidewo
 import type { HarnessView, WorkspaceView, KeyView } from "./api";
 
 const agents: HarnessView[] = [
-  { name: "alpha", models: ["alpha-fast"], defaultModel: "alpha-fast", providers: ["anthropic"], modes: [{ id: "ask", label: "Ask first" }], defaultMode: "ask", settings: [], modelOptions: [{ id: "alpha-fast", label: "Fast", supportedReasoningEfforts: [{ reasoningEffort: "low", description: "Quick" }], defaultReasoningEffort: "low" }] },
-  { name: "beta", models: ["beta-deep"], defaultModel: "beta-deep", providers: ["openai"], modes: [{ id: "auto", label: "Automatic" }], defaultMode: "auto", settings: [] },
+  { name: "alpha", label: "alpha", description: null, accountSignin: null, models: ["alpha-fast"], defaultModel: "alpha-fast", providers: ["anthropic"], modes: [{ id: "ask", label: "Ask first" }], defaultMode: "ask", settings: [], modelOptions: [{ id: "alpha-fast", label: "Fast", supportedReasoningEfforts: [{ reasoningEffort: "low", description: "Quick" }], defaultReasoningEffort: "low" }] },
+  { name: "beta", label: "beta", description: null, accountSignin: null, models: ["beta-deep"], defaultModel: "beta-deep", providers: ["openai"], modes: [{ id: "auto", label: "Automatic" }], defaultMode: "auto", settings: [] },
 ];
 const keys: KeyView[] = [
-  { name: "alpha-key", provider: "anthropic", kind: "API key", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, note: null, pets: [], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null },
-  { name: "beta-key", provider: "openai", kind: "subscription", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, note: null, pets: [], houses: ["work"], allowOverage: false, allowance: null, accountConnectors: false, signin: null },
+  { name: "alpha-key", provider: "anthropic", kind: "API key", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, note: null, pets: [], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null, source: null },
+  { name: "beta-key", provider: "openai", kind: "subscription", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, note: null, pets: [], houses: ["work"], allowOverage: false, allowance: null, accountConnectors: false, signin: null, source: null },
 ];
 const house: WorkspaceView = { name: "work", allow: [], owners: [], channels: [], pets: [], sideworkerProfiles: [] };
 

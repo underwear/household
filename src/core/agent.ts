@@ -3,6 +3,7 @@ import type { Allowance } from "./allowance";
 import type { DialogAnswer, DialogQuestion } from "./dialog";
 import type { Provider } from "./keys";
 import type { Endpoint } from "./network-policy";
+import type { ProviderSetup } from "./onboarding";
 
 /** Runs a command inside the pet's container. A command that hangs counts as failed (`ok: false`). */
 /**
@@ -282,6 +283,12 @@ export interface SubmissionWait {
 
 export interface AgentAdapter {
   readonly name: string;
+  /** What people call it: «Claude Code». */
+  readonly label: string;
+  /** What it is in a line, beside its name where a harness is chosen: whose agent, the keys it runs on. */
+  readonly description?: string;
+  /** The providers setup offers for it, each with its keys pasted in (`core/onboarding.ts`); absent: setup offers none. */
+  readonly setup?: readonly ProviderSetup[];
   /** Docker build context with a Dockerfile. The image's entrypoint is the agent's main process. */
   readonly imageContext: string;
   /** The agent user's home; Household keeps it on a per-pet volume so memory survives restarts. */

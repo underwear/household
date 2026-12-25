@@ -71,6 +71,7 @@ function setup(
   const sent: { text: string; at: number; canSubmit: () => boolean }[] = [];
   const agent: AgentAdapter = {
     name: "fake",
+    label: "Fake",
     imageContext: "/",
     home: "/",
     env: () => ({}),

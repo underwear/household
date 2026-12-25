@@ -3,7 +3,7 @@ import { gib } from "../../src/core/resources";
 import { overBudget } from "./workspace-resources";
 import { houseFeatures } from "../../src/core/house-features";
 import type { ReactNode } from "react";
-import type { WorkspaceView } from "../api";
+import type { HarnessView, WorkspaceView } from "../api";
 import { workspacePath, botPath } from "../router";
 import { Cell, List, ListRow, Page, Section } from "./layout";
 import { harnessLabel } from "./bots";
@@ -13,7 +13,7 @@ import { ownBots, petState, withWorkers } from "./bot-state";
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** A workspace's entry page: what it has at a glance (each a way to its page), then its bots, each with its sideworkers under it. */
-export function WorkspaceOverviewPage({ house }: { house: WorkspaceView }) {
+export function WorkspaceOverviewPage({ house, agents }: { house: WorkspaceView; agents: HarnessView[] }) {
   const pets = ownBots(house.pets);
   const running = pets.filter((pet) => pet.state === "running" || pet.state === "restarting").length;
   const workers = house.pets.length - pets.length;
@@ -56,7 +56,7 @@ export function WorkspaceOverviewPage({ house }: { house: WorkspaceView }) {
                 </Cell>
                 <Cell>
                   <span className="muted ellipsis">
-                    {harnessLabel(pet.agent)} · <span className="mono">{pet.model}</span>
+                    {harnessLabel(agents, pet.agent)} · <span className="mono">{pet.model}</span>
                   </span>
                 </Cell>
                 <Cell>

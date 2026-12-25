@@ -55,7 +55,7 @@ test("a bot that cannot run is unavailable, with what it needs and why, for each
     // No harness here takes openai keys: said as of a provider none takes (never by the name the file holds).
     [{ name: "b", agent: "fake", key: "openai" }, "key", "key 'openai' is of a provider no harness of this Household takes"],
     [{ name: "b", agent: "fake", key: "home-only" }, "key", "key 'home-only' is not for workspace 'work' (its workspaces: home)"],
-    [{ name: "b", agent: "fake", key: "garbled" }, "key", "key 'garbled': not an Anthropic key: a Household sign-in (`house key claude`), a subscription token (sk-ant-oat01-…, from `claude setup-token`) or an API key (sk-ant-api03-…)"],
+    [{ name: "b", agent: "fake", key: "garbled" }, "key", "key 'garbled': not an Anthropic key: a Household sign-in (`house key signin claude-signin <name>`), a subscription token (sk-ant-oat01-…, from `claude setup-token`) or an API key (sk-ant-api03-…)"],
   ];
   for (const [pet, needs, reason] of cases) {
     expect(placePets(agents, household(pet))).toEqual({ placed: [], unavailable: [{ house: "work", pet: "b", state: { kind: "unavailable", needs, reason } }] });

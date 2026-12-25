@@ -725,6 +725,21 @@ describe("turning a local plugin on again while Household runs (§3.3)", () => {
     expect(view(other.host, "tuned")).toMatchObject({ state: "failed", reason: "its section in household.yaml must be a map (enabled, settings)" });
   });
 
+  test("a word its section does not hold (a typo, a newer release's) keeps the plugin working: said in its view, and in the log once as it becomes so", async () => {
+    const warning = "its section in household.yaml has 'enabld', which Household does not read: only enabled and settings";
+    const { host, lines } = setup({ bundled: [bundled("tuned", { activate: () => undefined }, { defaultEnabled: true })] });
+    await start(host, { tuned: { enabld: true } });
+    expect(view(host, "tuned")).toMatchObject({ state: "active", enabled: true, warning });
+    const said = () => lines.filter((line) => line.includes("enabld"));
+    expect(said()).toEqual([`warn plugin Tuned: ${warning}`]);
+    // The same at a reload: not said again; still in its view.
+    await host.reconcile({ tuned: { enabld: true } });
+    expect([said().length, view(host, "tuned").warning, view(host, "tuned").state]).toEqual([1, warning, "active"]);
+    // Fixed: gone from its view.
+    await host.reconcile({ tuned: { enabled: true } });
+    expect([view(host, "tuned").warning, view(host, "tuned").state]).toEqual([undefined, "active"]);
+  });
+
   test("a bundled plugin's defaultEnabled is honoured; a local one starts off", async () => {
     const { host, stateDir, records } = setup({ bundled: [bundled("builtin", { activate: () => undefined }, { defaultEnabled: true })] });
     addLocal(stateDir, records, "notes", { "daemon.ts": "export const activate = () => undefined;\n" }, { defaultEnabled: true });

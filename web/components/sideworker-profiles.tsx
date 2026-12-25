@@ -30,7 +30,7 @@ export function SideworkerProfiles({ house, agents, keys, refresh, notify }: {
         ...profiles.map((profile) => ({
           key: profile.name,
           label: profile.name,
-          sub: `${harnessLabel(profile.agent)} · ${profile.model ?? "default model"} · key ${profile.key}`,
+          sub: `${harnessLabel(agents, profile.agent)} · ${profile.model ?? "default model"} · key ${profile.key}`,
           note: `${profile.reasoningEffort ? `Reasoning ${profile.reasoningEffort}` : "Default reasoning"} · ${profile.mode ? modeLabel(agents, profile.agent, profile.mode) : "default permissions"}`,
         })),
       ]}

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { HouseholdError } from "../../src/core/errors";
-import { knownAgents, knownCredentialSources } from "../../src/app/agents";
+import { knownAgents, setupCatalogOf } from "../../src/app/agents";
 import { configCheck } from "../../src/app/kinds";
 import { withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-kit";
 import { onboard, type OnboardDeps } from "../../src/cli/onboard";
@@ -9,6 +9,8 @@ import { houseFeatures } from "../../src/core/house-features";
 import { ConfigStore } from "../../src/infra/config-store";
 import { resolvePaths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
+import { signInThroughDaemon } from "../../src/cli/signin";
+import { daemonWithRoutes, DEVICE_CODE, DEVICE_URL } from "./daemon-with-routes";
 
 const TOKEN = "4242:good-token-of-the-house-bot-0001";
 const OTHER = "4343:good-token-of-another-bot-00001";
@@ -63,14 +65,12 @@ function setup(overrides: Partial<OnboardDeps> = {}) {
     },
     checkGroup: async (_token, chat) => ({ id: chat, title: "Home", problems: [] }),
     botName: async (token) => BOTS[token],
-    // The sources by harness as the registry declares them; a sign-in through the daemon, faked.
-    signinSource: (harness) => knownCredentialSources().find((source) => source.harness === harness)?.id,
+    // What setup offers, as the registry's harnesses and sources declare it; a sign-in through the daemon, faked.
+    setup: setupCatalogOf(),
     signin: async (source, name) => {
       calls.push(`${source} ${name}`);
       await config.addKey(name, source === "codex-chatgpt" ? { provider: "openai", value: "sk-codex-test" } : { provider: "anthropic", value: "claude-signin:org-1" });
     },
-    claudeHere: async () => false,
-    claudeSetupToken: async () => { calls.push("setup-token"); return true; },
     missing: async () => [],
     daemonUp: async () => false,
     ensureDaemon: async () => { calls.push("ensure"); },
@@ -129,6 +129,22 @@ test("Enter all the way: a Claude key, a workspace with a budget, a group found 
   // Every answer is followed by a blank line: no wall of text.
   expect(io.saidLines().filter((text, index, all) => all[index - 1] === "<answer>" && text !== "")).toEqual([]);
 });
+
+test("the ChatGPT step signs in through the daemon's real routes: its link and code shown, the key it saves used for the bot", async () => {
+  const { config, paths, run, house } = setup({ daemonUp: async () => true });
+  // The real routes behind the control socket (the sign-in's Codex faked): what onboarding reads is what they answer.
+  const daemon = await daemonWithRoutes(paths, config, { deviceDoneAt: 2 });
+  try {
+    const io = await run(["2", "", "lab", "1", "0.5", "3", TOKEN, "n", "555"], {
+      signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name, { pollMs: 5 }),
+    });
+    expect(io.said()).toContain(`Open ${DEVICE_URL} on any device, sign in, and enter the code ${DEVICE_CODE}.`);
+    expect(io.said()).toContain("key 'chatgpt' signed in; its sign-in stays with Household");
+    expect((await config.load()).keys).toMatchObject([{ name: "chatgpt", provider: "openai", value: "codex-chatgpt:own-account" }]);
+    expect((await house("lab")).pets).toMatchObject([{ name: "assistant", agent: "codex-app-server", key: "chatgpt" }]);
+    expect(daemon.said()).toContain("POST /api/sources/codex-chatgpt/signin");
+  } finally { await daemon.stop(); }
+}, 20_000);
 
 test("wrong answers are said and asked again; Codex signs in; a plain chat; a running daemon is told, not started", async () => {
   const { calls, run, house } = setup({ daemonUp: async () => true });
@@ -260,11 +276,21 @@ test("a Household that does not come up for the Claude sign-in: said in plain wo
   expect((await config.load()).keys).toEqual([]);
 });
 
-test("Claude Code here: the wizard offers claude setup-token, then takes the token it printed", async () => {
-  const { calls, config, run } = setup({ claudeHere: async () => true });
-  await run(["", "2", "", "sk-ant-oat01-made-here", ...FIRST.slice(3)]);
-  expect(calls[0]).toBe("setup-token");
-  expect((await config.load()).keys).toMatchObject([{ name: "claude", value: "sk-ant-oat01-made-here" }]);
+test("the model step, as the harnesses and sources declare it: providers, then each one's ways, then what to run (nothing is run here)", async () => {
+  const { calls, run } = setup();
+  const said = (await run(FIRST)).said();
+  for (const line of [
+    "How will Claude Code sign in?",
+    "Sign in to Claude [recommended] — Pro, Max or Team. Your bots also get this account's claude.ai connectors. Sign in again about once a month.",
+    "Claude subscription token — One token for a year, nothing to renew. No claude.ai connectors.",
+    "Anthropic API key — Pay per use, billed by Anthropic.",
+    "Claude subscription token",
+    "  1. Install Claude Code on any computer (how (https://code.claude.com/docs/en/setup)).",
+    "  2. Run claude setup-token and sign in with your Claude account in the browser.",
+    "  3. Copy the token it prints (sk-ant-oat01-…, valid for a year) and paste it here.",
+  ]) expect(said).toContain(line);
+  expect(said).not.toContain("here now?");
+  expect(calls).toEqual([]); // no command run for the token, no daemon asked
 });
 
 test("a pasted value only Household writes (a bot's placeholder, in a token's shape) is refused, and asked for again", async () => {

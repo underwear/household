@@ -78,6 +78,7 @@ export function keyViews(agents: Agents, household: Household, allowances?: (key
     allowance: allowances?.(key.name) ?? null,
     accountConnectors: keyUseOf(agents, key)?.accountConnectors === true,
     signin: signinView(subscriptionOf(agents, key) ? signins?.(key.name) : undefined),
+    source: sourceOf(agents, key) ?? null,
     ...(taken.has(key.provider) ? {} : { problem: UNKNOWN_PROVIDER_KEY }),
   }));
 }
@@ -85,6 +86,12 @@ export function keyViews(agents: Agents, household: Household, allowances?: (key
 function signinView(info: KeySignin | undefined): SigninView | null {
   if (!info) return null;
   return { email: info.email ?? null, orgName: info.orgName ?? null, subscriptionType: info.subscriptionType ?? null, expiresAt: info.expiresAt, endsAt: info.endsAt ?? null, renewedAt: info.renewedAt ?? null };
+}
+
+/** The credential source whose sign-in `key` is (a harness of its provider accepts its marker), if it is one. */
+function sourceOf(agents: Agents, key: AgentKey): string | undefined {
+  const found = subscriptionOf(agents, key);
+  return found && sourceUseOf(found.agent, key.value)?.source;
 }
 
 /** How the first agent of its provider that takes it runs on `key`. */

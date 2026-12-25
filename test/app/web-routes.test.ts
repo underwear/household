@@ -18,7 +18,7 @@ import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents, reservedEnvOf } from "../../src/app/agents";
+import { knownAgents, reservedEnvOf, setupCatalogOf } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
 import type { CodeSignin, DeviceSignin } from "../../src/core/credential-source";
 import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
@@ -34,7 +34,7 @@ import { cookieValue, sessionCookieName, WebAuth } from "../../src/app/web-auth"
 import { fieldErrors, webRoutes, withoutPaths, type WebRoutesDeps } from "../../src/app/web-routes";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
 import { FeatureRegistry } from "../../src/core/house-features";
-import type { HouseView, KeysView, KeyView, WriteView } from "../../src/app/web-views";
+import type { HouseView, KeysView, KeyView, MeView, WriteView } from "../../src/app/web-views";
 import { ConfigStore } from "../../src/infra/config-store";
 import { HouseholdError } from "../../src/core/errors";
 import { EventLog } from "../../src/infra/event-log";
@@ -303,13 +303,15 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
     version: "0.1.0",
     state: "running",
     // Its permission modes as claude calls them, bypass by default.
-    agents: expect.arrayContaining([{ name: "claude-code-tmux", terminal: true, dynamicModels: false, modelOptions: expect.any(Array), models: ["opus", "sonnet", "haiku", "fable"], defaultModel: "opus", modes: [{ id: "auto", label: "Auto" }, { id: "manual", label: "Manual" }, { id: "acceptEdits", label: "Accept edits" }, { id: "plan", label: "Plan" }, { id: "bypassPermissions", label: "Bypass permissions" }, { id: "dontAsk", label: "Don't ask" }], defaultMode: "bypassPermissions", settings: [expect.objectContaining({ key: "claudeAiConnectors", checkbox: true, petOnly: true, defaultLabel: "disabled" }), { key: "subagentModel", label: "Subagent model", description: expect.any(String), options: [{ id: "opus", label: "opus" }, { id: "sonnet", label: "sonnet" }, { id: "haiku", label: "haiku" }, { id: "fable", label: "fable" }], defaultLabel: "the bot's own model" }], providers: ["anthropic"] }]),
+    agents: expect.arrayContaining([{ name: "claude-code-tmux", label: "Claude Code", description: expect.any(String), accountSignin: null, terminal: true, dynamicModels: false, modelOptions: expect.any(Array), models: ["opus", "sonnet", "haiku", "fable"], defaultModel: "opus", modes: [{ id: "auto", label: "Auto" }, { id: "manual", label: "Manual" }, { id: "acceptEdits", label: "Accept edits" }, { id: "plan", label: "Plan" }, { id: "bypassPermissions", label: "Bypass permissions" }, { id: "dontAsk", label: "Don't ask" }], defaultMode: "bypassPermissions", settings: [expect.objectContaining({ key: "claudeAiConnectors", checkbox: true, petOnly: true, defaultLabel: "disabled" }), { key: "subagentModel", label: "Subagent model", description: expect.any(String), options: [{ id: "opus", label: "opus" }, { id: "sonnet", label: "sonnet" }, { id: "haiku", label: "haiku" }, { id: "fable", label: "fable" }], defaultLabel: "the bot's own model" }], providers: ["anthropic"] }]),
     // The kinds, with their own fields, as their adapters describe them; the web chat's is built in (no form offers it).
     // Their own fields' schemas stay on the server: a form renders the fields as they are.
     // The bundled messengers' first (Telegram's, then the HTTP channel's), then core's.
     channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, telegramPrivate, httpEndpoint, slackPrivate, webChat].map(({ schema: _schema, ...spec }) => spec),
     platforms: [telegram, http, slack, web].map(({ valid: _valid, botOf: _bot, ...spec }) => spec), // its checks stay on the server
     providers: ["anthropic", "openai"],
+    // What setup offers, from the declarations: with no sources given here, the harnesses' pasted keys alone.
+    setup: { providers: [expect.objectContaining({ id: "anthropic", harness: "claude-code-tmux" }), expect.objectContaining({ id: "openai", harness: "codex-app-server" })], methods: ["claude-subscription", "anthropic-api", "openai-api"].map((id) => expect.objectContaining({ id })) },
     // What the harnesses keep for themselves: the forms refuse a secret's variable among them as the server does.
     reservedEnv: ["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_"],
     noteMax: 200,
@@ -721,12 +723,12 @@ test("keys: listed with their kind, what tells the value apart (never the value)
   await signIn();
   const keys = async (response: Response) => ((await response.json()) as KeysView).keys;
   const noTimes = { createdAt: null, updatedAt: null };
-  const claude: KeyView = { name: "claude", provider: "anthropic", kind: "subscription", credential: describeCredential(KEY, keyCredentialKind(KEY)), ...noTimes, note: null, pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null };
+  const claude: KeyView = { name: "claude", provider: "anthropic", kind: "subscription", credential: describeCredential(KEY, keyCredentialKind(KEY)), ...noTimes, note: null, pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null, source: null };
   expect(await (await call("GET", "/api/keys")).json()).toEqual([claude]);
 
   const added = await call("POST", "/api/keys", { name: "api", provider: "anthropic", value: " sk-ant-api03-web-routes-test ", note: "pay as you go" });
   expect(added.status).toBe(201);
-  expect(await keys(added)).toEqual([claude, { name: "api", provider: "anthropic", kind: "API key", credential: describeCredential("sk-ant-api03-web-routes-test", keyCredentialKind("sk-ant-api03-web-routes-test")), ...noTimes, note: "pay as you go", pets: [], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null }]);
+  expect(await keys(added)).toEqual([claude, { name: "api", provider: "anthropic", kind: "API key", credential: describeCredential("sk-ant-api03-web-routes-test", keyCredentialKind("sk-ant-api03-web-routes-test")), ...noTimes, note: "pay as you go", pets: [], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null, source: null }]);
   // Two keys fit now; sibling names its own, as every pet does: nothing changes for it.
   const [work] = (await (await call("GET", "/api/houses")).json()) as HouseView[];
   expect(work!.pets[0]).toMatchObject({ key: "claude", problem: null });
@@ -740,7 +742,7 @@ test("keys: listed with their kind, what tells the value apart (never the value)
   expect(await keys(await call("PATCH", "/api/keys/claude", { value: "sk-ant-oat01-rotated", note: "Max" }))).toContainEqual({ ...claude, credential: describeCredential("sk-ant-oat01-rotated", keyCredentialKind("sk-ant-oat01-rotated")), note: "Max", pets: [] });
   const inUse = await call("DELETE", "/api/keys/api");
   expect(((await inUse.json()) as { error: string }).error).toBe("key 'api' is in use by work/sibling: give it another key first");
-  expect(await keys(await call("DELETE", "/api/keys/claude"))).toEqual([{ name: "api", provider: "anthropic", kind: "API key", credential: describeCredential("sk-ant-api03-web-routes-test", keyCredentialKind("sk-ant-api03-web-routes-test")), ...noTimes, note: "pay as you go", pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null }]);
+  expect(await keys(await call("DELETE", "/api/keys/claude"))).toEqual([{ name: "api", provider: "anthropic", kind: "API key", credential: describeCredential("sk-ant-api03-web-routes-test", keyCredentialKind("sk-ant-api03-web-routes-test")), ...noTimes, note: "pay as you go", pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null, source: null }]);
   expect(applied).toHaveLength(5);
   expect(logged.some((line) => line.includes("web: key api added"))).toBe(true);
   for (const value of [KEY, "sk-ant-oat01-rotated", "sk-ant-api03-web-routes-test"]) expect(logged.join("\n")).not.toContain(value);
@@ -1492,6 +1494,21 @@ function fakeSignins() {
   return { asked, flows, finish: () => finishDevice() };
 }
 
+test("/api/me carries setup's catalog as the registry declares it, and each harness's label and the sign-in its connectors need", async () => {
+  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ setup: setupCatalogOf() }));
+  await signIn();
+  const me = await (await call("GET", "/api/me")).json() as MeView;
+  expect(me.setup).toEqual(setupCatalogOf());
+  expect(me.setup.methods.filter((method) => method.input.kind === "signin").map((method) => method.input)).toEqual([
+    { kind: "signin", source: "claude-signin", service: "Claude", flow: "code", connectors: "claude.ai connectors" },
+    { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device", connectors: "ChatGPT apps" },
+  ]);
+  expect(me.agents.map(({ name, label, accountSignin }) => [name, label, accountSignin])).toEqual([
+    ["claude-code-tmux", "Claude Code", { service: "Claude", connectors: "claude.ai connectors" }],
+    ["codex-app-server", "Codex", { service: "ChatGPT", connectors: "ChatGPT apps" }],
+  ]);
+});
+
 test("sign-ins by source id: the generic routes, and the old ones as aliases of them, for a code and a device sign-in", async () => {
   const fake = fakeSignins();
   let signins!: SourceSignins;
@@ -1619,6 +1636,8 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   for (const bad of [setupOf({ telegram: { listen: listen.id, owner: "ann" } }), setupOf(null, { workspace: { name: "work", cpus: 2, memoryMiB: 2048 } }), setupOf(null, { key: "missing" })]) {
     expect((await call("POST", "/api/onboarding/setup", bad)).status).toBeGreaterThanOrEqual(400);
   }
+  // A pasted key of a provider setup offers no harness for: refused in the providers' own names.
+  expect(await (await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "gem", provider: "gemini", value: "g-123456789" } }))).json()).toEqual({ error: "Setup adds keys for Claude or ChatGPT / OpenAI only, not gemini" });
   expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
 
   const made = await call("POST", "/api/onboarding/setup", setupOf({ telegram: { listen: listen.id, owner: "555", chat: "-1000000000001" } })); // a typed id does not win over the group found

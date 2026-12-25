@@ -525,9 +525,21 @@ test("a bot's reply buttons, and reactions and edits naming a post or message, c
   expect([other.calls, dm.calls.filter((call) => call.startsWith("resolve"))]).toEqual([[], []]);
   expect(stray(lines)).toHaveLength(1);
   expect(records.recordByRef("work", reply, "c1")?.resolved).toBeUndefined();
-  // A reaction through the other messenger on that ref is on nothing of the DM's: the bot is told of no post of its own.
-  await other.say({ kind: "reaction", ref: ref("r1"), from: { ref: OWNER, name: "Oleg" }, external: {}, on: reply as PostRef, added: ["👍"], removed: [] });
-  expect(calls.at(-1)).toContain('"event":{"kind":"reaction","added":["👍"]},');
+  // A reaction through the other messenger on that ref is on nothing of its own: it has nothing left to say, so it is
+  // dropped, said once (p4-design.md §4.3); again, nothing more is said.
+  const sent = calls.length;
+  for (const again of ["r1", "r1b"]) await other.say({ kind: "reaction", ref: ref(again), from: { ref: OWNER, name: "Oleg" }, external: {}, on: reply as PostRef, added: ["👍"], removed: [] });
+  expect(calls.slice(sent)).toEqual([]);
+  expect(lines.filter((line) => line.includes("a reaction through channel") && line.includes("on a post or message that channel did not make was ignored"))).toHaveLength(1);
+  // On a message of the DM's (a person's, through the DM): the same.
+  await dm.say(text("dm's own words", { place: SIBLING, ref: ref("t.5") }));
+  const afterDm = calls.length;
+  await other.say({ kind: "reaction", ref: ref("r1c"), from: { ref: OWNER, name: "Oleg" }, external: {}, on: ref("t.5"), added: ["👀"], removed: [] });
+  expect(calls.slice(afterDm)).toEqual([]);
+  // The other messenger's reaction on its own message keeps its target.
+  await other.say(text("its own words", { place: OTHER_SIBLING, ref: ref("o.1") }));
+  await other.say({ kind: "reaction", ref: ref("r1d"), from: { ref: OWNER, name: "Oleg" }, external: {}, on: ref("o.1"), added: ["🎉"], removed: [] });
+  expect(calls.at(-1)).toContain('"event":{"kind":"reaction","added":["🎉"],"on":{"id":"m');
   // An edit through it naming the DM's message: a message of its own, the DM's record as it was.
   await dm.say(text("buy milk", { place: SIBLING, ref: ref("t.7") }));
   await other.say(text("buy beer", { place: OTHER_SIBLING, ref: ref("t.7.1"), edits: ref("t.7") }));

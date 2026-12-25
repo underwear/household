@@ -3,7 +3,8 @@
  * matcher, the submission comparison, the expected network misses and the env-name check over. Its fixture
  * (`harness-declarations-table.json`) was recorded from the code before these moved into what the adapters declare
  * (`useKey`, `delivery.ts`'s `sameText`, `household-log.ts`'s `EXPECTED_MISSES`, `core/secrets.ts`'s `RESERVED_ENV`),
- * and the test proves the declarations give exactly the same, byte for byte.
+ * and the test proves the declarations give exactly the same, byte for byte. Since recorded, only the words of the two
+ * `keyProblem`s changed (they name `house key signin <source> <name>`, P6.1c), edited in the fixture by hand.
  */
 
 import { PLACEHOLDER_API_KEY as CLAUDE_API_PLACEHOLDER, PLACEHOLDER_TOKEN as CLAUDE_TOKEN_PLACEHOLDER } from "../../src/agent-adapters/claude-code-tmux";
