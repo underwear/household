@@ -93,6 +93,25 @@ describe("a plugin's manifest", () => {
     expect(validateManifest(manifest({ grants: ["messenger", "listen"], provides: { channelKinds: ["x-chat"], platforms: ["x"] } }), context).unstable).toBe(true);
   });
 
+  test("outbound hosts (grant outbound): canonical, each refused as the owner reads it, exact only for a bundled plugin", () => {
+    const outbound = (hosts: unknown, own: ManifestContext = context, grants = ["outbound"]) => manifest({ grants, outbound: { hosts } });
+    expect(validateManifest(outbound(["API.Example.org.", "files.example.org:8443", "*.example.net", "api.example.org"]), context).outbound).toEqual([
+      { host: "api.example.org", port: 443, wildcard: false },
+      { host: "files.example.org", port: 8443, wildcard: false },
+      { host: "example.net", port: 443, wildcard: true },
+    ]);
+    expect(refusal(outbound(["api.example.org"], context, ["bot-tools"]))).toBe("it provides outbound hosts without the grant outbound");
+    expect(refusal(manifest({ grants: ["outbound"] }))).toBe("it asks for the grant outbound without naming its hosts (household.outbound.hosts)");
+    expect(refusal(outbound([]))).toContain("household.outbound.hosts");
+    expect(refusal(outbound(Array.from({ length: 33 }, (_, index) => `h${index}.example.org`)))).toContain("at most 32 hosts");
+    expect(refusal(outbound(["127.0.0.1"]))).toContain("is an address");
+    expect(refusal(outbound(["localhost"]))).toContain("stays on this computer");
+    expect(refusal(outbound(["*.ngrok.io"]))).toContain("a public suffix");
+    expect(refusal(outbound(["*.example.net"]), { ...context, bundled: true })).toContain("names each host exactly");
+    expect(validateManifest(outbound(["api.example.org"]), { ...context, bundled: true }).outbound).toEqual([{ host: "api.example.org", port: 443, wildcard: false }]);
+    expect(refusal(manifest({ grants: ["outbound"], outbound: { hosts: ["api.example.org"], ports: [1] } }))).toContain('"ports" is not allowed');
+  });
+
   test("package.json is read whole, at most 64 KiB, as JSON", () => {
     expect(() => parseManifestText("{")).toThrow("not JSON");
     expect(() => parseManifestText(" ".repeat(64 * 1024 + 1))).toThrow("larger than 64 KiB");

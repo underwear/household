@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { HouseholdError } from "./errors";
+import { formatOutboundEntry, OUTBOUND_MAX_HOSTS, parseOutboundEntry, type OutboundEntry } from "./outbound";
 import { PLUGIN_GRANTS, type PluginGrant } from "./plugin";
 import { settingZod } from "./plugin-settings";
 import { CORE_TAGS } from "./tags";
@@ -168,6 +169,8 @@ const householdSchema = z.strictObject({
   grants: z.array(z.enum(PLUGIN_GRANTS)).max(PLUGIN_GRANTS.length),
   provides: providesSchema.optional(),
   settings: settingsSchema.optional(),
+  // The hosts its own traffic goes to (grant `outbound`, `ctx.net`): each checked and made canonical below.
+  outbound: z.strictObject({ hosts: z.array(z.string().max(300)).min(1).max(OUTBOUND_MAX_HOSTS, `at most ${OUTBOUND_MAX_HOSTS} hosts`) }).optional(),
   // `keeps`: what it keeps, in the owner's words, as "<keeps> is kept" reads ("the bots' memory"): said while it is off.
   data: z.strictObject({ tables: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/)).max(50).optional(), backup: backupSchema.optional(), keeps: text(80).optional() }).optional(),
 });
@@ -204,6 +207,8 @@ export interface PluginManifest {
   provides: PluginProvides;
   settings?: z.infer<typeof settingsSchema>;
   data?: z.infer<typeof householdSchema>["data"];
+  /** The hosts its own traffic may go to (`household.outbound.hosts`), canonical; with the grant `outbound` only. */
+  outbound?: OutboundEntry[];
   /** It contributes what is not frozen yet (a messenger, D6): a local one's `engines` range stays within one minor version. */
   unstable: boolean;
 }
@@ -324,12 +329,24 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   for (const required of own.settings?.required ?? []) {
     if (!Object.hasOwn(own.settings!.properties, required)) throw new ManifestError(`settings.required names ${JSON.stringify(required.slice(0, 40))}, which is not one of its settings`);
   }
+  // Its outbound hosts, each canonical: exact ones only for a bundled plugin, a wildcard never over a public suffix.
+  let outbound: OutboundEntry[] | undefined;
+  if (own.outbound) {
+    needs("outbound", "outbound hosts");
+    const seen = new Map<string, OutboundEntry>();
+    for (const text of own.outbound.hosts) {
+      const entry = parseOutboundEntry(text, { wildcards: !context.bundled });
+      if ("refused" in entry) throw new ManifestError(entry.refused);
+      seen.set(formatOutboundEntry(entry), entry);
+    }
+    outbound = [...seen.values()];
+  } else if (grants.includes("outbound")) throw new ManifestError("it asks for the grant outbound without naming its hosts (household.outbound.hosts)");
   const unstable = grants.includes("messenger");
   if (unstable && range !== undefined && !withinOneMinor(range)) throw new ManifestError("a messenger plugin's engines.household must stay within one minor version of Household (like >=0.21.0 <0.22.0): its contract is not frozen yet");
   return {
     name, version, ...(range === undefined ? {} : { engines: { household: range } }), id, label: own.label, description: own.description,
     defaultEnabled: context.bundled ? own.defaultEnabled ?? false : false,
-    entry: own.entry, grants, provides, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), unstable,
+    entry: own.entry, grants, provides, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), ...(outbound ? { outbound } : {}), unstable,
   };
 }
 

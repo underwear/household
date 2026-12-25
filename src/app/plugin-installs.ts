@@ -1,7 +1,8 @@
 import { existsSync, lstatSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { HouseholdError } from "../core/errors";
-import { GRANT_WORDS, type PluginGrant } from "../core/plugin";
+import { grantWords, type PluginGrant } from "../core/plugin";
+import { formatOutboundEntry } from "../core/outbound";
 import { parseManifestText, type PluginManifest } from "../core/plugin-manifest";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder, sourceOverlap, stagePluginCopy, sweepStaging, type GuardedFolder } from "../infra/plugin-sources";
 import type { PluginRecord, PluginRecords } from "../infra/plugin-store";
@@ -90,7 +91,7 @@ export class PluginInstalls {
       return {
         nonce, digest,
         manifest: { id: manifest.id, label: manifest.label, version: manifest.version, description: manifest.description, engines: manifest.engines?.household ?? "" },
-        grants: manifest.grants.map((grant) => ({ grant, words: GRANT_WORDS[grant] })),
+        grants: manifest.grants.map((grant) => ({ grant, words: grantWords(grant, (manifest.outbound ?? []).map(formatOutboundEntry)) })),
         warnings,
         ...(old ? { replaces: { version: old.version, digest: old.digest, grants: old.grants } } : {}),
       };

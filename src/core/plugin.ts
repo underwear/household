@@ -9,7 +9,7 @@ import type { PluginWantedChannel } from "./messenger";
  */
 
 /** What a plugin may ask for in its manifest (`household.grants`), each shown to the owner in their words. */
-export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen"] as const;
+export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound"] as const;
 export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
 
 /** A grant as the owner reads it (§7.2): an intent, never a boundary against the plugin itself. */
@@ -20,7 +20,13 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   "owner-api": "adds to the admin's API",
   messenger: "connects a messenger",
   listen: "listens on network ports of this computer",
+  outbound: "connects from this computer to the hosts it names",
 };
+
+/** A grant in the owner's words for one manifest: `outbound` with the hosts it names (`household.outbound.hosts`). */
+export function grantWords(grant: PluginGrant, outbound: readonly string[] = []): string {
+  return grant === "outbound" && outbound.length ? `connects from this computer to: ${outbound.join(", ")}` : GRANT_WORDS[grant];
+}
 
 /** What a plugin is now, as status, the admin and `house plugin ls` say it. */
 export type PluginState = "active" | "degraded" | "failed" | "disabled";
@@ -101,6 +107,60 @@ export interface PluginConnection {
   keepOpen(seconds: number): void;
 }
 
+/** How long a request of `ctx.net.fetch` may take unless it says otherwise (`PluginFetchInit.timeoutMs`), and at most. */
+export const NET_TIMEOUT_MS = 30_000;
+export const NET_TIMEOUT_MAX_MS = 300_000;
+/** The most redirects `ctx.net.fetch` follows for one request (`PluginFetchInit.follow`). */
+export const NET_FOLLOW_MAX = 5;
+
+/**
+ * A request of `ctx.net.fetch`: its method, headers and body (a `host` header is always Household's), and how the host
+ * carries it out. Nothing else of `RequestInit` is read.
+ */
+export interface PluginFetchInit {
+  method?: string;
+  headers?: HeadersInit;
+  /** Sent as it is; a stream is never sent twice, so a 307 or 308 answering one is given back, not followed. */
+  body?: BodyInit | null;
+  signal?: AbortSignal;
+  /** The most the whole exchange may take, its body read included: `NET_TIMEOUT_MS` unless said, at most `NET_TIMEOUT_MAX_MS`. */
+  timeoutMs?: number;
+  /**
+   * How many redirects the host follows, each checked as the first request was (0, the default, gives the 3xx back; at
+   * most `NET_FOLLOW_MAX`). On a hop to another origin, `authorization`, `cookie`, `proxy-authorization` and every header
+   * named in `credentialHeaders` are dropped; a 303 (and a 301 or 302 of a POST) becomes a GET without its body.
+   */
+  follow?: number;
+  credentialHeaders?: string[];
+}
+
+/**
+ * A WebSocket `ctx.net.socket` opened: closed by the host when the plugin is turned off, its listeners told nothing
+ * after that. Messages that come before a message listener is set are kept for it (up to 256).
+ */
+export interface PluginSocket {
+  /** The subprotocol the server chose, or "". */
+  readonly protocol: string;
+  send(data: string | Uint8Array | ArrayBuffer): void;
+  close(code?: number, reason?: string): void;
+  onMessage(listener: (data: string | Uint8Array) => void): void;
+  onClose(listener: (code: number, reason: string) => void): void;
+}
+
+/** `ctx.net`: each member there with its grant only. */
+export interface PluginNet {
+  /** Grant `listen`: never a core port, never before the core servers are bound. */
+  listen?(bind: string, port: number, fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options?: ListenOptions): PluginServer;
+  /**
+   * Grant `outbound`: an https request to a host the manifest declares (`household.outbound.hosts`, port 443 unless an
+   * entry says one), to a public address only, resolved and screened by Household and connected to as screened. An
+   * error names the host, never the path or the query.
+   */
+  fetch?(url: string | URL, init?: PluginFetchInit): Promise<Response>;
+  /** Grant `outbound`: a wss WebSocket to a declared host, under the same rules; resolves once it is open. */
+  socket?(url: string | URL, protocols?: string[]): Promise<PluginSocket>;
+}
+
 /** A workspace as a plugin sees it: its name and its bots, nothing of its secrets or other plugins' sections. */
 export interface HouseRef {
   name: string;
@@ -145,8 +205,8 @@ export interface PluginContext {
   readonly timers: { timeout(fn: () => void, ms: number): Cancel; interval(fn: () => void, ms: number): Cancel };
   /** Grant `storage`: Household's database, its own tables only; refused once this activation ends. */
   readonly storage?: PluginSql;
-  /** Grant `listen`: never a core port, never before the core servers are bound. */
-  readonly net?: { listen(bind: string, port: number, fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options?: ListenOptions): PluginServer };
+  /** Grant `listen` or `outbound`: what each of them gives (`PluginNet`). */
+  readonly net?: PluginNet;
 }
 
 /** Who calls a plugin's tool, as core resolved it from the relay token (never from the tool's arguments). */
