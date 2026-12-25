@@ -118,12 +118,21 @@ export function spiedBundled(more: BundledPlugin[] = []): { bundled: BundledPlug
   return { bundled: [...bundled, ...more], spied, slack };
 }
 
-/** Rooms (the fixture messenger, test/plugins/fixture-messenger.ts) as a bundled plugin over `platform`. */
-export const roomsBundled = (platform: RoomsPlatform): BundledPlugin => ({ manifest: roomsManifest(), load: async () => roomsPlugin(platform) });
-/** Its bot's token, A's room there, and the owner's id on it. */
+/** Rooms' bot's token (A's room there, `r1`), its id, and the owner's id on it. */
 export const ROOMS_TOKEN = "room-token-aaaa-1111";
 export const ROOMS_BOT = "1111";
 export const ROOMS_OWNER = "u1";
+/** Its group kind's room (`g1`), A's and B's (a bot of its own: one reader per bot), A the first: its default bot. */
+export const ROOMS_GROUP_TOKEN = "room-token-bbbb-2222";
+export const ROOMS_GROUP_BOT = "2222";
+/**
+ * Rooms (the fixture messenger, test/plugins/fixture-messenger.ts) as a bundled plugin over `platform`, with its group
+ * kind; its platform knows the group's bot too.
+ */
+export const roomsBundled = (platform: RoomsPlatform): BundledPlugin => {
+  platform.bots.set(ROOMS_GROUP_TOKEN, { id: ROOMS_GROUP_BOT, name: "@rooms_group_bot" });
+  return { manifest: roomsManifest({ group: true }), load: async () => roomsPlugin(platform, { group: true }) };
+};
 
 export type MessengerGate = Awaited<ReturnType<typeof messengerGate>>;
 
@@ -146,6 +155,7 @@ export async function messengerGate(options: { rooms?: true } = {}) {
   doc.setIn(["houses", FIXTURE.house, "people", "owners", "slack"], doc.createNode([`TTEST:${SLACK_OWNER}`]));
   if (options.rooms) {
     doc.addIn(["houses", FIXTURE.house, "channels"], doc.createNode({ kind: "rooms-chat", token: ROOMS_TOKEN, chat: "r1", pets: [A] }));
+    doc.addIn(["houses", FIXTURE.house, "channels"], doc.createNode({ kind: "rooms-group", token: ROOMS_GROUP_TOKEN, chat: "g1", pets: [A, B], default: A }));
     doc.setIn(["houses", FIXTURE.house, "people", "owners", "rooms"], doc.createNode([ROOMS_OWNER]));
   }
   writeFileSync(f.paths.configFile, doc.toString());
@@ -174,10 +184,16 @@ export async function messengerGate(options: { rooms?: true } = {}) {
   const g = Object.assign(f, {
     registry, telegram, slack, origins,
     database: fixtureDatabase(f.paths.stateDir),
-    /** Starts the daemon over the fakes (overrides as given in `extra` replace them); waits for A, B and S's tokens. */
+    /** Starts the daemon over the fakes (an `outbound` in `extra` replaces theirs); waits for A, B and S's tokens (stopping it if they never come). */
     start: async (extra: Parameters<HouseholdFixture["start"]>[0] = {}) => {
-      const daemon = await fixtureStart({ outbound: { origins }, ...extra });
-      await waitFor(() => [A, B, S].every((pet) => f.gateway.policy.tokens.some((entry) => entry.pet === pet)), 10_000);
+      // No name resolves unless the caller's resolver says so: a misused override never reaches the real network.
+      const daemon = await fixtureStart({ ...extra, outbound: { resolve: refuseEveryHost, ...(extra.outbound ?? { origins }) } });
+      try {
+        await waitFor(() => [A, B, S].every((pet) => f.gateway.policy.tokens.some((entry) => entry.pet === pet)), 10_000);
+      } catch (error) {
+        await daemon.stop();
+        throw error;
+      }
       return daemon;
     },
     /** Whether Telegram polls the fixture's bot, and Slack's socket is open, now. */
@@ -260,6 +276,9 @@ export async function messengerGate(options: { rooms?: true } = {}) {
   });
   return g;
 }
+
+/** The gate's default resolver: no host resolves (a host the overrides do not send to a fake is never dialed). */
+const refuseEveryHost = async (host: string): Promise<string[]> => { throw new Error(`the gate resolves no host (${host})`); };
 
 /** A Telegram user. */
 export const person = (id: number) => ({ id, is_bot: false, first_name: id === TG_OWNER ? "Oleg" : "Guest" });

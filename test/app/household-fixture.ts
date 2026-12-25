@@ -165,6 +165,8 @@ export async function householdFixture(options: { database?: string; channels?: 
     get channel() { return channels.get(`${FIXTURE.house}/${FIXTURE_CHANNEL}`); },
     /** Starts the daemon; `extra` replaces what the fixture gives it (its connectors' kinds, its plugins' outbound, say). */
     start: async (extra: Pick<DaemonDeps, "connectorKinds" | "plugins" | "purgeGiveUpMs" | "outbound"> = {}) => {
+      // Telegram through its plugin talks to whatever `outbound` says: never left to the fixture's default or the system's.
+      if (options.realTelegram && !extra.outbound) throw new Error("realTelegram needs an outbound (its Bot API a fake's)");
       // The gateway on free ports, or on the instance's own, kept in its state (as `runtimeServices` starts it): then the
       // daemon reserves them before any plugin runs, as it does in production.
       gateway = services.network(options.gatewayPorts ? gatewayPorts(paths.stateDir) : undefined);
