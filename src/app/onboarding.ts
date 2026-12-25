@@ -10,8 +10,8 @@ const KEPT_MS = 20 * 60_000;
 const LISTEN_MS = 10 * 60_000;
 
 export interface OnboardingDeps {
-  /** Household's own ChatGPT sign-in for key `name`, by a device code. */
-  deviceLogin?: (name: string) => Promise<DeviceLogin>;
+  /** Household's own ChatGPT sign-in for key `name` (a new key noted `note`), by a device code. */
+  deviceLogin?: (name: string, note?: string) => Promise<DeviceLogin>;
   /** Watches a new bot for its owner and, with `group`, its group (`messengerSetup`). */
   watch: WatchBot;
   /** What a group the bot is in still needs, as a channel of `kind`. */
@@ -66,12 +66,12 @@ export class Onboarding {
     this.sweeper.unref?.();
   }
 
-  async startLogin(key: string): Promise<{ id: string; url: string; code: string }> {
+  async startLogin(key: string, note?: string): Promise<{ id: string; url: string; code: string }> {
     if (!this.deps.deviceLogin) throw new HouseholdError("this Household cannot sign in to ChatGPT");
     this.sweep();
     // One sign-in per key: a new one replaces one still running (two would write the same login).
     for (const [id, other] of this.logins) if (other.key === key && other.state.status === "waiting") this.cancelLogin(id);
-    const login = await this.deps.deviceLogin(key);
+    const login = await this.deps.deviceLogin(key, note);
     const id = randomUUID();
     const entry: Login = { key, state: { status: "waiting" }, cancel: login.cancel, at: this.now() };
     this.logins.set(id, entry);

@@ -2539,7 +2539,7 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   const messengers = messengerSetup(deps.telegramApi);
   const onboarding = new Onboarding({
-    ...(deviceLogin ? { deviceLogin: (name: string) => deviceLogin.flow.start(name) } : {}),
+    ...(deviceLogin ? { deviceLogin: (name: string, note?: string) => deviceLogin.flow.start(name, note) } : {}),
     // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), core's own kinds by core's
     // messengers, any other refused: a plugin's credential never reaches a core messenger's service.
     ...onboardingSetups({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind), coreKinds: knownChannelKinds, core: messengers }),
