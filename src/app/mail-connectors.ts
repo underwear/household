@@ -185,9 +185,12 @@ export class MailConnectors {
     // Until this start took the older Households' lists in, the list is theirs: no revision of this one's is written.
     if (!this.bindings.usable()) { for (const c of bound) this.abort(c.id); return this.forgetSends(house, pet, incarnation); }
     for (const c of bound) { c.revision = randomUUID(); this.abort(c.id); }
-    if (bound.length) this.write(items);
-    // The records keep the revision written (re-adoption tells an older Household's save by it).
-    for (const c of bound) this.bindings.patchFields("mail", house, c.id, { revision: c.revision });
+    // The list and the records together: the records keep the revision written (re-adoption tells an older
+    // Household's save by it), so one never moves without the other.
+    if (bound.length) this.bindings.atomically(() => {
+      this.write(items);
+      for (const c of bound) this.bindings.patchFields("mail", house, c.id, { revision: c.revision });
+    });
     this.forgetSends(house, pet, incarnation);
   }
   /** A deleted bot's emails: those waiting cancelled, all kept under the deleted incarnation. */

@@ -268,8 +268,10 @@ export class ConnectorBindings {
   /**
    * Until this start took the older Households' lists in: a deleted bot's name taken off every entry of `provider`'s
    * list that is still an older Household's choice (binding fields not fail-closed), as that Household's `forgetBot` did:
-   * else re-adoption would bind a bot made again under the name. Only `pets` changes, in place; it only narrows. Written
-   * as is: those entries are the older Household's, not this one's (the write guard is for this one's own).
+   * else re-adoption would bind a bot made again under the name. Only `pets` changes, in place (an entry left as exactly
+   * the fail-closed shape gets no bots instead, so it still reads as a choice); it only narrows. Written as is: those
+   * entries are the older Household's, not this one's (the write guard is for this one's own). A list that can't be read
+   * then is left as it is (nothing can be told of it).
    */
   private forgetInLists(provider: string, house: string, pet: string): void {
     if (this.adopted || !this.legacy) return;
@@ -282,9 +284,17 @@ export class ConnectorBindings {
     const next = read.entries.map((entry) => {
       if (entry.house !== house || bindingFieldsFailClosed(shape, entry) || !Array.isArray(entry.pets) || !entry.pets.includes(pet)) return entry;
       changed = true;
-      return { ...entry, pets: (entry.pets as unknown[]).filter((name) => name !== pet) };
+      const narrowed = { ...entry, pets: (entry.pets as unknown[]).filter((name) => name !== pet) };
+      // Left as exactly the fail-closed shape (the mark beside the name, read only), it would read as untouched and the
+      // records would hold: no bots instead, a choice that only narrows.
+      return bindingFieldsFailClosed(shape, narrowed) ? { ...narrowed, pets: [] } : narrowed;
     });
     if (changed) this.legacy.kv.set(legacyConnectorKey(provider), JSON.stringify(next));
+  }
+
+  /** `work` in one transaction with the records (a kind's list write and its binding together): all of it, or nothing. */
+  atomically<T>(work: () => T): T {
+    return this.store ? this.store.atomically(work) : work();
   }
 
   /** The kind's own binding fields of a connection merged with `fields` (a revision renewed): nothing else changes. */

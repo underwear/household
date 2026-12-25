@@ -20,7 +20,7 @@ A connector gives chosen bots one of your outside accounts, as you: a mailbox, a
 
 **A bot deleted and made again is a new bot.** Access belongs to the bot you chose, not to its name: a bot made again under the same name gets none of the old one's accounts until you pick it.
 
-**Going back to an older version.** From 0.22 on, Household keeps which bots use each account in its own records. Go back to 0.21 or 0.20 and your accounts stay signed in, but no bot uses them there until you choose their bots again; the older version's admin shows a reminder in place of the bots. When you update again, Household takes what you chose in the older version, even if that was no bots at all, and never gives an account to more bots than you last chose.
+**Going back to an older version.** From 0.22 on, Household keeps which bots use each account in its own records. Go back to 0.21 or 0.20 and your accounts stay signed in, but no bot uses them there until you choose their bots again; the older version's admin shows a reminder in place of the bots. When you update again, Household takes what you chose in the older version, even if that was no bots at all, and never gives an account to more bots than you last chose. A connection you left unchanged there comes back with the bots and the access you had chosen in 0.22.
 
 **Access: Read only, Ask me first or Full access.** One choice per account, made when you connect it and changed under **Bot access**:
 

@@ -342,3 +342,24 @@ test("records made alone bind no name they know no incarnation for (fail-closed)
   s.bindings.follow([], () => true);
   expect(s.bindings.pendingForgets()).toEqual([]);
 });
+
+test("a deletion before re-adoption that leaves an older Household's entry as exactly the fail-closed shape leaves it with no bots, so it still reads as a choice: a bot bound in v0.22 never comes back with its old access", () => {
+  const s = setup();
+  // v0.22: chair with full access on g1, its entry fail-closed with the mark.
+  s.put("google", [closed("google", v021("google"))]);
+  s.bindings.adopt(s.store, LISTS, HOUSES);
+  s.bindings.choose("google", "work", "g1", { account: "me", names: ["chair"], writePolicy: "auto" });
+  // v0.21: the owner adds sibling beside the mark (read only as shown); sibling's deletion runs at the next start,
+  // before the lists are taken in.
+  const [entry] = s.list("google")!;
+  s.put("google", [{ ...entry, pets: [CONNECTOR_MARK, "sibling"] }]);
+  const next = new ConnectorBindings(s.store.connectorBindings, {
+    current: (house, name) => s.store.incarnations.current(house, name)?.id,
+    dormant: () => undefined,
+    ensure: (house, name) => s.store.incarnations.ensure(house, name, "bot")?.id,
+  }, { legacy: { kv: s.store, lists: LISTS } });
+  next.forget("google", "work", "sibling");
+  expect(s.list("google")![0]!.pets).toEqual([]);
+  next.adopt(s.store, LISTS, HOUSES);
+  expect([next.bots("google", "work", "g1"), next.policy("google", "work", "g1")]).toEqual([[], "disabled"]);
+});

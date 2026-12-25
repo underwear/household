@@ -675,7 +675,9 @@ Household's choice (`ConnectorBindings.forget`, as that Household's `forgetBot` 
 again under the name. A kind whose every save renews a field (Mail's `revision`, `LEGACY_CONNECTOR_REVISIONS`) keeps it in
 the binding's `fields`: an older Household's save that left the fail-closed values as they showed reads as a choice too
 (no bots, read only). The other kinds have no such field: a save there that leaves exactly the mark and read only can't be
-told from no save, and the records hold the choice made in this Household. While a downgrade to
+told from no save, and the records hold the choice made in this Household. A list that can't be read while a bot is
+deleted before re-adoption isn't cleaned of its name (nothing of it can be told); re-adoption then changes nothing for
+that kind either, and the kind isn't working until its list reads again. While a downgrade to
 a pre-0.22 Household is supported, connections stay in their legacy list (a kind may not move them elsewhere, or "gone
 from the list" would drop every binding); re-adoption, the guard and the mark retire together, by an appended
 `connector-host` step. Any connection's bots and access change through one route
