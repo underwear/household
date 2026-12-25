@@ -669,7 +669,13 @@ binding fields fail-closed with the mark (`core/connector-lists.ts`); each kind'
 `guardedConnectorList`, which throws before writing an entry naming bots. So an entry whose binding fields are anything
 else was written by an older Household after a downgrade: re-adoption (`ConnectorBindings.adopt`, one transaction, before
 any connector hears of the workspaces) takes it in, stamped now, and closes it again; a connection gone from its list
-loses its binding; an unreadable list changes nothing (kept verbatim in `connectors.unreadable.v1`). While a downgrade to
+loses its binding; an unreadable list changes nothing (kept verbatim in `connectors.unreadable.v1` until it reads again
+or is gone). Until a start took the lists in, a bot's deletion also takes its name off every entry that is still an older
+Household's choice (`ConnectorBindings.forget`, as that Household's `forgetBot` did), so re-adoption never binds a bot made
+again under the name. A kind whose every save renews a field (Mail's `revision`, `LEGACY_CONNECTOR_REVISIONS`) keeps it in
+the binding's `fields`: an older Household's save that left the fail-closed values as they showed reads as a choice too
+(no bots, read only). The other kinds have no such field: a save there that leaves exactly the mark and read only can't be
+told from no save, and the records hold the choice made in this Household. While a downgrade to
 a pre-0.22 Household is supported, connections stay in their legacy list (a kind may not move them elsewhere, or "gone
 from the list" would drop every binding); re-adoption, the guard and the mark retire together, by an appended
 `connector-host` step. Any connection's bots and access change through one route
