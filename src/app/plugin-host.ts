@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Server } from "bun";
 import { join } from "node:path";
@@ -654,7 +655,7 @@ export class PluginHost {
   /** What plugin `id` marked for redaction (`ctx.secrets.mark`), kept across its activations. */
   private slotsOf(id: string): SecretSlots {
     let slots = this.slots.get(id);
-    if (!slots) this.slots.set(id, slots = new SecretSlots(this.now));
+    if (!slots) this.slots.set(id, slots = new SecretSlots(this.now, {}, (name) => createHash("sha256").update(name).digest("base64")));
     return slots;
   }
 
@@ -671,10 +672,17 @@ export class PluginHost {
    * the plugins marked, through a redactor made again only when what they mark changes.
    */
   private redact(text: string): string {
-    const redacted = this.deps.redact(text);
+    return this.redactMarked(this.deps.redact(text));
+  }
+
+  /**
+   * `text` with every value the plugins marked taken out, through one redactor of all of them made again only when what
+   * they mark changes (a line costs a search, never a rebuild): what the daemon's log applies to every line it writes.
+   */
+  redactMarked(text: string): string {
     const version = [...this.slots].map(([id, slots]) => `${id}:${slots.version()}`).join(",");
     if (this.marked?.version !== version) this.marked = { version, redact: valuesRedactor(this.secretValues()) };
-    return this.marked.redact(redacted);
+    return this.marked.redact(text);
   }
 
   /** What `id`'s `ctx.net` dispatched and refused since the start (none when it never connected). */
@@ -1487,7 +1495,7 @@ export class PluginHost {
       const value = this.deps.hostEnv?.[name];
       if (typeof value !== "string") continue;
       values[name] = value;
-      this.slotsOf(entry.id).mark(`hostEnv/${name}`, value);
+      this.slotsOf(entry.id).pin(name, value);
     }
     return Object.freeze(values);
   }

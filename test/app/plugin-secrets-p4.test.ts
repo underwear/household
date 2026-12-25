@@ -58,7 +58,7 @@ test("a replaced value without an expiry stays an hour; past 10 000 live slots t
 });
 
 /** A host with one bundled plugin whose `activate` gives its ctx out, on a fake clock. */
-function host(household: Record<string, unknown> = {}, hostEnv: Record<string, string> = {}) {
+function host(household: Record<string, unknown> = {}, hostEnv: Record<string, string> = {}, now?: () => number) {
   const stateDir = tempDir();
   const lines: string[] = [];
   let ctx: PluginContext | undefined;
@@ -70,7 +70,7 @@ function host(household: Record<string, unknown> = {}, hostEnv: Record<string, s
     stateDir, version: "0.21.3", bundled: [bundled], records: new SqliteStore(":memory:").plugins,
     log: { info: (line) => lines.push(line), warn: (line) => lines.push(line), error: (line) => lines.push(line) }, redact: (text) => text.replaceAll("core-secret", "[redacted]"),
     reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }), houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: async () => ({}),
-    hostEnv, timeouts: { describe: 200, activate: 200, deactivate: 200, inFlight: 200 },
+    hostEnv, timeouts: { describe: 200, activate: 200, deactivate: 200, inFlight: 200 }, ...(now ? { now } : {}),
   });
   return { plugins, lines, ctx: () => ctx! };
 }
@@ -113,4 +113,71 @@ test("hostEnv: only the variables its manifest names, as read once at the start,
   await bare.plugins.prepare({ cal: { enabled: true } });
   await bare.plugins.activateAll();
   expect(bare.ctx().hostEnv).toBeUndefined();
+});
+
+test("M-4: a value is kept at most 16 KiB; a plugin's values hold at most 4 MiB in all, the latest kept; a line costs a search, not a rebuild", async () => {
+  const { SLOT_VALUE_MAX, SLOTS_MAX_BYTES } = await import("../../src/core/secret-slots");
+  const now = 0;
+  const slots = new SecretSlots(() => now);
+  slots.mark("big", `${"a".repeat(SLOT_VALUE_MAX)}${"b".repeat(30_000)}`);
+  expect(slots.values()).toEqual(["a".repeat(SLOT_VALUE_MAX)]);
+  // Replaced again and again (each old value kept redacted for an hour, room allowing).
+  for (let index = 0; index < 1_000; index++) slots.mark("rotating", `${index}-${"v".repeat(SLOT_VALUE_MAX)}`);
+  const values = slots.values();
+  expect(values.reduce((sum, value) => sum + value.length, 0)).toBeLessThanOrEqual(SLOTS_MAX_BYTES);
+  expect(values.some((value) => value.startsWith("999-"))).toBe(true);
+  // 10 000 live tokens: once its redactor is made, each line is a search (well under what a rebuild per line cost).
+  const { plugins, ctx } = host();
+  plugins.discover();
+  await plugins.prepare({ cal: { enabled: true } });
+  await plugins.activateAll();
+  for (let index = 0; index < 10_000; index++) ctx().secrets.mark(`cal/${index}/access`, `ya29.token-${index}-${"x".repeat(30)}`);
+  const line = `calling with ya29.token-77-${"x".repeat(30)} ${"and more words ".repeat(20)}`;
+  expect(plugins.redactMarked(line)).toStartWith("calling with [redacted] and");
+  const started = performance.now();
+  for (let index = 0; index < 50; index++) plugins.redactMarked(line);
+  expect((performance.now() - started) / 50).toBeLessThan(25);
+});
+
+test("M-5: two slot names alike in their first 200 characters are two slots; a host environment value is never evicted", async () => {
+  let now = 0;
+  const slots = new SecretSlots(() => now, { slots: 3 });
+  // Pinned (a host environment value): past any number of marks, and any time, still redacted.
+  slots.pin("HOUSEHOLD_P_CAL__SECRET", "the-pinned-secret");
+  for (let index = 0; index < 50; index++) slots.mark(`flood/${index}`, `flood-value-${index}`);
+  now += SLOT_RETIRED_MS * 2;
+  expect(slots.values()).toContain("the-pinned-secret");
+  // Through the host: slots keyed by their whole name, and a plugin flooding 10 001 slots never evicts its own host
+  // environment value, however long after.
+  let clock = 1_700_000_000_000;
+  const env = { HOUSEHOLD_P_CAL__CLIENT_SECRET: "the-cal-client-secret" };
+  const { plugins, ctx } = host({ hostEnv: ["HOUSEHOLD_P_CAL__CLIENT_SECRET"] }, env, () => clock);
+  plugins.discover();
+  await plugins.prepare({ cal: { enabled: true } });
+  await plugins.activateAll();
+  const prefix = "p".repeat(200);
+  ctx().secrets.mark(`${prefix}/a`, "token-of-slot-a");
+  ctx().secrets.mark(`${prefix}/b`, "token-of-slot-b");
+  clock += SLOT_RETIRED_MS + 1;
+  expect(plugins.redactMarked("token-of-slot-a token-of-slot-b")).toBe("[redacted] [redacted]");
+  for (let index = 0; index <= 10_000; index++) ctx().secrets.mark(`x/${index}`, `flooding-value-${index}`);
+  clock += SLOT_RETIRED_MS * 2;
+  expect(plugins.redactMarked("the-cal-client-secret")).toBe("[redacted]");
+});
+
+test("the event log redacts every line with what it is given (the plugins' marks), its file and its printed line alike", async () => {
+  const { EventLog } = await import("../../src/infra/event-log");
+  const { readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const path = join(tempDir(), "events.jsonl");
+  const printed: string[] = [];
+  const events = new EventLog(path, (line) => printed.push(line));
+  events.redactWith((text) => text.replaceAll("marked-token-1234", "[redacted]"));
+  events.info("core said marked-token-1234");
+  await events.errorAsync("later marked-token-1234");
+  events.agent("work", "sibling", { kind: "text", text: "the bot saw marked-token-1234" } as never);
+  const file = readFileSync(path, "utf8");
+  expect(file).not.toContain("marked-token-1234");
+  expect(printed.join("\n")).not.toContain("marked-token-1234");
+  expect(file.match(/\[redacted\]/g)).toHaveLength(3);
 });

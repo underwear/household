@@ -14,6 +14,8 @@ export const EVENT_LOG_ROTATION: Rotation = { maxBytes: 32 * 1024 * 1024, keep: 
 /** The unified event log: one JSONL file for machines, one human line per event for the terminal. */
 export class EventLog {
   private readonly file: RotatingLog;
+  /** What every line is redacted with besides what its writer took out (the plugins' marked values), once set. */
+  private redaction: ((text: string) => string) | undefined;
 
   constructor(
     path: string,
@@ -23,7 +25,26 @@ export class EventLog {
     this.file = new RotatingLog(path, rotation);
   }
 
-  append(event: HouseholdEvent): void {
+  /** From now on every line's text also goes through `redact` (a cached redactor: called once per text field). */
+  redactWith(redact: (text: string) => string): void {
+    this.redaction = redact;
+  }
+
+  /** `event` with each of its texts redacted (`redactWith`); a text that cannot be is withheld. */
+  private redacted(event: HouseholdEvent): HouseholdEvent {
+    const redact = this.redaction;
+    if (!redact) return event;
+    const walk = (value: unknown, depth: number): unknown => {
+      if (typeof value === "string") { try { return redact(value); } catch { return "(withheld: it could not be redacted)"; } }
+      if (!value || typeof value !== "object" || depth > 8) return value;
+      if (Array.isArray(value)) return value.map((each) => walk(each, depth + 1));
+      return Object.fromEntries(Object.entries(value).map(([key, each]) => [key, walk(each, depth + 1)]));
+    };
+    return walk(event, 0) as HouseholdEvent;
+  }
+
+  append(given: HouseholdEvent): void {
+    const event = this.redacted(given);
     this.file.append(`${JSON.stringify(event)}\n`);
     this.print(formatEvent(event));
   }
@@ -52,7 +73,7 @@ export class EventLog {
   }
 
   private async daemonAsync(level: "info" | "error", message: string): Promise<void> {
-    const event: HouseholdEvent = { ts: new Date().toISOString(), type: "daemon", level, message };
+    const event = this.redacted({ ts: new Date().toISOString(), type: "daemon", level, message });
     this.print(formatEvent(event));
     await this.file.appendAsync(`${JSON.stringify(event)}\n`);
   }

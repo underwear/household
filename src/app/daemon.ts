@@ -624,19 +624,19 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The connectors' own (`Connector.secretValues`), once they exist below. */
   let connectorSecrets: () => string[] = () => [];
   /**
-   * What the plugins marked for redaction (`ctx.secrets.mark`, their host environment values), once their host exists
-   * below: their own memory keeps a replaced value as long as it may be used (p4-design.md §2.4), so they never crowd
-   * out what the log's memory keeps.
+   * What the plugins marked for redaction (`ctx.secrets.mark`, their host environment values) taken out of a text, once
+   * their host exists below: one cached redactor of theirs (`PluginHost.redactMarked`), applied by the event log to every
+   * line it writes, never rebuilt per line, and kept apart from the log's own memory, which they never crowd out.
    */
-  let pluginSecrets: () => string[] = () => [];
+  let pluginRedact: (text: string) => string = (text) => text;
   /**
    * What the owner's log redacts a failure with: every secret Household holds now (the config's, the live sign-in tokens,
    * the connectors', every scout run's, the bots' relay tokens) and every one it has seen since the start. Throws when one
    * of them cannot be read.
    */
-  const loggedSecrets = () => [...secretsSeen.with([
+  const loggedSecrets = () => secretsSeen.with([
     ...savedSecrets(), ...liveSubscriptionTokens(), ...connectorSecrets(), ...scouts.allSecretValues(), ...deps.petTokens?.() ?? [],
-  ]), ...pluginSecrets()];
+  ]);
   const failures = failureLog((text) => events.error(text), () => loggedSecrets());
   /**
    * An error's words as the log may keep them: every secret held or seen (`loggedSecrets`), `more` (a connector's own),
@@ -1233,7 +1233,8 @@ export async function startDaemon(deps: DaemonDeps) {
     kv: records,
     connectorLists: new Map([...LEGACY_CONNECTOR_LISTS].map(([kind, shape]) => [legacyConnectorKey(kind), shape])),
   });
-  pluginSecrets = () => plugins.secretValues();
+  pluginRedact = (text) => plugins.redactMarked(text);
+  events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
   const features = new FeatureRegistry(() => plugins.switches());
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
@@ -2795,7 +2796,7 @@ export async function startDaemon(deps: DaemonDeps) {
       if (webOff !== undefined) return { off: webOff };
       throw new HouseholdError("the web UI is not up yet: try again in a moment");
     },
-  }, { log: (line) => events.error(line), secrets: () => loggedSecrets() });
+  }, { log: (line) => events.error(line), secrets: () => [...loggedSecrets(), ...plugins.secretValues()] });
   /** Whether the first reload checked the approvals the start kept (`ApprovalService.adopt`): once. */
   let approvalsAdopted = false;
   /** What waiting approvals carry (bytes), kept apart from the database; opened with the start's claim (none if it fails). */
@@ -3059,7 +3060,7 @@ export async function startDaemon(deps: DaemonDeps) {
      * `text` as the owner's log may keep it: every secret Household holds now or has seen since the start taken out
      * (`loggedSecrets`), with every credential shape. Throws when one of them cannot be read.
      */
-    redact: (text: string) => redactSecrets(text, loggedSecrets()),
+    redact: (text: string) => pluginRedact(redactSecrets(text, loggedSecrets())),
     /** Stops the daemon and the gateway. Pets keep running, without network until the next start. */
     /** The plugin host: what the start's error guard attributes to and fails (runDaemon). */
     plugins: {

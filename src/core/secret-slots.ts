@@ -1,49 +1,66 @@
 /*
  * What a plugin marks for redaction (`ctx.secrets.mark`, p4-design.md §2.4, M12): keyed slots, so a token that rotates
  * replaces its slot's value instead of piling up. The value replaced stays redacted until its expiry (when the plugin
- * gave one), else for an hour: a replaced access token is still valid that long. Beyond `SLOT_MAX` live slots the one
- * marked longest ago goes first (kept like a replaced one), so the current tokens of a busy plugin, always the most
- * recently marked, are redacted for any uptime. A mark never fails. Pure: the time is given.
+ * gave one), else for an hour: a replaced access token is still valid that long. Beyond `SLOT_MAX` live slots, or
+ * `SLOTS_MAX_BYTES` in all, the one marked longest ago goes first (kept like a replaced one while room allows), so the
+ * current tokens of a busy plugin, always the most recently marked, are redacted for any uptime. Values Household
+ * itself marks for a plugin (its host environment values) are pinned: never replaced by a slot, never evicted. A mark
+ * never fails. Pure: the time, and how a slot's name is keyed (a digest of the whole name), are given.
  */
 
 /** Values shorter than this are not marked: taking out every short match would garble the text. */
 export const SLOT_MIN_CHARS = 8;
+/** The most of one value kept (its first characters): a longer one is no token, and redacting its start suffices. */
+export const SLOT_VALUE_MAX = 16 * 1024;
 /** The most live slots one plugin keeps. */
 export const SLOT_MAX = 10_000;
+/** The most characters one plugin's live and replaced values hold in all (pinned ones aside). */
+export const SLOTS_MAX_BYTES = 4 * 1024 * 1024;
 /** How long a replaced value stays redacted when its expiry was not given. */
 export const SLOT_RETIRED_MS = 60 * 60_000;
 /** The most replaced values one plugin keeps redacted at once (the oldest goes first). */
 export const RETIRED_MAX = 10_000;
-/** The longest slot name kept (longer ones are cut, so a name never grows the memory). */
-const SLOT_NAME_MAX = 200;
 
 interface Marked { value: string; expiresAt?: number }
 
+export interface SlotLimits { slots?: number; retired?: number; retiredMs?: number; bytes?: number }
+
 export class SecretSlots {
-  /** By slot, in the order they were last marked (a Map keeps it): the first is marked longest ago. */
+  /** By slot key, in the order they were last marked (a Map keeps it): the first is marked longest ago. */
   private readonly live = new Map<string, Marked>();
   /** Values replaced or evicted, each with when it stops being redacted, oldest first. */
   private readonly retired: { value: string; until: number }[] = [];
-  /** Changes with every mark that changes what is redacted (a redactor built of `values` stays good until then). */
+  /** Values Household marked for the plugin: never evicted, never replaced by a slot of the plugin's. */
+  private readonly pinned = new Map<string, string>();
+  /** Characters the live and replaced values hold. */
+  private bytes = 0;
+  /** Changes with every change of what is redacted (a redactor built of `values` stays good until then). */
   private changes = 0;
 
-  constructor(private readonly now: () => number, private readonly limits: { slots?: number; retired?: number; retiredMs?: number } = {}) {}
+  /** `keyOf`: a slot's key from its whole name (a digest, so no two names share one and a long name costs nothing). */
+  constructor(private readonly now: () => number, private readonly limits: SlotLimits = {}, private readonly keyOf: (name: string) => string = (name) => name) {}
 
   /** `value` is `slot`'s now; its old value retired. Ignored when too short or not text; never throws. */
   mark(slot: unknown, value: unknown, expiresAt?: unknown): void {
     if (typeof value !== "string" || value.length < SLOT_MIN_CHARS) return;
-    const name = String(slot).slice(0, SLOT_NAME_MAX);
+    let key: string;
+    try { key = this.keyOf(String(slot)); } catch { return; }
+    const kept = value.slice(0, SLOT_VALUE_MAX);
     const expiry = typeof expiresAt === "number" && Number.isFinite(expiresAt) ? expiresAt : undefined;
-    const old = this.live.get(name);
-    this.live.delete(name);
-    this.live.set(name, { value, ...(expiry === undefined ? {} : { expiresAt: expiry }) });
-    if (old?.value === value) return;
+    const old = this.live.get(key);
+    if (old) { this.live.delete(key); this.bytes -= old.value.length; }
+    this.live.set(key, { value: kept, ...(expiry === undefined ? {} : { expiresAt: expiry }) });
+    this.bytes += kept.length;
+    if (old?.value === kept) return;
     if (old) this.retire(old);
-    for (const [oldest, marked] of this.live) {
-      if (this.live.size <= (this.limits.slots ?? SLOT_MAX)) break;
-      this.live.delete(oldest);
-      this.retire(marked);
-    }
+    this.trim();
+    this.changes++;
+  }
+
+  /** A value Household marks for the plugin under `name` (its host environment's): redacted for as long as it is held. */
+  pin(name: string, value: string): void {
+    if (value.length < SLOT_MIN_CHARS || this.pinned.get(name) === value) return;
+    this.pinned.set(name, value.slice(0, SLOT_VALUE_MAX));
     this.changes++;
   }
 
@@ -52,7 +69,24 @@ export class SecretSlots {
     const until = marked.expiresAt ?? at + (this.limits.retiredMs ?? SLOT_RETIRED_MS);
     if (until <= at) return;
     this.retired.push({ value: marked.value, until });
-    while (this.retired.length > (this.limits.retired ?? RETIRED_MAX)) this.retired.shift();
+    this.bytes += marked.value.length;
+  }
+
+  /** Within the bounds: replaced values go first, oldest first; then the live slot marked longest ago (retired, if room). */
+  private trim(): void {
+    const slots = this.limits.slots ?? SLOT_MAX, bytes = this.limits.bytes ?? SLOTS_MAX_BYTES, retired = this.limits.retired ?? RETIRED_MAX;
+    for (const [oldest, marked] of this.live) {
+      if (this.live.size <= slots) break;
+      this.live.delete(oldest);
+      this.bytes -= marked.value.length;
+      this.retire(marked);
+    }
+    while (this.retired.length > retired || (this.bytes > bytes && this.retired.length > 0)) this.bytes -= this.retired.shift()!.value.length;
+    for (const [oldest, marked] of this.live) {
+      if (this.bytes <= bytes || this.live.size <= 1) break;
+      this.live.delete(oldest);
+      this.bytes -= marked.value.length;
+    }
   }
 
   /** What a version of `values` is: the same until a mark changes it or a retired value lapses. */
@@ -61,16 +95,18 @@ export class SecretSlots {
     return this.changes;
   }
 
-  /** Every value redacted now: the live slots' and those replaced but not yet lapsed. */
+  /** Every value redacted now: the pinned ones, the live slots' and those replaced but not yet lapsed. */
   values(): string[] {
     this.prune();
-    return [...[...this.live.values()].map((marked) => marked.value), ...this.retired.map((each) => each.value)];
+    return [...this.pinned.values(), ...[...this.live.values()].map((marked) => marked.value), ...this.retired.map((each) => each.value)];
   }
 
   private prune(): void {
     const at = this.now();
-    const before = this.retired.length;
-    for (let index = this.retired.length - 1; index >= 0; index--) if (this.retired[index]!.until <= at) this.retired.splice(index, 1);
-    if (this.retired.length !== before) this.changes++;
+    if (!this.retired.some((each) => each.until <= at)) return;
+    const kept = this.retired.filter((each) => each.until > at);
+    for (const lapsed of this.retired) if (lapsed.until <= at) this.bytes -= lapsed.value.length;
+    this.retired.splice(0, this.retired.length, ...kept);
+    this.changes++;
   }
 }
