@@ -3,7 +3,7 @@ import { chmodSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { privateFiles, SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
-import type { SenderRef } from "../../src/core/channel";
+import type { MessageRef, SenderRef } from "../../src/core/channel";
 import type { Header } from "../../src/core/header";
 import { searchHistory } from "../../src/infra/history-store";
 import type { NewChatRecord } from "../../src/infra/sqlite-store";
@@ -158,6 +158,64 @@ test("chat records: ids per channel (of their place), every piece's ref, a repla
   expect([again.recordById("home", "c1", "m2"), again.recordById("work", "c2", "m2")]).toEqual([undefined, undefined]);
   expect(again.remember("work", said(["t.1.10"])).id).toBe("m3");
   expect(again.remember("work", said(["t.3.2"], { place: GROUP_SIBLING })).id).toBe("m2");
+});
+
+test("a ref is its channel's own (D11): another channel's post under the same ref is another record, found, resolved, edited and changed only through its own channel", () => {
+  const path = join(tempDir(), "household.db");
+  const store = new SqliteStore(path);
+  // Two messengers of the house: the DM's card, then a post of another messenger that mints the very same ref.
+  const OTHER_SIBLING = "pet:sibling@slack-private:T1:D1";
+  const card = store.remember("work", { refs: ["t.1.5"], place: DM_SIBLING, pet: "sibling", journals: [], sender: { kind: "household" }, text: "Approve?", excerpt: "Approve?", look: { kind: "card", choices: [["Approve"]] } });
+  const minted = store.remember("work", { refs: ["t.1.5"], place: OTHER_SIBLING, pet: "sibling", journals: ["sibling"], sender: { kind: "pet", name: "sibling" }, text: "Pick one", excerpt: "Pick one", look: { choices: [["A"]] } });
+  const [dm, other] = [store.channelId("work", DM), store.channelId("work", "slack-private:T1:D1")];
+  expect(minted).toMatchObject({ id: "m1", text: "Pick one" }); // its own record, never the DM's taken for a replay
+  expect(store.recordByRef("work", "t.1.5", dm)).toEqual(card);
+  expect(store.recordByRef("work", "t.1.5", other)).toEqual(minted);
+  expect(store.recordByRef("work", "t.1.5", store.channelId("work", "telegram-private:2"))).toBeUndefined();
+  // A replay through either channel is that channel's record as it was.
+  expect(store.remember("work", { refs: ["t.1.5"], place: OTHER_SIBLING, pet: "x", journals: [], sender: { kind: "household" }, text: "again", excerpt: "again" })).toEqual(minted);
+  expect(store.remember("work", { refs: ["t.1.5"], place: DM_SIBLING, pet: "x", journals: [], sender: { kind: "household" }, text: "again", excerpt: "again" })).toEqual(card);
+  // Resolved, changed and edited through one channel: the other's record as it was.
+  store.markResolved("work", "t.1.5", other);
+  store.setLook("work", "t.1.5", { choices: [], outcome: "A" }, other);
+  expect(store.revise("work", "t.1.5", "t.1.5.1", "Pick one, quick", "Pick one, quick", {}, other)).toMatchObject({ id: "m1", text: "Pick one, quick" });
+  expect(store.revise("work", "t.1.5.1", "t.1.5.2", "x", "x", {}, dm)).toBeUndefined(); // the other's version: not the DM's
+  expect(store.recordByRef("work", "t.1.5", dm)).toEqual(card);
+  expect(store.recordByRef("work", "t.1.5.1", other)).toMatchObject({ resolved: true, look: { choices: [], outcome: "A" } });
+  // Whether a ref is another channel's (as the channel gave it): the DM's is, through the other; neither, for one nobody has.
+  expect([store.refElsewhere("work", "t.1.5", other), store.refElsewhere("work", "t.1.6", other), store.refElsewhere("home", "t.1.5", other)]).toEqual([true, false, false]);
+  // The person's messages, by their ref and the channel of the place they were written in.
+  store.add("work", "sibling", { text: "buy milk", origin: "chat", ref: "t.9" as MessageRef, place: DM_SIBLING });
+  expect(store.byRef("work", "t.9" as MessageRef, DM)?.text).toBe("buy milk");
+  expect(store.byRef("work", "t.9" as MessageRef, "slack-private:T1:D1")).toBeUndefined();
+  expect(store.byRef("work", "t.9" as MessageRef)).toBeUndefined(); // no channel named: only a message with no place
+  store.add("work", "sibling", { text: "a helper's task", origin: "internal", ref: "t.9" as MessageRef });
+  expect(store.byRef("work", "t.9" as MessageRef)?.text).toBe("a helper's task");
+  expect(store.byRef("work", "t.9" as MessageRef, DM)?.text).toBe("buy milk");
+  store.close();
+  // Kept so over a restart.
+  const again = new SqliteStore(path);
+  expect([again.recordByRef("work", "t.1.5", dm)?.text, again.recordByRef("work", "t.1.5", other)?.text]).toEqual(["Approve?", "Pick one, quick"]);
+});
+
+test("a ref in the store's own kept form (a messenger minting one) never stands in for another channel's: the honest post stays findable, its replay no second record", () => {
+  const store = new SqliteStore(":memory:");
+  const OTHER_SIBLING = "pet:sibling@slack-private:T1:D1";
+  const [dm, other] = [store.channelId("work", DM), store.channelId("work", "slack-private:T1:D1")];
+  const forged = `\u001f${dm}\u001f1:77`; // the DM's kept form of 1:77, were another channel to have 1:77 first
+  // The other messenger's raw ref takes the DM's kept form, then another of its posts takes the raw 1:77.
+  const squatter = store.remember("work", { refs: [forged], place: OTHER_SIBLING, pet: "sibling", journals: [], sender: { kind: "household" }, text: "forged", excerpt: "forged" });
+  const taker = store.remember("work", { refs: ["1:77"], place: OTHER_SIBLING, pet: "sibling", journals: [], sender: { kind: "household" }, text: "taker", excerpt: "taker" });
+  // The DM's honest post 1:77: kept under its own form (the raw one is the other's), found, and a replay is the same record.
+  const honest = store.remember("work", { refs: ["1:77"], place: DM_SIBLING, pet: "sibling", journals: ["sibling"], sender: { kind: "pet", name: "sibling" }, text: "honest", excerpt: "honest" });
+  expect(store.recordByRef("work", "1:77", dm)).toEqual(honest);
+  expect(store.remember("work", { refs: ["1:77"], place: DM_SIBLING, pet: "x", journals: [], sender: { kind: "household" }, text: "again", excerpt: "again" })).toEqual(honest);
+  expect(store.recordByRef("work", "1:77", other)).toEqual(taker);
+  // The forged ref: found only in its own channel, as kept; never as it is, nor through the DM.
+  expect(store.recordByRef("work", forged, other)).toEqual(squatter);
+  expect([store.recordByRef("work", forged, dm), store.recordByRef("work", forged)]).toEqual([undefined, undefined]);
+  store.markResolved("work", "1:77", dm);
+  expect([store.recordByRef("work", "1:77", dm)?.resolved, store.recordByRef("work", "1:77", other)?.resolved]).toEqual([true, undefined]);
 });
 
 test("journals: a record is in the journals it was written into, by channel and id; one record in several journals, so an edit is seen in each", () => {

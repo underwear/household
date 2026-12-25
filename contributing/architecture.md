@@ -396,6 +396,15 @@ Three checks, each in its own place:
 `Channel` (`core/channel.ts`) is one configured chat of a workspace, in Household's terms: places (a bot's thread,
 the inbox), posting and editing, notices, buttons (`Choices`) and their resolution, the live status message,
 reactions, downloads, sender checks. References (`MessageRef`, `PostRef`) are opaque strings only the adapter reads.
+A reference is its channel's own: nothing stops two messengers (a plugin's, say) minting the same string, so core
+never looks one up alone. Whatever maps a reference back to something that acts (owner and dialog cards, their ends
+and edits, the live message's stop button, a bot's reply buttons, the post a reaction, reply or edit names, an
+approval's stored cards, `Delivery`'s repeats and edits) is keyed by the workspace, the channel that made it and the
+reference (`postKey` in `app/chat.ts`, `ChannelRecords` and `chat_refs` in `infra/sqlite-store.ts`, `isCard` in
+`core/approval-records.ts`). A press through another channel on the same reference moves nothing, says nothing to its
+presser and is logged once; a stored card with no channel key goes by the channel its place names. A reference with a
+control character is no channel's (`refShaped`, `core/channel.ts`): refused coming in and going out, since the store
+keeps a colliding reference behind one.
 A kind of channel is described by a `ChannelKindSpec` and its messenger by a `PlatformSpec` (`core/channels.ts`); the
 web form and the config check are drawn from these descriptions. A channel in household.yaml is an envelope: the
 config's schema reads its `kind` (any name) and what every channel has (`name`, `note`, `pets`, `default`) and passes

@@ -115,7 +115,7 @@ export function chatRoutes(deps: ChatRoutesDeps) {
       house, pet: name, channel: web.id, builtin: true, ownPlace: petPlaceKey(name, web.key),
       title: (pet) => { const found = deps.house(house)?.pets.find((each) => each.name === pet) ?? deps.chat.chatAgents(house).find((each) => each.name === pet); return found ? petTitle(found) : pet; },
       trust: (ref) => deps.chat.trustOf(house, ref, web.id),
-      liveCard: (ref) => deps.chat.liveCard(house, ref),
+      liveCard: (ref) => deps.chat.liveCard(house, web.key, ref),
       stateKey: deps.stateKey,
     };
     const area = match[3];

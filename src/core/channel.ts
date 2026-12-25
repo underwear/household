@@ -12,6 +12,13 @@ export type PostRef = string & { readonly __brand: "PostRef" };
 export type SenderRef = string & { readonly __brand: "SenderRef" };
 
 /**
+ * Whether a ref a channel gave (of a message, a post) is one Household takes: a string with no control character in it.
+ * Refused at the boundary, in and out (`Chat.receive`, `Chat.posted`): the store keeps a ref another channel minted
+ * first under a form of its own, behind a control character (`scopedRef`), which no channel's ref may take.
+ */
+export const refShaped = (ref: unknown): ref is string => typeof ref === "string" && !/\p{Cc}/u.test(ref);
+
+/**
  * One of Household's notices, by where it is and its handle there: plain data, kept across restarts, so the notice
  * can be rewritten later (`Chat.rewrite`) as long as its channel is the house's.
  */

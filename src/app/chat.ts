@@ -4,7 +4,7 @@ import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
 import { withFiles, type OutgoingAttachment, type Attachment } from "../core/attachment";
-import { DownloadRefused, QUEUED_UNAVAILABLE, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
+import { DownloadRefused, QUEUED_UNAVAILABLE, refShaped, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
 import { audienceOf, defaultPet, homeChannel, inboxKey, channelKey, channelName, channelsOf, parsePlaceKey, petPlaceKey, type ChannelConfig } from "../core/channels";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -18,7 +18,7 @@ import { addressee, routedPet } from "../core/routing";
 import { carriesHouseholdTag, CORE_TAGS } from "../core/tags";
 import type { EventLog } from "../infra/event-log";
 import type { IncarnationStore } from "../infra/incarnation-store";
-import type { ChatIds, ChatRecords, KeyValueStore } from "../infra/sqlite-store";
+import type { ChannelRecords, ChatIds, KeyValueStore } from "../infra/sqlite-store";
 import { ChatChannels, type OpenChannels, type Spot, type Target } from "./chat-channels";
 import { quote } from "./dialog-cards";
 import type { Board, Dialogs } from "./dialogs";
@@ -218,6 +218,26 @@ function textOf(message: InboundMessage): string {
   }
 }
 
+/**
+ * A post's key in what Chat follows of posts (its cards, their ends and edits, posts resolved): its workspace, the key of
+ * the channel that made it, and its ref. A ref is its channel's own: another channel may mint the same, and a press or
+ * reply through that channel never reaches this post (D11).
+ */
+const postKey = (house: string, channel: string, ref: string) => JSON.stringify([house, channel, ref]);
+
+/** The refs a message names: its own, and the message or post it edits, replies to, presses or reacts on. */
+function refsOf(message: InboundMessage): unknown[] {
+  switch (message.kind) {
+    case "text": return [message.ref, message.edits, message.replyTo].filter((ref) => ref !== undefined);
+    case "choice": return [message.ref, message.answersTo];
+    case "reaction": return [message.ref, message.on];
+    case "unsupported": return [message.ref];
+  }
+}
+
+/** What a post whose channel gave a ref Household refuses (`refShaped`) is failed with: after it went out, never kept. */
+const REF_REFUSED = "the channel gave this post a reference Household refuses (control characters): it is not kept, and nothing on it can be answered";
+
 /** Adds to a set or map, dropping the oldest entries beyond MAX_CARDS. */
 function keep<K>(entries: Set<K> | Map<K, unknown>, key: K, add: () => void): void {
   entries.delete(key);
@@ -306,29 +326,39 @@ export class Chat {
    * Household's cards this run follows (a press goes to whoever posted it). A press on one from an earlier run is
    * stale: what waited for it is gone. A pet's replies need no following: their record says whose they are.
    */
-  private readonly cards = new Map<PostRef, Card>();
+  private readonly cards = new Map<string, Card>();
   /** House-owned approvals, including cards whose post is still in flight. */
   private readonly ownerChoices = new Map<Channel, Set<() => void>>();
   /** The boards (one per dialog) whose cards each channel shows: a channel that goes ends their dialogs. */
   private readonly asking = new Map<Channel, Set<Board>>();
-  /** Posts whose choice is made or given up on: a later press (one more before the buttons went) is ignored. */
-  private readonly resolved = new Set<PostRef>();
-  /** Where each owner card went (its channel and place), by its last post: its result line can always be given. */
-  private readonly ownerCards = new Map<PostRef, { channel: Channel; pet: Bound; place: Place; format?: "plain" | "html"; headline: string; split: boolean; start: PostRef }>();
+  /** Posts whose choice is made or given up on (`postKey`): a later press (one more before the buttons went) is ignored. */
+  private readonly resolved = new Set<string>();
+  /** Where each owner card went (its channel and place), by its last post (`postKey`): its result line can always be given. */
+  private readonly ownerCards = new Map<string, { channel: Channel; pet: Bound; place: Place; format?: "plain" | "html"; headline: string; split: boolean; start: PostRef }>();
   /** The last owner card reference given (`Card 3`). */
   private cardNumber = 0;
-  /** Each owner card's edits, in the order asked (`editCard`). */
-  private readonly cardEdits = new Map<PostRef, Promise<void>>();
-  /** Cards whose end `endCard` has written (or is writing): a card posted after its request ended is not ended twice. */
-  private readonly endedCards = new Set<PostRef>();
+  /** Each owner card's edits (by `postKey`), in the order asked (`editCard`). */
+  private readonly cardEdits = new Map<string, Promise<void>>();
+  /**
+   * Cards whose end `endCard` has written (or is writing), by `postKey`: a card posted after its request ended is not
+   * ended twice.
+   */
+  private readonly endedCards = new Set<string>();
+  /** Presses through a channel on a post another channel made, logged this run (`postKey`): each once. */
+  private readonly strayPresses = new Set<string>();
+  /** Channels (`house/key`) that gave a message with a ref Household refuses, logged this run: each once. */
+  private readonly badRefs = new Set<string>();
   /**
    * Where each pet's open dialogs are asked (by `house/pet`, then by board): each one's channel key and the place its
    * cards show in (`physicalPlace`). The owner's words in a place answer only the dialog asked there; each goes when
    * its dialog ends.
    */
   private readonly dialogPlaces = new Map<string, Map<Board, { key: string; physical: string }>>();
-  /** Messages the security system refused (a Household tag in them), the newest: what a host's write tells its writer. */
-  private readonly rejectedRefs = new Set<MessageRef>();
+  /**
+   * Messages the security system refused (a Household tag in them), the newest, by `postKey`: what a host's write tells
+   * its writer.
+   */
+  private readonly rejectedRefs = new Set<string>();
   /** Each pet's turn as it goes, in one status post (the live message). */
   private readonly live: Live;
   /** What a person may type for Household to do (`/stop`): Household's own unless given. */
@@ -347,9 +377,9 @@ export class Chat {
      * Every message of the chat under Household's id (the person's, pets' and Household's own), the ids of places
      * and people, and where each pet was last written to.
      */
-    private readonly records: ChatRecords & ChatIds & KeyValueStore & { readonly incarnations: Pick<IncarnationStore, "current" | "historyFloor"> },
+    private readonly records: ChannelRecords & ChatIds & KeyValueStore & { readonly incarnations: Pick<IncarnationStore, "current" | "historyFloor"> },
     private readonly limits = LIMITS,
-    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, post: PostRef) => string | undefined; known?: { kinds(): ChannelKinds; platforms(): Platforms }; tags?: () => readonly string[] } = {},
+    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, channel: string, post: PostRef) => string | undefined; known?: { kinds(): ChannelKinds; platforms(): Platforms }; tags?: () => readonly string[] } = {},
   ) {
     this.tags = options.tags ?? (() => CORE_TAGS);
     this.known = options.known ?? { kinds: knownChannelKinds, platforms: knownPlatforms };
@@ -362,9 +392,10 @@ export class Chat {
   /**
    * What a press on one of Household's cards that ended is answered with, by whoever ended it (an approval decided in
    * the admin: «Already decided in the admin»): asked before anything else of a press, never moving anything.
-   * Undefined for a post it knows nothing of, or one still waiting.
+   * Undefined for a post it knows nothing of, or one still waiting. `channel`: the key of the channel the press came
+   * through: only a card that channel posted is answered (D11).
    */
-  private readonly endedCard?: (house: string, post: PostRef) => string | undefined;
+  private readonly endedCard?: (house: string, channel: string, post: PostRef) => string | undefined;
 
   /**
    * Reconcile connections before moving live status to the current channel placements. `held`: the workspaces whose
@@ -547,8 +578,8 @@ export class Chat {
   /** Poller events have an explicit channel; never consult the pet's last conversation. */
   async postInbox(house: string, inbox: HouseInbox, item: InboxItem): Promise<void> {
     const ref = `house-inbox:${inbox.name}:${item.id}` as MessageRef;
-    if (this.records.recordByRef(house, ref)) return;
     const config = this.inboxChannel(house, inbox);
+    if (config && this.records.recordByRef(house, ref, this.records.channelId(house, channelKey(config)))) return;
     if (!config) throw new Error("Inbox channel is no longer configured");
     const key = channelKey(config);
     const spot = this.channels.spotAt(house, inboxKey(key));
@@ -560,16 +591,18 @@ export class Chat {
 ${item.text}${item.url ? "\n\n" + item.url : ""}`;
     const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     // From outside: its inbox on top and its text quoted, as a channel shows such (`inboxPost`); else Household's notice.
-    const refs = inbox.delivery === "silent" ? [] : spot.channel.inboxPost
+    const posted = inbox.delivery === "silent" ? [] : spot.channel.inboxPost
       ? await spot.channel.inboxPost(place, { inbox: inbox.title, title: item.title, text: item.text, ...(item.url ? { url: item.url } : {}) })
       : await spot.channel.notice(place, `<b>${escape(inbox.title)} · ${escape(item.title)}</b>
 
 ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "html");
+    if (!posted.every(refShaped)) throw new HouseholdError(REF_REFUSED);
+    const refs: PostRef[] = posted;
     // Its inbox's facts as a delivery's header shows them (`deliverInbox`): the history a bot reads names the inbox the same way.
     const shown = { inbox: inbox.name, source: inbox.source.kind, inboxTitle: inbox.title, eventTitle: item.title, ...(item.occurredAt ? { occurredAt: item.occurredAt } : {}) };
     // Each subscriber in the life it had when the event went out: one replaced meanwhile gets none of it.
     const journals = audience.filter(({ name, life }) => this.bind(house, name).life === life).map(({ name }) => name);
-    this.records.remember(house, { refs: [...refs, ref], place: place.id, pet: journals[0] ?? "", journals, sender: { kind: "household" }, text, excerpt: headAndTail(text), relayed: true, facts: { shown }, look: { ...this.channels.initialLook(house, refs), kind: "inbox" } });
+    this.records.remember(house, { refs: [...refs, ref], place: place.id, pet: journals[0] ?? "", journals, sender: { kind: "household" }, text, excerpt: headAndTail(text), relayed: true, facts: { shown }, look: { ...this.channels.initialLook(house, key, refs), kind: "inbox" } });
   }
 
   deliverInbox(house: string, inbox: HouseInbox, pet: string, item: InboxItem, receivedAt?: string): void {
@@ -577,7 +610,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (!config) throw new Error("Inbox channel is no longer configured");
     const spot = this.channels.spotsOf(house, pet).spots.find(s => s.key === channelKey(config));
     if (!spot?.channel) throw new Error("Subscriber is not placed in the inbox channel");
-    const record = this.records.recordByRef(house, `house-inbox:${inbox.name}:${item.id}` as MessageRef);
+    const record = this.records.recordByRef(house, `house-inbox:${inbox.name}:${item.id}` as MessageRef, this.records.channelId(house, spot.key));
     if (!record) throw new Error("Inbox event was not posted");
     this.delivery.send(house, pet, {
       origin: "inbox", ref: `house-inbox:${inbox.name}:${item.id}:${pet}` as MessageRef,
@@ -598,15 +631,15 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * guard, routing). Resolves to what became of them (`HostWritten`). Throws when the pet has no place there now.
    */
   async hostWrite(house: string, pet: string, text: string, life?: string | null): Promise<HostWritten> {
-    const { host, place } = this.hostSpot(house, pet);
+    const { host, place, key } = this.hostSpot(house, pet);
     // Bound to the bot it was written to (`life`: its incarnation, null for one with none), checked with no wait before
     // the channel takes it: Household's path binds it from there on (`receive`).
     if (life !== undefined && (this.bind(house, pet).life ?? null) !== life) return { outcome: "replaced" };
     const { ref, withheld } = await host.write(place, text);
     if (withheld) return { outcome: "withheld" };
-    const record = this.records.recordByRef(house, ref);
+    const record = this.records.recordByRef(house, ref, this.records.channelId(house, key));
     if (record) return { outcome: "delivered", id: record.id };
-    return { outcome: this.rejectedRefs.has(ref) ? "rejected" : "dropped" };
+    return { outcome: this.rejectedRefs.has(postKey(house, key, ref)) ? "rejected" : "dropped" };
   }
 
   /** The owner's press on choice `index` (shown as `label`) of post `ref` in `pet`'s web chat place; resolves to what they are told. */
@@ -623,11 +656,15 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return spot?.channel?.host?.live(spot.place);
   }
 
-  /** A card of Household's this run follows (one a press still moves), as it shows now; undefined for any other post. */
-  liveCard(house: string, ref: PostRef): LiveCard | undefined {
-    const card = this.cards.get(ref);
+  /**
+   * A card of Household's this run follows (one a press still moves) that `house`'s channel `channel` (its key) posted,
+   * as it shows now; undefined for any other post.
+   */
+  liveCard(house: string, channel: string, ref: PostRef): LiveCard | undefined {
+    const at = postKey(house, channel, ref);
+    const card = this.cards.get(at);
     // One whose end is written (`endCard`) is over from that moment, whatever its own state says.
-    return card?.house === house && !this.endedCards.has(ref) ? card.view() : undefined;
+    return card?.house === house && !this.endedCards.has(at) ? card.view() : undefined;
   }
 
   /** The house's built-in channel (the web chat): its key and Household's id of it; none for a house Chat does not follow. */
@@ -674,18 +711,18 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   private inPlaceOf(house: string, pet: string, channel: Channel, ref: PostRef): boolean {
     const spot = this.channels.spotsOf(house, pet).spots.find((candidate) => candidate.channel === channel && this.channels.isBuiltin(house, candidate.key));
     if (!spot) return false;
-    const record = this.records.recordByRef(house, ref);
+    const record = this.records.recordByRef(house, ref, this.records.channelId(house, spot.key));
     return (record?.place === spot.place.id && record.pet === pet) || channel.host?.live(spot.place).status?.ref === ref;
   }
 
   /** `pet`'s own place in the house's built-in channel (the web chat), with the host's way in; throws when there is none open. */
-  private hostSpot(house: string, pet: string): { host: NonNullable<Channel["host"]>; place: Place; channel: Channel } {
+  private hostSpot(house: string, pet: string): { host: NonNullable<Channel["host"]>; place: Place; channel: Channel; key: string } {
     const { found, spots } = this.channels.spotsOf(house, pet);
     if (!found) throw new HouseholdError(`unknown bot ${house}/${pet}`);
     const spot = spots.find((candidate) => this.channels.isBuiltin(house, candidate.key));
     if (!spot) throw new HouseholdError(`${pet} has no place in the web chat`);
     if (!spot.channel?.host) throw new HouseholdError("The web chat is not open right now: try again in a moment");
-    return { host: spot.channel.host, place: spot.place, channel: spot.channel };
+    return { host: spot.channel.host, place: spot.place, channel: spot.channel, key: spot.key };
   }
 
   /** A bot being deleted: no message is routed to it any more (`ChatChannels.withdraw`). */
@@ -821,9 +858,10 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         const line = outcome ?? (replacement === undefined ? "Request closed" : undefined);
         const text = replacement === undefined ? undefined : line === undefined || said ? replacement : `${replacement}\n\n${card.format === "html" ? html(line) : line}`;
         const at = ref;
-        if (text !== undefined && split) void this.editCard(at, () => this.cardLine(house, who, channel, spot.place, at, line ?? "Request closed", headline, start));
-        else if (text !== undefined) void this.editCard(at, () => channel.setChoices(at, [], undefined, { text, format: card.format }).catch(() => this.cardLine(house, who, channel, spot.place, at, line ?? "Request closed", headline, start)));
-        else void this.editCard(at, () => this.resolve(house, channel, at, line ?? "Request closed"));
+        const edits = postKey(house, spot.key, at);
+        if (text !== undefined && split) void this.editCard(edits, () => this.cardLine(house, who, channel, spot.place, at, line ?? "Request closed", headline, start));
+        else if (text !== undefined) void this.editCard(edits, () => channel.setChoices(at, [], undefined, { text, format: card.format }).catch(() => this.cardLine(house, who, channel, spot.place, at, line ?? "Request closed", headline, start)));
+        else void this.editCard(edits, () => this.resolve(house, spot.key, channel, at, line ?? "Request closed"));
       }
     };
     const abort = () => finish(undefined, card.cancelledText?.());
@@ -839,20 +877,22 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       ref = posted;
       start = refs[0];
       split = refs.length > 1;
-      keep(this.ownerCards, posted, () => this.ownerCards.set(posted, { channel, pet: who, place: spot.place, format: card.format, headline, split, start: refs[0]! }));
+      // Followed as the post of this channel: only a press through it moves the card (D11).
+      const followed = postKey(house, spot.key, posted);
+      keep(this.ownerCards, followed, () => this.ownerCards.set(followed, { channel, pet: who, place: spot.place, format: card.format, headline, split, start: refs[0]! }));
       try { card.posted?.({ place: spot.place.id, ref: posted, channel: spot.key, start: refs[0]!, split, headline, format: card.format ?? "plain" }); } catch { /* the card goes on without it */ }
       // Cancellation or a reload may win while Telegram is posting the card.
       if (settled || !this.channels.accepts(house, spot.key, channel)) {
         finish();
-        if (!card.endedElsewhere) void this.resolve(house, channel, ref, "Request closed");
+        if (!card.endedElsewhere) void this.resolve(house, spot.key, channel, ref, "Request closed");
         // One whose end is written elsewhere still ends, buttons gone, unless that end already came (`posted` above).
-        else if (!this.endedCards.has(posted)) {
+        else if (!this.endedCards.has(followed)) {
           const text = card.cancelledText?.();
-          void this.editCard(posted, () => (text === undefined || split ? this.resolve(house, channel, posted, "Request closed") : channel.setChoices(posted, [], undefined, { text, format: card.format }).catch(() => this.resolve(house, channel, posted, "Request closed"))));
+          void this.editCard(followed, () => (text === undefined || split ? this.resolve(house, spot.key, channel, posted, "Request closed") : channel.setChoices(posted, [], undefined, { text, format: card.format }).catch(() => this.resolve(house, spot.key, channel, posted, "Request closed"))));
         }
         return;
       }
-      this.follow(posted, {
+      this.follow(followed, {
         house,
         // Ended (answered, cancelled, closed, its end written elsewhere): nothing on it is pressable any more.
         view: () => (settled || pressing ? undefined : { rows: shown.choices, ...(shown.note !== undefined ? { note: shown.note } : {}), text: shown.text ?? posting }),
@@ -969,9 +1009,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (!spot.channel?.editPost) throw new HouseholdError("this channel is unavailable or does not support editing replies");
     if (!this.budget("replies", house, pet).take()) throw new HouseholdError("too many replies or edits: wait a little");
     await spot.channel.editPost(spot.place, record.ref as PostRef, text, record.resolved ? undefined : record.outgoing.buttons, record.outgoing.format);
-    this.records.revise(house, record.ref, record.ref, text, headAndTail(text), record.facts ?? {});
+    this.records.revise(house, record.ref, record.ref, text, headAndTail(text), record.facts ?? {}, channel);
     // A press can resolve the keyboard while Telegram is accepting/retrying the edit.
-    if (!record.resolved && this.records.recordByRef(house, record.ref)?.resolved)
+    if (!record.resolved && this.records.recordByRef(house, record.ref, channel)?.resolved)
       await spot.channel.setChoices(record.ref as PostRef, []);
     return { id, channel };
   }
@@ -1254,14 +1294,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * over several posts, or its channel refuses the edit), `line` in a short notice beside it, under the card's
    * headline. After every earlier edit of the card (`editCard`): the end is the last thing on it. Never lost.
    */
-  async endCard(house: string, notice: PostedNotice, text: string, line: string): Promise<boolean> {
-    const card = this.ownerCards.get(notice.ref);
+  async endCard(house: string, notice: PostedNotice & Pick<PostedCard, "channel">, text: string, line: string): Promise<boolean> {
+    // The card of the channel that posted it (its key as given, else as its place names it), never another's under its ref.
+    const at = postKey(house, notice.channel || (parsePlaceKey(notice.place)?.channel ?? ""), notice.ref);
+    const card = this.ownerCards.get(at);
     const channel = card?.channel ?? this.channels.spotAt(house, notice.place)?.channel;
     if (!channel) return false;
-    keep(this.endedCards, notice.ref, () => this.endedCards.add(notice.ref));
+    keep(this.endedCards, at, () => this.endedCards.add(at));
     /** Whether its end was written: on it, or in a line beside it. */
     let written = false;
-    await this.editCard(notice.ref, async () => {
+    await this.editCard(at, async () => {
       // A card posted in pieces: its result in a notice of its own, never its whole text in its last piece.
       if (card?.split) { written = await this.cardLine(house, card.pet, channel, card.place, notice.ref, line, card.headline, card.start); return; }
       try {
@@ -1275,12 +1317,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   }
 
   /**
-   * Runs `edit` of card `ref` after every edit of it asked before (each one's failure ends only itself): an answer
-   * («Sending…») never lands after the result («Sent ✓»).
+   * Runs `edit` of card `at` (its `postKey`) after every edit of it asked before (each one's failure ends only itself):
+   * an answer («Sending…») never lands after the result («Sent ✓»).
    */
-  private editCard(ref: PostRef, edit: () => Promise<unknown>): Promise<void> {
-    const next = (this.cardEdits.get(ref) ?? Promise.resolve()).then(edit).then(() => {}, () => {});
-    keep(this.cardEdits, ref, () => this.cardEdits.set(ref, next));
+  private editCard(at: string, edit: () => Promise<unknown>): Promise<void> {
+    const next = (this.cardEdits.get(at) ?? Promise.resolve()).then(edit).then(() => {}, () => {});
+    keep(this.cardEdits, at, () => this.cardEdits.set(at, next));
     return next;
   }
 
@@ -1552,9 +1594,21 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const config = configured?.channels.find((candidate) => channelKey(candidate) === key);
     // A channel that is closing (a reload took it away or replaced it) hears no more.
     if (!configured || !config || !this.channels.accepts(house, key, channel)) return this.events.info(`workspace ${house}: a ${message.kind} through channel ${key}, which is closing, was dropped`);
+    // A ref with a control character is no channel's (`refShaped`): dropped before anything looks it up, said once.
+    if (!refsOf(message).every(refShaped)) {
+      const said = `${house}/${key}`;
+      if (!this.badRefs.has(said)) {
+        keep(this.badRefs, said, () => this.badRefs.add(said));
+        this.events.error(`workspace ${house}: channel ${channelName(this.known.kinds(), config)} gave a message whose reference Household refuses (control characters): dropped, and any more like it`);
+      }
+      return;
+    }
+    // Household's id of the channel: what it names (a post pressed, a message replied to, reacted on or edited) is
+    // looked up among its own posts and messages only, never another channel's under the same ref (D11).
+    const id = this.records.channelId(house, key);
     // Adapter interactions belong to their original author, never a replacement default bot.
     if (message.kind === "text" && message.interaction) {
-      const source = message.replyTo && routable(this.records.recordByRef(house, message.replyTo));
+      const source = message.replyTo && routable(this.records.recordByRef(house, message.replyTo, id));
       // And to that author's life: a widget a replaced bot posted reaches nobody (never its successor).
       if (!source || source.sender.kind !== "pet" || source.sender.name !== source.pet || parsePlaceKey(source.place)?.channel !== key ||
           !config.pets.includes(source.pet) || !configured.pets.some(p => p.name === source.pet) || !this.ownNow(house, source.pet, source)) return;
@@ -1566,9 +1620,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       if (!at?.pet && !at?.topic) return this.misdirected(house, key, channel, config, configured, message);
     }
     // A reaction is where the message it is on was, and for whom (the channel may not know); an edit is for whom the message it changes was.
-    const on = message.kind === "reaction" ? routable(this.records.recordByRef(house, message.on)) : undefined;
-    const original = message.kind === "text" && message.edits !== undefined ? routable(this.records.recordByRef(house, message.edits)) : undefined;
-    const quoted = message.kind === "text" && message.replyTo !== undefined ? routable(this.records.recordByRef(house, message.replyTo)) : undefined;
+    const on = message.kind === "reaction" ? routable(this.records.recordByRef(house, message.on, id)) : undefined;
+    const original = message.kind === "text" && message.edits !== undefined ? routable(this.records.recordByRef(house, message.edits, id)) : undefined;
+    const quoted = message.kind === "text" && message.replyTo !== undefined ? routable(this.records.recordByRef(house, message.replyTo, id)) : undefined;
     const placeId = message.kind === "reaction" ? on?.place : message.place;
     const written = parsePlaceKey(placeId);
     // The pet whose own place of this channel it was written in: one placed in the channel, still the house's.
@@ -1670,7 +1724,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       // In a shared conversation whose controls are its default bot's, the command is for that bot.
       const target = channel.stopDefaultPet ? configured.pets.find(candidate => candidate.name === defaultPet(config)) : pet;
       if (!target) return;
-      if (this.records.recordByRef(house, message.ref)) return;
+      if (this.records.recordByRef(house, message.ref, id)) return;
       const sender: ChatSender = { kind: "person", ref: message.from.ref, name: message.from.name };
       this.records.remember(house, { refs: [message.ref], place: place.id, pet: target.name, journals: [], sender, text: message.text, excerpt: message.text });
       const at = { channel, place };
@@ -1683,8 +1737,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     // Routed to the pet as it was when the message came (`secretFor`): one that replaced it while the secret guard waited gets none of it.
     if (this.bind(house, pet.name).life !== secretFor.life) return this.events.info(`workspace ${house}: a message for ${pet.name}, which was replaced meanwhile, was dropped`);
     // A replay of a message already taken (the poller after a crash): forwarded once only.
-    const replay = !!this.records.recordByRef(house, message.ref);
-    const { record, edit } = this.remembered(house, pet.name, place, message, { ...(shown ? { shown } : {}), ...(where.facts ? { kept: where.facts } : {}) });
+    const replay = !!this.records.recordByRef(house, message.ref, id);
+    const { record, edit } = this.remembered(house, id, pet.name, place, message, { ...(shown ? { shown } : {}), ...(where.facts ? { kept: where.facts } : {}) });
     const own = { channel, place: petPlace(pet, petPlaceKey(pet.name, key)) };
     if (message.kind === "unsupported") {
       // A group's dice, poll or story nobody addressed to the bot: people's own, so Household says nothing there.
@@ -1825,8 +1879,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * ever names it), logged, and the person is told in the place they wrote it; a repeat of it, only dropped.
    */
   private async rejected(house: string, pet: string, spot: { channel: Channel; place: Place }, message: InboundMessage): Promise<void> {
-    keep(this.rejectedRefs, message.ref, () => this.rejectedRefs.add(message.ref));
-    if (!this.delivery.reject(house, pet, { text: textOf(message), origin: "chat", ref: message.ref })) return;
+    const rejected = postKey(house, parsePlaceKey(spot.place.id)?.channel ?? "", message.ref);
+    keep(this.rejectedRefs, rejected, () => this.rejectedRefs.add(rejected));
+    if (!this.delivery.reject(house, pet, { text: textOf(message), origin: "chat", ref: message.ref, place: spot.place.id })) return;
     this.events.error(`workspace ${house}: a ${message.kind} from ${message.from.ref} was rejected by the security system: it carries a Household tag`);
     await this.noticeIn(house, pet, spot, REJECTED, [message.ref]);
   }
@@ -1837,6 +1892,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    */
   private remembered(
     house: string,
+    /** Household's id of the channel it came through: an edit changes only a message of that channel. */
+    channel: string,
     pet: string,
     place: Place,
     message: Extract<InboundMessage, { kind: "text" | "unsupported" }>,
@@ -1846,7 +1903,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const excerpt = headAndTail(text);
     const said = message.kind === "text" ? { facts } : {};
     const edits = message.kind === "text" ? message.edits : undefined;
-    const edited = edits && this.records.revise(house, edits, message.ref, text, excerpt, facts);
+    const edited = edits && this.records.revise(house, edits, message.ref, text, excerpt, facts, channel);
     if (edited) return { record: edited, edit: true };
     const sender: ChatSender = { kind: "person", ref: message.from.ref, name: message.from.name };
     const relayed = message.kind === "text" && message.relayed ? { relayed: true as const } : {};
@@ -1866,10 +1923,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   private posted(house: string, pet: Bound, place: Place, refs: PostRef[], sender: { kind: "household" }, text: string, kind: HouseholdKind, extra?: PostLook): ChatRecord;
   private posted(house: string, pet: Bound, place: Place, refs: PostRef[], sender: Extract<ChatSender, { kind: "pet" }>, text: string, outgoing?: ChatRecord["outgoing"]): ChatRecord;
   private posted(house: string, pet: Bound, place: Place, refs: PostRef[], sender: ChatSender, text: string, more?: HouseholdKind | ChatRecord["outgoing"], extra?: PostLook): ChatRecord {
+    if (!refs.every(refShaped)) throw new HouseholdError(REF_REFUSED);
     const still = this.bind(house, pet.name).life === pet.life;
     const whose = still ? pet.name : "";
     const journals = sender.kind === "pet" && still ? [pet.name] : [];
-    const initial = this.channels.initialLook(house, refs);
+    const initial = this.channels.initialLook(house, parsePlaceKey(place.id)?.channel ?? "", refs);
     const look = typeof more === "string" ? { ...initial, ...extra, kind: more } : initial;
     const outgoing = typeof more === "object" ? { outgoing: more } : {};
     return this.records.remember(house, { refs, place: place.id, pet: whose, journals, sender, text, excerpt: headAndTail(text), look, ...outgoing });
@@ -1960,16 +2018,20 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    */
   /** `only`: the press came through `only`'s own place of a built-in channel; it moves nothing that is not in that place. */
   private async choose(house: string, channel: Channel, config: ChannelConfig, choice: Choice, envelope: Envelope, where: Pick<Message, "place" | "facts">, only?: string): Promise<string | void> {
+    // Everything a press names is looked up among this channel's own posts (D11): a post is pressed only through the
+    // channel that made it, whatever another channel's ref is.
+    const key = channelKey(config);
+    const at = postKey(house, key, choice.answersTo);
     // A card that ended says how, to a press that comes after (on its old buttons too, `stale`): where it was decided.
-    const ended = this.endedCard?.(house, choice.answersTo);
+    const ended = this.endedCard?.(house, key, choice.answersTo);
     if (ended !== undefined) return ended;
     // A press on a button its post no longer has moves nothing.
     if (choice.stale) return;
-    if (this.resolved.has(choice.answersTo)) return;
+    if (this.resolved.has(at)) return;
     if (only !== undefined && !this.inPlaceOf(house, only, channel, choice.answersTo)) return NOT_HERE;
     // A live message's stop button: the owner's, answered with a toast only (its post is the live message's to change).
     // One whose turn is not the pet's current one stops nothing (never another turn).
-    const live = this.live.owns(choice.answersTo);
+    const live = this.live.owns(house, key, choice.answersTo);
     if (live?.house === house) {
       if (envelope.from.trust !== "owner") return OWNER_ONLY;
       if (live !== this.live.turnOf(house, live.pet)) return "Already finished";
@@ -1978,16 +2040,35 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       const stopped = await this.stopPet(house, stopping);
       return stopped.status === "fenced" ? stopped.reason : STOP_TOASTS[stopped.status];
     }
-    const card = this.cards.get(choice.answersTo);
+    const card = this.cards.get(at);
     // Household's own cards (a pet's dialogs) are its owner's to answer; a pet's own buttons are anyone's. One whose
     // end is being written (`endCard`) moves no more.
-    if (card?.house === house && this.endedCards.has(choice.answersTo)) return envelope.from.trust === "owner" ? undefined : OWNER_ONLY;
+    if (card?.house === house && this.endedCards.has(at)) return envelope.from.trust === "owner" ? undefined : OWNER_ONLY;
     if (card?.house === house) return envelope.from.trust === "owner" ? card.onPress(choice.index, choice.label) : OWNER_ONLY;
-    const post = this.records.recordByRef(house, choice.answersTo);
-    if (post?.resolved) return this.resolve(house, channel, choice.answersTo, "Already answered");
+    const id = this.records.channelId(house, key);
+    const post = this.records.recordByRef(house, choice.answersTo, id);
+    if (post?.resolved) return this.resolve(house, key, channel, choice.answersTo, "Already answered");
     // A reply of the bot under the name now: a replaced bot's buttons reach nobody (its successor never wrote them).
-    if (post && this.petsReply(house, post) && config.pets.includes(post.pet) && this.ownNow(house, post.pet, post)) return this.pressedReply(house, channel, post, choice, envelope, where);
-    await this.resolve(house, channel, choice.answersTo, "No longer relevant");
+    if (post && this.petsReply(house, post) && config.pets.includes(post.pet) && this.ownNow(house, post.pet, post)) return this.pressedReply(house, key, channel, post, choice, envelope, where);
+    // A ref only another channel made (a messenger minting another's): nothing moves, nothing is said, not even to its
+    // channel's own buttons; the log says so once, naming neither the post nor the other channel.
+    if (!post && this.madeElsewhere(house, key, id, choice.answersTo)) {
+      if (!this.strayPresses.has(at)) {
+        keep(this.strayPresses, at, () => this.strayPresses.add(at));
+        this.events.error(`workspace ${house}: a press through channel ${channelName(this.known.kinds(), config)} on a post that channel did not make was ignored`);
+      }
+      return;
+    }
+    await this.resolve(house, key, channel, choice.answersTo, "No longer relevant");
+  }
+
+  /**
+   * Whether post `ref` is one another channel of `house` made, not channel `key` (Household's id `id`): a card or a live
+   * message this run follows, or a record of it.
+   */
+  private madeElsewhere(house: string, key: string, id: string, ref: PostRef): boolean {
+    const other = (at: string) => { const [h, k, r] = JSON.parse(at) as [string, string, string]; return h === house && r === ref && k !== key; };
+    return this.records.refElsewhere(house, ref, id) || this.live.ownedElsewhere(house, key, ref) || [...this.cards.keys()].some(other);
   }
 
   /** Whether a post is a reply of one of the house's pets, in its own conversation. */
@@ -1999,11 +2080,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * A press on a pet's reply (`post`): its buttons give way to the choice, which goes to the pet as a message,
    * with how the post begins and ends (a question is usually at its end).
    */
-  private async pressedReply(house: string, channel: Channel, post: ChatRecord, choice: Choice, envelope: Envelope, where: Pick<Message, "place" | "facts">): Promise<void> {
+  private async pressedReply(house: string, key: string, channel: Channel, post: ChatRecord, choice: Choice, envelope: Envelope, where: Pick<Message, "place" | "facts">): Promise<void> {
     const { label } = choice;
     const who = this.bind(house, post.pet);
-    this.records.markResolved(house, post.ref);
-    await this.resolve(house, channel, choice.answersTo, label);
+    this.records.markResolved(house, post.ref, this.records.channelId(house, key));
+    await this.resolve(house, key, channel, choice.answersTo, label);
     // Replaced while its buttons went: the choice is for the bot that asked, which is gone.
     if (this.bind(house, post.pet).life !== who.life) return this.events.info(`workspace ${house}: a press on ${post.id} was dropped: ${post.pet} was replaced meanwhile`);
     const event: HeaderEvent = { kind: "button", label, on: { id: post.id, excerpt: post.excerpt } };
@@ -2050,7 +2131,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         shown.set(card, { rows: choices ?? [], text });
         // A press while its bot is held (its workspace paused) answers why, and does nothing: no answer reaches its VM.
         const pressed = async (index: number) => this.delivery.fenced(house, pet) ?? onPress(index);
-        this.follow(card, { house, onPress: pressed, view: () => shown.get(card) ?? { rows: [], text } });
+        this.follow(postKey(house, spot.key, card), { house, onPress: pressed, view: () => shown.get(card) ?? { rows: [], text } });
         return card;
       },
       setChoices: async (ref, choices) => {
@@ -2061,19 +2142,24 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
           ?.setChoices(ref, choices)
           .catch((error) => this.events.error(`bot ${house}/${pet}: a card was not updated: ${(error as Error).message}`));
       },
-      resolve: (ref, outcome) => this.resolve(house, posted.get(ref), ref, outcome),
+      resolve: (ref, outcome) => this.resolve(house, pinned?.key ?? "", posted.get(ref), ref, outcome),
     };
     return board;
   }
 
-  private follow(posted: PostRef, card: Card): void {
-    keep(this.cards, posted, () => this.cards.set(posted, card));
+  /** Card `at` (`postKey`: its channel's post) is followed: a press through that channel moves it. */
+  private follow(at: string, card: Card): void {
+    keep(this.cards, at, () => this.cards.set(at, card));
   }
 
-  /** A post's choices give way to `outcome`, once; it is followed no more. Never throws (failures are logged). */
-  private async resolve(house: string, channel: Channel | undefined, ref: PostRef, outcome: string): Promise<void> {
-    this.cards.delete(ref);
-    keep(this.resolved, ref, () => this.resolved.add(ref));
+  /**
+   * Post `ref` of channel `key` (`channel`, as open) has its choices give way to `outcome`, once; it is followed no more.
+   * Never throws (failures are logged).
+   */
+  private async resolve(house: string, key: string, channel: Channel | undefined, ref: PostRef, outcome: string): Promise<void> {
+    const at = postKey(house, key, ref);
+    this.cards.delete(at);
+    keep(this.resolved, at, () => this.resolved.add(at));
     await channel?.resolve(ref, outcome).catch((error) => this.events.error(`workspace ${house}: buttons not replaced: ${(error as Error).message}`));
   }
 

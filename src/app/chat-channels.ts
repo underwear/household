@@ -8,7 +8,7 @@ import { petPlace, trustOf, type House, type Pet } from "../core/household";
 import { expectId } from "../core/ids";
 import type { PostLook } from "../core/message";
 import type { EventLog } from "../infra/event-log";
-import type { ChatIds, ChatRecords, KeyValueStore } from "../infra/sqlite-store";
+import type { ChannelRecords, ChatIds, KeyValueStore } from "../infra/sqlite-store";
 import { unavailableWords, withBuiltinChannels } from "./channels";
 import { channelBotKey, implicitOwners, knownChannelKinds, knownPlatforms, ownerValid, type ChannelKinds, type Platforms } from "./kinds";
 import { recorded } from "./recorded-channel";
@@ -46,6 +46,8 @@ export type Target = { spot: Spot; problem?: undefined } | { spot?: undefined; p
 
 /** How many posts' first looks are kept for Chat to record (`initialLook`): the newest; one nobody records expires. */
 const INITIAL_LOOKS = 1000;
+/** A post's key among the first looks (`ChatChannels.initial`): its workspace, its channel's key, its ref. */
+const lookKey = (house: string, channel: string, ref: string) => JSON.stringify([house, channel, ref]);
 
 /** The kind a channel key (`channelKey`: its kind, then its chat) names; empty for what is no key. */
 const kindOfKey = (key: string) => (key.includes(":") ? key.slice(0, key.indexOf(":")) : "");
@@ -62,58 +64,64 @@ const lastPlaceKey = (house: string, pet: string) => `chat.last-place.${house}/$
 export class ChatChannels {
   private readonly lines = new Map<string, Line>();
   /**
-   * Each opened channel's recording wrapper (`recorded`), made once: the same object on every reload while the
-   * channel goes on, so whatever is keyed by the channel (`accepts`, Chat's cards, live spots) keeps finding it.
+   * Each opened channel's recording wrapper (`recorded`), made once for its workspace and key: the same object on every
+   * reload while the channel goes on, so whatever is keyed by the channel (`accepts`, live spots) keeps finding it.
    */
-  private readonly wrappers = new WeakMap<Channel, Channel>();
-  /** Posts' first looks until Chat records them (`initialLook`), by `house` and ref; the newest INITIAL_LOOKS. */
+  private readonly wrappers = new WeakMap<Channel, Map<string, Channel>>();
+  /**
+   * Posts' first looks until Chat records them (`initialLook`), by `house`, channel key and ref (a ref is its channel's
+   * own, D11); the newest INITIAL_LOOKS.
+   */
   private readonly initial = new Map<string, PostLook>();
 
   constructor(
     private readonly open: OpenChannels,
     private readonly events: EventLog,
-    private readonly records: ChatIds & KeyValueStore & Pick<ChatRecords, "setLook">,
+    private readonly records: ChatIds & KeyValueStore & Pick<ChannelRecords, "setLook">,
     private readonly stopWaitMs: number,
     /** The kinds and platforms known now (core's and the plugins' on): what trust and a channel's words are read by. */
     private readonly known: { kinds(): ChannelKinds; platforms(): Platforms; needs?(kind: string): { id: string; label: string; failed?: boolean } | undefined } = { kinds: knownChannelKinds, platforms: knownPlatforms },
   ) {}
 
   /**
-   * The channel `opened` for `house` as Chat uses it: its recording wrapper, the same one each time. The wrapper keeps
-   * the house it was first made for: an opened channel is one house's (`openChannels` keys them by house and channel
-   * key), so it is never wrapped for another.
+   * The channel `opened` for `house`'s channel `key` as Chat uses it: its recording wrapper, the same one each time.
+   * The wrapper records looks for that workspace and channel only: what it changes is that channel's post, never
+   * another channel's under the same ref (D11).
    */
-  private wrapped(house: string, opened: Channel): Channel {
-    const known = this.wrappers.get(opened);
+  private wrapped(house: string, key: string, opened: Channel): Channel {
+    const scope = JSON.stringify([house, key]);
+    const made = this.wrappers.get(opened) ?? this.wrappers.set(opened, new Map()).get(opened)!;
+    const known = made.get(scope);
     if (known) return known;
-    const wrapper = recorded(opened, (ref, change) => this.recordLook(house, ref, change), {
+    const wrapper = recorded(opened, (ref, change) => this.recordLook(house, key, ref, change), {
       put: (ref, look) => {
-        const key = `${house}\n${ref}`;
-        this.initial.delete(key);
-        this.initial.set(key, look);
+        const at = lookKey(house, key, ref);
+        this.initial.delete(at);
+        this.initial.set(at, look);
         if (this.initial.size > INITIAL_LOOKS) this.initial.delete(this.initial.keys().next().value!);
       },
     });
-    this.wrappers.set(opened, wrapper);
+    made.set(scope, wrapper);
     return wrapper;
   }
 
   /**
-   * A post's look changed: recorded, or logged when it cannot be. Never throws. The log names the failure's class
-   * only: an error's message may quote what it was about (a parser quotes its input), and a look holds a post's text.
+   * A post's look changed: recorded (on channel `key`'s post), or logged when it cannot be. Never throws. The log names
+   * the failure's class only: an error's message may quote what it was about (a parser quotes its input), and a look
+   * holds a post's text.
    */
-  private recordLook(house: string, ref: string, change: Partial<PostLook>): void {
+  private recordLook(house: string, key: string, ref: string, change: Partial<PostLook>): void {
     try {
-      this.records.setLook(house, ref, change);
+      this.records.setLook(house, ref, change, this.records.channelId(house, key));
     } catch (error) {
       this.events.error(`workspace ${house}: how a post shows was not recorded (${error instanceof Error ? error.name : typeof error})`);
     }
   }
 
-  /** How the post of `refs` (just posted through one of `house`'s channels) first shows, taken: none when not known. */
-  initialLook(house: string, refs: readonly string[]): PostLook {
+  /** How the post of `refs` (just posted through `house`'s channel `channel`, its key) first shows, taken: none when not known. */
+  initialLook(house: string, channel: string, refs: readonly string[]): PostLook {
     for (const ref of refs) {
-      const key = `${house}\n${ref}`;
+      const key = lookKey(house, channel, ref);
       const look = this.initial.get(key);
       if (look === undefined) continue;
       this.initial.delete(key);
@@ -216,7 +224,7 @@ export class ChatChannels {
           continue;
         }
         // Chat sees only the recording wrapper: in this map, in the receiver, and so in whatever it keys by channel.
-        const channel = this.wrapped(house.name, opening.channel);
+        const channel = this.wrapped(house.name, key, opening.channel);
         line.channels.set(key, channel);
         if (before.get(key) !== channel) starting.push({ house: house.name, key, channel });
       }

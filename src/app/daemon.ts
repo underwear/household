@@ -888,7 +888,7 @@ export async function startDaemon(deps: DaemonDeps) {
     });
   }
   // A press on an approval's card that ended (decided in the admin…) is told so, whatever the messenger.
-  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, post) => approvalService.endedCard(house, post), known: channelRegistry, tags: () => [...CORE_TAGS, ...plugins.contextTags()] });
+  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, channel, post) => approvalService.endedCard(house, channel, post), known: channelRegistry, tags: () => [...CORE_TAGS, ...plugins.contextTags()] });
   const houseMessages = new HouseMessages(house => {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
     return configured?.pets.filter(pet=>roleOf(pet)!=="scout").map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];
