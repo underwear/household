@@ -245,24 +245,74 @@ export const basisOf = (basis: ApprovalBasis): string => canonical({
 });
 
 /**
- * A built request as the text its digest is the hash of (p4-design.md §3.7): canonical JSON, with every byte array
- * (`Uint8Array`) written as `{"$sha256": <its hash>}`. `sha256` is the app's (core does no hashing itself). Only plain
- * data (`canonical`'s rule), and no object of its own with a `$sha256` key (it would read as bytes): anything else throws.
+ * A fresh plain copy of a built request (p4-design.md §3.7), made once: what is hashed and what is carried out are this
+ * same copy, so a request that reads differently each time it is read (a getter, a proxy) can't send other than what was
+ * hashed. Plain data only: objects of `Object.prototype` (or none) with enumerable own data properties under string keys,
+ * lists with only their items (no holes, no other keys), strings, finite numbers, booleans, null, and byte arrays
+ * (`Uint8Array`, copied). An object's property that is `undefined` is left out. Anything else throws, never invoking an
+ * accessor; so does an object of its own with a `$sha256` key (it would read as bytes in the digest).
+ */
+export function plainRequest(value: unknown): unknown {
+  const copy = (item: unknown, at: string, depth: number): unknown => {
+    if (depth > 64) throw new Error("canonical: the request is nested too deeply");
+    if (item === null || typeof item === "string" || typeof item === "boolean") return item;
+    if (typeof item === "number") { if (!Number.isFinite(item)) throw new Error(`canonical: ${at || "the request"} is not a finite number`); return item; }
+    if (item instanceof Uint8Array) return new Uint8Array(item);
+    if (typeof item !== "object") throw new Error(`canonical: ${at || "the request"} is ${item === undefined ? "undefined" : `a ${typeof item}`}`);
+    const keys = Reflect.ownKeys(item);
+    if (keys.some((key) => typeof key === "symbol")) throw new Error(`canonical: ${at || "the request"} has a symbol key`);
+    const field = (key: string) => {
+      const descriptor = Object.getOwnPropertyDescriptor(item, key);
+      if (!descriptor || !("value" in descriptor)) throw new Error(`canonical: ${at}.${key} is an accessor, not data`);
+      return descriptor;
+    };
+    if (Array.isArray(item)) {
+      const length = field("length").value as number;
+      if (keys.length !== length + 1 || keys.some((key) => key !== "length" && !/^(0|[1-9]\d*)$/.test(String(key)))) throw new Error(`canonical: ${at || "the request"} is a list with holes or other keys`);
+      const items: unknown[] = [];
+      for (let index = 0; index < length; index++) {
+        const descriptor = field(String(index));
+        if (descriptor.value === undefined) throw new Error(`canonical: ${at}[${index}] is undefined`);
+        items.push(copy(descriptor.value, `${at}[${index}]`, depth + 1));
+      }
+      return items;
+    }
+    const prototype = Object.getPrototypeOf(item);
+    if (prototype !== Object.prototype && prototype !== null) throw new Error(`canonical: ${at || "the request"} is not plain data`);
+    const out: Record<string, unknown> = {};
+    for (const key of keys as string[]) {
+      const descriptor = field(key);
+      if (!descriptor.enumerable) throw new Error(`canonical: ${at}.${key} is not enumerable`);
+      if (key === "$sha256") throw new Error("canonical: the request has a $sha256 key of its own");
+      if (descriptor.value !== undefined) out[key] = copy(descriptor.value, `${at}.${key}`, depth + 1);
+    }
+    return out;
+  };
+  return copy(value, "", 0);
+}
+
+/** A plain request (`plainRequest`) frozen all the way down, its lists and objects (byte arrays can't be frozen). */
+export function frozenRequest<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !(value instanceof Uint8Array)) {
+    for (const each of Object.values(value)) frozenRequest(each);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/**
+ * A built request as the text its digest is the hash of (p4-design.md §3.7): canonical JSON of its plain copy
+ * (`plainRequest`, whose refusals it throws), with every byte array written as `{"$sha256": <its hash>}`. `sha256` is the
+ * app's (core does no hashing itself).
  */
 export function requestCanonical(value: unknown, sha256: (data: Uint8Array | string) => string): string {
-  const plain = (item: unknown, depth: number): unknown => {
-    if (depth > 64) throw new Error("canonical: the request is nested too deeply");
+  const hashed = (item: unknown): unknown => {
     if (item instanceof Uint8Array) return { $sha256: sha256(item) };
-    if (Array.isArray(item)) return item.map((each) => (each === undefined ? undefined : plain(each, depth + 1)));
-    if (item !== null && typeof item === "object") {
-      const prototype = Object.getPrototypeOf(item);
-      if (prototype !== Object.prototype && prototype !== null) return item; // refused by canonical, as not plain data
-      if (Object.hasOwn(item, "$sha256")) throw new Error("canonical: the request has a $sha256 key of its own");
-      return Object.fromEntries(Object.entries(item).map(([key, each]) => [key, each === undefined ? undefined : plain(each, depth + 1)]));
-    }
+    if (Array.isArray(item)) return item.map(hashed);
+    if (item !== null && typeof item === "object") return Object.fromEntries(Object.entries(item).map(([key, each]) => [key, hashed(each)]));
     return item;
   };
-  return canonical(plain(value, 0));
+  return canonical(hashed(plainRequest(value)));
 }
 
 /** A built request's digest (`builtHash`): the hash of its canonical text (`requestCanonical`). Throws as it does. */

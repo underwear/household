@@ -97,7 +97,7 @@ import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { ConnectorBindingStore } from "../infra/connector-binding-store";
 import { adoptedLine, ConnectorBindings, connectorRecordLines } from "./connector-host";
-import { PluginConnectors } from "./plugin-connectors";
+import { keptLabel, PluginConnectors } from "./plugin-connectors";
 import type { AgentRecordStore } from "../infra/agent-record-store";
 import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
 import { drainPending, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
@@ -2977,7 +2977,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // changes wait undecidable until it runs).
       const found = plugins.connectorProvider(kind);
       if (found?.enabled) continue;
-      const detail = found ? `${typeof record.data.label === "string" ? record.data.label : kind} needs plugin ${found.label}, which is off, so this change was cancelled; nothing was done.` : noProviderDetail(record.data);
+      const detail = found ? `${keptLabel(record) ?? kind} needs plugin ${found.label}, which is off, so this change was cancelled; nothing was done.` : noProviderDetail(record.data);
       if (approvalService.cancelKept(record.id, detail, "no-provider")) events.info(`approval ${record.id.slice(0, 8)}: cancelled as Household started (no-provider)`);
     }
   };

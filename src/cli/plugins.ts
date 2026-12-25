@@ -252,7 +252,12 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
       say(`plugin ${label} still has to forget ${forgets.length === 1 ? "a connection" : `${forgets.length} connections`} of removed workspaces: ${view.plugin.state === "active" || view.plugin.state === "degraded" ? "tried again at each reload" : "forgotten when it is next on"}`);
       for (const row of forgets) say(connectorPendingLine(row));
     }
-    if (view.pending.length === 0) { if (!forgets.length) say(`plugin ${label}: no deleted bot's data waiting`); return true; }
+    if (view.pending.length === 0) {
+      if (!forgets.length) say(`plugin ${label}: no deleted bot's data waiting`);
+      // Only accounts to forget: nothing is deleted without an archive; they need the plugin itself.
+      else if (values["finish-without-archive"]) say(`nothing done: no deleted bot's data waits; the connections above are forgotten through plugin ${label} itself once it runs (house plugin enable ${id})`);
+      return true;
+    }
     say(`plugin ${label} still keeps data of ${view.pending.length === 1 ? "a deleted bot" : `${view.pending.length} deleted bots`}: ${view.plugin.state === "active" || view.plugin.state === "degraded" ? "tried again at each reload" : "finished when it is next on"}`);
     for (const row of view.pending) say(pendingLine(row));
     if (!values["finish-without-archive"]) {

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { MayHaveHappened, NotDone, pinOf, requestDigest, RESTART_DETAIL, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalPin } from "../core/approval-records";
+import { frozenRequest, MayHaveHappened, NotDone, pinOf, plainRequest, requestDigest, RESTART_DETAIL, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalPin } from "../core/approval-records";
 import { connectorOwner, profileOf } from "../core/agent-profile";
 import { chosenIncarnations, connectionCallers, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { callbackParams, callbackPath, checkedAuthorizeUrl, checkedDeviceStart, checkedNewConnection, checkedPaste, CONNECTION_ID, CONNECTOR_KIND_SEGMENT, FLOW_CAP, FLOW_TTL_MS, flowFieldsSchema, oauthCookie, pasteRedirectOf, oauthCookieName, secretFieldKeys, type ConnectFlowView, type FlowView, type PluginConnectionView } from "../core/connect-flows";
@@ -17,7 +17,7 @@ import { APPROVAL_CAPS, NOT_WHAT_WAS_SHOWN } from "./approvals";
 import type { ConnectorBindings } from "./connector-host";
 import type { ConnectorWrites, DurableWrite } from "./connector-writes";
 import type { Connector, ConnectorFiles, ConnectorRoutes } from "./connectors";
-import type { PluginConnectorKind } from "./plugin-host";
+import type { PluginConnectorKind, RunEnd } from "./plugin-host";
 import type { StoredApproval } from "../infra/approval-store";
 import type { CallerGate } from "./revocations";
 import { tabled, type RouteEntry } from "./route-table";
@@ -130,8 +130,16 @@ export const PINNED_WORDS = {
   /** At the claim: the build or the rebuilt request is not what it was pinned to. */
   changed: (label: string) => `The ${label} plugin changed since you were asked; nothing was done; ask again.`,
   /** Turned off while a claimed change was carried out: by its ledger. */
-  offBeforeSending: (label: string) => `The ${label} plugin was turned off before it sent anything; nothing was done.`,
-  offWhileSending: (label: string) => `The ${label} plugin was turned off while carrying it out; check before asking again.`,
+  /** Its plugin's run ended (turned off, failed, Household stopping) while a claimed change ran: by its ledger, `sent` or not. */
+  cutOff: (label: string, how: RunEnd, sent: boolean) => how === "stop"
+    ? (sent ? RESTART_DETAIL.executing : `Household stopped before the ${label} plugin sent anything; nothing was done.`)
+    : how === "failed"
+      ? (sent ? `The ${label} plugin stopped working while carrying it out; check before asking again.` : `The ${label} plugin stopped working before it sent anything; nothing was done.`)
+      : (sent ? `The ${label} plugin was turned off while carrying it out; check before asking again.` : `The ${label} plugin was turned off before it sent anything; nothing was done.`),
+  /** Its plugin failed while a change was being prepared, before the owner was asked. Lower-case: after «Not changed: ». */
+  failedPreparing: (label: string) => `the ${label} plugin stopped working before you were asked; nothing was done`,
+  /** Another plugin provides the kind now than the one it was pinned to. */
+  otherPlugin: (label: string) => `Another plugin provides ${label} now than the one you were asked under, so it would not send what you approved. Nothing was done; ask again.`,
 } as const;
 const json = (value: unknown, init: ResponseInit = {}) => Response.json(value, { ...init, headers: { "cache-control": "no-store", ...(init.headers ?? {}) } });
 const refuse = (status: number, error: string) => json({ error }, { status });
@@ -408,7 +416,10 @@ export class PluginConnectors {
       const stored = service.stored(record.id, descriptor);
       if ("missing" in stored) { cancel(record, stored.missing === "blob" ? "no-blob" : "not what was shown", stored.missing === "blob" ? RESTART_DETAIL["no-blob"] : NOT_WHAT_WAS_SHOWN); continue; }
       const pin = pinOf(record.data);
-      if (pin && pin.plugin === found.plugin && pin.build === found.build) continue;
+      // Pinned to another plugin than the one providing the kind now: never carried over (the same id, an override of
+      // it included, is the same plugin: its build is judged below).
+      if (pin && pin.plugin !== found.plugin) { cancel(record, "pinned to another plugin", PINNED_WORDS.otherPlugin(label)); continue; }
+      if (pin && pin.build === found.build) continue;
       if (!pin && !found.bundled) { cancel(record, "from before the plugin, under a local copy", PINNED_WORDS.unproven(label)); continue; }
       let digest: string;
       try { digest = this.digestOf(found, descriptor, record.id, stored.content, stored.blobs); } catch { cancel(record, "its request can't be built", PINNED_WORDS.updated(label)); continue; }
@@ -421,7 +432,16 @@ export class PluginConnectors {
 
   /** The digest of the request `descriptor` builds from a record's id, content and blobs, as the plugin's code (synchronous). */
   private digestOf(found: PluginConnectorKind, descriptor: ApprovalOperationDescriptor, id: string, content: unknown, blobs: readonly ApprovalBlob[]): string {
-    return builtDigest(found.run("approval's request", () => descriptor.request(content, id, blobs)));
+    return this.builtOf(found, descriptor, id, content, blobs).digest;
+  }
+
+  /**
+   * The request `descriptor` builds (as the plugin's code, synchronous), copied once as plain data and frozen
+   * (`plainRequest`): that copy is what is hashed and what `execute` is given, so nothing read twice can differ.
+   */
+  private builtOf(found: PluginConnectorKind, descriptor: ApprovalOperationDescriptor, id: string, content: unknown, blobs: readonly ApprovalBlob[]): { built: unknown; digest: string } {
+    const built = frozenRequest(plainRequest(found.run("approval's request", () => descriptor.request(content, id, blobs))));
+    return { built, digest: builtDigest(built) };
   }
 
   /**
@@ -456,7 +476,7 @@ export class PluginConnectors {
         // Named as its card named it (the kind's label kept with it), else as the kind is known now.
         const count = this.deps.writes.providerGone(found.kind, (record) => PINNED_WORDS.off(keptLabel(record) ?? label));
         if (count) this.deps.log(`connector ${label}: ${count} waiting change(s) cancelled: plugin ${found.pluginLabel} was turned off`);
-      } else if (how === "failed") this.deps.writes.providerFailed(found.kind, PINNED_WORDS.notWorking(label));
+      } else if (how === "failed") this.deps.writes.providerFailed(found.kind, PINNED_WORDS.failedPreparing(label));
     }
   }
 
@@ -701,29 +721,29 @@ export class PluginConnectors {
     let built: unknown;
     if (pinned) built = pinned.built;
     else {
-      try { built = found.run("approval's request", () => descriptor.request(content, context.id, blobs)); } catch { throw new NotDone(`${label} could not build this change's request. Nothing was done.`); }
+      try { built = this.builtOf(found, descriptor, context.id, content, blobs).built; } catch { throw new NotDone(`${label} could not build this change's request. Nothing was done.`); }
     }
     return this.holding(kind, context.house, context.connection ?? "", context.agent, async (held) => {
       // Stopped before it started (narrowed, withdrawn): nothing was sent.
       const executing = AbortSignal.any([signal, held]);
       if (executing.aborted) throw new NotDone(`The ${label} change was stopped before anything was sent (its bot's access changed). Nothing was done.`);
-      let run: ReturnType<PluginConnectorKind["execute"]>;
-      // Its plugin's run already over as it was to start: nothing was sent.
-      try { run = found.execute(() => found.contribution.write.execute(context, content, blobs, built, executing), CONNECTOR_DEADLINES_MS.execute); }
-      catch { throw new NotDone(PINNED_WORDS.offBeforeSending(label)); }
-      // Cut off (its plugin turned off or failed, and let go) while it ran: its ledger says whether anything went out.
-      const byLedger = (): never => {
-        if (run.dispatched() === 0) throw new NotDone(PINNED_WORDS.offBeforeSending(label));
-        throw new MayHaveHappened(PINNED_WORDS.offWhileSending(label));
+      const run = found.execute(() => found.contribution.write.execute(context, content, blobs, built, executing), CONNECTOR_DEADLINES_MS.execute);
+      // Its plugin's run was over before it could start: nothing of it ran, nothing was sent.
+      if ("off" in run) throw new NotDone(PINNED_WORDS.cutOff(label, run.off, false));
+      // Cut off (its plugin turned off, failed, or Household stopping, and let go) while it ran: its ledger says whether
+      // anything went out, in the words of why it was cut off.
+      const byLedger = (how: RunEnd | undefined): never => {
+        if (run.dispatched() === 0) throw new NotDone(PINNED_WORDS.cutOff(label, how ?? "off", false));
+        throw new MayHaveHappened(PINNED_WORDS.cutOff(label, how ?? "off", true));
       };
       const settled = await Promise.race([
-        run.promise.then((value) => ({ value }), (error: unknown) => ({ error })),
-        run.cut.then(() => ({ cut: true as const })),
+        run.promise.then((value: unknown) => ({ value }), (error: unknown) => ({ error })),
+        run.cut.then((how) => ({ cut: how })),
       ]);
-      if ("cut" in settled) return byLedger();
+      if ("cut" in settled) return byLedger(settled.cut);
       if ("error" in settled) {
-        // Failed as its run was ended under it (not in its own words): as cut off.
-        if (!isBranded(settled.error, "NotDone") && !isBranded(settled.error, "MayHaveHappened") && found.signal?.aborted) return byLedger();
+        // Failed as its run was ended under it (not in its own words: an abort, say): as cut off.
+        if (!isBranded(settled.error, "NotDone") && !isBranded(settled.error, "MayHaveHappened") && found.signal?.aborted) return byLedger(run.ended());
         throw settled.error;
       }
       const data: unknown = settled.value;
@@ -763,10 +783,10 @@ export class PluginConnectors {
         const found = this.running(kind);
         const changed = PINNED_WORDS.changed(found.described.label);
         if (!pin || pin.plugin !== found.plugin || pin.build !== found.build) throw new HouseholdError(changed);
-        let built: unknown, digest: string;
-        try { built = found.run("approval's request", () => descriptor.request(content, context.id, blobs)); digest = builtDigest(built); } catch { throw new HouseholdError(changed); }
-        if (digest !== pin.builtHash) throw new HouseholdError(changed);
-        return built;
+        let made: { built: unknown; digest: string };
+        try { made = this.builtOf(found, descriptor, context.id, content, blobs); } catch { throw new HouseholdError(changed); }
+        if (made.digest !== pin.builtHash) throw new HouseholdError(changed);
+        return made.built;
       },
       execute: (context, content, blobs, signal, built) => this.executeWith(kind, descriptor, context, content, blobs, signal, { built }),
     };
@@ -1245,7 +1265,7 @@ export class PluginConnectors {
 }
 
 /** The kind's label a record keeps (`data.label`, as its card named it), if it is one short line. */
-const keptLabel = (record: Pick<StoredApproval, "data">): string | undefined => {
+export const keptLabel = (record: Pick<StoredApproval, "data">): string | undefined => {
   const kept = record.data.label;
   return typeof kept === "string" && kept.length > 0 && kept.length <= 80 && !/[\p{Cc}\p{Cf}]/u.test(kept) ? kept : undefined;
 };

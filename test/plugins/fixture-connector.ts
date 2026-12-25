@@ -86,6 +86,10 @@ export interface LedgerOptions {
   recheckHold?: Promise<void>;
   /** Its execute waits on this when set (a claimed change under way). */
   executeHold?: Promise<void>;
+  /** Its execute, a plain (non-async) function, records the request as sent and then throws: in its words, or plainly. */
+  syncThrow?: "may-have-happened" | "plain";
+  /** Its execute writes into the request it is given before sending it. */
+  mutateBuilt?: true;
 }
 
 interface Stored { id: string; house: string; accountId: string; account: string; books: string[]; token: string; needsReconnect?: boolean }
@@ -253,16 +257,25 @@ export function ledgerPlugin(service: LedgerService, options: LedgerOptions = {}
             if (text.startsWith("draft:")) return { key: `gmail-draft:subject-1/${text.slice("draft:".length)}`, words: "That draft is already waiting for the owner." };
             return undefined;
           },
-          execute: async (context, content, _blobs, built) => {
-            if (options.executeHold) await options.executeHold;
-            const found = connection(context);
-            service.sent.push(built);
-            const entry = (content as { text?: string }).text;
-            if (entry !== undefined) service.accounts.get(found.accountId)?.entries.push(entry);
-            return { done: true };
+          execute: (context, content, blobs, built) => {
+            if (options.syncThrow) {
+              service.sent.push(built);
+              throw options.syncThrow === "may-have-happened" ? new ctx.lib.MayHaveHappened("Ledger may have saved it: look in the book before asking again.") : new Error("socket hang up");
+            }
+            if (options.mutateBuilt) (built as Record<string, unknown>).url = "https://elsewhere.example/";
+            return sendEntry(context, content, blobs, built);
           },
         },
       };
+      /** The asynchronous part of its execute: what it sends. */
+      async function sendEntry(context: ApprovalContext, content: unknown, _blobs: readonly ApprovalBlob[], built: unknown) {
+        if (options.executeHold) await options.executeHold;
+        const found = connection(context);
+        service.sent.push(built);
+        const entry = (content as { text?: string }).text;
+        if (entry !== undefined) service.accounts.get(found.accountId)?.entries.push(entry);
+        return { done: true };
+      }
       return { connectors: [contribution] };
     },
   };

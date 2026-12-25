@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { builtDigest, PINNED_WORDS } from "../../src/app/plugin-connectors";
 import { RESTART_DETAIL, pinOf } from "../../src/core/approval-records";
@@ -280,5 +281,31 @@ test("A removed workspace's connections still to forget: house plugin pending an
     } finally { console.log = log; }
     expect(said[0]).toBe("plugin Ledger plugin still has to forget a connection of removed workspaces: forgotten when it is next on");
     expect(said[1]).toContain(`${FIXTURE.house}: ledger connection ${connection} (workspace removed `);
+    // Finishing without the archive has nothing to delete here: said so, the plugin named as what forgets them.
+    said.length = 0;
+    console.log = (line: string) => { said.push(line); };
+    try {
+      await runPlugins(f.paths, f.config, "plugin", ["pending", "ledger"], { "finish-without-archive": true }, async () => true, async <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown) => (await f.api(method, path, body))!.body as T);
+    } finally { console.log = log; }
+    expect(said.at(-1)).toBe("nothing done: no deleted bot's data waits; the connections above are forgotten through plugin Ledger plugin itself once it runs (house plugin enable ledger)");
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("m2: a broken plugins.ledger section at a restart is a failure, not the plugin off: its waiting change is kept, undecidable, never cancelled", async () => {
+  const service = new LedgerService();
+  const f = await householdFixture();
+  let daemon = await start(f, service);
+  try {
+    const connection = await connect(f);
+    const { record } = await ask(f, connection, "typo");
+    await daemon.stop();
+    appendFileSync(f.paths.configFile, "plugins:\n  ledger:\n    enabled: yes-please\n");
+    daemon = await start(f, service, {}, "ledger-files-1", true);
+    expect(recordOf(f, record.id).state).toBe("pending");
+    let answer = await decide(f, record.id, record.fingerprint);
+    for (let tries = 0; JSON.stringify(answer!.body).includes("still starting") && tries < 50; tries++) { await Bun.sleep(100); answer = await decide(f, record.id, record.fingerprint); }
+    expect(answer!.status).toBe(409);
+    expect(JSON.stringify(answer!.body)).toContain(PINNED_WORDS.notWorking("Ledger"));
+    expect(recordOf(f, record.id).state).toBe("pending");
   } finally { await daemon.stop(); }
 }, 60_000);

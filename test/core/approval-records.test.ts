@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
   APPROVAL_STATES, APPROVAL_TRANSITIONS, ASKED_CHANGE, ASKED_EMAIL, NotDone, askedFor, connectionRemovedDetail, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, basisOf, canMove, canonical, isTerminal, move, pinOf, requestCanonical, requestDigest, restartFate,
-  type ApprovalBasis, type ApprovalOperationDescriptor, type ApprovalRecord, type ApprovalState, type RestartContext,
+  frozenRequest, plainRequest, type ApprovalBasis, type ApprovalOperationDescriptor, type ApprovalRecord, type ApprovalState, type RestartContext,
 } from "../../src/core/approval-records";
 import { HouseholdError } from "../../src/core/errors";
 
@@ -288,4 +288,28 @@ test("what a disconnect says was cancelled: a message by its own plain name (sen
   expect(askedFor(undefined)).toEqual(ASKED_CHANGE);
   expect(askedFor(undefined, ASKED_EMAIL)).toEqual(ASKED_EMAIL);
   expect(connectionRemovedDetail("Google", "disconnected", askedFor(message("an email")))).toBe("its Google account was disconnected, so this email was cancelled; nothing was sent.");
+});
+
+test("plainRequest: a fresh plain copy (bytes copied), never invoking an accessor; accessors, symbol keys, hidden properties, list holes or extra keys refused", () => {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const value = { a: [1, "x", { b: bytes }], c: null, skipped: undefined };
+  const copy = plainRequest(value) as { a: [number, string, { b: Uint8Array }]; c: null };
+  expect(copy).toEqual({ a: [1, "x", { b: new Uint8Array([1, 2, 3]) }], c: null });
+  expect(copy.a[2].b).not.toBe(bytes);
+  let read = 0;
+  const getter = Object.defineProperty({}, "url", { get: () => { read++; return "https://x/"; }, enumerable: true });
+  expect(() => plainRequest(getter)).toThrow("accessor");
+  expect(read).toBe(0);
+  expect(() => plainRequest({ [Symbol("s")]: 1 })).toThrow("symbol key");
+  expect(() => plainRequest(Object.defineProperty({}, "hidden", { value: 1, enumerable: false }))).toThrow("not enumerable");
+  // A hole, an extra key on a list.
+  const holed: unknown[] = [1];
+  holed[2] = 3;
+  expect(() => plainRequest(holed)).toThrow("holes or other keys");
+  expect(() => plainRequest(Object.assign([1], { extra: 2 }))).toThrow("holes or other keys");
+  expect(() => plainRequest([1, undefined])).toThrow("undefined");
+  expect(() => plainRequest({ n: Number.NaN })).toThrow("finite");
+  expect(() => plainRequest({ d: new Date() })).toThrow("not plain data");
+  const frozen = frozenRequest(plainRequest({ a: { b: [1] } })) as { a: { b: number[] } };
+  expect(Object.isFrozen(frozen) && Object.isFrozen(frozen.a) && Object.isFrozen(frozen.a.b)).toBe(true);
 });
