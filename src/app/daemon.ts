@@ -3118,7 +3118,8 @@ export async function startDaemon(deps: DaemonDeps) {
       const closed = control.stop();
       pets.stopWaiting();
       // A renewal under way saves the only live tokens: waited for (up to two minutes) before anything stops, any
-      // keeper's (each says when a renewal starts and ends) and any source's own jobs.
+      // keeper's (each says when a renewal starts and ends) and any source's own jobs. The two minutes count from here,
+      // not from the signal (what stops before takes a moment): deadlines from the signal are P6.3's (p6-design §4.7).
       await Promise.race([Promise.all([subscriptionKeys.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(STOP_RENEWAL_WAIT_MS)]);
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
