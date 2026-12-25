@@ -292,3 +292,46 @@ test("a plugin that fails is ended at once: nothing drains, and no continuation 
   await Bun.sleep(10);
   expect(outcome).toEqual(["plugin Cal is turned off", "stored"]);
 });
+
+test("M-1: the window is the id's, not its entry's: a remove and add again, or an --override over it, within the window still waits", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { loadLocalPlugin } = await import("../../src/app/plugin-loader");
+  const { digestPluginFolder } = await import("../../src/infra/plugin-sources");
+  const { pluginsDir } = await import("../../src/app/plugin-host");
+  const stateDir = tempDir();
+  const store = new SqliteStore(":memory:");
+  const manifest = (id: string) => ({ name: `household-plugin-${id}`, version: "1.0.0", type: "module", engines: { household: ">=0.21.0 <0.22.0" }, household: { id, label: "Cal", description: "A fixture.", entry: { daemon: "./daemon.ts" }, grants: ["storage"] } });
+  const local = (id: string, override = false) => {
+    const folder = join(pluginsDir(stateDir), id);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "package.json"), JSON.stringify(manifest(id)));
+    writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined;\n");
+    const record = { id, version: "1.0.0", digest: digestPluginFolder(folder), grants: ["storage"], override, addedAt: 1 };
+    store.plugins.put(record);
+    return store.plugins.get(id)!;
+  };
+  const bundled: BundledPlugin = { manifest: { ...manifest("cal"), engines: undefined }, load: async () => ({ activate: () => undefined }) };
+  const plugins = new PluginHost({
+    stateDir, version: "0.21.3", bundled: [bundled], records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (text) => text,
+    reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }), houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
+    kv: store, timeouts: { describe: 2_000, activate: 2_000, deactivate: 500, inFlight: 500, refreshWindow: 60_000 },
+  });
+  const view = (id: string) => plugins.list().find((each) => each.id === id)!;
+  local("notes");
+  plugins.discover();
+  await plugins.prepare({ notes: { enabled: true }, cal: { enabled: true } });
+  await plugins.activateAll();
+  expect([view("notes").state, view("cal").state]).toEqual(["active", "active"]);
+  await plugins.reconcile({ notes: { enabled: false }, cal: { enabled: false } });
+  // Removed and added again (its entry made anew): still inside its previous run's window.
+  store.plugins.markRemoved("notes", 2);
+  plugins.removedLocal("notes");
+  plugins.installedLocal(local("notes"));
+  // A local --override over the bundled one (its entry replaced): the bundled run's window holds for it too.
+  plugins.installedLocal(local("cal", true));
+  expect(view("cal").source).toBe("local");
+  expect(await plugins.reconcile({ notes: { enabled: true }, cal: { enabled: true } })).toEqual([]);
+  expect([view("notes"), view("cal")]).toMatchObject([{ state: "disabled", startsIn: 60 }, { state: "disabled", startsIn: 60 }]);
+  await plugins.stopAll();
+});

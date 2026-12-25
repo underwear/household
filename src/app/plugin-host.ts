@@ -282,10 +282,6 @@ interface Entry {
   drainFailing?: true;
   /** That failure: it gives no way to clear a bot's data (no `botData`). Finishing then forgets the rows, while it is off. */
   drainNoHook?: true;
-  /** Turned off with its token stores open to its continuations until then (§2.6 b): turned on again only after it. */
-  window?: number;
-  /** The wait for that window to close, when it was wanted on meanwhile. */
-  windowTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface Activation {
@@ -633,6 +629,14 @@ export class PluginHost {
   /** Refused ctx promises waiting to reject (`park`), and timers waiting for a window to close: cleared at the host's stop. */
   private readonly parked = new Set<ReturnType<typeof setTimeout>>();
   private readonly windowTimers = new Set<ReturnType<typeof setTimeout>>();
+  /**
+   * Until when each plugin's previous run may still write its own token stores (§2.6 b), by id: the host's, not its
+   * entry's, so a removal and a new add of the id (or an `--override` over it) never forgets it (the new code would
+   * write the same keys).
+   */
+  private readonly windows = new Map<string, number>();
+  /** The wait for a window to close, by id, when the plugin was wanted on meanwhile. */
+  private readonly windowWaits = new Map<string, ReturnType<typeof setTimeout>>();
   /** What each plugin marked for redaction, by id (`ctx.secrets.mark`). */
   private readonly slots = new Map<string, SecretSlots>();
   /** The redactor of what they marked, as of a version of it (`redact`). */
@@ -2135,7 +2139,7 @@ export class PluginHost {
       if (!running && wanted.on && (!was || entry.state !== "failed" || settingsFixed)) {
         if (entry.state === "failed" && entry.breaker) continue;
         // Its previous run's window is still open (§2.6 c): never two generations writing the same token stores.
-        if (this.waitsForWindow(entry)) continue;
+        if (this.waitsForWindow(entry.id)) continue;
         if (settingsFixed) this.deps.log.info(`plugin ${entry.label}: its settings in household.yaml changed: trying it again`);
         const ok = await this.enable(entry, wanted.settings);
         if (ok) done.push(`plugin ${entry.label} turned on`);
@@ -2197,17 +2201,17 @@ export class PluginHost {
    * Whether `entry` must wait before it is turned on again: its previous run's continuations may still write its own
    * token stores (§2.6 b) until its window closes. Then a reload is asked for (`windowClosed`), which turns it on.
    */
-  private waitsForWindow(entry: Entry): boolean {
-    const left = (entry.window ?? 0) - this.now();
-    if (left <= 0) { delete entry.window; return false; }
-    if (!entry.windowTimer) {
+  private waitsForWindow(id: string): boolean {
+    const left = (this.windows.get(id) ?? 0) - this.now();
+    if (left <= 0) { this.windows.delete(id); return false; }
+    if (!this.windowWaits.has(id)) {
       const timer = setTimeout(() => {
         this.windowTimers.delete(timer);
-        delete entry.windowTimer;
+        this.windowWaits.delete(id);
         try { this.deps.windowClosed?.(); } catch { /* the reload will come with the next change */ }
       }, left + 10);
       timer.unref?.();
-      entry.windowTimer = timer;
+      this.windowWaits.set(id, timer);
       this.windowTimers.add(timer);
     }
     return true;
@@ -2237,6 +2241,8 @@ export class PluginHost {
 
   /** Turns one plugin on while Household runs: its copy checked again, loaded, described, activated. */
   private async enable(entry: Entry, rawSettings: unknown): Promise<boolean> {
+    // Whatever turns it on, never inside its previous run's window (§2.6 c), whichever code of its id ran then.
+    if (this.waitsForWindow(entry.id)) return false;
     if (entry.source === "local") {
       try { entry.record = this.deps.records.get(entry.id) ?? entry.record; } catch { /* the records cannot be read: the one discovered */ }
       const tried = this.attempted.get(entry.id);
@@ -2286,7 +2292,7 @@ export class PluginHost {
     own.describeGen?.finish();
     activation?.gen.finish();
     // Its own token stores take a continuation's write for a while yet (§2.6 b): turned on again only once that is over.
-    if (hadActivation && own.manifest?.grants.includes("storage") && this.deps.kv) own.window = endedAt + this.timeout("refreshWindow");
+    if (hadActivation && own.manifest?.grants.includes("storage") && this.deps.kv) this.windows.set(own.id, endedAt + this.timeout("refreshWindow"));
     if (hadActivation) {
       const deactivate = own.module?.deactivate;
       if (deactivate) {
@@ -2344,6 +2350,7 @@ export class PluginHost {
     for (const timer of [...this.parked, ...this.windowTimers]) clearTimeout(timer);
     this.parked.clear();
     this.windowTimers.clear();
+    this.windowWaits.clear();
   }
 
   // ---- what is shown -------------------------------------------------------------------------------------------------
@@ -2363,7 +2370,7 @@ export class PluginHost {
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(manifest?.grants.includes("outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),
-        ...(entry.wanted && !entry.describeGen?.alive && (entry.window ?? 0) > this.now() ? { startsIn: Math.ceil(((entry.window ?? 0) - this.now()) / 1000) } : {}),
+        ...(entry.wanted && !entry.describeGen?.alive && (this.windows.get(entry.id) ?? 0) > this.now() ? { startsIn: Math.ceil(((this.windows.get(entry.id) ?? 0) - this.now()) / 1000) } : {}),
         ...(entry.drainFailed || entry.drainFailing ? { pendingFailing: true as const } : {}),
         ...(((entry.drainFailed || entry.drainFailing) && entry.drainNoHook) || (!entry.activation?.gen.alive && this.unclearableRows(entry.id)) ? { pendingUnclearable: true as const } : {}),
       };
