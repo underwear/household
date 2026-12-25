@@ -81,15 +81,19 @@ export function pluginDoctorFindings(read: readonly BundledRead[], houses: reado
         const name = channelName(kinds, channel);
         const where = `channel ${name} of workspace ${house.name}`;
         const fields = Object.fromEntries(Object.entries(channel.fields ?? {}).filter(([key]) => !secret.has(key)));
-        const secrets = channelSecrets(kinds, channel).map(([, value]) => value).filter((value) => value.length >= 4);
+        // A chat its kind marks secret (an endpoint's path, say) is told as nothing, and redacted like the rest.
+        const secretChat = kind.spec.chat.secret === true;
+        const secrets = [...channelSecrets(kinds, channel).map(([, value]) => value), ...(secretChat ? [channel.chat] : [])].filter((value) => value.length >= 4);
         let said: unknown;
         try {
-          said = doctor.call(kind, { name, chat: channel.chat, workspace: house.name, fields: structuredClone(fields), owners: house.people.owners.filter((owner) => plugin.platforms.includes(owner.platform)).map(({ platform, id }) => ({ platform, id })) });
+          said = doctor.call(kind, { name, chat: secretChat ? "" : channel.chat, workspace: house.name, fields: structuredClone(fields), owners: house.people.owners.filter((owner) => plugin.platforms.includes(owner.platform)).map(({ platform, id }) => ({ platform, id })) });
         } catch {
           out.push(`${where}: plugin ${plugin.label} could not check it (its doctor check failed)`);
           continue;
         }
         if (said === undefined) continue;
+        // An answer that is a promise is no answer: one that rejects later is caught here, never left unhandled.
+        try { if (typeof (said as { then?: unknown }).then === "function") (said as Promise<unknown>).then(undefined, () => {}); } catch { /* a getter that throws: no answer either */ }
         if (typeof said !== "string") { out.push(`${where}: plugin ${plugin.label} could not check it (its doctor check must answer at once, with a line or nothing)`); continue; }
         const line = sanitizeDescription(redactValues(said, secrets), DOCTOR_FINDING_MAX);
         if (line) out.push(`${where}: ${line}`);
