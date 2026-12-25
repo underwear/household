@@ -164,7 +164,7 @@ describe("its endpoints in the host", () => {
     let houses: House[] = [];
     const env = hostOf({ houses: () => houses });
     await start(env.host, sections);
-    const config = new ConfigStore(path, env.registry.kinds);
+    const config = new ConfigStore(path, env.registry.kinds, []);
     houses = (await config.load()).houses;
     const events = new EventLog(join(dir, "events.jsonl"), () => {});
     const store = new SqliteStore(":memory:");
@@ -286,7 +286,7 @@ async function endpointDaemon() {
   const yaml = `daemon:\n  agentPort: 0 # any free port\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n${endpointYaml(port).replace("sibling: {title: Sibling, agent: claude-code-tmux}", `sibling: {title: Sibling, agent: ${FAKE_HARNESS}, key: fake}`).replace("waitSeconds: 10", "waitSeconds: 2")}`;
   writeFileSync(paths.configFile, yaml);
   const registry = new ChannelRegistry();
-  const config = new ConfigStore(paths.configFile, registry.kinds);
+  const config = new ConfigStore(paths.configFile, registry.kinds, []);
   const store = new SqliteStore(":memory:");
   stops.push(() => store.close());
   const lines: string[] = [];

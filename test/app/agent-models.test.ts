@@ -12,7 +12,7 @@ import { tempDir } from "../helpers";
 
 async function setup() {
   const dir = tempDir(), file = join(dir, "model-catalog.json");
-  const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds);
+  const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
   await config.addKey("one", { provider: "openai", value: "codex-chatgpt:account-one" });
   await config.addKey("two", { provider: "openai", value: "codex-chatgpt:account-two" });
   await config.createHouse("work");
@@ -122,7 +122,7 @@ test("a key of a provider the harness doesn't take: its models aren't listed, sa
   const dir = tempDir();
   const path = join(dir, "household.yaml");
   await Bun.write(path, "keys:\n  gem:\n    provider: \"gemini\\nx\"\n    value: g-not-a-real-key\n");
-  const config = new ConfigStore(path, knownChannelKinds);
+  const config = new ConfigStore(path, knownChannelKinds, []);
   const service = new AgentModels({ agents: knownAgents(), configured: () => config.load(), applied: () => ({ keys: [], pets: [] }), exec: () => async () => ({ ok: true, output: "" }), cacheFile: join(dir, "catalog.json") });
   await expect(service.list("claude-code-tmux", "gem")).rejects.toThrow("key 'gem' is not of a provider harness claude-code-tmux takes");
   await expect(service.list("claude-code-tmux", "gem").catch((error: Error) => error.message)).resolves.not.toContain("gemini");

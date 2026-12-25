@@ -147,10 +147,11 @@ export class ConfigStore {
   /**
    * `kinds`: the channel kinds whose adapters read their channels' own fields (the registry's, `knownChannelKinds`), asked
    * each time a config is read or written; a channel of any other kind is kept as written, unavailable. `check`: what the schema cannot tell (the app's).
+   * `reservedEnv`: the environment variable name prefixes the harnesses keep for themselves (`envProblem`), which no
+   * secret or capability key may take: required, so no store forgets them (the app's `householdConfig` gives the
+   * harnesses'; a test that needs none passes `[]`).
    * `allocations`: what runs in a workspace besides its configured bots (the daemon's sideworkers and scout runs, with
    * their names: core/agent-records.ts `workspaceAllocations`), for an edit's checks; none: nothing does.
-   * `reservedEnv`: the environment variable name prefixes the harnesses keep for themselves (`envProblem`), which no
-   * secret or capability key may take: the app's `householdConfig` gives the harnesses'.
    */
   /** Its channels' ids, under a key of its own (`channelIds`). */
   private readonly ids = channelIds(randomBytes(32));
@@ -162,9 +163,9 @@ export class ConfigStore {
   constructor(
     private readonly path: string,
     private readonly kinds: () => ChannelKinds,
+    readonly reservedEnv: readonly string[],
     private readonly check: (household: Household) => string[] = () => [],
     private readonly allocations?: (house: string) => ResourceAllocation[],
-    readonly reservedEnv: readonly string[] = [],
   ) { this.schemas = configSchemas(reservedEnv); }
 
   /** The schemas it checks a config and a capability with, for its `reservedEnv`. */

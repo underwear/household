@@ -39,7 +39,7 @@ const manifest = (id: string, household: Record<string, unknown> = {}) => ({
 function setup(yaml = "# my household\nplugins:\n  tuned:\n    enabled: true # on for now\n    settings:\n      level: 2 # two is enough\n      tone: calm\n") {
   const configFile = join(tempDir(), "household.yaml");
   writeFileSync(configFile, yaml);
-  const config = new ConfigStore(configFile, knownChannelKinds);
+  const config = new ConfigStore(configFile, knownChannelKinds, []);
   const heard: Record<string, unknown>[] = [];
   const store = new SqliteStore(":memory:");
   const lines: string[] = [];

@@ -18,6 +18,7 @@ function setup() {
   let changeCard: OwnerCard<SecretDecision> | undefined;
   let changeDecision!: (value: SecretDecision | undefined) => void;
   const requests = new SecretRequests({
+    reservedEnv: [],
     clock, waitMs: 1000,
     update: async (...args) => { changed.push(["update", ...args]); },
     remove: async (...args) => { changed.push(["delete", ...args]); },

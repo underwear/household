@@ -15,7 +15,7 @@ test("a budget its bots go past (typed in by hand) still loads: the daemon pause
   expect(parseHousehold(over, "test", knownChannelKinds(), configSchemas([])).houses[0]!.resources).toEqual({ cpus: 1, memoryMiB: 8192 });
   const path = join(tempDir(), "household.yaml");
   await Bun.write(path, "# Keep this comment\n" + stringify(config));
-  const store = new ConfigStore(path, knownChannelKinds);
+  const store = new ConfigStore(path, knownChannelKinds, []);
   // A disabled bot takes nothing: a budget below its size is written; turning it on then is refused.
   await store.setWorkspaceResources("work", { cpus: 1, memoryMiB: 8192 });
   await expect(store.updatePet("work", "sibling", { enabled: true })).rejects.toThrow("Workspace 'work': its enabled bots take 2 vCPU, more than its budget of 1 vCPU");
@@ -29,7 +29,7 @@ test("a budget its bots go past (typed in by hand) still loads: the daemon pause
 test("migration drops counts, preserves zero-count off switches, persists a budget; sideworkers' default size goes too", async () => {
   const path = join(tempDir(), "household.yaml");
   await Bun.write(path, stringify({ version: 3, houses: { work: { network: { allow: [] }, pets: { sibling: { cpus: 12, memoryMiB: 16384 } }, scoutLimits: { maxScouts: 0, cpus: 1 }, sideworkerLimits: { maxWorkers: 0, cpus: 2, memoryMiB: 1024 } } } }));
-  const store = new ConfigStore(path, knownChannelKinds); await store.migrate();
+  const store = new ConfigStore(path, knownChannelKinds, []); await store.migrate();
   const raw = parse(await Bun.file(path).text()).houses.work;
   expect(raw.resources).toEqual({ cpus: 12, memoryMiB: 16384 });
   expect(raw.features).toEqual({ scouts: false, sideworkers: false });
@@ -41,7 +41,7 @@ test("migration drops counts, preserves zero-count off switches, persists a budg
 test("an unmigrated config with sideworkers' old default size still loads, without it", async () => {
   const path = join(tempDir(), "household.yaml");
   await Bun.write(path, stringify({ version: 5, houses: { work: { network: { allow: [] }, pets: {}, sideworkerLimits: { cpus: 2, memoryMiB: 1024 } } } }));
-  const house = (await new ConfigStore(path, knownChannelKinds).load()).houses[0]!;
+  const house = (await new ConfigStore(path, knownChannelKinds, []).load()).houses[0]!;
   expect(house).not.toHaveProperty("sideworkerLimits");
 });
 
@@ -49,7 +49,7 @@ test("migration leaves room for one helper beside pets that fill the default bud
   const path = join(tempDir(), "household.yaml");
   const pets = Object.fromEntries(["a", "b", "c", "d"].map(name => [name, { cpus: 2, memoryMiB: 2048 }]));
   await Bun.write(path, stringify({ version: 3, houses: { work: { network: { allow: [] }, pets, scoutLimits: { maxScouts: 2 } }, small: { network: { allow: [] }, pets: { one: { cpus: 2, memoryMiB: 1024 } } } } }));
-  const store = new ConfigStore(path, knownChannelKinds); await store.migrate();
+  const store = new ConfigStore(path, knownChannelKinds, []); await store.migrate();
   const raw = parse(await Bun.file(path).text()).houses;
   expect(raw.work.resources).toEqual({ cpus: 10, memoryMiB: 9216 }); // 8 vCPU / 8 GiB of pets + a default 2 vCPU / 1 GiB helper
   expect(raw.small.resources).toEqual({ cpus: 8, memoryMiB: 8192 }); // the default already leaves room
@@ -67,7 +67,7 @@ test("saving and the reload weigh a budget by one rule: an edit is refused exact
   for (const each of cases) {
     const path = join(tempDir(), "household.yaml");
     await Bun.write(path, stringify({ houses: { work: { network: { allow: [] }, pets: {} } } }));
-    const store = new ConfigStore(path, knownChannelKinds);
+    const store = new ConfigStore(path, knownChannelKinds, []);
     const wanted = parseHousehold({ houses: { work: { network: { allow: [] }, ...(each.resources ? { resources: each.resources } : {}), pets: each.pets } } }, "test", knownChannelKinds(), configSchemas([])).houses[0]!;
     const paused = budgetProblems(wanted).length > 0;
     // The same config reached by saving: its budget, then its bots one by one (any order would do: only the end counts).
@@ -83,7 +83,7 @@ test("saving and the reload weigh a budget by one rule: an edit is refused exact
 test("saving also counts the sideworkers and scouts running now: growing a bot, or turning one on, into what a sideworker holds is refused", async () => {
   const path = join(tempDir(), "household.yaml");
   await Bun.write(path, stringify({ houses: { work: { resources: { cpus: 8, memoryMiB: 8192 }, network: { allow: [] }, pets: { a: { cpus: 4, memoryMiB: 1024 } } } } }));
-  const store = new ConfigStore(path, knownChannelKinds, undefined, () => [
+  const store = new ConfigStore(path, knownChannelKinds, [], undefined, () => [
     { name: "sw-one", kind: "sideworker", cpus: 4, memoryMiB: 1024, state: "allocated" },
     { name: "sw-one", kind: "pet", cpus: 4, memoryMiB: 1024, state: "resident" }, // its VM, as the runtime lists it: counted once
     { name: "sw-gone", kind: "sideworker", cpus: 4, memoryMiB: 1024, state: "closing" }, // being closed: counts no more

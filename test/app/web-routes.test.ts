@@ -110,7 +110,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   let applyHold: Promise<void> | undefined;
   let statesError: Error | undefined;
   // The HTTP channel plugin on, as a daemon has it by default: its kind, platform, token check and kept switch.
-  const store = new ConfigStore(configFile, withHttpKinds, configCheck(knownAgents(), HOST, withHttpPlatforms), undefined, reservedEnvOf());
+  const store = new ConfigStore(configFile, withHttpKinds, reservedEnvOf(), configCheck(knownAgents(), HOST, withHttpPlatforms));
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
   const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });

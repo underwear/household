@@ -86,7 +86,7 @@ function setup() {
   // The kinds the daemon knows (core's, and the plugins' on, as it attaches its plugin host): what the config is read with.
   // Before it starts, the bundled messengers' as they describe themselves (Telegram's kinds: a config written first).
   const registry = bundledRegistry();
-  const config = new ConfigStore(paths.configFile, registry.kinds);
+  const config = new ConfigStore(paths.configFile, registry.kinds, []);
   const runtime = new FakeRuntime();
   const agents = knownAgents();
   const store = new SqliteStore(":memory:");

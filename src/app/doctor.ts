@@ -171,7 +171,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     registry.attach({ described: () => describedHere, messengers: () => new Map(), needs: (kind) => offBundled(installed, "kind", kind) });
     const kinds = registry.kinds(), platforms = registry.platforms();
     // Read again with them, as the daemon reads it: an HTTP endpoint's fields are checked too, not kept unread.
-    if (describedHere.length) household = await new ConfigStore(paths.configFile, () => kinds, undefined, undefined, reservedEnvOf()).load().catch(() => household!);
+    if (describedHere.length) household = await new ConfigStore(paths.configFile, () => kinds, reservedEnvOf()).load().catch(() => household!);
     const { placed: pets, unavailable } = placePets(agents, household, kinds);
     const houses = household.houses.map((house) => house.name).join(", ") || "none";
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });

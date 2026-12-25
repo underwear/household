@@ -24,7 +24,7 @@ const CONFIG = `version: 4\nkeys:\n  claude: {provider: anthropic, value: ${KEY}
 function store(config = CONFIG) {
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, config);
-  return { config: new ConfigStore(path, withHttpKinds, configCheck(knownAgents(), undefined, withHttpPlatforms)), text: () => readFileSync(path, "utf8") };
+  return { config: new ConfigStore(path, withHttpKinds, [], configCheck(knownAgents(), undefined, withHttpPlatforms)), text: () => readFileSync(path, "utf8") };
 }
 
 test("the placeholder is swapped where it stands, or inside Basic credentials; nowhere else", () => {

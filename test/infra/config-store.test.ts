@@ -23,7 +23,7 @@ import { tempDir } from "../helpers";
 function store(initial?: string) {
   const path = join(tempDir(), "household.yaml");
   if (initial !== undefined) writeFileSync(path, initial);
-  return { path, config: new ConfigStore(path, withHttpKinds), text: () => Bun.file(path).text() };
+  return { path, config: new ConfigStore(path, withHttpKinds, []), text: () => Bun.file(path).text() };
 }
 
 test("pet setup round-trips literal shell source in YAML, keeps comments, and clears independently", async () => {
@@ -424,7 +424,7 @@ test("the web UI's edits are checked before anything is written", async () => {
 
 test("concurrent edits by two editors (each its own store, as the CLI and the daemon) lose nothing", async () => {
   const { path, config } = store("# shared\n");
-  const other = new ConfigStore(path, withHttpKinds);
+  const other = new ConfigStore(path, withHttpKinds, []);
   const names = Array.from({ length: 12 }, (_, i) => `house-${i}`);
   await Promise.all(names.map((name, i) => (i % 2 ? config : other).createHouse(name)));
   expect((await config.load()).houses.map((house) => house.name).sort()).toEqual([...names].sort());
@@ -467,7 +467,7 @@ test("pets and channels are changed and removed in place: comments kept; a remov
 test("a check beyond the schema (the app's agents) refuses an edit that adds a problem; one typed in by hand still loads and can be fixed", async () => {
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, "houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {model: big}\n");
-  const config = new ConfigStore(path, withHttpKinds, (household) =>
+  const config = new ConfigStore(path, withHttpKinds, [], (household) =>
     household.houses.flatMap((house) => house.pets.filter((pet) => pet.model === "big").map((pet) => `bot ${pet.name}: no model 'big'`)),
   );
   expect((await config.load()).houses[0]!.pets[0]!.model).toBe("big"); // loads: the web UI shows it, marked
@@ -485,7 +485,7 @@ test("the config is written whole, through a symlink, always mode 600 (it holds 
   chmodSync(real, 0o640);
   const link = join(dir, "household.yaml");
   symlinkSync(real, link);
-  const config = new ConfigStore(link, withHttpKinds);
+  const config = new ConfigStore(link, withHttpKinds, []);
   await config.createHouse("work");
   expect(lstatSync(link).isSymbolicLink()).toBe(true);
   expect(readFileSync(real, "utf8")).toContain("work:");
@@ -493,7 +493,7 @@ test("the config is written whole, through a symlink, always mode 600 (it holds 
   // No temp file left; beside the file itself, as its lock, the count of its writes every store shares (`revisionOf`).
   expect(readdirSync(dir).sort()).toEqual(["household.yaml", "real.yaml", "real.yaml.writes"]);
   const fresh = join(tempDir(), "household.yaml");
-  await new ConfigStore(fresh, withHttpKinds).createHouse("work");
+  await new ConfigStore(fresh, withHttpKinds, []).createHouse("work");
   expect(statSync(fresh).mode & 0o777).toBe(0o600);
   // Loads while edits run: each sees a whole config, before or after an edit.
   const names = Array.from({ length: 8 }, (_, i) => `house-${i}`);
@@ -635,7 +635,7 @@ test("bulk allowlist additions validate atomically, deduplicate normalized endpo
   expect(result.added).toEqual(["pypi.org", "files.pythonhosted.org"]);
   expect(await text()).toContain("github.com # keep this");
   expect((await config.allowHosts("work", ["pypi.org"])).added).toEqual([]);
-  const other = new ConfigStore(path, withHttpKinds);
+  const other = new ConfigStore(path, withHttpKinds, []);
   await Promise.all([config.allowHosts("work", ["index.crates.io", "static.crates.io"]), other.allowHost("work", "example.org")]);
   expect((await config.load()).houses[0]!.network.allow.map((entry) => entry.host).sort()).toEqual(["github.com", "pypi.org", "files.pythonhosted.org", "index.crates.io", "static.crates.io", "example.org"].sort());
   await config.disallowHost("work", "index.crates.io");
@@ -835,7 +835,7 @@ test("a volume naming a bot the workspace has not is its workspace's problem: th
 
 test("an edit's evidence: the digests of the text it replaces and of the text it writes, said before the write; a hook that throws stops it", async () => {
   const file = join(tempDir(), "household.yaml");
-  const store = new ConfigStore(file, withHttpKinds);
+  const store = new ConfigStore(file, withHttpKinds, []);
   await store.createHouse("work");
   await store.addPet("work", "sibling", {});
   const before = readFileSync(file, "utf8");
@@ -1075,7 +1075,7 @@ test("a channel's id is of its store and of the config's revision: after any wri
   await config.allowHost("work", "example.com");
   await expect(config.removeChannel("work", now)).rejects.toThrow("the page is out of date");
   // Another store (another daemon) has another key: no id of this one is good there.
-  const other = new ConfigStore(path, withHttpKinds);
+  const other = new ConfigStore(path, withHttpKinds, []);
   const read = await config.load();
   expect(other.channelRef(await other.load(), "work", 0)).not.toBe(config.channelRef(read, "work", 0));
   await expect(other.removeChannel("work", config.channelRef(read, "work", 0))).rejects.toThrow("the page is out of date");
@@ -1172,7 +1172,7 @@ test("another store's remove and add again of the same bytes leaves no id of thi
   await daemon.addChannel("work", { kind: "telegram-dm", token: "2:b", chat: "2" });
   const web = daemon.channelRef(await daemon.load(), "work", 1);
   // The CLI's own store, offline: removes it, then adds it back, byte for byte.
-  const cli = new ConfigStore(path, withHttpKinds);
+  const cli = new ConfigStore(path, withHttpKinds, []);
   const before = await text();
   await cli.removeChannel("work", "2");
   await cli.addChannel("work", { kind: "telegram-dm", token: "2:b", chat: "2" });
@@ -1194,12 +1194,12 @@ test("a store given a link to the config and one given the file itself share its
   const link = join(dir, "household.yaml");
   writeFileSync(real, "");
   symlinkSync(real, link);
-  const daemon = new ConfigStore(link, withHttpKinds);
+  const daemon = new ConfigStore(link, withHttpKinds, []);
   await daemon.createHouse("work");
   await daemon.addChannel("work", { kind: "telegram-private", token: "1:a", chat: "1" });
   await daemon.addChannel("work", { kind: "telegram-dm", token: "2:b", chat: "2" });
   const web = daemon.channelRef(await daemon.load(), "work", 1);
-  const cli = new ConfigStore(real, withHttpKinds);
+  const cli = new ConfigStore(real, withHttpKinds, []);
   const before = readFileSync(real, "utf8");
   await cli.removeChannel("work", "2");
   await cli.addChannel("work", { kind: "telegram-dm", token: "2:b", chat: "2" });
@@ -1300,7 +1300,7 @@ test("plugins' sections: maps core reads nothing in; a number YAML has rounded i
 test("a bot on a key of a provider no harness takes holds up no other key's save; that key goes once no bot names it", async () => {
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, "keys:\n  gem:\n    provider: gemini\n    value: g-not-a-real-key\n  claude:\n    provider: anthropic\n    value: sk-ant-api03-not-a-real-key\nhouses:\n  work:\n    network: { allow: [] }\n    pets:\n      chair:\n        key: gem\n");
-  const config = new ConfigStore(path, withHttpKinds, configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }, withHttpPlatforms));
+  const config = new ConfigStore(path, withHttpKinds, [], configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }, withHttpPlatforms));
   // Its problem says the same whatever other keys there are: adding, changing and removing them goes through.
   await config.addKey("api", { provider: "anthropic", value: "sk-ant-api03-another" });
   await config.updateKey("api", { note: "spare" });
@@ -1395,7 +1395,7 @@ test("a channel whose kind's plugin fails while reading it (its schema threw: th
   const kinds = () => new Map([...withHttpKinds(), ["chat-room", spec]]);
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, "houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {}\n    channels:\n      - {kind: chat-room, chat: lobby, token: t, pets: [sibling]}\n      - {kind: telegram-private, token: b, chat: 1, pets: [sibling]}\n");
-  const household = await new ConfigStore(path, kinds).load();
+  const household = await new ConfigStore(path, kinds, []).load();
   const [room, dm] = household.houses[0]!.channels;
   expect(room).toEqual({ kind: "chat-room", token: "t", chat: "lobby", pets: ["sibling"], unavailable: { cause: "plugin", plugin: "Rooms", ref: "0a1b2c3d" } });
   expect(dm!.unavailable).toBeUndefined();
@@ -1403,6 +1403,6 @@ test("a channel whose kind's plugin fails while reading it (its schema threw: th
   expect(unavailableWords(room!)).toBe("unavailable: plugin Rooms couldn't read its settings (ref 0a1b2c3d); it stays in the config as it is, its history kept, and opens once the plugin reads them again (`house plugin ls` says why)");
   // Its own refusals stay what they always were: the owner's settings, its workspace paused until they are fixed.
   const refusing = { ...spec, schema: z.strictObject({ chat: z.string().regex(/^room-/, "a room is room-<n>"), token: z.string() }) } as unknown as ChannelKindSpec;
-  const refused = await new ConfigStore(path, () => new Map([...withHttpKinds(), ["chat-room", refusing]])).load();
+  const refused = await new ConfigStore(path, () => new Map([...withHttpKinds(), ["chat-room", refusing]]), []).load();
   expect(refused.houses[0]!.channels[0]!.unavailable).toMatchObject({ cause: "fields" });
 });

@@ -138,7 +138,7 @@ export class ChannelRegistry {
  * `allocations`: what runs besides the configured bots (`agentAllocations`), for an edit's budget and name checks.
  * No secret or capability key may take a variable name the harnesses of this build keep (`reservedEnvOf`).
  */
-export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[], kinds: () => ChannelKinds = knownChannelKinds) => new ConfigStore(path, kinds, check, allocations, reservedEnvOf());
+export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[], kinds: () => ChannelKinds = knownChannelKinds) => new ConfigStore(path, kinds, reservedEnvOf(), check, allocations);
 
 /**
  * What tells bots apart now: the kinds and platforms known (a running Household's registry, with the plugins' on, whose

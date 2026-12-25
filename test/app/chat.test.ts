@@ -2306,6 +2306,7 @@ test("secret entry is deleted before history, rejection records and agent delive
   const saved: unknown[][] = [];
   const notifications: string[] = [];
   const service = new SecretRequests({
+    reservedEnv: [],
     house: () => work(), secrets: () => [],
     save: async (...args) => { saved.push(args); },
     notice: (house, pet, text) => chat.secretNotice(house, pet, text),
@@ -2340,7 +2341,7 @@ test("secret entry is deleted before history, rejection records and agent delive
 test("failed secret deletion never falls through to agent delivery or journaling", async () => {
   const { chat, calls, opened, records } = setup();
   await chat.setHouses([work()]);
-  const service = new SecretRequests({ house: () => work(), secrets: () => [], save: async () => { throw new Error("must not save"); }, notice: async () => {}, notify: () => {}, log: () => {} });
+  const service = new SecretRequests({ reservedEnv: [], house: () => work(), secrets: () => [], save: async () => { throw new Error("must not save"); }, notice: async () => {}, notify: () => {}, log: () => {} });
   chat.setSecretRequests(service);
   const incoming = text("/secret qa sk-SYNTHETIC_DELETE_FAILURE example.com", { ref: ref("cannot-delete") });
   await opened[0]!.say(incoming);
@@ -2357,7 +2358,7 @@ test("raw secrets require two owner clicks before normal delivery and history; s
   const channel = opened[0]!;
   const removed: string[] = [];
   Object.assign(channel, { removeMessage: async (ref: string) => { removed.push(ref); } });
-  const service = new SecretRequests({ house: () => work(), secrets: () => [], save: async () => { throw new Error("must not save"); }, notice: async () => {}, notify: () => {}, log: () => {} });
+  const service = new SecretRequests({ reservedEnv: [], house: () => work(), secrets: () => [], save: async () => { throw new Error("must not save"); }, notice: async () => {}, notify: () => {}, log: () => {} });
   chat.setSecretRequests(service);
   const marker = "ghp_SYNTHETIC_RAW_OPT_IN";
   await channel.say(text(marker, { place: SIBLING, ref: ref("raw-input") }));
@@ -2386,6 +2387,7 @@ test("owner can cancel a secret request card and short entry is refused afterwar
   const channel = opened[0]!;
   Object.assign(channel, { removeMessage: async () => {} });
   const service = new SecretRequests({
+    reservedEnv: [],
     house: () => work(), secrets: () => [], save: async () => { throw new Error("must not save"); },
     notice: (house, pet, text) => chat.secretNotice(house, pet, text),
     choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal), notify: () => {}, log: () => {},
@@ -2680,6 +2682,7 @@ test("secret update and deletion cards accept only the owner and apply once", as
     const channel = opened[0]!;
     const changed: string[] = [];
     const service = new SecretRequests({
+      reservedEnv: [],
       house: () => house, secrets: () => house.secrets!, save: async () => {},
       update: async () => { changed.push("update"); }, remove: async () => { changed.push("delete"); },
       choose: (h, p, card, signal) => chat.ownerCard(h, p, card, signal),
@@ -3126,7 +3129,7 @@ test("each record of Household's says what kind it is, set by what posted it: no
   void chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
   await waitFor(() => channel.calls.some((call) => call.includes("{Send}")));
   // Receive's own notice (a secret that could not be deleted); a copy of General's message that failed, said instead.
-  chat.setSecretRequests(new SecretRequests({ house: () => work(), secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} }));
+  chat.setSecretRequests(new SecretRequests({ reservedEnv: [], house: () => work(), secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} }));
   await channel.say(text("/secret QA ghp_SYNTHETIC_ONLY", { ref: ref("secret"), place: SIBLING }));
   await waitFor(() => channel.calls.some((call) => call.includes("Could not delete")));
   Object.assign(channel, { forwardsInbox: true, forward: async () => { throw new Error("not enough rights"); }, answer: async () => [] });
@@ -3300,7 +3303,7 @@ test("a bot's tool call is its incarnation's as the call came in: refused once a
 
   // A raw secret: its card is for the bot the owner wrote to, replaced while the message was removed; sending it anyway reaches nobody.
   Object.assign(channel, { removeMessage: async () => { replace(); } });
-  chat.setSecretRequests(new SecretRequests({ house: () => work(), secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} }));
+  chat.setSecretRequests(new SecretRequests({ reservedEnv: [], house: () => work(), secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} }));
   await channel.say(text("ghp_SYNTHETIC_RAW_REPLACED", { place: SIBLING, ref: ref("raw-replaced") }));
   await waitFor(() => channel.calls.some((call) => call.includes("Send anyway")));
   const at = channel.calls.findIndex((call) => call.includes("Send anyway"));
@@ -3332,7 +3335,7 @@ test("guests' presses never act: on every Household card in a group, with topics
     },
     "secret Cancel": (chat) => {
       let acted = false;
-      const service = new SecretRequests({ house: () => work(), secrets: () => [], save: async () => { acted = true; }, notice: (house, pet, text) => chat.secretNotice(house, pet, text), choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal).then((answer) => { acted = answer !== undefined; return answer; }), notify: () => {}, log: () => {} });
+      const service = new SecretRequests({ reservedEnv: [], house: () => work(), secrets: () => [], save: async () => { acted = true; }, notice: (house, pet, text) => chat.secretNotice(house, pet, text), choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal).then((answer) => { acted = answer !== undefined; return answer; }), notify: () => {}, log: () => {} });
       void service.request("work", "sibling", { name: "qa", env: "QA_TOKEN", domains: ["example.com"], reason: "QA" });
       return { acted: () => acted, label: "Cancel request" };
     },
@@ -3471,7 +3474,7 @@ test("a /secret in the web chat is withheld: no record, no delete notice, never 
   const { chat, calls, records, lines } = setup();
   await chat.setHouses([work()]);
   const saved: unknown[][] = [];
-  const service = new SecretRequests({ house: () => work(), secrets: () => [], save: async (...args) => { saved.push(args); }, notice: async () => {}, choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal), notify: () => {}, log: (line) => lines.push(line) });
+  const service = new SecretRequests({ reservedEnv: [], house: () => work(), secrets: () => [], save: async (...args) => { saved.push(args); }, notice: async () => {}, choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal), notify: () => {}, log: (line) => lines.push(line) });
   chat.setSecretRequests(service);
   const marker = "sk-SYNTHETIC_WEB_SECRET_0123456789";
   expect(await chat.hostWrite("work", "sibling", `/secret qa ${marker} example.com`)).toEqual({ outcome: "withheld" });
@@ -4010,7 +4013,7 @@ test("a secret's request and prompts always go to the bot's private home, never 
     const group = opened.at(-1)!;
     Object.assign(group, { inInbox: () => true });
     chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "g", messages: [groupLine("Sibling, log in for me", true)] });
-    const service = new SecretRequests({ house: () => work([...channels]), secrets: () => [], save: async () => {}, notice: (house, pet, text) => chat.secretNotice(house, pet, text), choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal, undefined, undefined, chat.privateAdmission(house, pet)), notify: () => {}, log: () => {} });
+    const service = new SecretRequests({ reservedEnv: [], house: () => work([...channels]), secrets: () => [], save: async () => {}, notice: (house, pet, text) => chat.secretNotice(house, pet, text), choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal, undefined, undefined, chat.privateAdmission(house, pet)), notify: () => {}, log: () => {} });
     await service.request("work", "sibling", { name: "qa", env: "QA_TOKEN", domains: ["example.com"], reason: "QA" });
     if (where === "dm") await waitFor(() => opened[0]!.calls.some((call) => call.includes("Cancel request")));
     else await waitFor(() => [1, 2].some((n) => records.recordById("work", "c2", `m${n}`)?.place === webPlace("sibling")));
@@ -4253,7 +4256,7 @@ test("something that looks like /secret but is not the command is held back in e
   const dm = opened[0]!;
   const removed: string[] = [];
   Object.assign(dm, { removeMessage: async (ref: string) => { removed.push(ref); } });
-  chat.setSecretRequests(new SecretRequests({ house: () => work(), secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} }));
+  chat.setSecretRequests(new SecretRequests({ reservedEnv: [], house: () => work(), secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} }));
   // The web chat: withheld, its owner told why.
   for (const text of ["/secretqa sk-SYNTHETIC-0123456789 example.com", "  /Secret:qa value example.com", "/SECRET"]) {
     expect([text, await chat.hostWrite("work", "sibling", text)]).toEqual([text, { outcome: "withheld" }]);
@@ -4278,7 +4281,7 @@ test("a path is not /secret, and a guest's text is no owner's command: both are 
   const dm = opened[0]!;
   const removed: string[] = [];
   Object.assign(dm, { removeMessage: async (ref: string) => { removed.push(ref); } });
-  chat.setSecretRequests(new SecretRequests({ house: () => work(), secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} }));
+  chat.setSecretRequests(new SecretRequests({ reservedEnv: [], house: () => work(), secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} }));
   for (const path of ["/secrets/config.ts is wrong", "/secret/key.pem", "/Secrets/a/b"]) expect(await chat.hostWrite("work", "sibling", path)).toMatchObject({ outcome: "delivered" });
   await dm.say(text("/secretqa looks like the command", { place: SIBLING, ref: ref("g1"), from: GUEST }));
   await waitFor(() => calls.filter((call) => call.startsWith("send ")).length === 4);
