@@ -347,7 +347,7 @@ interface Pausing {
  * paused, its agents unavailable (`needs: "workspace"`) and nothing of it opened, until its config is fixed.
  */
 /** A plugin as status and doctor name it: not working, with why; or one holding ports. */
-export interface PluginStatus { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true }
+export interface PluginStatus { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; /** Words its section holds that Household does not read: it works on. */ warning?: string }
 
 export interface HeldWorkspace {
   house: string;
@@ -426,7 +426,7 @@ export interface StatusReport {
   connectorRecords?: { problem?: string; warnings: string[]; notes: string[] };
   /** Approvals waiting for the owner's decision, and approval records that cannot be read (never carried out). */
   approvals?: { waiting: number; unreadable: number };
-  /** The plugins that are not working (failed, degraded, kept off by the breaker), each with why, and those listening on ports. */
+  /** The plugins that are not working (failed, degraded, kept off by the breaker), each with why, those listening on ports, and those whose section holds words Household does not read. */
   plugins?: PluginStatus[];
   /**
    * The connectors and sources of bots' tools not working now, each with why (`ProviderHealth`): failed on their own,
@@ -1195,8 +1195,8 @@ export async function startDaemon(deps: DaemonDeps) {
       })(),
       ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
       ...(() => {
-        const shown = plugins.list().filter((each) => each.state === "failed" || each.state === "degraded" || each.ports.length)
-          .map((each): PluginStatus => ({ id: each.id, label: each.label, state: each.state, ...(each.reason ? { reason: each.reason } : {}), ...(each.ports.length ? { ports: each.ports } : {}), ...(each.breaker ? { breaker: true as const } : {}) }));
+        const shown = plugins.list().filter((each) => each.state === "failed" || each.state === "degraded" || each.ports.length || each.warning)
+          .map((each): PluginStatus => ({ id: each.id, label: each.label, state: each.state, ...(each.reason ? { reason: each.reason } : {}), ...(each.ports.length ? { ports: each.ports } : {}), ...(each.breaker ? { breaker: true as const } : {}), ...(each.warning ? { warning: each.warning } : {}) }));
         const unknown = plugins.unknownLocal();
         // The fallback kept the local plugins off, and Household went on stopping soon after starting: not theirs.
         let loop = false;

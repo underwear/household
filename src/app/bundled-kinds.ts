@@ -27,8 +27,12 @@ export interface BundledRead {
   platforms: string[];
   switches: string[];
   described?: Described;
-  /** Wanted on, but its code would not load or describe itself: not working (the daemon would have it failed). */
+  /**
+   * Not working (the daemon would have it failed, or has): its section in household.yaml cannot be read, or, wanted on,
+   * its code would not load or describe itself. `problem`: why, in the owner's words.
+   */
   failed?: true;
+  problem?: string;
 }
 
 /** Reads the bundled plugins against the config's `plugins` sections. */
@@ -45,17 +49,20 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
       manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) });
     } catch { continue; }
     let on: boolean;
-    try { on = pluginSection(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined).enabled ?? manifest.defaultEnabled; } catch { on = false; }
+    let problem: string | undefined;
+    // A section that cannot be read fails the plugin (the daemon's rule, plugin-host `wants`): not working, never off.
+    try { on = pluginSection(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined).enabled ?? manifest.defaultEnabled; } catch (error) { on = false; problem = (error as Error).message; }
     const provides = manifest.provides;
     const read: BundledRead = {
       id: manifest.id, label: manifest.label, on,
       kinds: provides.channelKinds ?? [], platforms: provides.platforms ?? [], switches: [...(provides.switch ? [manifest.id] : []), ...(provides.features ?? [])],
+      ...(problem === undefined ? {} : { failed: true as const, problem }),
     };
     if (on) {
       try {
         const module = (await each.load()) as HouseholdPlugin;
         if (typeof module?.describe === "function") read.described = module.describe(pluginLib());
-      } catch { read.on = false; read.failed = true; }
+      } catch { read.on = false; read.failed = true; read.problem = "its code would not load"; }
     }
     out.push(read);
   }
@@ -111,9 +118,9 @@ export const describedMessengers = (read: readonly BundledRead[]): MessengerDesc
   read.flatMap(({ described }) => (described?.messenger ? [{ platforms: described.messenger.platforms, kinds: described.messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) }] : []));
 
 /** The plugin not on (off, or not working) whose name of `what` this is (`PluginHost.offOwner`'s offline twin). */
-export function offBundled(read: readonly BundledRead[], what: "switch" | "kind" | "platform", name: string): { id: string; label: string; failed?: true } | undefined {
+export function offBundled(read: readonly BundledRead[], what: "switch" | "kind" | "platform", name: string): { id: string; label: string; failed?: true; problem?: string } | undefined {
   const found = read.find((each) => !each.on && (what === "switch" ? each.switches : what === "kind" ? each.kinds : each.platforms).includes(name));
-  return found ? { id: found.id, label: found.label, ...(found.failed ? { failed: true as const } : {}) } : undefined;
+  return found ? { id: found.id, label: found.label, ...(found.failed ? { failed: true as const } : {}), ...(found.problem === undefined ? {} : { problem: found.problem }) } : undefined;
 }
 
 /**
