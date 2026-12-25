@@ -1,33 +1,23 @@
-import type { SeenChat } from "../../core/channel";
-import { BotApi, type TelegramError } from "./bot-api";
-import { SeenChats } from "./chats";
-import { pause } from "./pause";
-import type { Update } from "./updates";
-
-/** What must survive restarts: the position in the update stream and each place's thread. */
-export interface TelegramState {
-  get(key: string): string | undefined;
-  set(key: string, value: string): void;
-}
+import type { SeenChat } from "../../plugin-api/index.ts";
+import { BotApi, isTelegramError } from "./bot-api.ts";
+import { SeenChats } from "./chats.ts";
+import type { TelegramRuntime } from "./runtime.ts";
+import type { Update } from "./updates.ts";
 
 export interface TelegramBotOptions {
   /** For log lines, e.g. `house work`. */
   name: string;
   token: string;
-  state: TelegramState;
-  log: { info(message: string): void; error(message: string): void };
-  /** Bot API base URL (a fake one in tests). */
-  apiBase?: string;
+  runtime: TelegramRuntime;
   /** First wait after a failed poll; it doubles up to a minute. */
   retryMs?: number;
   /** How long one getUpdates waits for updates. */
   pollSeconds?: number;
   /**
-   * Takes the bot's one lock before the poller's first read, waiting as long as it takes (`waiting`: told who holds it,
-   * once that has taken a while), resolving to its letting go, called once the last read has settled; undefined: the
-   * poller stopped (`signal`) first. None: nothing else reads bots here.
+   * Who reads the bot, in the owner's words (read live: the bot kept while its workspace or channel changes), as its lock
+   * names its poller (`ctx.messenger.holdBot`).
    */
-  hold?: (signal: AbortSignal, waiting: (holder: string) => void) => Promise<(() => void) | undefined>;
+  reader?: () => string;
 }
 
 /** One chat's side of the bot (a channel): it takes the updates of its chat. */
@@ -36,8 +26,6 @@ export interface BotChat {
 }
 
 const MAX_RETRY_MS = 60_000;
-
-export { pause } from "./pause";
 
 /** The chat an update is in; undefined for one that names none (a press on a message too old to be shown). */
 function chatOf(update: Update): number | undefined {
@@ -64,9 +52,13 @@ export class TelegramBot {
   private run?: { abort: AbortController; polling: Promise<void> };
 
   constructor(readonly options: TelegramBotOptions) {
-    this.api = new BotApi(options.token, options.apiBase);
+    this.api = new BotApi(options.runtime, options.token);
     this.id = options.token.split(":")[0]!;
   }
+
+  /** Household's records of the bot's chats (`telegram.*`), and its log. */
+  get state() { return this.options.runtime.state; }
+  get log() { return this.options.runtime.log; }
 
   private name?: Promise<string | undefined>;
 
@@ -115,6 +107,12 @@ export class TelegramBot {
     await run.polling;
   }
 
+  /** The plugin is turned off (or Household stops): its poll ends now, whoever still listens (the lock let go once it has). */
+  halt(): void {
+    this.listening.clear();
+    this.run?.abort.abort();
+  }
+
   /**
    * Long polling until stopped. Any failure (Telegram, the network, the state store, the log) waits 1 s … a
    * minute (429: what Telegram asks) and polls again from the saved offset; one log line per kind of failure.
@@ -122,25 +120,45 @@ export class TelegramBot {
   /** Who it has waited a while for, to read the bot (another reader holds its lock); none: it reads, or is about to. */
   private waitingFor?: string;
 
-  /** Why it does not read the bot now, when it has waited a while for another reader of it to stop. */
+  /** Why it cannot read the bot for good: its lock refused (`holdBot`), or Telegram refuses its token. */
+  private refused?: string;
+
+  /**
+   * Why it does not read the bot now: it has waited a while for another reader of it to stop, its lock was refused, or
+   * Telegram does not take its token (said by `house status` and `house doctor`, as the doctor once asked Telegram).
+   */
   problem(): string | undefined {
+    if (this.refused !== undefined) return this.refused;
     return this.waitingFor === undefined ? undefined : `waiting for ${this.waitingFor} to stop reading this bot`;
   }
 
-  /** The bot's lock held (`hold`) for as long as it polls, let go once its last read has settled. */
+  /** The bot's lock held (`holdBot`) for as long as it polls, let go once its last read has settled. */
   private async poll(signal: AbortSignal): Promise<void> {
-    const release = this.options.hold ? await this.options.hold(signal, (holder) => { this.waitingFor = holder; }) : () => {};
+    const { runtime, name, reader } = this.options;
+    let release: (() => void) | undefined;
+    try {
+      release = await runtime.holdBot(this.id, { words: () => reader?.() ?? `workspace ${name}` }, signal, (holder) => { this.waitingFor = holder; });
+    } catch (error) {
+      // Refused (no channel of it names this bot, or the plugin is turning off): said, and nothing is read.
+      if (signal.aborted) return;
+      this.refused = `this bot's lock was refused (${(error as Error).message})`;
+      try { runtime.log.error(`telegram ${name}: ${this.refused}`); } catch { /* the log itself failing changes nothing */ }
+      return;
+    }
     this.waitingFor = undefined;
     if (!release) return; // stopped while it waited
     try {
       await this.reading(signal);
+    } catch {
+      // Its loop catches everything it can; what is left (the plugin turned off under it) ends the read, quietly.
     } finally {
       release();
     }
   }
 
   private async reading(signal: AbortSignal): Promise<void> {
-    const { state, log, name, retryMs = 1_000, pollSeconds = 25 } = this.options;
+    const { runtime, name, retryMs = 1_000, pollSeconds = 25 } = this.options;
+    const { state, log } = runtime;
     const offset = `telegram.${this.id}.offset`;
     let wait = retryMs;
     let failure: string | undefined;
@@ -150,6 +168,7 @@ export class TelegramBot {
         const updates = await this.api.call<Update[]>("getUpdates", params, { timeoutMs: (pollSeconds + 10) * 1000, signal });
         if (failure) log.info(`telegram ${name}: polling again`);
         failure = undefined;
+        delete this.refused;
         wait = retryMs;
         for (const update of updates) {
           if (signal.aborted) return; // a stopped bot confirms nothing more
@@ -161,13 +180,15 @@ export class TelegramBot {
         }
       } catch (error) {
         if (signal.aborted) return;
-        const { message, code, retryAfter } = error as TelegramError;
+        const { message, code, retryAfter } = isTelegramError(error) ? error : { message: (error as Error)?.message ?? String(error), code: 0, retryAfter: undefined };
+        // 401, 404: Telegram does not know the token (revoked, or mistyped): what the channel says it waits on.
+        if (code === 401 || code === 404) this.refused = "Telegram does not accept its bot token (revoked, or mistyped?): replace it in the channel's settings";
         try {
           // 409: another getUpdates on this bot (a second poller, a curl).
           if (message !== failure) log.error(`telegram ${name}: polling failed (${message})${code === 409 ? ", another client polls this bot" : ""}; retrying`);
         } catch {} // the log itself failing must not stop polling either
         failure = message;
-        await pause(retryAfter ? retryAfter * 1000 : wait, signal);
+        await runtime.pause(retryAfter ? retryAfter * 1000 : wait, signal);
         wait = Math.min(wait * 2, MAX_RETRY_MS);
       }
     }
@@ -178,7 +199,8 @@ export class TelegramBot {
     const chat = chatOf(update);
     const channel = chat === undefined ? undefined : this.chats.get(chat);
     if (channel && this.listening.has(channel)) return channel.take(update);
-    const { log, name } = this.options;
+    const { name } = this.options;
+    const { log } = this.options.runtime;
     if (update.widget_query) {
       await this.api.call("answerWidgetQuery", { widget_query_id: update.widget_query.id, data: '{"received":false}' }, { timeoutMs: 5000 })
         .catch(error => log.error(`telegram ${name}: widget query was not answered: ${(error as Error).message}`));

@@ -1,5 +1,5 @@
-import type { StatusView } from "../../core/channel";
-import { MAX_TEXT } from "./split";
+import type { StatusView } from "../../plugin-api/index.ts";
+import { MAX_TEXT } from "./split.ts";
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 

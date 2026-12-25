@@ -20,6 +20,7 @@ import { EventLog } from "../../src/infra/event-log";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir, waitFor } from "../helpers";
 import { FakeChannel } from "./fake-channel";
+import { bundledRegistry } from "../plugins/http-channel-kit";
 
 const DM: ChannelConfig = { kind: "telegram-private", token: "telegram-work", chat: "1", pets: ["sibling", "chair"], default: "sibling" };
 const work = (pets: House["pets"] = [{ name: "sibling", title: "Sibling" }, { name: "chair" }]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets, people: { owners: [{ platform: "telegram", id: "1" }] }, channels: [DM] });
@@ -44,7 +45,7 @@ async function setup() {
   const dm = new FakeChannel();
   const web = new WebChannel("work");
   const chat = new Chat(delivery, (houses) => new Map(houses.map((house) => [house.name, new Map(house.channels.map((config) => [channelKey(config), { channel: config.kind === "web" ? web : dm }]))])), events, new Dialogs(events), records,
-    { replyChars: 32768, repliesPerMinute: 60, replyBurst: 20, dialogsPerMinute: 60, dialogBurst: 20, dialogWaitMs: 60_000, permissionWaitMs: 30_000, stopWaitMs: 1000 }, { timing: { chatGapMs: 10 } });
+    { replyChars: 32768, repliesPerMinute: 60, replyBurst: 20, dialogsPerMinute: 60, dialogBurst: 20, dialogWaitMs: 60_000, permissionWaitMs: 30_000, stopWaitMs: 1000 }, { timing: { chatGapMs: 10 }, known: bundledRegistry() });
   let house = work();
   await chat.setHouses([house]);
   const ended: EndedRun[] = [];

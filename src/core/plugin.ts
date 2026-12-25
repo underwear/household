@@ -1,6 +1,6 @@
 import type { z, ZodType } from "zod";
 import type { ApprovalBlob, ApprovalContext, ApprovalOperationDescriptor, DoneThen, MayHaveHappened, NotDone } from "./approval-records";
-import type { DownloadRefused, RateLimited, StatusGone } from "./channel";
+import type { DownloadRefused, RateLimited, SeenChat, StatusGone } from "./channel";
 import type { ChannelKindSpec, FieldCheck, PlatformSpec } from "./channels";
 import type { PluginWantedChannel } from "./messenger";
 
@@ -630,6 +630,15 @@ export interface MessengerSetup {
    * them (its tokens): the channel's chat, the member's id as an owner's, and an https link that opens the chat.
    */
   resolveChat?(fields: Record<string, string>, member: string, kind: string): Promise<{ chat: string; owner: string; url: string }>;
+  /**
+   * The chats bot `token` (a credential of a channel of `kind`, a kind that picks its chat: `ChannelKindSpec.pickChat`)
+   * sees while no channel runs it, for the owner to pick a new channel's chat by its title: `seen` gets the chats found
+   * so far, newest first, after each read; at most `maxUpdates` updates, until `timeoutMs` or `signal`, and what it read
+   * is its own (never handed to a channel made later). Core holds the bot's lock for it while it reads (it takes none
+   * itself). Resolves how it ended. Added in step 4 (P4.2) under the evolution rules: optional, and a kind without it has
+   * no list of chats (its chat is typed).
+   */
+  watchChats?(token: string, options: { kind: string; signal: AbortSignal; timeoutMs: number; maxUpdates: number; seen(chats: SeenChat[]): void }): Promise<"timeout" | "full" | "stopped">;
 }
 
 /** What `activate` gives back, as data: registered whole or not at all. Each needs its grant. */
@@ -639,8 +648,13 @@ export interface Contributions {
   prompt?: { title: string; for: "bot" | "bot-and-helpers"; text: string };
   botData?: { archive?(bot: BotRef): { file: string; text: string } | undefined; purge(bot: BotRef): void; holds(house: string): string[] };
   routes?: PluginRoute[];
-  /** One call per messenger over all of its kinds' channels (`MessengerContribution`; `messenger@1`, frozen), and its setup. */
-  messenger?: { reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, unknown>; setup?: MessengerSetup };
+  /**
+   * One call per messenger over all of its kinds' channels (`MessengerContribution`; `messenger@1`, frozen), and its
+   * setup. `checks`: field checks of its own kinds that need what activation gives (`ctx.net`: a bot token asked of its
+   * messenger), by kind then field key; while it is on, each takes the place of the one `describe` gave for that field,
+   * which stays what is used where no daemon runs the plugin. Added in step 4 (P4.2) under the evolution rules: optional.
+   */
+  messenger?: { reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, unknown>; setup?: MessengerSetup; checks?: Record<string, Record<string, FieldCheck>> };
   /** Its connector kinds (grant `connector`), one per kind it describes (`ConnectorContribution`). */
   connectors?: ConnectorContribution[];
 }

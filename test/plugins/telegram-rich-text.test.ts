@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { richMessageText } from "../../src/channel-adapters/telegram/rich-text";
+import { richMessageText } from "../../src/plugins/telegram/rich-text.ts";
 
 test("rich text reads quotes, details, tables, links, formulas and invisible anchors in order", () => {
   expect(richMessageText({ blocks: [

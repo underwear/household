@@ -8,6 +8,8 @@ import type { Paths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
 
 const stops: (() => Promise<void>)[] = [];
+/** Where the daemon's setup wait is, as `house onboard` finds it for a kind: its messenger plugin's setup. */
+const PLUGIN_WATCH = async (_kind: string) => "/api/plugins/telegram/setup/watch";
 afterEach(async () => {
   for (const stop of stops.splice(0)) await stop();
 });
@@ -36,25 +38,25 @@ test("house onboard's watch, with a daemon running, is the daemon's own setup wa
   const group = { id: "-1001234567890", title: "Home", problems: [] };
   const { paths, calls } = await daemon([{ status: "waiting", needsGroup: true }, { status: "waiting", needsGroup: true, contact: oleg }, { status: "ready", needsGroup: true, contact: oleg, group }]);
   const contacts: Contact[] = [], groups: FoundGroup[] = [];
-  const end = await daemonWatch(paths, { everyMs: 5 })("4242:token", { group: true, signal: new AbortController().signal, onContact: (found) => contacts.push(found), onGroup: (found) => groups.push(found), house: "home", kind: "telegram-group" });
+  const end = await daemonWatch(paths, { path: PLUGIN_WATCH, everyMs: 5 })("4242:token", { group: true, signal: new AbortController().signal, onContact: (found) => contacts.push(found), onGroup: (found) => groups.push(found), house: "home", kind: "telegram-group" });
   expect(end).toBe("done");
   expect(contacts).toEqual([oleg]); // once, though asked again
   expect(groups).toEqual([group]);
-  expect(calls[0]).toEqual({ method: "POST", path: "/api/onboarding/telegram", body: { house: "home", kind: "telegram-group", token: "4242:token" } });
-  expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/api/onboarding/telegram/w1" });
+  expect(calls[0]).toEqual({ method: "POST", path: "/api/plugins/telegram/setup/watch", body: { house: "home", kind: "telegram-group", token: "4242:token" } });
+  expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/api/plugins/telegram/setup/watch/w1" });
 });
 
 test("a wait the daemon could not keep is the watch's failure; one the CLI stops looking at is ended", async () => {
   const failing = await daemon([{ status: "failed", needsGroup: false, error: "Household stopped watching the bot: another list of this bot's groups reads it now" }]);
-  await expect(daemonWatch(failing.paths, { everyMs: 5 })("4242:token", { group: false, signal: new AbortController().signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" })).rejects.toThrow("another list of this bot's groups");
+  await expect(daemonWatch(failing.paths, { path: PLUGIN_WATCH, everyMs: 5 })("4242:token", { group: false, signal: new AbortController().signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" })).rejects.toThrow("another list of this bot's groups");
   expect(failing.calls.at(-1)!.method).toBe("DELETE");
   const waiting = await daemon([{ status: "waiting", needsGroup: false }]);
   const stop = new AbortController();
-  const watching = daemonWatch(waiting.paths, { everyMs: 5 })("4242:token", { group: false, signal: stop.signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" });
+  const watching = daemonWatch(waiting.paths, { path: PLUGIN_WATCH, everyMs: 5 })("4242:token", { group: false, signal: stop.signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" });
   await Bun.sleep(30);
   stop.abort();
   expect(await watching).toBe("timeout");
-  expect(waiting.calls.at(-1)).toEqual({ method: "DELETE", path: "/api/onboarding/telegram/w1" });
+  expect(waiting.calls.at(-1)).toEqual({ method: "DELETE", path: "/api/plugins/telegram/setup/watch/w1" });
 });
 
 /** Ctrl-C as the watch hears it, and the exits it asks for, recorded. */
@@ -67,12 +69,12 @@ function interrupts() {
 test("Ctrl-C while the daemon waits for a bot ends the daemon's wait before the CLI exits, within a bound; the handler goes after", async () => {
   const { paths, calls } = await daemon([{ status: "waiting", needsGroup: false }]);
   const keys = interrupts();
-  const watching = daemonWatch(paths, { everyMs: 5, interrupts: keys })("4242:token", { group: false, signal: new AbortController().signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" });
+  const watching = daemonWatch(paths, { path: PLUGIN_WATCH, everyMs: 5, interrupts: keys })("4242:token", { group: false, signal: new AbortController().signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" });
   await Bun.sleep(30);
   expect(keys.handlers.size).toBe(1);
   keys.press();
   expect(await watching).toBe("timeout");
-  expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/api/onboarding/telegram/w1" });
+  expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/api/plugins/telegram/setup/watch/w1" });
   await Bun.sleep(5);
   expect(keys.exits).toEqual([130]); // after the DELETE was answered
   expect(keys.handlers.size).toBe(0);
@@ -80,7 +82,7 @@ test("Ctrl-C while the daemon waits for a bot ends the daemon's wait before the 
   // A daemon that does not answer the DELETE in time holds nobody up: the CLI exits after the bound.
   const slow = await daemon([{ status: "waiting", needsGroup: false }], 1000);
   const later = interrupts();
-  const stuck = daemonWatch(slow.paths, { everyMs: 5, cleanupMs: 50, interrupts: later })("4242:token", { group: false, signal: new AbortController().signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" });
+  const stuck = daemonWatch(slow.paths, { path: PLUGIN_WATCH, everyMs: 5, cleanupMs: 50, interrupts: later })("4242:token", { group: false, signal: new AbortController().signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" });
   await Bun.sleep(30);
   const at = Date.now();
   later.press();
@@ -91,7 +93,7 @@ test("Ctrl-C while the daemon waits for a bot ends the daemon's wait before the 
   // A watch that ended by itself leaves no handler, and exits nothing.
   const done = await daemon([{ status: "ready", needsGroup: false, contact: { id: "1", name: "Oleg" } }]);
   const quiet = interrupts();
-  expect(await daemonWatch(done.paths, { everyMs: 5, interrupts: quiet })("4242:token", { group: false, signal: new AbortController().signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" })).toBe("done");
+  expect(await daemonWatch(done.paths, { path: PLUGIN_WATCH, everyMs: 5, interrupts: quiet })("4242:token", { group: false, signal: new AbortController().signal, onContact: () => {}, onGroup: () => {}, house: "home", kind: "telegram-dm" })).toBe("done");
   expect(quiet.handlers.size).toBe(0);
   expect(quiet.exits).toEqual([]);
 });

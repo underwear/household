@@ -40,6 +40,8 @@ In a plain group, bots read the whole conversation and step in when you tag the 
 
 Bots send formatting, buttons and files up to 20 MB. In private chats they also send small widgets, such as a checklist you tap; a tap is never your approval. To revoke, remove the channel and `/revoke` the token in BotFather.
 
+A chat of one bot is connected in one mode: a private chat threaded or plain, a group with topics or without. A second channel of the same bot and chat in another mode stays closed and says why. Telegram comes as a [built-in plugin](../plugins/#built-in-plugins), on by default: with it off, Telegram channels wait, kept as they are, until it is on again.
+
 ## Slack
 
 Bots see only your DM with the app, not your Slack channels, and the app's tokens never reach a bot. Slack keeps slash commands, so type `!stop` and `!secret`, and delete your `!secret` message yourself.

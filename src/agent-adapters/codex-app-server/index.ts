@@ -1,7 +1,7 @@
 import { z } from "zod";
-import type { AgentAdapter, Exec, KeyUse } from "../../core/agent";
+import type { AgentAdapter, Exec, ExecMark, KeyUse } from "../../core/agent";
 import { acceptsCodexModel, acceptsCodexReasoningEffort, codexFallbackModel } from "./models";
-import { createPlaceholderJwt, parseSubscriptionMarker, SUBSCRIPTION_MARKER } from "./auth";
+import { createPlaceholderJwt, isPlaceholderJwt, parseSubscriptionMarker, SUBSCRIPTION_MARKER } from "./auth";
 import { answerFor, askOf } from "./dialogs";
 import { translatePacket } from "./translate";
 import { CODEX_MODES } from "./modes";
@@ -25,8 +25,8 @@ function reply<T extends z.ZodType>(output: string, schema: T): z.infer<T> | und
   const result = schema.safeParse(parsed);
   return result.success ? result.data : undefined;
 }
-async function control<T extends z.ZodType>(exec: Exec, action: string, schema: T, body?: unknown): Promise<z.infer<T> | undefined> {
-  const result = await exec([...CONTROL, action], body === undefined ? undefined : JSON.stringify(body));
+async function control<T extends z.ZodType>(exec: Exec, action: string, schema: T, body?: unknown, mark?: ExecMark): Promise<z.infer<T> | undefined> {
+  const result = await exec([...CONTROL, action], body === undefined ? undefined : JSON.stringify(body), undefined, mark);
   return result.ok ? reply(result.output, schema) : undefined;
 }
 
@@ -64,6 +64,8 @@ export const codexAppServer: AgentAdapter = {
     if (!account) return { problem: "not an OpenAI key: an OpenAI API key (sk-…), or a ChatGPT subscription signed in through Household (`house key codex <name>`, or Sign in on the admin's Keys page)" };
     return { kind: "subscription", accountConnectors: true, env: { HOUSEHOLD_CODEX_ACCOUNT: account, HOUSEHOLD_CODEX_TOKEN: createPlaceholderJwt(account) }, wire: [{ target: CHATGPT, header: "authorization", prefix: "Bearer " }] };
   },
+  // A subscription's placeholder names its account, so it is no value useKey takes: told apart by its signature.
+  isPlaceholder: isPlaceholderJwt,
   credentialHeaders: [{ target: CHATGPT, headers: ["authorization", "x-api-key"] }, { target: OPENAI_API, headers: ["authorization", "x-api-key"] }],
   settings: [{
     key: "chatgptApps",
@@ -95,7 +97,8 @@ export const codexAppServer: AgentAdapter = {
     const state = await control(exec, "status", statusReply);
     if (!state?.ready || state.dialog) return { status: "refused", reason: "Codex is not ready for input" };
     if (!canSubmit()) return { status: "refused", reason: "a dialog opened" };
-    const result = await control(exec, "send", sendReply, { text });
+    // The one command that types: one refused before it ran (a backup's freeze) typed nothing, and core keeps the message.
+    const result = await control(exec, "send", sendReply, { text }, { writes: true });
     if (!result) return { status: "stuck", reason: "Codex did not acknowledge the input" };
     return result.sent ? { status: "sent" } : { status: "refused", reason: "Codex declined the input" };
   },
@@ -104,7 +107,7 @@ export const codexAppServer: AgentAdapter = {
     // Asked right before the request goes: one held meanwhile is not interrupted (nothing reaches it).
     if (still && !still()) return { status: "fenced" };
     // The guard goes with the request too: the runtime asks it right before it spawns it (after its own waits).
-    const sent = await exec([...CONTROL, "interrupt"], undefined, still);
+    const sent = await exec([...CONTROL, "interrupt"], undefined, still, { writes: true });
     if (sent.fenced) return { status: "fenced" };
     const result = sent.ok ? reply(sent.output, interruptReply) : undefined;
     return { status: result?.status === "stopped" ? "stopped" : result?.status === "idle" ? "idle" : "failed" };

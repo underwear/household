@@ -15,6 +15,7 @@ import type { MessengerContribution, Opened, WantedChannel } from "../../src/cor
 import { FakeChannel } from "./fake-channel";
 import { WebChannel } from "../../src/channel-adapters/web";
 import { httpChannelHost } from "../plugins/http-channel-kit";
+import { telegramChannels } from "../plugins/telegram-kit";
 
 const TOKEN = "123456:secret-part-of-the-token-0000000";
 const OLEG = 100200300;
@@ -48,7 +49,8 @@ test("a second channel on the same bot is dispatched by chat: one poller, each c
   };
   const dm: ChannelConfig = { kind: "telegram-private", token: TOKEN, chat: String(OLEG), pets: ["sibling"] };
   const anya: ChannelConfig = { kind: "telegram-private", name: "Vera", token: TOKEN, chat: "777", pets: ["sibling"] };
-  const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
+  const tg = await telegramChannels(api.url, { state: records, events }, stops);
+  const chat = new Chat(delivery, tg.open, events, new Dialogs(events), records, undefined, { known: tg.registry });
   stops.push(() => chat.stop());
   // Vera's id is an owner's on platforms this build doesn't have (a messenger removed, a name typed otherwise): no one's.
   const work: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling", title: "Sibling" }], people: { owners: [{ platform: "telegram", id: String(OLEG) }, { platform: "whatsapp", id: "777" }, { platform: "Telegram", id: "777" }] }, channels: [dm, anya] };
@@ -83,7 +85,8 @@ test("hot reload with a real bot: a channel added hears at once, one removed sto
   const sent: string[] = [];
   const delivery = { send: (_: string, pet: string, draft: MessageDraft) => (sent.push(`${pet} ${draft.text}`), { activity: "idle" as const, queued: 1 }), answered: () => {}, fenced: () => undefined,
       interrupt: async () => ({ status: "idle" as const }), reject: () => true };
-  const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
+  const tg = await telegramChannels(api.url, { state: records, events }, stops);
+  const chat = new Chat(delivery, tg.open, events, new Dialogs(events), records, undefined, { known: tg.registry });
   stops.push(() => chat.stop());
   const house = (channels: ChannelConfig[]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [{ platform: "telegram", id: String(OLEG) }] }, channels });
   const dm: ChannelConfig = { kind: "telegram-private", token: TOKEN, chat: String(OLEG), pets: ["sibling"] };
@@ -106,7 +109,7 @@ test("hot reload with a real bot: a channel added hears at once, one removed sto
 
   // Another bot (a token pasted wrong first): not open, says why, and opens on the reload after it is fixed.
   await chat.setHouses([house([{ ...dm, token: "sk-ant-oat01-pasted-wrong" }])]);
-  expect(chat.problem("work", "telegram-private:" + OLEG)).toBe("its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather)");
+  expect(chat.problem("work", "telegram-private:" + OLEG)).toBe("plugin Telegram: its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather)");
   const moved = { ...dm, token: OTHER };
   await chat.setHouses([house([moved])]);
   expect(chat.problem("work", "telegram-private:" + OLEG)).toBeUndefined();
@@ -129,26 +132,27 @@ test("a bot stays with the house that holds it, whatever the file order says; a 
   stops.push(() => records.close());
   const ROTATED = "123456:a-newer-token-of-the-same-bot0";
   const events = new EventLog(join(dir, "events.jsonl"), () => {});
-  const open = openChannels({ state: records, events, telegramApi: "http://127.0.0.1:1" });
+  const tg = await telegramChannels("http://127.0.0.1:1", { state: records, events }, stops);
+  const open = tg.open;
   const house = (name: string, ...channels: ChannelConfig[]): House => ({ name, network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [{ platform: "telegram", id: "1" }] }, channels });
   const channel = (token: string, chat: string): ChannelConfig => ({ kind: "telegram-private", token, chat, pets: [] });
   const first = open([house("work", channel(TOKEN, "1"))]).get("work")!.get("telegram-private:1")!;
   expect(first.channel).toBeDefined();
   // home comes first in the file now, with another token of the same bot: work keeps it, and its very channel.
   const second = open([house("home", channel(ROTATED, "2")), house("work", channel(TOKEN, "1"), channel(ROTATED, "3"))]);
-  expect(second.get("home")!.get("telegram-private:2")).toEqual({ problem: "its bot is workspace work's, and a bot serves one workspace" });
+  expect(second.get("home")!.get("telegram-private:2")).toEqual({ problem: "plugin Telegram: its bot is workspace work's, and a bot serves one workspace" });
   expect(second.get("work")!.get("telegram-private:1")!.channel).toBe(first.channel!);
-  expect(second.get("work")!.get("telegram-private:3")).toEqual({ problem: "its token is another token of a bot this workspace already runs: one token per bot" });
+  expect(second.get("work")!.get("telegram-private:3")).toEqual({ problem: "plugin Telegram: its token is another token of a bot this workspace already runs: one token per bot" });
   // Once work lets go of it, the bot goes to the first house that names it.
   const third = open([house("home", channel(ROTATED, "2")), house("work")]);
   expect(third.get("home")!.get("telegram-private:2")!.channel).toBeDefined();
 });
 
-test("a token that is no bot token (a key pasted by mistake) is never sent to Telegram: the channel says so", () => {
+test("a token that is no bot token (a key pasted by mistake) is never sent to Telegram: the channel says so", async () => {
   const dir = tempDir();
-  const open = openChannels({ state: new SqliteStore(":memory:"), events: new EventLog(join(dir, "events.jsonl"), () => {}), telegramApi: "http://127.0.0.1:1" });
+  const { open } = await telegramChannels("http://127.0.0.1:1", { state: new SqliteStore(":memory:"), events: new EventLog(join(dir, "events.jsonl"), () => {}) }, stops);
   const work: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [{ platform: "telegram", id: "1" }] }, channels: [{ kind: "telegram-private", token: "sk-ant-oat01-not-a-bot-token", chat: "1", pets: [] }] };
-  expect(open([work]).get("work")!.get("telegram-private:1")).toEqual({ problem: "its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather)" });
+  expect(open([work]).get("work")!.get("telegram-private:1")).toEqual({ problem: "plugin Telegram: its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather)" });
 });
 
 test("a kind no core messenger has opens through the messenger that contributes it: asked once per reload of all its channels, its problems logged once", () => {
@@ -228,7 +232,8 @@ test("a contributed messenger answers only for the channels it was asked of: wha
     const opened = open(messengerHouses(["work", "a"]));
     expect(opened.get("work")!.get("web:admin")!.channel).toBeInstanceOf(WebChannel);
     expect(opened.get("home")!.get("web:admin")!.channel).toBeInstanceOf(WebChannel);
-    expect(opened.get("work")!.get("telegram-private:1")).toEqual({ problem: "its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather)" });
+    // A DM of Telegram's with no Telegram plugin here: nobody's to open, whatever another messenger gives for it.
+    expect(opened.get("work")!.get("telegram-private:1")!.problem).toContain("this Household has no messenger for its kind 'telegram-private'");
     expect(opened.get("work")!.get("fake-chat:a")!.channel).toBe(mine);
   }
   expect(lines.filter((line) => line.includes("a messenger gave back channels it was not asked to open: they are ignored"))).toHaveLength(1);
@@ -329,7 +334,8 @@ test("forum channel delivers group audience and owner trust independently of mem
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
   const drafts: MessageDraft[] = [];
   const delivery = {send: (_h:string,_p:string,draft:MessageDraft) => { drafts.push(draft); return {activity:"idle" as const,queued:1}; }, answered:()=>{}, fenced: () => undefined, interrupt:async()=>({status:"idle" as const}), reject:()=>true};
-  const chat = new Chat(delivery,openChannels({state:records,events,telegramApi:api.url}),events,new Dialogs(events),records);
+  const tg = await telegramChannels(api.url, { state: records, events }, stops);
+  const chat = new Chat(delivery,tg.open,events,new Dialogs(events),records, undefined, { known: tg.registry });
   stops.push(() => chat.stop());
   const groupId = -1001234567890;
   await chat.setHouses([{name:"work",network:{kind:"allowlist",allow:[]},pets:[{name:"sibling"}],people:{owners:[{platform:"telegram",id:String(OLEG)}]},channels:[{kind:"telegram-group",token:TOKEN,chat:String(groupId),pets:["sibling"]}]}]);
@@ -348,7 +354,8 @@ test("a human-created topic is a place for the default bot and replies and live 
   const events = new EventLog(join(tempDir(),"events.jsonl"),()=>{});
   const drafts: {pet:string;draft:MessageDraft}[] = [];
   const delivery = {send:(_h:string,pet:string,draft:MessageDraft)=>{drafts.push({pet,draft});return {activity:"idle" as const,queued:1};}, answered:()=>{}, fenced: () => undefined, interrupt:async()=>({status:"idle" as const}),reject:()=>true};
-  const chat = new Chat(delivery,openChannels({state:records,events,telegramApi:api.url}),events,new Dialogs(events),records); stops.push(()=>chat.stop());
+  const tg = await telegramChannels(api.url, { state: records, events }, stops);
+  const chat = new Chat(delivery,tg.open,events,new Dialogs(events),records, undefined, { known: tg.registry }); stops.push(()=>chat.stop());
   const groupId=-1001234567890;
   const house:House={name:"work",network:{kind:"allowlist",allow:[]},pets:[{name:"sibling"},{name:"chair"}],people:{owners:[{platform:"telegram",id:String(OLEG)}]},channels:[{kind:"telegram-group",token:TOKEN,chat:String(groupId),pets:["chair","sibling"],default:"sibling"}]};
   await chat.setHouses([house]);
@@ -407,7 +414,8 @@ for (const kind of ["telegram-private", "telegram-group"] as const) test(kind + 
   const drafts:MessageDraft[]=[];
   let interrupts=0;
   const delivery={send:(_h:string,_p:string,draft:MessageDraft)=>{drafts.push(draft);return {activity:"idle" as const,queued:1};},answered:()=>{}, fenced: () => undefined,interrupt:async()=>{interrupts++;return {status:"idle" as const};},reject:()=>true};
-  const chat=new Chat(delivery,openChannels({state:records,events,telegramApi:api.url}),events,new Dialogs(events),records); stops.push(()=>chat.stop());
+  const tg = await telegramChannels(api.url, { state: records, events }, stops);
+  const chat=new Chat(delivery,tg.open,events,new Dialogs(events),records, undefined, { known: tg.registry }); stops.push(()=>chat.stop());
   const chatId=kind==="telegram-group"?-1001234567890:OLEG;
   await chat.setHouses([{name:"work",network:{kind:"allowlist",allow:[]},pets:[{name:"sibling"}],people:{owners:[{platform:"telegram",id:String(OLEG)}]},channels:[{kind,token:TOKEN,chat:String(chatId),pets:["sibling"]}]}]);
   await waitFor(()=>api.topics.size===1);
@@ -458,7 +466,8 @@ test("ordinary Telegram DM routes by default, name and reply without forwarding 
     send: (_h: string, pet: string, draft: MessageDraft) => { drafts.push({ pet, draft }); return { activity: "idle" as const, queued: 1 }; },
     answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true,
   };
-  const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
+  const tg = await telegramChannels(api.url, { state: records, events }, stops);
+  const chat = new Chat(delivery, tg.open, events, new Dialogs(events), records, undefined, { known: tg.registry });
   stops.push(() => chat.stop());
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }, { name: "chair" }],
     people: { owners: [{ platform: "telegram", id: String(OLEG) }] },
@@ -488,10 +497,11 @@ test("a solo bot's response to an inbound DM stays unprefixed through the turn's
   const api = fakeTelegram(TOKEN); stops.push(api.stop);
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
   const drafts: MessageDraft[] = [];
+  const tg = await telegramChannels(api.url, { state: records, events }, stops);
   const chat = new Chat({
     send: (_house, _pet, draft) => { drafts.push(draft); return { activity: "idle" as const, queued: 1 }; },
     answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true,
-  }, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
+  }, tg.open, events, new Dialogs(events), records, undefined, { known: tg.registry });
   stops.push(() => chat.stop());
   await chat.setHouses([{ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [] },
     channels: [{ kind: "telegram-dm", token: TOKEN, chat: String(OLEG), pets: ["sibling"] }] }]);
@@ -506,7 +516,8 @@ test("DM attribution follows primary bot placement on reload and helpers keep th
   const records = new SqliteStore(":memory:"); stops.push(() => records.close());
   const api = fakeTelegram(TOKEN); stops.push(api.stop);
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
-  const open = openChannels({ state: records, events, telegramApi: api.url });
+  const tg = await telegramChannels(api.url, { state: records, events }, stops);
+  const open = tg.open;
   const config: ChannelConfig = { kind: "telegram-dm", token: TOKEN, chat: String(OLEG), pets: ["sibling"] };
   const key = channelKey(config);
   const primary: Pet = { name: "sibling" };
@@ -539,10 +550,10 @@ test("DM attribution follows primary bot placement on reload and helpers keep th
   expect(api.messages.at(-1)!.text).toBe("Solo again");
 });
 
-test("ordinary and threaded Telegram modes cannot take the same bot chat", () => {
+test("ordinary and threaded Telegram modes cannot take the same bot chat: the plugin's messenger refuses the later one", async () => {
   const records = new SqliteStore(":memory:"); stops.push(() => records.close());
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
-  const open = openChannels({ state: records, events });
+  const { open } = await telegramChannels("http://127.0.0.1:1", { state: records, events }, stops);
   const common = { token: TOKEN, chat: String(OLEG), pets: [] };
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] },
     channels: [{ ...common, kind: "telegram-private" }, { ...common, kind: "telegram-dm" }] };
@@ -559,7 +570,8 @@ test("ordinary DM Stop buttons and /stop target the default, including replies t
     send: (_h: string, _pet: string, draft: MessageDraft) => { drafts.push(draft); return { activity: "idle" as const, queued: 1 }; },
     answered: () => {}, fenced: () => undefined, interrupt: async (_h: string, pet: string) => { interrupted.push(pet); return { status: "idle" as const }; }, reject: () => true,
   };
-  const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
+  const tg = await telegramChannels(api.url, { state: records, events }, stops);
+  const chat = new Chat(delivery, tg.open, events, new Dialogs(events), records, undefined, { known: tg.registry });
   stops.push(() => chat.stop());
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }, { name: "chair" }],
     people: { owners: [{ platform: "telegram", id: String(OLEG) }] },
@@ -613,7 +625,8 @@ test("Telegram does exactly the same whether a post's look is recorded or the re
     const lines: string[] = [];
     const events = new EventLog(join(tempDir(), "events.jsonl"), (line) => lines.push(line));
     const delivery = { send: () => ({ activity: "idle" as const, queued: 1 }), answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
-    const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
+    const tg = await telegramChannels(api.url, { state: records, events }, stops);
+    const chat = new Chat(delivery, tg.open, events, new Dialogs(events), records, undefined, { known: tg.registry });
     stops.push(() => chat.stop());
     const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }],
       people: { owners: [{ platform: "telegram", id: String(OLEG) }] },

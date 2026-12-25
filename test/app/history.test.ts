@@ -1,4 +1,5 @@
-import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
+import { telegramPrivate } from "../plugins/telegram-kit";
+import { bundledRegistry } from "../plugins/http-channel-kit";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
@@ -65,6 +66,9 @@ async function setup(limits = { ...HISTORY_LIMITS, burst: 100 }) {
     events,
     new Dialogs(events),
     records,
+    undefined,
+    // The kinds a daemon with Telegram's plugin on knows (trust, audiences, names).
+    { known: bundledRegistry() },
   );
   await chat.setHouses([house("work"), house("home")]);
   const db = new Database(path);

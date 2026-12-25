@@ -442,7 +442,6 @@ export const petNames = (pet: Pet) => [...new Set([pet.name, petTitle(pet), ...(
 export function channelFindings(house: House, kinds: ChannelKinds): { channel: number; message: string; reason: string }[] {
   const found: { channel: number; message: string; reason: string }[] = [];
   const seen = new Set<string>();
-  const telegramChats = new Map<string, string>();
   house.channels.forEach((channel, index) => {
     // One of a kind this build does not know, or whose plugin failed reading it, is only warned of: nothing of it is
     // weighed against anything.
@@ -454,13 +453,6 @@ export function channelFindings(house: House, kinds: ChannelKinds): { channel: n
     const key = channelKey(channel);
     if (!channel.unavailable && seen.has(key)) problem(`${at}: the same chat as an earlier channel (${channel.kind}, chat ${channel.chat})`, "is the same chat as an earlier channel");
     if (!channel.unavailable) seen.add(key);
-    // One Telegram chat, one mode: a DM threaded or plain, a group with topics or without.
-    if (!channel.unavailable && channel.kind.startsWith("telegram-")) {
-      const address = `${channel.token.split(":")[0]}/${channel.chat}`;
-      const previous = telegramChats.get(address);
-      if (previous && previous !== channel.kind) problem(`${at}: this Telegram chat already uses ${previous}; choose one mode for it`, "is a chat an earlier channel already has in another mode");
-      telegramChats.set(address, channel.kind);
-    }
     const listed = new Set<string>();
     for (const name of channel.pets) {
       if (!house.pets.some((pet) => pet.name === name)) problem(`${at}.pets: '${name}' is not a bot of workspace ${house.name}`, "lists a bot this workspace doesn't have");

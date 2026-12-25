@@ -397,13 +397,13 @@ export const api = {
   cancelClaudeSignin: (id: string) => call<void>("DELETE", `/api/keys/claude/signin/${encodeURIComponent(id)}`),
   claudeSigninProgress: (name: string) => call<ClaudeSigninProgressView>("GET", `/api/keys/${encodeURIComponent(name)}/claude-signin`),
   cancelClaudeSigninOf: (name: string) => call<void>("DELETE", `/api/keys/${encodeURIComponent(name)}/claude-signin`),
-  listenBot: (house: string, kind: string, token: string) => call<BotListenView>("POST", "/api/onboarding/telegram", { house, kind, token }),
-  botListen: (id: string) => call<BotListenStatus & { bot: string }>("GET", `/api/onboarding/telegram/${encodeURIComponent(id)}`),
-  listenAgain: (id: string) => call<BotListenStatus & { bot: string }>("POST", `/api/onboarding/telegram/${encodeURIComponent(id)}/again`),
+  listenBot: (house: string, kind: string, token: string) => call<BotListenView>("POST", "/api/plugins/telegram/setup/watch", { house, kind, token }),
+  botListen: (id: string) => call<BotListenStatus & { bot: string }>("GET", `/api/plugins/telegram/setup/watch/${encodeURIComponent(id)}`),
+  listenAgain: (id: string) => call<BotListenStatus & { bot: string }>("POST", `/api/plugins/telegram/setup/watch/${encodeURIComponent(id)}/again`),
   /** A Slack app's tokens checked and its owner's DM with it found, for workspace `house` (not made yet). */
   findSlackDm: (house: string, token: string, appToken: string, member: string) => call<{ chat: string; owner: string; url: string }>("POST", "/api/onboarding/slack", { house, token, appToken, member }),
   /** Everything the setup gathered, made at once. */
   setUp: (setup: SetupFields) => call<WriteView>("POST", "/api/onboarding/setup", setup),
   /** The bot's group asked about again, after its settings changed. */
-  checkGroup: (id: string) => call<BotListenStatus & { bot: string }>("POST", `/api/onboarding/telegram/${encodeURIComponent(id)}/check`),
+  checkGroup: (id: string) => call<BotListenStatus & { bot: string }>("POST", `/api/plugins/telegram/setup/watch/${encodeURIComponent(id)}/check`),
 };

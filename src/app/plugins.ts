@@ -5,6 +5,7 @@
  */
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
 import memory from "../plugins/memory/package.json" with { type: "json" };
+import telegram from "../plugins/telegram/package.json" with { type: "json" };
 
 import type { LegacyGrant } from "./plugin-host";
 
@@ -14,8 +15,12 @@ export interface BundledPlugin {
   load: () => Promise<unknown>;
 }
 
-/** The plugins Household ships, in id order. */
+/**
+ * The plugins Household ships. Their messengers' kinds and platforms are offered in this order, before core's (Telegram's
+ * first, as before it was a plugin: a new channel's kind and an owner's platform default to it); the rest by id.
+ */
 export const bundledPlugins = (): readonly BundledPlugin[] => [
+  { manifest: telegram, load: () => import("../plugins/telegram/daemon.ts") },
   { manifest: httpChannel, load: () => import("../plugins/http-channel/daemon.ts") },
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts") },
 ];
@@ -39,5 +44,15 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     // TODO(v0.22.0): drop this alias of the old /memory paths: they answer for the one release memory became a plugin
     // in (v0.21.0, p3-design.md §12), the web and the CLI using the plugin's paths already.
     botRoutes: [{ from: "memory", to: "plugins/memory/entries" }],
+  },
+  // Telegram, as Household kept it before it was a plugin (p4-design.md §4.10, §7.1): its records of each bot's offset
+  // and each chat's threads, topics and widgets (`telegram.<bot>.…`), adopted in place.
+  // TODO(v0.23.0): drop HOUSEHOLD_TELEGRAM_API (a test server for the Bot API) and the old setup paths: the variable stands
+  // for its outbound override, and /api/onboarding/telegram… for its setup's wait, for the one release Telegram became a
+  // plugin in (v0.22.0, p4-design.md §2.2, §4.1), the web and the CLI using the plugin's paths already.
+  telegram: {
+    kv: { prefixes: ["telegram."] },
+    originEnv: [{ name: "HOUSEHOLD_TELEGRAM_API", host: "api.telegram.org" }],
+    ownRoutes: [{ from: "onboarding/telegram", to: "plugins/telegram/setup/watch" }],
   },
 };

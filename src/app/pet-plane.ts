@@ -938,9 +938,10 @@ export class PetPlane {
    * A throwaway VM of `agent`'s image for Household's own work (a Claude sign-in or its renewal): it reaches the
    * gateway as `identity` (a `utility` agent subject the caller registered), its entrypoint is told `env`, and it is no
    * pet: no home, no CA (nothing it calls is intercepted), no Docker; `close` removes it. Leftovers of a crash go
-   * with `removeUtilities`.
+   * with `removeUtilities`. `lasting`: what runs in it saves the only copy of something (a renewal's rotated tokens), so
+   * a stop's cancel spares its commands (`ContainerRuntime.exec`), each bounded by its own timeout.
    */
-  async runUtility(agent: AgentAdapter, identity: { house: string; pet: string }, env: Record<string, string>, progress?: (phase: "image" | "booting") => void): Promise<{ exec: (command: string[], stdin?: string, timeoutMs?: number) => Promise<{ ok: boolean; output: string }>; close(): Promise<void> }> {
+  async runUtility(agent: AgentAdapter, identity: { house: string; pet: string }, env: Record<string, string>, { progress, lasting = false }: { progress?: (phase: "image" | "booting") => void; lasting?: boolean } = {}): Promise<{ exec: (command: string[], stdin?: string, timeoutMs?: number) => Promise<{ ok: boolean; output: string }>; close(): Promise<void> }> {
     const image = await this.image(agent, () => progress?.("image"));
     progress?.("booting");
     const { host, proxyPort } = this.transport;
@@ -955,7 +956,7 @@ export class PetPlane {
     });
     let closed = false;
     return {
-      exec: (command, stdin, timeoutMs) => this.runtime.exec(name, command, stdin, timeoutMs),
+      exec: (command, stdin, timeoutMs) => this.runtime.exec(name, command, stdin, timeoutMs, undefined, lasting ? { lasting } : undefined),
       close: async () => { if (!closed) { closed = true; await this.removeUtilityVm(name); } },
     };
   }
