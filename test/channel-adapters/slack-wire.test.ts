@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
-import { SocketModeClient, LogLevel } from "@slack/socket-mode";
+import { readFileSync } from "node:fs";
 import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
 import { SlackWebApi } from "../../src/channel-adapters/slack/api";
+import { SocketModeClient, LogLevel } from "@slack/socket-mode";
 import type { SocketClient } from "../../src/channel-adapters/slack/bot";
 import type { InboundMessage, MessageRef, PostRef } from "../../src/core/channel";
 import { waitFor } from "../helpers";
@@ -10,8 +10,9 @@ import { fakeSlack, rawSocketServer, type FakeSlack } from "./slack-fake";
 
 /**
  * The Slack client's wire, recorded from the client Household shipped through v0.21 (`@slack/web-api` 8.3.0 and
- * `@slack/socket-mode` 3.1.1) and checked against whichever client builds the bot: the same requests, bodies byte for
- * byte, the same frames, the same outcomes.
+ * `@slack/socket-mode` 3.1.1, at the commit that added this test, where `client` built those) and checked against the
+ * client that replaces it (the Web API's so far): the same requests, bodies byte for byte, the same frames, the same
+ * outcomes. The fixture is never recorded again from the new client: that would prove nothing.
  */
 const quiet = { debug() {}, info() {}, warn() {}, error() {}, setLevel() {}, getLevel: () => LogLevel.ERROR, setName() {} };
 const client = {
@@ -109,7 +110,6 @@ test("the messenger's requests and frames are the recorded ones, byte for byte",
   // Pings go out on an open socket, in the SDK's words.
   expect(fake.sockets[2]!.pings.length).toBeGreaterThan(0);
   expect(fake.sockets[2]!.pings.every(ping => /^Ping from client \(\d+\)$/.test(ping))).toBe(true);
-  if (process.env.SLACK_WIRE_RECORD === "1") writeFileSync(FIXTURE, `${JSON.stringify(run, null, 1)}\n`);
   expect(run).toEqual(JSON.parse(readFileSync(FIXTURE, "utf8")));
 }, 20_000);
 

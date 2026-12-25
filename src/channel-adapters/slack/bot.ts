@@ -1,8 +1,9 @@
-import { SocketModeClient, LogLevel } from "@slack/socket-mode";
 import type { SlackApi } from "./api";
 import { SlackWebApi } from "./api";
 import type { SlackIdentity } from "./kind";
 import type { SlackPayload } from "./events";
+import { SocketModeClient, LogLevel } from "@slack/socket-mode";
+import { bunTransport, type SlackTransport } from "./transport";
 
 export interface SlackState { get(key: string): string | undefined; set(key: string, value: string): void; }
 export interface SlackChat { take(body: SlackPayload): Promise<void>; }
@@ -17,6 +18,8 @@ export interface SlackBotOptions {
   claimIdentity?(identity: string, bot: SlackBot): void;
   releaseIdentity?(bot: SlackBot): void;
   api?: SlackApi; socket?: () => SocketClient;
+  /** How the bot reaches Slack: its Web API and files (Bun's fetch unless given). */
+  transport?: SlackTransport;
 }
 
 /**
@@ -33,6 +36,7 @@ function slackEvent(event: unknown): { body: SlackPayload; ack: () => Promise<un
 /** One socket per installed bot; no user token, public listener, or credentials inside a pet. */
 export class SlackBot {
   readonly api: SlackApi;
+  readonly transport: SlackTransport;
   private readonly chats = new Map<string, SlackChat>();
   private socket?: SocketClient;
   private generation = 0;
@@ -40,7 +44,10 @@ export class SlackBot {
   private identity?: Promise<SlackIdentity>;
   private queue = Promise.resolve();
   private readonly inFlight = new Set<string>();
-  constructor(readonly options: SlackBotOptions) { this.api = options.api ?? new SlackWebApi(options.token); }
+  constructor(readonly options: SlackBotOptions) {
+    this.transport = options.transport ?? bunTransport();
+    this.api = options.api ?? new SlackWebApi(options.token, undefined, this.transport);
+  }
   me(): Promise<SlackIdentity> {
     return this.identity ??= this.api.call<SlackIdentity>("auth.test").then(me => {
       if (!me.bot_id || !/^T[A-Z0-9]+$/.test(me.team_id)) throw new Error("Slack bot identity is invalid");
