@@ -1,5 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { createServer, type Server as NetServer } from "node:net";
+import { createServer as createTlsServer, type Server as TlsServer, type TLSSocket } from "node:tls";
 import { join } from "node:path";
 import type { Server } from "bun";
 
@@ -7,7 +9,7 @@ import { parseOutboundEntry, type OutboundEntry, type OutboundOrigin } from "../
 import type { PluginSocket } from "../../src/core/plugin";
 import { Generation } from "../../src/app/plugin-host";
 import { fetchBounds, pluginNet, socketBounds, type NetScope, type OutboundLedger } from "../../src/app/plugin-net";
-import { NET_BODY_BYTES, NET_BODY_MAX_BYTES, NET_MESSAGE_BYTES, NET_MESSAGE_MAX_BYTES, NET_QUEUE_MESSAGES, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS } from "../../src/core/plugin";
+import { NET_BODY_BYTES, NET_BODY_MAX_BYTES, NET_CLOSE_WAIT_MS, NET_MESSAGE_BYTES, NET_MESSAGE_MAX_BYTES, NET_QUEUE_MESSAGES, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS } from "../../src/core/plugin";
 import { ensureCertificates } from "../../src/infra/certificates";
 import { pinnedDialer, type OutboundDialer, type PinnedTarget } from "../../src/infra/outbound";
 import { tempDir, waitFor } from "../helpers";
@@ -30,12 +32,17 @@ const V6_DIALED = "2606:4700:4700:0:0:0:0:1111";
 const OWN = "151.101.9.9";
 /** Dialed to a server on this machine that takes the connection and never answers. */
 const HANG = "151.101.7.7";
+/** Dialed to a TLS server on this machine that opens a WebSocket, then never answers anything (a close among it). */
+const SILENT = "151.101.5.5";
 const PUBLIC = new Set([API, OTHER, V6_DIALED, OWN]);
 
 let server: Server<{ host: string | null }>;
 let hang: NetServer;
+let silent: TlsServer;
+/** What the silent server was sent, its connections' sockets (to see a cut), as they come. */
+const silentSeen = { connections: [] as TLSSocket[], closed: 0 };
 let ca: string;
-const seen = { aborted: 0, wsOpen: 0, wsClosed: 0, wsHosts: [] as (string | null)[], requests: [] as string[] };
+const seen = { aborted: 0, wsOpen: 0, wsClosed: 0, wsHosts: [] as (string | null)[], requests: [] as string[], pongs: [] as string[] };
 const encoder = new TextEncoder();
 
 beforeAll(async () => {
@@ -46,6 +53,7 @@ beforeAll(async () => {
     tls: { cert: await Bun.file(files.leafCert).text(), key: await Bun.file(files.leafKey).text() },
     async fetch(request, bun) {
       const url = new URL(request.url);
+      if (url.pathname === "/ws-ping" && bun.upgrade(request, { data: { host: request.headers.get("host"), ping: true } as { host: string | null } })) return undefined;
       seen.requests.push(`${request.method} ${request.headers.get("host")}${url.pathname}`);
       if (url.pathname === "/ws" && bun.upgrade(request, { data: { host: request.headers.get("host") } })) return undefined;
       if (url.pathname === "/redirect") return new Response("moved", { status: Number(url.searchParams.get("status") ?? 302), headers: { location: url.searchParams.get("to")! } });
@@ -63,7 +71,12 @@ beforeAll(async () => {
       });
     },
     websocket: {
-      open(ws) { seen.wsOpen++; seen.wsHosts.push(ws.data.host); },
+      open(ws) {
+        seen.wsOpen++;
+        seen.wsHosts.push(ws.data.host);
+        if ((ws.data as { ping?: boolean }).ping) ws.ping("from the server");
+      },
+      pong(_ws, data) { seen.pongs.push(data.toString()); },
       message(ws, message) {
         const [command, count, size] = String(message).split(":");
         if (command === "big") ws.send("x".repeat(Number(count)));
@@ -78,7 +91,28 @@ beforeAll(async () => {
   hang = createServer(() => { /* takes the connection, answers nothing */ });
   await new Promise<void>((resolve) => hang.listen(0, "127.0.0.1", resolve));
 });
-afterAll(() => { void server.stop(true); hang.close(); });
+beforeAll(async () => {
+  const { files } = await ensureCertificates(join(tempDir(), "tls-silent"), ["silent.example.net"]);
+  const silentCa = await Bun.file(files.caCert).text();
+  silentCaText = silentCa;
+  silent = createTlsServer({ cert: await Bun.file(files.leafCert).text(), key: await Bun.file(files.leafKey).text() }, (socket) => {
+    silentSeen.connections.push(socket);
+    socket.on("close", () => { silentSeen.closed++; });
+    socket.on("error", () => {});
+    let head = "";
+    socket.on("data", (chunk: Buffer) => {
+      if (head.includes("\r\n\r\n")) return; // a frame after the upgrade (the client's close among them): never answered
+      head += chunk.toString("latin1");
+      const key = /sec-websocket-key: *([^\r\n]+)/i.exec(head)?.[1];
+      if (!head.includes("\r\n\r\n") || !key) return;
+      const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    });
+  });
+  await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+});
+let silentCaText = "";
+afterAll(() => { void server.stop(true); hang.close(); silent.close(); for (const socket of silentSeen.connections) socket.destroy(); });
 
 const entry = (text: string): OutboundEntry => {
   const parsed = parseOutboundEntry(text, { wildcards: true });
@@ -104,7 +138,9 @@ function net(options: NetOptions = {}) {
   const resolves: string[] = [];
   const failures: string[] = [];
   const real = pinnedDialer({ ca });
+  const quiet = pinnedDialer({ ca: silentCaText });
   const local = (target: PinnedTarget): PinnedTarget => {
+    if (target.address === SILENT) return { ...target, address: "127.0.0.1", port: (silent.address() as { port: number }).port };
     if (target.address === HANG) return { ...target, address: "127.0.0.1", port: (hang.address() as { port: number }).port };
     if (PUBLIC.has(target.address)) return { ...target, address: "127.0.0.1", port: server.port! };
     if (options.origins && target.address === "127.0.0.1") return target;
@@ -112,9 +148,9 @@ function net(options: NetOptions = {}) {
   };
   const dialer: OutboundDialer = {
     fetch(target, request) { dials.push(target); return real.fetch(local(target), request); },
-    socket(target, path, protocols) { dials.push(target); return real.socket(local(target), path, protocols); },
+    socket(target, path, protocols) { dials.push(target); return (target.address === SILENT ? quiet : real).socket(local(target), path, protocols); },
   };
-  const dns: Record<string, Answer> = { "api.example.org": [API], "other.example.org": [OTHER], "files.example.org": [API], "x.example.net": [V6], ...options.dns };
+  const dns: Record<string, Answer> = { "silent.example.net": [SILENT], "api.example.org": [API], "other.example.org": [OTHER], "files.example.org": [API], "x.example.net": [V6], ...options.dns };
   const scope: NetScope = {
     label: "Fixture",
     entries: (options.hosts ?? DECLARED).map(entry),
@@ -472,6 +508,68 @@ describe("sockets", () => {
     ws.close(1000, "done");
     expect(await closed).toBe(1000);
     expect(() => ws.send("after")).toThrow("plugin Fixture can't send: its socket to api.example.org is closed");
+  });
+
+  test("ping: the server's pong comes to the pong listener; a ping from the server is answered by the host and told to the ping listener", async () => {
+    const { socket, failures } = net();
+    const ws = await socket("wss://api.example.org/ws-ping");
+    const pings: string[] = [];
+    const pongs: string[] = [];
+    ws.onPing((data) => pings.push(new TextDecoder().decode(data)));
+    ws.onPong((data) => pongs.push(new TextDecoder().decode(data)));
+    ws.ping("are you there");
+    await waitFor(() => pongs.length === 1);
+    expect(pongs).toEqual(["are you there"]);
+    // The server's own ping (sent as it opened, maybe before the listener was set: a ping is not kept for one) was answered.
+    await waitFor(() => seen.pongs.includes("from the server"));
+    ws.ping(new Uint8Array([1, 2, 3]));
+    await waitFor(() => pongs.length === 2);
+    expect(() => ws.ping("x".repeat(126))).toThrow("plugin Fixture may ping with at most 125 bytes");
+    ws.terminate();
+    expect(() => ws.ping()).toThrow("plugin Fixture can't ping: its socket to api.example.org is closed");
+    expect(failures).toEqual([]);
+    void pings;
+  });
+
+  test("terminate cuts the connection at once and tells the close listener (1006)", async () => {
+    const { socket } = net();
+    const before = seen.wsClosed;
+    const ws = await socket("wss://api.example.org/ws");
+    const closes: [number, string][] = [];
+    ws.onClose((code, reason) => closes.push([code, reason]));
+    ws.terminate();
+    expect(closes).toEqual([[1006, ""]]);
+    expect(() => ws.send("after")).toThrow("its socket to api.example.org is closed");
+    await waitFor(() => seen.wsClosed > before);
+    ws.terminate(); // again: nothing more
+    ws.close();
+    await Bun.sleep(50);
+    expect(closes).toEqual([[1006, ""]]);
+  });
+
+  test("a close the server never answers is cut after NET_CLOSE_WAIT_MS, its listener told (1006): a messenger's stop waits no longer", async () => {
+    const { socket } = net();
+    const closedBefore = silentSeen.closed;
+    const ws = await socket("wss://silent.example.net/ws");
+    const told = new Promise<[number, string, number]>((resolve) => ws.onClose((code, reason) => resolve([code, reason, Date.now()])));
+    const started = Date.now();
+    ws.close(1000, "stopping");
+    expect(() => ws.send("after")).toThrow("its socket to silent.example.net is closed");
+    const [code, reason, at] = await told;
+    expect([code, reason]).toEqual([1006, ""]);
+    expect(at - started).toBeGreaterThanOrEqual(NET_CLOSE_WAIT_MS - 50);
+    expect(at - started).toBeLessThan(NET_CLOSE_WAIT_MS + 1_000);
+    await waitFor(() => silentSeen.closed > closedBefore);
+  }, 10_000);
+
+  test("a close the server answers is told with its code at once, not after the wait", async () => {
+    const { socket } = net();
+    const ws = await socket("wss://api.example.org/ws");
+    const told = new Promise<number>((resolve) => ws.onClose((code) => resolve(code)));
+    const started = Date.now();
+    ws.close(4001, "bye");
+    expect(await told).toBe(4001);
+    expect(Date.now() - started).toBeLessThan(NET_CLOSE_WAIT_MS);
   });
 
   test("a refused upgrade is said with the host only", async () => {

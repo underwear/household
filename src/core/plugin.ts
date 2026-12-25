@@ -127,6 +127,14 @@ export const NET_MESSAGE_MAX_BYTES = 64 * 1024 * 1024;
 /** The most messages, and bytes, a socket keeps for a message listener not set yet. */
 export const NET_QUEUE_MESSAGES = 256;
 export const NET_QUEUE_BYTES = 4 * 1024 * 1024;
+/**
+ * How long a socket the plugin closes (`PluginSocket.close`) waits for the server's answer to its close before the
+ * connection is cut (`terminate`): short, so a messenger's `stop()` that waits for its close listener returns well
+ * within its 5 s (obligation O6).
+ */
+export const NET_CLOSE_WAIT_MS = 1_000;
+/** The most a ping's or pong's data may be (a control frame's payload). */
+export const NET_PING_MAX_BYTES = 125;
 
 /**
  * A request of `ctx.net.fetch`: its method, headers and body (a `host` header is always Household's), and how the host
@@ -172,9 +180,24 @@ export interface PluginSocket {
   /** The subprotocol the server chose, or "". */
   readonly protocol: string;
   send(data: string | Uint8Array | ArrayBuffer): void;
+  /**
+   * Closes it with the closing handshake: the close listener is told once the server answers, or, when it does not
+   * within `NET_CLOSE_WAIT_MS`, once the connection is cut then (1006).
+   */
   close(code?: number, reason?: string): void;
+  /** Cuts the connection at once, with no closing handshake: the close listener is told (1006). */
+  terminate(): void;
+  /**
+   * Sends a ping (its data at most `NET_PING_MAX_BYTES`): the server's pong comes to the pong listener. A messenger
+   * that hears no pong in time takes the connection for dead, and terminates it.
+   */
+  ping(data?: string | Uint8Array): void;
   onMessage(listener: (data: string | Uint8Array) => void): void;
   onClose(listener: (code: number, reason: string) => void): void;
+  /** A ping from the server (answered with a pong by the host, as the protocol wants), told after it is answered. */
+  onPing(listener: (data: Uint8Array) => void): void;
+  /** A pong from the server (to a ping of the plugin's, or one the server sent unasked). */
+  onPong(listener: (data: Uint8Array) => void): void;
 }
 
 /** `ctx.net`: each member there with its grant only. */

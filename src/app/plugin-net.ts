@@ -1,7 +1,7 @@
 import { HouseholdError } from "../core/errors";
 import { crossOriginHeaders, dropBodyHeaders, isRedirectStatus, outboundCovers, outboundTarget, redirectedMethod, type OutboundEntry, type OutboundOrigin, type OutboundRefusal, type OutboundTarget } from "../core/outbound";
 import {
-  NET_BODY_BYTES, NET_BODY_MAX_BYTES, NET_FOLLOW_MAX, NET_MESSAGE_BYTES, NET_MESSAGE_MAX_BYTES, NET_QUEUE_BYTES, NET_QUEUE_MESSAGES, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS,
+  NET_BODY_BYTES, NET_BODY_MAX_BYTES, NET_CLOSE_WAIT_MS, NET_FOLLOW_MAX, NET_MESSAGE_BYTES, NET_PING_MAX_BYTES, NET_MESSAGE_MAX_BYTES, NET_QUEUE_BYTES, NET_QUEUE_MESSAGES, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS,
   type PluginFetchInit, type PluginSocket, type PluginSocketOptions,
 } from "../core/plugin";
 import type { DialRequest, OutboundDialer, PinnedTarget } from "../infra/outbound";
@@ -306,17 +306,25 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     let closed = false;
     let messageListener: ((data: string | Uint8Array) => void) | undefined;
     let closeListener: ((code: number, reason: string) => void) | undefined;
+    let pingListener: ((data: Uint8Array) => void) | undefined;
+    let pongListener: ((data: Uint8Array) => void) | undefined;
     /** How it closed, once it has (before a close listener was set, it is told when one is). */
     let closedWith: { code: number; reason: string } | undefined;
     const queue: (string | Uint8Array)[] = [];
     let queued = 0;
     /** Fails the wait for the socket to open (the generation ended meanwhile, or the time is up). */
     let failOpen: ((error: unknown) => void) | undefined;
+    /** The plugin's close waits this long for the server's answer, then the connection is cut (`NET_CLOSE_WAIT_MS`). */
+    let closeWait: ReturnType<typeof setTimeout> | undefined;
+    const cut = () => {
+      clearTimeout(closeWait);
+      // Bun's WebSocket cuts the connection at once with `terminate` (no closing handshake to wait for); not in the DOM's type.
+      try { (ws as unknown as { terminate(): void }).terminate(); } catch { try { ws.close(); } catch { /* already gone */ } }
+    };
     const terminate = () => {
       closed = true;
       open.delete(closer);
-      // Bun's WebSocket cuts the connection at once with `terminate` (no closing handshake to wait for); not in the DOM's type.
-      try { (ws as unknown as { terminate(): void }).terminate(); } catch { try { ws.close(); } catch { /* already gone */ } }
+      cut();
     };
     const closer = () => {
       const failing = failOpen;
@@ -327,6 +335,7 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     open.add(closer);
     const tellClosed = (code: number, reason: string) => {
       if (closedWith) return;
+      clearTimeout(closeWait);
       closedWith = { code, reason };
       if (closeListener && scope.alive()) { const listener = closeListener; scope.enter("its socket's close listener", () => listener(code, reason)); }
     };
@@ -371,23 +380,57 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
       queue.push(data);
       queued += bytes;
     };
+    // A ping (Bun answers it with its pong itself) and a pong, each told as a copy of its data: a control frame's, at most 125 bytes.
+    const control = (what: "ping" | "pong") => (event: Event) => {
+      const listener = what === "ping" ? pingListener : pongListener;
+      if (closed || !scope.alive() || !listener) return;
+      const raw = (event as MessageEvent).data as unknown;
+      const data = raw instanceof Uint8Array ? new Uint8Array(raw) : raw instanceof ArrayBuffer ? new Uint8Array(raw.slice(0)) : typeof raw === "string" ? new TextEncoder().encode(raw) : new Uint8Array();
+      scope.enter(`its socket's ${what} listener`, () => listener(data.byteLength > NET_PING_MAX_BYTES ? data.slice(0, NET_PING_MAX_BYTES) : data));
+    };
+    ws.addEventListener("ping", control("ping"));
+    ws.addEventListener("pong", control("pong"));
     ws.onerror = () => {};
     ws.onclose = (event: CloseEvent) => {
       const wasOpen = !closed;
       closed = true;
       open.delete(closer);
+      clearTimeout(closeWait);
       if (wasOpen) tellClosed(event.code, event.reason);
+    };
+    /** Its listener told how it closed, as the plugin cut it (or its close went unanswered): 1006, no handshake. */
+    const cutByPlugin = () => {
+      if (closed && closeWait === undefined) return;
+      closed = true;
+      open.delete(closer);
+      cut();
+      tellClosed(1006, "");
     };
     return Object.freeze({
       get protocol() { return ws.protocol; },
       send(data: string | Uint8Array | ArrayBuffer) {
         live();
-        if (closed) throw fail(`can't send: its socket to ${target.authority} is closed`);
+        if (closed || closeWait !== undefined) throw fail(`can't send: its socket to ${target.authority} is closed`);
         ws.send(typeof data === "string" || data instanceof ArrayBuffer ? data : new Uint8Array(data));
       },
       close(code?: number, reason?: string) {
-        if (closed) return;
-        ws.close(code, reason);
+        if (closed || closeWait !== undefined) return;
+        // The closing handshake, waited for a moment only: a server that never answers it is cut (`NET_CLOSE_WAIT_MS`).
+        closeWait = setTimeout(cutByPlugin, NET_CLOSE_WAIT_MS);
+        closeWait.unref?.();
+        try { ws.close(code, reason); } catch { cutByPlugin(); }
+      },
+      terminate() {
+        if (closed && closeWait === undefined) return;
+        cutByPlugin();
+      },
+      ping(data?: string | Uint8Array) {
+        live();
+        if (closed || closeWait !== undefined) throw fail(`can't ping: its socket to ${target.authority} is closed`);
+        const bytes = data === undefined ? new Uint8Array() : typeof data === "string" ? new TextEncoder().encode(data) : data instanceof Uint8Array ? new Uint8Array(data) : undefined;
+        if (!bytes) throw fail("may ping with text or bytes only");
+        if (bytes.byteLength > NET_PING_MAX_BYTES) throw fail(`may ping with at most ${NET_PING_MAX_BYTES} bytes`);
+        (ws as unknown as { ping(data?: Uint8Array): void }).ping(bytes);
       },
       onMessage(listener: (data: string | Uint8Array) => void) {
         live();
@@ -400,6 +443,8 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
         closeListener = listener;
         if (closedWith) { const { code, reason } = closedWith; scope.enter("its socket's close listener", () => listener(code, reason)); }
       },
+      onPing(listener: (data: Uint8Array) => void) { live(); pingListener = listener; },
+      onPong(listener: (data: Uint8Array) => void) { live(); pongListener = listener; },
     });
   }
 
