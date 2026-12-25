@@ -61,10 +61,27 @@ test("a Household that answers while still starting is waited for until it runs,
   const realNow = Date.now;
   Date.now = () => clock;
   try {
-    const never = ensureDaemon({ up: async () => "starting", start: () => { started++; }, log: "/state/daemon.log", say: () => {}, timeoutMs: 10_000, wait: async (ms) => { clock += ms; } });
+    const never = ensureDaemon({ up: async () => "starting", start: () => { started++; }, log: "/state/daemon.log", say: () => {}, startingMs: 10_000, wait: async (ms) => { clock += ms; } });
     expect(await never.then(() => "", (error: Error) => error.message)).toBe("Household did not finish starting within 10 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard` again (what is set up so far is kept)");
   } finally { Date.now = realNow; }
   expect(started).toBe(0);
+});
+
+test("one that answers in time but takes minutes to finish starting (its first reload boots every bot) is waited for, saying so about every 15 s, and started once", async () => {
+  let clock = 0, started = 0;
+  const said: string[] = [];
+  // Silent for 20 s, then starting for four minutes: past the 60 s it has to answer, within the five once it has.
+  const up = async () => (started === 0 || clock < 20_000 ? undefined : clock < 260_000 ? "starting" as const : "running" as const);
+  await ensureDaemon({ up, start: () => { started++; }, log: "/state/daemon.log", say: (text) => void said.push(text), wait: async (ms) => { clock += ms; }, now: () => clock });
+  expect(started).toBe(1);
+  expect(said[0]).toBe("Starting Household in the background (its log: /state/daemon.log)…");
+  // Said from when it answers (20 s), then every 15 s until it runs (260 s).
+  expect(said.slice(1)).toEqual(Array.from({ length: 16 }, (_, n) => `Household is still starting (${20 + 15 * n} s)…`));
+  // Past the five minutes once it answered: the existing words, and still no second start.
+  clock = 0;
+  const stuck = await ensureDaemon({ up: async () => (clock < 20_000 ? undefined : "starting"), start: () => { started++; }, log: "/state/daemon.log", say: () => {}, wait: async (ms) => { clock += ms; }, now: () => clock }).then(() => "", (error: Error) => error.message);
+  expect(stuck).toBe("Household did not finish starting within 300 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard` again (what is set up so far is kept)");
+  expect([started, clock]).toEqual([2, 320_000]);
 });
 
 test("a plugin off, failed or unknown is said before anything is started", async () => {

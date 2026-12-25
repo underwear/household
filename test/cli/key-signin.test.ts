@@ -221,7 +221,7 @@ test("a Household still starting is waited for until it runs, never started agai
   await daemon.stop();
   // One that answers but never runs: the bounded wait, then its words; nothing started.
   await fakeDaemon(paths, { startingFor: Infinity });
-  const stuck = deps(paths, config, spies.sources, [], () => ensureDaemon({ up: () => daemonState(paths.socket), start: () => { started++; }, log: "/state/daemon.log", say: () => {}, timeoutMs: 50, wait: () => Bun.sleep(5), again: "run this again" }));
+  const stuck = deps(paths, config, spies.sources, [], () => ensureDaemon({ up: () => daemonState(paths.socket), start: () => { started++; }, log: "/state/daemon.log", say: () => {}, startingMs: 50, wait: () => Bun.sleep(5), again: "run this again" }));
   await expect(keySignin(stuck.keyDeps, "codex-chatgpt", "fresh")).rejects.toThrow("Household did not finish starting within 0 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run this again");
   expect(started).toBe(0);
   expect(spies.started).toEqual([]);
