@@ -2,6 +2,7 @@ import type { SubscriptionMarker } from "./agent";
 import type { BackupData } from "./backup-data";
 import type { AgentKey, Provider } from "./keys";
 import type { Endpoint } from "./network-policy";
+import type { SigninSetup } from "./onboarding";
 
 /*
  * Credential sources: where the value behind a harness's sign-in keys comes from. Such a key's value is a marker
@@ -150,8 +151,6 @@ export interface LiveCredentialSource {
    * and all. Refuses a name that is no key's, never a path outside its folder.
    */
   forget?(key: string): Promise<void>;
-  /** Today's reminder in its bots' chats that key `key`'s sign-in ends (`last`: the day of the one before). */
-  reminder?(key: string, info: SigninInfo, now: number, last: string | undefined): { day: string; text: string } | undefined;
   /** Every job of it under way has ended (a shutdown waits: a renewal's tokens may be the only live ones until saved). */
   idle?(): Promise<void>;
   stop?(): Promise<void>;
@@ -180,6 +179,13 @@ export interface CredentialSource {
   readonly connect?: SigninMint["kind"];
   /** What signing in through it means for the owner, said once before a sign-in starts (plain sentences). */
   readonly about?: readonly string[];
+  /** How setup offers its sign-in (the admin's setup and Keys, `house onboard`); absent: setup offers none. */
+  readonly setup?: SigninSetup;
+  /**
+   * How many days before a sign-in ends its bots' chats are reminded, once a day, in core's words
+   * (`app/signin-reminders.ts`); absent: never.
+   */
+  readonly remindDays?: number;
   /**
    * Its data in a backup (core/backup-data.ts), in its folder: `{key}` paths for its keys. `excluded`: a restored
    * Household signs in again (its keys say so).

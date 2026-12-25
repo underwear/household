@@ -71,7 +71,7 @@ test("a capability-only secret: who gets it is chosen, its capabilities ticked, 
 });
 
 test("provider keys can be restricted to the only existing workspace, excluding future workspaces", () => {
-  const key = { name: "claude", provider: "anthropic" as const, kind: "subscription", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, note: null, pets: [], houses: ["work"], allowOverage: false, allowance: null, accountConnectors: false, signin: null };
+  const key = { name: "claude", provider: "anthropic" as const, kind: "subscription", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, note: null, pets: [], houses: ["work"], allowOverage: false, allowance: null, accountConnectors: false, signin: null, source: null };
   expect(renderToStaticMarkup(<KeyDialog houses={["work", "home"]} providers={["anthropic"]} keyView={key} onClose={() => {}} save={async () => {}} />)).toContain("Only bots in work.");
   expect(renderToStaticMarkup(<KeyDialog houses={["work"]} providers={["anthropic"]} onClose={() => {}} save={async () => {}} />)).toContain(">Workspaces<");
 });

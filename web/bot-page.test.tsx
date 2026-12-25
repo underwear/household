@@ -180,7 +180,7 @@ test("sideworkers sit under the bot that started them, not beside it as bots", (
   const ownWorkspace = { ...house, pets: [worker, ...house.pets] };
   const order = withWorkers(ownWorkspace.pets).map((pet) => pet.name);
   expect(order.indexOf("sw-test")).toBe(order.indexOf("owl") + 1);
-  const overview = renderToStaticMarkup(<WorkspaceOverviewPage house={ownWorkspace} />);
+  const overview = renderToStaticMarkup(<WorkspaceOverviewPage house={ownWorkspace} agents={[]} />);
   expect(overview).toContain('<span class="sideworker-branch" aria-hidden="true">↳</span>');
   expect(overview).toMatch(/href="\/workspaces\/work\/sideworkers" class="stat">.*<span class="stat-value">1<\/span>/); // the workspace's tile
   const cards = renderToStaticMarkup(<BotsPage house={ownWorkspace} ask={() => {}} save={async () => {}} agents={[]} capacity={capacity} />);

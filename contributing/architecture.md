@@ -448,6 +448,13 @@ Three checks, each in its own place:
   starts a source (a refresh rotates the refresh token: two processes would lose one). With no daemon, a sign-in from
   the CLI starts one in the background first (`ensureDaemon`, as onboarding does); `house key rm` holds the instance
   lock and deletes a removed key's folder from the sources' declared `folder`, starting none (`cli/signin.ts`).
+  What the owner sees of harnesses and sign-ins is drawn from declarations too, never from vendor code in core, the
+  web or the CLI: a harness's `label` and `description`, the providers and pasted keys setup offers (`setup`), a
+  source's sign-in for setup (`setup`), its flow kind (`connect`) and what signing in means (`about`). Core composes
+  setup's catalog (`setupCatalog` in `core/onboarding.ts`, served in `/api/me` and given to `house onboard`); the web
+  has one sign-in dialog per flow kind (`web/components/signin.tsx`), and `house onboard` says what to run for a pasted
+  key, running nothing. A sign-in's last days are told in its bots' chats in core's words
+  (`app/signin-reminders.ts`), for a source that declares `remindDays`.
   For subscription keys the gateway reads the provider's allowance headers (`AgentAdapter.allowance`,
   `app/key-allowances.ts`) and refuses requests past the allowance unless the owner allows overage.
 - **Owner secrets** (`core/secrets.ts`) name exact hosts, an environment variable and a header. The bot sees

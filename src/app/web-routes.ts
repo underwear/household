@@ -51,13 +51,13 @@ import { channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds, type Platf
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
-import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, KeyView, MeView, SigninSourceView, SourceSigninStateView, SourceSigninView, WriteView } from "./web-views";
+import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, CodeSigninProgressView, CodeSigninView, DeviceLoginView, HouseView, KeysView, KeyView, MeView, SigninSourceView, SourceSigninStateView, SourceSigninView, WriteView } from "./web-views";
 import type { SigninAccount } from "../core/credential-source";
 import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
-import { DEFAULT_BOT, SETUP_FEATURES, PROVIDERS as SETUP_PROVIDERS, defaultBotSize } from "../core/onboarding";
+import { DEFAULT_BOT, SETUP_FEATURES, defaultBotSize, setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { assertName } from "../core/names";
 import type { AlsoChannel } from "../infra/config-store";
 import type { Allowance } from "../core/allowance";
@@ -193,6 +193,8 @@ export interface WebRoutesDeps {
   chatWatchers?: ReadonlyMap<string, WatchChats>;
   /** New sign-ins, by source id (`SourceSignins`): the daemon's one place that makes them. */
   sourceSignins?: SourceSignins;
+  /** What setup offers for a model (`setupCatalogOf`); absent: the harnesses' pasted keys alone, no sign-ins. */
+  setup?: SetupCatalog;
   /** A key's sign-in as its source last saved it (whose, until when); undefined for a pasted key. */
   signins?: (key: string) => KeySignin | undefined;
   /** Removes what the credential sources hold for a key, if any. */
@@ -236,7 +238,7 @@ type Route = [method: string, pattern: RegExp, handle: (call: Call) => Promise<R
 const nameBody = z.strictObject({ name: z.string() });
 /** A sign-in started: its key, and the note of a new one where its source takes one (`house key signin … --note`). */
 const signinBody = z.strictObject({ key: z.string(), note: z.string().max(500).optional() });
-/** A ChatGPT sign-in: its key, and the note of a new one (`house key codex <name> --note`). */
+/** A ChatGPT sign-in: its key, and the note of a new one (`house key signin codex-chatgpt <name> --note`). */
 const deviceLoginBody = z.strictObject({ name: z.string(), note: z.string().max(500).optional() });
 const codeBody = z.strictObject({ code: z.string().min(1).max(1100) });
 const hostBody = z.strictObject({ host: z.string() });
@@ -379,8 +381,17 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (problem) throw new HouseholdError(problem);
   };
 
-  const agents: AgentView[] = [...deps.agents.values()].map(({ name, models, defaultModel, modes, settings, providers, listModels, modelOptions, terminalSnapshot }) => ({
+  const setup = deps.setup ?? setupCatalog(deps.agents.values(), []);
+  /** A source's sign-in as setup offers it: its service, and its name for the account's connectors. */
+  const signinOf = (source: string) => {
+    const input = setup.methods.find((method) => method.input.kind === "signin" && method.input.source === source)?.input;
+    return input?.kind === "signin" ? { service: input.service, connectors: input.connectors ?? null } : undefined;
+  };
+  const agents: AgentView[] = [...deps.agents.values()].map(({ name, label, description, accepts, models, defaultModel, modes, settings, providers, listModels, modelOptions, terminalSnapshot }) => ({
     name,
+    label,
+    description: description ?? null,
+    accountSignin: accepts?.flatMap((use) => (use.accountConnectors ? signinOf(use.source) ?? [] : []))[0] ?? null,
     terminal: !!terminalSnapshot,
     models,
     defaultModel,
@@ -705,8 +716,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const provider = newKey?.provider ?? household.keys.find((key) => key.name === keyName)?.provider;
     if (!newKey && !provider) throw new NotFoundError(`no key '${keyName}'`);
     if (newKey && household.keys.some((key) => key.name === keyName)) throw new HouseholdError(`key '${keyName}' exists already`);
-    const agent = SETUP_PROVIDERS.find((each) => each.id === provider)?.harness;
-    if (!agent) throw new HouseholdError(`setup runs Claude or OpenAI keys, not ${shownName(provider ?? "", "provider")}`);
+    const agent = setup.providers.find((each) => each.id === provider)?.harness;
+    if (!agent) throw new HouseholdError(`Setup adds keys for ${setup.providers.map((each) => each.label).join(" or ") || "no provider"} only, not ${shownName(provider ?? "", "provider")}`);
     // The channel, checked with its service before anything is written.
     let channel: { fields: { kind: string; chat: string } & Record<string, string>; also: AlsoChannel[]; owner: { platform: string; id: string }; listen?: string } | undefined;
     if (body.channel && "telegram" in body.channel) {
@@ -786,6 +797,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       await sourceSignins().cancelKey(source!, key!, signin ?? undefined);
       return json({});
     }],
+    // TODO(v0.24): remove these aliases; `house key signin` and `house onboard` use `/api/sources/…` since v0.22, the web since v0.23.
     // The routes before sign-ins were found by source id, for one release (`LEGACY_SIGNIN_WORDS`): a device sign-in's
     // under `/api/onboarding/<word>/login`, a code sign-in's under `/api/keys/<word>/signin` and `/api/keys/:key/<word>-signin`.
     ["POST", /^\/api\/onboarding\/([a-z]+)\/login$/, async ({ params: [word], request }) => {
@@ -802,7 +814,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["POST", /^\/api\/keys\/([a-z]+)\/signin$/, async ({ params: [word], request }) => {
       const { name } = await bodyOf(request, nameBody);
       const started = await sourceSignins().start(legacySource(word!, "code"), name);
-      return json({ id: started.id, url: started.url } satisfies ClaudeSigninView, 201);
+      return json({ id: started.id, url: started.url } satisfies CodeSigninView, 201);
     }],
     ["POST", /^\/api\/keys\/([a-z]+)\/signin\/([^/]+)$/, async ({ params: [word, id], request }) => {
       const { code } = await bodyOf(request, codeBody);
@@ -818,7 +830,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const source = legacySource(word!, "code");
       return signedIn(source, await sourceSignins().finishKey(source, name!, code));
     }],
-    ["GET", /^\/api\/keys\/([^/]+)\/([a-z]+)-signin$/, async ({ params: [name, word] }) => json(sourceSignins().codeProgress(legacySource(word!, "code"), name!) satisfies ClaudeSigninProgressView)],
+    ["GET", /^\/api\/keys\/([^/]+)\/([a-z]+)-signin$/, async ({ params: [name, word] }) => json(sourceSignins().codeProgress(legacySource(word!, "code"), name!) satisfies CodeSigninProgressView)],
     ["DELETE", /^\/api\/keys\/([^/]+)\/([a-z]+)-signin$/, async ({ params: [name, word] }) => {
       await sourceSignins().cancelKey(legacySource(word!, "code"), name!);
       return json({});
@@ -964,7 +976,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { files } = await petSkills(house!, pet!); const b = await bodyOf(request, z.strictObject({path:z.string(), revision:z.string()}));
       return json(await files.delete(b.path, b.revision));
     }],
-    ["GET", /^\/api\/me$/, async () => json({ version: deps.version, state: deps.state(), agents, channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, reservedEnv: deps.config.reservedEnv, noteMax: NOTE_MAX, host } satisfies MeView)],
+    ["GET", /^\/api\/me$/, async () => json({ version: deps.version, state: deps.state(), agents, channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, setup, reservedEnv: deps.config.reservedEnv, noteMax: NOTE_MAX, host } satisfies MeView)],
     ["GET", /^\/api\/agents\/([^/]+)\/models$/, async ({ request, params: [agent] }) => {
       const key = new URL(request.url).searchParams.get("key");
       if (!key) throw new HouseholdError("choose a key before loading native models");

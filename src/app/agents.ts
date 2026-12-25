@@ -1,6 +1,7 @@
 import { profileOf, roleOf } from "../core/agent-profile";
 import type { ChannelKinds } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
+import { setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { systemPrompt, type ContributedSection, type PromptRole } from "../core/prompts";
 import { codexAppServer } from "../agent-adapters/codex-app-server";
 import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
@@ -45,6 +46,9 @@ export function knownCredentialSources(agents: Agents = knownAgents()): Credenti
  * `/api/onboarding/<word>/login…` (device sign-ins). Each names its source's id.
  */
 export const LEGACY_SIGNIN_WORDS: ReadonlyMap<string, string> = new Map([["claude", claudeSignin.id], ["codex", codexSubscription.id]]);
+
+/** What setup offers for a model (the admin's setup and Keys, `house onboard`), from the declarations of `agents` and their sources. */
+export const setupCatalogOf = (agents: Agents = knownAgents()): SetupCatalog => setupCatalog(agents.values(), knownCredentialSources(agents));
 
 /** The environment variable name prefixes the harnesses of `agents` keep for themselves (`AgentAdapter.reservedEnv`), each once. */
 export const reservedEnvOf = (agents: Agents = knownAgents()): string[] => [...new Set([...agents.values()].flatMap((agent) => agent.reservedEnv ?? []))];

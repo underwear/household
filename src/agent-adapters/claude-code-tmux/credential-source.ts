@@ -351,7 +351,7 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       if (ended || state.foreign.has(name)) {
         if (!usable(name, credentials)) {
           options.ended?.(name);
-          options.log?.(`Claude sign-in '${name}' has ended: its bots get no answers from Claude until it is signed in again (house key claude ${name})`);
+          options.log?.(`Claude sign-in '${name}' has ended: its bots get no answers from Claude until it is signed in again (house key signin claude-signin ${name})`);
         }
         later(within(60 * 60_000, credentials), () => keep(name, org, false));
       } else {
@@ -367,35 +367,13 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       await publish(name, alive);
       options.log?.(alive
         ? `Claude sign-in '${name}': renewal failed; its token holds for now, retrying in 5 minutes`
-        : `Claude sign-in '${name}' has no live token: its bots get no answers from Claude; retrying in 5 minutes (or sign in again: house key claude ${name})`);
+        : `Claude sign-in '${name}' has no live token: its bots get no answers from Claude; retrying in 5 minutes (or sign in again: house key signin claude-signin ${name})`);
       later(within(RETRY_MS, alive ? stored : undefined), () => keep(name, org, false));
     }
   };
 
   await Promise.all(keys.map(({ name, value }) => keep(name, parseSigninMarker(value)!, true)));
   return { stop() { stopped = true; for (const timer of timers) clearTimeout(timer); timers.clear(); } };
-}
-
-const DAY_MS = 86_400_000;
-const escapeHtml = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-/** How long before a sign-in ends its bots' owners hear of it, once a day. */
-export const REMIND_DAYS = 5;
-
-/**
- * Today's reminder for sign-in `key` (its bots' chats say it), or undefined: none until its last days, one a day
- * then (`last`: the day of the one said before, `YYYY-MM-DD`), and one when it has ended.
- */
-export function signinReminder(key: string, info: Pick<ClaudeSigninInfo, "endsAt" | "email">, now: number, last: string | undefined): { day: string; text: string } | undefined {
-  if (info.endsAt === undefined) return undefined;
-  const day = new Date(now).toISOString().slice(0, 10);
-  if (last === day) return undefined;
-  const left = info.endsAt - now;
-  if (left > REMIND_DAYS * DAY_MS) return undefined;
-  const again = `Sign in again: Keys → ${key} → Sign in again, or <code>house key claude ${key}</code>.`;
-  if (left <= 0) return { day, text: `Claude sign-in <b>${key}</b> has ended: bots on it get no answers from Claude. ${again}` };
-  const days = Math.ceil(left / DAY_MS);
-  const when = new Date(info.endsAt).toLocaleDateString("en", { day: "numeric", month: "short" });
-  return { day, text: `Claude sign-in <b>${key}</b>${info.email ? ` (${escapeHtml(info.email)})` : ""} ends ${days === 1 ? "tomorrow" : `in ${days} days`}, on ${when}: Claude asks for a new sign-in about monthly. ${again}` };
 }
 
 /** Household's Claude sign-ins, as their harness declares them. */
@@ -414,6 +392,9 @@ export const claudeSignin: CredentialSource = {
     "Household keeps it fresh; about once a month Claude ends it and Household asks you to sign in again.",
     "It's Household's own sign-in: your Claude on this computer stays as it is.",
   ],
+  setup: { keyName: "claude", recommended: true, connectors: "claude.ai connectors", description: "Pro, Max or Team. Your bots also get this account's claude.ai connectors. Sign in again about once a month." },
+  // Claude ends a sign-in about a month after it was made: its bots' chats hear of it in its last days.
+  remindDays: 5,
   backup: { kind: "excluded", label: "Claude sign-in", why: "each renewal (every few hours) kills the tokens before it, so a copy is dead within hours" },
   start: startClaudeSignins,
 };
@@ -447,7 +428,6 @@ function startClaudeSignins(deps: CredentialSourceDeps): LiveCredentialSource {
     info: (key) => store.infoNow(key),
     mint: { kind: "code", flow: signins },
     forget: (key) => state.lock(key, () => store.remove(key)), // after any renewal of it
-    reminder: signinReminder,
     idle: () => state.idle(),
     stop: () => signins.stop(),
   };

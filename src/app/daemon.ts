@@ -113,7 +113,7 @@ import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
 import { cronTools } from "./cron-tools";
 import { sourceUseOf, type AgentAdapter } from "../core/agent";
-import { DEFAULT_AGENT, knownAgents, knownCredentialSources, lapseNoticeTargets, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, knownAgents, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -140,6 +140,7 @@ import { COMPILED, releaseShare } from "../infra/release";
 import { WebAuth } from "./web-auth";
 import { webRoutes, type ApiHandler } from "./web-routes";
 import { Onboarding } from "./onboarding";
+import { signinReminder } from "./signin-reminders";
 import { readPetLog } from "./pet-logs";
 import { backUpBeforeMigrating, backUpDatabase, migrateHousehold } from "./migrations";
 import { volumeRequestTool, withoutOverlappingVolumes } from "./volumes";
@@ -2785,6 +2786,7 @@ export async function startDaemon(deps: DaemonDeps) {
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates()],
         allowances: (key) => allowances.of(key),
         sourceSignins,
+        setup: setupCatalogOf(agents),
         // Whose each sign-in is, from the first source that holds one of that name.
         signins: (key) => signinInfo(sources, key),
         forgetSignin: (key) => forgetSignin(sources, key),
@@ -3180,16 +3182,17 @@ export async function startDaemon(deps: DaemonDeps) {
   houseInboxes.start();
   lifecycles?.start();
   const stopSweeping = sweepInboxes(inboxes, events);
-  // A sign-in's last days are said in its bots' chats, once a day (one bot per workspace says it), by a source that reminds.
+  // A sign-in's last days are said in its bots' chats, once a day (one bot per workspace says it), for a source that
+  // reminds, in core's words (app/signin-reminders.ts).
   const remindSignins = async () => {
     const household = appliedHousehold;
     if (!household) return;
     for (const { source, live } of sources) {
-      if (!live.reminder) continue;
+      if (source.remindDays === undefined) continue;
       for (const key of household.keys.filter((key) => namesSource(source, key))) {
         const info = live.info(key.name);
         const said = `${source.id}.reminded.v1.${key.name}`;
-        const reminder = info && live.reminder(key.name, info, Date.now(), records.get(said));
+        const reminder = info && signinReminder(source, key.name, info, Date.now(), records.get(said));
         if (!reminder) continue;
         const tellers = new Map<string, string>();
         for (const pet of placed) if (pet.key === key.name && roleOf(pet) !== "scout" && !tellers.has(pet.house)) tellers.set(pet.house, pet.pet);

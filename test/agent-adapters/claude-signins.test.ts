@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { keyUse } from "../../src/core/agent";
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { ClaudeSignins, SigninState, SigninStore, signinReminder, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { ClaudeSignins, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import type { SigninVm } from "../../src/core/credential-source";
 import { credentialsFile, type ClaudeCredentials } from "../../src/agent-adapters/claude-code-tmux/signin";
 import { petKeys } from "../../src/app/keys";
@@ -221,20 +221,6 @@ test("Household's own sign-in VM is a subject of its own: its narrow allowlist, 
   ];
   expect(decide(rules, { house: "household-auth", pet: "u-1" }, { host: "platform.claude.com", port: 443 })).toMatchObject({ verdict: "allow", intercept: false });
   expect(decide(rules, { house: "household-auth", pet: "u-1" }, { host: "example.com", port: 443 })).toMatchObject({ verdict: "deny" });
-});
-
-test("reminders: none until the last five days, then one a day, and one once the sign-in has ended", () => {
-  const now = Date.UTC(2026, 11, 1, 12);
-  const info = (days: number) => ({ email: "me@example.com", endsAt: now + days * 24 * HOUR });
-  expect(signinReminder("claude", info(10), now, undefined)).toBeUndefined();
-  const soon = signinReminder("claude", info(3), now, undefined)!;
-  expect(soon.day).toBe("2026-12-01");
-  expect(soon.text).toContain("ends in 3 days");
-  expect(soon.text).toContain("house key claude claude");
-  expect(signinReminder("claude", info(3), now, "2026-12-01")).toBeUndefined(); // said today already
-  expect(signinReminder("claude", info(0.5), now, "2026-11-30")!.text).toContain("ends tomorrow");
-  expect(signinReminder("claude", info(-1), now, "2026-11-30")!.text).toContain("has ended");
-  expect(signinReminder("claude", { email: "me@example.com" }, now, undefined)).toBeUndefined();
 });
 
 test("a failing renewal is tried again in 5 minutes whatever reloads come (each makes a keeper of its own); an ended sign-in boots no VM", async () => {
