@@ -1,8 +1,9 @@
 import { dirname, join } from "node:path";
-import type { CodeSignin, CredentialKeys, CredentialSource, CredentialSourceDeps, DeviceSignin, Keeper, LiveCredentialSource, SigninInfo } from "../core/credential-source";
+import type { CredentialKeys, CredentialSource, CredentialSourceDeps, Keeper, LiveCredentialSource, SigninInfo, SigninMint } from "../core/credential-source";
 import type { AgentSubject } from "../core/egress";
 import type { Endpoint } from "../core/network-policy";
 import type { ConfigStore } from "../infra/config-store";
+import { removeKeyFolder } from "../infra/key-folders";
 import type { SubjectSpec } from "./gateway";
 
 /*
@@ -62,14 +63,18 @@ export async function forgetSignin(started: readonly StartedSource[], key: strin
   for (const { live } of started) await live.forget?.(key);
 }
 
-/** The first source that signs in by a link out and a code typed back, and that sign-in. */
-export function codeSignin(started: readonly StartedSource[]): { source: CredentialSource; flow: CodeSignin } | undefined {
-  for (const { source, live } of started) if (live.mint?.kind === "code") return { source, flow: live.mint.flow };
-  return undefined;
-}
+/** A source's way to make a new sign-in, found by the source's id (`signinFlows`). */
+export interface SigninFlow { source: CredentialSource; mint: SigninMint }
 
-/** The first source that signs in by a device code, and that sign-in. */
-export function deviceSignin(started: readonly StartedSource[]): { source: CredentialSource; flow: DeviceSignin } | undefined {
-  for (const { source, live } of started) if (live.mint?.kind === "device") return { source, flow: live.mint.flow };
-  return undefined;
+/** The started sources that make new sign-ins, each with its flow, in the registry's order: looked up by source id. */
+export const signinFlows = (started: readonly StartedSource[]): SigninFlow[] =>
+  started.flatMap(({ source, live }) => (live.mint ? [{ source, mint: live.mint }] : []));
+
+/**
+ * Key `key`'s folder deleted in every source's folder beside `configFile` (`<folder>/<key>/`), without starting any
+ * source: a key removed while no daemon runs, so no renewal of it can be under way (whoever calls holds the instance
+ * lock). Read from the sources' declared folders; the name checked before it becomes a path, no link followed.
+ */
+export async function removeSigninFolders(sources: Iterable<Pick<CredentialSource, "folder">>, configFile: string, key: string): Promise<void> {
+  for (const source of sources) await removeKeyFolder(credentialRoot(configFile, source), key);
 }

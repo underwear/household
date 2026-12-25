@@ -74,7 +74,7 @@ test("the API refuses an inbox name that carries its address (bots see the name)
  const {WebAuth}=await import("../../src/app/web-auth");
  const {knownAgents}=await import("../../src/app/agents");
  const {knownChannelKinds,knownPlatforms}=await import("../../src/app/kinds");
- const {channelChecks,messengerSetup}=await import("../../src/app/channel-fields");
+ const {channelChecks}=await import("../../src/app/channel-fields");
  const {Deletions}=await import("../../src/app/deletions");
  const {EventLog}=await import("../../src/infra/event-log");
  const {ConfigStore}=await import("../../src/infra/config-store");
@@ -89,7 +89,7 @@ test("the API refuses an inbox name that carries its address (bots see the name)
  const config=new ConfigStore(path, knownChannelKinds, []), s=new SqliteStore(':memory:');
  const service=new HouseInboxes(s,{post:async()=>{},pet:()=>{}},async()=>({items:[]}),()=>1_000_000,s.inboxEvents);
  const api=webRoutes({auth:new WebAuth(new SqliteStore(":memory:")),config,agents:knownAgents(),channelKinds:knownChannelKinds(),platforms:knownPlatforms(),
-   checks:channelChecks("http://127.0.0.1:1"),messengers:messengerSetup("http://127.0.0.1:1"),apply:async()=>{service.setHouses((await config.load()).houses);},petStates:async()=>[],channelProblem:()=>undefined,
+   checks:channelChecks(),apply:async()=>{service.setHouses((await config.load()).houses);},petStates:async()=>[],channelProblem:()=>undefined,
    removal:{deletions:new Deletions(new SqliteStore(":memory:")),kept:()=>[],vm:()=>undefined,vms:()=>[],heldByHelper:()=>false,roleOf:()=>"bot",homeRefusal:async()=>undefined,sideworkersOf:()=>[],leftBehind:async()=>false,leftNames:async()=>[],incarnation:()=>undefined,nameRole:()=>undefined,nameInUse:()=>undefined,exclusive:(job)=>job(),outcome:(_id,pet)=>({pet,vm:"pending" as const,disk:"pending" as const})},
    state:()=>"running",version:"0",events:new EventLog(join(dir,"events.jsonl"),()=>{}),houseInboxes:service});
  const post=(title:string,name:string)=>api.local(new Request("http://household/api/houses/work/inboxes",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({name,title,channel:"100",pets:["alice"],source:{kind:"rss",url:"https://github.com/acme/secretword/releases.atom"}})}));

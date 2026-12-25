@@ -58,7 +58,7 @@ export function gateRows(source: Source): void {
           expect((await fetch((status.web as { url: string }).url)).status).toBe(200);
           // `house doctor`: nothing wrong (its runtime answers as the pinned one); the endpoint and its owner said, as warnings.
           const msb = async (args: string[]) => ({ ok: true, stdout: args[0] === "--version" ? `msb ${MICROSANDBOX_VERSION}` : "", stderr: "" });
-          const findings = await doctor({ paths: g.paths, config: g.config, agents: g.agents, run: healthy, msb, messengers: { checkBots: async () => [] }, ...(variant === "none bundled" ? { bundled: [] } : {}) });
+          const findings = await doctor({ paths: g.paths, config: g.config, agents: g.agents, run: healthy, msb, ...(variant === "none bundled" ? { bundled: [] } : {}) });
           expect(findings.filter(({ ok }) => !ok)).toEqual([]);
           const warned = findings.filter((finding) => (finding as { warning?: true }).warning).map(({ text }) => text);
           expect(warned).toContainEqual(variant === "none bundled"

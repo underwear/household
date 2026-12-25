@@ -32,7 +32,7 @@ const lockSchema = z.strictObject({
   nonce: z.string().regex(/^[0-9a-f]{32}$/),
   /**
    * What holds it: the daemon, or a command that must not run beside it (an export or `house parked` with it stopped; a
-   * ChatGPT sign-in at the terminal, `signin`, whose refresh would race the daemon's).
+   * key's removal with no daemon, `signin`, whose deletion of the key's sign-in would race the daemon's renewal of it).
    */
   holder: z.enum(["daemon", "import", "migrate", "export", "parked", "signin"]),
   started: z.string(),
@@ -85,7 +85,7 @@ function parse(text: string): { state: LockState } | { unreadable: true } {
 
 /** Who holds it, and what to do, for a refusal: a daemon is stopped; a command is waited for. */
 const heldBy = (state: LockState) => (state.holder === "daemon" ? `a daemon is already running (pid ${state.pid}): stop it first`
-  : state.holder === "signin" ? `a ChatGPT sign-in at the terminal is running (pid ${state.pid}): finish or cancel it (Household can start once it has)`
+  : state.holder === "signin" ? `\`house key rm\` is removing a key's sign-in (pid ${state.pid}): wait for it to finish (Household can start once it has)`
   : `\`house ${state.holder}\` is running (pid ${state.pid}): wait for it to finish${state.holder === "export" ? " (Household can start once it has)" : ""}`);
 
 /** The lock is held (by `holder`, pid `pid`): a refusal a caller can tell apart (a daemon's, or a command's). */

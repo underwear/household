@@ -39,6 +39,13 @@ export function knownCredentialSources(agents: Agents = knownAgents()): Credenti
   return [claudeSignin, codexSubscription].filter((source) => agents.get(source.harness)?.accepts?.some((use) => use.source === source.id && use.marker === source.marker));
 }
 
+/**
+ * The words of the sign-in commands and routes before sign-ins were found by source id, kept as aliases for one
+ * release: `house key <word> <name>`, `/api/keys/<word>/signin…` and `/api/keys/:key/<word>-signin…` (code sign-ins),
+ * `/api/onboarding/<word>/login…` (device sign-ins). Each names its source's id.
+ */
+export const LEGACY_SIGNIN_WORDS: ReadonlyMap<string, string> = new Map([["claude", claudeSignin.id], ["codex", codexSubscription.id]]);
+
 /** The environment variable name prefixes the harnesses of `agents` keep for themselves (`AgentAdapter.reservedEnv`), each once. */
 export const reservedEnvOf = (agents: Agents = knownAgents()): string[] => [...new Set([...agents.values()].flatMap((agent) => agent.reservedEnv ?? []))];
 

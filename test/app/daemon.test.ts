@@ -15,6 +15,7 @@ import { launchWords, notReady, restartsAtOnce, startDaemon, type ApiAnswer, typ
 import { knownAgents } from "../../src/app/agents";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
 import type { AgentAdapter } from "../../src/core/agent";
+import type { Clock } from "../../src/core/clock";
 import type { KeeperOptions } from "../../src/app/subscription-keys";
 import { MicrosoftConnectors } from "../../src/app/microsoft-connectors";
 import { SlackConnectors } from "../../src/app/slack-connectors";
@@ -57,7 +58,6 @@ import { spyOn } from "bun:test";
 import { createServer } from "node:net";
 import { removeChannelLine, runMore } from "../../src/cli/commands";
 import { doctor, outboundFindings } from "../../src/app/doctor";
-import { messengerSetup } from "../../src/app/channel-fields";
 import { runEndpoints } from "../../src/cli/endpoints";
 import { runInboxes } from "../../src/cli/inboxes";
 import { runConnectors } from "../../src/cli/connectors";
@@ -1210,7 +1210,7 @@ test("a bot given to a second workspace by hand pauses the one not running it, w
     expect(await pausedOf(paths)).toEqual(["home"]);
     // `house doctor` says what the daemon did: home is paused for the bot; work, later in the file, is not blamed.
     const fine = async () => ({ ok: true, stdout: "", stderr: "" });
-    const findings = await doctor({ paths, config: deps.config, agents: deps.agents, run: fine, msb: fine, messengers: { ...messengerSetup("http://127.0.0.1:9"), checkBots: async () => [] } });
+    const findings = await doctor({ paths, config: deps.config, agents: deps.agents, run: fine, msb: fine });
     expect(findings.filter(({ text }) => text.startsWith("workspace "))).toEqual([{ ok: false, text: "workspace home is paused: channel 1 runs on a bot another workspace's channel gives too. Its bots wait; fix it and it starts." }]);
     await daemon.stop();
     // A start with neither running it: the later one in the file.
@@ -2025,7 +2025,7 @@ async function budgetByHand(paths: ReturnType<typeof resolvePaths>, cpus: number
 
 /** The web chat as Household opens it (built in, `openChannels`); the other channels, the tests' fakes. */
 const withWebChat = (deps: ReturnType<typeof setup>["deps"]) => {
-  const real = openChannels({ state: deps.records, events: deps.events });
+  const real = openChannels({ events: deps.events });
   return (houses: House[]) => {
     const web = real(houses.map((house) => ({ ...house, channels: house.channels.filter((channel) => channel.kind === "web") })));
     const rest = deps.openChannels(houses.map((house) => ({ ...house, channels: house.channels.filter((channel) => channel.kind !== "web") })));
@@ -2464,7 +2464,7 @@ async function busyBot(relaunchClock?: ReturnType<typeof fakeClock>, extra: (run
   runtime.calls = [];
   runtime.execs = [];
   const toggle = () => api("PUT", "/api/houses/work/features", { features: { preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
-  return { paths, lines, daemon, api, state, vmCalls, typed, prompt, submitted, toggle, runtime, config };
+  return { paths, lines, daemon, api, state, vmCalls, typed, prompt, submitted, toggle, runtime, config, pets: deps.pets };
 }
 const RELAUNCHED = ["stop household.work.sibling", "launch household.work.sibling", "start household.work.sibling"];
 
@@ -2834,7 +2834,7 @@ test("every workspace has an open web chat that household.yaml does not list: ea
   await config.createHouse("work");
   await config.createHouse("home");
   await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
-  const real = openChannels({ state: deps.records, events: deps.events });
+  const real = openChannels({ events: deps.events });
   const opened: Map<string, Map<string, Opened>>[] = [];
   const daemon = await startDaemon({ ...deps, openChannels: (houses: House[]) => { const result = real(houses); opened.push(result); return result; } });
   try {
@@ -2862,11 +2862,7 @@ test("a turn on the person's message gets its live message in the pet's thread; 
     await channel.say(text("how's it going?"));
     await waitFor(() => runtime.execs.some((exec) => exec.includes("load-buffer")), 5_000);
     const typed = runtime.execs.find((exec) => exec.includes("load-buffer"))!.split(" < ").slice(1).join(" < ");
-    const hook = async (payload: object) => {
-      const started = Date.now();
-      const answer = await (await postEvent(paths, "sibling", { prompt_id: "t1", ...payload })).json();
-      return { answer, ms: Date.now() - started };
-    };
+    const hook = async (payload: object) => ({ answer: await (await postEvent(paths, "sibling", { prompt_id: "t1", ...payload })).json() });
     // General forwarding notices are outward messages too. Let them finish before
     // opening progress so this test can deliberately hold an edit on that post.
     await waitFor(() => channel.calls.some(call => call.includes("From General:")));
@@ -2876,21 +2872,20 @@ test("a turn on the person's message gets its live message in the pet's thread; 
     // In the pet's own thread, though the person wrote in General: where its reply goes. What it does now, its words.
     expect(channel.statuses).toEqual(["post status-1 🤖 Sibling: working Shows the uptime… [Stop]"]);
 
-    // Hooks are answered at once, even while the channel hangs.
+    // Hooks are answered at once, even while the channel hangs: its edits now never end, so a hook that waited for one
+    // would never be answered (no clock needed to tell).
     channel.editHold = new Promise(() => {});
     for (const payload of [
       { hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "uptime" }, tool_use_id: "c1", duration_ms: 12 },
       { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "df", description: "Shows disk space" }, tool_use_id: "c2" },
     ]) {
-      const { answer, ms } = await hook(payload);
+      const { answer } = await hook(payload);
       expect(answer).toEqual({});
-      expect(ms).toBeLessThan(500);
     }
     await waitFor(() => channel.editing === 1, 5_000); // the edit to the new action, hanging
     // A further hook must not wait for the outstanding status edit either.
     const notification = await hook({ hook_event_name: "Notification", message: "Claude is waiting for your input", notification_type: "idle_prompt" });
     expect(notification.answer).toEqual({});
-    expect(notification.ms).toBeLessThan(500);
   } finally {
     await daemon.stop();
   }
@@ -3056,9 +3051,8 @@ test("a house whose token is not a bot's runs without a chat, says so in the log
   const { paths, config, lines, deps } = setup();
   await config.createHouse("work");
   await connect(config, "work", "not-a-bot-token");
-  const state = new SqliteStore(":memory:");
   // Telegram's plugin opens it; nothing answers at its Bot API: the channel only fails to poll.
-  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ state, events: deps.events, messengers: deps.channels.messengers, needs: deps.channels.needs, kinds: deps.channels.kinds }), outbound: { origins: telegramOrigins("http://127.0.0.1:1") } });
+  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ events: deps.events, messengers: deps.channels.messengers, needs: deps.channels.needs, kinds: deps.channels.kinds }), outbound: { origins: telegramOrigins("http://127.0.0.1:1") } });
   const problem = "plugin Telegram: its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather)";
   try {
     expect(lines.some((line) => line.includes(`ERROR workspace work, channel Telegram Bot DM (threaded): ${problem}`))).toBe(true);
@@ -3078,9 +3072,8 @@ test("a bot serves one house, whatever its token", async () => {
     await config.createHouse(house);
     await connect(config, house, token);
   }
-  const state = new SqliteStore(":memory:");
   // Telegram's plugin opens them; nothing answers at its Bot API: these channels only fail to poll.
-  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ state, events: deps.events, messengers: deps.channels.messengers, needs: deps.channels.needs, kinds: deps.channels.kinds }), outbound: { origins: telegramOrigins("http://127.0.0.1:1") } });
+  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ events: deps.events, messengers: deps.channels.messengers, needs: deps.channels.needs, kinds: deps.channels.kinds }), outbound: { origins: telegramOrigins("http://127.0.0.1:1") } });
   try {
     expect(lines.some((line) => line.includes("ERROR workspace home, channel Telegram Bot DM (threaded): plugin Telegram: its bot is workspace work's, and a bot serves one workspace; no chat there"))).toBe(true);
     expect((await status(paths.socket))!.subjects.map((s) => subjectHouse(s.subject))).toEqual(["work", "home"]);
@@ -3655,8 +3648,13 @@ test("a stop queued for a bot found unable to run never stops it once a reload a
     await waitFor(() => keeping);
     // Meanwhile a reload is asked for, and the bot signs in again: that reload runs before the stop the update queues.
     gate = undefined;
+    // A reload reads the config as written, then joins the queue: waited for, as the request crosses a socket first.
+    const withCurrent = config.withCurrent.bind(config);
+    let reloadRead = false;
+    const read = spyOn(config, "withCurrent").mockImplementation(async (work) => { const result = await withCurrent(work); reloadRead = true; return result; });
     const reloading = callControl(paths.socket, "/reload");
-    await Bun.sleep(100);
+    await waitFor(() => reloadRead, 5_000);
+    read.mockRestore();
     signedIn = true;
     letGo();
     await pending;
@@ -4273,7 +4271,7 @@ test("a bot on a sign-in key with no token on this Household runs (its calls ref
     expect(report.signedOut).toEqual([{ key: "mine", label: "Claude sign-in", bots: ["work/sibling"] }]);
     expect(signedOutLines(report)).toEqual([line]);
     const fine = async () => ({ ok: true, stdout: "", stderr: "" });
-    const findings = await doctor({ paths, config: deps.config, agents: deps.agents, run: fine, msb: fine, messengers: { ...messengerSetup("http://127.0.0.1:9"), checkBots: async () => [] } });
+    const findings = await doctor({ paths, config: deps.config, agents: deps.agents, run: fine, msb: fine });
     expect(findings.filter(({ text }) => text.startsWith("key "))).toEqual([{ ok: true, text: "key claude (subscription): bots work/chair" }, { ok: false, text: line }]);
   } finally {
     await daemon.stop();
@@ -4566,8 +4564,13 @@ test("a hold that lands mid-reload (a relaunch of the held bot) lapses that bot 
     await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" }); // idle: the toggle relaunches it at once
     const toggled = bot.toggle();
     await waitFor(() => stopping); // its relaunch is stopping the VM (its gate passed)
+    // The hold, marked and its lock taken, waits for the stop in flight: it asks whether the VM's lifecycle call is over.
+    let draining = false;
+    const idle = bot.pets.lifecycleIdle.bind(bot.pets);
+    const asked = spyOn(bot.pets, "lifecycleIdle").mockImplementation((name) => { if (name === "household.work.sibling") draining = true; return idle(name); });
     const saving = fetch("http://household/backup/save", { unix: bot.paths.socket, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ nonce: lock.nonce, target: { kind: "home", house: "work", name: "sibling" } }) } as RequestInit);
-    await Bun.sleep(50); // the hold is marked, waits for the stop in flight
+    await waitFor(() => draining, 5_000); // the request crosses a socket first
+    asked.mockRestore();
     stopGate.resolve();
     // The relaunch's next lifecycle call is refused (held): that bot lapses, the reload completes.
     expect((await toggled)!.status).toBe(200);
@@ -4614,6 +4617,33 @@ test("`/api/parked`: the admin's and the CLI's one way to parked data; replacing
   }
 });
 
+/**
+ * A fake clock for the harness watch, and its minutes. The watch arms its next look only once its last pass is over (a
+ * start it made, and that start's notices, included): a minute waits for that before it moves the clock on, or the look
+ * that minute brings is lost (a slow machine takes longer over the pass).
+ */
+function watchClock() {
+  const clock = fakeClock();
+  let armed = 0;
+  const harnessClock: Clock = {
+    now: () => clock.now(),
+    after(ms, run) {
+      armed++;
+      let done = false;
+      const settle = () => { if (!done) { done = true; armed--; } };
+      const cancel = clock.after(ms, () => { settle(); run(); });
+      return () => { settle(); cancel(); };
+    },
+  };
+  /** A minute on, once the next look is armed, and the look it brings given time to settle. */
+  const minute = async () => {
+    await waitFor(() => armed > 0, 5_000);
+    clock.tick(60_000);
+    await Bun.sleep(50);
+  };
+  return { harnessClock, minute };
+}
+
 test("a harness that stopped inside its running VM is started again, that bot alone (its session going on), at most three times in half an hour; then its owner is told once, until a restart or reload of theirs", async () => {
   const { paths, config, runtime, lines, deps, channels } = setup();
   runtime.output = () => READY;
@@ -4621,8 +4651,8 @@ test("a harness that stopped inside its running VM is started again, that bot al
   await config.addPet("work", "sibling", { key: "claude" });
   await config.addPet("work", "other", { key: "claude" });
   await connect(config, "work");
-  const clock = fakeClock();
-  const daemon = await startDaemon({ ...deps, harnessClock: clock });
+  const { harnessClock, minute } = watchClock();
+  const daemon = await startDaemon({ ...deps, harnessClock });
   try {
     const notices = channels.get("work")!.calls;
     notices.length = 0;
@@ -4631,11 +4661,6 @@ test("a harness that stopped inside its running VM is started again, that bot al
     const starts = (name = "sibling") => runtime.calls.filter((call) => call === `start household.work.${name}`).length;
     const reloads = () => lines.filter((line) => line.includes("reconciled:")).length;
     const reloaded = reloads();
-    /** A minute on, and the look it brings given time to settle. */
-    const minute = async () => {
-      clock.tick(60_000);
-      await Bun.sleep(50);
-    };
     // Its harness's process ends; its VM runs on. The other bot's ended too, long ago, and Household gave up on it.
     vm.state = "exited";
     await minute();
@@ -4765,13 +4790,12 @@ test("a sideworker's starts count against its bot: the two together get three", 
   await config.addPet("work", "sibling", { key: "claude" });
   await config.setHouseFeatures("work", { features: { sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
   setWorkers(deps.records.agentRecords, ([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
-  const clock = fakeClock();
-  const daemon = await startDaemon({ ...deps, harnessClock: clock });
+  const { harnessClock, minute } = watchClock();
+  const daemon = await startDaemon({ ...deps, harnessClock });
   try {
     const bot = runtime.containers.get("household.work.sibling")!;
     const worker = runtime.containers.get("household.work.sw-one")!;
     const starts = (name: string) => runtime.calls.filter((call) => call === `start household.work.${name}`).length;
-    const minute = async () => { clock.tick(60_000); await Bun.sleep(50); };
     for (const expected of [1, 2]) {
       bot.state = "exited";
       await minute();
@@ -4798,11 +4822,10 @@ test("one that may no longer be started by the time its start's turn comes on th
   runtime.output = () => READY;
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
-  const clock = fakeClock();
-  const daemon = await startDaemon({ ...deps, harnessClock: clock });
+  const { harnessClock, minute } = watchClock();
+  const daemon = await startDaemon({ ...deps, harnessClock });
   try {
     const vm = runtime.containers.get("household.work.sibling")!;
-    const minute = async () => { clock.tick(60_000); await Bun.sleep(50); };
     // A reload holds the queue: it is making another bot's VM.
     const { promise: gate, resolve: open } = Promise.withResolvers<void>();
     runtime.duringSetup = (spec) => (spec.name === "household.work.late" ? gate : undefined);
@@ -4814,8 +4837,14 @@ test("one that may no longer be started by the time its start's turn comes on th
     await minute();
     await minute();
     // Meanwhile its owner restarts it.
+    // It has arrived once it reads the bot's config, marked restarting by then (the request crosses a socket first;
+    // nothing else reads the config meanwhile).
+    let restartRead = false;
+    const load = config.load.bind(config);
+    const reading = spyOn(config, "load").mockImplementation(() => { restartRead = true; return load(); });
     const restart = callControl<{ status: number }>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/pets/sibling/environment/restart", body: { mode: "now" } });
-    await Bun.sleep(50);
+    await waitFor(() => restartRead, 5_000);
+    reading.mockRestore();
     open();
     await reloading;
     expect((await restart)!.status).toBe(200);

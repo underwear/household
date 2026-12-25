@@ -1,5 +1,4 @@
 import { profileOf, roleOf } from "../core/agent-profile";
-import { SlackBot, SlackChannel, isSlackBotToken, isSlackAppToken, slackPrivate } from "../channel-adapters/slack";
 import { WEB_CHAT, WebChannel, webChat } from "../channel-adapters/web";
 import type { Channel } from "../core/channel";
 import { channelKey, channelName, defaultPet, petPlaceKey, shownKind, type ChannelConfig, type ChannelKinds } from "../core/channels";
@@ -7,12 +6,10 @@ import type { MessengerContribution, Opened, WantedChannel } from "../core/messe
 import { fieldIssueWords } from "../core/workspace-problems";
 import type { House, Pet } from "../core/household";
 import type { EventLog } from "../infra/event-log";
-import type { KeyValueStore } from "../infra/sqlite-store";
 import type { OpenChannels } from "./chat";
 import { knownChannelKinds } from "./kinds";
 
 export interface ChannelDeps {
-  state: KeyValueStore;
   events: EventLog;
   /** The daemon's own listening ports (its web UI, its agent API, its gateway's): no channel of any messenger takes one. */
   reservedPorts?: () => Iterable<number>;
@@ -70,69 +67,6 @@ export function unavailableWords(config: Pick<ChannelConfig, "kind" | "unavailab
   return `this Household has no messenger for its kind '${shownKind(config.kind)}' (one removed, or the config is from a newer Household): it is unavailable and stays in the config as it is, its history kept`;
 }
 
-/**
- * The Slack DM's messenger: a bot serves one workspace, on one Socket Mode app and one token pair (app-level sockets
- * share an app's events across all of them, so competing token pairs are refused, visibly).
- */
-function slackMessenger({ state, events }: Pick<ChannelDeps, "state" | "events">): MessengerContribution {
-  let channels = new Map<string, { connection: string; channel: SlackChannel }>();
-  let slackBots = new Map<string, SlackBot>();
-  const slackIdentities = new Map<string, SlackBot>();
-  return {
-    reconcile(wanted) {
-      const results = new Map<string, Opened>();
-      const nextChannels = new Map<string, { connection: string; channel: SlackChannel }>();
-      const nextSlackBots = new Map<string, SlackBot>();
-      const slackHeld = new Map<string, string>();
-      const slackApps = new Map<string, string>();
-      for (const { id, house, key, config: read } of wanted) {
-        const refuse = (problem: string) => void results.set(id, { problem });
-        // Its app token is one of its kind's own fields (`ChannelConfig.fields`), as a plugin's would be.
-        const appToken = read.fields?.appToken;
-        if (!isSlackBotToken(read.token) || typeof appToken !== "string" || !isSlackAppToken(appToken)) {
-          refuse("Slack requires a bot token (xoxb-…) and Socket Mode app token (xapp-…)");
-          continue;
-        }
-        const config = { ...read, appToken };
-        const holder = slackHeld.get(config.token);
-        if (holder && holder !== house.name) { refuse(`its Slack bot is workspace ${holder}'s`); continue; }
-        slackHeld.set(config.token, house.name);
-        const connection = `${config.token}:${config.appToken}`;
-        // App-level sockets distribute events across all sockets of that app. This prototype supports
-        // one workspace installation per app, so competing token pairs must fail visibly.
-        const appIdentity = config.appToken.split("-").slice(0, 3).join("-");
-        const appConnection = slackApps.get(appIdentity);
-        if (appConnection && appConnection !== connection) {
-          refuse("this Slack app already uses another token pair; use one workspace installation and one token pair per app"); continue;
-        }
-        slackApps.set(appIdentity, connection);
-        // A single installation must not open competing sockets with two app tokens.
-        if ([...nextSlackBots.keys()].some(key => key.startsWith(`${config.token}:`) && key !== connection)) {
-          refuse("one Socket Mode app token is required across this bot's channels"); continue;
-        }
-        const bot = nextSlackBots.get(connection) ?? slackBots.get(connection) ?? new SlackBot({ token: config.token, appToken: config.appToken, state, log: events,
-          claimIdentity(identity, claimant) {
-            const current = slackIdentities.get(identity);
-            if (current && current !== claimant) throw new Error("This Slack bot is already connected: one bot serves one workspace, with one token pair");
-            slackIdentities.set(identity, claimant);
-          },
-          releaseIdentity(claimant) { for (const [identity, current] of slackIdentities) if (current === claimant) slackIdentities.delete(identity); },
-        });
-        nextSlackBots.set(connection, bot);
-        const before = channels.get(id);
-        const channel = before?.connection === connection ? before.channel : new SlackChannel(bot, config.chat);
-        const main = defaultPet(config);
-        channel.setMainPlace(main ? petPlaceKey(main, key) : undefined);
-        nextChannels.set(id, { connection, channel });
-        results.set(id, { channel });
-      }
-      slackBots = nextSlackBots;
-      channels = nextChannels;
-      return results;
-    },
-  };
-}
-
 /** The web chat's messenger: Household's own, nothing to connect to, so the same channel for as long as its house is there. */
 function webMessenger(): MessengerContribution {
   let channels = new Map<string, WebChannel>();
@@ -147,8 +81,8 @@ function webMessenger(): MessengerContribution {
 
 /**
  * Opens the channels the houses' configs list, by house and channel key, on every reload, each through the messenger
- * of its kind (`MessengerContribution`): core's own (Slack's and the web chat's), then those `messengers` gives (the
- * plugins' on: Telegram's, the HTTP endpoints'). Each messenger is asked once per call, of all its kinds' channels (none, too: it lets go
+ * of its kind (`MessengerContribution`): core's own (the web chat's), then those `messengers` gives (the plugins' on:
+ * Telegram's, Slack's, the HTTP endpoints'). Each messenger is asked once per call, of all its kinds' channels (none, too: it lets go
  * of what it held), and says of each the channel or why it cannot open; a channel whose connection is what it was (its
  * house, kind, chat and bot token) is the same instance as before; one that is new or changed (another bot, its token
  * rotated) is a new one, not started. A channel this build cannot read (`ChannelConfig.unavailable`: its kind unknown,
@@ -157,9 +91,8 @@ function webMessenger(): MessengerContribution {
  * ignored, and said; an instance it gives that is another channel's (given for another one now, or held by another
  * messenger or another workspace) opens nothing; one that throws leaves its channels closed, and the rest open.
  */
-export function openChannels({ state, events, reservedPorts, messengers, needs, kinds = knownChannelKinds }: ChannelDeps): OpenChannels {
+export function openChannels({ events, reservedPorts, messengers, needs, kinds = knownChannelKinds }: ChannelDeps): OpenChannels {
   const core = new Map<string, MessengerContribution>([
-    [slackPrivate.kind, slackMessenger({ state, events })],
     [webChat.kind, webMessenger()],
   ]);
   /** Problems already logged, by `house/key`: a reload logs only what is new. */

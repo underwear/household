@@ -133,8 +133,6 @@ export interface DeviceLogin {
 export interface DeviceSignin {
   /** Key `name`'s sign-in for a browser: resolves once its link and code are known. */
   start(name: string, note?: string): Promise<DeviceLogin>;
-  /** The same at a terminal: its own prompts go to the terminal, `say` shows a line there. Resolves once saved. */
-  inTerminal(name: string, say: (line: string) => void, note?: string): Promise<void>;
 }
 
 /** How a source mints a new sign-in. */
@@ -175,6 +173,13 @@ export interface CredentialSource {
   readonly folder: string;
   /** What a sign-in VM of its harness may reach (tunnelled, never intercepted); absent: it boots none. */
   readonly vmHosts?: readonly Endpoint[];
+  /**
+   * How a new sign-in is made (its started `mint`'s kind), read without starting it: `code`, a link out and a code
+   * typed back; `device`, a code entered at a link. Absent: no sign-in is made through it.
+   */
+  readonly connect?: SigninMint["kind"];
+  /** What signing in through it means for the owner, said once before a sign-in starts (plain sentences). */
+  readonly about?: readonly string[];
   /**
    * Its data in a backup (core/backup-data.ts), in its folder: `{key}` paths for its keys. `excluded`: a restored
    * Household signs in again (its keys say so).

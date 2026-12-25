@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { HouseholdError } from "../../src/core/errors";
-import { knownAgents } from "../../src/app/agents";
+import { knownAgents, knownCredentialSources } from "../../src/app/agents";
 import { configCheck } from "../../src/app/kinds";
 import { withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-kit";
 import { onboard, type OnboardDeps } from "../../src/cli/onboard";
@@ -63,8 +63,12 @@ function setup(overrides: Partial<OnboardDeps> = {}) {
     },
     checkGroup: async (_token, chat) => ({ id: chat, title: "Home", problems: [] }),
     botName: async (token) => BOTS[token],
-    codexLogin: async (name) => { calls.push(`codex ${name}`); await config.addKey(name, { provider: "openai", value: "sk-codex-test" }); },
-    claudeSignin: async (name) => { calls.push(`claude-signin ${name}`); await config.addKey(name, { provider: "anthropic", value: "claude-signin:org-1" }); },
+    // The sources by harness as the registry declares them; a sign-in through the daemon, faked.
+    signinSource: (harness) => knownCredentialSources().find((source) => source.harness === harness)?.id,
+    signin: async (source, name) => {
+      calls.push(`${source} ${name}`);
+      await config.addKey(name, source === "codex-chatgpt" ? { provider: "openai", value: "sk-codex-test" } : { provider: "anthropic", value: "claude-signin:org-1" });
+    },
     claudeHere: async () => false,
     claudeSetupToken: async () => { calls.push("setup-token"); return true; },
     missing: async () => [],
@@ -140,7 +144,7 @@ test("wrong answers are said and asked again; Codex signs in; a plain chat; a ru
   expect(lab.channels).toMatchObject([{ kind: "telegram-dm", chat: "555", pets: ["assistant"] }]);
   expect(lab.pets).toMatchObject([{ name: "assistant", agent: "codex-app-server", key: "chatgpt", cpus: 1, memoryMiB: 512 }]); // as much as the budget allows
   expect(lab.people.owners).toMatchObject([{ id: "555" }]);
-  expect(calls).toEqual(["codex chatgpt", "notify"]);
+  expect(calls).toEqual(["ensure", "codex-chatgpt chatgpt", "notify"]); // a ChatGPT sign-in is the daemon's too
   expect(io.said()).toContain("Telegram does not know this bot token");
   expect(io.said()).toContain("a whole number from 1 to 8");
   expect(io.said()).toContain("write to @house_bot in Telegram.");

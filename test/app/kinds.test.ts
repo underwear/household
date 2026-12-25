@@ -33,10 +33,11 @@ test("the HTTP endpoint is the HTTP channel plugin's: core knows none of it; wit
 });
 
 test("the kinds' descriptors are the one source of a kind: its platform and audience; each platform a kind is on is described once", () => {
-  // Telegram's kinds are its plugin's: core knows Slack's and the web chat's alone.
-  expect([...knownChannelKinds().keys()]).toEqual(["slack-private", "web"]);
+  // Telegram's and Slack's kinds are their plugins': core knows the web chat's alone.
+  expect([...knownChannelKinds().keys()]).toEqual(["web"]);
   expect(knownPlatforms().has("telegram")).toBe(false);
-  // With the bundled messengers on: theirs first (Telegram's, the HTTP endpoint's), as the admin offers them, then core's.
+  expect(knownPlatforms().has("slack")).toBe(false);
+  // With the bundled messengers on: theirs first (Telegram's, the HTTP endpoint's, Slack's), as the admin offers them, then core's.
   const kinds = bundledRegistry().kinds();
   expect([...kinds.keys()]).toEqual(["telegram-dm", "telegram-group", "telegram-plain-group", "telegram-private", "http-endpoint", "slack-private", "web"]);
   expect(platformOf(kinds, "http-endpoint")).toBe("http");
@@ -87,8 +88,8 @@ test("the web chat's owner is built in: every workspace has it, and a config tha
   expect(implicitOwners()).toEqual([{ platform: "web", id: "admin" }]);
   // The config's own list of them (what an owner is told it may name) is the registry's.
   expect([...knownChannelKinds().values()].filter((spec) => spec.builtin).map(({ platform }) => platform)).toEqual(implicitOwners().map(({ platform }) => platform));
-  expect(ownerPlatformNames(knownChannelKinds())).toBe("slack");
-  expect(ownerPlatformNames(httpRegistry().kinds())).toBe("http, slack");
+  expect(ownerPlatformNames(knownChannelKinds())).toBe("");
+  expect(ownerPlatformNames(httpRegistry().kinds())).toBe("http");
   expect(ownerPlatformNames(bundledRegistry().kinds())).toBe("telegram, http, slack");
   const builtIn = "Web chat's owner is built in: whoever signs in to Household is it, and no config lists one";
   expect(ownerProblem(knownPlatforms(), { platform: "web", id: "admin" })).toBe(builtIn);

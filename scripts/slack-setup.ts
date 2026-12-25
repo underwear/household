@@ -1,13 +1,15 @@
 #!/usr/bin/env bun
-/** Open the owner's DM and optionally attach it to a workspace. Credentials never enter argv or output. */
+/**
+ * Open the owner's DM with a Slack app and optionally attach it to a workspace, through the running Household (its Slack
+ * plugin asks Slack). Credentials never enter argv or output.
+ */
 import { parseArgs } from "node:util";
 import { stat } from "node:fs/promises";
-import { SlackWebApi } from "../src/channel-adapters/slack/api";
-import { isSlackAppToken, slackTokenCheck } from "../src/channel-adapters/slack/kind";
+import { api } from "../src/cli/commands";
+import { householdConfig } from "../src/app/kinds";
 import { resolvePaths } from "../src/infra/paths";
-import { callControl } from "../src/infra/control-socket";
-import { channelChecks, checkFields } from "../src/app/channel-fields";
-import { householdConfig, knownChannelKinds } from "../src/app/kinds";
+
+const KIND = "slack-private";
 
 try {
   const { values } = parseArgs({ options: { credentials: { type: "string" }, user: { type: "string" }, workspace: { type: "string" }, bots: { type: "string" }, house: { type: "string" }, pets: { type: "string" }, apply: { type: "boolean" } } });
@@ -21,34 +23,33 @@ try {
     credentials = await Bun.file(values.credentials).json();
   } else credentials = { botToken: process.env.SLACK_BOT_TOKEN, appToken: process.env.SLACK_APP_TOKEN };
   const { botToken, appToken } = credentials;
-  if (!botToken || !appToken || !isSlackAppToken(appToken)) throw new Error("Provide botToken (xoxb) and appToken (xapp) in the private JSON file or SLACK_BOT_TOKEN / SLACK_APP_TOKEN environment variables.");
-  const accepted = await slackTokenCheck().accept(botToken);
-  const team = accepted.identity.split(":")[0]!;
-  const api = new SlackWebApi(botToken);
-  const { channel } = await api.call<{ channel: { id: string; user?: string; is_im?: boolean } }>("conversations.open", { users: values.user, return_im: true });
-  if (!/^D[A-Z0-9]+$/.test(channel.id) || channel.user !== values.user || !channel.is_im) throw new Error("Slack did not return the requested one-to-one DM.");
-  const chat = `${team}:${channel.id}`, owner = `${team}:${values.user}`;
+  if (!botToken || !appToken) throw new Error("Provide botToken (xoxb) and appToken (xapp) in the private JSON file or SLACK_BOT_TOKEN / SLACK_APP_TOKEN environment variables.");
+  const paths = resolvePaths();
+  const me = await api<{ channelKinds?: { kind: string }[] }>(paths, "GET", "/api/me");
+  if (!me.channelKinds?.some((kind) => kind.kind === KIND)) throw new Error("The running Household has no Slack messenger: turn its Slack plugin on (`house plugin enable slack`).");
+  // The tokens checked and the DM found by the Slack plugin's setup, in the daemon (for a workspace there is, or a new name).
+  const fields = { token: botToken, appToken };
+  const found = await api<{ chat: string; owner: string; url: string }>(paths, "POST", "/api/plugins/slack/setup/resolve-chat", { house: workspace ?? "slack-setup", kind: KIND, fields, member: values.user });
   if (values.apply) {
     if (!workspace || !botNames) throw new Error("--apply requires --workspace and --bots");
-    const paths = resolvePaths();
-    const daemon = await callControl<{ status: number; body: { channelKinds?: { kind: string }[] } }>(paths.socket, "/api", { method: "GET", path: "/api/me" });
-    if (daemon && !daemon.body.channelKinds?.some(kind => kind.kind === "slack-private")) throw new Error("The running daemon has no Slack adapter. Restart Household from this checkout before applying the channel.");
-    const config = householdConfig(paths.configFile);
-    const household = await config.load();
-    const house = household.houses.find(house => house.name === workspace);
+    const household = await householdConfig(paths.configFile).load();
+    const house = household.houses.find((each) => each.name === workspace);
     if (!house) throw new Error("Workspace not found");
-    const pets = botNames.split(",").map(value => value.trim()).filter(Boolean);
-    if (!pets.length || pets.some(pet => !house.pets.some(existing => existing.name === pet))) throw new Error("Choose existing bots of that workspace");
-    const { own, also } = await checkFields(knownChannelKinds(), channelChecks(), "slack-private", { token: botToken, appToken }, { household, house: house.name, chat });
-    if (!house.people.owners.some(person => person.platform === "slack" && person.id === owner)) await config.addOwner(house.name, "slack", owner);
-    if (house.channels.some(channel => channel.kind === "slack-private" && channel.chat === chat)) await config.updateChannel(house.name, chat, { ...own, pets, default: pets.length > 1 ? pets[0] : null }, also);
-    else await config.addChannel(house.name, { kind: "slack-private", chat, ...own, pets, default: pets.length > 1 ? pets[0] : undefined, name: "Slack" }, also);
-    const reloaded = await callControl(paths.socket, "/reload");
-    console.log(reloaded ? "Saved. Daemon reload requested." : "Saved. Start Household to connect.");
+    const pets = botNames.split(",").map((value) => value.trim()).filter(Boolean);
+    if (!pets.length || pets.some((pet) => !house.pets.some((existing) => existing.name === pet))) throw new Error("Choose existing bots of that workspace");
+    const at = `/api/houses/${encodeURIComponent(house.name)}`;
+    if (house.channels.some((channel) => channel.kind === KIND && channel.chat === found.chat)) {
+      await api(paths, "PATCH", `${at}/channels/${encodeURIComponent(found.chat)}`, { ...fields, pets, default: pets.length > 1 ? pets[0] : null });
+      if (!house.people.owners.some((person) => person.platform === "slack" && person.id === found.owner)) await api(paths, "POST", `${at}/owners`, { platform: "slack", id: found.owner });
+    } else {
+      // The member's DM found again as it is saved; the member becomes an owner with it.
+      await api(paths, "POST", `${at}/channels`, { kind: KIND, chat: found.chat, ...fields, pets, ...(pets.length > 1 ? { default: pets[0] } : {}), name: "Slack", slackMember: values.user });
+    }
+    console.log("Saved; Household applies it.");
   }
-  console.log(`Slack owner: ${owner}\nSlack chat: ${chat}\nOpen: https://app.slack.com/client/${team}/${channel.id}`);
+  console.log(`Slack owner: ${found.owner}\nSlack chat: ${found.chat}\nOpen: ${found.url}`);
 } catch (error) {
-  // Neither credential contents nor SDK request objects are logged.
+  // Neither credential contents nor request objects are logged.
   console.error(error instanceof SyntaxError ? "Invalid credentials JSON" : (error as Error).message);
   process.exitCode = 1;
 }

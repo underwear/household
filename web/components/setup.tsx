@@ -305,13 +305,15 @@ export function ChannelStep({ sub, go, house, onDone, onSkip }: { sub: number; g
       </Screen>
     );
   }
-  if (sub === 1 || (kind === "slack-private" ? !slack : !listen)) {
-    return kind === "slack-private"
+  // plugin-ids: the setup page offers Slack's DM (its tokens, then its owner's member ID: `byMember`) until plugins bring their own setup pages (step 5)
+  const byMember = kind === "slack-private";
+  if (sub === 1 || (byMember ? !slack : !listen)) {
+    return byMember
       ? <SlackTokens option={option} back={() => go(0)} onDone={(tokens) => { setSlack(tokens); go(2); }} />
       : <TelegramBot option={option} house={house} back={() => go(0)} onDone={(started) => { setListen(started); go(2); }} />;
   }
-  return kind === "slack-private"
-    ? <SlackOwner house={house} tokens={slack!} back={() => go(1)} onDone={(member, owner) => onDone({ kind, label: option.label, slack: { ...slack!, member, owner } })} />
+  return byMember
+    ? <SlackOwner house={house} kind={kind} tokens={slack!} back={() => go(1)} onDone={(member, owner) => onDone({ kind, label: option.label, slack: { ...slack!, member, owner } })} />
     : <TelegramCheck listen={listen!} back={() => go(1)}
       onDone={(owner, group) => onDone({ kind, label: option.label, bot: listen!.bot, telegram: { listen: listen!.id, owner, ...(group ? { group } : {}) } })} />;
 }
@@ -434,13 +436,13 @@ function SlackTokens({ option, back, onDone }: { option: ChannelOption; back: ()
   );
 }
 
-function SlackOwner({ house, tokens, back, onDone }: { house: string; tokens: { token: string; appToken: string }; back: () => void; onDone: (member: string, owner: string) => void }) {
+function SlackOwner({ house, kind, tokens, back, onDone }: { house: string; kind: string; tokens: { token: string; appToken: string }; back: () => void; onDone: (member: string, owner: string) => void }) {
   const [member, setMember] = useState("");
   const action = useAction();
   return (
     <Screen title="Your Slack account" hint="You become the workspace's owner. Household finds your DM with the app; nothing is sent." back={back} primary={
       <button className="btn primary" disabled={action.busy || !member.trim()} onClick={() => action.run(async () => {
-        const found = await api.findSlackDm(house, tokens.token, tokens.appToken, member.trim());
+        const found = await api.memberChat("slack", house, kind, tokens, member.trim());
         onDone(member.trim(), found.owner);
       })}>{action.busy ? "Finding your DM…" : "Next"}</button>
     }>
@@ -525,7 +527,7 @@ function DoneStep({ house, channel, applying }: { house: WorkspaceView; channel?
       {state && <p className="setup-state"><span className={`dot ${state.tone}`} aria-hidden />{state.label}</p>}
       {link && <p>Now write to it: open <a className="text-link" href={link} target="_blank" rel="noreferrer">{link}</a>{where}</p>}
       {group && <p>Now write to it in your Telegram group: it has its own topic there.</p>}
-      {channel?.kind === "slack-private" && <p>Now write to it in your DM with the Slack app.</p>}
+      {channel?.kind === "slack-private" /* plugin-ids: the setup page's Slack words until step 5 */ && <p>Now write to it in your DM with the Slack app.</p>}
       {!channel && <p className="hint">Connect a channel on the workspace's Channels page to talk to it.</p>}
       <p className="hint">Another workspace? <Link className="text-link" href="/setup">Set one up</Link>.</p>
     </Screen>

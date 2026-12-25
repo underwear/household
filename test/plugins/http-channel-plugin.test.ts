@@ -169,7 +169,7 @@ describe("its endpoints in the host", () => {
     const events = new EventLog(join(dir, "events.jsonl"), () => {});
     const store = new SqliteStore(":memory:");
     stops.push(() => store.close());
-    const open = openChannels({ state: store, events, messengers: env.registry.messengers, needs: env.registry.needs, reservedPorts: () => env.ports.reserved });
+    const open = openChannels({ events, messengers: env.registry.messengers, needs: env.registry.needs, reservedPorts: () => env.ports.reserved });
     const received: InboundMessage[] = [];
     const openNow = async () => {
       houses = (await config.load()).houses;
@@ -299,7 +299,7 @@ async function endpointDaemon() {
     paths, config, agents: new Map([...knownAgents(), [FAKE_HARNESS, fakeHarness()]]), host: { cpus: 8, memoryMiB: 16384 }, network: services.network(), revocations: services.revocations, pets: services.pets,
     events, messages: store, records: store, sessions: store, history: { search: async () => ({ records: [], more: false }) },
     // Core's real openChannels, over the plugins' messengers: the endpoint opens as runDaemon opens it.
-    openChannels: openChannels({ state: store, events, messengers: registry.messengers, needs: registry.needs, reservedPorts: () => ports.reserved }),
+    openChannels: openChannels({ events, messengers: registry.messengers, needs: registry.needs, reservedPorts: () => ports.reserved }),
     channels: registry, channelChecks: new Map(),
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html>"), type: "text/html;charset=utf-8" }]]),
     reservedPorts: ports.reserved, plugins: { records: store.plugins, storage: store.pluginStorage(() => "aside"), ports },

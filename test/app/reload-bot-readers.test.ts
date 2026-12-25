@@ -224,16 +224,21 @@ test("an inbox's bot given to a channel: the channel reads it only once the inbo
 
 test("a slow delivery in another workspace's inbox, stopped by the same reload, never holds up a channel taking an inbox's bot", async () => {
   const { api, inboxReads, feedReads, reload, channelReads, violations } = await daemon(yaml({ group: false, inbox: X, home: true }));
-  api.slow("sendMessage", 3000, "444"); // home's DM takes three seconds per post
-  await waitFor(() => inboxReads.includes("222") && feedReads.length > 0, 5000);
-  await Bun.sleep(200); // the feed's run is posting its news now
-  const at = Date.now();
-  // Work's inbox goes, its group on the inbox's bot comes; home's feed goes too, mid-delivery.
-  expect(await reload(yaml({ group: true }) + `  home:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "${HOME}", chat: 2, pets: []}\n`)).toBe("applied");
-  await waitFor(() => channelReads("222").length > 0, 5000);
-  expect(Date.now() - at).toBeLessThan(2000); // not after the three-second post
-  expect(api.conflicts).toEqual([]);
-  expect(violations).toEqual([]);
+  try {
+    // Home's DM takes half a minute per post: well past what the channel below takes to read, however slow the machine.
+    api.slow("sendMessage", 30_000, "444");
+    await waitFor(() => inboxReads.includes("222") && feedReads.length > 0, 5000);
+    await Bun.sleep(200); // the feed's run is posting its news now
+    const at = Date.now();
+    // Work's inbox goes, its group on the inbox's bot comes; home's feed goes too, mid-delivery.
+    expect(await reload(yaml({ group: true }) + `  home:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "${HOME}", chat: 2, pets: []}\n`)).toBe("applied");
+    await waitFor(() => channelReads("222").length > 0, 10_000);
+    expect(Date.now() - at).toBeLessThan(10_000); // not after the half-minute post
+    expect(api.conflicts).toEqual([]);
+    expect(violations).toEqual([]);
+  } finally {
+    await api.stop(); // the post still under way ends with the fake's server (the daemon's stop waits for it)
+  }
 }, 15_000);
 
 test("a channel whose bot's old reader is slow to stop waits for it in the background: after the wait it says so and is not running, then reads by itself, no reload, the problem gone", async () => {
@@ -242,9 +247,8 @@ test("a channel whose bot's old reader is slow to stop waits for it in the backg
   stops.push(() => read.release()); // before the daemon stops: its inbox read ends then
   const statusProblems = async () => (await callControl<StatusReport>(paths.socket, "/status"))?.channelProblems;
   await waitFor(() => inboxReads.includes("222"), 5000);
-  const at = Date.now();
+  // The reload waits on no lock: the old read never ends until released below, so one that waited would never return.
   expect(await reload(yaml({ group: true }))).toBe("applied");
-  expect(Date.now() - at).toBeLessThan(2000); // the reload waits on no lock
   expect(warnings()).toEqual([]);
   await Bun.sleep(500); // past the wait
   const waiting = "waiting for workspace work's inbox updates to stop reading this bot";
@@ -343,8 +347,9 @@ test("an inbox holds its bot between its checks too: no reader for a while takes
 test("a setup wait holding a bot, then a reload gives the bot to a channel: the reload returns at once, the setup's lookups are cut short, the channel reads once they settled", async () => {
   const { api, call, inboxReads, reload, channelReads, violations } = await daemon(yaml({ group: false, inbox: Y }));
   await waitFor(() => inboxReads.includes("333"), 5000);
-  // The setup watches bot X for its owner and its group; the group's lookup is slow (a slow Telegram).
-  api.slow("getChat", 3000, "222");
+  // The setup watches bot X for its owner and its group; the group's lookup is slow (a slow Telegram): half a minute, well
+  // past what the reload and the channel below take, however slow the machine.
+  api.slow("getChat", 30_000, "222");
   api.push({ my_chat_member: { chat: { id: -1001234567890, type: "supergroup", title: "Family" } as { id: number }, date: 100, new_chat_member: { status: "administrator" } } }, X);
   const started = await call("POST", "/api/onboarding/telegram", { house: "lab", kind: "telegram-group", token: X });
   expect(started.status).toBe(201);
@@ -352,9 +357,9 @@ test("a setup wait holding a bot, then a reload gives the bot to a channel: the 
   await waitFor(() => api.calls.some((each) => each.method === "getChat" && each.bot === "222"), 5000);
   const at = Date.now();
   expect(await reload(yaml({ group: true, inbox: Y }))).toBe("applied");
-  expect(Date.now() - at).toBeLessThan(1000); // never waits on the setup
-  await waitFor(() => channelReads("222").length > 0, 5000);
-  expect(Date.now() - at).toBeLessThan(2500); // its lookup cut short, not waited out (three seconds)
+  expect(Date.now() - at).toBeLessThan(10_000); // never waits on the setup
+  await waitFor(() => channelReads("222").length > 0, 10_000);
+  expect(Date.now() - at).toBeLessThan(10_000); // its lookup cut short, not waited out (half a minute)
   // Stopped at the reload's start (the config gives the bot a channel now), never waited for.
   expect((await call("GET", `/api/onboarding/telegram/${id}`)).body).toMatchObject({ status: "failed", error: "Household stopped watching the bot: a channel or inbox of this bot is in the config now" });
   await Bun.sleep(200);
@@ -462,9 +467,10 @@ test("a CLI-style write through its own config store, then a reload asked for wh
   // `house channel add` writes the config itself, then asks for a reload, which queues behind the one under way.
   await new ConfigStore(paths.configFile, withBundledKinds, []).addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] });
   const second = askReload();
-  // Stopped at the request, not when the queued reload gets to run (the one under way still waits).
-  await waitFor(() => api.calls.length > 0 && hold.reached(), 2000);
-  await Bun.sleep(50);
+  // Stopped at the request, not when the queued reload gets to run (the one under way still waits): waited for, as the
+  // request crosses the control socket and reads the config first.
+  const status = async () => (await call("GET", list)).body as { status: string };
+  for (const deadline = Date.now() + 5_000; (await status()).status !== "ended" && Date.now() < deadline;) await Bun.sleep(20);
   expect((await call("GET", list)).body).toMatchObject({ status: "ended", note: "a channel or inbox of this bot is in the config now" });
   const reads = api.calls.filter((each) => each.method === "getUpdates" && each.bot === "222").length;
   await Bun.sleep(200);

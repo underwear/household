@@ -2,8 +2,14 @@
 /** Local, synthetic protocol lab. Real SlackChannel + Chat; scripted harness, no Slack account or VM. */
 import { Chat } from "../../src/app/chat";
 import { Dialogs } from "../../src/app/dialogs";
-import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
-import type { SlackApi } from "../../src/channel-adapters/slack/api";
+import { ChannelRegistry } from "../../src/app/kinds";
+import { pluginLib } from "../../src/app/plugin-host";
+import { SlackBot } from "../../src/plugins/slack/bot.ts";
+import { SlackChannel } from "../../src/plugins/slack/channel.ts";
+import type { SlackApi } from "../../src/plugins/slack/api.ts";
+import { describe } from "../../src/plugins/slack/daemon.ts";
+import type { SlackRuntime } from "../../src/plugins/slack/runtime.ts";
+import type { MessengerDescription } from "../../src/core/messenger";
 import { channelKey } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
 import type { Message, MessageDraft } from "../../src/core/message";
@@ -35,7 +41,19 @@ const api: SlackApi = { async call<T>(method: string, params: Record<string, any
   version++;
   return { ok: true } as T;
 } };
-const bot = new SlackBot({ token: "xoxb-local-lab-synthetic-000000", appToken: "xapp-local-lab-synthetic-000000", state: store, log, api, socket: () => ({ on() {}, async start() {}, async disconnect() {} }) });
+// What the plugin's ctx would give its bot: here no network at all (its Web API and socket are the lab's).
+const offline = () => Promise.reject(new Error("the Slack lab reaches no network"));
+const runtime: SlackRuntime = {
+  lib: pluginLib(), transport: { fetch: offline, socket: offline }, pause: (ms) => Bun.sleep(ms),
+  timeout: (fn, ms) => { const timer = setTimeout(fn, ms); return () => clearTimeout(timer); },
+  interval: (fn, ms) => { const timer = setInterval(fn, ms); return () => clearInterval(timer); },
+  log, state: store, mark: () => {},
+};
+const bot = new SlackBot({ token: "xoxb-local-lab-synthetic-000000", appToken: "xapp-local-lab-synthetic-000000", runtime, api, socket: () => ({ on() {}, async start() {}, async disconnect() {} }) });
+// Core's kinds with the Slack plugin's, as a running Household has them while it is on (who is an owner in its DM).
+const described = describe(pluginLib()).messenger!;
+const registry = new ChannelRegistry();
+registry.attach({ described: () => [{ platforms: described.platforms, kinds: described.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) }], messengers: () => new Map() });
 const channel = new SlackChannel(bot, "TLAB:DLAB");
 const config = { kind: "slack-private" as const, token: "synthetic", appToken: "synthetic", chat: "TLAB:DLAB", pets: ["sibling", "owl"], default: "sibling" };
 const house: House = { name: "lab", network: { kind: "allowlist", allow: [] }, people: { owners: [{ platform: "slack", id: "TLAB:UOWNER" }] }, pets: [{ name: "sibling", title: "Сиблинг", emoji: "🐾" }, { name: "owl", title: "Исследователь", emoji: "🦉", aliases: ["Исследователь"] }], channels: [config] };
@@ -76,7 +94,7 @@ chat = new Chat({
   send: (_house, pet, draft) => { delivered++; const task = new Promise<void>(resolve => setTimeout(resolve, 50)).then(() => runPet(pet, draft)).catch(() => {}); scheduled.add(task); void task.finally(() => scheduled.delete(task)); return { activity: "idle", queued: 1 }; },
   answered() {}, reject: () => true,
   interrupt: async (_house, pet) => { running.get(pet)?.abort(); return { status: "stopped" }; },
-}, () => new Map([["lab", new Map([[channelKey(config), { channel }]])]]), log, new Dialogs(log), store);
+}, () => new Map([["lab", new Map([[channelKey(config), { channel }]])]]), log, new Dialogs(log), store, undefined, { known: registry });
 await chat.setHouses([house]);
 const csrf = crypto.randomUUID();
 const server = Bun.serve({ hostname: "127.0.0.1", port: Number(process.env.SLACK_LAB_PORT ?? 8793), async fetch(request) {

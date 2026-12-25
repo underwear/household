@@ -152,12 +152,13 @@ test("a watch that cannot reach Telegram waits before it asks again, and stops a
   const url = `http://127.0.0.1:${closed.port}`;
   closed.stop(true); // nothing answers there now: every call fails as unreachable
   const abort = new AbortController();
+  const started = Date.now();
   const watching = watchChats(url)(TOKEN, { signal: abort.signal, timeoutMs: 60_000, maxUpdates: 10, seen: () => {} });
   await Bun.sleep(100); // in its wait after the first failure
-  const at = Date.now();
   abort.abort();
   expect(await watching).toBe("stopped");
-  expect(Date.now() - at).toBeLessThan(200);
+  // That wait is a second long and began after the watch did: a cancel that waited it out could not end sooner.
+  expect(Date.now() - started).toBeLessThan(1000);
 });
 
 test("the fake Bot API, as Telegram, cuts a reader's poll short with a 409 when a second one reads the bot", async () => {
@@ -165,11 +166,10 @@ test("the fake Bot API, as Telegram, cuts a reader's poll short with a 409 when 
   stops.push(api.stop);
   const abort = new AbortController();
   const first = watchChats(api.url)(TOKEN, { signal: abort.signal, timeoutMs: 5000, maxUpdates: 10, seen: () => {} }).catch((error: Error) => error);
-  await Bun.sleep(30);
+  await waitFor(() => api.sent("getUpdates").length === 1); // the first one's poll is at Telegram
   const second = watchChats(api.url)(TOKEN, { signal: abort.signal, timeoutMs: 5000, maxUpdates: 10, seen: () => {} }).catch((error: Error) => error);
-  await Bun.sleep(150);
+  expect(String(await first)).toContain("(409)"); // cut short, it gives up by itself
   abort.abort();
-  expect(String(await first)).toContain("(409)");
   await second;
   expect(api.conflicts).toEqual(["123456"]);
 });

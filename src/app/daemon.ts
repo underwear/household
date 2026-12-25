@@ -115,12 +115,13 @@ import { cronTools } from "./cron-tools";
 import { sourceUseOf, type AgentAdapter } from "../core/agent";
 import { DEFAULT_AGENT, knownAgents, knownCredentialSources, lapseNoticeTargets, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
-import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
+import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys } from "./subscription-keys";
 import { coalesced } from "./coalesced";
-import { codeSignin, configKeys, deviceSignin, forgetSignin, keepersOf, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
+import { configKeys, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
+import { SourceSignins } from "./source-signins";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
 import { ChannelRegistry, channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, liveMap, workspaceOwnerProblems } from "./kinds";
@@ -150,7 +151,7 @@ import { Revocations } from "./revocations";
 import { PluginHost, PortBook } from "./plugin-host";
 import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
-import { messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
+import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
@@ -202,7 +203,7 @@ export interface DaemonDeps {
   /** Where the pets' history searches run, off the daemon's connection. */
   history: HistorySearch;
   openChannels: OpenChannels;
-  /** What checks core's channel kinds' fields a form gives (a Slack app's tokens, with Slack). */
+  /** What checks core's channel kinds' fields a form gives (none of core's kinds has a field to check now). */
   channelChecks: ChannelChecks;
   /** The web UI's signed-in browsers. */
   sessions: SessionStore;
@@ -992,8 +993,6 @@ export async function startDaemon(deps: DaemonDeps) {
   // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).
   const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers, (key, has) => tokenChanged(key, has), (token) => secretsSeen.remember([token]));
   liveSubscriptionTokens = () => subscriptionKeys.tokens();
-  const linkSignin = codeSignin(sources);
-  const deviceLogin = deviceSignin(sources);
   /** Ends every source's sign-ins under way. */
   const stopSignins = async () => { for (const { live } of sources) await live.stop?.(); };
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
@@ -2629,9 +2628,9 @@ export async function startDaemon(deps: DaemonDeps) {
       throw error;
     }
   };
-  const messengers = messengerSetup();
+  // Every new sign-in, by its source's id, whoever asks (the web, the CLI, onboarding): made here only.
+  const sourceSignins = new SourceSignins({ flows: signinFlows(sources), apply: applyConfig });
   const onboarding = new Onboarding({
-    ...(deviceLogin ? { deviceLogin: (name: string, note?: string) => deviceLogin.flow.start(name, note) } : {}),
     // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), any other refused: a plugin's
     // credential never reaches anything but its own plugin.
     ...onboardingSetups({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),
@@ -2646,7 +2645,6 @@ export async function startDaemon(deps: DaemonDeps) {
       if (bot === undefined) return () => {};
       return reservations.take(bot, { kind: "setup", stop: (why) => void stop(why) });
     },
-    apply: applyConfig,
   });
   const auth = new WebAuth(deps.sessions);
   let web: ReturnType<typeof serveWeb> | undefined;
@@ -2706,7 +2704,7 @@ export async function startDaemon(deps: DaemonDeps) {
         onboarding,
         chatWatches,
         // Core's kinds' and the plugins' on (their setup's `watchChats`), as they are at each use.
-        chatWatchers: liveMap(() => new Map([...messengers.chatWatchers, ...plugins.chatWatchers()])),
+        chatWatchers: liveMap(() => plugins.chatWatchers()),
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
         msbShareCheck: (share) => pets.msbShareCheck(share),
@@ -2778,7 +2776,7 @@ export async function startDaemon(deps: DaemonDeps) {
         kindRefusal: channelRegistry.refusal,
         kindPlugin: channelRegistry.needs,
         platformPlugin: (platform) => plugins.offOwner("platform", platform),
-        messengers,
+        resolveChat: memberChats({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),
         platforms: channelRegistry.livePlatforms,
         apply: applyConfig,
         removal,
@@ -2786,7 +2784,7 @@ export async function startDaemon(deps: DaemonDeps) {
         applySecrets,
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates()],
         allowances: (key) => allowances.of(key),
-        ...(linkSignin ? { claudeSignins: linkSignin.flow } : {}),
+        sourceSignins,
         // Whose each sign-in is, from the first source that holds one of that name.
         signins: (key) => signinInfo(sources, key),
         forgetSignin: (key) => forgetSignin(sources, key),
@@ -3107,6 +3105,7 @@ export async function startDaemon(deps: DaemonDeps) {
     approvalService.stop();
     await chatWatches.stopAll();
     onboarding.stopAll();
+    sourceSignins.stopAll();
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
@@ -3257,6 +3256,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // A list of a bot's chats and a setup's wait read through a messenger plugin's code: ended before the plugins are.
       await chatWatches.stopAll();
       onboarding.stopAll();
+      sourceSignins.stopAll();
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
       subscriptionKeys.stop();
       stopLapses();
@@ -3435,7 +3435,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       whatsapp: store.whatsapp,
       records: store,
       history,
-      openChannels: openChannels({ state: store, events, reservedPorts: () => reservedPorts, messengers: channelRegistry.messengers, needs: channelRegistry.needs, kinds: channelRegistry.kinds }),
+      openChannels: openChannels({ events, reservedPorts: () => reservedPorts, messengers: channelRegistry.messengers, needs: channelRegistry.needs, kinds: channelRegistry.kinds }),
       channels: channelRegistry,
       reservations,
       writtenBots,

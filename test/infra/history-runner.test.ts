@@ -4,7 +4,7 @@ import { HistoryRunner } from "../../src/infra/history-runner";
 import type { HistoryFilter } from "../../src/infra/history-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { ref } from "../app/fake-channel";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 
 const SLOW = [process.execPath, join(import.meta.dir, "slow-history-process.ts")];
 const filter = (house: string): HistoryFilter => ({ house, pet: "sibling", channel: "c1", floor: 0, limit: 20 });
@@ -31,19 +31,21 @@ const EMPTY = { records: [], more: false };
 const TOO_LONG = "history search took longer than 0.3 s: narrow it (fewer words, a person, a date range)";
 
 test("a search over the cap is killed with its process and the pet is told to narrow it; the daemon goes on meanwhile; the next search works", async () => {
-  const runner = new HistoryRunner(join(tempDir(), "unused.db"), 300, SLOW);
+  // Deadlines fired by the test: a real 300 ms one would also cut the fast searches, whose fresh process can take
+  // longer than that to start on a busy machine.
+  const deadlines: { ms: number; fire: () => void }[] = [];
+  const runner = new HistoryRunner(join(tempDir(), "unused.db"), 300, SLOW, (ms, fire) => { deadlines.push({ ms, fire }); return () => {}; });
   try {
     expect(await runner.search(filter("fast"))).toEqual(EMPTY);
     let ticks = 0;
     const ticking = setInterval(() => ticks++, 20);
-    const started = Date.now();
-    await expect(runner.search(filter("slow"))).rejects.toThrow(TOO_LONG);
-    const took = Date.now() - started;
+    const slow = runner.search(filter("slow"));
+    expect(deadlines.map(({ ms }) => ms)).toEqual([300, 300]); // each search armed with the cap
+    await waitFor(() => ticks > 5); // the daemon's event loop keeps running while the search runs
     clearInterval(ticking);
-    expect(took).toBeGreaterThanOrEqual(290);
-    expect(took).toBeLessThan(1_500);
-    expect(ticks).toBeGreaterThan(5); // the daemon's event loop kept running
-    expect(await runner.search(filter("fast"))).toEqual(EMPTY); // a fresh process
+    deadlines[1]!.fire();
+    await expect(slow).rejects.toThrow(TOO_LONG);
+    expect(await runner.search(filter("fast"))).toEqual(EMPTY); // a fresh process: the stuck one would never answer
   } finally {
     runner.stop();
   }

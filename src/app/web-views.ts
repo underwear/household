@@ -126,6 +126,34 @@ export interface ClaudeSigninProgressView {
   waiting: boolean;
 }
 
+/** A credential source that makes sign-ins (`GET /api/sources`): its id, what people sign in to, and how. */
+export interface SigninSourceView {
+  id: string;
+  service: string;
+  /** `code`: a link out, then the code it shows typed back; `device`: a code entered at a link. */
+  flow: "code" | "device";
+  /** What signing in through it means, said before a sign-in starts. */
+  about: string[];
+}
+
+/** A sign-in started (`POST /api/sources/:id/signin`): its id, the link to open and, for a device sign-in, the code to enter there. */
+export type SourceSigninView =
+  | { id: string; key: string; flow: "code"; url: string }
+  | { id: string; key: string; flow: "device"; url: string; code: string };
+
+/**
+ * Key `key`'s sign-in through a source (`GET /api/sources/:id/signin/:key`): `starting` while a link is on its way (with
+ * how far), `waiting` for the code (code) or for the person (device), `done` or `failed` (device); `none` when none is
+ * under way. `id`: the sign-in it is, when it has one.
+ */
+export interface SourceSigninStateView {
+  flow: "code" | "device";
+  id: string | null;
+  status: "none" | "starting" | "waiting" | "done" | "failed";
+  progress: { phase: "image" | "booting" | "login"; since: number; startedAt: number } | null;
+  error?: string;
+}
+
 /** A write to the keys' answer: the keys after it. */
 export interface KeysView {
   keys: KeyView[];
@@ -368,7 +396,8 @@ export interface BotListenView {
   bot: string;
 }
 
-export type { LoginStatus as DeviceLoginStatus, ListenStatus as BotListenStatus } from "./onboarding";
+export type { ListenStatus as BotListenStatus } from "./onboarding";
+export type { LoginStatus as DeviceLoginStatus } from "./source-signins";
 
 /** A list of the chats a bot sees, started (`POST /api/houses/:h/chat-watches`): its id, and the bot as its kind shows it (its @username), never its token. */
 export interface ChatWatchStartView {

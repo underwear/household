@@ -17,18 +17,18 @@ export interface OnboardDeps {
   config: ConfigStore;
   /** A bot token checked as `house channel add|set` checks it for a channel of `kind` (`chat`: the channel it replaces the bot of). */
   checkBot(token: string, household: Household, house: string, kind: string, chat?: string): Promise<{ own: Record<string, string>; also: AlsoChannel[]; bot: string }>;
-  /** A Slack app's two tokens checked, and the DM of member `member` with it: the channel's chat and its owner. */
-  checkSlack(tokens: { token: string; appToken: string }, member: string, household: Household, house: string): Promise<{ own: Record<string, string>; also: AlsoChannel[]; chat: string; owner: string }>;
+  /** A Slack app's two tokens checked, and the DM of member `member` with it (a channel of `kind`): the channel's chat and its owner. */
+  checkSlack(tokens: { token: string; appToken: string }, member: string, household: Household, house: string, kind: string): Promise<{ own: Record<string, string>; also: AlsoChannel[]; chat: string; owner: string }>;
   /** A configured bot's @username (of workspace `house`'s channel of `kind`), when its messenger tells. */
   botName(token: string, house: string, kind: string): Promise<string | undefined>;
   /** Watches a new bot for its owner and, with `group`, its group, for a few minutes (or until `signal` aborts). */
   watch: WatchBot;
   /** What a group the bot is in still needs, as workspace `house`'s channel of `kind`. */
   checkGroup(token: string, chat: string, house: string, kind: string): Promise<FoundGroup>;
-  /** Household's own ChatGPT sign-in, saved as key `name`. */
-  codexLogin(name: string): Promise<void>;
-  /** A Claude sign-in through the daemon (it boots the sign-in VM), saved as key `name`. */
-  claudeSignin(name: string, terminal: Terminal): Promise<void>;
+  /** The credential source that signs keys of harness `harness` in, by its id; undefined: none here. */
+  signinSource(harness: string): string | undefined;
+  /** Key `name` signed in through source `source`, by the daemon (it makes every sign-in), at `terminal`. */
+  signin(source: string, name: string, terminal: Terminal): Promise<void>;
   /** Whether Claude Code is on this machine. */
   claudeHere(): Promise<boolean>;
   /** `claude setup-token` on this terminal; whether it finished. */
@@ -142,6 +142,7 @@ function whereToWrite(channel: Connected | undefined): string | undefined {
   if (!channel) return undefined;
   // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   if (channel.kind === "telegram-group") return "write in your Telegram group: each bot has its own topic there.";
+  // plugin-ids: house onboard offers Slack's DM from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   if (channel.kind === "slack-private") return "write to it in your DM with the Slack app.";
   // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   return `write to ${channel.bot ?? "your bot"} in Telegram${channel.kind === "telegram-private" ? ": it answers in its own thread." : "."}`;
@@ -203,28 +204,20 @@ async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: str
 async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): Promise<void> {
   const { terminal: t, config } = deps;
   t.say(bold(method.label));
-  if (method.input.kind === "claude-signin") {
-    // The sign-in VM is the daemon's: it runs first, started in the background when it does not run yet.
+  if (method.input.kind === "claude-signin" || method.input.kind === "device") {
+    if (method.input.kind === "device") guide(t, KEY_METHODS.find((each) => each.id === "chatgpt")!.steps);
+    const source = deps.signinSource(HARNESS[method.provider]);
+    if (source === undefined) throw new HouseholdError(`this Household has no sign-in for harness ${HARNESS[method.provider]}`);
+    // Every sign-in is the daemon's (a code sign-in's VM, a device sign-in's store): it runs first, started in the
+    // background when it does not run yet; nothing of the sign-in runs in this process.
     await deps.ensureDaemon();
     for (;;) {
       try {
-        await deps.claudeSignin(name, t);
+        await deps.signin(source, name, t);
         return t.say();
       } catch (error) {
         t.say(yellow(`  ${inline((error as Error).message)}`));
-        if (!(await confirm(t, "Try again?"))) throw new HouseholdError("no key, so no bot: run `house onboard` again, or paste a `claude setup-token` token instead");
-      }
-    }
-  }
-  if (method.input.kind === "device") {
-    guide(t, KEY_METHODS.find((each) => each.id === "chatgpt")!.steps);
-    for (;;) {
-      try {
-        await deps.codexLogin(name);
-        return t.say();
-      } catch (error) {
-        t.say(yellow(`  ${inline((error as Error).message)}`));
-        if (!(await confirm(t, "Try again?"))) throw new HouseholdError("no key, so no bot: run `house onboard` again when Codex can sign in");
+        if (!(await confirm(t, "Try again?"))) throw new HouseholdError(method.input.kind === "device" ? "no key, so no bot: run `house onboard` again when Codex can sign in" : "no key, so no bot: run `house onboard` again, or paste a `claude setup-token` token instead");
       }
     }
   }
@@ -342,6 +335,7 @@ async function channelOf(deps: OnboardDeps, house: string, outcome: Outcome): Pr
   const chosen = CHANNELS.find((each) => each.kind === kind)!;
   t.say(bold(chosen.label));
   guide(t, chosen.steps);
+  // plugin-ids: house onboard offers Slack's DM from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   return chosen.kind === "slack-private" ? slack(deps, house, chosen, outcome) : telegram(deps, house, chosen, outcome);
 }
 
@@ -440,7 +434,8 @@ async function slack(deps: OnboardDeps, house: string, chosen: ChannelOption, ou
   });
   t.say(bold("Your Slack account") + dim(" — it becomes the workspace's owner"));
   guide(t, SLACK_MEMBER_STEPS);
-  const found = await until(t, () => t.ask("Member ID: "), async (member) => deps.checkSlack({ token, appToken }, member, await config.load(), house));
+  const found = await until(t, () => t.ask("Member ID: "), async (member) => deps.checkSlack({ token, appToken }, member, await config.load(), house, chosen.kind));
+  // plugin-ids: house onboard's Slack step (its owner on Slack's platform) until plugins bring their own setup (step 5)
   await config.addChannel(house, { kind: chosen.kind, ...found.own, chat: found.chat }, found.also, { platform: "slack", id: found.owner });
   t.say(`${green("✓")} found your DM with the app.`);
   t.say();

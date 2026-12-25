@@ -80,6 +80,26 @@ export function onboardingSetups(deps: {
 }
 
 /**
+ * A member's chat with the bot of a channel of `kind`, from the channel's own fields (checked already), as its plugin's
+ * setup finds it (`resolveChat`: a Slack DM from a member ID); a kind whose plugin is off, or whose setup finds none, is
+ * refused in words.
+ */
+export function memberChats(deps: {
+  setupFor(kind: string): WrappedSetup | undefined;
+  offOwner(kind: string): { id: string; label: string; failed?: boolean } | undefined;
+}): (kind: string, fields: Record<string, string>, member: string) => Promise<{ chat: string; owner: string; url: string }> {
+  return async (kind, fields, member) => {
+    const setup = deps.setupFor(kind);
+    if (!setup) {
+      const plugin = deps.offOwner(kind);
+      throw new HouseholdError(plugin ? `plugin ${plugin.label} is ${plugin.failed ? "not working (`house plugin ls` says why)" : `off: turn it on first (\`house plugin enable ${plugin.id}\`)`}` : `no messenger finds a member's chat for kind ${kind}`);
+    }
+    if (!setup.resolveChat) throw new HouseholdError(`kind ${kind} does not find its chat from a member`);
+    return setup.resolveChat(fields, member.trim(), kind);
+  };
+}
+
+/**
  * The path `pathname` stands for when it is one a plugin answered before it was one (`LegacyGrant.ownRoutes`: `from` and
  * `to` under `/api/`, the rest of the path kept); undefined for any other.
  */

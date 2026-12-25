@@ -116,7 +116,7 @@ A unit set up from an earlier version of this example lacks `TimeoutStopSec` and
 
 ## Check that it runs and read the logs
 
-`house status` shows whether Household and each bot run; `house doctor` lists what the machine, config and keys still need (with Household running, also a Telegram bot whose token Telegram refuses), and the VMs of bots taken out of `household.yaml` by hand, kept until you remove or restore them.
+`house status` shows whether Household and each bot run; `house doctor` lists what the machine, config and keys still need (with Household running, also a Telegram bot whose token Telegram refuses, or a Slack app whose token Slack refuses), and the VMs of bots taken out of `household.yaml` by hand, kept until you remove or restore them.
 
 ```sh
 house logs --problems                       # only what went wrong

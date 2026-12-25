@@ -4,7 +4,6 @@ import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, wr
 import { join } from "node:path";
 import { doctor } from "../../src/app/doctor";
 import { knownAgents } from "../../src/app/agents";
-import { messengerSetup } from "../../src/app/channel-fields";
 import { petMountPlan } from "../../src/app/pet-plane";
 import { botWritableHostPaths, microvmRuntime } from "../../src/app/runtime-services";
 import { homesRoot } from "../../src/app/homes";
@@ -126,7 +125,7 @@ test("when the folders bots can write to cannot be told, nothing guesses: the in
   expect(unknown).toBeInstanceOf(Error);
   expect((unknown as Error).message).toStartWith("can't tell which folders bots can write to:");
   await expect(microvmRuntime(paths, undefined, { env: { ...process.env, HOUSEHOLD_MSB: fakeMsb(join(realpathSync(tempDir()), "bin", "msb")) } }).listContainers("x")).rejects.toThrow("can't tell which folders bots can write to");
-  const findings = await doctor({ paths, config: new ConfigStore(paths.configFile, knownChannelKinds, []), agents: knownAgents(), messengers: messengerSetup("http://127.0.0.1:1"),
+  const findings = await doctor({ paths, config: new ConfigStore(paths.configFile, knownChannelKinds, []), agents: knownAgents(),
     run: async () => ({ ok: true, stdout: "", stderr: "" }) });
   expect(findings).toContainEqual({ ok: false, text: expect.stringContaining("microsandbox: can't tell which folders bots can write to") });
 });

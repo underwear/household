@@ -443,7 +443,11 @@ Three checks, each in its own place:
   (`knownCredentialSources`). A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
   VM that reaches only its sign-in hosts) and declares what of its data a backup carries. App code finds sources in
   the registry by what they declare, never by name. A sign-in key that no source keeps never gets a token, so its hosts
-  stay closed.
+  stay closed. New sign-ins are made only in the daemon (`app/source-signins.ts`), found by source id, behind
+  `/api/sources/:id/signin…`; the web, `house key signin` and `house onboard` call those routes, so the CLI never
+  starts a source (a refresh rotates the refresh token: two processes would lose one). With no daemon, a sign-in from
+  the CLI starts one in the background first (`ensureDaemon`, as onboarding does); `house key rm` holds the instance
+  lock and deletes a removed key's folder from the sources' declared `folder`, starting none (`cli/signin.ts`).
   For subscription keys the gateway reads the provider's allowance headers (`AgentAdapter.allowance`,
   `app/key-allowances.ts`) and refuses requests past the allowance unless the owner allows overage.
 - **Owner secrets** (`core/secrets.ts`) name exact hosts, an environment variable and a header. The bot sees
@@ -496,9 +500,18 @@ their offsets, threads, topics and widgets in Household's key-value records as b
 grant: adopted in place), and hold each bot's one lock through `ctx.messenger`. A request or wait parked once the plugin
 is off never holds up a poller that is stopping (each races its own abort). `HOUSEHOLD_TELEGRAM_API` stands for its
 outbound override for one release (`LegacyGrant.originEnv`), and the setup paths it had for its setup's
-(`LegacyGrant.ownRoutes`, aliased in `messengerSetupRoutes`). Slack's and the web chat's messengers are core's, in
-`app/channels.ts`. Messengers' kinds and platforms are offered in the registry's order: the bundled plugins' first (in
-their registry's order, Telegram's first), then core's. A plugin's messenger is told less than core's: each
+(`LegacyGrant.ownRoutes`, aliased in `messengerSetupRoutes`). Slack's messenger is the bundled plugin `src/plugins/slack/`
+(P4.3b): its `describe` gives the platform and the `slack-private` kind (its tokens' shapes as the described checks), its
+`activate` the messenger (one socket per bot, one workspace and one app token pair per app), its setup (`resolveChat`:
+a member's DM with the app, from their member ID; `botName`) and the bot token's check that asks Slack. Its client (the
+Web API, files and Socket Mode, with ping/pong liveness) reaches Slack only through `ctx.net` (`netTransport` in
+`transport.ts`), to exactly `slack.com`, `files.slack.com`, `wss-primary.slack.com` and `wss-backup.slack.com`, its timers
+are the activation's, and its threads, cards, reactions and events seen stay in Household's key-value records as before
+(`slack.*`, a legacy prefix grant). It holds no bot lock (Slack's sockets share an app's events; no inbox reads a Slack
+bot). The Slack connector (`app/slack-connectors.ts`, `infra/slack/`) is not part of it: it keeps its own user tokens in
+its own record (`house.connectors.slack.v1`), until P4.8. The web chat's messenger is core's, in `app/channels.ts`.
+Messengers' kinds and platforms are offered in the registry's order: the bundled plugins' first (in their registry's
+order, Telegram's first), then core's. A plugin's messenger is told less than core's: each
 channel's own config (a copy) and name, and of its workspace only its name, switches, bots (each with whether people see
 it as the channel's own, `listedInChannel`) and owners on the plugin's platforms (`PluginWantedChannel`, made by the host), never the workspace's secrets or other channels' tokens. A kind says what core asks of it (`feature`: the switch its
 channels need; `beta`; a field's `generated`), so core and the admin never name the plugin's kind. With the plugin off
@@ -507,7 +520,9 @@ household.yaml with no daemon to ask (the CLI's own reads, `house doctor`) descr
 wants on itself (`app/bundled-kinds.ts`); a local plugin's code runs only in the daemon.
 Owner trust asks only the channels on the platform of the one a message came through (`ChatChannels.trust`).
 Core's are registered in `KINDS` and `PLATFORM_SPECS` (`app/kinds.ts`), opened per config by the messengers `openChannels` holds (`app/channels.ts`),
-field checks (a token asked of its service) and `messengerSetup` (a member's DM with a Slack app, `house doctor`'s look at Slack apps) in `app/channel-fields.ts`, config shape in `infra/config-schema.ts`.
+field checks in `app/channel-fields.ts` (none of core's own kinds has one now), config shape in `infra/config-schema.ts`. A member's chat with a
+new channel's bot (a Slack DM from a member ID) is the kind's plugin's setup's (`resolveChat`, reached by `memberChats`
+in `app/messenger-setup-routes.ts`).
 A plugin's field checks of a secret its service issues (`issued`: a bot's token) are shown in the admin as its check
 says (the bot's name), redacted of the value; any other secret field of a plugin shows nothing (`fieldsShown`).
 A kind with `pickChat` lets a new channel's chat be picked from the chats its bot sees (`/api/houses/:h/chat-watches`,
@@ -547,17 +562,18 @@ reads the bot under its own lock. `house doctor` runs each bundled plugin's stat
 redacted, the channel named by core. A post refused for now (`RateLimited`, read by its brand) reaches the bot in core's
 words (`Chat.publish`). The contract suite (`test/plugins/messenger-contract.ts`) checks O1–O8 and the tolerances on a
 channel over a fake platform; `test/channel-adapters/messenger-contract.test.ts` runs it on Telegram (through its
-plugin's host), Slack, the HTTP endpoint and a fixture plugin (`test/plugins/fixture-messenger.ts`), each known gap
+plugin's host), Slack (likewise), the HTTP endpoint and a fixture plugin (`test/plugins/fixture-messenger.ts`), each known gap
 marked with the slice that closes it.
-Today: Telegram (several kinds, a bundled plugin's), Slack, the built-in web chat, and the HTTP endpoint (a bundled plugin's).
+Today: Telegram (several kinds, a bundled plugin's), Slack (a bundled plugin's), the built-in web chat, and the HTTP endpoint (a bundled plugin's).
 The Telegram inbox source (`infra/inbox-pollers/telegram.ts`) stays core's until step 5 (P5.7): it reads its bot itself,
 under the same lock (`inboxBotKey`), whether Telegram's plugin is on or not. `house doctor` no longer asks Telegram about
 the configured bots (only the daemon runs a plugin's code): a token Telegram refuses is the channel's problem in the
-daemon (`TelegramBot.problem`), which `house status` and a doctor with the daemon running say.
-Slack's client is Household's own, with no Slack SDK: the Web API over `fetch` and Socket Mode over a WebSocket
-(`channel-adapters/slack/api.ts`, `socket.ts`), both through a transport shaped as the plugin host's `ctx.net`
-(`transport.ts`). `test/fixtures/slack-wire.json` holds the requests and frames of the SDK client it replaced, and
-`test/channel-adapters/slack-wire.test.ts` holds the new one to them.
+daemon (`TelegramBot.problem`), which `house status` and a doctor with the daemon running say; the same holds for Slack's
+apps (`SlackBot.problem`).
+Slack's client is Household's own, with no Slack SDK: the Web API and Socket Mode (`src/plugins/slack/api.ts`,
+`socket.ts`), both over the runtime's transport, `ctx.net` in the daemon (`transport.ts`), Bun's own in tests against a
+fake Slack (`bunTransport` in `test/plugins/slack-kit.ts`). `test/fixtures/slack-wire.json` holds the requests and frames
+of the SDK client it replaced, and `test/plugins/slack-wire.test.ts` holds the new one to them.
 
 The flow of a message:
 

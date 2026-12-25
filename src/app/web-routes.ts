@@ -38,8 +38,8 @@ import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
-import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, typedKeyProblem, type Agents } from "./agents";
-import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
+import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, LEGACY_SIGNIN_WORDS, typedKeyProblem, type Agents } from "./agents";
+import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
 import { channelScope, describeCredential, type CredentialTimes, type GeneratedTokens } from "./credentials";
@@ -50,8 +50,9 @@ import { channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds, type Platf
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
-import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
-import type { CodeSignin } from "../core/credential-source";
+import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, SigninSourceView, SourceSigninStateView, SourceSigninView, WriteView } from "./web-views";
+import type { SigninAccount } from "../core/credential-source";
+import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
@@ -145,8 +146,11 @@ export interface WebRoutesDeps {
   kindPlugin?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
   /** The installed plugin a platform no one knows now is of, off or not working (its owners are kept for it). */
   platformPlugin?: (platform: string) => { id: string; label: string; failed?: boolean } | undefined;
-  /** Finds a workspace member's DM with a bot, for a channel to it. */
-  messengers: Pick<MessengerSetup, "memberDm">;
+  /**
+   * A workspace member's chat with a bot of a channel of `kind`, from the channel's own fields (its tokens, checked
+   * already): its kind's plugin's setup (`MessengerSetup.resolveChat`), refused when it has none. None: no kind finds one.
+   */
+  resolveChat?: (kind: string, fields: Record<string, string>, member: string) => Promise<{ chat: string; owner: string; url: string }>;
   /** Their platforms (what an owner's id is). */
   platforms: Platforms;
   /** The daemon's reload (the same as `house reload`). */
@@ -186,8 +190,8 @@ export interface WebRoutesDeps {
   chatWatches?: Pick<ChatWatches, "start" | "status" | "stop">;
   /** How the kinds whose chat is picked (`pickChat`) watch a bot no channel runs, by kind (`chatWatchers`). */
   chatWatchers?: ReadonlyMap<string, WatchChats>;
-  /** Sign-ins by a link and a code (a credential source's `CodeSignin`): each in a throwaway VM, the person's code typed back. */
-  claudeSignins?: CodeSignin;
+  /** New sign-ins, by source id (`SourceSignins`): the daemon's one place that makes them. */
+  sourceSignins?: SourceSignins;
   /** A key's sign-in as its source last saved it (whose, until when); undefined for a pasted key. */
   signins?: (key: string) => KeySignin | undefined;
   /** Removes what the credential sources hold for a key, if any. */
@@ -229,12 +233,17 @@ interface Call {
 type Route = [method: string, pattern: RegExp, handle: (call: Call) => Promise<Response>];
 
 const nameBody = z.strictObject({ name: z.string() });
+/** A sign-in started: its key, and the note of a new one where its source takes one (`house key signin … --note`). */
+const signinBody = z.strictObject({ key: z.string(), note: z.string().max(500).optional() });
 /** A ChatGPT sign-in: its key, and the note of a new one (`house key codex <name> --note`). */
 const deviceLoginBody = z.strictObject({ name: z.string(), note: z.string().max(500).optional() });
 const codeBody = z.strictObject({ code: z.string().min(1).max(1100) });
 const hostBody = z.strictObject({ host: z.string() });
 const hostsBody = z.strictObject({ hosts: z.array(z.string()).min(1).max(50) });
-const slackBody = z.strictObject({ house: z.string(), token: z.string(), appToken: z.string(), member: z.string() });
+// TODO(v0.23.0): drop the setup's and the channels' old member-DM paths (`/api/onboarding/slack`, `…/slack/resolve`) and
+// their bodies: they answer as the Slack plugin's setup for the one release Slack became a plugin in (v0.22.0,
+// p4-design.md §4.1), the web and the CLI using the plugin's path already.
+const memberDmBody = z.strictObject({ house: z.string(), token: z.string(), appToken: z.string(), member: z.string() });
 // What the setup page gathered, made at once: a key (one there is, or a pasted one), a new workspace and its budget,
 // and its channel (a Telegram bot watched, with its owner and, for a group, the group found; or a Slack app and its
 // owner's member ID). The bot is setup's own (DEFAULT_BOT).
@@ -602,6 +611,24 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /** A route under one house's path, e.g. `at("/pets/([^/]+)")`. */
   const at = (path: string) => new RegExp(`^/api/houses/([^/]+)${path}$`);
 
+  /**
+   * Member `member`'s chat with the bot of a new channel of `kind` (its own fields `given`, its tokens), for workspace
+   * `house` (one there is, or a new one's name): the fields checked first as a channel's (its kind's checks, one bot one
+   * workspace), then its kind's plugin's setup finds the chat (`resolveChat`); a kind whose plugin is off is said so.
+   */
+  const memberChat = async (household: Household, house: string, kind: string, given: Record<string, string>, member: string) => {
+    const refused = deps.kindRefusal?.(kind);
+    if (refused) throw new HouseholdError(refused);
+    const spec = deps.channelKinds.get(kind);
+    if (!spec || !deps.resolveChat) throw new HouseholdError(`no messenger finds a member's chat for kind ${shownKind(kind)} now`);
+    const { own, also } = await checkFields(deps.channelKinds, deps.checks, kind, given, { household, house, ref, platforms: deps.platforms });
+    const found = await deps.resolveChat(kind, own, member);
+    // Its owner as an id of the kind's platform (its own words for one), never anything else.
+    const problem = ownerProblem(deps.platforms, { platform: spec.platform, id: found.owner });
+    if (problem) throw new HouseholdError(problem);
+    return { own, also, found, platform: spec.platform };
+  };
+
   const instructionTarget = async (house: string, pet: string) => {
     const configured = findHouse(await loadEffective(), house)?.pets.find(item => item.name === pet);
     if (!configured) throw new NotFoundError("bot not found");
@@ -638,6 +665,23 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const onboarding = () => {
     if (!deps.onboarding) throw new HouseholdError("setup is not available here: run house onboard");
     return deps.onboarding;
+  };
+  const sourceSignins = () => {
+    if (!deps.sourceSignins) throw new HouseholdError("this Household makes no sign-ins");
+    return deps.sourceSignins;
+  };
+  /** The source an old sign-in route's word names (`LEGACY_SIGNIN_WORDS`), if it makes sign-ins of that kind here. */
+  const legacySource = (word: string, flow: "code" | "device") => {
+    const source = LEGACY_SIGNIN_WORDS.get(word);
+    if (source === undefined) throw new NotFoundError("not found");
+    if (sourceSignins().list().find(({ id }) => id === source)?.flow !== flow) throw new HouseholdError("this Household cannot make that sign-in");
+    return source;
+  };
+  /** A code sign-in saved its key: said in the log (whose, never a token or the code), and the keys after it. */
+  const signedIn = async (source: string, account: SigninAccount) => {
+    const service = sourceSignins().list().find(({ id }) => id === source)?.service ?? source;
+    events.info(`${service} sign-in saved (${[account.email, account.orgName].filter(Boolean).join(", ")})`);
+    return json({ keys: keysOf(await config.load()) } satisfies KeysView, 201);
   };
 
   /**
@@ -684,9 +728,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       channel = { fields: { kind, ...own, chat: group ? groupId : owner.trim() }, also, owner: { platform: platform.platform, id: owner.trim() }, listen };
     } else if (body.channel && "slack" in body.channel) {
       const { token, appToken, member } = body.channel.slack;
-      const { own, also } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house, ref, platforms: deps.platforms });
-      const found = await deps.messengers.memberDm(own.token!, member);
-      channel = { fields: { kind: "slack-private", ...own, chat: found.chat }, also, owner: { platform: "slack", id: found.owner } };
+      // plugin-ids: the setup page's Slack step (ratcheted debt until step 5's messenger onboarding, p4-design.md §4.1)
+      const kind = "slack-private";
+      const { own, also, found, platform } = await memberChat(household, house, kind, { token, appToken }, member);
+      channel = { fields: { kind, ...own, chat: found.chat }, also, owner: { platform, id: found.owner } };
     }
     let keyAdded = false;
     let houseMade = false;
@@ -716,61 +761,73 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     return [{ house: await viewOf(after, house), ...state }, 201];
   };
   const routes: Route[] = [
-    // The web's setup and Keys page, and `house key codex` / `house onboard` with a daemon running: the daemon's one
-    // refresher of the stores is the only process that touches them (a refresh rotates the refresh token).
-    ["POST", /^\/api\/onboarding\/codex\/login$/, async ({ request }) => {
+    // Sign-ins, found by their source's id: the web's Keys page and setup, `house key signin` and `house onboard` all
+    // come here, so the daemon is the one process that touches a source's stores (a refresh rotates the refresh token).
+    ["GET", /^\/api\/sources$/, async () => json(sourceSignins().list() satisfies SigninSourceView[])],
+    ["POST", /^\/api\/sources\/([^/]+)\/signin$/, async ({ params: [source], request }) => {
+      const { key, note } = await bodyOf(request, signinBody);
+      return json(await sourceSignins().start(source!, key, note) satisfies SourceSigninView, 201);
+    }],
+    ["GET", /^\/api\/sources\/([^/]+)\/signin\/([^/]+)$/, async ({ params: [source, key] }) => json(sourceSignins().state(source!, key!) satisfies SourceSigninStateView)],
+    // The code a code sign-in's page showed, for sign-in `signin`: typed into the waiting login; the key is saved once it takes it.
+    ["POST", /^\/api\/sources\/([^/]+)\/signin\/([^/]+)\/code$/, async ({ params: [source, signin], request }) => {
+      const { code } = await bodyOf(request, codeBody);
+      return signedIn(source!, await sourceSignins().finish(source!, signin!, code));
+    }],
+    // The code for key `key`'s waiting sign-in (`house key signin <source> <key> --code`): a CLI knows the key, not the sign-in.
+    ["POST", /^\/api\/sources\/([^/]+)\/keys\/([^/]+)\/code$/, async ({ params: [source, key], request }) => {
+      const { code } = await bodyOf(request, codeBody);
+      return signedIn(source!, await sourceSignins().finishKey(source!, key!, code));
+    }],
+    // Key `key`'s sign-in left half-way (`?id=`: only that one, if it still is the key's): nothing stays behind.
+    ["DELETE", /^\/api\/sources\/([^/]+)\/signin\/([^/]+)$/, async ({ params: [source, key], request }) => {
+      const signin = new URL(request.url).searchParams.get("id");
+      await sourceSignins().cancelKey(source!, key!, signin ?? undefined);
+      return json({});
+    }],
+    // The routes before sign-ins were found by source id, for one release (`LEGACY_SIGNIN_WORDS`): a device sign-in's
+    // under `/api/onboarding/<word>/login`, a code sign-in's under `/api/keys/<word>/signin` and `/api/keys/:key/<word>-signin`.
+    ["POST", /^\/api\/onboarding\/([a-z]+)\/login$/, async ({ params: [word], request }) => {
       const { name, note } = await bodyOf(request, deviceLoginBody);
-      return json(await onboarding().startLogin(name, note) satisfies DeviceLoginView, 201);
+      const started = await sourceSignins().start(legacySource(word!, "device"), name, note);
+      if (started.flow !== "device") throw new HouseholdError("that sign-in is not made with a device code");
+      return json({ id: started.id, url: started.url, code: started.code } satisfies DeviceLoginView, 201);
     }],
-    ["GET", /^\/api\/onboarding\/codex\/login\/([^/]+)$/, async ({ params: [id] }) => json(onboarding().login(id!))],
-    // A Claude sign-in (key `name`, new or signed in again): a throwaway VM runs Claude Code's login and gives its link.
-    ["POST", /^\/api\/keys\/claude\/signin$/, async ({ request }) => {
+    ["GET", /^\/api\/onboarding\/([a-z]+)\/login\/([^/]+)$/, async ({ params: [word, id] }) => json(sourceSignins().deviceStatus(legacySource(word!, "device"), id!))],
+    ["DELETE", /^\/api\/onboarding\/([a-z]+)\/login\/([^/]+)$/, async ({ params: [word, id] }) => {
+      await sourceSignins().cancel(legacySource(word!, "device"), id!);
+      return json({});
+    }],
+    ["POST", /^\/api\/keys\/([a-z]+)\/signin$/, async ({ params: [word], request }) => {
       const { name } = await bodyOf(request, nameBody);
-      if (!deps.claudeSignins) throw new HouseholdError("this Household cannot sign in to Claude");
-      const { id, url } = await deps.claudeSignins.start(name);
-      return json({ id, url } satisfies ClaudeSigninView, 201);
+      const started = await sourceSignins().start(legacySource(word!, "code"), name);
+      return json({ id: started.id, url: started.url } satisfies ClaudeSigninView, 201);
     }],
-    // The code Claude's page showed: typed into the waiting login; the key is saved (or replaced) once Claude takes it.
-    ["POST", /^\/api\/keys\/claude\/signin\/([^/]+)$/, async ({ params: [id], request }) => {
+    ["POST", /^\/api\/keys\/([a-z]+)\/signin\/([^/]+)$/, async ({ params: [word, id], request }) => {
       const { code } = await bodyOf(request, codeBody);
-      if (!deps.claudeSignins) throw new HouseholdError("this Household cannot sign in to Claude");
-      const account = await deps.claudeSignins.finish(id!, code);
-      events.info(`web: Claude sign-in saved (${[account.email, account.orgName].filter(Boolean).join(", ")})`);
-      return json({ keys: keysOf(await config.load()) } satisfies KeysView, 201);
+      const source = legacySource(word!, "code");
+      return signedIn(source, await sourceSignins().finish(source, id!, code));
     }],
-    // The code for key `name`'s waiting sign-in (`house key claude <name> --code`): a CLI or an agent knows the key, not the id.
-    ["POST", /^\/api\/keys\/([^/]+)\/claude-signin\/code$/, async ({ params: [name], request }) => {
+    ["DELETE", /^\/api\/keys\/([a-z]+)\/signin\/([^/]+)$/, async ({ params: [word, id] }) => {
+      await sourceSignins().cancel(legacySource(word!, "code"), id!);
+      return json({});
+    }],
+    ["POST", /^\/api\/keys\/([^/]+)\/([a-z]+)-signin\/code$/, async ({ params: [name, word], request }) => {
       const { code } = await bodyOf(request, codeBody);
-      const waiting = deps.claudeSignins?.waitingFor(name!);
-      if (!waiting) throw new HouseholdError(`no sign-in of key '${name}' waits for a code (they last 10 minutes): start one with house key claude ${name} --link`);
-      const account = await deps.claudeSignins!.finish(waiting.id, code);
-      events.info(`Claude sign-in saved (${[account.email, account.orgName].filter(Boolean).join(", ")})`);
-      return json({ keys: keysOf(await config.load()) } satisfies KeysView, 201);
+      const source = legacySource(word!, "code");
+      return signedIn(source, await sourceSignins().finishKey(source, name!, code));
     }],
-    ["DELETE", /^\/api\/keys\/claude\/signin\/([^/]+)$/, async ({ params: [id] }) => {
-      await deps.claudeSignins?.cancel(id!);
+    ["GET", /^\/api\/keys\/([^/]+)\/([a-z]+)-signin$/, async ({ params: [name, word] }) => json(sourceSignins().codeProgress(legacySource(word!, "code"), name!) satisfies ClaudeSigninProgressView)],
+    ["DELETE", /^\/api\/keys\/([^/]+)\/([a-z]+)-signin$/, async ({ params: [name, word] }) => {
+      await sourceSignins().cancelKey(legacySource(word!, "code"), name!);
       return json({});
     }],
-    // How far key `name`'s sign-in has got while its VM comes up (the first one downloads the VM's image: minutes).
-    ["GET", /^\/api\/keys\/([^/]+)\/claude-signin$/, async ({ params: [name] }) => {
-      const progress = deps.claudeSignins?.progress(name!);
-      const waiting = deps.claudeSignins?.waitingFor(name!);
-      return json({ progress: progress ?? null, waiting: !!waiting } satisfies ClaudeSigninProgressView);
-    }],
-    // Key `name`'s sign-in left half-way, its link out or its VM still coming up: nothing stays behind.
-    ["DELETE", /^\/api\/keys\/([^/]+)\/claude-signin$/, async ({ params: [name] }) => {
-      await deps.claudeSignins?.cancelKey(name!);
-      return json({});
-    }],
-    ["DELETE", /^\/api\/onboarding\/codex\/login\/([^/]+)$/, async ({ params: [id] }) => {
-      onboarding().cancelLogin(id!);
-      return json({});
-    }],
-    // A Slack app's tokens checked, and its owner's DM with it found: nothing is written yet.
+    // A Slack app's tokens checked, and its owner's DM with it found, as its plugin's setup finds it: nothing is written yet.
     ["POST", /^\/api\/onboarding\/slack$/, async ({ request }) => {
-      const { house, token, appToken, member } = await bodyOf(request, slackBody);
-      const { own } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household: await config.load(), house, ref, platforms: deps.platforms });
-      return json(await deps.messengers.memberDm(own.token!, member));
+      const { house, token, appToken, member } = await bodyOf(request, memberDmBody);
+      assertName("house", house);
+      // plugin-ids: the old path of the Slack plugin's setup, for one release (TODO above)
+      return json((await memberChat(await config.load(), house, "slack-private", { token, appToken }, member)).found);
     }],
     ["POST", /^\/api\/onboarding\/setup$/, async ({ request }) => json(...await setUp(await bodyOf(request, setupBody)))],
     // The workspace switches there are now, in the owner's words: the features page and `house features` list these.
@@ -1020,11 +1077,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return json({ house: await viewOf(household, name!) } satisfies WriteView);
     }],
     ["POST", at("/slack/resolve"), async ({ request, params: [name] }) => {
-      const { token, appToken, member } = await bodyOf(request, z.strictObject({ token: z.string(), appToken: z.string(), member: z.string() }));
+      const { token, appToken, member } = await bodyOf(request, memberDmBody.omit({ house: true }));
       const household = await config.load();
       if (!findHouse(household, name!)) throw new NotFoundError(`unknown workspace '${name}'`);
-      await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house: name!, ref, platforms: deps.platforms });
-      return json(await deps.messengers.memberDm(token.trim(), member));
+      // plugin-ids: the old path of the Slack plugin's setup, for one release (TODO above)
+      return json((await memberChat(household, name!, "slack-private", { token, appToken }, member)).found);
     }],
     // The chats a bot sees, to pick a new channel's chat from. A typed token is checked as a channel's (another
     // workspace's bot is refused) and never sent back; a channel's own stays in the config.
@@ -1065,7 +1122,6 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["POST", at("/channels"), async ({ request, params: [name] }) => {
       const { kind, chat, slackMember, owner: callerOwns, name: shown, note, pets, default: first, forwardGeneral, ...own } = await bodyOf(request, newChannelBody);
-      if (slackMember !== undefined && kind !== "slack-private") throw new HouseholdError("Slack member is only for Slack channels.");
       // A plugin's kind while the plugin is off or failed: said so, before anything else is weighed.
       const refused = deps.kindRefusal?.(kind);
       if (refused) throw new HouseholdError(refused);
@@ -1084,11 +1140,16 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (endpoint && callerOwns === undefined) throw new HouseholdError("Say whether whoever holds the endpoint's token speaks as an owner (owner: true) or as a guest (owner: false); from the CLI, house endpoint add asks it with --owner or --guest.");
       if (!endpoint && callerOwns !== undefined) throw new HouseholdError("owner is only for an HTTP endpoint: add owners under Owners.");
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name!, ref, platforms: deps.platforms });
-      const destination = slackMember === undefined ? undefined : await deps.messengers.memberDm(kept.token!, slackMember);
+      // A member's chat with the bot (a Slack DM, found from their member ID), as its kind's plugin finds it again now: the
+      // chat the form shows must still be it, and the member becomes an owner on the kind's platform.
+      if (slackMember !== undefined && !deps.resolveChat) throw new HouseholdError(`${spec?.label ?? shownKind(kind)} does not find its chat from a member`);
+      const destination = slackMember === undefined ? undefined : await deps.resolveChat!(kind, kept, slackMember);
       if (destination && destination.chat !== chat) throw new HouseholdError("Slack destination changed. Go back and find your DM again.");
+      const ownerRefused = destination && spec ? ownerProblem(deps.platforms, { platform: spec.platform, id: destination.owner }) : undefined;
+      if (ownerRefused) throw new HouseholdError(ownerRefused);
       const channel = { kind, chat, ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       // An endpoint's caller is an owner when the owner said so: whoever holds its token (it goes with the endpoint).
-      const owner = destination ? { platform: "slack", id: destination.owner } : callerOwns ? callerOwner(deps.channelKinds, { kind, chat }) : undefined;
+      const owner = destination && spec ? { platform: spec.platform, id: destination.owner } : callerOwns ? callerOwner(deps.channelKinds, { kind, chat }) : undefined;
       // A guest endpoint never inherits an owner entry its path has (one an older Household left behind).
       const after = await config.addChannel(name!, channel, also, owner, callerOwns === false ? callerOwner(deps.channelKinds, { kind, chat }) : undefined).catch((error: unknown) => { throw fieldRefusal(deps.channelKinds.get(kind), name!, error); });
       if (kept.token) deps.onboarding?.release(kept.token); // a setup's wait on this bot would take the daemon's updates

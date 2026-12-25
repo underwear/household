@@ -728,7 +728,7 @@ test("a channel of a kind this Household doesn't have: listed as the config has 
 
 test("a channel whose settings its kind refuses (B11's fixtures): its row says they need fixing and why, no value; Edit opens with what can be shown, the refused field empty with its issue beside it", async () => {
   const { http, httpEndpoint } = await import("../src/plugins/http-channel/kind.ts");
-  const { slackPrivate } = await import("../src/channel-adapters/slack");
+  const { slackPrivate } = await import("../src/plugins/slack/kind.ts");
   const { SlackSetup } = await import("./components/slack-setup");
   const refusedKinds = [telegramPrivate, httpEndpoint, slackPrivate];
   const withHttp = [...platforms, { platform: http.platform, label: http.label, icon: http.icon, ownerId: http.ownerId }];

@@ -180,7 +180,7 @@ test("a kind no core messenger has opens through the messenger that contributes 
   };
   // A messenger contributed for a kind core's own messengers open is never asked of it.
   const usurper: MessengerContribution = { reconcile: (wanted) => { if (wanted.length) throw new Error("asked of a core kind"); return new Map(); } };
-  const open = openChannels({ state: new SqliteStore(":memory:"), events, reservedPorts: () => [4242], messengers: () => new Map([["fake-chat", fake], ["web", usurper]]) });
+  const open = openChannels({ events, reservedPorts: () => [4242], messengers: () => new Map([["fake-chat", fake], ["web", usurper]]) });
   const fakeChat = (chat: string, more: Partial<ChannelConfig> = {}): ChannelConfig => ({ kind: "fake-chat", token: "fake-token", chat, pets: [], ...more });
   const house = (name: string, ...channels: ChannelConfig[]): House => ({ name, network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] }, channels });
   const unreadable = fakeChat("unread", { unavailable: { cause: "fields", issues: [{ path: ["houses", "work", "channels", 3, "chat"], message: "no" }] } });
@@ -206,7 +206,7 @@ test("a kind no core messenger has opens through the messenger that contributes 
   open([house("work")]);
   expect(asked.at(-1)).toEqual({ ids: [], reserved: [4242] });
   // Without its messenger, a channel of the kind is one this build cannot open.
-  const without = openChannels({ state: new SqliteStore(":memory:"), events })([house("work", fakeChat("a"))]);
+  const without = openChannels({ events })([house("work", fakeChat("a"))]);
   expect(without.get("work")!.get("fake-chat:a")!.problem).toContain("this Household has no messenger for its kind 'fake-chat'");
 });
 
@@ -227,7 +227,7 @@ test("a contributed messenger answers only for the channels it was asked of: wha
   impostor.isSender = () => true;
   const mine = new FakeChannel();
   const greedy: MessengerContribution = { reconcile: (wanted) => new Map<string, Opened>([...wanted.map(({ id }): [string, Opened] => [id, { channel: mine }]), ["work/web:admin", { channel: impostor }], ["work/telegram-private:1", { channel: impostor }], ["home/web:admin", { problem: "closed by a plugin" }]]) };
-  const open = openChannels({ state: new SqliteStore(":memory:"), events, messengers: () => new Map([["fake-chat", greedy]]) });
+  const open = openChannels({ events, messengers: () => new Map([["fake-chat", greedy]]) });
   for (let i = 0; i < 2; i++) {
     const opened = open(messengerHouses(["work", "a"]));
     expect(opened.get("work")!.get("web:admin")!.channel).toBeInstanceOf(WebChannel);
@@ -246,7 +246,7 @@ test("one instance is one channel: a messenger giving it for two channels, or on
   let otherGives: unknown;
   const other: MessengerContribution = { reconcile: (wanted) => new Map(wanted.map(({ id }): [string, Opened] => [id, { channel: otherGives as FakeChannel }])) };
   const fake: MessengerContribution = { reconcile: (wanted) => gives(wanted) };
-  const open = openChannels({ state: new SqliteStore(":memory:"), events, messengers: () => new Map([["fake-chat", fake], ["other-chat", other]]) });
+  const open = openChannels({ events, messengers: () => new Map([["fake-chat", fake], ["other-chat", other]]) });
   const TAKEN = { problem: "its messenger gave a channel another one has" };
   // Given for two channels of two workspaces in one reload: the first has it.
   const first = open(messengerHouses(["work", "a"], ["home", "b"]));
@@ -279,7 +279,7 @@ test("an instance stays the first workspace's for good: after a reload without i
   const shared = new FakeChannel();
   let gives: (wanted: readonly WantedChannel[]) => Map<string, Opened> = (wanted) => new Map(wanted.map(({ id }) => [id, { channel: shared }]));
   const fake: MessengerContribution = { reconcile: (wanted) => gives(wanted) };
-  const open = openChannels({ state: new SqliteStore(":memory:"), events, messengers: () => new Map([["fake-chat", fake]]) });
+  const open = openChannels({ events, messengers: () => new Map([["fake-chat", fake]]) });
   expect(open(messengerHouses(["work", "a"])).get("work")!.get("fake-chat:a")!.channel).toBe(shared);
   gives = () => new Map();
   open(messengerHouses());
@@ -296,7 +296,7 @@ test("a messenger that throws leaves its own channels closed, saying so; the oth
   const steady = new FakeChannel();
   const flaky: MessengerContribution = { reconcile: (wanted) => { if (fails) throw new Error("boom with secret-in-error-0123456789"); return new Map(wanted.map(({ id }) => [id, { channel: new FakeChannel() }])); } };
   const fine: MessengerContribution = { reconcile: (wanted) => new Map(wanted.map(({ id }) => [id, { channel: steady }])) };
-  const open = openChannels({ state: new SqliteStore(":memory:"), events, messengers: () => new Map([["fake-chat", flaky], ["other-chat", fine]]) });
+  const open = openChannels({ events, messengers: () => new Map([["fake-chat", flaky], ["other-chat", fine]]) });
   const houses = messengerHouses(["work", "a"]);
   houses[0]!.channels.push({ kind: "other-chat", token: "t", chat: "x", pets: [] });
   const opened = open(houses);
@@ -307,25 +307,6 @@ test("a messenger that throws leaves its own channels closed, saying so; the oth
   expect(lines.join("\n")).not.toContain("secret-in-error");
   fails = false;
   expect(open(houses).get("work")!.get("fake-chat:a")!.channel).toBeInstanceOf(FakeChannel);
-});
-
-test("Slack opener reuses connections and refuses competing sockets for one app", async () => {
-  const records = new SqliteStore(":memory:");
-  stops.push(() => records.close());
-  const events = new EventLog(join(tempDir(), "slack-events.log"), () => {});
-  const open = openChannels({ state: records, events });
-  const token = "xoxb-synthetic-00000000000000000";
-  const appToken = "xapp-1-ATEST-synthetic-00000000";
-  const dm: ChannelConfig = { kind: "slack-private", chat: "TTEST:DONE", token, fields: { appToken }, pets: [] };
-  const make = (channels: ChannelConfig[]): House => ({ name: "lab", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [{ platform: "slack", id: "TTEST:UOWNER" }] }, channels });
-  const first = open([make([dm])]).get("lab")!.get("slack-private:TTEST:DONE")!;
-  const again = open([make([dm])]).get("lab")!.get("slack-private:TTEST:DONE")!;
-  expect(first.channel).toBe(again.channel);
-  const competing = { ...dm, chat: "TOTHER:DTWO", token: "xoxb-other-synthetic-0000000000", fields: { appToken: "xapp-1-ATEST-rotated-0000000000" } };
-  const result = open([make([dm, competing])]);
-  expect(result.get("lab")!.get("slack-private:TOTHER:DTWO")!.problem).toContain("one workspace installation");
-  const bad = open([make([{ ...dm, fields: {} }])]);
-  expect(bad.get("lab")!.get("slack-private:TTEST:DONE")!.problem).toContain("app token");
 });
 
 test("forum channel delivers group audience and owner trust independently of membership", async () => {
@@ -686,7 +667,7 @@ test("an HTTP endpoint: a request is its owner's message to the bot, under the c
   // The HTTP channel plugin on, as a daemon has it: its messenger opens the endpoint, its platform judges the caller.
   const plugin = await httpChannelHost();
   stops.push(() => plugin.stop());
-  const chat = new Chat(delivery, openChannels({ state: records, events, messengers: plugin.registry.messengers }), events, new Dialogs(events), records, undefined, { known: plugin.registry });
+  const chat = new Chat(delivery, openChannels({ events, messengers: plugin.registry.messengers }), events, new Dialogs(events), records, undefined, { known: plugin.registry });
   stops.push(() => chat.stop());
   const port = freePort();
   await chat.setHouses([endpointHouse([endpoint(port)])]);
@@ -714,7 +695,7 @@ test("HTTP endpoints open only with the beta on, never on Household's ports or a
   // The HTTP channel plugin's messenger, through ctx.net.listen: its problems said as its own (`plugin HTTP channel: …`).
   const plugin = await httpChannelHost(() => [], reserved);
   stops.push(() => plugin.stop());
-  const open = openChannels({ state: new SqliteStore(":memory:"), events, reservedPorts: () => reserved, messengers: plugin.registry.messengers });
+  const open = openChannels({ events, reservedPorts: () => reserved, messengers: plugin.registry.messengers });
   stops.push(() => open([]));
   const port = freePort();
   const key = "http-endpoint:homepod";

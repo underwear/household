@@ -51,56 +51,11 @@ async function dedicatedHome(root: string, keys: CredentialKeys, name: string) {
   return { existing, home, file, present: Boolean(present) };
 }
 
-/** The login in `home`, refreshed by Household's Codex when it has expired; undefined when it cannot be. */
-async function usableLogin(home: string, refresher: LoginRefresher): Promise<LocalCodexAuth | undefined> {
-  try { return await readLocalCodexAuth(undefined, { home }); } catch {
-    try {
-      await refresher.refresh(home);
-      return await readLocalCodexAuth(undefined, { home });
-    } catch { return undefined; }
-  }
-}
-
 async function saveSubscription(keys: CredentialKeys, name: string, file: string, auth: LocalCodexAuth, note: string, existing?: { note?: string }) {
   chmodSync(file, 0o600);
   const fields = { provider: "openai", value: `${SUBSCRIPTION_PREFIX}${auth.accountId}`, note: existing?.note ?? note };
   if (existing) await keys.update(name, fields);
   else await keys.add(name, fields);
-}
-
-/**
- * A subscription belongs to Household's config, independently of any host Codex installation: Household's own Codex
- * signs in (a device code, so from any browser, a phone too) into its own auth store. `say` shows a line to the person
- * at the terminal; Codex's own sign-in prompts go to the terminal directly. `refresher` renews an expired login kept
- * from before: the process's one (its source's, started once). Another process's refresher is not seen: the CLI runs
- * this only with no daemon running, and keeps one from starting meanwhile (`cli/codex.ts`).
- */
-export async function connectCodex(root: string, keys: CredentialKeys, name: string, say: (line: string) => void, refresher: LoginRefresher, note?: string): Promise<void> {
-  const { existing, home, file, present } = await dedicatedHome(root, keys, name);
-  let auth = present ? await usableLogin(home, refresher) : undefined; // a failed or expired login is replaced by a new one
-  if (!auth) {
-    say(`Sign in to ChatGPT for Household subscription '${name}'; this login is stored with Household and included in its backups.`);
-    let child;
-    try {
-      child = Bun.spawn([hostCodex(), "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"', "login", "--device-auth"], {
-        cwd: home, env: codexAuthEnvironment(home), stdin: "inherit", stdout: "inherit", stderr: "inherit",
-      });
-    } catch {
-      throw new HouseholdError("could not start Household's Codex: run `bun run setup` in the Household checkout, then try again");
-    }
-    const halt = () => child.kill("SIGTERM");
-    process.once("SIGINT", halt);
-    process.once("SIGTERM", halt);
-    try {
-      if (await child.exited !== 0) throw new HouseholdError("Codex subscription login did not finish; no key was saved");
-    } finally {
-      process.off("SIGINT", halt);
-      process.off("SIGTERM", halt);
-    }
-    auth = await readLocalCodexAuth(undefined, { home });
-  }
-  await saveSubscription(keys, name, file, auth, note ?? "Household ChatGPT subscription", existing);
-  say(`subscription '${name}' connected; dedicated credentials stay with Household`);
 }
 
 // Terminal colour codes, which start with the ESC control character.
@@ -117,9 +72,10 @@ export function deviceLoginPrompt(output: string): { url: string; code: string }
 }
 
 /**
- * Subscription `name` signed in as `connectCodex` does, for a browser: Household's own Codex starts a device
- * sign-in, and what it prints (a link and a code) is handed back instead of shown in a terminal. Resolves once both
- * are known; `done` says how the sign-in ended (after 15 minutes Codex gives up by itself).
+ * Subscription `name` signed in, in the daemon (the one process that touches the stores): Household's own Codex starts
+ * a device sign-in into Household's own auth store for it, independently of any host Codex installation, and what it
+ * prints (a link and a code) is handed back for the web or the terminal to show. Resolves once both are known; `done`
+ * says how the sign-in ended (after 15 minutes Codex gives up by itself).
  */
 export async function startDeviceLogin(root: string, keys: CredentialKeys, name: string, note?: string): Promise<DeviceLogin> {
   const { existing, home, file } = await dedicatedHome(root, keys, name);
@@ -212,6 +168,8 @@ export const codexSubscription: CredentialSource = {
   provider: "openai",
   service: "ChatGPT",
   folder: "codex-auth",
+  connect: "device",
+  about: ["It's Household's own ChatGPT sign-in: the Codex on this computer stays as it is. It is stored with Household and included in its backups."],
   backup: { kind: "files", label: "Codex subscription", version: 1, paths: ["{key}/auth.json"], legacy: true, accept: (_path, content, key) => key !== undefined && storeOfAccount(content, key.account) },
   start: (deps) => startCodexSubscriptions(deps, new CodexRefresher()),
 };
@@ -227,7 +185,6 @@ export function startCodexSubscriptions(deps: CredentialSourceDeps, refresher: L
     forget: (key) => forgetSubscription(deps.root, key, refresher),
     mint: { kind: "device", flow: {
       start: (name, note) => startDeviceLogin(deps.root, deps.keys, name, note),
-      inTerminal: (name, say, note) => connectCodex(deps.root, deps.keys, name, say, refresher, note),
     } },
   };
 }
