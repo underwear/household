@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { AgentAdapter, Exec, KeyUse } from "../../core/agent";
 import { acceptsCodexModel, acceptsCodexReasoningEffort, codexFallbackModel } from "./models";
-import { createPlaceholderJwt, parseSubscriptionMarker, SUBSCRIPTION_MARKER } from "./auth";
+import { createPlaceholderJwt, isPlaceholderJwt, parseSubscriptionMarker, SUBSCRIPTION_MARKER } from "./auth";
 import { answerFor, askOf } from "./dialogs";
 import { translatePacket } from "./translate";
 import { CODEX_MODES } from "./modes";
@@ -64,6 +64,8 @@ export const codexAppServer: AgentAdapter = {
     if (!account) return { problem: "not an OpenAI key: an OpenAI API key (sk-…), or a ChatGPT subscription signed in through Household (`house key codex <name>`, or Sign in on the admin's Keys page)" };
     return { kind: "subscription", accountConnectors: true, env: { HOUSEHOLD_CODEX_ACCOUNT: account, HOUSEHOLD_CODEX_TOKEN: createPlaceholderJwt(account) }, wire: [{ target: CHATGPT, header: "authorization", prefix: "Bearer " }] };
   },
+  // A subscription's placeholder names its account, so it is no value useKey takes: told apart by its signature.
+  isPlaceholder: isPlaceholderJwt,
   credentialHeaders: [{ target: CHATGPT, headers: ["authorization", "x-api-key"] }, { target: OPENAI_API, headers: ["authorization", "x-api-key"] }],
   settings: [{
     key: "chatgptApps",

@@ -20,6 +20,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
+import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
 import { channelChecks, fieldRefusal, messengerSetup } from "../../src/app/channel-fields";
 import { ConfigInvalid } from "../../src/infra/config-schema";
 import { configCheck } from "../../src/app/kinds";
@@ -383,6 +384,8 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     ["POST", "/api/keys", { name: "typed", provider: "anthropic", value: " claude-signin:org-1 " }, 400, "that value is how Household refers to a Claude sign-in it keeps itself, not a key: sign in through Household instead"],
     ["POST", "/api/keys", { name: "typed", provider: "openai", value: "codex-chatgpt:acct-1" }, 400, "that value is how Household refers to a ChatGPT subscription it keeps itself, not a key"],
     ["POST", "/api/keys", { name: "typed", provider: "anthropic", value: `sk-ant-oat01-household-placeholder-${"x".repeat(71)}AA` }, 400, "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself"],
+    // A ChatGPT subscription's placeholder is made per account: no value the harness takes as a key, refused all the same.
+    ["POST", "/api/keys", { name: "typed", provider: "openai", value: createPlaceholderJwt("acct-1") }, 400, "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself"],
     ["PATCH", "/api/keys/claude", { value: "claude-signin:org-1" }, 400, "that value is how Household refers to a Claude sign-in it keeps itself"],
     ["PATCH", "/api/keys/nope", { note: "x" }, 404, "unknown key 'nope'"],
     ["DELETE", "/api/keys/claude", undefined, 400, "key 'claude' is in use by work/sibling: give it another key first"], // one check, the store's
