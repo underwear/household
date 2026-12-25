@@ -50,17 +50,23 @@ test("a search over the cap is killed with its process and the pet is told to na
 });
 
 test("the cap counts from when a search is asked: one still waiting behind a slow one fails at its deadline, one asked later still runs", async () => {
-  const runner = new HistoryRunner(join(tempDir(), "unused.db"), 300, SLOW);
+  // Deadlines fired by the test, in the order they were armed: nothing here waits on the clock.
+  const deadlines: (() => void)[] = [];
+  const runner = new HistoryRunner(join(tempDir(), "unused.db"), 300, SLOW, (_ms, fn) => { deadlines.push(fn); return () => {}; });
   try {
-    const started = Date.now();
     const slow = runner.search(filter("slow"));
-    const waiting = runner.search(filter("fast")).catch((error: Error) => [error.message, Date.now() - started]);
-    await Bun.sleep(150);
-    const later = runner.search(filter("other")); // its 300 ms end after the slow one is killed
+    const waiting = runner.search(filter("fast")).catch((error: Error) => error.message);
+    // Its deadline is armed as it is asked, while it still waits behind the slow one.
+    expect(deadlines).toHaveLength(2);
+    const later = runner.search(filter("other"));
+    expect(deadlines).toHaveLength(3);
+    // The first two come due together (asked together): the slow one is killed, the waiting one fails then too,
+    // never given a time of its own after the slow one's.
+    deadlines[0]!();
+    deadlines[1]!();
     await expect(slow).rejects.toThrow(TOO_LONG);
-    const [message, after] = (await waiting) as [string, number];
-    expect(message).toBe(TOO_LONG);
-    expect(after).toBeLessThan(500); // not 300 waiting + 300 of its own
+    expect(await waiting).toBe(TOO_LONG);
+    // The one asked later, its deadline not yet come, still runs (on a fresh process) and answers.
     expect(await later).toEqual(EMPTY);
   } finally {
     runner.stop();
