@@ -61,7 +61,7 @@ test("while working: one line with the stop button, edited only when it changes;
   tool("c1", "Extracting all files from the archive");
   await tick(0);
   expect(channel.statuses).toEqual(["post status-1 🤖 Sibling: working Extracting all files from the archive… [Stop]"]);
-  expect(live.owns("status-1" as PostRef)).toBe(live.turnOf("work", "sibling")); // a press on it is this turn's
+  expect(live.owns("work", "c", "status-1" as PostRef)).toBe(live.turnOf("work", "sibling")); // a press on it is this turn's
   done("c1");
   await tick(60_000);
   expect(channel.statuses).toHaveLength(1); // the same action still the latest: nothing to edit
@@ -76,7 +76,7 @@ test("while working: one line with the stop button, edited only when it changes;
   live.finish("work", "sibling", "t1");
   await tick(1_000);
   expect(channel.statuses.at(-1)).toBe("drop status-1"); // the answer is in the chat
-  expect(live.owns("status-1" as PostRef)).toBeUndefined();
+  expect(live.owns("work", "c", "status-1" as PostRef)).toBeUndefined();
 });
 
 test("a turn that only answers, or finishes before its first post goes out, gets no post at all", async () => {
@@ -429,8 +429,8 @@ test("outward messages retire a segment, preserve typing, waits and total Stop c
   tool("new", "New command");
   await tick(0);
   expect(channel.statuses.at(-1)).toBe("post status-2 🤖 Sibling: working New command… [Stop]");
-  expect(live.owns("status-1" as PostRef)).toBeUndefined();
-  expect(live.owns("status-2" as PostRef)).toBe(turn);
+  expect(live.owns("work", "c", "status-1" as PostRef)).toBeUndefined();
+  expect(live.owns("work", "c", "status-2" as PostRef)).toBe(turn);
   live.halt(turn);
   await tick(1_000);
   expect(channel.statuses.at(-1)).toBe("edit status-2: over Stopped at action 2");
@@ -516,6 +516,6 @@ for (const ending of ["finish", "halt"] as const) {
     expect(channel.statuses.at(-1)).toBe("drop status-1");
     expect(channel.statuses.filter(line => line.startsWith("post"))).toHaveLength(1);
     expect(live.turnOf("work", "sibling")).toBeUndefined();
-    expect(live.owns("status-1" as PostRef)).toBeUndefined();
+    expect(live.owns("work", "c", "status-1" as PostRef)).toBeUndefined();
   });
 }

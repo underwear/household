@@ -1,5 +1,6 @@
 import type { ZodType } from "zod";
 import type { ApprovalPreview } from "./approvals";
+import { parsePlaceKey } from "./channels";
 import { HouseholdError } from "./errors";
 
 /*
@@ -74,6 +75,15 @@ export interface StoredCard {
   reposts: number;
   closed?: true;
 }
+
+/**
+ * The key of the channel that posted a card: as kept with it, else (a card kept with an empty one) as its place names
+ * it. A press counts only through that channel (D11); none, when neither says.
+ */
+export const cardChannel = (card: Pick<StoredCard, "channel" | "place">): string | undefined => card.channel || parsePlaceKey(card.place)?.channel;
+
+/** Whether `card` is post `ref` of channel `channel` (its key): the one a press through that channel on `ref` is on. */
+export const isCard = (card: Pick<StoredCard, "channel" | "place" | "ref">, channel: string, ref: string): boolean => card.ref === ref && cardChannel(card) === channel;
 
 /** A blob a record carries (a file, a composed email), as fingerprinted: never its bytes. */
 export interface ApprovalBlobInfo {

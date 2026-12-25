@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { HouseholdError } from "../core/errors";
-import { DoneThen, MayHaveHappened, NotDone, OPEN_STATES, RESTART_DETAIL, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
+import { DoneThen, MayHaveHappened, NotDone, OPEN_STATES, isCard, RESTART_DETAIL, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
 import { basisBlobs, type ApprovalChange, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import type { Admission, CallerGate } from "./revocations";
 
@@ -463,12 +463,13 @@ export class ApprovalService {
    * the CLI, expired…): for every messenger, on its old buttons too. A card an earlier run posted whose record still
    * waits says where to answer now, as its closing line does (`waitingLine`): it decides nothing. Undefined for a post
    * that is no approval's card, or this run's card of one still waiting or being decided (its press goes on to it).
+   * `channel`: the key of the channel the press came through; only a card that channel posted is it (D11).
    */
-  endedCard(house: string, post: string): string | undefined {
-    const record = this.store.byCard(house, post);
+  endedCard(house: string, channel: string, post: string): string | undefined {
+    const record = this.store.byCard(house, channel, post);
     if (!record) return undefined;
     if (record.state === "pending" || record.state === "preparing") {
-      const card = record.cards.find((each) => each.ref === post);
+      const card = record.cards.find((each) => isCard(each, channel, post));
       return card !== undefined && card.run !== this.run ? waitingLine(record, this.run) : undefined;
     }
     if (record.state === "executing") return undefined;

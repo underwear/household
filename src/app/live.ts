@@ -1,5 +1,6 @@
 import type { DialogKind, ToolAction, TurnProgress } from "../core/agent-events";
 import { RateLimited, StatusGone, type Channel, type MessageRef, type Place, type PostRef, type StatusView } from "../core/channel";
+import { parsePlaceKey } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
 import { oneLine } from "../core/excerpt";
 import type { DialogQuestion } from "../core/dialog";
@@ -160,8 +161,11 @@ export class Live {
   /** Turns over whose post is still to be changed or deleted. */
   private readonly closing = new Set<LiveTurn>();
   private readonly lanes = new WeakMap<Channel, Lane>();
-  /** Posts not done with, by ref: their turn (a press on one is the live message's). */
-  private readonly owned = new Map<PostRef, LiveTurn>();
+  /**
+   * Posts not done with, by workspace, channel (its key) and ref (`ownedKey`): their turn (a press on one is the live
+   * message's). A ref is its channel's own: another channel's post under the same ref is never this turn's (D11).
+   */
+  private readonly owned = new Map<string, LiveTurn>();
   private stopped = false;
 
   constructor(
@@ -198,9 +202,18 @@ export class Live {
     return current?.state === "working" ? current : undefined;
   }
 
-  /** The turn a post (not done with) is of; undefined for any other post. */
-  owns(ref: PostRef): LiveTurn | undefined {
-    return this.owned.get(ref);
+  /** The turn post `ref` of `house`'s channel `channel` (its key), not done with, is of; undefined for any other post. */
+  owns(house: string, channel: string, ref: PostRef): LiveTurn | undefined {
+    return this.owned.get(ownedKey(house, channel, ref));
+  }
+
+  /** Whether post `ref` of `house` is a live message (not done with) of another channel than `channel` (its key). */
+  ownedElsewhere(house: string, channel: string, ref: PostRef): boolean {
+    for (const at of this.owned.keys()) {
+      const [h, c, r] = JSON.parse(at) as [string, string, string];
+      if (h === house && r === ref && c !== channel) return true;
+    }
+    return false;
   }
 
   /**
@@ -241,7 +254,7 @@ export class Live {
   }
 
   private resetPost(live: LiveTurn): void {
-    if (live.ref) this.owned.delete(live.ref);
+    if (live.ref) this.owned.delete(postKey(live, live.ref));
     live.ref = undefined;
     live.shown = undefined;
     live.drops = 0;
@@ -448,7 +461,7 @@ export class Live {
     live.timer = undefined;
     live.settled = true;
     this.closing.delete(live);
-    if (live.ref) this.owned.delete(live.ref);
+    if (live.ref) this.owned.delete(postKey(live, live.ref));
     const turns = this.pets.get(key(live.house, live.pet));
     if (turns?.current === live) turns.current = undefined;
     if (turns) turns.queued = turns.queued.filter((queued) => queued !== live);
@@ -532,7 +545,7 @@ export class Live {
         await channel.editStatus(live.ref, view);
       } else {
         live.ref = await channel.postStatus(place, view);
-        this.owned.set(live.ref, live);
+        this.owned.set(postKey(live, live.ref), live);
       }
       live.shown = text;
       if (live.state !== "working" && !live.retiring) live.settled = true;
@@ -567,3 +580,9 @@ export class Live {
 }
 
 const key = (house: string, pet: string) => `${house}/${pet}`;
+
+/** A post's key in `Live.owned`: its workspace, its channel's key and its ref. */
+const ownedKey = (house: string, channel: string, ref: PostRef) => JSON.stringify([house, channel, ref]);
+
+/** The key of `live`'s status post `ref`: in the channel of the place it shows in (its spot's place names it). */
+const postKey = (live: LiveTurn, ref: PostRef) => ownedKey(live.house, parsePlaceKey(live.spot?.place.id)?.channel ?? "", ref);
