@@ -3,7 +3,12 @@
  * and seen by the daemon only as a `Connector`. A kind's name belongs here and in its own modules
  * (`app/<kind>-connector…`), not in the daemon.
  */
-import type { FailClosedShape } from "../core/connector-lists";
+import type { AdoptedBinding, FailClosedShape } from "../core/connector-lists";
+import { GOOGLE_FAIL_CLOSED, googleAdopted } from "../core/google-connectors";
+import { MAIL_FAIL_CLOSED, mailAdopted } from "../core/mail-connectors";
+import { MICROSOFT_FAIL_CLOSED, microsoftAdopted } from "../core/microsoft-connectors";
+import { SLACK_FAIL_CLOSED, slackAdopted } from "../core/slack-connectors";
+import { WHATSAPP_FAIL_CLOSED, whatsappAdopted } from "../core/whatsapp-connectors";
 import { connectionRemovedDetail, type ApprovalOperationDescriptor } from "../core/approval-records";
 import type { ConnectorSummary } from "../core/connectors";
 import { HouseholdError } from "../core/errors";
@@ -189,20 +194,24 @@ export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
  * `writePolicy` is read before its `sendPolicy` and `allowManage` (`mailWritePolicy`), so it is absent or read only.
  */
 export const LEGACY_CONNECTOR_LISTS: ReadonlyMap<string, FailClosedShape> = new Map<string, FailClosedShape>([
-  // The types: what 0.21's readers dereference (their `view`, `setHouses`, `boundBots`, `secretValues`), as 0.21 wrote it.
-  ["google", { fields: { writePolicy: "disabled" }, maybe: { writable: "strings" }, types: {
-    id: "string", house: "string", email: "string", services: "strings", connectedAt: "string", needsReconnect: "boolean", subject: "string", accessToken: "string", refreshToken: "string", expiresAt: "number",
-  } }],
-  ["microsoft", { fields: { writePolicy: "disabled" }, types: {
-    id: "string", house: "string", account: "string", displayName: "string", writable: "boolean", connectedAt: "string", needsReconnect: "boolean", subject: "string", clientId: "string", accessToken: "string", refreshToken: "string", expiresAt: "number",
-  } }],
-  ["whatsapp", { fields: { writePolicy: "disabled" }, types: { id: "string", house: "string", phone: "string", jid: "string", auth: "string", connectedAt: "string", needsReconnect: "boolean" } }],
-  ["slack", { fields: { writePolicy: "disabled", allowWrite: false }, types: {
-    id: "string", house: "string", teamId: "string", team: "string", userId: "string", user: "string", scopes: "strings", connectedAt: "string", needsReconnect: "boolean", token: "string",
-  } }],
-  ["mail", { fields: { sendPolicy: "disabled", allowManage: false }, ifPresent: { writePolicy: "disabled" }, maybe: { smtp: "object" }, types: {
-    id: "string", house: "string", revision: "string", connectedAt: "string", title: "string", email: "string", displayName: "string", draftsFolder: "string", trashFolder: "string", imap: "object",
-  } }],
+  // Each kind's types: what 0.21's readers dereference (their `view`, `setHouses`, `boundBots`, `secretValues`), as 0.21 wrote it.
+  ["google", GOOGLE_FAIL_CLOSED],
+  ["microsoft", MICROSOFT_FAIL_CLOSED],
+  ["whatsapp", WHATSAPP_FAIL_CLOSED],
+  ["slack", SLACK_FAIL_CLOSED],
+  ["mail", MAIL_FAIL_CLOSED],
+]);
+
+/**
+ * How start-time re-adoption reads an entry an older Household wrote (p4-design.md §7.3), by kind: the bots it binds
+ * and its access, as that Household resolved them, and the account it is.
+ */
+export const LEGACY_CONNECTOR_ADOPTION: ReadonlyMap<string, (entry: Readonly<Record<string, unknown>>) => AdoptedBinding> = new Map([
+  ["google", googleAdopted],
+  ["microsoft", microsoftAdopted],
+  ["whatsapp", whatsappAdopted],
+  ["slack", slackAdopted],
+  ["mail", mailAdopted],
 ]);
 
 /** The approvals' providers declared (each kind's, `connector:<kind>`) and the operations they carry out by name. */

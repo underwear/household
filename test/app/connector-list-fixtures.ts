@@ -1,4 +1,28 @@
+import { ConnectorBindings, type ConfiguredHouse } from "../../src/app/connector-host";
+import { LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS } from "../../src/app/connectors";
+import type { KeyValueStore } from "../../src/infra/sqlite-store";
 import { CONNECTOR_MARK } from "../../src/core/connector-lists";
+import type { ConnectorBindingStore } from "../../src/infra/connector-binding-store";
+
+/**
+ * Household's records of who uses each connection, kept in `store` (a database's, so a restart over the same files keeps
+ * them), taken in already; each name's live incarnation `of` it, or its own (`<house>/<name>`) when `of` knows none.
+ */
+export function recordedBindings(store: { connectorBindings: ConnectorBindingStore }, of?: (house: string, name: string) => string | undefined): ConnectorBindings {
+  const current = (house: string, name: string) => of?.(house, name) ?? `${house}/${name}`;
+  return new ConnectorBindings(store.connectorBindings, { current, dormant: () => undefined, ensure: current }, { adopted: true });
+}
+
+/**
+ * The same records, as a start makes them: what the lists of an older Household hold taken in first (re-adoption, as
+ * the daemon's first reload does), for the workspaces `houses` as configured.
+ */
+export function adoptedBindings(store: KeyValueStore & { connectorBindings: ConnectorBindingStore }, houses: readonly ConfiguredHouse[], of?: (house: string, name: string) => string | undefined): ConnectorBindings {
+  const current = (house: string, name: string) => of?.(house, name) ?? `${house}/${name}`;
+  const bindings = new ConnectorBindings(store.connectorBindings, { current, dormant: () => undefined, ensure: current });
+  bindings.adopt(store, { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION }, houses);
+  return bindings;
+}
 
 /*
  * A connection of each of the five legacy connector lists as v0.21 wrote one, its binding fields fail-closed with the
