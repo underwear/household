@@ -12,8 +12,7 @@ import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
 import { grantWords, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginNet, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
-import { formatOutboundEntry } from "../core/outbound";
-import { ManifestError, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
+import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
@@ -305,8 +304,17 @@ export interface PluginHostDeps {
   redact(text: string): string;
   /** Ids reserved at run time: the features registry's names, core tools' prefixes. */
   reservedIds(): Iterable<string>;
-  /** The channel kinds and platforms core has (no plugin may describe one). */
-  coreNames(): { kinds: Iterable<string>; platforms: Iterable<string> };
+  /**
+   * The names core has: channel kinds and platforms (no plugin may describe one), connector kinds it implements, and
+   * credential sources (its sign-ins' ids and their markers' names), none of which a plugin may provide (D15).
+   */
+  coreNames(): { kinds: Iterable<string>; platforms: Iterable<string>; connectors?: Iterable<string>; credentialSources?: Iterable<string> };
+  /**
+   * The connector kinds Household keeps something of, read once at the host's start: a `connector:<kind>` approval, or
+   * a `house.connectors.<kind>.v1` list (D15). Each stays reserved for the plugin that provides it (a bundled one, else
+   * the local plugin whose record names it, removed or not), and for no one when none does.
+   */
+  keptConnectorKinds?(): Iterable<string>;
   /** The workspaces as last applied (or read). */
   houses(): readonly House[];
   ports: PortBook;
@@ -500,6 +508,8 @@ export class PluginHost {
   private readonly outbound: OutboundIO;
   private recordsProblem: string | undefined;
   private readonly now: () => number;
+  /** The connector kinds Household keeps something of, as read at the start (`keptKinds`). */
+  private kept: ReadonlySet<string> | undefined;
 
   constructor(private readonly deps: PluginHostDeps) {
     this.now = deps.now ?? Date.now;
@@ -630,9 +640,25 @@ export class PluginHost {
     return validateManifest(raw, this.manifestContext(bundled, PluginHost.idOf(raw)));
   }
 
-  /** The names a manifest provides, each reserved for its id while it is installed (H1). */
-  static names(manifest: PluginManifest): { kinds: string[]; platforms: string[] } {
-    return { kinds: manifest.provides.channelKinds ?? [], platforms: manifest.provides.platforms ?? [] };
+  /** The names a manifest provides, each reserved for its id while it is installed (H1, D15). */
+  static names(manifest: PluginManifest): { kinds: string[]; platforms: string[]; connectors: string[]; sources: string[] } {
+    return { kinds: manifest.provides.channelKinds ?? [], platforms: manifest.provides.platforms ?? [], connectors: manifest.provides.connectors ?? [], sources: (manifest.provides.credentialSources ?? []).map((source) => source.id) };
+  }
+
+  /**
+   * Who may provide connector kind `kind`, which Household keeps something of (`keptConnectorKinds`): the bundled plugin
+   * whose manifest provides it, else the local plugin whose record names it (installed or removed: its row is kept);
+   * undefined when none does (the kind is then no one's).
+   */
+  private keptKindOwner(kind: string): string | undefined {
+    for (const bundled of this.deps.bundled) {
+      const id = PluginHost.idOf(bundled.manifest);
+      const provides = (bundled.manifest as { household?: { provides?: { connectors?: unknown } } } | undefined)?.household?.provides?.connectors;
+      if (id && Array.isArray(provides) && provides.includes(kind)) return id;
+    }
+    let records: PluginRecord[] = [];
+    try { records = [...this.deps.records.list(), ...(this.deps.records.removedRecords?.() ?? [])]; } catch { /* unknown: no local owner */ }
+    return records.find((record) => record.connectors?.includes(kind))?.id;
   }
 
   /**
@@ -642,9 +668,20 @@ export class PluginHost {
   nameClash(manifest: PluginManifest, others: Iterable<PluginManifest>): string | undefined {
     const core = this.deps.coreNames();
     const coreKinds = new Set(core.kinds), corePlatforms = new Set(core.platforms);
+    const coreConnectors = new Set(core.connectors ?? []), coreSources = new Set(core.credentialSources ?? []);
     const own = PluginHost.names(manifest);
     for (const kind of own.kinds) if (coreKinds.has(kind)) return `the channel kind ${kind} is Household's own`;
     for (const platform of own.platforms) if (corePlatforms.has(platform)) return `the platform ${platform} is Household's own`;
+    for (const kind of own.connectors) {
+      if (NEVER_CONNECTOR_KINDS.includes(kind)) return `the connector kind ${kind} is reserved: Household's own tools are named after it`;
+      if (coreConnectors.has(kind)) return `the connector kind ${kind} is Household's own`;
+      const kept = this.keptKinds();
+      if (kept === undefined) return `the connector kind ${kind} can't be checked: Household's records of the connectors it keeps can't be read`;
+      if (!kept.has(kind)) continue;
+      const owner = this.keptKindOwner(kind);
+      if (owner !== manifest.id) return `the connector kind ${kind} is ${owner ? `plugin ${this.label(owner)}'s` : "taken"}: Household keeps its accounts or waiting changes${owner ? "" : " from before, of no plugin installed"}`;
+    }
+    for (const source of own.sources) if (coreSources.has(source)) return `the credential source ${source} is Household's own`;
     for (const other of others) {
       if (other.id === manifest.id) continue;
       const theirs = PluginHost.names(other);
@@ -652,8 +689,21 @@ export class PluginHost {
       if (kind) return `the channel kind ${kind} is plugin ${other.label}'s (installed, on or off)`;
       const platform = own.platforms.find((name) => theirs.platforms.includes(name));
       if (platform) return `the platform ${platform} is plugin ${other.label}'s (installed, on or off)`;
+      const connector = own.connectors.find((name) => theirs.connectors.includes(name));
+      if (connector) return `the connector kind ${connector} is plugin ${other.label}'s (installed, on or off)`;
+      const source = own.sources.find((name) => theirs.sources.includes(name));
+      if (source) return `the credential source ${source} is plugin ${other.label}'s (installed, on or off)`;
     }
     return undefined;
+  }
+
+  /** The connector kinds Household keeps something of (`keptConnectorKinds`), read once, at the first need. */
+  private keptKinds(): ReadonlySet<string> | undefined {
+    if (!this.kept) {
+      try { this.kept = new Set(this.deps.keptConnectorKinds?.() ?? []); }
+      catch (error) { this.deps.log.error(`plugins: the connector kinds Household keeps could not be read (${this.deps.redact((error as Error).message)}): every connector plugin is refused until they can be`); return undefined; }
+    }
+    return this.kept;
   }
 
   /**
@@ -1969,7 +2019,7 @@ export class PluginHost {
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
         source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : {}),
-        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, (manifest?.outbound ?? []).map(formatOutboundEntry)) })),
+        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, manifest ? grantNamesOf(manifest) : {}) })),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
         ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,

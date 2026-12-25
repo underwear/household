@@ -9,7 +9,7 @@ import type { PluginWantedChannel } from "./messenger";
  */
 
 /** What a plugin may ask for in its manifest (`household.grants`), each shown to the owner in their words. */
-export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound"] as const;
+export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source"] as const;
 export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
 
 /** A grant as the owner reads it (§7.2): an intent, never a boundary against the plugin itself. */
@@ -21,6 +21,8 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   messenger: "connects a messenger",
   listen: "listens on network ports of this computer",
   outbound: "connects from this computer to the hosts it names",
+  connector: "connects accounts bots can use",
+  "credential-source": "provides secret values for bots' requests",
 };
 
 /**
@@ -29,9 +31,22 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
  */
 export const outboundWords = (ledger: { dispatched: number; refused: number }) => `since Household started: ${ledger.dispatched} ${ledger.dispatched === 1 ? "request" : "requests"} sent, ${ledger.refused} refused`;
 
-/** A grant in the owner's words for one manifest: `outbound` with the hosts it names (`household.outbound.hosts`). */
-export function grantWords(grant: PluginGrant, outbound: readonly string[] = []): string {
-  return grant === "outbound" && outbound.length ? `connects from this computer to: ${outbound.join(", ")}` : GRANT_WORDS[grant];
+/** What a manifest names that its grants' words show: its outbound hosts, its connector kinds, its sources' hosts. */
+export interface GrantNames {
+  outbound?: readonly string[];
+  connectors?: readonly string[];
+  sourceHosts?: readonly string[];
+}
+
+/**
+ * A grant in the owner's words for one manifest: `outbound` with the hosts it names (`household.outbound.hosts`),
+ * `connector` with its kinds (`provides.connectors`), `credential-source` with its sources' hosts.
+ */
+export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
+  if (grant === "outbound" && names.outbound?.length) return `connects from this computer to: ${names.outbound.join(", ")}`;
+  if (grant === "connector" && names.connectors?.length) return `connects accounts bots can use (${names.connectors.join(", ")})`;
+  if (grant === "credential-source" && names.sourceHosts?.length) return `provides secret values for bots' requests to: ${names.sourceHosts.join(", ")}`;
+  return GRANT_WORDS[grant];
 }
 
 /** What a plugin is now, as status, the admin and `house plugin ls` say it. */

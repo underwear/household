@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { grantWords, type PluginGrant } from "../core/plugin";
 import { formatOutboundEntry } from "../core/outbound";
-import { parseManifestText, type PluginManifest } from "../core/plugin-manifest";
+import { grantNamesOf, parseManifestText, type PluginManifest } from "../core/plugin-manifest";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder, sourceOverlap, stagePluginCopy, sweepStaging, type GuardedFolder } from "../infra/plugin-sources";
 import type { PluginRecord, PluginRecords } from "../infra/plugin-store";
 import { pluginsDir, stagingDir, type PluginHost } from "./plugin-host";
@@ -97,7 +97,7 @@ export class PluginInstalls {
       return {
         nonce, digest,
         manifest: { id: manifest.id, label: manifest.label, version: manifest.version, description: manifest.description, engines: manifest.engines?.household ?? "" },
-        grants: manifest.grants.map((grant) => ({ grant, words: grantWords(grant, outbound) })),
+        grants: manifest.grants.map((grant) => ({ grant, words: grantWords(grant, grantNamesOf(manifest)) })),
         outbound,
         warnings,
         ...(old ? { replaces: { version: old.version, digest: old.digest, grants: old.grants, outbound: old.outbound ?? [], newHosts: outbound.filter((host) => !(old.outbound ?? []).includes(host)) } } : {}),
@@ -130,7 +130,7 @@ export class PluginInstalls {
         rmSync(aside, { recursive: true, force: true });
       }
       renameSync(dir, target);
-      const record = { id: manifest.id, version: manifest.version, digest, grants: manifest.grants, override: staged.override, addedAt: this.now(), botData: manifest.provides.botData === true, ...(manifest.outbound?.length ? { outbound: manifest.outbound.map(formatOutboundEntry) } : {}) };
+      const record = { id: manifest.id, version: manifest.version, digest, grants: manifest.grants, override: staged.override, addedAt: this.now(), botData: manifest.provides.botData === true, ...(manifest.outbound?.length ? { outbound: manifest.outbound.map(formatOutboundEntry) } : {}), ...(manifest.provides.connectors?.length ? { connectors: [...manifest.provides.connectors] } : {}) };
       this.deps.records.put(record);
       this.deps.host.installedLocal(record);
       return record;

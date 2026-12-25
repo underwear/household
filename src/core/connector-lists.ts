@@ -1,0 +1,90 @@
+import { CONNECTOR_KIND } from "./plugin-manifest";
+
+/*
+ * The connector lists Household 0.21 and older keep, one key per kind (`house.connectors.<kind>.v1`, a JSON list of
+ * connections), and the rule every writer of them follows from 0.22 on (p4-design.md D16, §7.2–7.4, N1): while a
+ * downgrade to 0.21 is supported, an entry carries the bots and access it is used with only in the fail-closed shape
+ * with the mark (no real bot, read only), so an older Household reads it as bound to no one; the owner's choice lives in
+ * core's own records. Pure, and named for no kind: which kinds keep a list, and each one's fail-closed fields, are the
+ * connectors' registry's (`LEGACY_CONNECTOR_LISTS`, app/connectors.ts). The check is the same for a plugin's
+ * `ctx.kv.set` (app/plugin-host.ts) and for core's own writers (`guardedConnectorList`, wired into them by P4.4).
+ */
+
+/**
+ * What a fail-closed entry's `pets` holds instead of bots: no bot's name can be it (names are lower-case slugs), so an
+ * older Household binds no bot to the connection, and shows the owner why.
+ */
+export const CONNECTOR_MARK = "(bots are chosen in Household 0.22 or later)";
+
+/** The key of `kind`'s list. */
+export const legacyConnectorKey = (kind: string) => `house.connectors.${kind}.v1`;
+
+/**
+ * A kind's binding fields (which bots use a connection, and what they may do) as an entry of its list holds them
+ * fail-closed: `pets` is always `[CONNECTOR_MARK]`; `fields` must be there with these values; `ifPresent` may be absent,
+ * or else must be its value (a field an older reader takes before the others, as Mail's `writePolicy`).
+ */
+export interface FailClosedShape {
+  fields: Readonly<Record<string, unknown>>;
+  ifPresent?: Readonly<Record<string, unknown>>;
+}
+
+/** The binding fields of an entry in the fail-closed shape with the mark: what every writer puts there. */
+export function failClosedBinding(shape: FailClosedShape): Record<string, unknown> {
+  return { pets: [CONNECTOR_MARK], ...shape.fields };
+}
+
+/** Why `entry` is not in the fail-closed shape with the mark (its binding fields), or undefined when it is. */
+export function failClosedProblem(shape: FailClosedShape, entry: unknown): string | undefined {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return "an entry is not an object";
+  const fields = entry as Record<string, unknown>;
+  const pets = fields.pets;
+  if (!Array.isArray(pets) || pets.length !== 1 || pets[0] !== CONNECTOR_MARK) return "an entry names bots";
+  for (const [field, value] of Object.entries(shape.fields)) if (fields[field] !== value) return `an entry's ${field} is not ${JSON.stringify(value)}`;
+  for (const [field, value] of Object.entries(shape.ifPresent ?? {})) if (Object.hasOwn(fields, field) && fields[field] !== value) return `an entry's ${field} is not ${JSON.stringify(value)}`;
+  return undefined;
+}
+
+/** Why `value`, to be stored as a list of `shape`'s kind, may not be (not a JSON list, or an entry not fail-closed). */
+export function connectorListProblem(shape: FailClosedShape, value: string): string | undefined {
+  let list: unknown;
+  try { list = JSON.parse(value); } catch { return "it is not JSON"; }
+  if (!Array.isArray(list)) return "it is not a list";
+  for (const entry of list) {
+    const problem = failClosedProblem(shape, entry);
+    if (problem) return problem;
+  }
+  return undefined;
+}
+
+/** A write of a connector list refused by the rule: nothing was written. */
+export class ConnectorListRefused extends Error {}
+
+/**
+ * The guard on core's own writers of a kind's list (§3.10): `items` as they are, or a throw before anything is written
+ * when an entry is not in the fail-closed shape with the mark. The seam P4.4 wires into each core-side kind's write.
+ */
+export function guardedConnectorList<T>(kind: string, shape: FailClosedShape, items: readonly T[]): readonly T[] {
+  for (const entry of items) {
+    const problem = failClosedProblem(shape, entry);
+    if (problem) throw new ConnectorListRefused(`Household was about to store the bots or access of a ${kind} connection in its list (${problem}); nothing was written`);
+  }
+  return items;
+}
+
+/**
+ * The connector kinds Household keeps something of (D15): every `connector:<kind>` provider of its approvals, and
+ * every kind with a list (`house.connectors.<kind>.v1`). Each such kind stays reserved for its own plugin.
+ */
+export function keptConnectorKinds(providers: Iterable<string>, keys: Iterable<string>): string[] {
+  const kinds = new Set<string>();
+  for (const provider of providers) {
+    const kind = /^connector:(.+)$/.exec(provider)?.[1];
+    if (kind !== undefined && CONNECTOR_KIND.test(kind)) kinds.add(kind);
+  }
+  for (const key of keys) {
+    const kind = /^house\.connectors\.([^.]+)\.v1$/.exec(key)?.[1];
+    if (kind !== undefined && CONNECTOR_KIND.test(kind)) kinds.add(kind);
+  }
+  return [...kinds].sort();
+}

@@ -28,6 +28,7 @@ import { joinContext } from "../core/context";
 import { CORE_TAGS } from "../core/tags";
 import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
+import { keptConnectorKinds } from "../core/connector-lists";
 import { FeatureRegistry } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
 import { previewTools } from "./previews";
@@ -1181,7 +1182,14 @@ export async function startDaemon(deps: DaemonDeps) {
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
     reservedIds: () => [...Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()), ...coreToolPrefixes],
-    coreNames: () => ({ kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys() }),
+    coreNames: () => ({
+      kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys(),
+      // The connector kinds core runs, and its sign-ins (their ids and their markers' names): no plugin may provide one.
+      connectors: kinds.map((kind) => kind.provider),
+      credentialSources: knownCredentialSources().flatMap((source) => [source.id, source.marker.prefix.replace(/:+$/, "")]),
+    }),
+    // What Household keeps of a connector kind, as the plugins start: its waiting changes and its accounts' list (D15).
+    keptConnectorKinds: () => keptConnectorKinds(records.approvals.providers?.() ?? [], records.keysWithPrefix("house.connectors.")),
     houses: () => (appliedHousehold ?? lastRead ?? startRead)?.houses ?? [],
     ports, marker: pluginMarker, loader: deps.plugins?.loader ?? loadLocalPlugin,
     ...(deps.plugins?.storage ? { storage: deps.plugins.storage } : {}),

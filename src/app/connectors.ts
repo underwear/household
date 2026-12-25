@@ -3,6 +3,7 @@
  * and seen by the daemon only as a `Connector`. A kind's name belongs here and in its own modules
  * (`app/<kind>-connector…`), not in the daemon.
  */
+import type { FailClosedShape } from "../core/connector-lists";
 import { connectionRemovedDetail, type ApprovalOperationDescriptor } from "../core/approval-records";
 import type { ConnectorSummary } from "../core/connectors";
 import { HouseholdError } from "../core/errors";
@@ -180,6 +181,20 @@ export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
     ...(whatsapp ? [{ provider: "whatsapp", label: "WhatsApp", approvals: WHATSAPP_APPROVAL_OPERATIONS, build: (gate) => connector(new WhatsAppConnectors(store, { data: whatsapp, files: options.files(), writes, log: options.log, incarnation, gate }), whatsappConnectorRoutes, whatsappConnectorTools) } satisfies ConnectorKind] : []),
   ];
 }
+
+/**
+ * The kinds whose connections Household 0.21 and older keep in a list of their own (`house.connectors.<kind>.v1`), with
+ * each one's binding fields as a fail-closed entry holds them (p4-design.md §7.2, D16): what every writer of the list
+ * puts there while a downgrade to 0.21 is supported (a plugin's `ctx.kv.set` is refused anything else). Mail's
+ * `writePolicy` is read before its `sendPolicy` and `allowManage` (`mailWritePolicy`), so it is absent or read only.
+ */
+export const LEGACY_CONNECTOR_LISTS: ReadonlyMap<string, FailClosedShape> = new Map<string, FailClosedShape>([
+  ["google", { fields: { writePolicy: "disabled" } }],
+  ["microsoft", { fields: { writePolicy: "disabled" } }],
+  ["whatsapp", { fields: { writePolicy: "disabled" } }],
+  ["slack", { fields: { writePolicy: "disabled", allowWrite: false } }],
+  ["mail", { fields: { sendPolicy: "disabled", allowManage: false }, ifPresent: { writePolicy: "disabled" } }],
+]);
 
 /** The approvals' providers declared (each kind's, `connector:<kind>`) and the operations they carry out by name. */
 export function declaredApprovals(kinds: readonly ConnectorKind[]): { providers: string[]; operations: ApprovalOperationDescriptor[] } {

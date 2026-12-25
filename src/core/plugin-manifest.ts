@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { HouseholdError } from "./errors";
 import { formatOutboundEntry, OUTBOUND_MAX_HOSTS, parseOutboundEntry, type OutboundEntry } from "./outbound";
-import { PLUGIN_GRANTS, type PluginGrant } from "./plugin";
+import { secretHost } from "./secrets";
+import { PLUGIN_GRANTS, type GrantNames, type PluginGrant } from "./plugin";
 import { settingZod } from "./plugin-settings";
 import { CORE_TAGS } from "./tags";
 
@@ -146,6 +147,15 @@ const settingsSchema = z.strictObject({
 });
 
 const NAME = /^[a-z][a-z0-9-]{0,62}$/;
+/** A connector's kind (`provides.connectors`): its tools are named after it (`household_connectors_<kind>_…`). */
+export const CONNECTOR_KIND = /^[a-z][a-z0-9]{1,30}$/;
+/**
+ * Kinds no connector may be, whoever claims them (D15): tool names are built from kinds, and core's own tools
+ * `household_connectors_write_status` and `…_cancel_write` would read as theirs.
+ */
+export const NEVER_CONNECTOR_KINDS: readonly string[] = ["write", "cancel"];
+/** A credential source's id (`provides.credentialSources`): as a plugin's id. */
+const SOURCE_ID = /^(?!.*--)[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
 const providesSchema = z.strictObject({
   channelKinds: z.array(z.string().regex(NAME)).max(20).optional(),
   platforms: z.array(z.string().regex(NAME)).max(10).optional(),
@@ -153,6 +163,8 @@ const providesSchema = z.strictObject({
   contextTag: z.string().regex(/^household-[a-z][a-z0-9-]*$/).optional(),
   botData: z.boolean().optional(),
   features: z.array(z.string().regex(/^[a-z][a-zA-Z0-9]{0,39}$/)).max(10).optional(),
+  connectors: z.array(z.string().regex(CONNECTOR_KIND, "a connector's kind is 2 to 31 lower-case letters and digits, starting with a letter")).max(10).optional(),
+  credentialSources: z.array(z.strictObject({ id: z.string().regex(SOURCE_ID, "a credential source's id is 3 to 40 lower-case letters, digits and single dashes"), hosts: z.array(z.string().max(300)).min(1).max(32) })).max(10).optional(),
 });
 
 const backupSchema = z.union([
@@ -171,6 +183,11 @@ const householdSchema = z.strictObject({
   settings: settingsSchema.optional(),
   // The hosts its own traffic goes to (grant `outbound`, `ctx.net`): each checked and made canonical below.
   outbound: z.strictObject({ hosts: z.array(z.string().max(300)).min(1).max(OUTBOUND_MAX_HOSTS, `at most ${OUTBOUND_MAX_HOSTS} hosts`) }).optional(),
+  // How its accounts are connected (grant `connector` or `credential-source`): the hosts the owner's browser is sent to,
+  // and the exact pages a pasted sign-in comes back from. Never fetched by the daemon; shown to the owner.
+  connect: z.strictObject({ browserHosts: z.array(z.string().max(300)).max(8).optional(), pasteRedirects: z.array(z.string().max(500)).max(4).optional() }).optional(),
+  // The daemon's environment variables it may read (`ctx.hostEnv`): its own (`HOUSEHOLD_P_<ID>__…`) or legacy-granted.
+  hostEnv: z.array(z.string().max(120)).max(32).optional(),
   // `keeps`: what it keeps, in the owner's words, as "<keeps> is kept" reads ("the bots' memory"): said while it is off.
   data: z.strictObject({ tables: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/)).max(50).optional(), backup: backupSchema.optional(), keeps: text(80).optional() }).optional(),
 });
@@ -209,6 +226,10 @@ export interface PluginManifest {
   data?: z.infer<typeof householdSchema>["data"];
   /** The hosts its own traffic may go to (`household.outbound.hosts`), canonical; with the grant `outbound` only. */
   outbound?: OutboundEntry[];
+  /** How its accounts are connected (`household.connect`): canonical browser hosts, exact paste pages. */
+  connect?: { browserHosts: string[]; pasteRedirects: string[] };
+  /** The daemon's environment variables it may read (`household.hostEnv`). */
+  hostEnv?: string[];
   /** It contributes what is not frozen yet (a messenger, D6): a local one's `engines` range stays within one minor version. */
   unstable: boolean;
 }
@@ -227,6 +248,21 @@ export interface ManifestContext {
   legacyFeatures?: readonly string[];
   /** The one of Household's own context tags this id keeps from before it was a plugin (`household-<id>`): its id may be that tag's name. */
   legacyTag?: string;
+  /** The daemon's environment variables this id reads from before it was a plugin (`HOUSEHOLD_GOOGLE_CLIENT_ID`). */
+  legacyEnv?: readonly string[];
+}
+
+/** The start of every environment variable of `id`'s own (`household.hostEnv`): its id upper-cased, dashes as underscores, then two. */
+export const ownEnvPrefix = (id: string) => `HOUSEHOLD_P_${id.toUpperCase().replaceAll("-", "_")}__`;
+
+/** Why `text` cannot be a page a pasted sign-in comes back from: an exact https URL, no user, query or fragment. */
+function pasteRedirectProblem(text: string): string | undefined {
+  let url: URL;
+  try { url = new URL(text); } catch { return "is not a URL"; }
+  if (url.protocol !== "https:") return "must be an https URL";
+  if (url.username || url.password || url.search || url.hash || text.includes("#") || text.includes("?")) return "must be an exact page: no user, query or fragment";
+  if (url.href !== text) return `must be written as it is read (${JSON.stringify(url.href.slice(0, 80))})`;
+  return undefined;
 }
 
 /** A manifest refused: the plugin's own failure, said in a sentence. */
@@ -341,14 +377,65 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
     }
     outbound = [...seen.values()];
   } else if (grants.includes("outbound")) throw new ManifestError("it asks for the grant outbound without naming its hosts (household.outbound.hosts)");
+  // Connectors and credential sources (D15): their names checked here as far as a manifest alone can tell; who else
+  // holds a name (Household, another plugin, accounts and waiting changes kept) is the host's to say, at add and load.
+  if (provides.connectors?.length) needs("connector", "connectors");
+  for (const kind of provides.connectors ?? []) if (NEVER_CONNECTOR_KINDS.includes(kind)) throw new ManifestError(`the connector kind ${kind} is reserved: Household's own tools are named after it`);
+  if (new Set(provides.connectors ?? []).size !== (provides.connectors ?? []).length) throw new ManifestError("it names a connector kind twice");
+  if (provides.credentialSources?.length) needs("credential-source", "credential sources");
+  if (new Set((provides.credentialSources ?? []).map((source) => source.id)).size !== (provides.credentialSources ?? []).length) throw new ManifestError("it names a credential source twice");
+  const credentialSources = (provides.credentialSources ?? []).map((source) => ({
+    id: source.id,
+    hosts: [...new Set(source.hosts.map((text) => {
+      const host = secretHost(text);
+      if ("problem" in host) throw new ManifestError(`provides.credentialSources: ${host.problem}`);
+      return host.port === 443 ? host.host : `${host.host}:${host.port}`;
+    }))],
+  }));
+  if (grants.includes("connector") && !provides.connectors?.length) throw new ManifestError("it asks for the grant connector without naming its kinds (provides.connectors)");
+  if (grants.includes("credential-source") && !provides.credentialSources?.length) throw new ManifestError("it asks for the grant credential-source without naming its sources (provides.credentialSources)");
+  for (const [grant, other] of [["connector", "bot-tools"], ["credential-source", "bot-tools"]] as const) {
+    if (grants.includes(grant) && grants.includes(other)) throw new ManifestError(`it asks for the grants ${grant} and ${other} together: Household makes a connector's tools itself, and a credential source gives bots no tools`);
+  }
+  let connect: PluginManifest["connect"];
+  if (own.connect) {
+    if (!grants.includes("connector") && !grants.includes("credential-source")) throw new ManifestError("it says how accounts are connected (household.connect) without the grant connector or credential-source");
+    const browserHosts = (own.connect.browserHosts ?? []).map((text) => {
+      const entry = parseOutboundEntry(text, { wildcards: false });
+      if ("refused" in entry) throw new ManifestError(entry.refused.replace("household.outbound.hosts", "household.connect.browserHosts"));
+      if (text.includes(":")) throw new ManifestError(`household.connect.browserHosts: ${JSON.stringify(text.slice(0, 80))} must be a host alone (a browser opens it over https)`);
+      return entry.host;
+    });
+    const pasteRedirects = (own.connect.pasteRedirects ?? []).map((text) => {
+      const problem = pasteRedirectProblem(text);
+      if (problem) throw new ManifestError(`household.connect.pasteRedirects: ${JSON.stringify(text.slice(0, 80))} ${problem}`);
+      return text;
+    });
+    connect = { browserHosts: [...new Set(browserHosts)], pasteRedirects: [...new Set(pasteRedirects)] };
+  }
+  const hostEnv = [...new Set(own.hostEnv ?? [])];
+  for (const name of hostEnv) {
+    if (context.legacyEnv?.includes(name)) continue;
+    if (!name.startsWith(ownEnvPrefix(id)) || !/^[A-Z0-9_]{1,64}$/.test(name.slice(ownEnvPrefix(id).length))) {
+      throw new ManifestError(`household.hostEnv: ${JSON.stringify(name.slice(0, 80))} is not one of its own: its variables are named ${ownEnvPrefix(id)}… (upper-case letters, digits and _)`);
+    }
+  }
   const unstable = grants.includes("messenger");
   if (unstable && range !== undefined && !withinOneMinor(range)) throw new ManifestError("a messenger plugin's engines.household must stay within one minor version of Household (like >=0.21.0 <0.22.0): its contract is not frozen yet");
   return {
     name, version, ...(range === undefined ? {} : { engines: { household: range } }), id, label: own.label, description: own.description,
     defaultEnabled: context.bundled ? own.defaultEnabled ?? false : false,
-    entry: own.entry, grants, provides, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), ...(outbound ? { outbound } : {}), unstable,
+    entry: own.entry, grants, provides: credentialSources.length ? { ...provides, credentialSources } : provides, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), ...(outbound ? { outbound } : {}),
+    ...(connect ? { connect } : {}), ...(hostEnv.length ? { hostEnv } : {}), unstable,
   };
 }
+
+/** What a manifest names that its grants' words show (`grantWords`). */
+export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides">): GrantNames => ({
+  outbound: (manifest.outbound ?? []).map(formatOutboundEntry),
+  connectors: manifest.provides.connectors ?? [],
+  sourceHosts: [...new Set((manifest.provides.credentialSources ?? []).flatMap((source) => source.hosts))],
+});
 
 /**
  * What `plugins.<id>` says in household.yaml that core reads: `enabled` and `settings`. Anything else there is the
