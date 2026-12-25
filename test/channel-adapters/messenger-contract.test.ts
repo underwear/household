@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { openChannels } from "../../src/app/channels";
+import { knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
+import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
+import { PluginHost, PortBook } from "../../src/app/plugin-host";
+import type { PluginContext, PluginLib, PluginSocket } from "../../src/core/plugin";
 import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
 import { SlackWebApi } from "../../src/channel-adapters/slack/api";
 import { SlackSocketMode } from "../../src/channel-adapters/slack/socket";
@@ -226,3 +230,53 @@ messengerContract({
     };
   },
 });
+
+// ---- O6 on ctx.net.socket: the path P4.3b moves Slack onto --------------------------------------------------------
+
+test("O6 with ctx.net.socket: a messenger plugin's stop that waits for its socket's close returns within 5 s, against a peer that answers no close", async () => {
+  const raw = rawSocketServer({});
+  const stateDir = tempDir();
+  const plugin = {
+    describe: (lib: PluginLib) => ({ messenger: {
+      platforms: [{ platform: "live", label: "Live", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Live user" }, valid: () => true }],
+      kinds: [{ spec: { kind: "live-chat", platform: "live", audience: "private", label: "Live chat", description: "Live.", chat: { key: "chat", label: "Chat" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }) }],
+    } }),
+    activate: (ctx: PluginContext) => ({ messenger: { reconcile: (wanted: readonly { id: string }[]) => new Map(wanted.map((each) => {
+      let socket: Promise<PluginSocket> | undefined;
+      const channel = {
+        inbox: "Lobby", isSender: () => false,
+        start() { socket = ctx.net!.socket!("wss://live.rooms.example.org/socket"); },
+        // Its stop waits for its socket's close listener: the host cuts a close nobody answers after its close wait.
+        async stop() { const open = await socket!; await new Promise<void>((resolve) => { open.onClose(() => resolve()); open.close(1000, "stopping"); }); },
+        post: async () => ["p"], notice: async () => ["n"], setChoices: async () => {}, resolve: async () => {}, postStatus: async () => "s", editStatus: async () => {}, dropStatus: async () => {}, delivered: async () => {}, react: async () => {}, retitle: async () => {},
+      };
+      return [each.id, { channel }];
+    })) } }),
+  };
+  const manifest = { name: "household-plugin-live", version: "1.0.0", type: "module", private: true, household: { id: "live", label: "Live", description: "Live.", entry: { daemon: "./daemon.ts" }, grants: ["messenger", "outbound"], outbound: { hosts: ["live.rooms.example.org"] }, provides: { platforms: ["live"], channelKinds: ["live-chat"] }, defaultEnabled: true } };
+  const host = new PluginHost({
+    stateDir, version: "0.22.0", bundled: [{ manifest, load: async () => plugin }],
+    records: { list: () => [], get: () => undefined, put: () => {}, markRemoved: () => {} },
+    log: { info() {}, warn() {}, error() {} }, redact: (text) => text, reservedIds: () => [],
+    coreNames: () => ({ kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys() }), houses: () => [], ports: new PortBook(),
+    marker: new StartMarker(markerPath(stateDir)), loader: async () => ({}),
+    outbound: { origins: new Map([["live.rooms.example.org:443", { scheme: "http", address: "127.0.0.1", port: raw.port }]]) },
+  });
+  try {
+    host.discover();
+    await host.prepare({});
+    host.parsed();
+    await host.activateAll();
+    const channel = host.messengerMap().get("live-chat")!.reconcile([{ id: "work/live-chat:c", house: workHouse([]), key: "live-chat:c", config: { kind: "live-chat", token: "t", chat: "c", pets: [] } }], new Set()).get("work/live-chat:c")!.channel!;
+    channel.start(async () => {});
+    await waitFor(() => raw.connections.length === 1, 5_000);
+    const started = Date.now();
+    await channel.stop();
+    const took = Date.now() - started;
+    // Cut at the host's close wait (1 s), the peer having answered nothing.
+    expect([took < 5_000, took >= 900, raw.connections[0]!.closedBy]).toEqual([true, true, 1000]);
+  } finally {
+    await host.stopAll();
+    raw.stop();
+  }
+}, 15_000);
