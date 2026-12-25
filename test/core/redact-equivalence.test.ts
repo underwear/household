@@ -56,7 +56,9 @@ test("the same output with the forms split over patterns of any size, down to on
       expect(valuesRedactor(values, marker, min, limit)(text)).toBe(oldRedactValues(text, values, marker, min));
     }
   }
-});
+  // CPU-bound fuzzing (10,000 cases), nothing waited on: measured 0.6 s alone, 2.8-3.9 s beside four busy loops on
+  // efficiency cores, and once 5.02 s, past bun's default 5 s.
+}, 30_000);
 
 test("the same output when the forms are split over several patterns", () => {
   const { next, pick, word } = random(11);
@@ -67,7 +69,8 @@ test("the same output when the forms are split over several patterns", () => {
     const text = Array.from({ length: Math.floor(next() * 30) }, () => pick(pieces)).join("");
     expect(redactValues(text, values)).toBe(oldRedactValues(text, values));
   }
-});
+  // CPU-bound fuzzing, nothing waited on: measured 0.8 s alone, 2.6-4.0 s beside four busy loops on efficiency cores.
+}, 30_000);
 
 test("large inventories never throw, where one pattern would", () => {
   const secrets = Array.from({ length: 20 }, (_, index) => JSON.stringify({ type: "service_account", private_key: `-----BEGIN PRIVATE KEY-----\n${String(index).repeat(4000)}\n-----END PRIVATE KEY-----\n` }));
@@ -79,6 +82,9 @@ test("large inventories never throw, where one pattern would", () => {
 
 test("about as fast as before", () => {
   const time = (run: () => unknown) => { const started = performance.now(); run(); return performance.now() - started; };
+  // The fastest of three runs: a busy machine can stall one run by more than the slack, hardly all three. Measured on
+  // an Apple M4, each case takes 1-26 ms either way.
+  const fastest = (run: () => unknown) => Math.min(time(run), time(run), time(run));
   const { word } = random(3);
   const cases: [string, string, string[], number][] = [
     ["one letter, min 1, over 1 MB", "a".repeat(1_000_000), ["a"], 1],
@@ -88,8 +94,8 @@ test("about as fast as before", () => {
     ["a two-letter alphabet, 500 secrets", word("ab", 200_000), Array.from({ length: 500 }, () => word("ab", 10)), 3],
   ];
   for (const [name, text, values, min] of cases) {
-    const before = time(() => oldRedactValues(text, values, "[redacted]", min));
-    const now = time(() => redactValues(text, values, "[redacted]", min));
+    const before = fastest(() => oldRedactValues(text, values, "[redacted]", min));
+    const now = fastest(() => redactValues(text, values, "[redacted]", min));
     expect([name, now < before * 2 + 100]).toEqual([name, true]);
   }
   // Split patterns: 1000 values over 500 KB, well inside a log line's budget.

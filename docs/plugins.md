@@ -200,6 +200,10 @@ bot's data stays off with why. You can then choose to delete that data without a
 confirm. Household records your choice for those bots only (a bot deleted after you looked is not among them), and the
 plugin clears that data, unarchived, when it next starts. Nothing of it can be brought back.
 
+A plugin that brings a connector has one more thing to finish: the accounts of a workspace removed while the plugin was
+off. They are forgotten through the plugin (its sign-ins dropped) the next time it runs; `house plugin pending <id>`
+and its entry under **Settings → Plugins** list them until then.
+
 A new version of a plugin may no longer clear bots' data at all. Then the only way out is to forget those pending
 deletions, with the plugin off: Household forgets them, but what the plugin kept of those bots is not deleted. It stays
 in the plugin's tables, and a new bot of the same name may see it once the plugin is on again.
@@ -239,5 +243,6 @@ says so, and keeps that plugin's data, unread, until you add it. After a restore
 - `house plugin set <id> <name>=<value>…`: change a plugin's settings; `house plugin set <id> <name>… --reset` puts
   them back to their defaults.
 - `house plugin remove <id>`: remove a local plugin's code; its data stays.
-- `house plugin pending <id> [--finish-without-archive] [--yes]`: what deleted bots' data a plugin still keeps; with
-  `--finish-without-archive`, delete it without its archive after you confirm.
+- `house plugin pending <id> [--finish-without-archive] [--yes]`: what deleted bots' data a plugin still keeps, and the
+  accounts of removed workspaces its connectors still have to forget; with `--finish-without-archive`, delete that
+  data without its archive after you confirm.

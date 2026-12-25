@@ -56,6 +56,22 @@ decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old button
 - **A connector that's gone.** If a connector isn't available at all after a restart, its waiting changes are
   cancelled and their cards say why; turning it back on doesn't bring them back. A connector that is only not working
   keeps them waiting.
+- **A connector from a plugin.** A change waiting on a [plugin's](../plugins/) connector is tied to the plugin's code
+  as it was when you were asked, and to exactly what that code would send. Approving it sends exactly that; if what the
+  plugin would send now differs in any way, nothing is sent and the card says the plugin changed: ask again.
+  - **The plugin is updated** while the change waits (a new Household version, or a new copy of a local plugin): the
+    change keeps waiting only if the new code would send exactly the same thing; otherwise it is cancelled, and its card
+    says Household updated the plugin. A change asked before its connector became a plugin keeps waiting when the
+    plugin is one Household ships; under a local copy of it nothing proves what it would send, so it is cancelled.
+  - **You turn the plugin off, or remove it:** its waiting changes are cancelled, saying so on their cards, even one
+    you are deciding at that moment.
+  - **The plugin isn't working** (it failed, or failed to start): its changes keep waiting but can't be decided until
+    it works again, and expire as usual; no fresh card is posted for them meanwhile. Once it works, they get their
+    fresh cards and can be decided.
+  - **The plugin is off in the config when Household starts:** its waiting changes are cancelled, naming the plugin.
+  - **It is turned off while carrying out a change you approved:** it has up to 30 seconds to finish. If it hasn't by
+    then, the change says nothing was done when the plugin hadn't sent anything yet, and **May have happened** when it
+    had: check the account. It never runs again.
 - **Exports never carry them.** An export cancels, in its copy, every change still waiting, and restoring a backup
   from another install cancels them too. Files a change carries are kept apart from the database and never go into a
   backup or an export, and neither does what the change would send. Once a restored Household starts, the old cards

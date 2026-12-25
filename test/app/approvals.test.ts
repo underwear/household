@@ -432,3 +432,48 @@ test("a blob is hashed a chunk at a time, to the same sha256 as whole, at every 
     expect({ size, hash: chunkedSha256(bytes) }).toEqual({ size, hash: createHash("sha256").update(bytes).digest("hex") });
   }
 });
+
+test("deferred at the start's adopt (a plugin's kind not carried over yet): refused with its words, no executor; it expires at its time; adopted once carried over, it is decided as any", async () => {
+  const s = setup();
+  const late = s.record({ state: "pending", expiresAt: NOW + 60_000 });
+  const kept = s.record({ state: "pending" });
+  s.store.approvals.insert(late);
+  s.store.approvals.insert(kept);
+  s.service.keep([late.id, kept.id]);
+  const words = "Ledger isn't working now: this change can't be decided until it is";
+  expect(s.service.adopt(() => undefined, () => words)).toEqual([]);
+  expect(s.service.isDeferred(kept.id)).toBe(true);
+  expect(s.service.isChecking(kept.id)).toBe(false);
+  expect(await s.service.decide(kept.id, "approve", { via: "admin", fingerprint: kept.fingerprint })).toEqual({ refused: "unavailable", words, closed: false });
+  // Its time runs out while it waits: expired, as any waiting record.
+  s.time.tick(60_000);
+  expect(s.store.approvals.get(late.id)!.state).toBe("expired");
+  expect(s.service.isDeferred(late.id)).toBe(false);
+  // Carried over: checked against who runs now, then decided (no executor bound here: refused as not working).
+  expect(s.service.adoptDeferred(() => true, () => undefined)).toEqual([kept.id]);
+  expect(s.service.isDeferred(kept.id)).toBe(false);
+  expect(await s.service.decide(kept.id, "approve", { via: "admin", fingerprint: kept.fingerprint })).toMatchObject({ refused: "unavailable", words: "Its connector is not working now: try again once it works. Nothing was done." });
+  // A deferred one whose bot is gone by then: cancelled at its adoption.
+  const gone = s.record({ state: "pending" });
+  s.store.approvals.insert(gone);
+  s.service.keep([gone.id]);
+  s.service.adopt(() => undefined, () => words);
+  s.service.adoptDeferred(() => true, () => "Its bot was deleted or made again since it asked; nothing was done.");
+  expect(s.store.approvals.get(gone.id)).toMatchObject({ state: "cancelled", detail: "Its bot was deleted or made again since it asked; nothing was done." });
+});
+
+test("cancelGone: a waiting record cancelled with its words (its card's cause); one being decided by its decision's own check, with the same words, never executed", async () => {
+  const s = setup();
+  const waiting = s.waiting();
+  expect(s.service.cancelGone(waiting.id, "the Ledger plugin was turned off, so this change was cancelled; nothing was done")).toBe(true);
+  expect(s.store.approvals.get(waiting.id)).toMatchObject({ state: "cancelled", detail: "the Ledger plugin was turned off, so this change was cancelled; nothing was done", data: { cause: true } });
+  let release: () => void = () => {};
+  const held = s.waiting({ recheck: () => new Promise<void>((resolve) => { release = resolve; }) });
+  const deciding = s.service.decide(held.id, "approve", { via: "admin", fingerprint: held.record.fingerprint });
+  await Bun.sleep(0);
+  expect(s.service.cancelGone(held.id, "turned off")).toBe(false);
+  release();
+  expect(await deciding).toEqual({ ended: "cancelled", detail: "turned off" });
+  expect(held.calls.execute).toBe(0);
+  expect(s.store.approvals.get(held.id)).toMatchObject({ state: "cancelled", detail: "turned off", data: { cause: true } });
+});

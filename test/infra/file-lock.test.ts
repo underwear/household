@@ -3,7 +3,7 @@ import { existsSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { withFileLock } from "../../src/infra/file-lock";
 import { copyPlainTree } from "../../src/infra/plain-tree";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 
 test("holders take turns, and the lock is gone after each", async () => {
   const path = join(tempDir(), "household.yaml");
@@ -64,7 +64,7 @@ test("a lock held long is kept fresh: never taken for left over while its holder
   const old = new Date(Date.now() - 60_000);
   await withFileLock(path, async () => {
     utimesSync(`${path}.lock`, old, old);
-    await Bun.sleep(80);
-    expect(statSync(`${path}.lock`).mtimeMs).toBeGreaterThan(old.getTime() + 30_000);
+    // Its refresh timer (every 20 ms here) touches it again; a busy machine may fire that late, so it is waited for.
+    await waitFor(() => statSync(`${path}.lock`).mtimeMs > old.getTime() + 30_000);
   }, 5000, 20);
 });
