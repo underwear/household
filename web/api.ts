@@ -11,6 +11,10 @@ import type { GoogleConnectorsView, GoogleConnectionView, GoogleService } from "
 export type { GoogleConnectorsView, GoogleConnectionView, GoogleService };
 import type { ConnectorSummary } from "../src/core/connectors";
 export type { ConnectorSummary };
+import type { ConnectFlowView, FlowView, PluginConnectionView } from "../src/core/connect-flows";
+export type { ConnectFlowView, FlowView, PluginConnectionView };
+import type { FormField } from "../src/core/plugin";
+export type { FormField };
 import type { HouseInbox as WorkspaceInbox, InboxView } from "../src/core/house-inboxes";
 export type { WorkspaceInbox, InboxView };
 export interface PreviewView { id: string; house: string; pet: string; port: number; title: string; status: "pending" | "opening" | "active"; url?: string; expires_at?: string; requested_at: string }
@@ -304,6 +308,15 @@ export const api = {
   authorizeSlack: (house: string, pets: string[], allowWrite = false, writePolicy?: ConnectorWritePolicy, connection?: string) => call<{ url: string }>("POST", `${housePath(house)}/connectors/slack/authorize`, { pets, allowWrite, writePolicy, connection }),
   /** Every kind of connector, each with its accounts, and why it is not working when it is not (`trouble`). */
   connectorSummaries: (house: string) => call<ConnectorSummary[]>("GET", `${housePath(house)}/connectors`),
+  /** A plugin's kind (core's frame, p4-design.md §3.3): its connections, a flow begun and followed, a pasted address. */
+  pluginConnections: (house: string, kind: string) => call<ConnectorSummary & { connections: PluginConnectionView[] }>("GET", `${housePath(house)}/connectors/${encodeURIComponent(kind)}`),
+  beginConnectorFlow: (house: string, kind: string, input: { flow: string; fields: Record<string, unknown>; pets: string[]; writePolicy: ConnectorWritePolicy; reconnects?: string }) => call<FlowView>("POST", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/flows`, input),
+  connectorFlow: (house: string, kind: string, id: string) => call<FlowView>("GET", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/flows/${encodeURIComponent(id)}`),
+  pasteConnectorFlow: (house: string, kind: string, id: string, url: string) => call<FlowView>("POST", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/flows/${encodeURIComponent(id)}/paste`, { url }),
+  cancelConnectorFlow: (house: string, kind: string, id: string) => call<{ cancelled: boolean }>("DELETE", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/flows/${encodeURIComponent(id)}`),
+  /** Any connection's bots and access (the one access route), and a plugin's kind's connection disconnected. */
+  shareConnection: (house: string, kind: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => call<unknown>("PATCH", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/access`, { pets, writePolicy }),
+  disconnectConnection: (house: string, kind: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`),
   slackConnections: (house: string) => call<SlackConnectorsView>("GET", `${housePath(house)}/connectors/slack`),
   completeSlack: (house: string, url: string) => call<{ ok: boolean }>("POST", `${housePath(house)}/connectors/slack/complete`, { url }),
   connectSlack: (house: string, token: string, pets: string[], allowWrite = false, writePolicy?: ConnectorWritePolicy, connection?: string) => call<SlackConnectionView>("POST", `${housePath(house)}/connectors/slack/connect`, { token, pets, allowWrite, writePolicy, connection }),

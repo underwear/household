@@ -753,6 +753,58 @@ it through the same `ApprovalService`, and everything shown of it (its cards in 
 bot's send status) is read from its record's basis. Every interface lists connectors the same way
 (`ConnectorSummary`, `GET /api/houses/<workspace>/connectors`, made by each routes module).
 
+### Plugins' connector kinds (the connector contract, p4-design.md §3)
+
+A plugin with the grant `connector` describes each kind it provides statically (`DescribedConnector` in
+`core/plugin.ts`: its flows, its operations with strict `lib.z` schemas, one approval descriptor per write operation,
+an unmarked operation being a write) and contributes its operations and its flows' provider steps at `activate`
+(`ConnectorContribution`). `core/connector-contract.ts` holds the static rules both are checked against (the host runs
+the plugin's code, inside `call`, and hands the results there: an operation's JSON Schema is made of the very schema the
+described copy wraps, and must be strict all the way down: every object `additionalProperties: false`, no records,
+patterns, `any` or `custom`; one that can't be made is refused). Core's frame is `app/plugin-connectors.ts` (`PluginConnectors`), one `Connector` per installed
+plugin kind beside core's own (the daemon's `allConnectors`), reading the kinds live (`PluginHost.connectorKinds`, each
+call into the plugin through its `run`, async ones under a deadline):
+
+- **Registration** is the host's (`PluginHostDeps.connectors.register`, after the contributions are checked and the
+  bots' data drained, before the plugin counts as on): the removed workspaces' accounts in `connector_pending` forgotten
+  through the plugin first (a failure fails it, the rows kept), then each descriptor bound to core's executor with owner
+  `plugin:<id>` (`ApprovalService.bind` refuses another owner's key, which fails the plugin), and the generated tools'
+  names checked against core's. What it bound goes at the generation's end.
+- **Flows** (`core/connect-flows.ts` for the pure checks): core makes `state` and the PKCE verifier, fixes the redirect
+  (the admin's loopback callback, or the `pasteRedirects` page the paste flow names, `redirect`, required when the
+  manifest has several), tells `authorize` and a device `start` the access chosen (never the bots) so write scopes are
+  asked only when needed, checks the URL `authorize` gives against
+  `browserHosts`, the state, the challenge and `redirect_uri` (else the flow is refused and the plugin degraded), and
+  keeps the flow as a record in memory: ten minutes, at most twenty per kind, used once, bound to the session that may
+  finish it. The callback (`/api/connectors/<kind>/callback`) is authenticated by the dashboard session or the
+  path-scoped `household_oauth_<port>` cookie set at begin (`web-routes.ts` accepts that cookie on that path only), and
+  answers fixed text. From the control socket an oauth flow gets a one-time link, `/login?next=/api/connectors/<kind>/
+  begin/<token>`: `/login` goes on to `next` only for a signed-in browser and only for that path shape
+  (`signedInPath`), and the begin route binds the record to the browser's session. A pasted address is checked by core
+  (`checkedPaste`) before `exchange` gets its code. A device flow's polls are core's timers, cleared at stop. A form's
+  secret fields are marked for redaction before the plugin sees them, and let go (redacted an hour more) once the flow
+  is over; a flow's failure is shown through the same redaction. A binding comes only from a flow's result, with
+  the flow's own bots (`stillChosen`) and access; a reconnect moves its connection's binding only onto the same
+  `accountId`; a fresh flow onto an account already connected drops the old connection's binding and cancels what waited
+  on it once the plugin no longer lists it. `ctx.connectors` only narrows (`removed`) or renames (`relabel`).
+- **Tools and the pipeline**: `household_connectors_<kind>_{accounts,operations,request}`, core's descriptions with
+  the kind's `notes`, a tool provider per kind and activation. The deadlines of async calls are
+  `CONNECTOR_DEADLINES_MS` (`core/connector-contract.ts`). A request: the caller from the relay's identity
+  (`connectorOwner`), its binding at the live incarnation, the operation and a strict parse, the connection as the
+  plugin lists it (`needsReconnect`, the service), the budget (`callsPerMinute`, bursts of 10); a read's answer capped at
+  `maxResultBytes` and fenced; a write through the access and the writable service, the plugin's synchronous `validate`
+  under any access, then `ConnectorWrites` (a durable record from the plugin's `prepare` and its descriptor when the
+  owner is asked; at once, its request built by the descriptor, with full access: its last check requires full access still, its files' bytes count against the approvals' memory caps
+  while it runs, and a call stopped meanwhile sends nothing). The executor re-checks the binding,
+  the access, the account and the service right before the claim, then the plugin's `recheck`, then rebuilds the request
+  from the record's id and hands it to `execute` as `built`. Lock keys are prefixed `connector:<kind>/`. Files go
+  through core's `ConnectorFiles` (outbox reads of at most 50 MiB, inbox saves named by core).
+- **Narrowing**: one controller per (kind, workspace, connection, agent) with a call under way, aborted when the owner
+  takes a bot off or lowers the access, a bot is deleted, a reload loses the caller, the connection is disconnected or
+  removed; `OperationCall.signal` is that, the call's own, and the plugin's generation.
+- **Off**: its tools go at once; `/connectors` lists its accounts from the bindings alone with `needsPlugin`; access
+  stays editable; disconnecting answers 409. Durable records of a kind are carried over across updates in P4.6.
+
 ## Other subsystems
 
 - **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Source kinds are

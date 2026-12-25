@@ -452,12 +452,13 @@ function narrowedFields(fields: Readonly<Record<string, unknown>> | undefined, p
  * edit does (its bots it may bind, its work under way stopped). One that doesn't work can still be narrowed, through
  * Household's records alone: only bots bound now, an access no wider, so the owner can always take access away.
  */
-export function connectorAccessRoutes(connectors: readonly Connector[], bindings: ConnectorBindings) {
+export function connectorAccessRoutes(connectors: readonly Connector[] | (() => readonly Connector[]), bindings: ConnectorBindings) {
+  const every = typeof connectors === "function" ? connectors : () => connectors;
   return tabled(CONNECTOR_ACCESS_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const match = /^\/api\/houses\/([^/]+)\/connectors\/([a-z][a-z0-9]{1,30})\/([^/]+)\/access$/.exec(new URL(request.url).pathname);
     if (!match) return undefined;
     const house = decodeURIComponent(match[1]!), kind = match[2]!, id = decodeURIComponent(match[3]!);
-    const found = connectors.find((each) => each.provider === kind);
+    const found = every().find((each) => each.provider === kind);
     if (!found) return Response.json({ error: `no connector kind ${kind}` }, { status: 404 });
     let body: unknown;
     try { body = await request.json(); } catch { throw new HouseholdError("The request body is not valid JSON"); }

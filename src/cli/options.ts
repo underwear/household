@@ -86,4 +86,6 @@ export const OPTIONS = {
   override: { type: "boolean" },
   "finish-without-archive": { type: "boolean" },
   reset: { type: "boolean" },
+  flow: { type: "string" },
+  reconnect: { type: "string" },
 } as const;
