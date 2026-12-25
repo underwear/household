@@ -14,6 +14,7 @@ import { timerMs } from "../core/clock";
 import { redactValues, sanitizeDescription, valuesRedactor } from "../core/redact";
 import { SecretSlots } from "../core/secret-slots";
 import { connectorListProblem, type FailClosedShape } from "../core/connector-lists";
+import { connectorContributionsProblem, describedConnectorProblem } from "../core/connector-contract";
 import type { KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
@@ -22,7 +23,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -293,6 +294,8 @@ interface Entry {
   drainFailing?: true;
   /** That failure: it gives no way to clear a bot's data (no `botData`). Finishing then forgets the rows, while it is off. */
   drainNoHook?: true;
+  /** Its connector operations' parameters as JSON Schema, by kind and operation, made as `describe`'s copy was. */
+  connectorSchemas?: Map<string, Map<string, unknown>>;
 }
 
 interface Activation {
@@ -308,6 +311,8 @@ interface Activation {
   contextFailed?: true;
   /** What it handed the log once its generation had ended (as it let go): waited for, within bounds, by `disable`. */
   leaving: Promise<void>[];
+  /** Its connector kinds are registered (`PluginHostDeps.connectors.register` resolved). */
+  connectorsRegistered?: true;
 }
 
 /** Where the host's ports come from and go: the core's, reserved before any plugin runs, and those plugins hold. */
@@ -463,6 +468,45 @@ export interface PluginHostDeps {
    * (grant `messenger`). None: nothing else reads bots, and a plugin's lock is granted at once.
    */
   reservations?: Pick<BotReservations, "hold" | "take">;
+  /**
+   * Core's frame around plugins' connector kinds (app/plugin-connectors.ts): `register` as a plugin with connectors is
+   * turned on, after its contributions are checked and before it counts as on (its removed workspaces' accounts
+   * forgotten, its approvals bound, its tools made; a throw fails it), resolving to what undoes that at its end; and what
+   * its `ctx.connectors` tells (each only narrows or renames). None: a plugin with connectors fails as it is turned on.
+   */
+  connectors?: {
+    register(plugin: string): Promise<() => void>;
+    removed(plugin: string, house: string, kind: string, connection: string, how: "disconnected" | "reconnected"): void;
+    relabel(plugin: string, house: string, kind: string, connection: string, account: string): void;
+  };
+}
+
+/**
+ * One connector kind of an installed plugin, as core's frame sees it (`PluginHost.connectorKinds`): its plugin, what it
+ * described and contributed while its code runs (each function run through `run`, as the plugin's code), and what its
+ * manifest names for its flows. `described` and `contribution` are there only while the plugin is on.
+ */
+export interface PluginConnectorKind {
+  plugin: string;
+  /** The plugin's label (`needs plugin X`). */
+  pluginLabel: string;
+  kind: string;
+  state: PluginState;
+  /** Its contribution is registered now (the plugin is on, and turned on fully). `contribution` is there while it registers too. */
+  active: boolean;
+  described?: DescribedConnector;
+  /** Each operation's parameters as JSON Schema, by id (what `…_operations` shows bots). */
+  schemas?: ReadonlyMap<string, unknown>;
+  contribution?: ConnectorContribution;
+  connect: { browserHosts: readonly string[]; pasteRedirects: readonly string[] };
+  /** Its activation's number (a new one on each turning on) and signal. */
+  generation?: number;
+  signal?: AbortSignal;
+  /**
+   * Runs `fn` (a call into the plugin's connector) as its code under its activation, refused once that ends; one that
+   * answers with a promise is bounded by `ms`. A failure that is not its own words makes the plugin degraded.
+   */
+  run<T>(what: string, fn: () => T, ms?: number): T;
 }
 
 /**
@@ -571,9 +615,31 @@ function copyContributions(raw: unknown): Contributions {
       out.prompt = Object.freeze({ title: lines(bound(value, "title")), for: bound(value, "for"), text: lines(bound(value, "text")) });
     }
     else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle") })) : value;
+    else if (key === "connectors") out.connectors = Array.isArray(value) ? [...value].map(copyConnector) : value;
     else out[key] = value;
   }
   return out as Contributions;
+}
+
+/**
+ * A connector kind `activate` gave, copied (`copyContributions`): its known members read once, each function bound to
+ * its object; its write steps and its flows' handlers the same, one level down. What the check then reads is what is kept.
+ */
+function copyConnector(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const own = raw as Record<string, unknown>;
+  const members = (value: unknown, names: readonly string[]) => value && typeof value === "object"
+    ? Object.freeze(Object.fromEntries(names.flatMap((name) => { const member = bound(value, name); return member === undefined ? [] : [[name, member]]; })))
+    : value;
+  const flows: unknown = own.flows;
+  return Object.freeze({
+    kind: own.kind,
+    connections: bound(raw, "connections"), disconnect: bound(raw, "disconnect"), forget: bound(raw, "forget"), read: bound(raw, "read"),
+    write: members(own.write, ["validate", "prepare", "recheck", "execute", "lockKey"]),
+    flows: flows && typeof flows === "object"
+      ? Object.freeze(Object.fromEntries(["oauth", "paste", "device", "form"].flatMap((kind) => { const handlers: unknown = (flows as Record<string, unknown>)[kind]; return handlers === undefined ? [] : [[kind, members(handlers, ["authorize", "exchange", "start", "poll", "submit"])]]; })))
+      : flows,
+  });
 }
 
 /** Whether a JSON Schema names an identity property at any depth. */
@@ -628,6 +694,22 @@ export interface WrappedSetup {
 
 /** One line of a plugin's setup's text as the owner may be shown it: printable, at most `max` characters; empty when it is not text. */
 const setupLine = (value: unknown, max: number) => (typeof value === "string" ? sanitizeDescription(value, max) : "");
+
+/**
+ * The JSON Schemas made of a copy's connector operations (by `<connector index>/<operation index>`), by kind and
+ * operation id as the copy names them; anything that is not such a name is skipped (the copy's check refuses it).
+ */
+function connectorSchemasOf(copy: Described, byIndex: ReadonlyMap<string, unknown>): Map<string, Map<string, unknown>> {
+  const out = new Map<string, Map<string, unknown>>();
+  if (!Array.isArray(copy.connectors)) return out;
+  for (const [i, connector] of copy.connectors.entries()) {
+    if (!connector || typeof connector.kind !== "string" || !Array.isArray(connector.operations)) continue;
+    const ops = new Map<string, unknown>();
+    for (const [j, operation] of connector.operations.entries()) if (operation && typeof operation.id === "string" && byIndex.has(`${i}/${j}`)) ops.set(operation.id, byIndex.get(`${i}/${j}`));
+    out.set(connector.kind, ops);
+  }
+  return out;
+}
 
 /** The members every `Channel` has (core/channel.ts): what a plugin's channel must have to be taken as one. */
 const CHANNEL_METHODS = ["isSender", "start", "stop", "post", "notice", "setChoices", "resolve", "delivered", "react"] as const;
@@ -1125,7 +1207,7 @@ export class PluginHost {
     delete entry.reason;
     if (typeof plugin.describe !== "function") {
       if (typeof plugin.activate !== "function") { this.failRun(entry, "its daemon entry exports neither describe nor activate"); return false; }
-      if (manifest.provides.channelKinds?.length || manifest.provides.platforms?.length || manifest.provides.features?.length) { this.failRun(entry, "it provides kinds, platforms or features but exports no describe"); return false; }
+      if (manifest.provides.channelKinds?.length || manifest.provides.platforms?.length || manifest.provides.features?.length || manifest.provides.connectors?.length) { this.failRun(entry, "it provides kinds, platforms, features or connectors but exports no describe"); return false; }
       return true;
     }
     this.deps.marker.enter(entry.id, "describe");
@@ -1140,7 +1222,16 @@ export class PluginHost {
     // throws is the plugin's failure), and what is checked is what core keeps.
     let copy: Described;
     try {
-      copy = this.wrapDescribed(entry, gen, described);
+      // Its connector operations' parameters as JSON Schema, made from the very schema the copy wraps (read once).
+      const schemas = new Map<string, unknown>();
+      copy = this.wrapDescribed(entry, gen, described, (what, schema) => {
+        const at = /^describe\.connectors\[(\d+)\]\.operations\[(\d+)\]\.params$/.exec(what);
+        if (!at) return;
+        let json: unknown;
+        try { json = this.call(entry.id, gen, `${what} (its JSON Schema)`, () => z.toJSONSchema(schema, { unrepresentable: "any", io: "input" })); } catch { json = undefined; }
+        schemas.set(`${at[1]}/${at[2]}`, json ?? {});
+      });
+      entry.connectorSchemas = connectorSchemasOf(copy, schemas);
       const problem = this.describedProblem(entry, copy);
       if (problem) { this.failRun(entry, problem); return false; }
     } catch (error) {
@@ -1182,7 +1273,7 @@ export class PluginHost {
   private describedProblem(entry: Entry, described: unknown): string | undefined {
     const manifest = entry.manifest!;
     if (!described || typeof described !== "object") return "describe gave nothing a plugin describes";
-    const { messenger, features } = described as Described;
+    const { messenger, features, connectors } = described as Described;
     const kinds = messenger?.kinds ?? [], platforms = messenger?.platforms ?? [];
     if (messenger && !manifest.grants.includes("messenger")) return "it describes a messenger without the grant messenger";
     const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((each) => b.includes(each));
@@ -1198,6 +1289,16 @@ export class PluginHost {
     for (const platform of platforms) if (platform.implicitOwner !== undefined) return `its platform ${platform.platform} may not have an implicit owner`;
     const featureNames = (features ?? []).map((feature) => feature?.name);
     if (!sameSet(featureNames, manifest.provides.features ?? [])) return "the features it describes are not the ones its manifest provides";
+    // Its connector kinds (p4-design.md §3.1): exactly the ones its manifest provides, each by the contract's rules.
+    if (connectors !== undefined && !manifest.grants.includes("connector")) return "it describes connectors without the grant connector";
+    if (connectors !== undefined && !Array.isArray(connectors)) return "its connectors must be a list";
+    if (!sameSet((connectors ?? []).map((connector) => connector?.kind), manifest.provides.connectors ?? [])) return "the connector kinds it describes are not the ones its manifest provides";
+    const hosts = { browserHosts: manifest.connect?.browserHosts ?? [], pasteRedirects: manifest.connect?.pasteRedirects ?? [] };
+    for (const connector of connectors ?? []) {
+      // The JSON Schema made of the very schema the copy wraps (`operation.params` is the copy's: found by identity).
+      const problem = describedConnectorProblem(connector, hosts, (params) => entry.connectorSchemas?.get(connector.kind)?.get(connector.operations.find((operation) => operation.params === params)?.id ?? "") ?? {});
+      if (problem) return problem;
+    }
     const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest && !other.clashed).map((other) => other.manifest!);
     const clash = this.nameClash(manifest, others);
     if (clash) entry.clashed = true;
@@ -1209,7 +1310,7 @@ export class PluginHost {
    * platform checks, schemas (run with `safeParse` inside the call), anything else a spec holds. A throw in one is the
    * plugin's failure, said with a ref, and makes it degraded; once the generation has ended each refuses.
    */
-  private wrapDescribed(entry: Entry, gen: Generation, described: Described): Described {
+  private wrapDescribed(entry: Entry, gen: Generation, described: Described, schemaSeen?: (what: string, schema: z.ZodType) => void): Described {
     const wrapFn = (what: string, fn: (...args: unknown[]) => unknown, self: object) => (...args: unknown[]) => {
       // A field check's accept and identify answer with a promise (`FieldCheck`): a refusal (the plugin off) or a throw
       // is a rejected one then, never thrown where the caller waits for a promise.
@@ -1225,7 +1326,7 @@ export class PluginHost {
     };
     const wrapObject = <T>(value: T, what: string, depth = 0): T => {
       if (!value || typeof value !== "object" || depth > 8) return value;
-      if (value instanceof z.ZodType) return this.wrapSchema(entry, gen, value, what) as T;
+      if (value instanceof z.ZodType) { schemaSeen?.(what, value); return this.wrapSchema(entry, gen, value, what) as T; }
       if (Array.isArray(value)) return [...value].map((each, index) => wrapObject(each, `${what}[${index}]`, depth + 1)) as T;
       const out: Record<string, unknown> = {};
       // Its own properties and its class's methods (a check made as a class instance), each read once.
@@ -1372,6 +1473,7 @@ export class PluginHost {
   private async activate(entry: Entry): Promise<void> {
     const plugin = entry.module!;
     if (typeof plugin.activate !== "function") {
+      if (entry.described?.connectors?.length) { this.failRun(entry, "it describes connectors but exports no activate"); return; }
       this.registered(entry.id);
       return;
     }
@@ -1413,6 +1515,21 @@ export class PluginHost {
       }
     }
     activation.contributions = copy;
+    // Its connector kinds, by core (p4-design.md §3.1 Registration): its removed workspaces' accounts forgotten first,
+    // then its approvals bound and its tools made. A throw fails it; what was registered goes at its end.
+    if (copy.connectors?.length) {
+      const register = this.deps.connectors?.register;
+      if (!register) { this.failRun(entry, "this Household runs no connector plugins"); return; }
+      try {
+        const undo = await timed(register(entry.id), this.timeout("activate"), "its connectors could not be registered within its time");
+        gen.onEnd(() => { try { undo(); } catch { /* what it registered goes with its generation anyway */ } });
+        activation.connectorsRegistered = true;
+      } catch (error) {
+        this.failRun(entry, error instanceof TimedOut ? `its connectors could not be registered within ${this.timeout("activate") / 1000} s` : reasonOf(error));
+        return;
+      }
+      if (!gen.alive) return;
+    }
     entry.state = "active";
     delete entry.reason;
     delete entry.drainFailed;
@@ -1427,7 +1544,7 @@ export class PluginHost {
     if (typeof contributions !== "object") return "activate gave something that is not its contributions";
     const manifest = entry.manifest!;
     const given = contributions as Contributions;
-    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"]];
+    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"], ["connectors", "connector"]];
     for (const key of Object.keys(given)) if (!needs.some(([known]) => known === key)) return `activate gave ${JSON.stringify(key.slice(0, 40))}, which is no contribution`;
     for (const [key, grant] of needs) if (given[key] !== undefined && !manifest.grants.includes(grant)) return `it contributes ${key} without the grant ${grant}`;
     if (given.context !== undefined && manifest.provides.contextTag === undefined) return "it contributes context without a context tag (provides.contextTag)";
@@ -1436,6 +1553,12 @@ export class PluginHost {
     if (given.context !== undefined && typeof given.context?.read !== "function") return "its context contribution has no read()";
     if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
     if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
+    // Its connector kinds: each one it described, with the handlers of the flows it described (p4-design.md §3.1).
+    const described = entry.described?.connectors ?? [];
+    if (given.connectors !== undefined || described.length) {
+      const problem = connectorContributionsProblem(given.connectors ?? [], described);
+      if (problem) return problem;
+    }
     const setup: unknown = given.messenger?.setup;
     if (setup !== undefined) {
       if (!setup || typeof setup !== "object") return "its messenger's setup is not an object of functions";
@@ -1546,6 +1669,7 @@ export class PluginHost {
       ...(manifest.grants.includes("storage") && this.deps.kv ? { kv: this.kvOf(entry, gen) } : {}),
       ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, strict) } : {}),
       ...(manifest.grants.includes("messenger") ? { messenger: this.messengerLocks(entry, gen, strict) } : {}),
+      ...(manifest.grants.includes("connector") ? { connectors: this.connectorEvents(entry, live) } : {}),
     };
     return ctx;
   }
@@ -1620,6 +1744,31 @@ export class PluginHost {
         const release = await this.deps.reservations.take(key, { kind: reader.kind, stop: told(reader.stop.bind(reader), "its reader's stop") });
         if (gen.finished) { release(); throw new HouseholdError(offWords(entry.label)); }
         return keep(release);
+      },
+    });
+  }
+
+  /**
+   * `ctx.connectors` (grant `connector`, p4-design.md §3.2): a connection of one of its own kinds gone or renamed, told to
+   * core's frame. Both only narrow or rename; nothing here creates or moves a binding (those come from flows core began).
+   */
+  private connectorEvents(entry: Entry, live: () => void): PluginConnectors {
+    const own = (kind: unknown) => {
+      if (typeof kind !== "string" || !(entry.manifest?.provides.connectors ?? []).includes(kind)) throw new HouseholdError(`plugin ${entry.label} may tell only of its own connector kinds`);
+      return kind;
+    };
+    const text = (value: unknown, what: string, max = 500) => {
+      if (typeof value !== "string" || value.length === 0 || value.length > max) throw new HouseholdError(`plugin ${entry.label}: ${what} is text of at most ${max} characters`);
+      return value;
+    };
+    return Object.freeze({
+      removed: (house: string, kind: string, connection: string, how?: "disconnected" | "reconnected") => {
+        live();
+        this.deps.connectors?.removed(entry.id, text(house, "a workspace", 100), own(kind), text(connection, "a connection", 200), how === "reconnected" ? "reconnected" : "disconnected");
+      },
+      relabel: (house: string, kind: string, connection: string, account: string) => {
+        live();
+        this.deps.connectors?.relabel(entry.id, text(house, "a workspace", 100), own(kind), text(connection, "a connection", 200), sanitizeDescription(text(account, "an account", 500), 200));
       },
     });
   }
@@ -1842,6 +1991,61 @@ export class PluginHost {
   }
 
   // ---- what plugins contribute -------------------------------------------------------------------------------------
+
+  /**
+   * Every connector kind of every plugin installed (on or off, but one that failed for claiming another's names), for
+   * core's frame (app/plugin-connectors.ts): what it described and contributed while its code runs, run through `run`.
+   */
+  connectorKinds(): PluginConnectorKind[] {
+    return this.sorted().flatMap((entry) => {
+      const manifest = entry.manifest;
+      if (!manifest || entry.clashed || !manifest.provides.connectors?.length) return [];
+      const activation = entry.activation;
+      const on = !!activation?.gen.alive;
+      return manifest.provides.connectors.map((kind): PluginConnectorKind => {
+        const described = on ? entry.described?.connectors?.find((each) => each.kind === kind) : undefined;
+        const contribution = on ? activation?.contributions.connectors?.find((each) => each.kind === kind) : undefined;
+        const schemas = on ? entry.connectorSchemas?.get(kind) : undefined;
+        return {
+          plugin: entry.id, pluginLabel: entry.label, kind, state: entry.state, active: on && contribution !== undefined && activation?.connectorsRegistered === true,
+          ...(described ? { described } : {}), ...(schemas ? { schemas } : {}), ...(contribution ? { contribution } : {}),
+          connect: { browserHosts: manifest.connect?.browserHosts ?? [], pasteRedirects: manifest.connect?.pasteRedirects ?? [] },
+          ...(activation && on ? { generation: activation.gen.id, signal: activation.gen.controller.signal } : {}),
+          run: <T>(what: string, fn: () => T, ms?: number): T => this.runConnector(entry, what, fn, ms),
+        };
+      });
+    });
+  }
+
+  /** `PluginConnectorKind.run`: `fn` as the plugin's code under its activation now; a promise within `ms`; its failure degrading it. */
+  private runConnector<T>(entry: Entry, what: string, fn: () => T, ms = 30_000): T {
+    const activation = entry.activation;
+    if (!activation?.gen.alive) throw new HouseholdError(offWords(entry.label));
+    const failed = (error: unknown) => {
+      if (error instanceof PluginFailure) this.degrade(entry, error.reason);
+      if (error instanceof TimedOut) {
+        this.degrade(entry, `its connector's ${what} did not finish within ${Math.round(ms / 1000)} s`);
+        return new HouseholdError(`plugin ${entry.label}: its ${what} did not finish within ${Math.round(ms / 1000)} s`);
+      }
+      return error;
+    };
+    try {
+      const result = this.call(entry.id, activation.gen, `its connector's ${what}`, fn);
+      if (result && typeof (result as { then?: unknown }).then === "function") return timed(result as unknown as Promise<unknown>, ms, what).catch((error: unknown) => { throw failed(error); }) as T;
+      return result;
+    } catch (error) { throw failed(error); }
+  }
+
+  /** A value plugin `id`'s own code handled (a connect form's secret field) marked for redaction, as `ctx.secrets.mark` would. */
+  markFor(id: string, slot: string, value: string): void {
+    try { this.slotsOf(id).mark(slot, value); } catch { /* a mark never fails */ }
+  }
+
+  /** Plugin `id` made degraded with `reason` (core's frame refused what it gave: an authorize URL off its hosts, say). */
+  troubleFor(id: string, reason: string): void {
+    const entry = this.entries.get(id);
+    if (entry) this.degrade(entry, reason);
+  }
 
   /**
    * The tools of every plugin on, as the agent API's providers (`AgentRoutesOptions.providers`, asked live): one per plugin
@@ -2606,7 +2810,7 @@ export class PluginHost {
     return this.sorted().map((entry) => {
       const manifest = entry.manifest;
       const pending = this.pending(entry.id);
-      const provides = manifest ? [...(manifest.provides.channelKinds ?? []).map((kind) => `kind ${kind}`), ...(manifest.provides.platforms ?? []).map((platform) => `platform ${platform}`), ...(manifest.provides.switch ? [`switch ${entry.id}`] : []), ...(manifest.provides.contextTag ? [`context ${manifest.provides.contextTag}`] : [])] : [];
+      const provides = manifest ? [...(manifest.provides.channelKinds ?? []).map((kind) => `kind ${kind}`), ...(manifest.provides.platforms ?? []).map((platform) => `platform ${platform}`), ...(manifest.provides.connectors ?? []).map((kind) => `connector ${kind}`), ...(manifest.provides.switch ? [`switch ${entry.id}`] : []), ...(manifest.provides.contextTag ? [`context ${manifest.provides.contextTag}`] : [])] : [];
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
         source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : {}),
