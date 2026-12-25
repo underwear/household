@@ -5,14 +5,22 @@
 //   msb/                     microsandbox, the pinned version, as its release ships it (msb is signed: untouched)
 //   share/builtin-skills     mounted into bots' VMs, so a real directory
 //   share/web                the web UI, built here (a compiled house has no bundler inputs)
-// Usage: bun scripts/build-release.ts <darwin-arm64|linux-x64|linux-arm64>
+// Usage: bun scripts/build-release.ts <darwin-arm64|linux-x64|linux-arm64> --image-lock <release-images.json>
+// The image lock (the digests the release's images job pushed, scripts/image-lock.ts) is embedded in bin/house: it is
+// written over the committed placeholder (src/app/release-images.json) for the compile, checked to be in the binary,
+// and the placeholder put back.
 // A darwin binary is built on macOS, which signs it (ad hoc); Apple silicon runs nothing unsigned.
-import { cpSync, mkdirSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildWebBundle, writeWebBundle } from "../src/infra/web-bundle";
 import pkg from "../package.json" with { type: "json" };
 import { MICROSANDBOX_VERSION } from "../src/infra/microsandbox-runtime";
 import { RELEASE_BUILD_ENV, releaseBuildArgv } from "./release-build-flags";
+import { missingFromBinary, releaseLock } from "./image-lock";
+import { formatImageLock } from "../src/core/image-lock";
+import { IMAGE_REGISTRY } from "../src/app/agent-images";
+import { knownAgents } from "../src/app/agents";
+import { agentImage } from "../src/app/pet-plane";
 
 const TARGETS: Record<string, { bun: string; codex: string; msb: string; msbSha256: string }> = {
   "darwin-arm64": { bun: "bun-darwin-arm64", codex: "aarch64-apple-darwin", msb: "darwin-aarch64", msbSha256: "5eb53ca1d6beb36caa64d19602284b9ce37872eff340a8db0542ab91b5808c96" },
@@ -22,7 +30,9 @@ const TARGETS: Record<string, { bun: string; codex: string; msb: string; msbSha2
 
 const platform = process.argv[2] ?? "";
 const target = TARGETS[platform];
-if (!target) throw new Error(`usage: bun scripts/build-release.ts <${Object.keys(TARGETS).join("|")}>`);
+const usage = `usage: bun scripts/build-release.ts <${Object.keys(TARGETS).join("|")}> --image-lock <release-images.json>`;
+if (!target || process.argv[3] !== "--image-lock" || !process.argv[4]) throw new Error(usage);
+const imageLock = releaseLock(readFileSync(process.argv[4], "utf8"), { version: pkg.version, registry: IMAGE_REGISTRY, images: [...knownAgents().values()].map(agentImage) });
 if (platform.startsWith("darwin") && process.platform !== "darwin") throw new Error("build darwin releases on macOS: it signs the binary");
 
 const root = join(import.meta.dir, "..");
@@ -38,7 +48,14 @@ const run = (command: string[], cwd = root, env: Record<string, string | undefin
 };
 
 console.log(`house for ${platform}`);
-run(releaseBuildArgv({ target: target.bun, googleSecret: process.env.HOUSEHOLD_GOOGLE_CLIENT_SECRET ?? "", outfile: join(out, "bin", "house") }), root, { ...process.env, ...RELEASE_BUILD_ENV });
+const lockFile = join(root, "src", "app", "release-images.json");
+const placeholder = readFileSync(lockFile, "utf8");
+writeFileSync(lockFile, formatImageLock(imageLock));
+try {
+  run(releaseBuildArgv({ target: target.bun, googleSecret: process.env.HOUSEHOLD_GOOGLE_CLIENT_SECRET ?? "", outfile: join(out, "bin", "house") }), root, { ...process.env, ...RELEASE_BUILD_ENV });
+} finally { writeFileSync(lockFile, placeholder); }
+const missing = missingFromBinary(readFileSync(join(out, "bin", "house")), imageLock);
+if (missing.length) throw new Error(`bin/house does not embed the image lock (${missing.length} digests missing)`);
 rmSync(join(out, "bin", "house.map"), { force: true }); // embedded in the binary already (--sourcemap)
 
 console.log("codex");

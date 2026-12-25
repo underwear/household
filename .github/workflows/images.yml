@@ -1,8 +1,12 @@
 name: Images
 
-# The agents' images of a release, for arm64 and amd64, at ghcr.io/underwear/household-agent-<agent>:<tag>: what
-# Household pulls (src/app/agent-images.ts) instead of building them with Docker. Run by the release, or by hand for
-# a tag that has none yet.
+# The agents' images of a release, for arm64 and amd64, at ghcr.io/underwear/household-agent-<agent>:<tag>, and the
+# image lock: their digests, which the release embeds (scripts/image-lock.ts, scripts/build-release.ts) so that
+# Household pulls them by digest only and checks what it got (src/app/agent-images.ts). Run by the release, or by hand
+# for a tag that has none yet. A tag published already is never pushed again: from another commit it is refused; from
+# the tag's own commit (a rerun) nothing is built and the lock is read from what is there.
+# Every action is pinned by commit (its version in the comment). GHCR keeps untagged manifests: no cleanup policy may
+# run on these packages, since installed releases pull them by digest.
 
 on:
   workflow_call:
@@ -23,9 +27,38 @@ permissions:
 
 env:
   REGISTRY: ghcr.io/underwear
+  # The agents: the build and merge matrices name the same, and the lock locks exactly these.
+  IMAGES: household-agent-claude-code-tmux household-agent-codex-app-server
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.published.outputs.published }}
+      revision: ${{ steps.revision.outputs.revision }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - id: revision
+        run: echo "revision=$(git rev-parse 'HEAD^{commit}')" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: A tag published from another commit is refused
+        id: published
+        run: bun scripts/image-lock.ts check "$REGISTRY" "${{ inputs.tag }}" "${{ steps.revision.outputs.revision }}" $IMAGES
+
   build:
+    needs: check
+    if: needs.check.outputs.published != 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -33,17 +66,18 @@ jobs:
         arch: [amd64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ inputs.tag }}
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       # One plain manifest per arch (no attestations): microsandbox pulls the image index's entry for its platform.
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: src/agent-adapters/${{ matrix.agent }}
           platforms: linux/${{ matrix.arch }}
@@ -51,23 +85,79 @@ jobs:
           sbom: false
           push: true
           tags: ${{ env.REGISTRY }}/household-agent-${{ matrix.agent }}:${{ inputs.tag }}-${{ matrix.arch }}
-          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.check.outputs.revision }}
+      # Matrix outputs overwrite each other: each leg hands its digest on as an artifact of its own.
+      - name: The digest this leg pushed
+        run: |
+          mkdir -p digests
+          echo "${{ steps.build.outputs.digest }}" > "digests/household-agent-${{ matrix.agent }}-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digest-${{ matrix.agent }}-${{ matrix.arch }}
+          path: digests/
+          if-no-files-found: error
 
   merge:
-    needs: build
+    needs: [check, build]
     strategy:
       matrix:
         agent: [claude-code-tmux, codex-app-server]
     runs-on: ubuntu-latest
     steps:
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: digests
+          pattern: digest-${{ matrix.agent }}-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      # From the digests the legs pushed, not their tags: what the index holds is what was built in this run.
       - name: One tag for both architectures
         run: |
-          image="$REGISTRY/household-agent-${{ matrix.agent }}:${{ inputs.tag }}"
-          docker buildx imagetools create --tag "$image" "$image-amd64" "$image-arm64"
-          docker buildx imagetools inspect "$image"
+          repository="$REGISTRY/household-agent-${{ matrix.agent }}"
+          amd64=$(cat "digests/household-agent-${{ matrix.agent }}-amd64")
+          arm64=$(cat "digests/household-agent-${{ matrix.agent }}-arm64")
+          docker buildx imagetools create --tag "$repository:${{ inputs.tag }}" "$repository@$amd64" "$repository@$arm64"
+          docker buildx imagetools inspect "$repository:${{ inputs.tag }}"
+
+  lock:
+    needs: [check, merge]
+    # After a merge in this run, or with nothing built (the tag published from this commit already).
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.merge.result == 'success' || (needs.merge.result == 'skipped' && needs.check.outputs.published == 'true')) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.merge.result == 'success'
+        with:
+          path: digests
+          pattern: digest-*
+          merge-multiple: true
+      - name: The image lock
+        run: |
+          digests=()
+          if [ -d digests ]; then digests=(--digests digests); fi
+          bun scripts/image-lock.ts lock "$REGISTRY" "${{ inputs.tag }}" "${{ needs.check.outputs.revision }}" release-images.json "${digests[@]}" $IMAGES
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-lock
+          path: release-images.json
+          if-no-files-found: error

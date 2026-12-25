@@ -1,8 +1,10 @@
 name: Release
 
 # Push a tag `vX.Y.Z` whose version is package.json's: the tests run, the agents' images are published (images.yml)
-# and Household is built for each platform (scripts/build-release.ts), then a GitHub release with those archives,
-# their SHA256SUMS (what install.sh and `house update` check) and notes from the commits since the last tag.
+# with their image lock, Household is built for each platform with that lock embedded (scripts/build-release.ts), then
+# a GitHub release with those archives, the lock (release-images.json: what a checkout at the tag pulls by), their
+# SHA256SUMS (what install.sh and `house update` check) and notes from the commits since the last tag.
+# Every action is pinned by commit (its version in the comment).
 
 on:
   push:
@@ -15,7 +17,7 @@ jobs:
   version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: The tag is package.json's version
         run: |
           version=$(jq -r .version package.json)
@@ -38,7 +40,7 @@ jobs:
       tag: ${{ github.ref_name }}
 
   binaries:
-    needs: test
+    needs: [test, images]
     strategy:
       fail-fast: true
       matrix:
@@ -49,18 +51,22 @@ jobs:
           - { platform: linux-arm64, os: ubuntu-latest }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       - run: bun install --frozen-lockfile --cwd web
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: image-lock
+          path: image-lock
       - run: |
           test -n "$HOUSEHOLD_GOOGLE_CLIENT_SECRET"
-          bun scripts/build-release.ts ${{ matrix.platform }}
+          bun scripts/build-release.ts ${{ matrix.platform }} --image-lock image-lock/release-images.json
         env:
           HOUSEHOLD_GOOGLE_CLIENT_SECRET: ${{ secrets.HOUSEHOLD_GOOGLE_CLIENT_SECRET }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: household-${{ matrix.platform }}
           path: dist/household-*-${{ matrix.platform }}.tar.gz
@@ -72,14 +78,18 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           pattern: household-*
           merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: image-lock
+          path: dist
       - name: Checksums
-        run: cd dist && sha256sum household-*.tar.gz > SHA256SUMS && cat SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" dist/household-*.tar.gz dist/SHA256SUMS
+        run: cd dist && sha256sum household-*.tar.gz release-images.json > SHA256SUMS && cat SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" dist/household-*.tar.gz dist/release-images.json dist/SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
