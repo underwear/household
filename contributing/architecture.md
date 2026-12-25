@@ -70,7 +70,27 @@ web (own package) ──► /api of the daemon; types from src/
   decompressed) and socket messages capped, errors naming the host only, bodies and sockets closed at the generation's
   end. A local plugin's approved hosts are kept in its record (inside `grants`' JSON, which v0.21 reads as its grants
   alone), so a replacement's new hosts are shown at `house plugin add`. The seam is `OutboundIO`'s resolver and dialer,
-  below every rule; `HOUSEHOLD_OUTBOUND_ORIGINS` sends a named host to a local test server.
+  below every rule; `HOUSEHOLD_OUTBOUND_ORIGINS` sends a named host to a local test server. A socket's close waits
+  `NET_CLOSE_WAIT_MS` for the server's answer, then is cut; `ping`, `onPong` and `terminate` let a messenger tell a dead
+  connection.
+  `ctx.kv` (grant `storage`) is the records' key-value store through the host: `p.<id>.` keys and the exact keys and
+  prefixes `LEGACY_GRANTS[<id>].kv` names (`list` only within its own or a granted prefix); a set of one of the five
+  `house.connectors.<kind>.v1` lists passes the fail-closed shape check (`core/connector-lists.ts`, the shapes the
+  connectors' registry's `LEGACY_CONNECTOR_LISTS`). `ctx.secrets.mark(slot, value, expiresAt?)` keeps keyed slots per
+  plugin (`core/secret-slots.ts`): what they hold is in `PluginHost.secretValues()`, which the daemon's `loggedSecrets`
+  takes outside the log's own bounded memory. `ctx.hostEnv` is the daemon's `HOUSEHOLD_P_<ID>__*` (and legacy-granted)
+  variables a manifest names, read once in `runDaemon`.
+  Every entry into a plugin's code runs under a `CallRecord` in an `AsyncLocalStorage` store (`PluginHost.call`), and
+  a disable ends the generation in two steps (p4-design.md §2.6): `endDraining` (step 1: nothing new enters, servers
+  and timers close, a pending call keeps its ctx) and `finish` (step 6, after the drain deadline: `ctx.signal`, requests,
+  sockets, sleeps). `PluginHost.admits` decides each ctx call after the end: a pending call's until the deadline (net)
+  or 60 s (kv); any continuation's `kv` of its own token stores for 60 s (the refresh exemption); nothing else. A
+  refused ctx promise parks (`PARK_MS`), its timer cleared at `stopAll`. A plugin with `ctx.kv` is turned on again only
+  once that window has closed (`windowClosed` asks for a reload). A request to its own server never holds the drain.
+  Names a plugin claims (D15): connector kinds and credential sources are refused at add and at every load when core
+  has them, when Household keeps approvals or a list of the kind (`keptConnectorKinds`, owned by the plugin whose record
+  names it, kept in its `grants` object), or another installed plugin does; `ApprovalService.bind` refuses another
+  owner's key, and the agent API refuses a tool name an earlier provider has.
 - **app**: services and the daemon that wires them; the web API routes (`web-routes.ts`, typed by `web-views.ts`);
   MCP tools for bots (`*-tools.ts`).
 - **cli**: `cli/main.ts` and friends. Arguments in, app or infra calls out.
