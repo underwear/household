@@ -751,8 +751,8 @@ test("every key the records are written under is declared, with what a bot's del
   const undeclared = [...built].filter(([key]) => !KV_CATALOG.some((entry) => key.startsWith(entry.prefix)));
   expect(undeclared).toEqual([]);
   expect(KV_CATALOG.some((entry) => entry.prefix === "")).toBe(false);
-  // A channel adapter's own keys (its places and widgets) and a plugin's (`p.<id>.`): each declared, kept.
-  expect([...built].filter(([, file]) => file.startsWith("src/channel-adapters/")).length).toBeGreaterThan(0);
+  // A messenger's own keys (its places and widgets, built in its bundled plugin now) and a plugin's (`p.<id>.`): each declared, kept.
+  expect([...built].filter(([key, file]) => file.startsWith("src/plugins/slack/") && key.startsWith("slack.")).length).toBeGreaterThan(0);
   expect(PLUGIN_AND_CHANNEL_STATE.map((entry) => entry.prefix)).toEqual(["p.", "telegram.", "slack."]);
   for (const entry of PLUGIN_AND_CHANNEL_STATE) expect("kept" in entry.forget).toBe(true);
   // The scan covers the bundled plugins' code too (a `ctx.kv` key they build is declared like the rest).
