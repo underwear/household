@@ -2,8 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
 import { SlackWebApi } from "../../src/channel-adapters/slack/api";
-import { SocketModeClient, LogLevel } from "@slack/socket-mode";
-import type { SocketClient } from "../../src/channel-adapters/slack/bot";
+import { SlackSocketMode, type SocketClient } from "../../src/channel-adapters/slack/socket";
 import type { InboundMessage, MessageRef, PostRef } from "../../src/core/channel";
 import { waitFor } from "../helpers";
 import { fakeSlack, rawSocketServer, type FakeSlack } from "./slack-fake";
@@ -11,15 +10,13 @@ import { fakeSlack, rawSocketServer, type FakeSlack } from "./slack-fake";
 /**
  * The Slack client's wire, recorded from the client Household shipped through v0.21 (`@slack/web-api` 8.3.0 and
  * `@slack/socket-mode` 3.1.1, at the commit that added this test, where `client` built those) and checked against the
- * client that replaces it (the Web API's so far): the same requests, bodies byte for byte, the same frames, the same
- * outcomes. The fixture is never recorded again from the new client: that would prove nothing.
+ * client that replaced it: the same requests, bodies byte for byte, the same frames, the same outcomes. The fixture is
+ * never recorded again from the new client: that would prove nothing.
  */
-const quiet = { debug() {}, info() {}, warn() {}, error() {}, setLevel() {}, getLevel: () => LogLevel.ERROR, setName() {} };
 const client = {
   api: (token: string, base: string) => new SlackWebApi(token, base),
-  socket: (appToken: string, base: string, ping: { client?: number; server?: number } = {}): SocketClient => new SocketModeClient({
-    appToken, logger: quiet, clientOptions: { slackApiUrl: base, timeout: 15_000, retryConfig: { retries: 0 } },
-    ...(ping.client ? { clientPingTimeout: ping.client } : {}), ...(ping.server ? { serverPingTimeout: ping.server } : {}),
+  socket: (appToken: string, base: string, ping: { client?: number; server?: number } = {}): SocketClient => new SlackSocketMode({
+    appToken, apiBase: base, ...(ping.client ? { clientPingTimeoutMs: ping.client } : {}), ...(ping.server ? { serverPingTimeoutMs: ping.server } : {}),
   }),
 };
 
@@ -102,7 +99,9 @@ test("the messenger's requests and frames are the recorded ones, byte for byte",
   stopped = true;
   await waitFor(() => fake.sockets[2]!.closedBy !== undefined);
 
-  const run = { ...wire(fake), received, state: Object.fromEntries([...state].sort(([a], [b]) => a.localeCompare(b))), errors, infos };
+  // The log names the socket's host now (Slack hands out several), never its URL.
+  expect(infos).toEqual(["Slack Socket Mode connected to 127.0.0.1"]);
+  const run = { ...wire(fake), received, state: Object.fromEntries([...state].sort(([a], [b]) => a.localeCompare(b))), errors, infos: infos.map(info => info.replace(/ to 127\.0\.0\.1$/, "")) };
   for (const token of [BOT, APP]) {
     expect(JSON.stringify({ errors, infos, received, state: run.state, frames: run.sockets })).not.toContain(token.slice(5));
     expect(run.http.filter(request => request.body.includes(token.slice(5)))).toEqual([]);
@@ -217,6 +216,7 @@ test("Socket Mode: a socket that cannot connect is an error event, then a reconn
   stops.push(() => socket.disconnect());
   await socket.start();
   expect(errors).toHaveLength(1);
+  expect(String(errors[0])).not.toContain("ticket");
   expect(fake.http.filter(request => request.path === "/api/apps.connections.open")).toHaveLength(2);
 }, 10_000);
 

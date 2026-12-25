@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { SocketModeClient, LogLevel } from "@slack/socket-mode";
 import type { ServerWebSocket } from "bun";
 import { Chat } from "../../src/app/chat";
 import { Dialogs } from "../../src/app/dialogs";
 import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
 import { SlackWebApi } from "../../src/channel-adapters/slack/api";
+import { SlackSocketMode } from "../../src/channel-adapters/slack/socket";
 import type { House } from "../../src/core/household";
 import type { MessageDraft } from "../../src/core/message";
 import { channelKey, petPlaceKey } from "../../src/core/channels";
@@ -12,7 +12,7 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { EventLog } from "../../src/infra/event-log";
 import { tempDir, waitFor } from "../helpers";
 
-test("real Socket Mode + Web API SDK → House routing, replies, owner buttons and Stop", async () => {
+test("real Socket Mode + Web API clients → House routing, replies, owner buttons and Stop", async () => {
   let socket: ServerWebSocket<unknown> | undefined;
   let serial = 0;
   const acks: string[] = [];
@@ -42,7 +42,7 @@ test("real Socket Mode + Web API SDK → House routing, replies, owner buttons a
   const state = new SqliteStore(":memory:");
   const log = new EventLog(`${tempDir()}/slack.log`, () => {});
   const url = `http://127.0.0.1:${server.port}/`;
-  const bot = new SlackBot({ token: "xoxb-synthetic-test-only-000000", appToken: "xapp-synthetic-test-only-000000", state, log, api: new SlackWebApi("xoxb-synthetic-test-only-000000", url), socket: () => new SocketModeClient({ appToken: "xapp-synthetic-test-only-000000", clientOptions: { slackApiUrl: url, retryConfig: { retries: 0 } }, logLevel: LogLevel.ERROR }) });
+  const bot = new SlackBot({ token: "xoxb-synthetic-test-only-000000", appToken: "xapp-synthetic-test-only-000000", state, log, api: new SlackWebApi("xoxb-synthetic-test-only-000000", url), socket: () => new SlackSocketMode({ appToken: "xapp-synthetic-test-only-000000", apiBase: url }) });
   const channel = new SlackChannel(bot, "TTEST:DTEST");
   const config = { kind: "slack-private" as const, token: "xoxb-synthetic", appToken: "xapp-synthetic", chat: "TTEST:DTEST", pets: ["sibling", "owl"], default: "sibling" };
   channel.setMainPlace(petPlaceKey("sibling", channelKey(config)));

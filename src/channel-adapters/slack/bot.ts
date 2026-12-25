@@ -2,28 +2,24 @@ import type { SlackApi } from "./api";
 import { SlackWebApi } from "./api";
 import type { SlackIdentity } from "./kind";
 import type { SlackPayload } from "./events";
-import { SocketModeClient, LogLevel } from "@slack/socket-mode";
+import { SlackSocketMode, type SocketClient } from "./socket";
 import { bunTransport, type SlackTransport } from "./transport";
+export type { SocketClient } from "./socket";
 
 export interface SlackState { get(key: string): string | undefined; set(key: string, value: string): void; }
 export interface SlackChat { take(body: SlackPayload): Promise<void>; }
-export interface SocketClient {
-  on(event: string, listener: (...args: unknown[]) => void): unknown;
-  start(): Promise<unknown>;
-  disconnect(): Promise<unknown>;
-}
 export interface SlackBotOptions {
   token: string; appToken: string; state: SlackState;
   log: { info(message: string): void; error(message: string): void };
   claimIdentity?(identity: string, bot: SlackBot): void;
   releaseIdentity?(bot: SlackBot): void;
   api?: SlackApi; socket?: () => SocketClient;
-  /** How the bot reaches Slack: its Web API and files (Bun's fetch unless given). */
+  /** How the bot reaches Slack: its Web API, Socket Mode and files (Bun's fetch and WebSocket unless given). */
   transport?: SlackTransport;
 }
 
 /**
- * A Socket Mode `slack_event` as the SDK hands it over (it types its events loosely): Slack's payload, an object
+ * A Socket Mode `slack_event` as the client hands it over (typed loosely, as Slack's SDK did): Slack's payload, an object
  * whose fields `take` reads as optional, and the acknowledgement. Undefined for anything else.
  */
 function slackEvent(event: unknown): { body: SlackPayload; ack: () => Promise<unknown> } | undefined {
@@ -72,11 +68,7 @@ export class SlackBot {
   }
   private async connect(): Promise<void> {
     const generation = ++this.generation;
-    const socket = this.options.socket?.() ?? new SocketModeClient({
-      appToken: this.options.appToken,
-      logger: { debug() {}, info() {}, warn() {}, error() {}, setLevel() {}, getLevel: () => LogLevel.ERROR, setName() {} },
-      clientOptions: { timeout: 15_000, retryConfig: { retries: 0 } },
-    });
+    const socket = this.options.socket?.() ?? new SlackSocketMode({ appToken: this.options.appToken, transport: this.transport });
     this.socket = socket;
     socket.on("slack_event", (event: unknown) => {
       const { body, ack } = slackEvent(event) ?? {};
@@ -91,7 +83,8 @@ export class SlackBot {
       if (this.generation !== generation || !this.chats.size) return;
       await socket.start();
       if (this.generation !== generation) { await socket.disconnect(); return; }
-      this.options.log.info("Slack Socket Mode connected");
+      // The host alone (Slack hands out several), never the URL: its ticket opens a socket.
+      this.options.log.info(`Slack Socket Mode connected${socket.host ? ` to ${socket.host}` : ""}`);
     } catch {
       await socket.disconnect().catch(() => {});
       if (this.generation !== generation) return;

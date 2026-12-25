@@ -440,6 +440,10 @@ of a bot is ever under way, whatever reloads, failures and slow reads come in wh
 lock. A reader that takes a bot over says the subscription it wants (`allowed_updates`): Telegram keeps the last one a
 reader gave. `house onboard` watches a new bot through the daemon's own setup wait when a daemon runs.
 Today: Telegram (several kinds), Slack, the built-in web chat, and the HTTP endpoint (a bundled plugin's).
+Slack's client is Household's own, with no Slack SDK: the Web API over `fetch` and Socket Mode over a WebSocket
+(`channel-adapters/slack/api.ts`, `socket.ts`), both through a transport shaped as the plugin host's `ctx.net`
+(`transport.ts`). `test/fixtures/slack-wire.json` holds the requests and frames of the SDK client it replaced, and
+`test/channel-adapters/slack-wire.test.ts` holds the new one to them.
 
 The flow of a message:
 

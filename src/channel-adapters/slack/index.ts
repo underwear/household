@@ -10,6 +10,7 @@ import { HouseholdError } from "../../core/errors";
 export { SlackBot } from "./bot";
 export { slack, slackPrivate, slackTokenCheck, slackAppTokenCheck, isSlackBotToken, isSlackAppToken } from "./kind";
 export { SlackWebApi } from "./api";
+export { SlackSocketMode } from "./socket";
 export { checkSlackTokens, resolveSlackDm } from "./setup";
 
 interface Shown { text: string; notice?: boolean; }
