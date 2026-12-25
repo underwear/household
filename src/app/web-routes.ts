@@ -153,7 +153,7 @@ export interface WebRoutesDeps {
    */
   removal: Omit<RemovalDeps, "config">;
   /** The plugins that keep bots' data and are not on now, by label: what they keep of a deleted bot is cleared when each is next on. */
-  laterKeepers?: () => { id: string; label: string }[];
+  laterKeepers?: () => { id: string; label: string; removed?: true }[];
   /** Update gateway secret rules without restarting pet sessions. */
   applySecrets?: () => Promise<unknown>;
   petStates: () => Promise<PetStatus[]>;
@@ -574,7 +574,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ...unconfirmed.map((pet): DeletionOutcome => ({ pet, vm: "needs-owner", disk: "kept" })),
     ];
     const pending = state.applying ? deleting : outcomes.filter((outcome) => outcome.vm === "pending" || outcome.vm === "failed").map((outcome) => outcome.pet);
-    let later: { id: string; label: string }[] = [];
+    let later: { id: string; label: string; removed?: true }[] = [];
     try { later = intents.length ? deps.laterKeepers?.() ?? [] : []; } catch { /* unknown now: the deletion says so itself */ }
     return json({ house: await viewOf(household, name), ...state, ...pausedAfter(household, name), ...(pending.length ? { deleting: pending } : {}), ...(outcomes.length ? { outcomes } : {}), ...(unconfirmed.length ? { unconfirmed } : {}), ...(later.length ? { later: later.map(({ label }) => label), laterPlugins: later } : {}) } satisfies WriteView);
   };
@@ -1170,6 +1170,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["POST", at("/owners"), async ({ request, params: [name] }) => {
       const { platform, id, note } = await bodyOf(request, ownerBody);
+      // A platform of a plugin installed but not on: refused naming it, as `house owner add` does with Household stopped.
+      const off = deps.platformPlugin?.(platform.trim());
+      if (off) return json({ error: `platform '${shownName(platform.trim(), "platform")}' is plugin ${off.label}'s, which is ${off.failed ? "not working (`house plugin ls` says why)" : `off: turn it on first (Settings → Plugins, or \`house plugin enable ${off.id}\`)`}, then add the owner` }, 409);
       return written(await config.addOwner(name!, platform, id, note), name!, `has owner ${platform} ${id.trim()}`, 201);
     }],
     ["PATCH", at("/owners/([^/]+)/([^/]+)"), async ({ request, params: [name, platform, id] }) => {

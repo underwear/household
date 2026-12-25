@@ -62,6 +62,9 @@ test("an ended approval says how it ended and who decided, with no buttons", () 
   expect(html).toContain("May have happened: check the account before asking again · decided here");
   expect(html).toContain("The change may have happened.");
   expect(html).not.toContain("<button");
+  // Its reason on a line of its own: a sentence, its first letter capitalised (a card says it after «Not sent: »).
+  const gone = renderToStaticMarkup(<EndedApproval view={view({ state: "cancelled", detail: "its Slack account was disconnected, so this Slack message was cancelled; nothing was sent." })} />);
+  expect(gone).toContain(">Its Slack account was disconnected, so this Slack message was cancelled; nothing was sent.</p>");
 });
 
 test("the page: what waits, the last week's, every workspace's or one's; nothing waiting says so", () => {

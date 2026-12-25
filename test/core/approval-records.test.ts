@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { z } from "zod";
 import {
-  APPROVAL_STATES, APPROVAL_TRANSITIONS, NotDone, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, basisOf, canMove, canonical, isTerminal, move, restartFate,
+  APPROVAL_STATES, APPROVAL_TRANSITIONS, ASKED_CHANGE, ASKED_EMAIL, NotDone, askedFor, connectionRemovedDetail, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, basisOf, canMove, canonical, isTerminal, move, restartFate,
   type ApprovalBasis, type ApprovalOperationDescriptor, type ApprovalRecord, type ApprovalState, type RestartContext,
 } from "../../src/core/approval-records";
 import { HouseholdError } from "../../src/core/errors";
@@ -255,4 +255,16 @@ test("an operation is declared as data: its content parsed strictly, its request
   expect(descriptor.request(content, "seed-1", [])).toEqual(descriptor.request(descriptor.content.parse(JSON.parse(canonical(content))), "seed-1", []));
   expect(descriptor.request(content, "seed-1", [])).not.toEqual(descriptor.request(content, "seed-2", []));
   expect(descriptor.content.safeParse({ title: "x", token: "secret" }).success).toBe(false);
+});
+
+test("what a disconnect says was cancelled: a message by its own plain name (sent), anything else a change (done); an odd name is a message", () => {
+  const message = (what: string) => ({ kind: "message" as const, what, to: "Ann", text: "Hi", shown: [] });
+  expect(askedFor(message("an email"))).toEqual({ what: "email", done: "sent" });
+  expect(askedFor(message("a WhatsApp message"))).toEqual({ what: "WhatsApp message", done: "sent" });
+  expect(askedFor(message("a file on Slack"))).toEqual({ what: "file on Slack", done: "sent" });
+  for (const odd of ["", "a ", "an <b>email</b>", "a \u202Eliame", `a ${"very ".repeat(10)}long thing`, "a line\nbreak"]) expect([odd, askedFor(message(odd))]).toEqual([odd, { what: "message", done: "sent" }]);
+  expect(askedFor({ kind: "change", where: "Gmail", action: "Add a label", shown: [] }, ASKED_EMAIL)).toEqual(ASKED_CHANGE);
+  expect(askedFor(undefined)).toEqual(ASKED_CHANGE);
+  expect(askedFor(undefined, ASKED_EMAIL)).toEqual(ASKED_EMAIL);
+  expect(connectionRemovedDetail("Google", "disconnected", askedFor(message("an email")))).toBe("its Google account was disconnected, so this email was cancelled; nothing was sent.");
 });

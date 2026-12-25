@@ -199,6 +199,12 @@ export function parseOutboundOrigins(text: string | undefined): { origins: Map<s
     let origin: URL | undefined;
     try { origin = new URL(part.slice(at + 1)); } catch { origin = undefined; }
     const loopback = origin && (origin.hostname === "localhost" || /^127\.\d+\.\d+\.\d+$/.test(origin.hostname) || origin.hostname === "[::1]");
+    // A local name (`api.test`, `x.local`, localhost) is a host no plugin is ever let reach: said plainly, never as a bad form.
+    const named = at > 0 ? canonicalHostName(part.slice(0, at).trim().replace(/:\d+$/, "")) : undefined;
+    if ("refused" in entry && named && isLocalName(named)) {
+      problems.push(`HOUSEHOLD_OUTBOUND_ORIGINS: ${JSON.stringify(named.slice(0, 80))} is a local name (.test, .local, localhost, a one-label name and the like), and a local name can never be an outbound host: map a public name instead (api.example.org=http://127.0.0.1:port); left out`);
+      continue;
+    }
     if ("refused" in entry || !origin || !loopback || !["http:", "https:"].includes(origin.protocol) || origin.pathname !== "/" || origin.search || origin.username || origin.password) {
       problems.push(`HOUSEHOLD_OUTBOUND_ORIGINS: ${JSON.stringify(part.slice(0, 120))} is not host=http://127.0.0.1:port (a host, and a server on this computer): left out`);
       continue;

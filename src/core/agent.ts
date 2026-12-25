@@ -218,6 +218,11 @@ export interface AgentAdapter {
    */
   useKey(provider: Provider, value: string): KeyUse | { problem: string };
   /**
+   * Whether `value` is a placeholder it gives a pet in place of a key that `useKey` itself would not take (one made
+   * per account, say): typed as a key, it is refused. Absent: its placeholders are all values `useKey` takes.
+   */
+  isPlaceholder?(value: string): boolean;
+  /**
    * For each host its keys go to, every header that carries a credential there (`authorization`, `x-api-key`):
    * the gateway removes them all and sets just the pet's key's.
    */

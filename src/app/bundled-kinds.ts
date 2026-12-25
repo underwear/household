@@ -39,7 +39,10 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
     try {
       const own = (each.manifest as { household?: { id?: unknown } } | undefined)?.household?.id;
       const legacy = typeof own === "string" && Object.hasOwn(LEGACY_GRANTS, own) ? LEGACY_GRANTS[own] : undefined;
-      manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tables ? { legacyTables: legacy.tables } : {}) });
+      // Validated with everything it keeps from before (its tables, switches, context tag, environment), as the host
+      // validates it: without its tag, memory's manifest (its `household-memory` context) would be refused, and its
+      // switch read as none this Household has.
+      manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) });
     } catch { continue; }
     let on: boolean;
     try { on = pluginSection(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined).enabled ?? manifest.defaultEnabled; } catch { on = false; }
