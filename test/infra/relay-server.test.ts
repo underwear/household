@@ -185,11 +185,11 @@ test("a hook the agent waits on is relayed at once, while another of the pet's w
   policy = known();
   const waiting = call("/stream", { method: "POST", body: "{}" }); // e.g. a PermissionRequest held for the person
   const held = await waiting;
-  const started = Date.now();
+  // The held answer is let go only below, after this one: a relay that queued the hook behind it would never answer
+  // (the test times out), so no clock is needed to tell "at once" from "after it".
   const payload = { hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "true" }, tool_use_id: "c1", duration_ms: 1 };
   const answer = await call("/events", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
   expect(await answer.json()).toEqual({ ok: true });
-  expect(Date.now() - started).toBeLessThan(250);
   expect(seen.at(-1)).toMatchObject({ path: "/events", body: JSON.stringify(payload) });
   release();
   await held.text();

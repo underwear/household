@@ -55,9 +55,11 @@ test("snapshots taken while another process writes are each consistent: every tr
   await reader.read(); // "ready"
   try {
     const counts: number[] = [];
-    for (let i = 0; i < 8; i++) {
+    // Eight snapshots at least, and on until the writer has written since the first: a busy machine may give it no
+    // time during the first eight.
+    for (const deadline = Date.now() + 3000; counts.length < 8 || (counts.at(-1)! <= counts[0]! && Date.now() < deadline);) {
       await Bun.sleep(30);
-      const snap = join(dir, `snap-${i}.db`);
+      const snap = join(dir, `snap-${counts.length}.db`);
       snapshotDatabase(source, snap);
       counts.push(count(snap));
     }

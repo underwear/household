@@ -245,10 +245,11 @@ test("a reload's new settings apply in place; stopping answers a waiting request
   const started = Date.now();
   await channel.stop();
   expect(await (await waiting).text()).toBe("On it.");
-  expect(Date.now() - started).toBeLessThan(1000);
+  // Far below the 30 s it would wait for its bot otherwise: no tighter clock that a busy machine could overrun.
+  expect(Date.now() - started).toBeLessThan(15_000);
   expect(listener.closed).toBe(true); // its last endpoint left
   await expect(fetch(url, { method: "POST", body: "x" })).rejects.toThrow();
-});
+}, 20_000);
 
 test("endpoints share a listener by path; one that leaves keeps the other answering", async () => {
   const first = setup({ waitSeconds: 0 });
@@ -326,19 +327,19 @@ test("an unknown path counts against the address as a request without the token 
 });
 
 test("no bot on the endpoint: 503 at once, saying so, whatever it waits for; the message is still passed on to be logged", async () => {
-  for (const waitSeconds of [0, 5]) {
+  for (const waitSeconds of [0, 30]) {
     const { ask, channel, received } = setup({ waitSeconds });
     channel.setMainPlace(undefined);
     const started = Date.now();
     const response = await ask();
     expect(response.status).toBe(503);
     expect(await response.text()).toBe("No bot is listening on this endpoint");
-    expect(Date.now() - started).toBeLessThan(1000);
+    expect(Date.now() - started).toBeLessThan(15_000); // far below the 30 s: no tighter clock a busy machine could overrun
     await waitFor(() => received.length === 1);
     expect(received[0]).not.toHaveProperty("place");
     await channel.stop();
   }
-});
+}, 20_000);
 
 test("an endpoint with its own header: an unknown path reads that header too, and is answered the same", async () => {
   const { url, lines } = setup({ authHeader: "X-Household-Token", waitSeconds: 0 });
@@ -714,9 +715,10 @@ test("closing waits for the log: the counts not said yet are written before the 
   const stalled = listenerOn(stuck, Date.now, 10, options({ flushMs: 1, drainMs: 50 }));
   const other = setup({ waitSeconds: 0 }, stalled);
   expect((await other.ask({ text: "hi" }, {})).status).toBe(401);
-  const started = Date.now();
+  // The log never answers: its drainMs (50) ends the stop, well before the 2000 ms default would.
+  const at = Date.now();
   await other.channel.stop();
-  expect(Date.now() - started).toBeLessThan(1000);
+  expect(Date.now() - at).toBeLessThan(1_500);
 });
 
 test("a request handled once the listener is closed is not counted: its counts are said already", async () => {

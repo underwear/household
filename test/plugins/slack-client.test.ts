@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { SlackBot } from "../../src/plugins/slack/bot.ts";
 import { SlackChannel } from "../../src/plugins/slack/channel.ts";
@@ -141,12 +141,18 @@ test("reconnects back off by the ping timeout per failure, never past the cap; a
   fake.on("apps.connections.open", () => (times.push(Date.now()) <= 3 ? { ok: false, error: "internal_error" } : undefined));
   const socket = new SlackSocketMode({ runtime: testRuntime(), appToken: APP, apiBase: fake.api, clientPingTimeoutMs: 150, maxReconnectMs: 250 });
   stops.push(() => socket.disconnect());
-  await socket.start();
+  // The waits it asks for, as set: a busy machine stretches the gaps between tries, never what was asked.
+  const timers = spyOn(globalThis, "setTimeout");
+  let delays: (number | undefined)[];
+  try { await socket.start(); } finally { delays = timers.mock.calls.map(([, ms]) => ms); timers.mockRestore(); }
+  const asked = delays.filter((ms) => ms === 150 || ms === 250 || ms === 300 || ms === 450);
+  expect(asked.slice(0, 3)).toEqual([150, 250, 250]); // the ping timeout per failure, capped
+  // And waited whole (a timer never fires early).
   const gaps = times.slice(1).map((time, i) => time - times[i]!);
   expect(gaps).toHaveLength(3);
-  expect(gaps[0]).toBeGreaterThanOrEqual(140); expect(gaps[0]).toBeLessThan(240);
-  expect(gaps[1]).toBeGreaterThanOrEqual(240); expect(gaps[1]).toBeLessThan(340);
-  expect(gaps[2]).toBeGreaterThanOrEqual(240); expect(gaps[2]).toBeLessThan(340);
+  expect(gaps[0]).toBeGreaterThanOrEqual(140);
+  expect(gaps[1]).toBeGreaterThanOrEqual(240);
+  expect(gaps[2]).toBeGreaterThanOrEqual(240);
   await socket.disconnect();
 
   times.length = 0;
@@ -167,8 +173,8 @@ test("a close the server never answers is cut after the close timeout; the stop 
   await socket.start();
   const at = Date.now();
   await socket.disconnect();
+  // The close timeout was waited out; past it, no clock: a stop that waited for this server would never end.
   expect(Date.now() - at).toBeGreaterThanOrEqual(280);
-  expect(Date.now() - at).toBeLessThan(1500);
   expect(deaf.connections[0]!.closedBy).toBe(1000);
   await waitFor(() => deaf.connections[0]!.ended);
 }, 10_000);
@@ -491,10 +497,10 @@ test("a server that never answers the upgrade: the socket's open times out (30 s
   const silent = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
   stops.push(() => silent.stop(true));
   const at = Date.now();
-  // Bounded: a socket with no open timeout would wait forever, and this would hang instead of failing.
-  await expect(Promise.race([bunTransport().socket(`ws://127.0.0.1:${silent.port}/link/?ticket=x`, { timeoutMs: 300 }), Bun.sleep(2000).then(() => "still waiting")])).rejects.toThrow("Slack's socket did not open");
+  // Bounded: a socket with no open timeout would wait forever, and this would hang instead of failing. The race tells
+  // the two apart, its 5 s far from the 300 ms: no tighter clock that a busy machine could overrun.
+  await expect(Promise.race([bunTransport().socket(`ws://127.0.0.1:${silent.port}/link/?ticket=x`, { timeoutMs: 300 }), Bun.sleep(5000).then(() => "still waiting")])).rejects.toThrow("Slack's socket did not open");
   expect(Date.now() - at).toBeGreaterThanOrEqual(280);
-  expect(Date.now() - at).toBeLessThan(2000);
 
   const fake = fakeSlack();
   stops.push(() => fake.stop());

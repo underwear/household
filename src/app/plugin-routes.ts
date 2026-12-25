@@ -42,10 +42,24 @@ export interface PluginToggleView {
   applying?: true;
 }
 
-/** The deleted bots' data a plugin still keeps (`GET /api/plugins/:id/pending`). */
+/** A removed workspace's connection a plugin's connector kind still has to forget (`connector_pending`). */
+export interface ConnectorPendingView {
+  kind: string;
+  house: string;
+  connection: string;
+  /** When its workspace was removed. */
+  since: number;
+}
+
+/**
+ * What a plugin still has to finish (`GET /api/plugins/:id/pending`, the admin and `house plugin pending` alike): the
+ * deleted bots' data it keeps, and its connector kinds' connections of removed workspaces still to forget (forgotten
+ * through it once it runs).
+ */
 export interface PluginPendingView {
   plugin: PluginView;
   pending: PendingView[];
+  connectors: ConnectorPendingView[];
 }
 
 /** What finishing a plugin's pending data without its archive came to: the choice recorded on how many, and the plugin now. */
@@ -106,6 +120,8 @@ const finishBody = z.strictObject({ withoutArchive: z.literal(true), rows: z.arr
 export interface PluginRoutesDeps {
   host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn">;
   installs: Pick<PluginInstalls, "preview" | "confirm" | "remove">;
+  /** A plugin's connector kinds' connections of removed workspaces still to forget (none: it has none). */
+  connectorPending?(plugin: string): ConnectorPendingView[];
   /** Where the owner's choice on pending rows is recorded (none: there are no rows to finish). */
   records?: Pick<PluginRecords, "finishWithoutArchive" | "removePending">;
   /** Runs a job on the reload queue (the daemon's): the owner's choice is recorded there, as deciding on pending rows is (§6.5). */
@@ -159,7 +175,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         return json({ removed: id });
       }
       if (action === "pending") {
-        if (request.method === "GET") return json({ plugin: viewOf(id)!, pending: deps.host.pending(id) } satisfies PluginPendingView);
+        if (request.method === "GET") return json({ plugin: viewOf(id)!, pending: deps.host.pending(id), connectors: deps.connectorPending?.(id) ?? [] } satisfies PluginPendingView);
         // Finishing (§6.5, review item A): only the owner's confirmed choice recorded on the rows, and a reload. Nothing
         // of the plugin runs here; its next activation (or the reload, while it is on) purges them, with no archive.
         const body = finishBody.safeParse(await request.json().catch(() => undefined));

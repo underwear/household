@@ -1,6 +1,16 @@
 import { expect, test } from "bun:test";
 import { decodeEntities, plainNodes, richNodes, richText } from "../../src/core/rich-text";
 
+/**
+ * The fastest of three runs, in ms: a busy machine can stall one run past a bound, hardly all three, while a scan that
+ * is not linear is slow every time. Measured on an Apple M4: these inputs read in 0.02-10 ms; the tag pattern
+ * before 51c7be74, quadratic, took about 450 ms on the 60,000-character ones.
+ */
+function fastest(run: () => unknown): number {
+  const time = () => { const started = performance.now(); run(); return performance.now() - started; };
+  return Math.min(time(), time(), time());
+}
+
 test("the allowlisted tags become nodes, their synonyms the same ones", () => {
   expect(richNodes("<b>a</b><strong>b</strong><i>c</i><em>d</em><u>e</u><ins>f</ins><s>g</s><strike>h</strike><del>i</del>")).toEqual([
     { t: "b", c: [{ t: "text", v: "a" }] }, { t: "b", c: [{ t: "text", v: "b" }] },
@@ -64,26 +74,17 @@ test("bounded: long input is text as written, deep nesting is text, unterminated
   expect(richNodes(long)).toEqual([{ t: "text", v: long }]);
   const deep = richNodes("<b>".repeat(40) + "x" + "</b>".repeat(40));
   expect(JSON.stringify(deep)).toContain("<b>");
-  for (const input of ["<a ".repeat(20000), '<a href="'.repeat(7000), "<b>".repeat(20000)]) {
-    const started = performance.now();
-    richNodes(input);
-    expect(performance.now() - started).toBeLessThan(200);
-  }
+  for (const input of ["<a ".repeat(20000), '<a href="'.repeat(7000), "<b>".repeat(20000)]) expect(fastest(() => richNodes(input))).toBeLessThan(200);
 });
 
 test("attributes read in one pass: a long run of spaces in a tag stays fast", () => {
-  for (const input of [`<b${" ".repeat(60_000)}!>`, `<b${" a".repeat(30_000)}!>`, `<a${" href='x'".repeat(6000)}>x</a>`]) {
-    const started = performance.now();
-    richNodes(input);
-    expect(performance.now() - started).toBeLessThan(200);
-  }
+  for (const input of [`<b${" ".repeat(60_000)}!>`, `<b${" a".repeat(30_000)}!>`, `<a${" href='x'".repeat(6000)}>x</a>`]) expect(fastest(() => richNodes(input))).toBeLessThan(200);
 });
 
 test("tags are found in one scan: an unterminated tag with a long name or many quotes stays fast, and stays text", () => {
   for (const input of [`<${"a".repeat(60_000)}`, `<a${"b1".repeat(30_000)} `, `<a x="${"y".repeat(60_000)}`, '<a x="'.repeat(10_000)]) {
-    const started = performance.now();
     expect(richNodes(input)).toEqual([{ t: "text", v: input }]);
-    expect(performance.now() - started).toBeLessThan(200);
+    expect(fastest(() => richNodes(input))).toBeLessThan(200);
   }
   // A quoted `>` stays inside its tag; a `<` never does.
   expect(richNodes('<a href="https://e.com/?q=>">x</a>')).toEqual([{ t: "a", url: "https://e.com/?q=>", c: [{ t: "text", v: "x" }] }]);

@@ -272,18 +272,20 @@ async function writtenSetup() {
 
 test("a list queued for a bot while a channel on it is saved never reads it: the lock checks the written config as it grants", async () => {
   const { store, made } = await writtenSetup();
-  // The first list's reads end slowly once stopped (its last confirmation), so a second one waits for the lock.
+  // The first list's reads end slowly once stopped (its last confirmation), so a second one waits for the lock. They end
+  // once the channel is saved, never on a clock: the save goes through the file lock and the disk, which take their time.
   const runs: string[] = [];
+  const confirmed = Promise.withResolvers<void>();
   const watcher: WatchChats = async (token, { signal }) => {
     runs.push(token);
     await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
-    await Bun.sleep(100);
+    await confirmed.promise;
     return "stopped";
   };
   await made.start("work", of(watcher, "123456:first-token-of-this-bot-00000000"));
   const queued = made.start("work", of(watcher, "123456:second-token-of-this-bot-0000000")).then(() => "listed", (error: Error) => error.message);
   await Bun.sleep(20); // the second waits for the first to let go
-  await store.addChannel("work", { kind: "telegram-plain-group", token: TOKEN, chat: "-42", pets: [] });
+  await store.addChannel("work", { kind: "telegram-plain-group", token: TOKEN, chat: "-42", pets: [] }).finally(() => confirmed.resolve());
   expect(await queued).toBe("workspace work's channel Telegram Bot Group uses this bot now: its groups are not listed here");
   expect(runs).toEqual(["123456:first-token-of-this-bot-00000000"]); // the queued one never read
 });

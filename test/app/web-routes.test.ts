@@ -623,9 +623,9 @@ test("a removal behind a reload under way answers that it waits (202), then runs
   expect(await waiting.json()).toEqual({ queued: true });
   expect(deletions.active()).toEqual([]);
   release();
-  await Bun.sleep(50);
+  // It runs, then reloads: its deletion is recorded by then.
+  await waitFor(() => applied.length > 0);
   expect(deletions.active()).toMatchObject([{ pet: "old", vm: "id:o" }]);
-  expect(applied.length).toBeGreaterThan(0);
   // Not behind one: the answer says what became of it.
   removalQueue.busy = false;
   const before = await text();
@@ -1723,9 +1723,11 @@ test("a channel saved while a list's route checks the token (after it read the c
   const { more } = chatWatchesOf("telegram:4242");
   const { call, signIn, telegram, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, more);
   await signIn();
-  telegram.slow("getMe", 300); // the token's check with Telegram takes a while
+  telegram.slow("getMe", 1_000); // the token's check with Telegram takes a while: long enough for the save below
+  const checks = () => telegram.calls.filter((each) => each.method === "getMe" && each.bot === "4343").length;
+  const checked = checks();
   const asked = call("POST", "/api/houses/work/chat-watches", { kind: "telegram-plain-group", token: OTHER_BOT });
-  await Bun.sleep(100); // the route has read the config, and is checking the token
+  await waitFor(() => checks() > checked); // the route has read the config, and is checking the token
   await store.addChannel("work", { kind: "telegram-plain-group", token: OTHER_BOT, chat: "-42", pets: [] });
   const answer = await asked;
   expect(answer.status).toBe(400);

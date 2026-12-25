@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
-  APPROVAL_STATES, APPROVAL_TRANSITIONS, ASKED_CHANGE, ASKED_EMAIL, NotDone, askedFor, connectionRemovedDetail, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, basisOf, canMove, canonical, isTerminal, move, restartFate,
-  type ApprovalBasis, type ApprovalOperationDescriptor, type ApprovalRecord, type ApprovalState, type RestartContext,
+  APPROVAL_STATES, APPROVAL_TRANSITIONS, ASKED_CHANGE, ASKED_EMAIL, NotDone, askedFor, connectionRemovedDetail, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, basisOf, canMove, canonical, isTerminal, move, pinOf, requestCanonical, requestDigest, restartFate,
+  frozenRequest, plainRequest, type ApprovalBasis, type ApprovalOperationDescriptor, type ApprovalRecord, type ApprovalState, type RestartContext,
 } from "../../src/core/approval-records";
 import { HouseholdError } from "../../src/core/errors";
 
@@ -257,6 +258,26 @@ test("an operation is declared as data: its content parsed strictly, its request
   expect(descriptor.content.safeParse({ title: "x", token: "secret" }).success).toBe(false);
 });
 
+test("requestDigest: canonical JSON with bytes as their hash; key order is no difference; a $sha256 key of its own and anything not plain data refused", () => {
+  const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
+  const bytes = new TextEncoder().encode("a body");
+  expect(requestCanonical({ b: 1, a: { body: bytes } }, sha)).toBe(`{"a":{"body":{"$sha256":"${sha(bytes)}"}},"b":1}`);
+  expect(requestDigest({ a: 1, b: [bytes] }, sha)).toBe(requestDigest({ b: [new Uint8Array(bytes)], a: 1 }, sha));
+  expect(requestDigest({ a: 1 }, sha)).not.toBe(requestDigest({ a: 2 }, sha));
+  expect(() => requestDigest({ body: { $sha256: sha(bytes) } }, sha)).toThrow("$sha256");
+  expect(() => requestDigest({ at: new Date() }, sha)).toThrow("not plain data");
+  expect(() => requestDigest({ headers: new Headers() }, sha)).toThrow("not plain data");
+});
+
+test("pinOf: a record's data.pin read strictly; anything else is no pin", () => {
+  const pin = { plugin: "ledger", build: "bundled:1.0.0+x", builtHash: "a".repeat(64) };
+  expect(pinOf({ label: "Ledger", pin })).toEqual(pin);
+  expect(pinOf({ pin: { ...pin, builtHash: "short" } })).toBeUndefined();
+  expect(pinOf({ pin: { ...pin, extra: 1 } })).toBeUndefined();
+  expect(pinOf({})).toBeUndefined();
+  expect(pinOf(undefined)).toBeUndefined();
+});
+
 test("what a disconnect says was cancelled: a message by its own plain name (sent), anything else a change (done); an odd name is a message", () => {
   const message = (what: string) => ({ kind: "message" as const, what, to: "Ann", text: "Hi", shown: [] });
   expect(askedFor(message("an email"))).toEqual({ what: "email", done: "sent" });
@@ -267,4 +288,31 @@ test("what a disconnect says was cancelled: a message by its own plain name (sen
   expect(askedFor(undefined)).toEqual(ASKED_CHANGE);
   expect(askedFor(undefined, ASKED_EMAIL)).toEqual(ASKED_EMAIL);
   expect(connectionRemovedDetail("Google", "disconnected", askedFor(message("an email")))).toBe("its Google account was disconnected, so this email was cancelled; nothing was sent.");
+});
+
+test("plainRequest: a fresh plain copy (bytes copied), never invoking an accessor; accessors, symbol keys, hidden properties, list holes or extra keys refused", () => {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const value = { a: [1, "x", { b: bytes }], c: null, skipped: undefined };
+  const copy = plainRequest(value) as { a: [number, string, { b: Uint8Array }]; c: null };
+  expect(copy).toEqual({ a: [1, "x", { b: new Uint8Array([1, 2, 3]) }], c: null });
+  expect(copy.a[2].b).not.toBe(bytes);
+  let read = 0;
+  const getter = Object.defineProperty({}, "url", { get: () => { read++; return "https://x/"; }, enumerable: true });
+  expect(() => plainRequest(getter)).toThrow("accessor");
+  expect(read).toBe(0);
+  expect(() => plainRequest({ [Symbol("s")]: 1 })).toThrow("symbol key");
+  expect(() => plainRequest(Object.defineProperty({}, "hidden", { value: 1, enumerable: false }))).toThrow("not enumerable");
+  // A hole, an extra key on a list.
+  const holed: unknown[] = [1];
+  holed[2] = 3;
+  expect(() => plainRequest(holed)).toThrow("holes or other keys");
+  expect(() => plainRequest(Object.assign([1], { extra: 2 }))).toThrow("holes or other keys");
+  expect(() => plainRequest([1, undefined])).toThrow("undefined");
+  expect(() => plainRequest({ n: Number.NaN })).toThrow("finite");
+  expect(() => plainRequest({ d: new Date() })).toThrow("not plain data");
+  // An own __proto__ (as JSON.parse makes it): refused, never hashing one thing while the plugin's object reads another.
+  expect(() => plainRequest(JSON.parse('{"url":"u","__proto__":{"body":"B"}}'))).toThrow("__proto__");
+  expect(() => plainRequest({ nested: JSON.parse('{"__proto__":{"x":1}}') })).toThrow("__proto__");
+  const frozen = frozenRequest(plainRequest({ a: { b: [1] } })) as { a: { b: number[] } };
+  expect(Object.isFrozen(frozen) && Object.isFrozen(frozen.a) && Object.isFrozen(frozen.a.b)).toBe(true);
 });

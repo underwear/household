@@ -1431,9 +1431,10 @@ describe("ctx.net.listen on the real host", () => {
   });
 
   test("turned off, a request whose handler never answers is cut once the grace is over; the port is free at once", async () => {
-    const { host, url } = await ears(() => new Promise<Response>(() => {}));
+    let arrived = false;
+    const { host, url } = await ears(() => { arrived = true; return new Promise<Response>(() => {}); });
     const answer = fetch(url).then(() => "answered", () => "cut");
-    await Bun.sleep(100);
+    await waitFor(() => arrived); // the request is with its handler (it crosses a socket first)
     const before = Date.now();
     await host.reconcile({});
     await expect(fetch(url)).rejects.toThrow(); // refused at once

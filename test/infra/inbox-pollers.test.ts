@@ -224,7 +224,10 @@ test("a feed's archive never pours in: an earlier cursor, ids that change on eve
     expect(delivered.filter(title => title.startsWith("T"))).toEqual([]);
     expect(delivered).toHaveLength(3000);
   } finally { server.stop(true); }
-});
+  // CPU-bound by design (60 checks of a 3,000-entry feed, past the 5,000 ids a cursor keeps), not waiting on anything:
+  // measured 0.7 s alone on an M-series Mac, 3.1 s on its efficiency cores beside four busy loops, and 5.8-6.0 s when the
+  // process gets a tenth of the CPU (stopped 2.7 s of every 3 s), past bun's default of 5 s.
+}, 30_000);
 
 test("a healthy inbox loses nothing on upgrade; a feed turned over whole brings what is newer; the cursor stays bounded", async () => {
   const dated = (from: number, count: number, minute: number) => Array.from({ length: count }, (_, i) => `<item><guid>d${from + i}</guid><title>D${from + i}</title><pubDate>${new Date(Date.UTC(2026, 10, 30, 0, minute + count - i)).toUTCString()}</pubDate></item>`).join("");

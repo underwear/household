@@ -8,12 +8,35 @@ import memory from "../plugins/memory/package.json" with { type: "json" };
 import slack from "../plugins/slack/package.json" with { type: "json" };
 import telegram from "../plugins/telegram/package.json" with { type: "json" };
 
+import { join } from "node:path";
+import { digestPluginFolder } from "../infra/plugin-sources";
 import type { LegacyGrant } from "./plugin-host";
+
+/** The digests of the bundled plugins' files, by id, as the release build computed them (`--define`); none from source. */
+declare const HOUSEHOLD_BUNDLED_PLUGIN_FILES: string;
+
+/**
+ * The digest of bundled plugin `id`'s files: the release build's (it has no source folder), else its folder's here
+ * (running from a checkout); "unknown" when neither can be had.
+ */
+export function bundledFiles(id: string): string {
+  if (typeof HOUSEHOLD_BUNDLED_PLUGIN_FILES === "string") {
+    const known: unknown = JSON.parse(HOUSEHOLD_BUNDLED_PLUGIN_FILES);
+    const digest = known && typeof known === "object" ? (known as Record<string, unknown>)[id] : undefined;
+    return typeof digest === "string" ? digest : "unknown";
+  }
+  try { return digestPluginFolder(join(import.meta.dir, "..", "plugins", id)); } catch { return "unknown"; }
+}
 
 /** A plugin Household ships: its manifest (package.json's value) and how to load its daemon entry. */
 export interface BundledPlugin {
   manifest: unknown;
   load: () => Promise<unknown>;
+  /**
+   * The digest of its files (`src/plugins/<id>/`, sorted): with the version, its build (p4-design.md §3.7), so two dev
+   * builds of one version are told apart. None: unknown.
+   */
+  files?: () => string;
 }
 
 /**
@@ -22,10 +45,10 @@ export interface BundledPlugin {
  * default to Telegram's); the rest by id.
  */
 export const bundledPlugins = (): readonly BundledPlugin[] => [
-  { manifest: telegram, load: () => import("../plugins/telegram/daemon.ts") },
-  { manifest: httpChannel, load: () => import("../plugins/http-channel/daemon.ts") },
-  { manifest: slack, load: () => import("../plugins/slack/daemon.ts") },
-  { manifest: memory, load: () => import("../plugins/memory/daemon.ts") },
+  { manifest: telegram, load: () => import("../plugins/telegram/daemon.ts"), files: () => bundledFiles("telegram") },
+  { manifest: httpChannel, load: () => import("../plugins/http-channel/daemon.ts"), files: () => bundledFiles("http-channel") },
+  { manifest: slack, load: () => import("../plugins/slack/daemon.ts"), files: () => bundledFiles("slack") },
+  { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory") },
 ];
 
 /**

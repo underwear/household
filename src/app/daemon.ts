@@ -1,4 +1,5 @@
 import { ConnectorWrites, oldCardClosing } from "./connector-writes";
+import { noProviderDetail } from "../core/approval-records";
 import { ApprovalService, restoredCheck } from "./approvals";
 import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
@@ -96,7 +97,7 @@ import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { ConnectorBindingStore } from "../infra/connector-binding-store";
 import { adoptedLine, ConnectorBindings, connectorRecordLines } from "./connector-host";
-import { PluginConnectors } from "./plugin-connectors";
+import { keptLabel, PluginConnectors } from "./plugin-connectors";
 import type { AgentRecordStore } from "../infra/agent-record-store";
 import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
 import { drainPending, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
@@ -1287,6 +1288,10 @@ export async function startDaemon(deps: DaemonDeps) {
       },
       removed: (plugin, house, kind, connection, how) => pluginConnectors?.removed(plugin, house, kind, connection, how),
       relabel: (plugin, house, kind, connection, account) => pluginConnectors?.relabel(plugin, house, kind, connection, account),
+      // What waits on its kinds around its lifecycle (p4-design.md §3.7): adopted once carried over and on, cancelled
+      // when the owner turns it off.
+      active: (plugin) => pluginConnectors?.activated(plugin),
+      ended: (plugin, how) => pluginConnectors?.ended(plugin, how),
     },
   });
   pluginConnectors = new PluginConnectors({
@@ -1298,6 +1303,13 @@ export async function startDaemon(deps: DaemonDeps) {
     redact: (text) => pluginRedact(redactSecrets(text, loggedSecrets())),
     log: (line) => events.info(line),
     ...(deps.plugins?.timeouts?.devicePoll !== undefined ? { devicePollMs: deps.plugins.timeouts.devicePoll } : {}),
+    // A kind carried over and on after the first reload (its plugin failed at the start, or came on later): what the
+    // first reload left undecidable for it is checked against who runs now, and gets fresh cards (p4-design.md §3.7).
+    carried: (kind) => {
+      if (!approvalsAdopted) return;
+      const adopted = approvalService.adoptDeferred((record) => record.provider === `connector:${kind}`, restoredChecker());
+      if (adopted.length) void connectorWrites.repost(adopted).catch(() => undefined);
+    },
   });
   // A plugin's kind's operations, described: what titles a generic card of a change of its.
   connectorWrites.describeOperations((provider, operation) => plugins.connectorKinds().find((each) => each.kind === provider)?.described?.operations.find((each) => each.id === operation)?.description);
@@ -1321,6 +1333,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const pluginRouter = pluginRoutes({
     host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`), records: pluginRecords,
     queued: (job) => enqueue(job),
+    connectorPending: (plugin) => plugins.connectorKinds().filter((each) => each.plugin === plugin).flatMap((each) => connectorBindings.pendingForgets(each.kind).map((row) => ({ kind: each.kind, house: row.house, connection: row.connection, since: row.createdAt }))),
   });
   // Pets reach the agent API only through the gateway relay, which presents this run's secret.
   const secret = randomBytes(32).toString("hex");
@@ -2539,13 +2552,9 @@ export async function startDaemon(deps: DaemonDeps) {
       let reposting: Promise<void> = Promise.resolve();
       if (!approvalsAdopted) {
         approvalsAdopted = true;
-        const adopted = approvalService.adopt(restoredCheck({
-          incarnation: (house, agent) => records.incarnations.current(house, agent)?.id,
-          placed: (house, agent) => placed.some((each) => each.house === house && each.pet === agent && each.enabled !== false),
-          active: (house, agent) => active.name(house, agent),
-          revoked: (caller) => revocations.revoked(caller),
-          connection: (record) => connectionGone(allConnectors(), record),
-        }));
+        // A plugin's kind not carried over yet (its plugin failed, or is not on yet) waits, undecidable, with no fresh
+        // card, until it is (p4-design.md §3.7: `carried`), or until it expires.
+        const adopted = approvalService.adopt(restoredChecker(), (record) => (declared.providers.includes(record.provider) ? undefined : pluginConnectors?.undecided(record)));
         // Each gets a fresh card where its last one was, when it still can (its old card then points to it): a
         // connector's change through the writes, a connector's own (an email) through it.
         reposting = Promise.all([connectorWrites.repost(adopted), ...connectors.map((connector) => connector.repost?.(adopted))]).then(() => undefined);
@@ -2912,6 +2921,17 @@ export async function startDaemon(deps: DaemonDeps) {
   }, { log: (line) => events.error(line), secrets: () => loggedSecrets(), redact: (text) => pluginRedact(text) });
   /** Whether the first reload checked the approvals the start kept (`ApprovalService.adopt`): once. */
   let approvalsAdopted = false;
+  /**
+   * The check of a record kept from the run before against who runs now (`restoredCheck`): at the first reload, and for
+   * a plugin's kind once it is carried over (`carried`).
+   */
+  const restoredChecker = () => restoredCheck({
+    incarnation: (house, agent) => records.incarnations.current(house, agent)?.id,
+    placed: (house, agent) => placed.some((each) => each.house === house && each.pet === agent && each.enabled !== false),
+    active: (house, agent) => active.name(house, agent),
+    revoked: (caller) => revocations.revoked(caller),
+    connection: (record) => connectionGone(allConnectors(), record),
+  });
   /** What waiting approvals carry (bytes), kept apart from the database; opened with the start's claim (none if it fails). */
   let approvalBlobs: ApprovalBlobStore | undefined;
   /**
@@ -2928,9 +2948,11 @@ export async function startDaemon(deps: DaemonDeps) {
     const blobs = approvalBlobs;
     const claimed = records.approvals.claimStart({
       lineage: runLineageFile(approvalRunFile(paths.stateDir)), now: Date.now(),
-      // Judged against what is declared, never against what could be made: a connector not working keeps its records.
-      provider: (provider) => declared.providers.includes(provider),
-      operation: (provider, operation, version) => declared.operations.some((each) => each.provider === provider && each.id === operation && each.version === version),
+      // Judged against what is declared, never against what could be made: a connector not working keeps its records. A
+      // kind core does not run may be a plugin's: kept now, judged once the config says which plugins are on
+      // (`settlePluginApprovals`), its operations by its carry-over (p4-design.md §3.7).
+      provider: (provider) => declared.providers.includes(provider) || provider.startsWith("connector:"),
+      operation: (provider, operation, version) => !declared.providers.includes(provider) || declared.operations.some((each) => each.provider === provider && each.id === operation && each.version === version),
       blobs: (record) => (blobs ? blobs.holds(record.id, basisBlobs(record)) : basisBlobs(record).length === 0),
     });
     blobs?.sweep(records.approvals.openIds());
@@ -2940,6 +2962,23 @@ export async function startDaemon(deps: DaemonDeps) {
     for (const connector of connectors) connector.claimStart?.();
     // From now on, daily: ended records past retention, blobs no open record holds (and their pages given back).
     approvalService.start();
+  };
+  /**
+   * The start's judgement of what waited on a kind core does not run (p4-design.md §3.7), once the plugins are known and
+   * the config says which are on: a kind of an installed plugin wanted on waits for its carry-over; one whose plugin is
+   * off is cancelled (`no-provider`, saying so), and so is one no installed plugin provides.
+   */
+  const settlePluginApprovals = () => {
+    for (const record of records.approvals.list()) {
+      if (record.state !== "pending" || !approvalService.isChecking(record.id) || declared.providers.includes(record.provider) || !record.provider.startsWith("connector:")) continue;
+      const kind = record.provider.slice("connector:".length);
+      // Installed and wanted on, its code readable or not (a local copy missing after a restore: it fails, and its
+      // changes wait undecidable until it runs).
+      const found = plugins.connectorProvider(kind);
+      if (found?.enabled) continue;
+      const detail = found ? `${keptLabel(record) ?? kind} needs plugin ${found.label}, which is off, so this change was cancelled; nothing was done.` : noProviderDetail(record.data);
+      if (approvalService.cancelKept(record.id, detail, "no-provider")) events.info(`approval ${record.id.slice(0, 8)}: cancelled as Household started (no-provider)`);
+    }
   };
   // This is the one daemon now: no start while a backup or restore needs Household not to run, read only, before the
   // start's claim writes anything (`afterBind`, the first job below, cleans up after one that is gone).
@@ -3011,6 +3050,7 @@ export async function startDaemon(deps: DaemonDeps) {
       startRead = await config.load();
       await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
       plugins.parsed();
+      settlePluginApprovals();
       await plugins.activateAll();
       agentHandle = agentRoutes({
         delivery,

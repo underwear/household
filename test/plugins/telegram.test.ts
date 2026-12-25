@@ -82,6 +82,8 @@ test("the channel's chat arrives; any other chat is ignored, one log line for ea
   await waitFor(() => received.length === 2);
   await Bun.sleep(50);
   expect(received.map((message) => message.ref)).toEqual([ref(7), ref(9)]);
+  // The next poll confirms it: a call over HTTP that a busy machine may make well after the delivery.
+  await waitFor(() => api.sent("getUpdates").at(-1)?.offset === 6);
   expect(api.sent("getUpdates").at(-1)).toMatchObject({ offset: 6, allowed_updates: ["message", "edited_message", "callback_query", "message_reaction", "widget_query", "my_chat_member"] });
 });
 
@@ -885,7 +887,8 @@ test("status calls are never waited out: a 429 says how long to wait; a message 
   const error = await channel.editStatus(posted, view).catch((caught) => caught);
   expect(error).toBeInstanceOf(RateLimited);
   expect(error.retryAfterMs).toBe(7000);
-  expect(Date.now() - started).toBeLessThan(2000);
+  // Below the shorter wait asked (7 s): calls that waited one out could not be done sooner.
+  expect(Date.now() - started).toBeLessThan(7000);
   api.fail("editMessageText", 400, "Bad Request: message is not modified");
   await channel.editStatus(posted, view);
   // A refusal never works later (gone, not editable, the bot shut out, its text not taken): given up.
