@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
 import { SlackError, SlackWebApi } from "../../src/channel-adapters/slack/api";
@@ -137,12 +137,18 @@ test("reconnects back off by the ping timeout per failure, never past the cap; a
   fake.on("apps.connections.open", () => (times.push(Date.now()) <= 3 ? { ok: false, error: "internal_error" } : undefined));
   const socket = new SlackSocketMode({ appToken: APP, apiBase: fake.api, clientPingTimeoutMs: 150, maxReconnectMs: 250 });
   stops.push(() => socket.disconnect());
-  await socket.start();
+  // The waits it asks for, as set: a busy machine stretches the gaps between tries, never what was asked.
+  const timers = spyOn(globalThis, "setTimeout");
+  let delays: (number | undefined)[];
+  try { await socket.start(); } finally { delays = timers.mock.calls.map(([, ms]) => ms); timers.mockRestore(); }
+  const asked = delays.filter((ms) => ms === 150 || ms === 250 || ms === 300 || ms === 450);
+  expect(asked.slice(0, 3)).toEqual([150, 250, 250]); // the ping timeout per failure, capped
+  // And waited whole (a timer never fires early).
   const gaps = times.slice(1).map((time, i) => time - times[i]!);
   expect(gaps).toHaveLength(3);
-  expect(gaps[0]).toBeGreaterThanOrEqual(140); expect(gaps[0]).toBeLessThan(240);
-  expect(gaps[1]).toBeGreaterThanOrEqual(240); expect(gaps[1]).toBeLessThan(340);
-  expect(gaps[2]).toBeGreaterThanOrEqual(240); expect(gaps[2]).toBeLessThan(340);
+  expect(gaps[0]).toBeGreaterThanOrEqual(140);
+  expect(gaps[1]).toBeGreaterThanOrEqual(240);
+  expect(gaps[2]).toBeGreaterThanOrEqual(240);
   await socket.disconnect();
 
   times.length = 0;
