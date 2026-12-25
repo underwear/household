@@ -55,9 +55,11 @@ test("no matrix job declares outputs (its legs would overwrite each other's), an
 test("images.yml: the tag and commit checked first; the commit checked out without credentials; buildx and BuildKit pinned; nothing by default may write", () => {
   const { yaml } = read("images.yml");
   expect(yaml.permissions).toEqual({});
-  expect(yaml.on.workflow_call!.inputs!.commit!.required).toBe(true);
+  // The commit is the run's own: GitHub names it as every attestation's source, so nothing else is built from.
+  expect(Object.keys(yaml.on.workflow_call!.inputs!)).toEqual(["tag"]);
+  expect(Object.keys(yaml.on.workflow_dispatch!.inputs!)).toEqual(["tag"]);
   expect(yaml.env!.TAG).toBe("${{ inputs.tag }}");
-  expect(yaml.env!.COMMIT).toBe("${{ inputs.commit || github.sha }}");
+  expect(yaml.env!.COMMIT).toBe("${{ github.sha }}");
   expect(yaml.env!.BUILDX_VERSION).toMatch(/^v\d+\.\d+\.\d+$/);
   expect(yaml.env!.BUILDKIT_IMAGE).toMatch(/^moby\/buildkit:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$/);
   const check = yaml.jobs.check!;
@@ -87,7 +89,9 @@ test("images.yml: an existing tag is adopted only through image-lock.ts; legs ke
 
   expect(needs(build!)).toEqual(["check"]);
   expect(build!.if).toBe("needs.check.outputs.published != 'true'");
-  expect(runs(build!)).toContain('bun scripts/image-lock.ts leg "$REGISTRY" "$TAG" "$IMAGE" "$ARCH" --digests digests');
+  const leg = step(build!, (each) => each.id === "leg");
+  expect(leg.run).toContain('bun scripts/image-lock.ts leg "$REGISTRY" "$TAG" "$COMMIT" "$IMAGE" "$ARCH" --digests digests');
+  expect(leg.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
   const push = step(build!, uses("docker/build-push-action"));
   expect(push.if).toBe("steps.leg.outputs.skip != 'true'");
   expect(push.with!.provenance).toBe(false);
@@ -96,6 +100,11 @@ test("images.yml: an existing tag is adopted only through image-lock.ts; legs ke
   expect(attest.with).toEqual({ "subject-name": "${{ env.REGISTRY }}/${{ env.IMAGE }}", "subject-digest": "${{ steps.build.outputs.digest || steps.leg.outputs.digest }}", "push-to-registry": true, "create-storage-record": false });
   const upload = step(build!, uses("actions/upload-artifact"));
   expect(upload.with).toMatchObject({ name: "digest-${{ matrix.agent }}-${{ matrix.arch }}", overwrite: true });
+  // Built or kept, each leg hands its digest on, so the merge and the lock agree with this run's legs, a half-kept run too.
+  expect(upload.if).toBeUndefined();
+  const handed = step(build!, (each) => each.name === "The digest of this leg");
+  expect(handed.if).toBeUndefined();
+  expect(handed.env).toEqual({ DIGEST: "${{ steps.build.outputs.digest || steps.leg.outputs.digest }}" });
   // The digest is handed on before the attestation, so a rerun after a failed attestation keeps the leg and attests it.
   expect(build!.steps!.indexOf(upload)).toBeLessThan(build!.steps!.indexOf(attest));
 
@@ -138,10 +147,10 @@ test("images.yml: the lock runs after this run's merge, or with nothing built wh
   expect(evaluate(build!.if!, { published: "false", results: {} })).toBe(true);
 });
 
-test("release.yml: the images get the tag's commit and may attest; the binaries wait for them and embed their lock; the release publishes it, in SHA256SUMS", () => {
+test("release.yml: the images get the tag and may attest; the binaries wait for them and embed their lock; the release publishes it, in SHA256SUMS", () => {
   const { jobs } = read("release.yml").yaml;
   expect(jobs.images!.uses).toBe("./.github/workflows/images.yml");
-  expect(jobs.images!.with).toEqual({ tag: "${{ github.ref_name }}", commit: "${{ github.sha }}" });
+  expect(jobs.images!.with).toEqual({ tag: "${{ github.ref_name }}" });
   expect(jobs.images!.permissions).toEqual({ contents: "read", packages: "write", "id-token": "write", attestations: "write" });
   expect(needs(jobs.binaries!)).toContain("images");
   expect(step(jobs.binaries!, uses("actions/download-artifact")).with).toMatchObject({ name: "image-lock", path: "image-lock" });

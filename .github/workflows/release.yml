@@ -41,7 +41,6 @@ jobs:
     uses: ./.github/workflows/images.yml
     with:
       tag: ${{ github.ref_name }}
-      commit: ${{ github.sha }}
 
   binaries:
     needs: [test, images]

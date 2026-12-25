@@ -1,21 +1,24 @@
 #!/usr/bin/env bun
 // The release's images in CI (.github/workflows/images.yml), read with `docker buildx imagetools inspect` and their
-// provenance with `gh attestation verify`. A tag that exists already is never pushed over, and is taken as this
-// release's only when this run pushed it (a rerun: its `digest-*` artifacts name the same digests) or, for a dispatch,
-// when the release's own published lock names it; and only with provenance attested by images.yml at the tag's commit.
-// `--digests <dir>` holds this run's leg digests, files `<image>-<arch>`; `--released <file>` the release's lock.
+// provenance with `gh attestation verify`. A tag that exists already is never pushed over. It is taken as this
+// release's, on any run (a rerun of all jobs, a new run of the same tag at the same commit), only when every arch of it
+// has provenance attested by images.yml of this repository at the tag's commit, on GitHub's runners, and is labelled
+// with that commit: something only this workflow at that commit makes, which write access to the registry alone cannot.
+// Where more is known it must agree too: this run's own leg digests and merged index (its artifacts, when an attempt of
+// this run left them), and, for a dispatch on a released tag, the release's own lock.
+// `--digests <dir>` holds this run's digests, files `<image>-<arch>` and `<image>-index`; `--released <file>` the lock.
 //   check <registry> <tag> <commit> --digests <dir> [--released <file>] <image>...
-//     `published=true` when every image's tag exists and is adopted that way (nothing to build), `published=false` when
-//     some do not exist yet; refuses (exit 1) a tag that exists and is not adopted.
-//   leg <registry> <tag> <image> <arch> --digests <dir>
-//     `skip=true` and `digest=` when the arch's tag exists and is the digest this run pushed (a rerun), `skip=false` when
-//     it does not exist; refuses one that exists and is not this run's.
+//     `published=true` when every image's tag exists and is adopted (nothing to build), `published=false` when some do
+//     not exist yet; refuses (exit 1) a tag that exists and is not adopted.
+//   leg <registry> <tag> <commit> <image> <arch> --digests <dir>
+//     `skip=true` and `digest=` when the arch's tag exists and is attested at <commit> (and is this run's digest, when it
+//     has one), `skip=false` when it does not exist; refuses any other.
 //   merged <registry> <tag> <image> --digests <dir>
-//     `exists=true` and `index=` when the image's tag exists and its index names exactly this run's two leg digests,
-//     `exists=false` when it does not exist (the legs' digests checked to be digests); refuses any other index. The
-//     merge job records that index (`<image>-index`), and only an index this run recorded counts as its own.
+//     `exists=true` and `index=` when the image's tag exists and its index names exactly this run's two leg digests (each
+//     built or kept attested by its leg), `exists=false` when it does not exist (the legs' digests checked to be
+//     digests); refuses any other index. The merge job records that index (`<image>-index`).
 //   lock <registry> <tag> <commit> <out> --digests <dir> [--released <file>] <image>...
-//     Writes the lock (src/core/image-lock.ts), every image adopted as `check` says.
+//     Writes the lock (src/core/image-lock.ts), every image adopted as `check` adopts it.
 // Each answer is also written to $GITHUB_OUTPUT.
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -51,11 +54,11 @@ const index = z.object({
 });
 const plainManifest = z.object({ mediaType: z.string(), digest });
 const manifest = z.object({ config: z.object({ digest }) });
-const imageConfig = z.object({ config: z.object({ Labels: z.record(z.string(), z.string()).nullish() }).nullish() });
+const imageConfig = z.object({ os: z.string(), architecture: z.string(), config: z.object({ Labels: z.record(z.string(), z.string()).nullish() }).nullish() });
 const verified = z.array(z.object({
   verificationResult: z.object({
     signature: z.object({ certificate: z.object({ sourceRepositoryDigest: z.string(), buildSignerURI: z.string(), runnerEnvironment: z.string() }) }),
-    statement: z.object({ subject: z.array(z.object({ digest: z.record(z.string(), z.string()) })) }),
+    statement: z.object({ subject: z.array(z.object({ name: z.string(), digest: z.record(z.string(), z.string()) })) }),
   }),
 })).min(1);
 
@@ -93,21 +96,28 @@ export async function readIndex(tools: ImageTools, ref: string): Promise<IndexDi
   return { amd64: arches.amd64!, arm64: arches.arm64!, index: read.digest };
 }
 
-/** The config digest and recorded commit of an arch's manifest. */
-async function readArch(tools: ImageTools, repository: string, manifestDigest: string): Promise<{ config: string; revision?: string }> {
+/**
+ * The config digest and recorded commit of the manifest in `arch`'s slot, whose config (content-addressed under the
+ * manifest, unlike the index's unattested `platform` fields) must say `linux` and that arch: a manifest of another arch
+ * listed in this slot is refused.
+ */
+async function readArch(tools: ImageTools, repository: string, manifestDigest: string, arch: ImageArch): Promise<{ config: string; revision?: string }> {
   const ref = `${repository}@${manifestDigest}`;
   const raw = await tools([ref, "--raw"]);
   if (!raw.ok) throw new Error(`${ref}: could not be inspected`);
   const config = parse(manifest, raw.stdout, ref).config.digest;
   const image = await tools([ref, "--format", "{{json .Image}}"]);
   if (!image.ok) throw new Error(`${ref}: its config could not be read`);
-  const revision = parse(imageConfig, image.stdout, `${ref} config`).config?.Labels?.[REVISION_LABEL];
+  const read = parse(imageConfig, image.stdout, `${ref} config`);
+  if (read.os !== "linux" || read.architecture !== arch) throw new Error(`${ref} is listed as linux/${arch}, but its config says ${read.os}/${read.architecture}`);
+  const revision = read.config?.Labels?.[REVISION_LABEL];
   return { config, ...(revision ? { revision } : {}) };
 }
 
 /**
  * That `<repository>@<digest>` has provenance attested by images.yml of this repository, built from `commit`: every
- * verified attestation names that commit, that workflow, a GitHub-hosted runner and that digest. Throws otherwise.
+ * verified attestation names that commit, that workflow, a GitHub-hosted runner, and that image (its repository and
+ * digest, as one subject). Throws otherwise.
  */
 export async function attested(attest: Attest, repository: string, manifestDigest: string, commit: string): Promise<void> {
   const ref = `${repository}@${manifestDigest}`;
@@ -119,7 +129,8 @@ export async function attested(attest: Attest, repository: string, manifestDiges
     if (sourceRepositoryDigest !== commit) throw new Error(`${ref}: its provenance names commit ${sourceRepositoryDigest}, not ${commit}`);
     if (!buildSignerURI.startsWith(`https://github.com/${SIGNER_WORKFLOW}@`)) throw new Error(`${ref}: its provenance was signed by ${buildSignerURI}, not images.yml`);
     if (runnerEnvironment !== "github-hosted") throw new Error(`${ref}: its provenance was made on a ${runnerEnvironment} runner, not GitHub's`);
-    if (!result.statement.subject.some((subject) => subject.digest.sha256 === hex)) throw new Error(`${ref}: its provenance is of another image`);
+    // Named too: the other harness's image, attested at the same commit, is not this one's.
+    if (!result.statement.subject.some((subject) => subject.name === repository && subject.digest.sha256 === hex)) throw new Error(`${ref}: its provenance is of another image`);
   }
 }
 
@@ -136,35 +147,28 @@ export function legDigest(dir: string, image: string, arch: ImageArch | "index")
 
 interface Adoption { registry: string; tag: string; commit: string; digests: string; released?: ImageLock }
 
-/** Whether this run's legs pushed exactly `found`'s arch digests; `index`: whether its merge recorded `found`'s index too. */
-function legsOf(image: string, found: IndexDigests, digests: string): { legs: (string | undefined)[]; ours: boolean; index?: string } {
-  const legs = IMAGE_ARCHES.map((arch) => legDigest(digests, image, arch));
-  const index = legDigest(digests, image, "index");
-  return { legs, ours: legs.every((leg, at) => leg === found[IMAGE_ARCHES[at]!]), ...(index ? { index } : {}) };
-}
-
 /**
- * An existing tag's index, adopted as this release's: this run's legs pushed exactly its arch digests, or (no digests
- * of this run) the release's published lock names exactly it; and each arch attested by images.yml at `commit` and
- * labelled with it. Throws for anything else: a release's tag is never taken over from another push.
+ * An existing tag's index, adopted as this release's: each arch attested by images.yml at `commit` (`attested`) and
+ * labelled with it; and agreeing with what else is known: this run's leg digests and merged index, where an attempt of
+ * this run left them, and the release's published lock, where there is one. Throws for anything else.
  */
 async function adopt(tools: ImageTools, attest: Attest, image: string, found: IndexDigests, { registry, tag, commit, digests, released }: Adoption): Promise<Record<ImageArch, { manifest: string; config: string }>> {
   const repository = `${registry}/${image}`;
-  const { legs, ours: legsMatch, index } = legsOf(image, found, digests);
-  // Ours: this run's legs, merged by this run into exactly this index.
-  const ours = legsMatch && index === found.index;
-  const locked = released?.images[image];
-  const theirs = !legs.some(Boolean) && locked?.index === found.index && IMAGE_ARCHES.every((arch) => locked.platforms[arch].manifest === found[arch]);
-  if (!ours && !theirs) {
-    const why = legsMatch ? `not the index this run merged (${index ?? "none recorded"})` : legs.some(Boolean) ? "not the digests this run pushed" : released ? "not the image its release locked" : "not pushed by this run";
-    throw new Error(`${repository}:${tag} exists already, ${why}: a release's images are never taken over or pushed again`);
+  const refuse = (why: string) => new Error(`${repository}:${tag} exists already, ${why}: a release's images are never taken over or pushed again`);
+  for (const arch of IMAGE_ARCHES) {
+    const leg = legDigest(digests, image, arch);
+    if (leg && leg !== found[arch]) throw refuse(`its ${arch} is ${found[arch]}, not the ${leg} this run pushed`);
   }
+  const index = legDigest(digests, image, "index");
+  if (index && index !== found.index) throw refuse(`its index is ${found.index}, not the ${index} this run merged`);
+  const locked = released?.images[image];
+  if (released && (locked?.index !== found.index || IMAGE_ARCHES.some((arch) => locked.platforms[arch].manifest !== found[arch]))) throw refuse("not the image its release locked");
   const platforms = {} as Record<ImageArch, { manifest: string; config: string }>;
   for (const arch of IMAGE_ARCHES) {
     await attested(attest, repository, found[arch], commit);
-    const { config, revision } = await readArch(tools, repository, found[arch]);
+    const { config, revision } = await readArch(tools, repository, found[arch], arch);
     if (revision !== commit) throw new Error(`${repository}:${tag} ${arch} is labelled with ${revision ?? "no commit"}, not ${commit}`);
-    if (theirs && locked!.platforms[arch].config !== config) throw new Error(`${repository}:${tag} ${arch} has config ${config}, its release locked ${locked!.platforms[arch].config}`);
+    if (locked && locked.platforms[arch].config !== config) throw new Error(`${repository}:${tag} ${arch} has config ${config}, its release locked ${locked.platforms[arch].config}`);
     platforms[arch] = { manifest: found[arch], config };
   }
   return platforms;
@@ -176,24 +180,28 @@ export async function published(tools: ImageTools, attest: Attest, { images, ...
   for (const image of images) {
     const found = await readIndex(tools, `${adoption.registry}/${image}:${adoption.tag}`);
     if (!found) { all = false; continue; }
-    // This run's legs, its merge's index not recorded (an attempt that stopped after the merge): merged again (kept, as
-    // exactly these legs) and recorded, then locked.
-    const { ours, index } = legsOf(image, found, adoption.digests);
-    if (ours && index === undefined) { all = false; continue; }
     await adopt(tools, attest, image, found, adoption);
   }
   return all;
 }
 
-/** `leg`: whether this arch's build is done already (its tag exists and is the digest this run pushed); throws for another's. */
-export async function legDone(tools: ImageTools, { registry, tag, image, arch, digests }: { registry: string; tag: string; image: string; arch: ImageArch; digests: string }): Promise<boolean> {
+/**
+ * `leg`: the digest of this arch's tag when it exists already and is attested by images.yml at `commit` and labelled
+ * with it (and is this run's digest, when it has one): kept, not built again; undefined when it does not exist. Throws
+ * for any other.
+ */
+export async function legDone(tools: ImageTools, attest: Attest, { registry, tag, commit, image, arch, digests }: { registry: string; tag: string; commit: string; image: string; arch: ImageArch; digests: string }): Promise<string | undefined> {
   const ref = `${registry}/${image}:${tag}-${arch}`;
   const text = await inspect(tools, ref);
-  if (text === undefined) return false;
+  if (text === undefined) return undefined;
   const pushed = parse(plainManifest, text, ref).digest;
   const ours = legDigest(digests, image, arch);
-  if (ours !== pushed) throw new Error(`${ref} exists already, ${ours ? `${pushed}, not the ${ours} this run pushed` : "not pushed by this run"}: a release's images are never pushed again`);
-  return true;
+  if (ours && ours !== pushed) throw new Error(`${ref} exists already, ${pushed}, not the ${ours} this run pushed: a release's images are never pushed again`);
+  const repository = `${registry}/${image}`;
+  await attested(attest, repository, pushed, commit).catch((error: Error) => { throw new Error(`${ref} exists already and is not this release's: ${error.message}`); });
+  const { revision } = await readArch(tools, repository, pushed, arch);
+  if (revision !== commit) throw new Error(`${ref} exists already, labelled with ${revision ?? "no commit"}, not ${commit}`);
+  return pushed;
 }
 
 /**
@@ -219,6 +227,8 @@ export async function lockFor(tools: ImageTools, attest: Attest, { images, ...ad
   for (const image of images) {
     const found = await readIndex(tools, `${adoption.registry}/${image}:${adoption.tag}`);
     if (!found) throw new Error(`${adoption.registry}/${image}:${adoption.tag}: not found`);
+    // The index digest is for display and for comparing with a release's lock: nothing pulls by it, so it carries no
+    // trust (what Household pulls and checks is each arch's manifest and config digest).
     locked[image] = { index: found.index, platforms: await adopt(tools, attest, image, found, adoption) };
   }
   return parseImageLock({ version, registry: adoption.registry, revision: adoption.commit, images: locked });
@@ -288,12 +298,12 @@ if (import.meta.main) {
       const [at, ...images] = rest;
       say("published", await published(dockerImageTools, ghAttest, { ...adoption, commit: commit(at), images }));
     } else if (command === "leg") {
-      const [image, arch] = rest;
+      const [at, image, arch] = rest;
       const oci = IMAGE_ARCHES.find((each) => each === arch);
-      if (!image || !oci) fail("leg: <image> <amd64|arm64>");
-      const done = await legDone(dockerImageTools, { ...adoption, image: image!, arch: oci! });
-      say("skip", done);
-      if (done) say("digest", legDigest(options.digests!, image!, oci!)!);
+      if (!image || !oci) fail("leg: <commit> <image> <amd64|arm64>");
+      const done = await legDone(dockerImageTools, ghAttest, { ...adoption, commit: commit(at), image: image!, arch: oci! });
+      say("skip", done !== undefined);
+      if (done) say("digest", done);
     } else if (command === "merged") {
       const [image] = rest;
       if (!image) fail("merged: <image>");

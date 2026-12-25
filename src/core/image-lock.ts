@@ -48,7 +48,7 @@ export interface PinnedImage {
   /** The arch's manifest digest (what msb reports as the image's digest) and its config digest (the second check). */
   manifest: string;
   config: string;
-  /** The image index's digest, both arches (`house images`, doctor). */
+  /** The image index's digest, both arches (`house images`, doctor): shown only, never pulled by, so no trust rests on it. */
   index: string;
 }
 

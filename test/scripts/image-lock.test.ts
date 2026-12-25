@@ -10,7 +10,8 @@ const COMMIT = "1".repeat(40), OTHER = "2".repeat(40);
 const REGISTRY = "ghcr.io/underwear";
 const IMAGE = "household-agent-a";
 
-type Arch = { manifest: string; config: string; revision?: string };
+/** An arch slot: its manifest and config digests, the commit it is labelled with, and what its config says it is. */
+type Arch = { manifest: string; config: string; revision?: string; architecture?: string };
 type Image = { index?: string; arches: Record<string, Arch>; extra?: { architecture: string; os: string }[]; legs?: Record<string, string> };
 
 /**
@@ -36,17 +37,21 @@ function registry(images: Record<string, Image>, failing?: string): ImageTools &
       for (const platform of image.extra ?? []) manifests.push({ mediaType: "application/vnd.oci.image.manifest.v1+json", digest: D("e"), size: 1, platform });
       return { ok: true, stdout: JSON.stringify({ schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json", digest: image.index, size: 1, manifests }), stderr: "" };
     }
-    const arch = Object.values(image.arches).find(({ manifest }) => manifest === at![3]);
-    if (!arch) return missing;
+    const slot = Object.entries(image.arches).find(([, { manifest }]) => manifest === at![3]);
+    if (!slot) return missing;
+    const [name, arch] = slot;
     if (flag === "--raw") return { ok: true, stdout: JSON.stringify({ schemaVersion: 2, config: { mediaType: "application/vnd.oci.image.config.v1+json", digest: arch.config, size: 1 }, layers: [] }), stderr: "" };
-    return { ok: true, stdout: JSON.stringify({ architecture: "x", os: "linux", config: { Labels: arch.revision ? { [REVISION_LABEL]: arch.revision } : null } }), stderr: "" };
+    return { ok: true, stdout: JSON.stringify({ architecture: arch.architecture ?? name, os: "linux", config: { Labels: arch.revision ? { [REVISION_LABEL]: arch.revision } : null } }), stderr: "" };
   }) as ImageTools & { asked: string[][] };
   tools.asked = asked;
   return tools;
 }
 
-/** `gh attestation verify` as it answers: `provenance` maps a manifest digest to the commit and workflow that attested it. */
-function attestations(provenance: Record<string, { commit: string; signer?: string; subject?: string }>): Attest & { asked: string[] } {
+/**
+ * `gh attestation verify` as it answers: `provenance` maps a manifest digest to the commit, workflow, runner and subject
+ * name (the image's repository unless said) of its attestation.
+ */
+function attestations(provenance: Record<string, { commit: string; signer?: string; subject?: string; runner?: string; name?: string }>): Attest & { asked: string[] } {
   const asked: string[] = [];
   const attest = (async (ref: string, commit: string) => {
     asked.push(ref);
@@ -54,8 +59,9 @@ function attestations(provenance: Record<string, { commit: string; signer?: stri
     const found = Object.hasOwn(provenance, digest) ? provenance[digest] : undefined;
     // gh itself refuses a source digest other than the one asked for (`--source-digest`); a lying answer is tested apart.
     if (!found || found.commit !== commit) return { ok: false, stdout: "", stderr: "Error: verifying with issuer \"sigstore.dev\": no matching attestations\n" };
-    const certificate = { sourceRepositoryDigest: found.commit, buildSignerURI: `https://github.com/${found.signer ?? SIGNER_WORKFLOW}@refs/tags/v1.2.3`, sourceRepositoryURI: "https://github.com/underwear/household", runnerEnvironment: "github-hosted" };
-    return { ok: true, stdout: JSON.stringify([{ attestation: {}, verificationResult: { signature: { certificate }, statement: { subject: [{ name: "x", digest: { sha256: (found.subject ?? digest).slice(7) } }] } } }]), stderr: "" };
+    const certificate = { sourceRepositoryDigest: found.commit, buildSignerURI: `https://github.com/${found.signer ?? SIGNER_WORKFLOW}@refs/tags/v1.2.3`, sourceRepositoryURI: "https://github.com/underwear/household", runnerEnvironment: found.runner ?? "github-hosted" };
+    const name = found.name ?? ref.slice(0, ref.indexOf("@"));
+    return { ok: true, stdout: JSON.stringify([{ attestation: {}, verificationResult: { signature: { certificate }, statement: { subject: [{ name, digest: { sha256: (found.subject ?? digest).slice(7) } }] } } }]), stderr: "" };
   }) as Attest & { asked: string[] };
   attest.asked = asked;
   return attest;
@@ -75,53 +81,77 @@ function digests(legs: Record<string, Record<string, string>> = {}): string {
 const OURS = { [IMAGE]: { amd64: D("1"), arm64: D("3"), index: D("0") } };
 const adoption = (extra: { digests?: string; released?: ImageLock } = {}) => ({ registry: REGISTRY, tag: "v1.2.3", commit: COMMIT, digests: extra.digests ?? digests(), ...(extra.released ? { released: extra.released } : {}) });
 
-test("check: nothing published goes ahead; a fresh run never adopts a published tag, even one labelled with its own commit", async () => {
+test("check: nothing published goes ahead; a tag fully attested at the commit is adopted on any run, a fresh one too (a rerun of all jobs drops the artifacts)", async () => {
   expect(await published(registry({}), ATTESTED, { ...adoption(), images: [IMAGE, "household-agent-b"] })).toBe(false);
-  await expect(published(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption(), images: [IMAGE] })).rejects.toThrow(`${REGISTRY}/${IMAGE}:v1.2.3 exists already, not pushed by this run: a release's images are never taken over or pushed again`);
-});
-
-test("check: a rerun adopts what this run pushed (its digests, attested at the commit); a dispatch on a released tag adopts what its release locked", async () => {
+  expect(await published(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption(), images: [IMAGE] })).toBe(true);
   expect(await published(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption({ digests: digests(OURS) }), images: [IMAGE] })).toBe(true);
   expect(await published(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption({ released: LOCKED }), images: [IMAGE] })).toBe(true);
-  // One merged by this run, one not yet: built (the legs and the merge then keep what exists).
-  expect(await published(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption({ digests: digests(OURS) }), images: [IMAGE, "household-agent-b"] })).toBe(false);
+  // One published, one not yet: built (the legs and the merge then keep what exists).
+  expect(await published(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption(), images: [IMAGE, "household-agent-b"] })).toBe(false);
 });
 
-test("check: refused when this run's digests or the release's lock are another image, or its provenance or label is not the commit's", async () => {
+test("check: refused when any arch is unattested, attested at another commit, by another workflow, on a self-hosted runner, or as another image", async () => {
+  const of = (attest: Attest) => published(registry({ [IMAGE]: built(COMMIT) }), attest, { ...adoption(), images: [IMAGE] });
+  const arm64 = (entry: Partial<{ commit: string; signer: string; runner: string; name: string }>) => attestations({ [D("1")]: { commit: COMMIT }, [D("3")]: { commit: COMMIT, ...entry } });
+  await expect(of(attestations({ [D("1")]: { commit: COMMIT } }))).rejects.toThrow(`${REGISTRY}/${IMAGE}@${D("3")}: no provenance attested by images.yml at ${COMMIT}`);
+  // A tag of another commit: its attestations name that commit, which gh refuses for --source-digest <this commit>.
+  await expect(of(arm64({ commit: OTHER }))).rejects.toThrow(`${REGISTRY}/${IMAGE}@${D("3")}: no provenance attested by images.yml at ${COMMIT}`);
+  await expect(of(arm64({ signer: "underwear/household/.github/workflows/release.yml" }))).rejects.toThrow("not images.yml");
+  await expect(of(arm64({ runner: "self-hosted" }))).rejects.toThrow("made on a self-hosted runner, not GitHub's");
+  // The other harness's manifest, attested at this commit, pointed at by this image's tag: its subject names the other image.
+  await expect(of(arm64({ name: `${REGISTRY}/household-agent-b` }))).rejects.toThrow(`${REGISTRY}/${IMAGE}@${D("3")}: its provenance is of another image`);
+});
+
+test("check: refused when the index has an extra or a missing platform, or a slot holds a manifest whose config is another arch", async () => {
+  const of = (image: Image) => published(registry({ [IMAGE]: image }), attestations({ [D("1")]: { commit: COMMIT }, [D("3")]: { commit: COMMIT }, [D("e")]: { commit: COMMIT } }), { ...adoption(), images: [IMAGE] });
+  await expect(of({ ...built(COMMIT), extra: [{ architecture: "riscv64", os: "linux" }] })).rejects.toThrow("unexpected manifest for linux/riscv64");
+  const one = built(COMMIT);
+  delete one.arches.amd64;
+  await expect(of(one)).rejects.toThrow("no amd64 manifest");
+  // The index's platform fields are not attested: the arm64 manifest listed as amd64 (and so as both) is caught by its config.
+  const swapped: Image = { index: D("0"), arches: { amd64: { manifest: D("3"), config: D("4"), revision: COMMIT, architecture: "arm64" }, arm64: { manifest: D("1"), config: D("2"), revision: COMMIT, architecture: "amd64" } } };
+  await expect(of(swapped)).rejects.toThrow(`${REGISTRY}/${IMAGE}@${D("3")} is listed as linux/amd64, but its config says linux/arm64`);
+});
+
+test("check: refused when this run's digests or the release's lock are another image, or its label is not the commit's", async () => {
   const of = (tools: ImageTools, attest: Attest, extra: Parameters<typeof adoption>[0]) => published(tools, attest, { ...adoption(extra), images: [IMAGE] });
-  await expect(of(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { digests: digests({ [IMAGE]: { amd64: D("1"), arm64: D("9") } }) })).rejects.toThrow("not the digests this run pushed");
-  await expect(of(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { digests: digests({ [IMAGE]: { amd64: D("1") } }) })).rejects.toThrow("not the digests this run pushed");
+  await expect(of(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { digests: digests({ [IMAGE]: { amd64: D("1"), arm64: D("9") } }) })).rejects.toThrow(`its arm64 is ${D("3")}, not the ${D("9")} this run pushed`);
+  await expect(of(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { digests: digests({ [IMAGE]: { amd64: D("1"), arm64: D("3"), index: D("9") } }) })).rejects.toThrow(`its index is ${D("0")}, not the ${D("9")} this run merged`);
   await expect(of(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { released: { ...LOCKED, images: { [IMAGE]: { ...LOCKED.images[IMAGE]!, index: D("9") } } } })).rejects.toThrow("not the image its release locked");
+  await expect(of(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { released: { ...LOCKED, images: {} } })).rejects.toThrow("not the image its release locked");
   await expect(of(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { released: { ...LOCKED, images: { [IMAGE]: { ...LOCKED.images[IMAGE]!, platforms: { ...LOCKED.images[IMAGE]!.platforms, arm64: { manifest: D("3"), config: D("9") } } } } } })).rejects.toThrow(`arm64 has config ${D("4")}, its release locked ${D("9")}`);
-  // A label anyone with write access could set proves nothing: without provenance from images.yml at the commit, refused.
-  await expect(of(registry({ [IMAGE]: built(COMMIT) }), attestations({ [D("1")]: { commit: OTHER }, [D("3")]: { commit: COMMIT } }), { digests: digests(OURS) })).rejects.toThrow(`${REGISTRY}/${IMAGE}@${D("1")}: no provenance attested by images.yml at ${COMMIT}`);
-  await expect(of(registry({ [IMAGE]: built(COMMIT) }), attestations({}), { released: LOCKED })).rejects.toThrow("no provenance attested");
-  await expect(of(registry({ [IMAGE]: built(OTHER) }), ATTESTED, { digests: digests(OURS) })).rejects.toThrow(`amd64 is labelled with ${OTHER}, not ${COMMIT}`);
-  await expect(of(registry({ [IMAGE]: built(COMMIT) }, IMAGE), ATTESTED, { digests: digests(OURS) })).rejects.toThrow("could not be inspected (ERROR: unauthorized: authentication required)");
+  await expect(of(registry({ [IMAGE]: built(OTHER) }), ATTESTED, {})).rejects.toThrow(`amd64 is labelled with ${OTHER}, not ${COMMIT}`);
+  await expect(of(registry({ [IMAGE]: built(COMMIT) }, IMAGE), ATTESTED, {})).rejects.toThrow("could not be inspected (ERROR: unauthorized: authentication required)");
 });
 
 test("attested: every verified attestation must name the commit, images.yml of this repository and the digest", async () => {
-  const lying = (entry: { commit: string; signer?: string; subject?: string; runner?: string }): Attest => async () => {
+  const lying = (entry: { commit: string; signer?: string; subject?: string; runner?: string; name?: string }): Attest => async () => {
     const certificate = { sourceRepositoryDigest: entry.commit, buildSignerURI: `https://github.com/${entry.signer ?? SIGNER_WORKFLOW}@refs/heads/main`, runnerEnvironment: entry.runner ?? "github-hosted" };
-    return { ok: true, stdout: JSON.stringify([{ verificationResult: { signature: { certificate }, statement: { subject: [{ digest: { sha256: (entry.subject ?? D("1")).slice(7) } }] } } }]), stderr: "" };
+    return { ok: true, stdout: JSON.stringify([{ verificationResult: { signature: { certificate }, statement: { subject: [{ name: entry.name ?? `${REGISTRY}/${IMAGE}`, digest: { sha256: (entry.subject ?? D("1")).slice(7) } }] } } }]), stderr: "" };
   };
   await attested(lying({ commit: COMMIT }), `${REGISTRY}/${IMAGE}`, D("1"), COMMIT);
   await expect(attested(lying({ commit: OTHER }), `${REGISTRY}/${IMAGE}`, D("1"), COMMIT)).rejects.toThrow(`names commit ${OTHER}, not ${COMMIT}`);
   await expect(attested(lying({ commit: COMMIT, signer: "underwear/household/.github/workflows/release.yml" }), `${REGISTRY}/${IMAGE}`, D("1"), COMMIT)).rejects.toThrow("not images.yml");
   await expect(attested(lying({ commit: COMMIT, signer: "someone/household/.github/workflows/images.yml" }), `${REGISTRY}/${IMAGE}`, D("1"), COMMIT)).rejects.toThrow("not images.yml");
   await expect(attested(lying({ commit: COMMIT, subject: D("9") }), `${REGISTRY}/${IMAGE}`, D("1"), COMMIT)).rejects.toThrow("of another image");
+  await expect(attested(lying({ commit: COMMIT, name: `${REGISTRY}/household-agent-b` }), `${REGISTRY}/${IMAGE}`, D("1"), COMMIT)).rejects.toThrow("of another image");
   // The workflow's name is matched exactly, up to its ref: a workflow whose name only starts with it is another.
   await expect(attested(lying({ commit: COMMIT, signer: "underwear/household/.github/workflows/images.yml-x.yml" }), `${REGISTRY}/${IMAGE}`, D("1"), COMMIT)).rejects.toThrow("not images.yml");
   await expect(attested(lying({ commit: COMMIT, runner: "self-hosted" }), `${REGISTRY}/${IMAGE}`, D("1"), COMMIT)).rejects.toThrow("made on a self-hosted runner, not GitHub's");
   await expect(attested(async () => ({ ok: true, stdout: "[]", stderr: "" }), `${REGISTRY}/${IMAGE}`, D("1"), COMMIT)).rejects.toThrow("provenance: not understood");
 });
 
-test("leg: an arch's tag that does not exist is built; one this run pushed is kept (a rerun); anyone else's is refused", async () => {
-  const of = (legs: Record<string, string> | undefined, dir = digests()) => legDone(registry({ [IMAGE]: { ...built(COMMIT), ...(legs ? { legs } : { legs: {} }) } }), { registry: REGISTRY, tag: "v1.2.3", image: IMAGE, arch: "arm64", digests: dir });
-  expect(await of(undefined)).toBe(false);
-  expect(await of({ arm64: D("3") }, digests(OURS))).toBe(true);
-  await expect(of({ arm64: D("3") })).rejects.toThrow(`${REGISTRY}/${IMAGE}:v1.2.3-arm64 exists already, not pushed by this run`);
-  await expect(of({ arm64: D("8") }, digests(OURS))).rejects.toThrow(`${D("8")}, not the ${D("3")} this run pushed`);
+test("leg: an arch's tag that does not exist is built; one attested at the commit is kept, on any run; anyone else's is refused", async () => {
+  const of = (legs: Record<string, string> | undefined, { dir = digests(), attest = ATTESTED as Attest, revision = COMMIT } = {}) =>
+    legDone(registry({ [IMAGE]: { ...built(revision), ...(legs ? { legs } : { legs: {} }) } }), attest, { registry: REGISTRY, tag: "v1.2.3", commit: COMMIT, image: IMAGE, arch: "arm64", digests: dir });
+  expect(await of(undefined)).toBeUndefined();
+  expect(await of({ arm64: D("3") }, { dir: digests(OURS) })).toBe(D("3"));
+  expect(await of({ arm64: D("3") })).toBe(D("3"));
+  await expect(of({ arm64: D("8") }, { dir: digests(OURS) })).rejects.toThrow(`${D("8")}, not the ${D("3")} this run pushed`);
+  await expect(of({ arm64: D("3") }, { attest: attestations({ [D("3")]: { commit: OTHER } }) })).rejects.toThrow(`${REGISTRY}/${IMAGE}:v1.2.3-arm64 exists already and is not this release's: ${REGISTRY}/${IMAGE}@${D("3")}: no provenance attested`);
+  await expect(of({ arm64: D("3") }, { revision: OTHER })).rejects.toThrow(`exists already, labelled with ${OTHER}, not ${COMMIT}`);
+  // The amd64 manifest under the arm64 tag: its config says amd64.
+  await expect(of({ arm64: D("1") })).rejects.toThrow(`is listed as linux/arm64, but its config says linux/amd64`);
 });
 
 test("merged: no tag yet is made from the legs; an existing tag must be exactly this run's legs; leg files must hold digests", async () => {
@@ -137,9 +167,8 @@ test("merged: no tag yet is made from the legs; an existing tag must be exactly 
 });
 
 test("lock: each image's index and arch digests and the commit, adopted as check adopts", async () => {
-  expect(await lockFor(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption({ digests: digests(OURS) }), images: [IMAGE] })).toEqual(LOCKED);
-  expect(await lockFor(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption({ released: LOCKED }), images: [IMAGE] })).toEqual(LOCKED);
-  await expect(lockFor(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption(), images: [IMAGE] })).rejects.toThrow("not pushed by this run");
+  for (const extra of [{}, { digests: digests(OURS) }, { released: LOCKED }]) expect(await lockFor(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption(extra), images: [IMAGE] })).toEqual(LOCKED);
+  await expect(lockFor(registry({ [IMAGE]: built(COMMIT) }), attestations({}), { ...adoption(), images: [IMAGE] })).rejects.toThrow("no provenance attested");
 });
 
 test("lock: refused for an index with an extra platform, an arch twice or one missing, a missing tag or a non-release tag", async () => {
@@ -200,17 +229,16 @@ test("gh attestation verify is asked for this repository's images.yml, the commi
   ]);
 });
 
-test("ours means this run's legs merged by this run into exactly the tag's index: another index, or none recorded, is not adopted by lock", async () => {
+test("this run's own digests, where it has them, must agree: its legs and merged index, a half-adopted run included", async () => {
   const of = (legs: Record<string, string>) => lockFor(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption({ digests: digests({ [IMAGE]: legs }) }), images: [IMAGE] });
-  await expect(of({ amd64: D("1"), arm64: D("3"), index: D("9") })).rejects.toThrow(`not the index this run merged (${D("9")})`);
-  await expect(of({ amd64: D("1"), arm64: D("3") })).rejects.toThrow("not the index this run merged (none recorded)");
-  // check: this run's legs with no merge recorded (an attempt stopped after the merge) is to be merged again, not refused.
-  expect(await published(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption({ digests: digests({ [IMAGE]: { amd64: D("1"), arm64: D("3") } }) }), images: [IMAGE] })).toBe(false);
-  await expect(published(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption({ digests: digests({ [IMAGE]: { amd64: D("1"), arm64: D("3"), index: D("9") } }) }), images: [IMAGE] })).rejects.toThrow("not the index this run merged");
+  // A leg that kept an attested tag hands that digest on like one it built: the lock agrees with both, and the index.
+  expect(await of({ amd64: D("1"), arm64: D("3"), index: D("0") })).toEqual(LOCKED);
+  expect(await of({ amd64: D("1"), arm64: D("3") })).toEqual(LOCKED);
+  await expect(of({ amd64: D("1"), arm64: D("3"), index: D("9") })).rejects.toThrow(`its index is ${D("0")}, not the ${D("9")} this run merged`);
 });
 
-test("a run that pushed digests of its own never adopts through the release's lock, even when that lock names the tag", async () => {
-  for (const legs of [{ amd64: D("9") }, { amd64: D("1") }, { amd64: D("9"), arm64: D("9"), index: D("0") }] as Record<string, string>[]) {
-    await expect(lockFor(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption({ digests: digests({ [IMAGE]: legs }), released: LOCKED }), images: [IMAGE] })).rejects.toThrow("not the digests this run pushed");
+test("digests of this run that disagree are refused even when the release's lock names the tag", async () => {
+  for (const legs of [{ amd64: D("9") }, { arm64: D("9") }, { amd64: D("9"), arm64: D("9"), index: D("0") }] as Record<string, string>[]) {
+    await expect(lockFor(registry({ [IMAGE]: built(COMMIT) }), ATTESTED, { ...adoption({ digests: digests({ [IMAGE]: legs }), released: LOCKED }), images: [IMAGE] })).rejects.toThrow("this run pushed");
   }
 });
