@@ -1,0 +1,198 @@
+import { randomUUID } from "node:crypto";
+import type { CodeSignin, CredentialSource, DeviceSignin, SigninAccount, SigninMint } from "../core/credential-source";
+import { HouseholdError } from "../core/errors";
+import { assertName, shownName } from "../core/names";
+import { NotFoundError } from "../infra/config-store";
+import type { SigninSourceView, SourceSigninStateView, SourceSigninView } from "./web-views";
+
+/*
+ * Every new sign-in, whichever source makes it and whoever asks (the web's Keys page and setup, `house key signin`,
+ * `house onboard`), runs here, in the daemon: the one process that touches a source's stores, so two refreshes of one
+ * store never meet (each rotates its refresh token). Sources are found by id; what each flow kind takes (a code typed
+ * back, or a device code entered elsewhere) is the same for every source of that kind. Nothing here logs: a sign-in's
+ * link, device code or the code typed back never reaches a log.
+ */
+
+/** How long a device sign-in nobody asks about any more is kept before it is cancelled. */
+const KEPT_MS = 20 * 60_000;
+
+/** A device sign-in's outcome, as its waiting page (or terminal) asks for it. */
+export type LoginStatus = { status: "waiting" } | { status: "done"; key: string } | { status: "failed"; error: string };
+
+/** A source and how it makes a new sign-in (`signinFlows`, app/credential-sources.ts). */
+export interface SourceFlow {
+  source: Pick<CredentialSource, "id" | "service" | "about">;
+  mint: SigninMint;
+}
+
+interface DeviceEntry { source: string; key: string; state: LoginStatus; cancel: () => void; startedAt: number; at: number }
+
+export interface SourceSigninsDeps {
+  flows: readonly SourceFlow[];
+  /** The config changed (a device sign-in saved its key): the daemon's reload. A code sign-in's source reloads itself. */
+  apply: () => Promise<unknown>;
+  now?: () => number;
+}
+
+export class SourceSignins {
+  private readonly flows: ReadonlyMap<string, SourceFlow>;
+  private readonly devices = new Map<string, DeviceEntry>();
+  private readonly now: () => number;
+  /** Forgets, now and then, the device sign-ins nobody asks about: one left behind is cancelled. */
+  private readonly sweeper: ReturnType<typeof setInterval>;
+
+  constructor(private readonly deps: SourceSigninsDeps) {
+    this.flows = new Map(deps.flows.map((flow) => [flow.source.id, flow]));
+    this.now = deps.now ?? Date.now;
+    this.sweeper = setInterval(() => this.sweep(), 60_000);
+    this.sweeper.unref?.();
+  }
+
+  /** The sources that make sign-ins, in the registry's order. */
+  list(): SigninSourceView[] {
+    return [...this.flows.values()].map(({ source, mint }) => ({ id: source.id, service: source.service, flow: mint.kind, about: [...source.about ?? []] }));
+  }
+
+  /** Whether source `id` makes sign-ins here. */
+  has(id: string): boolean {
+    return this.flows.has(id);
+  }
+
+  /**
+   * Starts key `key`'s sign-in through source `id`: its link (and a device sign-in's code). One per key at a time: a
+   * code sign-in started again joins the start under way; a device sign-in started again replaces the one waiting.
+   */
+  async start(id: string, key: string, note?: string): Promise<SourceSigninView> {
+    const flow = this.flow(id);
+    assertName("key", key); // before anything is started for it
+    if (flow.mint.kind === "code") {
+      if (note !== undefined) throw new HouseholdError(`a ${flow.source.service} sign-in notes its account itself: leave out the note`);
+      const { id: signin, url } = await flow.mint.flow.start(key);
+      return { id: signin, key, flow: "code", url };
+    }
+    return this.startDevice(id, flow.mint.flow, key, note);
+  }
+
+  private async startDevice(source: string, flow: DeviceSignin, key: string, note: string | undefined): Promise<SourceSigninView> {
+    this.sweep();
+    // One sign-in per key: a new one replaces one still waiting (two would write the same store).
+    for (const [id, other] of this.devices) if (other.source === source && other.key === key && other.state.status === "waiting") this.cancelDevice(id);
+    const login = await flow.start(key, note);
+    const id = randomUUID();
+    const entry: DeviceEntry = { source, key, state: { status: "waiting" }, cancel: login.cancel, startedAt: this.now(), at: this.now() };
+    this.devices.set(id, entry);
+    login.done.then(
+      async () => {
+        await this.deps.apply().catch(() => undefined);
+        entry.state = { status: "done", key };
+      },
+      (error) => { entry.state = { status: "failed", error: (error as Error).message }; },
+    );
+    return { id, key, flow: "device", url: login.url, code: login.code };
+  }
+
+  /** Key `key`'s sign-in through source `id`, as far as it has got. */
+  state(id: string, key: string): SourceSigninStateView {
+    const flow = this.flow(id);
+    assertName("key", key);
+    if (flow.mint.kind === "code") {
+      const progress = flow.mint.flow.progress(key);
+      const waiting = flow.mint.flow.waitingFor(key);
+      return { flow: "code", id: waiting?.id ?? null, status: progress ? "starting" : waiting ? "waiting" : "none", progress: progress ?? null };
+    }
+    const found = this.deviceOf(id, key);
+    if (!found) return { flow: "device", id: null, status: "none", progress: null };
+    const [signin, entry] = found;
+    entry.at = this.now();
+    return { flow: "device", id: signin, status: entry.state.status, progress: null, ...(entry.state.status === "failed" ? { error: entry.state.error } : {}) };
+  }
+
+  /** A code sign-in's start, as far as it has got (the alias `GET /api/keys/:key/<word>-signin`). */
+  codeProgress(id: string, key: string): { progress: SourceSigninStateView["progress"]; waiting: boolean } {
+    const flow = this.codeFlow(id);
+    assertName("key", key);
+    return { progress: flow.progress(key) ?? null, waiting: flow.waitingFor(key) !== undefined };
+  }
+
+  /** The person's code for code sign-in `signin` of source `id`; its key is saved. */
+  async finish(id: string, signin: string, code: string): Promise<SigninAccount> {
+    return this.codeFlow(id).finish(signin, code);
+  }
+
+  /** The code for key `key`'s sign-in waiting for one (a CLI's `--code`: it knows the key, not the sign-in). */
+  async finishKey(id: string, key: string, code: string): Promise<SigninAccount> {
+    const flow = this.codeFlow(id);
+    assertName("key", key);
+    const waiting = flow.waitingFor(key);
+    if (!waiting) throw new HouseholdError(`no sign-in of key '${key}' waits for a code (they last 10 minutes): start one with house key signin ${id} ${key} --link`);
+    return flow.finish(waiting.id, code);
+  }
+
+  /**
+   * Ends key `key`'s sign-in through source `id`: with `signin`, only that one, if it is still the key's (a terminal's
+   * Ctrl-C leaves alone a sign-in started elsewhere since); without, whatever is under way, a start still coming up too.
+   */
+  async cancelKey(id: string, key: string, signin?: string): Promise<void> {
+    const flow = this.flow(id);
+    assertName("key", key);
+    if (flow.mint.kind === "code") {
+      if (signin === undefined) return flow.mint.flow.cancelKey(key);
+      if (flow.mint.flow.waitingFor(key)?.id === signin) await flow.mint.flow.cancel(signin);
+      return;
+    }
+    for (const [each, entry] of [...this.devices]) if (entry.source === id && entry.key === key && (signin === undefined || each === signin)) this.cancelDevice(each);
+  }
+
+  /** Ends sign-in `signin` of source `id`, whatever key it is for (the old routes, which know the sign-in only). */
+  async cancel(id: string, signin: string): Promise<void> {
+    const flow = this.flow(id);
+    if (flow.mint.kind === "code") return flow.mint.flow.cancel(signin);
+    if (this.devices.get(signin)?.source === id) this.cancelDevice(signin);
+  }
+
+  /** Device sign-in `signin`'s outcome (the old `GET /api/onboarding/<word>/login/:id`). */
+  deviceStatus(id: string, signin: string): LoginStatus {
+    this.flow(id);
+    const entry = this.devices.get(signin);
+    if (!entry || entry.source !== id) throw new NotFoundError("no such sign-in (it ended, or Household restarted): start again");
+    entry.at = this.now();
+    return entry.state;
+  }
+
+  stopAll(): void {
+    clearInterval(this.sweeper);
+    for (const id of [...this.devices.keys()]) this.cancelDevice(id);
+  }
+
+  private flow(id: string): SourceFlow {
+    const flow = this.flows.get(id);
+    if (!flow) {
+      const known = [...this.flows.keys()];
+      throw new NotFoundError(`no sign-in source '${shownName(id, "source")}' here${known.length ? ` (${known.join(", ")})` : ""}`);
+    }
+    return flow;
+  }
+
+  private codeFlow(id: string): CodeSignin {
+    const flow = this.flow(id);
+    if (flow.mint.kind !== "code") throw new HouseholdError(`a ${flow.source.service} sign-in takes no code here: it is entered at its link`);
+    return flow.mint.flow;
+  }
+
+  /** Key `key`'s newest device sign-in through source `id` (one waiting, or the last one's outcome). */
+  private deviceOf(id: string, key: string): [string, DeviceEntry] | undefined {
+    let newest: [string, DeviceEntry] | undefined;
+    for (const pair of this.devices) if (pair[1].source === id && pair[1].key === key && (!newest || pair[1].startedAt >= newest[1].startedAt)) newest = pair;
+    return newest;
+  }
+
+  private cancelDevice(id: string): void {
+    this.devices.get(id)?.cancel();
+    this.devices.delete(id);
+  }
+
+  private sweep(): void {
+    const old = this.now() - KEPT_MS;
+    for (const [id, entry] of this.devices) if (entry.at < old) this.cancelDevice(id);
+  }
+}

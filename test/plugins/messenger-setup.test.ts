@@ -27,7 +27,6 @@ async function setupApi(yaml = "houses:\n  work:\n    network: {allow: []}\n    
   const onboarding = new Onboarding({
     watch: (token, options) => rooms.host.setupFor(options.kind!)!.watch!(token, { kind: options.kind!, group: options.group, signal: options.signal, timeoutMs: options.timeoutMs ?? 60_000, onContact: options.onContact, onGroup: options.onGroup }),
     checkGroup: (token, chat, kind) => rooms.host.setupFor(kind)!.checkChat!(token, chat, kind),
-    apply: async () => undefined,
   });
   stops.push(() => onboarding.stopAll());
   const routes = messengerSetupRoutes({ host: rooms.host, config, kinds: rooms.registry.liveKinds, checks: rooms.registry.liveChecks, onboarding: () => onboarding });

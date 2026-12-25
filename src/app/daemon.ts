@@ -119,7 +119,8 @@ import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys } from "./subscription-keys";
 import { coalesced } from "./coalesced";
-import { codeSignin, configKeys, deviceSignin, forgetSignin, keepersOf, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
+import { configKeys, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
+import { SourceSignins } from "./source-signins";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
 import { ChannelRegistry, channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, liveMap, workspaceOwnerProblems } from "./kinds";
@@ -991,8 +992,6 @@ export async function startDaemon(deps: DaemonDeps) {
   // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).
   const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers, (key, has) => tokenChanged(key, has), (token) => secretsSeen.remember([token]));
   liveSubscriptionTokens = () => subscriptionKeys.tokens();
-  const linkSignin = codeSignin(sources);
-  const deviceLogin = deviceSignin(sources);
   /** Ends every source's sign-ins under way. */
   const stopSignins = async () => { for (const { live } of sources) await live.stop?.(); };
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
@@ -2621,8 +2620,9 @@ export async function startDaemon(deps: DaemonDeps) {
     }
   };
   const messengers = messengerSetup();
+  // Every new sign-in, by its source's id, whoever asks (the web, the CLI, onboarding): made here only.
+  const sourceSignins = new SourceSignins({ flows: signinFlows(sources), apply: applyConfig });
   const onboarding = new Onboarding({
-    ...(deviceLogin ? { deviceLogin: (name: string, note?: string) => deviceLogin.flow.start(name, note) } : {}),
     // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), any other refused: a plugin's
     // credential never reaches anything but its own plugin.
     ...onboardingSetups({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),
@@ -2637,7 +2637,6 @@ export async function startDaemon(deps: DaemonDeps) {
       if (bot === undefined) return () => {};
       return reservations.take(bot, { kind: "setup", stop: (why) => void stop(why) });
     },
-    apply: applyConfig,
   });
   const auth = new WebAuth(deps.sessions);
   let web: ReturnType<typeof serveWeb> | undefined;
@@ -2777,7 +2776,7 @@ export async function startDaemon(deps: DaemonDeps) {
         applySecrets,
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates()],
         allowances: (key) => allowances.of(key),
-        ...(linkSignin ? { claudeSignins: linkSignin.flow } : {}),
+        sourceSignins,
         // Whose each sign-in is, from the first source that holds one of that name.
         signins: (key) => signinInfo(sources, key),
         forgetSignin: (key) => forgetSignin(sources, key),
@@ -3067,6 +3066,7 @@ export async function startDaemon(deps: DaemonDeps) {
     approvalService.stop();
     await chatWatches.stopAll();
     onboarding.stopAll();
+    sourceSignins.stopAll();
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
@@ -3217,6 +3217,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // A list of a bot's chats and a setup's wait read through a messenger plugin's code: ended before the plugins are.
       await chatWatches.stopAll();
       onboarding.stopAll();
+      sourceSignins.stopAll();
+    sourceSignins.stopAll();
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
       subscriptionKeys.stop();
       stopLapses();

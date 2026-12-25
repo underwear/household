@@ -25,10 +25,10 @@ export interface OnboardDeps {
   watch: WatchBot;
   /** What a group the bot is in still needs, as workspace `house`'s channel of `kind`. */
   checkGroup(token: string, chat: string, house: string, kind: string): Promise<FoundGroup>;
-  /** Household's own ChatGPT sign-in, saved as key `name`. */
-  codexLogin(name: string): Promise<void>;
-  /** A Claude sign-in through the daemon (it boots the sign-in VM), saved as key `name`. */
-  claudeSignin(name: string, terminal: Terminal): Promise<void>;
+  /** The credential source that signs keys of harness `harness` in, by its id; undefined: none here. */
+  signinSource(harness: string): string | undefined;
+  /** Key `name` signed in through source `source`, by the daemon (it makes every sign-in), at `terminal`. */
+  signin(source: string, name: string, terminal: Terminal): Promise<void>;
   /** Whether Claude Code is on this machine. */
   claudeHere(): Promise<boolean>;
   /** `claude setup-token` on this terminal; whether it finished. */
@@ -203,28 +203,20 @@ async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: str
 async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): Promise<void> {
   const { terminal: t, config } = deps;
   t.say(bold(method.label));
-  if (method.input.kind === "claude-signin") {
-    // The sign-in VM is the daemon's: it runs first, started in the background when it does not run yet.
+  if (method.input.kind === "claude-signin" || method.input.kind === "device") {
+    if (method.input.kind === "device") guide(t, KEY_METHODS.find((each) => each.id === "chatgpt")!.steps);
+    const source = deps.signinSource(HARNESS[method.provider]);
+    if (source === undefined) throw new HouseholdError(`this Household has no sign-in for harness ${HARNESS[method.provider]}`);
+    // Every sign-in is the daemon's (a code sign-in's VM, a device sign-in's store): it runs first, started in the
+    // background when it does not run yet; nothing of the sign-in runs in this process.
     await deps.ensureDaemon();
     for (;;) {
       try {
-        await deps.claudeSignin(name, t);
+        await deps.signin(source, name, t);
         return t.say();
       } catch (error) {
         t.say(yellow(`  ${inline((error as Error).message)}`));
-        if (!(await confirm(t, "Try again?"))) throw new HouseholdError("no key, so no bot: run `house onboard` again, or paste a `claude setup-token` token instead");
-      }
-    }
-  }
-  if (method.input.kind === "device") {
-    guide(t, KEY_METHODS.find((each) => each.id === "chatgpt")!.steps);
-    for (;;) {
-      try {
-        await deps.codexLogin(name);
-        return t.say();
-      } catch (error) {
-        t.say(yellow(`  ${inline((error as Error).message)}`));
-        if (!(await confirm(t, "Try again?"))) throw new HouseholdError("no key, so no bot: run `house onboard` again when Codex can sign in");
+        if (!(await confirm(t, "Try again?"))) throw new HouseholdError(method.input.kind === "device" ? "no key, so no bot: run `house onboard` again when Codex can sign in" : "no key, so no bot: run `house onboard` again, or paste a `claude setup-token` token instead");
       }
     }
   }

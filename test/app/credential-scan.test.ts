@@ -18,6 +18,7 @@ import type { House } from "../../src/core/household";
 import { memoryHost } from "./memory-plugin";
 import { ChatWatches } from "../../src/app/chat-watches";
 import { BotReservations } from "../../src/app/bot-reservations";
+import { SourceSignins } from "../../src/app/source-signins";
 import { Onboarding } from "../../src/app/onboarding";
 import { Sideworkers } from "../../src/app/sideworkers";
 import { WebAuth } from "../../src/app/web-auth";
@@ -103,10 +104,27 @@ function fixture() {
   const telegramSetup = telegramSetupDeps(telegram.url);
   const onboarding = new Onboarding({
     ...telegramSetup.onboarding,
-    apply: async () => { await store.load(); },
-    deviceLogin: async () => ({ url: "https://auth.example/codex/device", code: "ABCD-12345", done: new Promise<void>(() => {}), cancel: () => {} }),
   });
   servers.push({ stop: () => onboarding.stopAll() });
+  // Sign-ins (the VM side faked) under the built-in sources' ids: a code sign-in and a device one.
+  const sourceSignins = new SourceSignins({
+    apply: async () => { await store.load(); },
+    flows: [
+      { source: { id: "claude-signin", service: "Claude" }, mint: { kind: "code", flow: {
+        start: async (key) => ({ id: "signin-1", key, url: "https://claude.example/oauth", startedAt: 1 }),
+        finish: async () => ({ email: "me@example.com", orgName: "Home" }) as never,
+        cancel: async () => {},
+        cancelKey: async () => {},
+        waitingFor: (key) => (key === "claude" ? { id: "signin-1", key, url: "https://claude.example/oauth", startedAt: 1 } : undefined),
+        progress: () => undefined,
+      } } },
+      { source: { id: "codex-chatgpt", service: "ChatGPT" }, mint: { kind: "device", flow: {
+        start: async () => ({ url: "https://auth.example/codex/device", code: "ABCD-12345", done: new Promise<void>(() => {}), cancel: () => {} }),
+        inTerminal: async () => {},
+      } } },
+    ],
+  });
+  servers.push({ stop: () => sourceSignins.stopAll() });
   // The work DM's bot runs: its groups are its channel's; any other bot's are watched.
   const reservations = new BotReservations();
   const chatWatches = new ChatWatches({ reservations, live: (house, bot) => (house === "work" && bot === "telegram:4242" ? { chats: [{ id: "-1001", title: "Work", type: "supergroup", at: 1, by: "100200300" }], running: true } : undefined), taken: () => [], owners: () => ["100200300"] });
@@ -160,14 +178,7 @@ function fixture() {
     onboarding,
     chatWatches,
     chatWatchers: telegramSetup.chatWatchers,
-    claudeSignins: {
-      start: async (key) => ({ id: "signin-1", key, url: "https://claude.example/oauth", startedAt: 1 }),
-      finish: async () => ({ email: "me@example.com", orgName: "Home" }) as never,
-      cancel: async () => {},
-      cancelKey: async () => {},
-      waitingFor: (key) => (key === "claude" ? { id: "signin-1", key, url: "https://claude.example/oauth", startedAt: 1 } : undefined),
-      progress: () => undefined,
-    },
+    sourceSignins,
     signins: () => undefined,
     forgetSignin: async () => {},
     instructions: guardedHomes(new HomeAccess(new HomeLocks(), () => undefined, async () => {}), async () => {}, new PetInstructions(join(dir, "homes")), new PetSkills(join(dir, "homes"))).instructions,
@@ -232,6 +243,13 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("GET", "/api/keys/claude/claude-signin", undefined, 200);
   await scan("DELETE", "/api/keys/claude/signin/signin-1", undefined, 200);
   await scan("DELETE", "/api/keys/claude/claude-signin", undefined, 200);
+  // The same by source id (`house key signin`): the sources, start, state, the code by id and by key, cancel.
+  await scan("GET", "/api/sources", undefined, 200);
+  await scan("POST", "/api/sources/claude-signin/signin", { key: "claude" }, 201);
+  await scan("GET", "/api/sources/claude-signin/signin/claude", undefined, 200);
+  await scan("POST", "/api/sources/claude-signin/signin/signin-1/code", { code: "code-3" }, 201);
+  await scan("POST", "/api/sources/claude-signin/keys/claude/code", { code: "code-4" }, 201);
+  await scan("DELETE", "/api/sources/claude-signin/signin/claude?id=signin-1", undefined, 200);
 
   // A workspace secret.
   await scan("POST", `${W}/secrets`, { name: "github", value: SECRET, hosts: ["api.github.com"], env: "GITHUB_TOKEN" }, 201);

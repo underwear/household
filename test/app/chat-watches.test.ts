@@ -176,7 +176,6 @@ test("the setup's wait for a bot and a list of its groups take it from each othe
       return "timeout";
     },
     checkGroup: async (_token, chat) => ({ id: chat, title: "Home", problems: [] }),
-    apply: async () => {},
     reserve: async (_kind, _token, stop) => reservations.take(BOT, { kind: "setup", stop: (why) => void stop(why) }),
   });
   stops.push(() => onboarding.stopAll());

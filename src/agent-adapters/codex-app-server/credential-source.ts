@@ -73,7 +73,7 @@ async function saveSubscription(keys: CredentialKeys, name: string, file: string
  * signs in (a device code, so from any browser, a phone too) into its own auth store. `say` shows a line to the person
  * at the terminal; Codex's own sign-in prompts go to the terminal directly. `refresher` renews an expired login kept
  * from before: the process's one (its source's, started once). Another process's refresher is not seen: the CLI runs
- * this only with no daemon running, and keeps one from starting meanwhile (`cli/codex.ts`).
+ * this only with no daemon running, and keeps one from starting meanwhile (`keySignin`, cli/signin.ts).
  */
 export async function connectCodex(root: string, keys: CredentialKeys, name: string, say: (line: string) => void, refresher: LoginRefresher, note?: string): Promise<void> {
   const { existing, home, file, present } = await dedicatedHome(root, keys, name);
@@ -212,6 +212,8 @@ export const codexSubscription: CredentialSource = {
   provider: "openai",
   service: "ChatGPT",
   folder: "codex-auth",
+  connect: "device",
+  about: ["It's Household's own ChatGPT sign-in: the Codex on this computer stays as it is. It is stored with Household and included in its backups."],
   backup: { kind: "files", label: "Codex subscription", version: 1, paths: ["{key}/auth.json"], legacy: true, accept: (_path, content, key) => key !== undefined && storeOfAccount(content, key.account) },
   start: (deps) => startCodexSubscriptions(deps, new CodexRefresher()),
 };

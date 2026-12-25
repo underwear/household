@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents, knownCredentialSources, readiness, type PlacedPet } from "../../src/app/agents";
-import { codeSignin, configKeys, credentialRoot, deviceSignin, forgetSignin, keepersOf, removeSigninFolders, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
+import { configKeys, credentialRoot, forgetSignin, keepersOf, removeSigninFolders, signinFlows, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
 import { keySecret } from "../../src/app/gateway";
 import { SubscriptionKeys } from "../../src/app/subscription-keys";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
@@ -42,7 +42,7 @@ test("a key's source is the one whose marker its value is, of its provider; a cr
   expect(credentialSourceOf(claudeOnly, { provider: "openai", value: "codex-chatgpt:account-1" })).toBeUndefined();
 });
 
-test("started sources are found by what they declare: their keepers by harness, their sign-ins by kind, their folders beside the config", () => {
+test("started sources are found by what they declare: their keepers by harness, their sign-ins by source id, their folders beside the config", () => {
   const config = join(tempDir(), "config", "household.yaml");
   const roots: string[] = [];
   const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys })).map((each) => {
@@ -50,13 +50,13 @@ test("started sources are found by what they declare: their keepers by harness, 
     return each;
   });
   expect([...keepersOf(started).keys()]).toEqual([claudeSignin.harness, codexSubscription.harness]);
-  expect(codeSignin(started)?.source).toBe(claudeSignin);
-  expect(deviceSignin(started)?.source).toBe(codexSubscription);
+  // Each flow under its source, of the kind it declares without being started (`connect`).
+  expect(signinFlows(started).map(({ source, mint }) => [source.id, mint.kind])).toEqual([[claudeSignin.id, "code"], [codexSubscription.id, "device"]]);
+  for (const { source, mint } of signinFlows(started)) expect(mint.kind).toBe(source.connect!);
   expect(roots).toEqual(["claude-auth", "codex-auth"]);
   // Neither holds a sign-in it was never given.
   expect(signinInfo(started, "nobody")).toBeUndefined();
-  expect(codeSignin([])).toBeUndefined();
-  expect(deviceSignin([])).toBeUndefined();
+  expect(signinFlows([])).toEqual([]);
 });
 
 test("a removed key's sign-in is forgotten by every source: its folder goes with it, another key's stays", async () => {

@@ -39,7 +39,7 @@ import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
-import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, typedKeyProblem, type Agents } from "./agents";
+import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, LEGACY_SIGNIN_WORDS, typedKeyProblem, type Agents } from "./agents";
 import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
@@ -51,8 +51,9 @@ import { channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds, type Platf
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
-import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
-import type { CodeSignin } from "../core/credential-source";
+import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, SigninSourceView, SourceSigninStateView, SourceSigninView, WriteView } from "./web-views";
+import type { SigninAccount } from "../core/credential-source";
+import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
@@ -187,8 +188,8 @@ export interface WebRoutesDeps {
   chatWatches?: Pick<ChatWatches, "start" | "status" | "stop">;
   /** How the kinds whose chat is picked (`pickChat`) watch a bot no channel runs, by kind (`chatWatchers`). */
   chatWatchers?: ReadonlyMap<string, WatchChats>;
-  /** Sign-ins by a link and a code (a credential source's `CodeSignin`): each in a throwaway VM, the person's code typed back. */
-  claudeSignins?: CodeSignin;
+  /** New sign-ins, by source id (`SourceSignins`): the daemon's one place that makes them. */
+  sourceSignins?: SourceSignins;
   /** A key's sign-in as its source last saved it (whose, until when); undefined for a pasted key. */
   signins?: (key: string) => KeySignin | undefined;
   /** Removes what the credential sources hold for a key, if any. */
@@ -230,6 +231,8 @@ interface Call {
 type Route = [method: string, pattern: RegExp, handle: (call: Call) => Promise<Response>];
 
 const nameBody = z.strictObject({ name: z.string() });
+/** A sign-in started: its key, and the note of a new one where its source takes one (`house key signin … --note`). */
+const signinBody = z.strictObject({ key: z.string(), note: z.string().max(500).optional() });
 /** A ChatGPT sign-in: its key, and the note of a new one (`house key codex <name> --note`). */
 const deviceLoginBody = z.strictObject({ name: z.string(), note: z.string().max(500).optional() });
 const codeBody = z.strictObject({ code: z.string().min(1).max(1100) });
@@ -640,6 +643,23 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (!deps.onboarding) throw new HouseholdError("setup is not available here: run house onboard");
     return deps.onboarding;
   };
+  const sourceSignins = () => {
+    if (!deps.sourceSignins) throw new HouseholdError("this Household makes no sign-ins");
+    return deps.sourceSignins;
+  };
+  /** The source an old sign-in route's word names (`LEGACY_SIGNIN_WORDS`), if it makes sign-ins of that kind here. */
+  const legacySource = (word: string, flow: "code" | "device") => {
+    const source = LEGACY_SIGNIN_WORDS.get(word);
+    if (source === undefined) throw new NotFoundError("not found");
+    if (sourceSignins().list().find(({ id }) => id === source)?.flow !== flow) throw new HouseholdError("this Household cannot make that sign-in");
+    return source;
+  };
+  /** A code sign-in saved its key: said in the log (whose, never a token or the code), and the keys after it. */
+  const signedIn = async (source: string, account: SigninAccount) => {
+    const service = sourceSignins().list().find(({ id }) => id === source)?.service ?? source;
+    events.info(`${service} sign-in saved (${[account.email, account.orgName].filter(Boolean).join(", ")})`);
+    return json({ keys: keysOf(await config.load()) } satisfies KeysView, 201);
+  };
 
   /**
    * The setup page's choices, made at once: everything is checked first (names, budget, the bot's token and group
@@ -717,54 +737,65 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     return [{ house: await viewOf(after, house), ...state }, 201];
   };
   const routes: Route[] = [
-    // The web's setup and Keys page, and `house key codex` / `house onboard` with a daemon running: the daemon's one
-    // refresher of the stores is the only process that touches them (a refresh rotates the refresh token).
-    ["POST", /^\/api\/onboarding\/codex\/login$/, async ({ request }) => {
+    // Sign-ins, found by their source's id: the web's Keys page and setup, `house key signin` and `house onboard` all
+    // come here, so the daemon is the one process that touches a source's stores (a refresh rotates the refresh token).
+    ["GET", /^\/api\/sources$/, async () => json(sourceSignins().list() satisfies SigninSourceView[])],
+    ["POST", /^\/api\/sources\/([^/]+)\/signin$/, async ({ params: [source], request }) => {
+      const { key, note } = await bodyOf(request, signinBody);
+      return json(await sourceSignins().start(source!, key, note) satisfies SourceSigninView, 201);
+    }],
+    ["GET", /^\/api\/sources\/([^/]+)\/signin\/([^/]+)$/, async ({ params: [source, key] }) => json(sourceSignins().state(source!, key!) satisfies SourceSigninStateView)],
+    // The code a code sign-in's page showed, for sign-in `signin`: typed into the waiting login; the key is saved once it takes it.
+    ["POST", /^\/api\/sources\/([^/]+)\/signin\/([^/]+)\/code$/, async ({ params: [source, signin], request }) => {
+      const { code } = await bodyOf(request, codeBody);
+      return signedIn(source!, await sourceSignins().finish(source!, signin!, code));
+    }],
+    // The code for key `key`'s waiting sign-in (`house key signin <source> <key> --code`): a CLI knows the key, not the sign-in.
+    ["POST", /^\/api\/sources\/([^/]+)\/keys\/([^/]+)\/code$/, async ({ params: [source, key], request }) => {
+      const { code } = await bodyOf(request, codeBody);
+      return signedIn(source!, await sourceSignins().finishKey(source!, key!, code));
+    }],
+    // Key `key`'s sign-in left half-way (`?id=`: only that one, if it still is the key's): nothing stays behind.
+    ["DELETE", /^\/api\/sources\/([^/]+)\/signin\/([^/]+)$/, async ({ params: [source, key], request }) => {
+      const signin = new URL(request.url).searchParams.get("id");
+      await sourceSignins().cancelKey(source!, key!, signin ?? undefined);
+      return json({});
+    }],
+    // The routes before sign-ins were found by source id, for one release (`LEGACY_SIGNIN_WORDS`): a device sign-in's
+    // under `/api/onboarding/<word>/login`, a code sign-in's under `/api/keys/<word>/signin` and `/api/keys/:key/<word>-signin`.
+    ["POST", /^\/api\/onboarding\/([a-z]+)\/login$/, async ({ params: [word], request }) => {
       const { name, note } = await bodyOf(request, deviceLoginBody);
-      return json(await onboarding().startLogin(name, note) satisfies DeviceLoginView, 201);
+      const started = await sourceSignins().start(legacySource(word!, "device"), name, note);
+      if (started.flow !== "device") throw new HouseholdError("that sign-in is not made with a device code");
+      return json({ id: started.id, url: started.url, code: started.code } satisfies DeviceLoginView, 201);
     }],
-    ["GET", /^\/api\/onboarding\/codex\/login\/([^/]+)$/, async ({ params: [id] }) => json(onboarding().login(id!))],
-    // A Claude sign-in (key `name`, new or signed in again): a throwaway VM runs Claude Code's login and gives its link.
-    ["POST", /^\/api\/keys\/claude\/signin$/, async ({ request }) => {
+    ["GET", /^\/api\/onboarding\/([a-z]+)\/login\/([^/]+)$/, async ({ params: [word, id] }) => json(sourceSignins().deviceStatus(legacySource(word!, "device"), id!))],
+    ["DELETE", /^\/api\/onboarding\/([a-z]+)\/login\/([^/]+)$/, async ({ params: [word, id] }) => {
+      await sourceSignins().cancel(legacySource(word!, "device"), id!);
+      return json({});
+    }],
+    ["POST", /^\/api\/keys\/([a-z]+)\/signin$/, async ({ params: [word], request }) => {
       const { name } = await bodyOf(request, nameBody);
-      if (!deps.claudeSignins) throw new HouseholdError("this Household cannot sign in to Claude");
-      const { id, url } = await deps.claudeSignins.start(name);
-      return json({ id, url } satisfies ClaudeSigninView, 201);
+      const started = await sourceSignins().start(legacySource(word!, "code"), name);
+      return json({ id: started.id, url: started.url } satisfies ClaudeSigninView, 201);
     }],
-    // The code Claude's page showed: typed into the waiting login; the key is saved (or replaced) once Claude takes it.
-    ["POST", /^\/api\/keys\/claude\/signin\/([^/]+)$/, async ({ params: [id], request }) => {
+    ["POST", /^\/api\/keys\/([a-z]+)\/signin\/([^/]+)$/, async ({ params: [word, id], request }) => {
       const { code } = await bodyOf(request, codeBody);
-      if (!deps.claudeSignins) throw new HouseholdError("this Household cannot sign in to Claude");
-      const account = await deps.claudeSignins.finish(id!, code);
-      events.info(`web: Claude sign-in saved (${[account.email, account.orgName].filter(Boolean).join(", ")})`);
-      return json({ keys: keysOf(await config.load()) } satisfies KeysView, 201);
+      const source = legacySource(word!, "code");
+      return signedIn(source, await sourceSignins().finish(source, id!, code));
     }],
-    // The code for key `name`'s waiting sign-in (`house key claude <name> --code`): a CLI or an agent knows the key, not the id.
-    ["POST", /^\/api\/keys\/([^/]+)\/claude-signin\/code$/, async ({ params: [name], request }) => {
-      const { code } = await bodyOf(request, codeBody);
-      const waiting = deps.claudeSignins?.waitingFor(name!);
-      if (!waiting) throw new HouseholdError(`no sign-in of key '${name}' waits for a code (they last 10 minutes): start one with house key claude ${name} --link`);
-      const account = await deps.claudeSignins!.finish(waiting.id, code);
-      events.info(`Claude sign-in saved (${[account.email, account.orgName].filter(Boolean).join(", ")})`);
-      return json({ keys: keysOf(await config.load()) } satisfies KeysView, 201);
-    }],
-    ["DELETE", /^\/api\/keys\/claude\/signin\/([^/]+)$/, async ({ params: [id] }) => {
-      await deps.claudeSignins?.cancel(id!);
+    ["DELETE", /^\/api\/keys\/([a-z]+)\/signin\/([^/]+)$/, async ({ params: [word, id] }) => {
+      await sourceSignins().cancel(legacySource(word!, "code"), id!);
       return json({});
     }],
-    // How far key `name`'s sign-in has got while its VM comes up (the first one downloads the VM's image: minutes).
-    ["GET", /^\/api\/keys\/([^/]+)\/claude-signin$/, async ({ params: [name] }) => {
-      const progress = deps.claudeSignins?.progress(name!);
-      const waiting = deps.claudeSignins?.waitingFor(name!);
-      return json({ progress: progress ?? null, waiting: !!waiting } satisfies ClaudeSigninProgressView);
+    ["POST", /^\/api\/keys\/([^/]+)\/([a-z]+)-signin\/code$/, async ({ params: [name, word], request }) => {
+      const { code } = await bodyOf(request, codeBody);
+      const source = legacySource(word!, "code");
+      return signedIn(source, await sourceSignins().finishKey(source, name!, code));
     }],
-    // Key `name`'s sign-in left half-way, its link out or its VM still coming up: nothing stays behind.
-    ["DELETE", /^\/api\/keys\/([^/]+)\/claude-signin$/, async ({ params: [name] }) => {
-      await deps.claudeSignins?.cancelKey(name!);
-      return json({});
-    }],
-    ["DELETE", /^\/api\/onboarding\/codex\/login\/([^/]+)$/, async ({ params: [id] }) => {
-      onboarding().cancelLogin(id!);
+    ["GET", /^\/api\/keys\/([^/]+)\/([a-z]+)-signin$/, async ({ params: [name, word] }) => json(sourceSignins().codeProgress(legacySource(word!, "code"), name!) satisfies ClaudeSigninProgressView)],
+    ["DELETE", /^\/api\/keys\/([^/]+)\/([a-z]+)-signin$/, async ({ params: [name, word] }) => {
+      await sourceSignins().cancelKey(legacySource(word!, "code"), name!);
       return json({});
     }],
     // A Slack app's tokens checked, and its owner's DM with it found: nothing is written yet.
