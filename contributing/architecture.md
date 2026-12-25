@@ -428,7 +428,11 @@ Three checks, each in its own place:
   (`knownCredentialSources`). A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
   VM that reaches only its sign-in hosts) and declares what of its data a backup carries. App code finds sources in
   the registry by what they declare, never by name. A sign-in key that no source keeps never gets a token, so its hosts
-  stay closed.
+  stay closed. New sign-ins are made only in the daemon (`app/source-signins.ts`), found by source id, behind
+  `/api/sources/:id/signin…`; the web, `house key signin` and `house onboard` call those routes, so the CLI never
+  starts a source while a daemon runs (a refresh rotates the refresh token: two processes would lose one). With no
+  daemon, the CLI makes only a device sign-in, holding the instance lock, and deletes a removed key's folder from the
+  sources' declared `folder` (`cli/signin.ts`).
   For subscription keys the gateway reads the provider's allowance headers (`AgentAdapter.allowance`,
   `app/key-allowances.ts`) and refuses requests past the allowance unless the owner allows overage.
 - **Owner secrets** (`core/secrets.ts`) name exact hosts, an environment variable and a header. The bot sees
