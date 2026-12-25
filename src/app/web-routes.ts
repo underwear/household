@@ -40,7 +40,7 @@ import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
 import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, LEGACY_SIGNIN_WORDS, typedKeyProblem, type Agents } from "./agents";
-import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
+import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
 import { channelScope, describeCredential, type CredentialTimes, type GeneratedTokens } from "./credentials";
@@ -147,8 +147,11 @@ export interface WebRoutesDeps {
   kindPlugin?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
   /** The installed plugin a platform no one knows now is of, off or not working (its owners are kept for it). */
   platformPlugin?: (platform: string) => { id: string; label: string; failed?: boolean } | undefined;
-  /** Finds a workspace member's DM with a bot, for a channel to it. */
-  messengers: Pick<MessengerSetup, "memberDm">;
+  /**
+   * A workspace member's chat with a bot of a channel of `kind`, from the channel's own fields (its tokens, checked
+   * already): its kind's plugin's setup (`MessengerSetup.resolveChat`), refused when it has none. None: no kind finds one.
+   */
+  resolveChat?: (kind: string, fields: Record<string, string>, member: string) => Promise<{ chat: string; owner: string; url: string }>;
   /** Their platforms (what an owner's id is). */
   platforms: Platforms;
   /** The daemon's reload (the same as `house reload`). */
@@ -238,7 +241,10 @@ const deviceLoginBody = z.strictObject({ name: z.string(), note: z.string().max(
 const codeBody = z.strictObject({ code: z.string().min(1).max(1100) });
 const hostBody = z.strictObject({ host: z.string() });
 const hostsBody = z.strictObject({ hosts: z.array(z.string()).min(1).max(50) });
-const slackBody = z.strictObject({ house: z.string(), token: z.string(), appToken: z.string(), member: z.string() });
+// TODO(v0.23.0): drop the setup's and the channels' old member-DM paths (`/api/onboarding/slack`, `…/slack/resolve`) and
+// their bodies: they answer as the Slack plugin's setup for the one release Slack became a plugin in (v0.22.0,
+// p4-design.md §4.1), the web and the CLI using the plugin's path already.
+const memberDmBody = z.strictObject({ house: z.string(), token: z.string(), appToken: z.string(), member: z.string() });
 // What the setup page gathered, made at once: a key (one there is, or a pasted one), a new workspace and its budget,
 // and its channel (a Telegram bot watched, with its owner and, for a group, the group found; or a Slack app and its
 // owner's member ID). The bot is setup's own (DEFAULT_BOT).
@@ -606,6 +612,24 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /** A route under one house's path, e.g. `at("/pets/([^/]+)")`. */
   const at = (path: string) => new RegExp(`^/api/houses/([^/]+)${path}$`);
 
+  /**
+   * Member `member`'s chat with the bot of a new channel of `kind` (its own fields `given`, its tokens), for workspace
+   * `house` (one there is, or a new one's name): the fields checked first as a channel's (its kind's checks, one bot one
+   * workspace), then its kind's plugin's setup finds the chat (`resolveChat`); a kind whose plugin is off is said so.
+   */
+  const memberChat = async (household: Household, house: string, kind: string, given: Record<string, string>, member: string) => {
+    const refused = deps.kindRefusal?.(kind);
+    if (refused) throw new HouseholdError(refused);
+    const spec = deps.channelKinds.get(kind);
+    if (!spec || !deps.resolveChat) throw new HouseholdError(`no messenger finds a member's chat for kind ${shownKind(kind)} now`);
+    const { own, also } = await checkFields(deps.channelKinds, deps.checks, kind, given, { household, house, ref, platforms: deps.platforms });
+    const found = await deps.resolveChat(kind, own, member);
+    // Its owner as an id of the kind's platform (its own words for one), never anything else.
+    const problem = ownerProblem(deps.platforms, { platform: spec.platform, id: found.owner });
+    if (problem) throw new HouseholdError(problem);
+    return { own, also, found, platform: spec.platform };
+  };
+
   const instructionTarget = async (house: string, pet: string) => {
     const configured = findHouse(await loadEffective(), house)?.pets.find(item => item.name === pet);
     if (!configured) throw new NotFoundError("bot not found");
@@ -705,9 +729,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       channel = { fields: { kind, ...own, chat: group ? groupId : owner.trim() }, also, owner: { platform: platform.platform, id: owner.trim() }, listen };
     } else if (body.channel && "slack" in body.channel) {
       const { token, appToken, member } = body.channel.slack;
-      const { own, also } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house, ref, platforms: deps.platforms });
-      const found = await deps.messengers.memberDm(own.token!, member);
-      channel = { fields: { kind: "slack-private", ...own, chat: found.chat }, also, owner: { platform: "slack", id: found.owner } };
+      // plugin-ids: the setup page's Slack step (ratcheted debt until step 5's messenger onboarding, p4-design.md §4.1)
+      const kind = "slack-private";
+      const { own, also, found, platform } = await memberChat(household, house, kind, { token, appToken }, member);
+      channel = { fields: { kind, ...own, chat: found.chat }, also, owner: { platform, id: found.owner } };
     }
     let keyAdded = false;
     let houseMade = false;
@@ -798,11 +823,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       await sourceSignins().cancelKey(legacySource(word!, "code"), name!);
       return json({});
     }],
-    // A Slack app's tokens checked, and its owner's DM with it found: nothing is written yet.
+    // A Slack app's tokens checked, and its owner's DM with it found, as its plugin's setup finds it: nothing is written yet.
     ["POST", /^\/api\/onboarding\/slack$/, async ({ request }) => {
-      const { house, token, appToken, member } = await bodyOf(request, slackBody);
-      const { own } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household: await config.load(), house, ref, platforms: deps.platforms });
-      return json(await deps.messengers.memberDm(own.token!, member));
+      const { house, token, appToken, member } = await bodyOf(request, memberDmBody);
+      assertName("house", house);
+      // plugin-ids: the old path of the Slack plugin's setup, for one release (TODO above)
+      return json((await memberChat(await config.load(), house, "slack-private", { token, appToken }, member)).found);
     }],
     ["POST", /^\/api\/onboarding\/setup$/, async ({ request }) => json(...await setUp(await bodyOf(request, setupBody)))],
     // The workspace switches there are now, in the owner's words: the features page and `house features` list these.
@@ -1052,11 +1078,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return json({ house: await viewOf(household, name!) } satisfies WriteView);
     }],
     ["POST", at("/slack/resolve"), async ({ request, params: [name] }) => {
-      const { token, appToken, member } = await bodyOf(request, z.strictObject({ token: z.string(), appToken: z.string(), member: z.string() }));
+      const { token, appToken, member } = await bodyOf(request, memberDmBody.omit({ house: true }));
       const household = await config.load();
       if (!findHouse(household, name!)) throw new NotFoundError(`unknown workspace '${name}'`);
-      await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house: name!, ref, platforms: deps.platforms });
-      return json(await deps.messengers.memberDm(token.trim(), member));
+      // plugin-ids: the old path of the Slack plugin's setup, for one release (TODO above)
+      return json((await memberChat(household, name!, "slack-private", { token, appToken }, member)).found);
     }],
     // The chats a bot sees, to pick a new channel's chat from. A typed token is checked as a channel's (another
     // workspace's bot is refused) and never sent back; a channel's own stays in the config.
@@ -1097,7 +1123,6 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["POST", at("/channels"), async ({ request, params: [name] }) => {
       const { kind, chat, slackMember, owner: callerOwns, name: shown, note, pets, default: first, forwardGeneral, ...own } = await bodyOf(request, newChannelBody);
-      if (slackMember !== undefined && kind !== "slack-private") throw new HouseholdError("Slack member is only for Slack channels.");
       // A plugin's kind while the plugin is off or failed: said so, before anything else is weighed.
       const refused = deps.kindRefusal?.(kind);
       if (refused) throw new HouseholdError(refused);
@@ -1116,11 +1141,16 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (endpoint && callerOwns === undefined) throw new HouseholdError("Say whether whoever holds the endpoint's token speaks as an owner (owner: true) or as a guest (owner: false); from the CLI, house endpoint add asks it with --owner or --guest.");
       if (!endpoint && callerOwns !== undefined) throw new HouseholdError("owner is only for an HTTP endpoint: add owners under Owners.");
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name!, ref, platforms: deps.platforms });
-      const destination = slackMember === undefined ? undefined : await deps.messengers.memberDm(kept.token!, slackMember);
+      // A member's chat with the bot (a Slack DM, found from their member ID), as its kind's plugin finds it again now: the
+      // chat the form shows must still be it, and the member becomes an owner on the kind's platform.
+      if (slackMember !== undefined && !deps.resolveChat) throw new HouseholdError(`${spec?.label ?? shownKind(kind)} does not find its chat from a member`);
+      const destination = slackMember === undefined ? undefined : await deps.resolveChat!(kind, kept, slackMember);
       if (destination && destination.chat !== chat) throw new HouseholdError("Slack destination changed. Go back and find your DM again.");
+      const ownerRefused = destination && spec ? ownerProblem(deps.platforms, { platform: spec.platform, id: destination.owner }) : undefined;
+      if (ownerRefused) throw new HouseholdError(ownerRefused);
       const channel = { kind, chat, ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       // An endpoint's caller is an owner when the owner said so: whoever holds its token (it goes with the endpoint).
-      const owner = destination ? { platform: "slack", id: destination.owner } : callerOwns ? callerOwner(deps.channelKinds, { kind, chat }) : undefined;
+      const owner = destination && spec ? { platform: spec.platform, id: destination.owner } : callerOwns ? callerOwner(deps.channelKinds, { kind, chat }) : undefined;
       // A guest endpoint never inherits an owner entry its path has (one an older Household left behind).
       const after = await config.addChannel(name!, channel, also, owner, callerOwns === false ? callerOwner(deps.channelKinds, { kind, chat }) : undefined).catch((error: unknown) => { throw fieldRefusal(deps.channelKinds.get(kind), name!, error); });
       if (kept.token) deps.onboarding?.release(kept.token); // a setup's wait on this bot would take the daemon's updates

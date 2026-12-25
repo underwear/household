@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
-import { SlackWebApi } from "../../src/channel-adapters/slack/api";
-import { SlackSocketMode, type SocketClient } from "../../src/channel-adapters/slack/socket";
+import { SlackBot } from "../../src/plugins/slack/bot.ts";
+import { SlackChannel } from "../../src/plugins/slack/channel.ts";
+import { isSlackError, SlackWebApi } from "../../src/plugins/slack/api.ts";
+import { SlackSocketMode, type SocketClient } from "../../src/plugins/slack/socket.ts";
+import { botOptions, testRuntime } from "./slack-kit";
 import type { InboundMessage, MessageRef, PostRef } from "../../src/core/channel";
 import { waitFor } from "../helpers";
 import { fakeSlack, rawSocketServer, type FakeSlack } from "./slack-fake";
@@ -14,9 +16,9 @@ import { fakeSlack, rawSocketServer, type FakeSlack } from "./slack-fake";
  * never recorded again from the new client: that would prove nothing.
  */
 const client = {
-  api: (token: string, base: string) => new SlackWebApi(token, base),
+  api: (token: string, base: string) => new SlackWebApi(token, testRuntime(), base),
   socket: (appToken: string, base: string, ping: { client?: number; server?: number } = {}): SocketClient => new SlackSocketMode({
-    appToken, apiBase: base, ...(ping.client ? { clientPingTimeoutMs: ping.client } : {}), ...(ping.server ? { serverPingTimeoutMs: ping.server } : {}),
+    runtime: testRuntime(), appToken, apiBase: base, ...(ping.client ? { clientPingTimeoutMs: ping.client } : {}), ...(ping.server ? { serverPingTimeoutMs: ping.server } : {}),
   }),
 };
 
@@ -52,7 +54,7 @@ test("the messenger's requests and frames are the recorded ones, byte for byte",
   stops.push(routeFiles(fake));
   const errors: string[] = [], infos: string[] = [];
   const state = new Map<string, string>();
-  const bot = new SlackBot({ token: BOT, appToken: APP, state, log: { info: message => infos.push(message), error: message => errors.push(message) }, api: client.api(BOT, fake.api), socket: () => client.socket(APP, fake.api, { client: 900 }) });
+  const bot = new SlackBot(botOptions({ token: BOT, appToken: APP, state, log: { info: message => infos.push(message), error: message => errors.push(message) }, api: client.api(BOT, fake.api), socket: () => client.socket(APP, fake.api, { client: 900 }) }));
   const channel = new SlackChannel(bot, "TTEST:DTEST");
   const pet = { id: "pet:sibling@slack-private:TTEST:DTEST", kind: "pet-thread" as const, title: "🐾 Sibling & co" };
   const main = { id: "inbox", kind: "house-inbox" as const, title: "Inbox" };
@@ -113,13 +115,16 @@ test("the messenger's requests and frames are the recorded ones, byte for byte",
   expect(run).toEqual(JSON.parse(readFileSync(FIXTURE, "utf8")));
 }, 20_000);
 
-/** What a call came to: its result, or its error's class, message and what it carries. Never the token. */
+/**
+ * What a call came to: its result, or its error's class, message and what it carries. Never the token. A refusal the
+ * plugin makes is `lib.userError`'s with Slack's code (`isSlackError`): the class the SDK-era fixture calls SlackError.
+ */
 async function outcome(call: Promise<unknown>) {
   try { return { ok: await call }; }
   catch (error) {
     const e = error as Error & { code?: string; retryAfterMs?: number };
     for (const text of [e.message, String(e.stack), JSON.stringify(e)]) expect(text).not.toContain(BOT.slice(5));
-    return { error: e.constructor.name, message: e.message, ...(e.code !== undefined ? { code: e.code } : {}), ...(e.retryAfterMs !== undefined ? { retryAfterMs: e.retryAfterMs } : {}) };
+    return { error: isSlackError(e) ? "SlackError" : e.constructor.name, message: e.message, ...(e.code !== undefined ? { code: e.code } : {}), ...(e.retryAfterMs !== undefined ? { retryAfterMs: e.retryAfterMs } : {}) };
   }
 }
 

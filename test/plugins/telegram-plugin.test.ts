@@ -53,7 +53,7 @@ async function plugin(reservations = new BotReservations(50)) {
   // A plugin turned off may be turned on again at once here (its window for a late token write is the drain tests').
   const tg = await telegramHost(api.url, { kv, reservations, events, timeouts: { refreshWindow: 0 } });
   stops.push(() => tg.stop());
-  const open = openChannels({ state: kv, events, messengers: tg.registry.messengers, needs: tg.registry.needs, kinds: tg.registry.kinds });
+  const open = openChannels({ events, messengers: tg.registry.messengers, needs: tg.registry.needs, kinds: tg.registry.kinds });
   const channelOf = (house = workspace([dm])) => open([house]).get("work")!.get(channelKey(dm))!;
   return { api, kv, tg, open, channelOf, reservations, lines };
 }
@@ -136,7 +136,7 @@ test("H1: Telegram's owners are trusted only through Telegram's channels; anothe
   registry.attach({ described: () => [...tg.host.messengerDescriptions(), roomDescription], messengers: () => new Map([...tg.host.messengerMap(), ["room-chat", roomMessenger]]), needs: (kind) => tg.host.offOwner("kind", kind) });
   const drafts: MessageDraft[] = [];
   const delivery = { send: (_house: string, _pet: string, draft: MessageDraft) => { drafts.push(draft); return { activity: "idle" as const, queued: 1 }; }, answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
-  const chat = new Chat(delivery, openChannels({ state: records, events, messengers: registry.messengers, needs: registry.needs, kinds: registry.kinds }), events, new Dialogs(events), records, undefined, { known: registry });
+  const chat = new Chat(delivery, openChannels({ events, messengers: registry.messengers, needs: registry.needs, kinds: registry.kinds }), events, new Dialogs(events), records, undefined, { known: registry });
   stops.push(() => chat.stop());
   const roomChannel: ChannelConfig = { kind: "room-chat", token: "", chat: "lobby", pets: ["sibling"] };
   await chat.setHouses([workspace([dm, roomChannel])]);
@@ -186,7 +186,7 @@ test("an upgrade from main's data: the same bot polls from the same offset, its 
   const delivery = { send: (_house: string, _pet: string, draft: MessageDraft) => { drafts.push(draft); return { activity: "idle" as const, queued: 1 }; }, answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
   // The card's record is no longer waiting (the start cancelled it, or it was decided): what a press on it is told.
   const ended = (_house: string, _channel: string, post: string) => (post === card ? "Cancelled: Household restarted before you answered" : undefined);
-  const chat = new Chat(delivery, openChannels({ state: records, events, messengers: tg.registry.messengers, needs: tg.registry.needs, kinds: tg.registry.kinds }), events, new Dialogs(events), records, undefined, { known: tg.registry, endedCard: ended });
+  const chat = new Chat(delivery, openChannels({ events, messengers: tg.registry.messengers, needs: tg.registry.needs, kinds: tg.registry.kinds }), events, new Dialogs(events), records, undefined, { known: tg.registry, endedCard: ended });
   stops.push(() => chat.stop());
   await chat.setHouses([workspace([threaded])]);
 

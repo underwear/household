@@ -1,5 +1,4 @@
-import type { InboundMessage, MessageRef, PostRef, SenderRef } from "../../core/channel";
-import type { FileRef } from "../../core/attachment";
+import type { FileRef, InboundMessage, MessageRef, PostRef, SenderRef } from "../../plugin-api/index.ts";
 
 export interface SlackMessage {
   type?: string; subtype?: string; user?: string; bot_id?: string; app_id?: string;

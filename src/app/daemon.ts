@@ -115,7 +115,7 @@ import { cronTools } from "./cron-tools";
 import { sourceUseOf, type AgentAdapter } from "../core/agent";
 import { DEFAULT_AGENT, knownAgents, knownCredentialSources, lapseNoticeTargets, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
-import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
+import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys } from "./subscription-keys";
@@ -151,7 +151,7 @@ import { Revocations } from "./revocations";
 import { PluginHost, PortBook } from "./plugin-host";
 import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
-import { messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
+import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
@@ -203,7 +203,7 @@ export interface DaemonDeps {
   /** Where the pets' history searches run, off the daemon's connection. */
   history: HistorySearch;
   openChannels: OpenChannels;
-  /** What checks core's channel kinds' fields a form gives (a Slack app's tokens, with Slack). */
+  /** What checks core's channel kinds' fields a form gives (none of core's kinds has a field to check now). */
   channelChecks: ChannelChecks;
   /** The web UI's signed-in browsers. */
   sessions: SessionStore;
@@ -2628,7 +2628,6 @@ export async function startDaemon(deps: DaemonDeps) {
       throw error;
     }
   };
-  const messengers = messengerSetup();
   // Every new sign-in, by its source's id, whoever asks (the web, the CLI, onboarding): made here only.
   const sourceSignins = new SourceSignins({ flows: signinFlows(sources), apply: applyConfig });
   const onboarding = new Onboarding({
@@ -2705,7 +2704,7 @@ export async function startDaemon(deps: DaemonDeps) {
         onboarding,
         chatWatches,
         // Core's kinds' and the plugins' on (their setup's `watchChats`), as they are at each use.
-        chatWatchers: liveMap(() => new Map([...messengers.chatWatchers, ...plugins.chatWatchers()])),
+        chatWatchers: liveMap(() => plugins.chatWatchers()),
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
         msbShareCheck: (share) => pets.msbShareCheck(share),
@@ -2777,7 +2776,7 @@ export async function startDaemon(deps: DaemonDeps) {
         kindRefusal: channelRegistry.refusal,
         kindPlugin: channelRegistry.needs,
         platformPlugin: (platform) => plugins.offOwner("platform", platform),
-        messengers,
+        resolveChat: memberChats({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),
         platforms: channelRegistry.livePlatforms,
         apply: applyConfig,
         removal,
@@ -3436,7 +3435,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       whatsapp: store.whatsapp,
       records: store,
       history,
-      openChannels: openChannels({ state: store, events, reservedPorts: () => reservedPorts, messengers: channelRegistry.messengers, needs: channelRegistry.needs, kinds: channelRegistry.kinds }),
+      openChannels: openChannels({ events, reservedPorts: () => reservedPorts, messengers: channelRegistry.messengers, needs: channelRegistry.needs, kinds: channelRegistry.kinds }),
       channels: channelRegistry,
       reservations,
       writtenBots,

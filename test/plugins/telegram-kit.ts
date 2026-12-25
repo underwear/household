@@ -132,7 +132,7 @@ export async function telegramHost(api: string, options: { kv?: SqliteStore; res
 export async function telegramChannels(api: string, { state, events, reservations, reservedPorts, houses }: { state: SqliteStore; events: EventLog; reservations?: Pick<BotReservations, "hold" | "take">; reservedPorts?: () => Iterable<number>; houses?: () => readonly House[] }, stops?: (() => unknown)[]) {
   const tg = await telegramHost(api, { kv: state, events, ...(reservations ? { reservations } : {}), ...(houses ? { houses } : {}) });
   stops?.push(() => tg.stop());
-  const open = openChannels({ state, events, messengers: tg.registry.messengers, needs: tg.registry.needs, kinds: tg.registry.kinds, ...(reservedPorts ? { reservedPorts } : {}) });
+  const open = openChannels({ events, messengers: tg.registry.messengers, needs: tg.registry.needs, kinds: tg.registry.kinds, ...(reservedPorts ? { reservedPorts } : {}) });
   return { ...tg, open };
 }
 
@@ -141,11 +141,11 @@ export async function telegramChannels(api: string, { state, events, reservation
  * daemon's) over the fake Bot API at `api`: the channel registry the daemon attaches its plugins to, core's
  * `openChannels` through it, and the outbound override sending Telegram's host to the fake.
  */
-export function telegramDaemonDeps(api: string, { state, events, reservedPorts }: { state: SqliteStore; events: EventLog; reservedPorts?: () => Iterable<number> }) {
+export function telegramDaemonDeps(api: string, { events, reservedPorts }: { state: SqliteStore; events: EventLog; reservedPorts?: () => Iterable<number> }) {
   const channels = new ChannelRegistry();
   return {
     channels,
-    openChannels: openChannels({ state, events, messengers: channels.messengers, needs: channels.needs, kinds: channels.kinds, ...(reservedPorts ? { reservedPorts } : {}) }),
+    openChannels: openChannels({ events, messengers: channels.messengers, needs: channels.needs, kinds: channels.kinds, ...(reservedPorts ? { reservedPorts } : {}) }),
     outbound: { origins: telegramOrigins(api) },
   };
 }

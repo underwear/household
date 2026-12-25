@@ -49,11 +49,13 @@ Bots see only your DM with the app, not your Slack channels, and the app's token
 <details>
 <summary>Set up the Slack app</summary>
 
-1. At [api.slack.com/apps](https://api.slack.com/apps), create an app from Household's [manifest](https://github.com/underwear/household/blob/main/src/channel-adapters/slack/manifest.json) and install it.
+1. At [api.slack.com/apps](https://api.slack.com/apps), create an app from Household's [manifest](https://github.com/underwear/household/blob/main/src/plugins/slack/slack-app-manifest.json) and install it.
 2. Copy the **Bot User OAuth Token** (`xoxb-…`) and create an app-level token (`xapp-…`) with only `connections:write`.
 3. Copy your member ID (profile → **More** → **Copy member ID**); it becomes an owner.
 
 Then add the channel as **Slack Bot DM**. To revoke, remove the channel and delete the app.
+
+Slack comes as a [built-in plugin](../plugins/#built-in-plugins), on by default: with it off, Slack channels wait, kept as they are, until it is on again.
 
 If Slack later refuses the app-level token (revoked, or the app removed), the channel stops receiving: the admin, `house status` and `house doctor` say so, and it receives again as soon as Slack accepts the token.
 

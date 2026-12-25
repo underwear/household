@@ -339,8 +339,9 @@ export async function gateFixture(options: { source?: Source } = {}) {
       return said;
     },
     /** The plugins as the API lists them: id → state (and why, when not working). */
-    // The step-3 gate's plugins (the pilots and the test's own), not Telegram's: the fixture's chat is its, on throughout.
-    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).filter(({ id }) => id !== "telegram").map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
+    // The step-3 gate's plugins (the pilots and the test's own), not the bundled messengers moved in step 4 (Telegram's:
+    // the fixture's chat is its, on throughout; Slack's, on and idle).
+    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).filter(({ id }) => id !== "telegram" && id !== "slack").map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
     status: async () => (await callControl<StatusReport>(f.paths.socket, "/status"))!,
     /** The owner writes to `pet` in the web chat: resolves once it is kept, to its record's id. */
     webWrite: async (pet: string, words: string) => {

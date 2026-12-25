@@ -4,7 +4,8 @@ import { guardedHomes, HomeLocks } from "../../src/app/home-locks";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
-import { channelChecks, messengerSetup } from "../../src/app/channel-fields";
+import { channelChecks } from "../../src/app/channel-fields";
+import { slackActive } from "../plugins/slack-kit";
 import { Crons } from "../../src/app/crons";
 import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { petEnvironment } from "../../src/app/environment";
@@ -135,7 +136,8 @@ function fixture() {
   const times = new CredentialTimes(db, new Uint8Array(32).fill(3), withHttpKinds), tokens = new GeneratedTokens(db, new Uint8Array(32).fill(3), withHttpKinds);
   // As the daemon does: every write noted under the config's lock; reads never note.
   reconcileCredentials(store, times, tokens);
-  const checks = withHttpChecks(channelChecks(slack.url), telegram.url);
+  const slackOn = slackActive(slack.url);
+  const checks = new Map([...withHttpChecks(channelChecks(), telegram.url), ...slackOn.checks]);
   const memory = memoryHost(":memory:", [{ name: "work", pets: [{ name: "sibling" }], features: {} }] as unknown as House[]);
   const handle: ApiHandler = webRoutes({
     // Parked data: stand-ins (app/parked.ts is tested on its own); no credential in what they say.
@@ -147,7 +149,8 @@ function fixture() {
     platforms: withHttpPlatforms(),
     checks,
     features: httpFeatures(),
-    messengers: messengerSetup(slack.url),
+    resolveChat: slackOn.resolveChat,
+
     // Telegram's setup, at the plugin's paths and the ones it had before it was a plugin.
     setupRoutes: telegramSetup.routes(store, () => onboarding, { kinds: withHttpKinds(), platforms: withHttpPlatforms(), checks }),
     apply: async () => { houseInboxes.setHouses((await store.load()).houses); },

@@ -139,6 +139,7 @@ export const CHANNELS: ChannelOption[] = [
     steps: [BOTFATHER, "Paste the token here."],
   },
   {
+    // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Slack's DM until plugins bring their own setup (step 5)
     kind: "slack-private",
     label: "Slack DM",
     description: "A direct message with a Slack app of yours, in your Slack workspace. Bots answer in threads.",

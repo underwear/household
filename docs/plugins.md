@@ -34,6 +34,15 @@ their settings.
   meanwhile, and cards waiting for you are decided in **Approvals** in the admin or with `house approvals`. Turned on
   again, each bot reads on from where it stopped. No other plugin may take its names (the `telegram` owners, its kinds
   of channel) while it is installed, on or off.
+- **Slack** brings [Slack DMs](../channels/#slack): your direct messages with a Slack app of yours, a thread per bot. It
+  is on by default, so a household that talked through Slack before keeps doing so with nothing to change: the same
+  tokens, the same DM, each bot's thread, the cards it posted, and the events it has seen, so none comes twice. It
+  connects only to Slack's own servers (`slack.com`, `files.slack.com`, and the Socket Mode hosts `wss-primary.slack.com`
+  and `wss-backup.slack.com`), so nothing of your app's tokens goes anywhere else. Turned off, its channels stay in your
+  configuration and show that they need the plugin, owners on Slack are nobody's owner meanwhile, and cards waiting for
+  you are decided in **Approvals** in the admin or with `house approvals`. The Slack connector, which lets bots read and
+  write in your Slack workspace with your account, is separate from it: turning the plugin off changes nothing there. No
+  other plugin may take its names (the `slack` owners, its kind of channel) while it is installed, on or off.
 - **HTTP channel** brings [HTTP endpoints](../http-endpoints/): a voice shortcut or a script sends a bot text with a
   token and gets its answer back. It is on by default, so a household that had endpoints before keeps them, with the
   same tokens; it listens on a port only for an endpoint of a workspace whose **HTTP channels** feature is on, and
