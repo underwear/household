@@ -180,9 +180,24 @@ Each bot is one microVM run by microsandbox, version pinned in `infra/microsandb
 is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `StorageRuntime` views);
 `MicrosandboxRuntime` implements it. `app/pet-plane.ts` (`PetPlane`) reconciles wanted bots with running VMs.
 
-- **Images.** Each adapter folder is a Docker build context. A release publishes the images; a release install pulls
-  them, a checkout whose adapter context differs from the release tag builds locally with Docker
-  (`app/agent-images.ts`; `HOUSEHOLD_BUILD_IMAGES=1` forces a build).
+- **Images.** Each adapter folder is a Docker build context. A release publishes the images and their **image lock**
+  (`core/image-lock.ts`): per image, the index digest and each arch's manifest and config digests, read by
+  `scripts/image-lock.ts` in `images.yml`'s last job and embedded by `scripts/build-release.ts` over the committed
+  placeholder `app/release-images.json` (a checkout's: no images). A compiled Household pulls only
+  `<registry>/<image>@<manifest digest>`, and `MicrosandboxRuntime.pullPinned` checks what msb holds against both
+  digests before a VM boots from it; it never builds and never pulls a tag. msb 0.7.13 itself refuses a manifest,
+  config or layer blob that doesn't match its digest, and layers that don't match the config's `diff_ids` (measured
+  against a registry serving tampered blobs). A checkout at a clean release tag pins by that release's published lock
+  (asset `release-images.json`, in `SHA256SUMS`), building if the pull fails; any other checkout builds locally with
+  Docker (`app/agent-images.ts`; `HOUSEHOLD_BUILD_IMAGES=1` forces a build). `images.yml` never pushes over an existing
+  tag: each build leg attests its image's provenance, and an existing tag counts as the release's, on any run (a
+  rerun of all jobs, a new run of the same tag), only when every arch of it is attested by `images.yml` of this
+  repository at the tag's commit on GitHub's runners, under this image's name, its config saying its slot's arch, and
+  labelled with the commit (`gh attestation verify`). Where this run has digests of its own, or a dispatch finds the
+  release's `release-images.json`, they must agree too. The commit is always the run's own `github.sha` (what GitHub
+  writes into every attestation as its source), and the tag must name it. The lock records that commit, and
+  `build-release.ts` refuses a lock of another. GHCR keeps untagged manifests, and installed releases pull them by digest: never put a
+  cleanup policy on these packages.
 - **Identity and launch.** A VM carries two hashes. *Identity* (image, mounts, gateway host and ports) changing means
   a new VM (`recreate`); *launch* (environment: prompt, model, effort, mode, placeholders, token) changing means the
   same VM restarts with the new environment (`relaunch`). `petChange()` decides; reconcile follows it only. A running
@@ -922,6 +937,15 @@ change them in the repository. Calling details of a tool belong in its MCP descr
   is refused.
 - **Version**: one, `version` in `package.json`. A release is a `vX.Y.Z` tag matching it
   (`.github/workflows/release.yml`).
+- **A release whose images job refuses an existing tag.** Rerunning a release (failed jobs or all of them), or
+  running `images.yml` again for the same tag at the same commit, keeps what is there: those images are attested at
+  that commit. It refuses a `household-agent-*:<tag>` tag that is not: one pushed from another commit (the tag moved, a
+  dry run at another commit), by an older workflow without attestations, or by hand; and a `<tag>-<arch>` tag attested
+  at another commit (one with no valid attestation at all is simply built over). Then
+  either bump the patch version and tag again (the safe way: nothing published is touched), or, only when no release
+  of that tag was ever published and nothing installed can have pulled it, delete those tags (and their per-arch
+  tags) from the GHCR packages by hand and run again. Never delete a tag or an untagged manifest of a published
+  release: installed Households pull it by digest.
 
 ## Logs
 
