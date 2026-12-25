@@ -5,9 +5,9 @@ import type { Server } from "bun";
 import { join } from "node:path";
 import { z } from "zod";
 import { brandOf, HouseholdError } from "../core/errors";
-import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel } from "../core/channel";
+import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel, type SeenChat } from "../core/channel";
 import { DoneThen, MayHaveHappened, NotDone } from "../core/approval-records";
-import { channelName, inboxKey, parsePlaceKey, petPlaceKey, shownChatTitle, topicPlaceKey, type ChannelKindSpec } from "../core/channels";
+import { channelName, inboxKey, parsePlaceKey, petPlaceKey, shownChatTitle, topicPlaceKey, type ChannelKindSpec, type FieldCheck, type WatchChats } from "../core/channels";
 import { profileOf } from "../core/agent-profile";
 import { credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { timerMs } from "../core/clock";
@@ -568,7 +568,19 @@ function copyContributions(raw: unknown): Contributions {
       const setupCopy = setup === undefined ? undefined : setup && typeof setup === "object"
         ? Object.fromEntries(propertyNames(setup).map((name) => [name, SETUP_MEMBERS.has(name) ? bound(setup, name) : (setup as Record<string, unknown>)[name]]))
         : setup;
-      out.messenger = { reconcile: bound(value, "reconcile"), ...(setupCopy === undefined ? {} : { setup: setupCopy }) };
+      // Its field checks read once too, kind by field, each check's members bound; anything else kept, for the check to refuse.
+      const checks: unknown = value && typeof value === "object" ? (value as Record<string, unknown>).checks : undefined;
+      const record = (given: unknown) => (given && typeof given === "object" && !Array.isArray(given) ? given as Record<string, unknown> : undefined);
+      const checksCopy = checks === undefined ? undefined : record(checks)
+        ? Object.fromEntries(Object.keys(record(checks)!).map((kind) => {
+          const fields = record(record(checks)![kind]);
+          return [kind, fields ? Object.fromEntries(Object.keys(fields).map((key) => {
+            const check = fields[key];
+            return [key, check && typeof check === "object" ? Object.fromEntries(CHECK_MEMBERS.map((name) => [name, bound(check, name)])) : check];
+          })) : record(checks)![kind]];
+        }))
+        : checks;
+      out.messenger = { reconcile: bound(value, "reconcile"), ...(setupCopy === undefined ? {} : { setup: setupCopy }), ...(checksCopy === undefined ? {} : { checks: checksCopy }) };
     }
     else if (key === "prompt") {
       // Line ends as one: a CR (alone or before a line feed) is a line break, before its text is checked.
@@ -636,7 +648,9 @@ function narrowed(entry: { manifest?: PluginManifest; described?: Described }, w
 const MESSENGER_PROBLEM_MAX = 300;
 
 /** What a messenger's setup may have (`MessengerSetup`): each optional, each a function. */
-const SETUP_MEMBERS: ReadonlySet<string> = new Set(["watch", "checkChat", "botName", "resolveChat"]);
+const SETUP_MEMBERS: ReadonlySet<string> = new Set(["watch", "checkChat", "botName", "resolveChat", "watchChats"]);
+/** A field check's members: each read once from what a messenger gives at activation (`Contributions.messenger.checks`). */
+const CHECK_MEMBERS = ["accept", "identityOf", "identify", "describe"] as const;
 
 /** A messenger's setup as core serves it (`PluginHost.messengerSetup`): each member run as the plugin's code, what it gives checked. */
 export interface WrappedSetup {
@@ -646,6 +660,7 @@ export interface WrappedSetup {
   checkChat?(token: string, chat: string, kind: string): Promise<SetupChat>;
   botName?(token: string, kind: string): Promise<string>;
   resolveChat?(fields: Record<string, string>, member: string, kind: string): Promise<{ chat: string; owner: string; url: string }>;
+  watchChats?: MessengerSetup["watchChats"];
 }
 
 /** One line of a plugin's setup's text as the owner may be shown it: printable, at most `max` characters; empty when it is not text. */
@@ -1462,8 +1477,23 @@ export class PluginHost {
     if (setup !== undefined) {
       if (!setup || typeof setup !== "object") return "its messenger's setup is not an object of functions";
       for (const [name, member] of Object.entries(setup)) {
-        if (!SETUP_MEMBERS.has(name)) return `its messenger's setup has ${JSON.stringify(name.slice(0, 40))}, which is none of watch, checkChat, botName and resolveChat`;
+        if (!SETUP_MEMBERS.has(name)) return `its messenger's setup has ${JSON.stringify(name.slice(0, 40))}, which is none of watch, checkChat, botName, resolveChat and watchChats`;
         if (member !== undefined && typeof member !== "function") return `its messenger's setup's ${name} is not a function`;
+      }
+    }
+    const checks: unknown = given.messenger?.checks;
+    if (checks !== undefined) {
+      if (!checks || typeof checks !== "object" || Array.isArray(checks)) return "its messenger's checks are not its kinds' field checks";
+      const kinds = entry.described?.messenger?.kinds ?? [];
+      for (const [kind, fields] of Object.entries(checks)) {
+        const spec = kinds.find((each) => each.spec.kind === kind)?.spec;
+        if (!spec) return `its messenger checks the fields of ${JSON.stringify(kind.slice(0, 40))}, which is none of its kinds`;
+        if (!fields || typeof fields !== "object" || Array.isArray(fields)) return `its messenger's checks of ${kind} are not field checks by field`;
+        for (const [key, check] of Object.entries(fields as Record<string, unknown>)) {
+          if (key !== spec.chat.key && !spec.fields.some((field) => field.key === key)) return `its messenger checks ${kind}'s field ${JSON.stringify(key.slice(0, 40))}, which that kind does not have`;
+          const members = check && typeof check === "object" ? check as Record<string, unknown> : {};
+          if (typeof members.accept !== "function" || typeof members.identityOf !== "function" || typeof members.describe !== "function" || (members.identify !== undefined && typeof members.identify !== "function")) return `its messenger's check of ${kind}'s field ${key} needs accept(), identityOf() and describe()`;
+        }
       }
     }
     if (given.prompt !== undefined && (typeof given.prompt?.title !== "string" || typeof given.prompt?.text !== "string" || !["bot", "bot-and-helpers"].includes(given.prompt?.for))) return "its prompt needs a title, a text and whom it is for (`bot` or `bot-and-helpers`)";
@@ -2075,7 +2105,78 @@ export class PluginHost {
         return { chat: chat as string, owner: owner as string, url: link.href };
       };
     }
+    if (setup.watchChats) {
+      const watchChats = setup.watchChats;
+      wrapped.watchChats = async (token, options) => {
+        own(options.kind);
+        const said = (chats: unknown) => {
+          if (!gen.alive || options.signal.aborted || !Array.isArray(chats)) return;
+          options.seen(chats.slice(0, 200).flatMap((chat): SeenChat[] => {
+            const { id, title, type, at, by } = chat && typeof chat === "object" ? chat as Record<string, unknown> : {};
+            const word = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 200 && !/[\p{Cc}\s]/u.test(value);
+            if (!word(id) || typeof at !== "number" || !Number.isFinite(at)) return [];
+            return [{ id: id as string, title: typeof title === "string" ? title.slice(0, 512) : "", type: setupLine(type, 40) || "chat", at, ...(word(by) ? { by: by as string } : {}) }];
+          }));
+        };
+        const end: unknown = await run("watchChats", () => watchChats(token, { kind: options.kind, signal: AbortSignal.any([options.signal, gen.controller.signal]), timeoutMs: options.timeoutMs, maxUpdates: options.maxUpdates, seen: said }));
+        if (end !== "timeout" && end !== "full" && end !== "stopped") throw fail("watchChats ended with none of timeout, full and stopped");
+        return end;
+      };
+    }
     return wrapped;
+  }
+
+  /**
+   * How the kinds of the plugins on that pick their chat (`ChannelKindSpec.pickChat`) list the chats a bot no channel
+   * runs sees (their setup's `watchChats`, wrapped), by kind: core's `chatWatchers`' counterpart. Core holds the bot's
+   * lock while one reads.
+   */
+  chatWatchers(): Map<string, WatchChats> {
+    const out = new Map<string, WatchChats>();
+    for (const entry of this.sorted()) {
+      const setup = this.messengerSetup(entry.id);
+      if (typeof setup !== "object" || !setup.watchChats) continue;
+      const watchChats = setup.watchChats;
+      for (const kind of entry.described?.messenger?.kinds ?? []) {
+        if (kind.spec.pickChat !== true || out.has(kind.spec.kind)) continue;
+        out.set(kind.spec.kind, (token, options) => watchChats(token, { kind: kind.spec.kind, ...options }));
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The field checks the messengers of the plugins on gave at activation (`Contributions.messenger.checks`), by kind then
+   * field key, each run as the plugin's code under its activation: refused once it ends (`accept` and `identify` then
+   * reject, never throw), its throw the plugin's (degraded).
+   */
+  activeChecks(): Map<string, Map<string, FieldCheck>> {
+    const out = new Map<string, Map<string, FieldCheck>>();
+    for (const entry of this.sorted()) {
+      const activation = entry.activation;
+      const checks = activation?.gen.alive ? activation.contributions.messenger?.checks : undefined;
+      if (!activation || !checks) continue;
+      for (const [kind, fields] of Object.entries(checks)) {
+        const into = out.get(kind) ?? out.set(kind, new Map()).get(kind)!;
+        for (const [key, check] of Object.entries(fields)) into.set(key, this.wrapCheck(entry, activation.gen, `its messenger's check of ${kind}'s field ${key}`, check));
+      }
+    }
+    return out;
+  }
+
+  /** A field check a plugin gave at activation, each member run in `call` under `gen`: `accept` and `identify` reject. */
+  private wrapCheck(entry: Entry, gen: Generation, what: string, check: FieldCheck): FieldCheck {
+    const sync = <T>(name: string, fn: () => T): T => {
+      try { return this.call(entry.id, gen, `${what} (${name})`, fn); }
+      catch (error) { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; }
+    };
+    const later = <T>(name: string, fn: () => Promise<T>): Promise<T> => Promise.resolve().then(() => this.call(entry.id, gen, `${what} (${name})`, fn)).catch((error: unknown) => { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; });
+    return {
+      accept: (value) => later("accept", () => check.accept(value)),
+      identityOf: (value) => sync("identityOf", () => check.identityOf(value)),
+      ...(check.identify ? { identify: (value: string) => later("identify", () => check.identify!(value)) } : {}),
+      describe: (value) => sync("describe", () => check.describe(value)),
+    };
   }
 
   /** The messenger setup of the plugin on that describes channel kind `kind` (`messengerSetup`), if any. */

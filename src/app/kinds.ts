@@ -51,7 +51,7 @@ function merged(extra: readonly MessengerDescription[]): { kinds: ChannelKinds; 
 }
 
 /** A read-only map whose every read asks `current()`: one object, whatever it holds now. */
-function liveMap<V>(current: () => ReadonlyMap<string, V>): ReadonlyMap<string, V> {
+export function liveMap<V>(current: () => ReadonlyMap<string, V>): ReadonlyMap<string, V> {
   return {
     get size() { return current().size; },
     get: (key) => current().get(key),
@@ -75,6 +75,7 @@ export class ChannelRegistry {
   private contributed: () => ReadonlyMap<string, MessengerContribution> = () => new Map();
   private refused: (kind: string) => string | undefined = () => undefined;
   private needed: (kind: string) => { id: string; label: string; failed?: boolean } | undefined = () => undefined;
+  private active: () => ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> = () => new Map();
 
   /** `coreChecks`: core's kinds' field checks (`channelChecks`); the plugins' come with what they describe. */
   constructor(private readonly coreChecks: ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> = new Map()) {}
@@ -83,8 +84,9 @@ export class ChannelRegistry {
    * The plugins' descriptions and messengers from now on (the plugin host's), and why a kind no plugin on describes
    * is refused (`refusal`: the plugin it needs is off or failed).
    */
-  attach(source: { described(): readonly MessengerDescription[]; messengers(): ReadonlyMap<string, MessengerContribution>; refusal?(kind: string): string | undefined; needs?(kind: string): { id: string; label: string; failed?: boolean } | undefined }): void {
+  attach(source: { described(): readonly MessengerDescription[]; messengers(): ReadonlyMap<string, MessengerContribution>; refusal?(kind: string): string | undefined; needs?(kind: string): { id: string; label: string; failed?: boolean } | undefined; checks?(): ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> }): void {
     this.described = () => source.described();
+    this.active = () => source.checks?.() ?? new Map();
     this.contributed = () => source.messengers();
     this.refused = (kind) => source.refusal?.(kind);
     this.needed = (kind) => source.needs?.(kind);
@@ -97,14 +99,17 @@ export class ChannelRegistry {
   readonly needs = (kind: string): { id: string; label: string; failed?: boolean } | undefined => (this.kinds().has(kind) ? undefined : this.needed(kind));
 
   /**
-   * Every kind's field checks: core's, and those the plugins on describe (each runs as the plugin's code, through
-   * `PluginHost.call`: the host wrapped it), by kind then by field key.
+   * Every kind's field checks: core's, and those the plugins on describe or give at activation (each runs as the
+   * plugin's code, through `PluginHost.call`: the host wrapped it), by kind then by field key.
    */
   readonly checks = (): ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> => {
     const extra = this.described();
     if (extra.length === 0) return this.coreChecks;
     const all = new Map(this.coreChecks);
-    for (const description of extra) for (const { spec, checks } of description.kinds) if (!all.has(spec.kind)) all.set(spec.kind, new Map(Object.entries(checks)));
+    // A plugin's kind: what it described, each field's check replaced by the one its messenger gave at activation (one
+    // that asks its service), while it is on.
+    const active = this.active();
+    for (const description of extra) for (const { spec, checks } of description.kinds) if (!all.has(spec.kind)) all.set(spec.kind, new Map([...Object.entries(checks), ...(active.get(spec.kind) ?? [])]));
     return all;
   };
   /** `checks()` as a map read at every use (the web routes'). */
