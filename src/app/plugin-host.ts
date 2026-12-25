@@ -287,6 +287,11 @@ interface Entry {
   timerFailures: number[];
   /** Its messenger as core holds it (`messengerOf`): one object for the plugin, across its activations. */
   messenger?: MessengerContribution;
+  /**
+   * The bots its messenger was last asked to open channels on (`channelBots`, `<platform>:<bot>`), and while it is being
+   * asked, those of the call before too: the only bots its `holdBot` takes.
+   */
+  toldBots?: ReadonlySet<string>;
   /** Failed as it was turned on because deleted bots' data of it could not be finished: the owner's choice tries again. */
   drainFailed?: true;
   /** On, and its deleted bots' data could not be finished at the last reload. */
@@ -587,6 +592,23 @@ function identityProperty(schema: unknown, depth = 0): string | undefined {
   }
   for (const value of Object.values(record)) { const found = identityProperty(value, depth + 1); if (found) return found; }
   return undefined;
+}
+
+/**
+ * The bots the channels `wanted` run on, as the bot lock keys them (`<platform>:<bot>`): each channel's credential (its
+ * token) by its kind's platform's `botOf`, as the plugin described it (wrapped: one that fails names no bot).
+ */
+function channelBots(entry: { described?: Described }, wanted: readonly WantedChannel[]): Set<string> {
+  const kinds = new Map((entry.described?.messenger?.kinds ?? []).map((kind) => [kind.spec.kind, kind.spec.platform]));
+  const platforms = new Map((entry.described?.messenger?.platforms ?? []).map((platform) => [platform.platform, platform]));
+  const bots = new Set<string>();
+  for (const { config } of wanted) {
+    const platform = kinds.get(config.kind);
+    let bot: unknown;
+    try { bot = platform === undefined ? undefined : platforms.get(platform)?.botOf?.(config.token); } catch { bot = undefined; }
+    if (typeof bot === "string" && bot !== "") bots.add(`${platform}:${bot}`);
+  }
+  return bots;
 }
 
 /**
@@ -1556,10 +1578,9 @@ export class PluginHost {
    * otherwise, so no plugin reaches another messenger's bots (H1). What the plugin gives (its reader's words and `stop`,
    * `waiting`) runs as its code, checked; every lock it holds is let go at its drain's end.
    */
-  // P4.2 must key bots from the live registry's platforms (`PlatformSpec.botOf`, wrapped), not core's: `WrittenBots`,
-  // Onboarding's `reserve`, the one-bot-one-workspace rule (`channelBotKey`, `botKeyProblems`, `checkFields`) and the
-  // chat watches. Until then the config's assignment of a plugin's bot is not weighed by `takeBot`, and `holdBot` takes
-  // the id the plugin names: P4.2 checks it equals `botOf` of the channel's credential.
+  // Core keys bots from the live registry's platforms (`PlatformSpec.botOf`, wrapped): `WrittenBots` (so `takeBot` is
+  // refused a bot the config as written gives a channel or an inbox), the one-bot-one-workspace rule and the chat watches.
+  // `holdBot` takes only a bot one of the channels its messenger was asked to open runs on (`toldBots`).
   private messengerLocks(entry: Entry, gen: Generation, strict: () => void): PluginMessenger {
     const held = new Set<() => void>();
     gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); });
@@ -1603,6 +1624,9 @@ export class PluginHost {
         strict();
         const key = keyOf(bot);
         if (typeof reader?.words !== "function") throw new HouseholdError("a bot's reader says who it is (words())");
+        // Its bot is one a channel it was asked to open names (its credential's `botOf`): never another bot, a plugin's or
+        // core's, read for good under its name.
+        if (!entry.toldBots?.has(key)) throw new HouseholdError("a bot is held for good only for a channel the plugin was asked to open: this bot is none of its channels'");
         const stopped = AbortSignal.any([signal, gen.controller.signal]);
         if (!this.deps.reservations) return stopped.aborted ? undefined : keep(() => {});
         const release = await this.deps.reservations.hold(key, { kind: "channel", words: wordsOf(reader) }, stopped, waiting === undefined ? undefined : told(waiting, "its wait for a bot"));
@@ -1944,12 +1968,18 @@ export class PluginHost {
         let given: unknown;
         // What it is told is made here, as core's work, before any of its code runs.
         const told = narrowed(entry, wanted);
+        // The bots it may hold from now: those of the channels it is asked of. While it is asked (a reload under way), those
+        // of the call before too, so a channel of either, starting meanwhile, is never refused its bot.
+        const bots = channelBots(entry, wanted);
+        entry.toldBots = new Set([...(entry.toldBots ?? []), ...bots]);
         try {
           given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile(told, reserved));
           if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels", entry.id);
         } catch (error) {
           if (error instanceof PluginFailure) this.degrade(entry, error.reason);
           throw error;
+        } finally {
+          entry.toldBots = bots;
         }
         const secrets = wanted.flatMap((channel) => secretFieldValues(entry, channel.config as unknown as { kind: string } & Record<string, unknown>));
         const said = (text: string) => this.messengerProblem(entry, text, secrets);

@@ -5,6 +5,7 @@ import type { Household } from "../core/household";
 import { channelName } from "../core/channels";
 import { NotFoundError, type ConfigStore } from "../infra/config-store";
 import { checkFields, type ChannelChecks } from "./channel-fields";
+import type { Platforms } from "./kinds";
 import type { FoundGroup, WatchBot } from "../core/onboarding";
 import type { Onboarding } from "./onboarding";
 import { PluginFailure, type PluginHost, type WrappedSetup } from "./plugin-host";
@@ -28,6 +29,8 @@ export interface MessengerSetupDeps {
   host: Pick<PluginHost, "messengerSetup" | "label">;
   config: Pick<ConfigStore, "load" | "channelRef">;
   kinds: ChannelKinds;
+  /** The platforms known now (the live registry's): what tells bots apart with `kinds`. */
+  platforms?: Platforms;
   checks: ChannelChecks;
   onboarding: () => Pick<Onboarding, "listen" | "status" | "finish" | "relisten" | "recheck" | "bot">;
 }
@@ -118,7 +121,7 @@ export function messengerSetupRoutes(deps: MessengerSetupDeps) {
   /** A credential as a form gives it, checked as the channel's field `key` is: its value as kept. */
   async function checked(household: Household, house: string, kind: string, given: Record<string, string>): Promise<Record<string, string>> {
     if (!household.houses.some((each) => each.name === house)) throw Object.assign(new HouseholdError(`unknown workspace '${house}'`), { status: 404 });
-    const { own } = await checkFields(deps.kinds, deps.checks, kind, given, { household, house, ref: (read, name, index) => deps.config.channelRef(read, name, index) });
+    const { own } = await checkFields(deps.kinds, deps.checks, kind, given, { household, house, ref: (read, name, index) => deps.config.channelRef(read, name, index), ...(deps.platforms ? { platforms: deps.platforms } : {}) });
     return own;
   }
 

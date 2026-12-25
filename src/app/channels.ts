@@ -10,7 +10,7 @@ import type { House, Pet } from "../core/household";
 import type { EventLog } from "../infra/event-log";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { OpenChannels } from "./chat";
-import { channelBotKey, knownChannelKinds } from "./kinds";
+import { channelBotKey, CORE_KNOWN, knownChannelKinds } from "./kinds";
 import type { BotReservations } from "./bot-reservations";
 
 export interface ChannelDeps {
@@ -126,7 +126,7 @@ function telegramMessenger({ state, events, telegramApi, reservations }: Pick<Ch
         }
         telegramChats.add(address);
         tokens.set(id, token);
-        const lock = channelBotKey(config.kind, token);
+        const lock = channelBotKey(CORE_KNOWN, config.kind, token);
         // Who the bot's poller is, as the lock names it: read live (the bot kept while its workspace or channel changes).
         if (!nextNames.has(token)) nextNames.set(token, `workspace ${house.name}'s channel ${channelName(knownChannelKinds(), config)}`);
         const reader = { kind: "channel" as const, words: () => names.get(token) ?? "a channel of this Household" };

@@ -6,7 +6,7 @@ import { openChannels } from "../../src/app/channels";
 import { Chat } from "../../src/app/chat";
 import { ChatWatches, type WatchedBot } from "../../src/app/chat-watches";
 import { Dialogs } from "../../src/app/dialogs";
-import { channelBotKey, knownChannelKinds } from "../../src/app/kinds";
+import { channelBotKey, CORE_KNOWN, knownChannelKinds } from "../../src/app/kinds";
 import { Onboarding } from "../../src/app/onboarding";
 import type { SeenChat } from "../../src/core/channel";
 import type { ChannelConfig, WatchChats } from "../../src/core/channels";
@@ -178,7 +178,7 @@ test("the setup's wait for a bot and a list of its groups take it from each othe
     },
     checkGroup: async (_token, chat) => ({ id: chat, title: "Home", problems: [] }),
     apply: async () => {},
-    reserve: async (kind, token, stop) => reservations.take(channelBotKey(kind, token)!, { kind: "setup", stop: (why) => void stop(why) }),
+    reserve: async (kind, token, stop) => reservations.take(channelBotKey(CORE_KNOWN, kind, token)!, { kind: "setup", stop: (why) => void stop(why) }),
   });
   stops.push(() => onboarding.stopAll());
   const listen = onboarding.listen(TOKEN, "lab", "telegram-dm", "@bot");

@@ -998,7 +998,7 @@ export async function startDaemon(deps: DaemonDeps) {
   // One reader per messenger bot (`BotReservations`), and what the config as last written gives a channel or an inbox
   // (`WrittenBots`): a list of a bot's groups or the setup's wait never gets the lock of a bot so given, and stops the
   // moment a config write gives it so (`followWrittenConfig`, whatever wrote it).
-  const writtenBots = deps.writtenBots ?? new WrittenBots();
+  const writtenBots = deps.writtenBots ?? new WrittenBots(channelRegistry);
   const reservations = deps.reservations ?? new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
   await followWrittenConfig(config, writtenBots, reservations).catch(() => undefined); // a config that cannot be read: the first reload says so
   /**
@@ -2543,7 +2543,10 @@ export async function startDaemon(deps: DaemonDeps) {
     // A plugin's kind of group is watched for its group too; core's kinds as ever (undefined).
     needsGroup: (kind) => (plugins.setupFor(kind) ? channelRegistry.kinds().get(kind)?.audience === "group" : undefined),
     reserve: async (kind, token, stop) => {
-      const bot = channelBotKey(kind, token);
+      // A plugin's setup takes the bot's lock itself, in its watch (`MessengerSetup.watch`, `ctx.messenger.takeBot`): core
+      // takes it here for its own kinds, the bot told apart by the live registry.
+      if (plugins.setupFor(kind)) return () => {};
+      const bot = channelBotKey(channelRegistry, kind, token);
       // Only a bot the config as written gives nothing: checked by the lock as it would grant it (`WrittenBots`).
       if (bot === undefined) return () => {};
       return reservations.take(bot, { kind: "setup", stop: (why) => void stop(why) });
@@ -2635,7 +2638,7 @@ export async function startDaemon(deps: DaemonDeps) {
         approvalRoutes: (request, surface) => approvalRouter(request, surface),
         pluginRoutes: (request, surface) => pluginRouter(request, surface),
         // A sideworker's path names its parent's data (as its tools do); memory's old paths still answer, for one release.
-        setupRoutes: messengerSetupRoutes({ host: plugins, config, kinds: channelRegistry.liveKinds, checks: channelRegistry.liveChecks, onboarding: () => onboarding }),
+        setupRoutes: messengerSetupRoutes({ host: plugins, config, kinds: channelRegistry.liveKinds, platforms: channelRegistry.livePlatforms, checks: channelRegistry.liveChecks, onboarding: () => onboarding }),
         pluginOwnerApi: pluginOwnerApi({ host: plugins, config, helperOf: (house, pet) => sideworkers.worker(house, pet)?.parent, aliases: Object.values(LEGACY_GRANTS).flatMap((grant) => grant.botRoutes ?? []) }),
         features,
         chatRoutes: chatRoutes({
@@ -3215,7 +3218,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   // The kinds the config is parsed with and the messengers channels open through: core's and the plugins' on.
   const checks = channelChecks(telegramApi);
   const channelRegistry = new ChannelRegistry(checks);
-  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents(), undefined, channelRegistry.platforms)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
+  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents(), undefined, channelRegistry.platforms, channelRegistry.kinds)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
   const signalled = Promise.withResolvers<void>();
   let stopping = false;
   const onSignal = (name: string) => {
@@ -3268,8 +3271,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   })();
   try { marker.beginStart(localOn); } catch { /* the marker cannot be written: this start is not kept */ }
   if (marker.loopNotLocal()) events.error(START_LOOP_WORDS);
-  // One lock per messenger bot, for the channels' pollers and for the daemon's other readers alike.
-  const writtenBots = new WrittenBots();
+  // One lock per messenger bot, for the channels' pollers and for the daemon's other readers alike, its bots told apart by
+  // the live registry (a plugin's while it is on).
+  const writtenBots = new WrittenBots(channelRegistry);
   const reservations = new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
   try {
     daemon = await startDaemon({

@@ -7,7 +7,7 @@ import type { FoundGroup, WatchBot } from "../core/onboarding";
 import { fieldIssueMessage, UNKNOWN_FIELD, type ConfigIssue } from "../core/workspace-problems";
 import { ConfigInvalid } from "../infra/config-schema";
 import type { AlsoChannel } from "../infra/config-store";
-import { channelBotKey, inboxBotKey, knownChannelKinds } from "./kinds";
+import { channelBotKey, inboxBotKey, knownChannelKinds, knownPlatforms, type KnownBots, type Platforms } from "./kinds";
 
 /** What checks each kind's fields that have a check: by kind, then by field key. */
 export type ChannelChecks = ReadonlyMap<string, ReadonlyMap<string, FieldCheck>>;
@@ -110,15 +110,18 @@ export const builtinRefusal = (label: string) => `${label} is built in: every wo
  * token. The config's own check (`botKeyProblems`, under its write lock) holds the same rule for what is written.
  * Each of those is named by its id as `household` has it (`ref`: the store's `channelRef`), taken before any check
  * waits on a service: one changed meanwhile (its token replaced) is stale under the write lock, and the edit refused.
+ * Bots are told apart by `kinds` and `platforms` (core's unless given): a running Household's, the plugins' on with them.
  */
 export async function checkFields(
   kinds: ChannelKinds,
   checks: ChannelChecks,
   kind: string,
   given: Record<string, string>,
-  { household, house, chat, ref }: { household: Household; house: string; chat?: string; ref: (household: Household, house: string, index: number) => string },
+  { household, house, chat, ref, platforms = knownPlatforms() }: { household: Household; house: string; chat?: string; ref: (household: Household, house: string, index: number) => string; platforms?: Platforms },
 ): Promise<{ own: Record<string, string>; also: AlsoChannel[] }> {
   const own: Record<string, string> = { ...given };
+  // Bots told apart by the kinds and platforms known now (a plugin's, while it is on: its `botOf`, wrapped).
+  const known: KnownBots = { kinds: () => kinds, platforms: () => platforms };
   const also: AlsoChannel[] = [];
   const spec = kinds.get(kind);
   if (spec?.builtin) throw new HouseholdError(builtinRefusal(spec.label));
@@ -137,7 +140,7 @@ export async function checkFields(
     const accepted = await check.accept(value);
     own[key] = accepted.value;
     // The bot it names, as every kind of its messenger and the inboxes tell it: one bot, one reader, one workspace.
-    const bot = key === "token" ? channelBotKey(kind, accepted.value) : undefined;
+    const bot = key === "token" ? channelBotKey(known, kind, accepted.value) : undefined;
     for (const other of household.houses) {
       for (const inbox of other.inboxes ?? []) {
         if (bot !== undefined && inboxBotKey(inbox.source) === bot) throw new HouseholdError(`${accepted.shown} is the bot workspace ${other.name}'s inbox ${inbox.name} reads, and an inbox's bot serves only it: use another bot`);
@@ -148,7 +151,7 @@ export async function checkFields(
         const theirs = channelField(channel, key);
         if (typeof theirs !== "string") continue;
         // Of its own kind by the kind's check; of another kind of the same messenger by the bot both name (a DM's bot in a group).
-        const same = channel.kind === kind ? (check.identityOf(theirs) ?? await check.identify?.(theirs)) === accepted.identity : bot !== undefined && channelBotKey(channel.kind, theirs) === bot;
+        const same = channel.kind === kind ? (check.identityOf(theirs) ?? await check.identify?.(theirs)) === accepted.identity : bot !== undefined && channelBotKey(known, channel.kind, theirs) === bot;
         if (!same) continue;
         if (other.name !== house) throw new HouseholdError(`${accepted.shown} is workspace ${other.name}'s bot, and a bot serves one workspace`);
         if (channel.chat !== chat && theirs !== accepted.value) also.push({ id: ids.get(other.name)![index]!, chat: channel.chat, fields: { [key]: accepted.value } });

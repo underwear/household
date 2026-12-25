@@ -3,7 +3,7 @@ import { channelChecks, checkFields } from "../../src/app/channel-fields";
 import { httpDescription, httpRegistry } from "../plugins/http-channel-kit";
 import { describedKinds } from "../../src/core/messenger";
 import { withBuiltinChannels } from "../../src/app/channels";
-import { botKeyProblems, channelBotKey, configCheck, configWarnings, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems, workspaceOwnerProblems } from "../../src/app/kinds";
+import { botKeyProblems, channelBotKey, CORE_KNOWN, configCheck, configWarnings, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems, workspaceOwnerProblems } from "../../src/app/kinds";
 import { pausedWords } from "../../src/core/resource-state";
 import { isTelegramId } from "../../src/channel-adapters/telegram";
 import { audienceOf, ownerPlatformNames, platformOf, type ChannelConfig } from "../../src/core/channels";
@@ -111,8 +111,8 @@ test("the built-in channels: every bot, and every helper of one but a probe, pla
 test("a bot serves one workspace on one token, whatever kind of channel runs it: what a config write would add is said, by bot", () => {
   const workspace = (name: string, channels: { kind: "telegram-dm" | "telegram-group" | "slack-private"; token: string; chat: string }[]): House => ({ name, network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] }, channels: channels.map((channel) => ({ ...channel, pets: [] })) });
   const A = `4242:${"A".repeat(35)}`, B = `4242:${"B".repeat(35)}`;
-  expect(channelBotKey("telegram-group", ` ${A} `)).toBe("telegram:4242");
-  expect(channelBotKey("slack-private", "xoxb-1")).toBeUndefined();
+  expect(channelBotKey(CORE_KNOWN, "telegram-group", ` ${A} `)).toBe("telegram:4242");
+  expect(channelBotKey(CORE_KNOWN, "slack-private", "xoxb-1")).toBeUndefined();
   expect(inboxBotKey({ kind: "telegram-bot", token: B })).toBe("telegram:4242");
   expect(inboxBotKey({ kind: "rss" })).toBeUndefined();
   expect(botKeyProblems([workspace("work", [{ kind: "telegram-dm", token: A, chat: "1" }, { kind: "telegram-group", token: A, chat: "-100123456789" }])])).toEqual([]);

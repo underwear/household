@@ -1175,17 +1175,27 @@ describe("the frozen messenger contract (messenger@1) on the host", () => {
 });
 
 describe("ctx.messenger: the bot lock with the plugin's registered platform (p4-design.md §4.9, H1)", () => {
-  const platform = (name: string) => ({ platform: name, label: name, icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "User" }, valid: () => true });
+  // A credential names its bot as it is (`botOf`): the token "42" is bot 42's.
+  const platform = (name: string) => ({ platform: name, label: name, icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "User" }, valid: () => true, botOf: (credential: string) => (credential.startsWith("none") ? undefined : credential) });
   const kind = (lib: PluginLib, name: string, on: string) => ({ spec: { kind: name, platform: on, audience: "private", label: name, description: "A chat.", chat: { key: "chat", label: "Chat" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }) });
-  /** A messenger plugin `id` on `platforms` (one kind on each, `<platform>-chat`), its ctx handed out. */
-  async function locks(platforms: string[], reservations = new BotReservations(50)) {
+  const house = { name: "work", pets: [{ name: "sibling" }], channels: [], features: {}, people: { owners: [] } } as unknown as House;
+  /** Channels of `kind` on the bots `tokens` name, as core asks a messenger to open them. */
+  const channelsOn = (kind: string, tokens: string[]): WantedChannel[] => tokens.map((token, index) => ({ id: `work/${kind}:c${index}`, house, key: `${kind}:c${index}`, config: { kind, token, chat: `c${index}`, pets: [] } }));
+  /**
+   * A messenger plugin `id` on `platforms` (one kind on each, `<platform>-chat`), its ctx handed out, asked to open
+   * channels on `bots` of each kind (what its holdBot may take). `during`: run inside its reconcile.
+   */
+  async function locks(platforms: string[], reservations = new BotReservations(50), bots = ["42", "telegram:42", "7", "1", "2", "3"]) {
     let ctx: PluginContext | undefined;
+    const during: { run?: () => void } = {};
     const env = setup({ reservations, bundled: [bundled("rooms", {
       describe: (lib: PluginLib) => ({ messenger: { platforms: platforms.map(platform), kinds: platforms.map((each) => kind(lib, `${each}-chat`, each)) } }),
-      activate: (given: PluginContext) => { ctx = given; return { messenger: { reconcile: () => new Map() } }; },
+      activate: (given: PluginContext) => { ctx = given; return { messenger: { reconcile: () => { during.run?.(); return new Map(); } } }; },
     }, { grants: ["messenger"], provides: { platforms, channelKinds: platforms.map((each) => `${each}-chat`) } })] });
     await start(env.host, on("rooms"));
-    return { ...env, ctx: ctx!, reservations };
+    const tell = (tokens: string[]) => env.host.messengers()[0]!.reconcile(platforms.flatMap((each) => channelsOn(`${each}-chat`, tokens)), new Set());
+    tell(bots);
+    return { ...env, ctx: ctx!, reservations, tell, during };
   }
   const forever = new AbortController().signal;
 
@@ -1205,6 +1215,33 @@ describe("ctx.messenger: the bot lock with the plugin's registered platform (p4-
     release!();
     sneaky!();
     expect(reservations.holderOf("room:42")).toBeUndefined();
+  });
+
+  test("holdBot takes only a bot one of the channels it was asked to open runs on (botOf of its credential)", async () => {
+    const { ctx, reservations, tell } = await locks(["room"], undefined, ["42", "none-of-them"]);
+    // A bot no channel of it names: refused, whoever else holds it or not.
+    await expect(ctx.messenger!.holdBot("43", { words: () => "x" }, forever)).rejects.toThrow("only for a channel the plugin was asked to open");
+    await expect(ctx.messenger!.holdBot("none-of-them", { words: () => "x" }, forever)).rejects.toThrow("only for a channel the plugin was asked to open");
+    expect(reservations.holderOf("room:43")).toBeUndefined();
+    const release = await ctx.messenger!.holdBot("42", { words: () => "poller" }, forever);
+    release!();
+    // Asked again without the channel on bot 42: no longer its to hold; a channel on 43 now is.
+    tell(["43"]);
+    await expect(ctx.messenger!.holdBot("42", { words: () => "x" }, forever)).rejects.toThrow("only for a channel the plugin was asked to open");
+    (await ctx.messenger!.holdBot("43", { words: () => "poller" }, forever))!();
+  });
+
+  test("the reload window: while it is asked again, a channel of the call before or of this one still gets its bot", async () => {
+    const { ctx, tell, during } = await locks(["room"], undefined, ["1"]);
+    const outcomes: Promise<string>[] = [];
+    const hold = (bot: string) => ctx.messenger!.holdBot(bot, { words: () => `poller ${bot}` }, forever).then((release) => { release?.(); return "held"; }, (error: Error) => error.message);
+    // Inside the reload that moves its channel from bot 1 to bot 2: both are its to hold meanwhile.
+    during.run = () => { outcomes.push(hold("1"), hold("2"), hold("9")); };
+    tell(["2"]);
+    delete during.run;
+    expect(await Promise.all(outcomes)).toEqual(["held", "held", expect.stringContaining("only for a channel the plugin was asked to open")]);
+    // Once it is over, only bot 2's.
+    expect([await hold("1"), await hold("2")]).toEqual([expect.stringContaining("only for a channel"), "held"]);
   });
 
   test("several platforms: a bot is named with one of its kinds, and the lock is on that kind's platform", async () => {

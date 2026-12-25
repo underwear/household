@@ -127,28 +127,49 @@ export class ChannelRegistry {
  */
 export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[], kinds: () => ChannelKinds = knownChannelKinds) => new ConfigStore(path, kinds, check, allocations);
 
-/** The inbox sources that read a messenger's bot themselves (its one reader), by source kind: that messenger. */
-const INBOX_BOT_PLATFORMS: ReadonlyMap<string, string> = new Map([["telegram-bot", "telegram"]]);
+/**
+ * What tells bots apart now: the kinds and platforms known (a running Household's registry, with the plugins' on, whose
+ * `botOf` is the plugin's code, wrapped), or core's alone (`CORE_KNOWN`). A plugin's bot is known only while it is on.
+ */
+export interface KnownBots {
+  kinds(): ChannelKinds;
+  platforms(): Platforms;
+}
+/** Core's kinds and platforms alone (no plugin's). */
+export const CORE_KNOWN: KnownBots = { kinds: knownChannelKinds, platforms: knownPlatforms };
 
-/** A bot as Household tells bots apart, `<platform>:<bot>`, from a credential of `platform`; undefined when it cannot tell. */
-const botKey = (platform: string | undefined, credential: string): string | undefined => {
-  const bot = platform === undefined ? undefined : REGISTRY.platforms.get(platform)?.botOf?.(credential);
-  return bot === undefined ? undefined : `${platform}:${bot}`;
+/**
+ * A bot as Household tells bots apart, `<platform>:<bot>`, from a credential of `platform` (its `botOf`, a plugin's
+ * wrapped: one that fails tells nothing); undefined when it cannot tell.
+ */
+const botKey = (platforms: Platforms, platform: string | undefined, credential: string): string | undefined => {
+  let bot: unknown;
+  try { bot = platform === undefined ? undefined : platforms.get(platform)?.botOf?.(credential); } catch { bot = undefined; }
+  return typeof bot === "string" && bot !== "" ? `${platform}:${bot}` : undefined;
 };
-/** The bot a channel of `kind` runs on `token` (`botKey`). */
-export const channelBotKey = (kind: string, token: string): string | undefined => botKey(REGISTRY.kinds.get(kind)?.platform, token);
-/** The bot an inbox source reads itself (`botKey`); undefined for a source that reads no messenger's bot. */
-export const inboxBotKey = (source: { kind: string; token?: unknown }): string | undefined =>
-  typeof source.token === "string" ? botKey(INBOX_BOT_PLATFORMS.get(source.kind), source.token) : undefined;
+/** The bot a channel of `kind` runs on `token` (`botKey`), by the kinds and platforms `known` has now. */
+export const channelBotKey = (known: KnownBots, kind: string, token: string): string | undefined => botKey(known.platforms(), known.kinds().get(kind)?.platform, token);
+/**
+ * The bot an inbox source reads itself (its one reader), as the bot lock keys it, `<platform>:<bot>`: a Telegram bot
+ * source's bot by its token's id, as Telegram's channels name it. Core's own until the inboxes become a plugin
+ * (p4-design.md, step 5), so the lock it takes is the same whether Telegram's plugin is on or not. Undefined for a
+ * source that reads no messenger's bot.
+ */
+export const inboxBotKey = (source: { kind: string; token?: unknown }): string | undefined => {
+  if (source.kind !== "telegram-bot" || typeof source.token !== "string") return undefined;
+  const bot = /^([1-9]\d{0,19}):\S+$/.exec(source.token.trim())?.[1];
+  return bot === undefined ? undefined : `telegram:${bot}`;
+};
 
 /** What in `houses` uses each bot (`channelBotKey`, `inboxBotKey`), in words: "workspace work's channel DM"; the first, by bot. */
-export function botAssignments(houses: readonly House[]): Map<string, string> {
+export function botAssignments(houses: readonly House[], known: KnownBots = CORE_KNOWN): Map<string, string> {
   const used = new Map<string, string>();
+  const kinds = known.kinds();
   for (const house of houses) {
     for (const channel of house.channels) {
       // One this build cannot read runs no bot: its token is only what the file holds there.
-      const bot = REGISTRY.kinds.get(channel.kind)?.builtin || channel.unavailable ? undefined : channelBotKey(channel.kind, channel.token);
-      if (bot !== undefined && !used.has(bot)) used.set(bot, `workspace ${house.name}'s channel ${channelName(REGISTRY.kinds, channel)}`);
+      const bot = kinds.get(channel.kind)?.builtin || channel.unavailable ? undefined : channelBotKey(known, channel.kind, channel.token);
+      if (bot !== undefined && !used.has(bot)) used.set(bot, `workspace ${house.name}'s channel ${channelName(kinds, channel)}`);
     }
     for (const inbox of house.inboxes ?? []) {
       const bot = inboxBotKey(inbox.source);
@@ -159,19 +180,20 @@ export function botAssignments(houses: readonly House[]): Map<string, string> {
 }
 
 /** What in `houses` uses bot `bot`, in words (`botAssignments`); none: nothing. */
-export const botUsedBy = (houses: readonly House[], bot: string): string | undefined => botAssignments(houses).get(bot);
+export const botUsedBy = (houses: readonly House[], bot: string, known: KnownBots = CORE_KNOWN): string | undefined => botAssignments(houses, known).get(bot);
 
 /**
  * A bot serves one workspace, on one token, whatever kind of channel runs it: a channel on a bot another workspace's
  * channel runs, or on another token of a bot its own workspace runs, one line each (the later one). The same token
- * twice across workspaces is `botProblems`'s, a bot an inbox reads `telegramInboxProblems`'s.
+ * twice across workspaces is `botProblems`'s, a bot an inbox reads `telegramInboxProblems`'s. Bots are told apart by
+ * the kinds and platforms `known` has now: a plugin's, while it is on.
  */
-export function botKeyProblems(houses: House[]): string[] {
+export function botKeyProblems(houses: House[], known: KnownBots = CORE_KNOWN): string[] {
   const first = new Map<string, { house: string; token: string }>();
   const problems: string[] = [];
   for (const house of houses) {
     for (const channel of house.channels) {
-      const key = channel.unavailable ? undefined : channelBotKey(channel.kind, channel.token);
+      const key = channel.unavailable ? undefined : channelBotKey(known, channel.kind, channel.token);
       if (key === undefined) continue;
       const seen = first.get(key);
       if (!seen) first.set(key, { house: house.name, token: channel.token });
@@ -300,12 +322,12 @@ export const hostProblems = (host: HostCapacity, houses: House[]) =>
 
 /** The ConfigStore's check beyond the schema: the pets' agents and models, what they are given on this host, the owners. */
 /**
- * What an edit through Household must not add. `platforms`: those known now (a running Household's registry, with the
+ * What an edit through Household must not add. `platforms` and `kinds`: those known now (a running Household's registry, with the
  * plugins' on: an owner on an enabled plugin's platform is no problem); core's when not given.
  */
-export const configCheck = (agents: Agents, host: HostCapacity = hostCapacity(), platforms: () => Platforms = knownPlatforms) => (household: Household) => [
+export const configCheck = (agents: Agents, host: HostCapacity = hostCapacity(), platforms: () => Platforms = knownPlatforms, kinds: () => ChannelKinds = knownChannelKinds) => (household: Household) => [
   ...agentCheck(agents)(household),
   ...hostProblems(host, household.houses),
   ...ownerProblems(platforms(), household.houses),
-  ...botKeyProblems(household.houses),
+  ...botKeyProblems(household.houses, { kinds, platforms }),
 ];
