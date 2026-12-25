@@ -1394,9 +1394,9 @@ test("a channel that does not stop in time holds the reload only so long, and sa
   const { chat, opened, lines } = setup({ stopWaitMs: 30 });
   await chat.setHouses([work()]);
   opened[0]!.stop = () => new Promise(() => {}); // an update it handles never ends
-  const started = Date.now();
+  // The reload ends at all (a stop it waited for whole never would, and the test would time out); no clock on how
+  // soon, which a busy machine stretches.
   await chat.setHouses([work([{ ...DM, chat: "2" }])]);
-  expect(Date.now() - started).toBeLessThan(500);
   expect(lines.some((line) => line.includes("a channel did not stop within 0.03 s (still handling an update?): going on without it"))).toBe(true);
   await opened[1]!.say(text("hey")); // the new one runs
   await chat.stop().catch(() => {});

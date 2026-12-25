@@ -144,12 +144,15 @@ test("a detached loop after its call settled is refused and parked: it turns abo
   let turns = 0;
   let running = true;
   let kvRefused: string | undefined;
+  /** Its requests, numbered as it makes them (each to /loop/<n>): those made once it was off must never reach the server. */
+  let made = 0;
+  const loops = () => served.filter((path) => path.startsWith("/loop/"));
   const f = host({
     activate: (ctx) => {
       // Started in activate and left running: once the plugin is off, a continuation of a settled call.
       void (async () => {
         while (running) {
-          try { await ctx.net!.fetch!("https://api.example.org/loop"); await ctx.timers.sleep(5); } catch {
+          try { await ctx.net!.fetch!(`https://api.example.org/loop/${++made}`); await ctx.timers.sleep(5); } catch {
             turns++;
             try { ctx.kv!.set("calendar.loop", "x"); } catch (error) { kvRefused = (error as Error).message; }
             await ctx.timers.sleep(5).catch(() => {});
@@ -159,12 +162,10 @@ test("a detached loop after its call settled is refused and parked: it turns abo
     },
   });
   await f.start();
-  await Bun.sleep(50);
-  expect(served.filter((path) => path === "/loop").length).toBeGreaterThan(0);
+  await waitFor(() => loops().length > 0); // its requests cross a socket
   await f.plugins.reconcile({ cal: { enabled: false } });
-  // What was under way as it ended has landed by now; nothing after.
-  await Bun.sleep(50);
-  const before = served.filter((path) => path === "/loop").length;
+  // One under way as it ended may still land (a slow machine takes a while over it); none made after it.
+  const madeBefore = made;
   const started = Date.now();
   // The event loop answers at once while the loop is parked.
   for (let index = 0; index < 5; index++) {
@@ -178,9 +179,10 @@ test("a detached loop after its call settled is refused and parked: it turns abo
   expect(turns).toBeGreaterThanOrEqual(1);
   expect(turns).toBeLessThanOrEqual(3);
   expect(kvRefused).toBe("plugin Cal is turned off");
-  // Nothing more reached the server once it was off.
+  // Nothing made once it was off reached the server.
   await Bun.sleep(50);
-  expect(served.filter((path) => path === "/loop").length).toBe(before);
+  expect(made).toBeGreaterThan(madeBefore);
+  expect(loops().filter((path) => Number(path.slice("/loop/".length)) > madeBefore)).toEqual([]);
   await f.plugins.stopAll();
 }, 10_000);
 

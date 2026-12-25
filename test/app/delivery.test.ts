@@ -201,7 +201,9 @@ test("a refused message is retried with growing waits, and the reason is logged 
     await waitFor(() => has("message delivered") === 1);
     expect(sent.map((attempt) => attempt.text)).toEqual(["hi", "hi", "hi", "hi", "hi"]);
     const waits = sent.slice(1).map((attempt, i) => attempt.at - sent[i]!.at);
-    expect(waits[3]!).toBeGreaterThan(waits[0]! * 3); // 10, 20, 40, 80 ms
+    // Each at least its own wait, 10, 20, 40, 80 ms (a ms off for the clock's rounding). A busy machine only makes a wait
+    // longer, and by about as much for each, so their ratio says nothing there; a lower bound holds whatever the load.
+    waits.forEach((wait, i) => expect(wait).toBeGreaterThanOrEqual(10 * 2 ** i - 1));
     expect(has("message kept in queue (the input box is not empty)")).toBe(1);
   } finally {
     delivery.stop();
