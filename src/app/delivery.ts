@@ -3,7 +3,7 @@ import { parsePlaceKey } from "../core/channels";
 import { effectivePetHome } from "../core/household";
 import { fetched } from "../core/attachment";
 import { block, CLOCK_TAG, tagFreeJson } from "../core/tags";
-import { sendRecord, type Exec, type ScreenDialog, type SendResult } from "../core/agent";
+import { sendOutcome, sendRecord, type Exec, type ScreenDialog, type SendResult } from "../core/agent";
 import type { AgentEvent, DialogKind, TurnProgress } from "../core/agent-events";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -1389,10 +1389,9 @@ export class Delivery {
             result = { status: "stuck", reason: "scheduled submission failed; outcome uncertain" };
           }
         }
-        // Stuck only because a command was refused before it ran (a backup froze the VM, a fence), with nothing typed yet
-        // (`sendRecord`): kept for a retry after it, never failed. Once anything was typed, stuck stands.
-        const unrun = result.status === "stuck" ? record?.retrySafe() : undefined;
-        if (unrun) result = { status: "refused", reason: unrun === "frozen" ? "its VM is paused for a backup; nothing was typed" : "sending was stopped before anything was typed" };
+        // Stuck only because a typing command was refused before it ran (a backup froze the VM, a fence), with nothing
+        // typed yet (`sendRecord`): kept for a retry after it, never failed. Once anything was typed, stuck stands.
+        result = sendOutcome(result, record);
         if (typed.accepted) result = { status: "sent" };
         box.sending = [];
         if (result.status !== "sent") box.awaiting = box.awaiting.filter(message => !scheduled.includes(message));

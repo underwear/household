@@ -21,10 +21,11 @@ export interface ExecMark { writes?: true }
 
 /**
  * The commands of one `send`, as they went (`exec`, what the driver is given): whether a retry is safe though the
- * driver said `stuck`. It is only when a command was refused before it ran (`fenced`, or `unrun`: its VM frozen for a
- * backup) and no command its driver marks as writing input (`ExecMark.writes`) was spawned at all, one still in
- * flight or that threw counting as spawned: nothing was typed. Then why: `frozen` or `fenced`. Otherwise what was typed
- * may sit in the input, and `stuck` stands (a retry would type it twice).
+ * driver said `stuck`. It is only when a command its driver marks as writing input (`ExecMark.writes`) was refused
+ * before it ran (`fenced`, or `unrun`: its VM frozen for a backup) and no such command was spawned at all, one still in
+ * flight or that threw counting as spawned: nothing was typed. Then why: `frozen` or `fenced`. Otherwise `stuck`
+ * stands (a retry could type twice what may sit in the input). Fail-safe: a refusal of an unmarked command never
+ * counts, so a driver that marks nothing keeps its own `stuck`.
  */
 export function sendRecord(exec: Exec): { exec: Exec; retrySafe(): "frozen" | "fenced" | undefined } {
   let refused: "frozen" | "fenced" | undefined;
@@ -41,10 +42,20 @@ export function sendRecord(exec: Exec): { exec: Exec; retrySafe(): "frozen" | "f
     }
     const unrun = result.fenced === true || result.unrun === true;
     if (writes) { writing--; if (!unrun) typed = true; }
-    if (unrun) refused ??= result.unrun ? "frozen" : "fenced";
+    if (writes && unrun) refused ??= result.unrun ? "frozen" : "fenced";
     return result;
   };
   return { exec: recorded, retrySafe: () => (typed || writing > 0 ? undefined : refused) };
+}
+
+/**
+ * What a send's outcome is, its commands as `record` kept them: a `stuck` that `retrySafe` allows becomes `refused`
+ * (kept, retried), every other result stays as the driver said.
+ */
+export function sendOutcome(result: SendResult, record: Pick<ReturnType<typeof sendRecord>, "retrySafe"> | undefined): SendResult {
+  const unrun = result.status === "stuck" ? record?.retrySafe() : undefined;
+  if (!unrun) return result;
+  return { status: "refused", reason: unrun === "frozen" ? "its VM is paused for a backup; nothing was typed" : "sending was stopped before anything was typed" };
 }
 
 /** A public model picker entry, with the exact id passed back to the agent. */
