@@ -138,7 +138,7 @@ export class ApprovalService {
   private readonly log: (line: string) => void;
   private readonly live = new Map<string, Live>();
   /** The executors of durable records and their operations, by `provider/operation@version`: bound while their provider is made. */
-  private readonly bound = new Map<string, { descriptor: ApprovalOperationDescriptor; executor: ApprovalExecutor }>();
+  private readonly bound = new Map<string, { descriptor: ApprovalOperationDescriptor; executor: ApprovalExecutor; owner: string }>();
   private stopped = false;
   private stopSweep?: () => void;
   /**
@@ -162,11 +162,16 @@ export class ApprovalService {
 
   /**
    * The executor of a provider's operation at a version, bound as its provider is made (again as it is made again):
-   * what its durable records are carried out by. Returns how to unbind it (only itself).
+   * what its durable records are carried out by. `owner` is whose code it is (`core`, or `plugin:<id>`): the same owner
+   * binding the key again replaces its own executor (its next generation), and any other owner is refused, with a throw,
+   * so no plugin ever carries out what another owner's records were approved for (D15). Returns how to unbind it (only
+   * itself).
    */
-  bind(descriptor: ApprovalOperationDescriptor, executor: ApprovalExecutor): () => void {
+  bind(descriptor: ApprovalOperationDescriptor, executor: ApprovalExecutor, owner = "core"): () => void {
     const key = `${descriptor.provider}/${descriptor.id}@${descriptor.version}`;
-    const entry = { descriptor, executor };
+    const held = this.bound.get(key);
+    if (held && held.owner !== owner) throw new HouseholdError(`${key} is carried out by ${held.owner === "core" ? "Household itself" : held.owner}: ${owner} may not carry it out too`);
+    const entry = { descriptor, executor, owner };
     this.bound.set(key, entry);
     return () => { if (this.bound.get(key) === entry) this.bound.delete(key); };
   }
