@@ -63,6 +63,11 @@ export interface PluginRecords {
   get(id: string): PluginRecord | undefined;
   put(record: Omit<PluginRecord, "removedAt">): void;
   markRemoved(id: string, at: number): void;
+  /**
+   * `id` claimed connector kinds `kinds` (added with them): every other row, removed ones included, names them no more,
+   * so a kind is one plugin's alone (D15: an old row never takes back a kind another plugin's accounts now use).
+   */
+  claimConnectors?(id: string, kinds: readonly string[]): void;
   /** The plugins whose code was removed (their rows and data kept). */
   removedRecords?(): PluginRecord[];
   /**
@@ -172,6 +177,19 @@ export class SqlitePluginRecords implements PluginRecords {
       "INSERT INTO plugins (id, source, version, digest, grants, override, added_at, removed_at, bot_data) VALUES (?, 'local', ?, ?, ?, ?, ?, NULL, ?) ON CONFLICT (id) DO UPDATE SET version = excluded.version, digest = excluded.digest, grants = excluded.grants, override = excluded.override, added_at = excluded.added_at, removed_at = NULL, bot_data = excluded.bot_data",
       [record.id, record.version, record.digest, grantsJson(record), record.override ? 1 : 0, record.addedAt, record.botData === undefined ? null : record.botData ? 1 : 0],
     );
+  }
+
+  claimConnectors(id: string, kinds: readonly string[]): void {
+    this.ready();
+    if (kinds.length === 0) return;
+    this.db.transaction(() => {
+      for (const row of this.db.query<Row, [string]>("SELECT * FROM plugins WHERE id != ?").all(id)) {
+        const record = recordOf(row);
+        if (!record.connectors?.some((kind) => kinds.includes(kind))) continue;
+        const connectors = record.connectors.filter((kind) => !kinds.includes(kind));
+        this.db.run("UPDATE plugins SET grants = ? WHERE id = ?", [grantsJson({ ...record, connectors }), record.id]);
+      }
+    }).immediate();
   }
 
   markRemoved(id: string, at: number): void {

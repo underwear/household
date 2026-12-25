@@ -622,8 +622,6 @@ export class PluginHost {
   private readonly outbound: OutboundIO;
   private recordsProblem: string | undefined;
   private readonly now: () => number;
-  /** The connector kinds Household keeps something of, as read at the start (`keptKinds`). */
-  private kept: ReadonlySet<string> | undefined;
   /** The record of the plugin call each piece of plugin code runs under (§2.6): what ctx is let through for. */
   private readonly calls = new AsyncLocalStorage<CallRecord>();
   /** Refused ctx promises waiting to reject (`park`), and timers waiting for a window to close: cleared at the host's stop. */
@@ -854,7 +852,9 @@ export class PluginHost {
     }
     let records: PluginRecord[] = [];
     try { records = [...this.deps.records.list(), ...(this.deps.records.removedRecords?.() ?? [])]; } catch { /* unknown: no local owner */ }
-    return records.find((record) => record.connectors?.includes(kind))?.id;
+    // One owner: more than one row naming it (rows from before a claim dropped the others) is no one's, so taken.
+    const owners = new Set(records.filter((record) => record.connectors?.includes(kind)).map((record) => record.id));
+    return owners.size === 1 ? [...owners][0] : undefined;
   }
 
   /**
@@ -875,7 +875,7 @@ export class PluginHost {
       if (kept === undefined) return `the connector kind ${kind} can't be checked: Household's records of the connectors it keeps can't be read`;
       if (!kept.has(kind)) continue;
       const owner = this.keptKindOwner(kind);
-      if (owner !== manifest.id) return `the connector kind ${kind} is ${owner ? `plugin ${this.label(owner)}'s` : "taken"}: Household keeps its accounts or waiting changes${owner ? "" : " from before, of no plugin installed"}`;
+      if (owner !== manifest.id) return `the connector kind ${kind} is ${owner ? `plugin ${this.label(owner)}'s` : "taken"}: Household keeps its accounts or waiting changes${owner ? "" : ", and no one plugin (installed or removed) is theirs"}`;
     }
     for (const source of own.sources) if (coreSources.has(source)) return `the credential source ${source} is Household's own`;
     for (const other of others) {
@@ -893,13 +893,11 @@ export class PluginHost {
     return undefined;
   }
 
-  /** The connector kinds Household keeps something of (`keptConnectorKinds`), read once, at the first need. */
+  /** The connector kinds Household keeps something of (`keptConnectorKinds`), as they are now. */
   private keptKinds(): ReadonlySet<string> | undefined {
-    if (!this.kept) {
-      try { this.kept = new Set(this.deps.keptConnectorKinds?.() ?? []); }
-      catch (error) { this.deps.log.error(`plugins: the connector kinds Household keeps could not be read (${this.redact((error as Error).message)}): every connector plugin is refused until they can be`); return undefined; }
-    }
-    return this.kept;
+    // Read at each check, never cached: a kind whose accounts were made since the start is kept from then on.
+    try { return new Set(this.deps.keptConnectorKinds?.() ?? []); }
+    catch (error) { this.deps.log.error(`plugins: the connector kinds Household keeps could not be read (${this.redact((error as Error).message)}): every connector plugin is refused until they can be`); return undefined; }
   }
 
   /**

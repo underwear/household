@@ -132,6 +132,8 @@ export class PluginInstalls {
       renameSync(dir, target);
       const record = { id: manifest.id, version: manifest.version, digest, grants: manifest.grants, override: staged.override, addedAt: this.now(), botData: manifest.provides.botData === true, ...(manifest.outbound?.length ? { outbound: manifest.outbound.map(formatOutboundEntry) } : {}), ...(manifest.provides.connectors?.length ? { connectors: [...manifest.provides.connectors] } : {}) };
       this.deps.records.put(record);
+      // Its kinds are its alone from now on: no other row (a removed plugin's) names them any more (D15).
+      if (record.connectors?.length) this.deps.records.claimConnectors?.(record.id, record.connectors);
       this.deps.host.installedLocal(record);
       return record;
     } finally {

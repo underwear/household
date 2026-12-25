@@ -87,7 +87,7 @@ test("the kinds Household keeps: its approvals' connector providers and its conn
 });
 
 /** A host and the installs of a scratch state dir, Household's names and the kinds it keeps given. */
-function setup(options: { bundled?: BundledPlugin[]; kept?: string[]; store?: SqliteStore; stateDir?: string; keptFails?: boolean } = {}) {
+function setup(options: { bundled?: BundledPlugin[]; kept?: string[] | (() => string[]); store?: SqliteStore; stateDir?: string; keptFails?: boolean } = {}) {
   const stateDir = options.stateDir ?? tempDir();
   const store = options.store ?? new SqliteStore(":memory:");
   const lines: string[] = [];
@@ -95,7 +95,7 @@ function setup(options: { bundled?: BundledPlugin[]; kept?: string[]; store?: Sq
     stateDir, version: "0.21.3", bundled: options.bundled ?? [], records: store.plugins, log: { info() {}, warn() {}, error: (line) => lines.push(line) }, redact: (text) => text,
     reservedIds: () => [], houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     coreNames: () => ({ kinds: [], platforms: [], connectors: ["mail", "whatsapp"], credentialSources: ["claude-signin", "codex-chatgpt"] }),
-    keptConnectorKinds: () => { if (options.keptFails) throw new Error("no such table"); return options.kept ?? []; },
+    keptConnectorKinds: () => { if (options.keptFails) throw new Error("no such table"); return typeof options.kept === "function" ? options.kept() : options.kept ?? []; },
   });
   const volume = tempDir();
   const installs = new PluginInstalls({ stateDir, host, records: store.plugins, guarded: async () => [{ path: volume, refusal: "a bot's" }] });
@@ -128,7 +128,7 @@ describe("reserved connector kinds and credential sources, at add and at load (D
   test.each([
     ["a kind Household runs (mail)", connector("jmap", ["mail"]), "the connector kind mail is Household's own"],
     ["a kind Household runs (whatsapp)", connector("chats", ["whatsapp"]), "the connector kind whatsapp is Household's own"],
-    ["a kind with waiting changes or a list, no plugin's", connector("cal", ["cal"]), "the connector kind cal is taken: Household keeps its accounts or waiting changes from before, of no plugin installed"],
+    ["a kind with waiting changes or a list, no plugin's", connector("cal", ["cal"]), "the connector kind cal is taken: Household keeps its accounts or waiting changes, and no one plugin (installed or removed) is theirs"],
     ["a sign-in's id", manifest("keys", { grants: ["credential-source"], provides: { credentialSources: [{ id: "claude-signin", hosts: ["api.example.org"] }] } }), "the credential source claude-signin is Household's own"],
     ["a sign-in marker's name", manifest("keys", { grants: ["credential-source"], provides: { credentialSources: [{ id: "codex-chatgpt", hosts: ["api.example.org"] }] } }), "the credential source codex-chatgpt is Household's own"],
   ])("refused at add and at load: %s", async (_name, raw, words) => {
@@ -183,5 +183,35 @@ describe("reserved connector kinds and credential sources, at add and at load (D
     // A plugin with no connector is not held up by it.
     const preview = await installs.preview(source(manifest("notes", { grants: ["storage"] })));
     expect(preview.manifest.id).toBe("notes");
+  });
+});
+
+describe("M-2: one owner per kept kind, read as it is now", () => {
+  test("a kind claimed at add is its claimer's alone; once its accounts exist (since the start), the old removed row's plugin is refused it", async () => {
+    const store = new SqliteStore(":memory:");
+    const stateDir = tempDir();
+    installed(stateDir, store, connector("tasks", ["todo"]), true); // removed, its row naming todo
+    let kept: string[] = [];
+    const { installs, host } = setup({ kept: () => kept, store, stateDir });
+    host.discover();
+    // Nothing kept of todo yet: another plugin may take it, and its add takes it from the removed row.
+    const other = await installs.preview(source(connector("todos", ["todo"])));
+    installs.confirm(other.nonce, other.digest);
+    expect(store.plugins.removedRecords().find((record) => record.id === "tasks")?.connectors ?? []).toEqual([]);
+    // Its accounts made since the host started: the kind is kept now, and the old plugin is refused it at its re-add.
+    kept = ["todo"];
+    await expect(installs.preview(source(connector("tasks", ["todo"])))).rejects.toThrow("refused: the connector kind todo is plugin Todos's: Household keeps its accounts or waiting changes");
+    const again = await installs.preview(source(connector("todos", ["todo"])));
+    expect(again.manifest.id).toBe("todos");
+  });
+
+  test("two rows naming one kept kind (from before kinds were claimed): it is no one's, refused to both", async () => {
+    const store = new SqliteStore(":memory:");
+    const stateDir = tempDir();
+    installed(stateDir, store, connector("tasks", ["todo"]), true);
+    installed(stateDir, store, connector("todos", ["todo"]), true);
+    const { installs, host } = setup({ kept: ["todo"], store, stateDir });
+    host.discover();
+    for (const id of ["tasks", "todos"]) await expect(installs.preview(source(connector(id, ["todo"])))).rejects.toThrow("refused: the connector kind todo is taken: Household keeps its accounts or waiting changes, and no one plugin (installed or removed) is theirs");
   });
 });
