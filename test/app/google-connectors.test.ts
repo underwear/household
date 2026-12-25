@@ -1,4 +1,5 @@
 import { ConnectorWrites, connectorWriteCard, connectorWriteResult, type ConnectorWriteApproval } from "../../src/app/connector-writes";
+import { asSentence } from "../../src/core/approvals";
 import { createHash } from "node:crypto";
 import { tempDir, waitFor } from "../helpers";
 import { join } from "node:path";
@@ -516,8 +517,9 @@ test("connecting the same Google account again cancels what waits on the connect
   const pending = s.service.request(caller, id, "gmail.messages.send", { to: ["a@example.com"], text: "hello" }, undefined, "again-1").catch((error: Error) => error);
   await waitFor(() => s.store.approvals.list().some((record) => record.state === "pending"));
   await s.service.finish(s.callback(s.begin(true)), "session");
-  const AGAIN = "its Google account was connected again, so this change was cancelled; nothing was done. Ask again.";
-  expect(String(await pending)).toContain(AGAIN);
+  // A Gmail send: said as the email its card asks to send; to its bot, a sentence of its own.
+  const AGAIN = "its Google account was connected again, so this email was cancelled; nothing was sent. Ask again.";
+  expect(String(await pending)).toContain(asSentence(AGAIN));
   expect(s.store.approvals.list()[0]).toMatchObject({ state: "cancelled", detail: AGAIN, connection: id });
   expect(lines).toEqual([`Not sent: ${AGAIN}`]);
   expect(s.service.list("home").connections.map((c) => c.id)).not.toContain(id);

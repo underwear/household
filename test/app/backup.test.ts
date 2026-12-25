@@ -86,7 +86,8 @@ async function household() {
   runtime.volumes.set(HOME, { ".claude.json": "{}", "memory.md": "Oleg loves elephants" });
   runtime.containers.set(SIBLING, { state: "running", labels: setup.owner });
   mkdirSync(join(paths.tlsDir, "leaf"), { recursive: true });
-  writeFileSync(join(paths.tlsDir, "ca.crt"), "CA-CERT", { mode: 0o644 });
+  writeFileSync(join(paths.tlsDir, "ca.crt"), "CA-CERT");
+  chmodSync(join(paths.tlsDir, "ca.crt"), 0o644); // a umask would narrow a creation mode
   writeFileSync(join(paths.tlsDir, "ca.key"), "CA-KEY", { mode: 0o600 });
   writeFileSync(join(paths.tlsDir, "leaf", "leaf.key"), "LEAF-KEY", { mode: 0o600 });
   return setup;

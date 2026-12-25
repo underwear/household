@@ -382,6 +382,9 @@ test("a write the daemon saved but could not apply is done, with a warning; any 
 test("a save into a workspace that stays paused is done, and the toast says it stays paused, and why", async () => {
   expect(await written(Promise.resolve({ house: {}, paused: "its enabled bots take 2 vCPU, more than its budget of 1 vCPU" }))).toBe("Saved. This workspace is paused: its enabled bots take 2 vCPU, more than its budget of 1 vCPU. Its bots wait; fix it and it starts.");
   expect(await written(Promise.resolve({ house: {} }))).toBeUndefined();
+  // The plugins that keep bots' data and can't run now: one off, one whose code was removed (said so, never off).
+  expect(await written(Promise.resolve({ house: {}, later: ["Memory", "demo"], laterPlugins: [{ id: "memory", label: "Memory" }, { id: "demo", label: "demo", removed: true }] }))).toBe(
+    "Removed. Plugin Memory is off: what it keeps of the deleted bot is archived and cleared when it is next on (Settings → Plugins). Plugin demo was removed: what it keeps of the deleted bot is archived and cleared when it is added back on this computer (house plugin add).");
   // A removal in a paused workspace: what became of what it removed, then the pause.
   const removal = { house: {}, paused: "its enabled bots take 2 vCPU, more than its budget of 1 vCPU", outcomes: [{ pet: "beta", vm: "needs-owner", disk: "kept" }], unconfirmed: ["beta"] };
   expect(await written(Promise.resolve(removal))).toBe("Removed from the config. beta: its VM's deletion waits for your confirmation under Kept VMs. This workspace is paused: its enabled bots take 2 vCPU, more than its budget of 1 vCPU. Its bots wait; fix it and it starts.");

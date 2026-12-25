@@ -229,10 +229,17 @@ describe("the scan's cost is bounded, whatever a folder holds (it runs before th
       "bare.ts": Array.from({ length: 20_000 }, (_, at) => `import "pkg${at}";`).join("\n"),
       "relative.ts": Array.from({ length: 20_000 }, (_, at) => `import "./f${at}.ts";`).join("\n"),
     });
-    const started = performance.now();
+    // Bounded against this machine's own pace: the same scan of plain code of the same size (6 files at the limit).
+    // Measured locally, the hostile folder takes 1.6 to 1.8 times as long as that; a pattern that backtracks would take
+    // many times more. A hosted CI runner is slower on both alike, which a flat 2 s did not always allow for.
+    const plain = folder(Object.fromEntries(["a", "b", "c", "d", "e", "f"].map((name) => [`${name}.ts`, filled("const x = 1; // a line of code\n", limit)])));
+    let started = performance.now();
+    scanPluginFolder(plain);
+    const pace = performance.now() - started;
+    started = performance.now();
     const found = scanPluginFolder(root);
     const took = performance.now() - started;
-    expect(took).toBeLessThan(2000);
+    expect(took).toBeLessThan(Math.max(2000, 4 * pace));
     expect(found.length).toBeGreaterThan(0);
     expect(found.length).toBeLessThanOrEqual(21);
     // Pages of prose comments and blank lines after the words are no attribute, and cost little.

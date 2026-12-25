@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { approvalBlocks, approvalCard, oneLine, visible, type ApprovalBlock } from "../../src/core/approvals";
+import { approvalBlocks, approvalCard, asSentence, oneLine, visible, type ApprovalBlock } from "../../src/core/approvals";
 import { api, ApiError, SignedOut, type ApprovalView, type WorkspaceView } from "../api";
 import { approvalsPath } from "../router";
 import { Cluster, Page, Section, Stack } from "./layout";
@@ -94,7 +94,7 @@ export function EndedApproval({ view }: { view: ApprovalView }) {
     <article className="approval ended" aria-label={`Approval asked by ${view.agentTitle}, ${STATE_WORDS[view.state].toLowerCase()}`}>
       <p className="hint">{view.house} · {view.agentTitle} · {view.providerLabel} · {STATE_WORDS[view.state]}{by ? ` · decided ${by}` : ""}</p>
       <ApprovalBody view={view} />
-      {view.detail && <p className="hint">{oneLine(view.detail)}</p>}
+      {view.detail && <p className="hint">{asSentence(oneLine(view.detail))}</p>}
     </article>
   );
 }
