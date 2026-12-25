@@ -48,7 +48,8 @@ const canonicalHost = (host: string) => host.toLowerCase().replace(/\.$/, "");
 /**
  * The URL a plugin's `authorize` gave, checked before the owner's browser is sent to it (§3.3 oauth step 2): https on a
  * host the manifest declares (`browserHosts`, the default port), no user or password, carrying exactly this flow's
- * `state` and PKCE challenge (S256), and its `redirect_uri`, when it has one, exactly core's. The URL, or why not.
+ * `state` and PKCE challenge with exactly one `code_challenge_method=S256` (a provider's default without one is plain),
+ * and its `redirect_uri`, when it has one, exactly core's. The URL, or why not.
  */
 export function checkedAuthorizeUrl(raw: unknown, expect: { browserHosts: readonly string[]; state: string; challenge: string; redirectUri: string }): { url: URL } | { refused: string } {
   const text = raw instanceof URL ? raw.href : typeof raw === "string" ? raw : undefined;
@@ -60,7 +61,7 @@ export function checkedAuthorizeUrl(raw: unknown, expect: { browserHosts: readon
   const params = url.searchParams;
   if (params.getAll("state").length !== 1 || params.get("state") !== expect.state) return { refused: "its sign-in address does not carry this sign-in's state" };
   if (params.getAll("code_challenge").length !== 1 || params.get("code_challenge") !== expect.challenge) return { refused: "its sign-in address does not carry this sign-in's challenge" };
-  if (params.getAll("code_challenge_method").length > 1 || (params.has("code_challenge_method") && params.get("code_challenge_method") !== "S256")) return { refused: "its sign-in address asks for a challenge other than S256" };
+  if (params.getAll("code_challenge_method").length !== 1 || params.get("code_challenge_method") !== "S256") return { refused: "its sign-in address does not ask for its challenge as S256 (code_challenge_method)" };
   const redirects = params.getAll("redirect_uri");
   if (redirects.length > 1 || (redirects.length === 1 && redirects[0] !== expect.redirectUri)) return { refused: "its sign-in address returns somewhere other than Household's own" };
   return { url };

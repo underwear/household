@@ -40,6 +40,36 @@ export function identityPropertyOf(schema: unknown, depth = 0): string | undefin
   return undefined;
 }
 
+/** Keys of a JSON Schema whose value is one sub-schema, a map of them, or a list of them. */
+const ONE = ["items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames", "unevaluatedProperties", "unevaluatedItems", "additionalItems"];
+const MAP = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"];
+const LIST = ["anyOf", "oneOf", "allOf", "prefixItems"];
+/** Keys that say nothing of what a value may be: a schema of only these takes anything. */
+const NOTES = new Set(["$schema", "$id", "title", "description", "default", "examples", "deprecated", "readOnly", "writeOnly", "$comment"]);
+
+/**
+ * Where a JSON Schema of parameters is not strict, in a few words, or undefined: an object that takes properties it
+ * doesn't name (`additionalProperties` not false: a loose object, a record), named by pattern (`patternProperties`,
+ * `propertyNames`), or a sub-schema that takes anything (`{}` or `true`: what `z.any`, `z.unknown` and `z.custom` make).
+ * So nothing a bot passes reaches a plugin under a name no one checked (an identity among them).
+ */
+export function loosenessOf(schema: unknown, depth = 0): string | undefined {
+  if (depth > 32) return "parameters nested too deeply";
+  if (schema === true) return "a value of any kind";
+  if (schema === false || schema === null || typeof schema !== "object" || Array.isArray(schema)) return undefined;
+  const node = schema as Record<string, unknown>;
+  if (Object.keys(node).every((key) => NOTES.has(key))) return "a value of any kind";
+  if ("patternProperties" in node || "propertyNames" in node) return "properties named by a pattern (a record)";
+  if ((node.type === "object" || "properties" in node) && node.additionalProperties !== false) return "properties it doesn't name (a loose object or a record)";
+  for (const key of ONE) if (key in node && !(key === "additionalProperties" && node[key] === false)) { const found = loosenessOf(node[key], depth + 1); if (found) return found; }
+  for (const key of MAP) {
+    const map = node[key];
+    if (map && typeof map === "object") for (const each of Object.values(map)) { const found = loosenessOf(each, depth + 1); if (found) return found; }
+  }
+  for (const key of LIST) if (Array.isArray(node[key])) for (const each of node[key] as unknown[]) { const found = loosenessOf(each, depth + 1); if (found) return found; }
+  return undefined;
+}
+
 const line = (value: unknown, max: number) => typeof value === "string" && value.trim().length > 0 && value.length <= max && !/[\p{Cc}\p{Cf}]/u.test(value);
 
 /** What a kind's flows need of the manifest: the hosts the owner's browser may be sent to, the pages a paste may come from. */
@@ -85,7 +115,11 @@ export function describedConnectorProblem(raw: unknown, connect: ConnectHosts, s
     if (operation.files !== undefined && operation.files !== "upload" && operation.files !== "download") return `${of}'s operation ${id} moves files by upload or download`;
     if (!line(operation.description, 2000)) return `${of}'s operation ${id} needs a description`;
     if (!(operation.params instanceof z.ZodType)) return `${of}'s operation ${id} has no parameters' schema (made with lib.z)`;
-    const identity = identityPropertyOf(schemaOf(operation.params));
+    const schema = schemaOf(operation.params);
+    if (schema === undefined || schema === null || typeof schema !== "object") return `${of}'s operation ${id} has parameters that can't be read as JSON Schema`;
+    const loose = loosenessOf(schema);
+    if (loose) return `${of}'s operation ${id} takes ${loose}: its parameters are strict all the way down (lib.z.strictObject, no records, no any or custom)`;
+    const identity = identityPropertyOf(schema);
     if (identity) return `${of}'s operation ${id} takes ${JSON.stringify(identity.slice(0, 40))}: who calls comes from Household, never from parameters`;
     const write = operation.access !== "read";
     const descriptors = connector.approvals.filter((each) => each && typeof each === "object" && each.id === id);

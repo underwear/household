@@ -32,7 +32,9 @@ describe("an authorize URL, checked before the owner's browser is sent to it", (
     ["another state", authorize({ ...good, state: "T".repeat(43) }), "this sign-in's state"],
     ["two states", `${authorize(good)}&state=${expect_.state}`, "this sign-in's state"],
     ["another challenge", authorize({ ...good, code_challenge: "D".repeat(43) }), "this sign-in's challenge"],
-    ["a plain challenge", authorize({ ...good, code_challenge_method: "plain" }), "other than S256"],
+    ["a plain challenge", authorize({ ...good, code_challenge_method: "plain" }), "as S256"],
+    ["no challenge method (the provider's default is plain)", authorize((({ code_challenge_method: _, ...rest }) => rest)(good)), "as S256"],
+    ["two challenge methods", `${authorize(good)}&code_challenge_method=S256`, "as S256"],
     ["a foreign redirect_uri", authorize({ ...good, redirect_uri: "https://attacker.example/steal" }), "somewhere other than Household's own"],
     ["two redirect_uris", `${authorize(good)}&redirect_uri=${encodeURIComponent(expect_.redirectUri)}`, "somewhere other than Household's own"],
     ["no address", 42, "it gave no sign-in address"],
@@ -164,6 +166,23 @@ describe("the contract's static rules (describe, activate)", () => {
     expect(pasteRedirectOf({}, two.pasteRedirects)).toBeUndefined();
     expect(pasteRedirectOf({}, hosts.pasteRedirects)).toBe(hosts.pasteRedirects[0]);
     expect(pasteRedirectOf({ redirect: two.pasteRedirects[1] }, two.pasteRedirects)).toBe(two.pasteRedirects[1]);
+  });
+  test("parameters strict all the way down: no loose object, record, pattern, any or custom; a schema that can't be read refused", () => {
+    const params = (schema: z.ZodType) => described({ operations: [{ id: "a.read", access: "read", description: "R.", params: schema }], approvals: [] });
+    for (const [name, schema] of [
+      ["a record", z.strictObject({ filter: z.record(z.string(), z.string()) })],
+      ["a loose object", z.looseObject({ a: z.string() })],
+      ["an object that isn't strict", z.strictObject({ nested: z.object({ a: z.string() }) })],
+      ["any", z.strictObject({ value: z.any() })],
+      ["unknown", z.strictObject({ value: z.unknown() })],
+      ["custom", z.strictObject({ value: z.custom<string>((value) => typeof value === "string") })],
+      ["a nested record", z.strictObject({ a: z.array(z.strictObject({ b: z.record(z.string(), z.number()) })) })],
+      ["a record inside a union", z.strictObject({ a: z.union([z.string(), z.record(z.string(), z.string())]) })],
+    ] as const) expect([name, describedConnectorProblem(params(schema), hosts, schemaOf)]).toEqual([name, expect.stringContaining("strict all the way down")]);
+    // A strict object of enums, arrays, nullables, literals and defaults is fine.
+    expect(describedConnectorProblem(params(z.strictObject({ a: z.enum(["x"]).optional(), b: z.array(z.string()).max(3), c: z.string().nullable(), d: z.literal(1), e: z.number().default(2), f: z.strictObject({ g: z.boolean() }) })), hosts, schemaOf)).toBeUndefined();
+    // Its JSON Schema could not be made: refused, never taken as an open one.
+    for (const none of [undefined, null]) expect(describedConnectorProblem(params(z.strictObject({})), hosts, () => none)).toContain("can't be read as JSON Schema");
   });
   test("oauth, paste and device need the hosts the browser is sent to", () => {
     for (const kind of ["oauth", "device"]) expect(describedConnectorProblem(described({ connect: [{ kind, label: "Sign in" }] }), { browserHosts: [], pasteRedirects: [] }, schemaOf)).toContain("browserHosts");

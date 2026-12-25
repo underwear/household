@@ -1228,8 +1228,9 @@ export class PluginHost {
         const at = /^describe\.connectors\[(\d+)\]\.operations\[(\d+)\]\.params$/.exec(what);
         if (!at) return;
         let json: unknown;
-        try { json = this.call(entry.id, gen, `${what} (its JSON Schema)`, () => z.toJSONSchema(schema, { unrepresentable: "any", io: "input" })); } catch { json = undefined; }
-        schemas.set(`${at[1]}/${at[2]}`, json ?? {});
+        // One that can't be made is no schema at all (refused at the check), never an open one.
+        try { json = this.call(entry.id, gen, `${what} (its JSON Schema)`, () => z.toJSONSchema(schema, { unrepresentable: "any", io: "input" })); } catch { json = null; }
+        schemas.set(`${at[1]}/${at[2]}`, json ?? null);
       });
       entry.connectorSchemas = connectorSchemasOf(copy, schemas);
       const problem = this.describedProblem(entry, copy);
@@ -1296,7 +1297,7 @@ export class PluginHost {
     const hosts = { browserHosts: manifest.connect?.browserHosts ?? [], pasteRedirects: manifest.connect?.pasteRedirects ?? [] };
     for (const connector of connectors ?? []) {
       // The JSON Schema made of the very schema the copy wraps (`operation.params` is the copy's: found by identity).
-      const problem = describedConnectorProblem(connector, hosts, (params) => entry.connectorSchemas?.get(connector.kind)?.get(connector.operations.find((operation) => operation.params === params)?.id ?? "") ?? {});
+      const problem = describedConnectorProblem(connector, hosts, (params) => entry.connectorSchemas?.get(connector.kind)?.get(connector.operations.find((operation) => operation.params === params)?.id ?? ""));
       if (problem) return problem;
     }
     const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest && !other.clashed).map((other) => other.manifest!);
@@ -2039,6 +2040,11 @@ export class PluginHost {
   /** A value plugin `id`'s own code handled (a connect form's secret field) marked for redaction, as `ctx.secrets.mark` would. */
   markFor(id: string, slot: string, value: string): void {
     try { this.slotsOf(id).mark(slot, value); } catch { /* a mark never fails */ }
+  }
+
+  /** A slot `markFor` marked let go: its value redacted for an hour more, then dropped. */
+  releaseFor(id: string, slot: string): void {
+    try { this.slotsOf(id).release(slot); } catch { /* never fails */ }
   }
 
   /** Plugin `id` made degraded with `reason` (core's frame refused what it gave: an authorize URL off its hosts, say). */
