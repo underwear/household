@@ -49,10 +49,28 @@ test("a record is found by one of its cards' posts, in its workspace only, by th
   const one = approval(store, { cards: [card("t.1.5"), card("t.1.9")] });
   store.approvals.insert(one);
   store.approvals.insert(approval(store, { house: "work", cards: [card("t.1.7")] }));
-  expect(store.approvals.byCard("home", "t.1.9")?.id).toBe(one.id);
-  expect(store.approvals.byCard("home", "t.1.7")).toBeUndefined(); // another workspace's
-  expect(store.approvals.byCard("home", "t.1.")).toBeUndefined();
-  expect(store.approvals.byCard("home", "%")).toBeUndefined();
+  expect(store.approvals.byCard("home", "c", "t.1.9")?.id).toBe(one.id);
+  expect(store.approvals.byCard("home", "c", "t.1.7")).toBeUndefined(); // another workspace's
+  expect(store.approvals.byCard("home", "c", "t.1.")).toBeUndefined();
+  expect(store.approvals.byCard("home", "c", "%")).toBeUndefined();
+});
+
+test("a card is found only by the channel that posted it (D11); one kept without its channel's key, by the channel its place names", () => {
+  const store = new SqliteStore(":memory:");
+  const card = (ref: string, channel: string, place = `pet:alice@${channel || "telegram-private:1"}`) => ({ channel, place, ref, split: false, format: "html" as const, headline: "h", run: "run-x", reposts: 0 });
+  // Two messengers' cards under one ref, and an old-format one (no key kept) under another.
+  const dm = approval(store, { cards: [card("t.1.9", "telegram-private:1")] });
+  const other = approval(store, { cards: [card("t.1.9", "fake-messenger:x")] });
+  const old = approval(store, { cards: [card("t.1.8", "")] });
+  const nowhere = approval(store, { cards: [card("t.1.7", "", "p")] });
+  for (const record of [dm, other, old, nowhere]) store.approvals.insert(record);
+  expect(store.approvals.byCard("home", "telegram-private:1", "t.1.9")?.id).toBe(dm.id);
+  expect(store.approvals.byCard("home", "fake-messenger:x", "t.1.9")?.id).toBe(other.id);
+  expect(store.approvals.byCard("home", "slack-private:T1:D1", "t.1.9")).toBeUndefined();
+  expect(store.approvals.byCard("home", "telegram-private:1", "t.1.8")?.id).toBe(old.id); // its place's channel
+  expect(store.approvals.byCard("home", "fake-messenger:x", "t.1.8")).toBeUndefined();
+  expect(store.approvals.byCard("home", "", "t.1.7")).toBeUndefined(); // neither key nor place says: no channel's
+  expect(store.approvals.byCard("home", "p", "t.1.7")).toBeUndefined();
 });
 
 test("one open record per lock key: a second is refused while the first is open, and allowed once it ended", () => {

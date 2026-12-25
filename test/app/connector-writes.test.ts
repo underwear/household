@@ -369,13 +369,13 @@ test("a card decided in the admin or from the CLI ends saying where; a press on 
     const call = s.writes.run(s.input(`c-${via}`));
     await up;
     const [record] = s.store.approvals.list();
-    expect(s.service.endedCard("home", `card-${via}`)).toBeUndefined(); // still waiting: its press goes on to it
+    expect(s.service.endedCard("home", "c", `card-${via}`)).toBeUndefined(); // still waiting: its press goes on to it
     expect(await s.service.decide(record!.id, "approve", { via, fingerprint: record!.fingerprint })).toEqual({ taken: "approved" });
     await call;
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(new RegExp(`^Changed ✓ \\d\\d:\\d\\d · decided ${where}$`));
-    expect(s.service.endedCard("home", `card-${via}`)).toBe(`Already decided ${where}`);
-    expect(s.service.endedCard("elsewhere", `card-${via}`)).toBeUndefined();
+    expect(s.service.endedCard("home", "c", `card-${via}`)).toBe(`Already decided ${where}`);
+    expect(s.service.endedCard("elsewhere", "c", `card-${via}`)).toBeUndefined();
     // After a restart, its card closed then says the same.
     expect(s.writes.closing(s.store.approvals.list()[0]!)!.line).toEndWith(`· decided ${where}`);
   }

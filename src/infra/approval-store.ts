@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { ApprovalPreview } from "../core/approvals";
 import {
-  APPROVAL_STATES, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, move, restartFate,
+  APPROVAL_STATES, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, isCard, move, restartFate,
   type ApprovalBlobInfo, type ApprovalDecider, type ApprovalKeyNamespace, type ApprovalRecord, type ApprovalState, type RestartContext, type RestartReason, type StoredCard,
 } from "../core/approval-records";
 
@@ -67,8 +67,11 @@ export interface ApprovalStore {
    */
   insert(record: StoredApproval): void;
   get(id: string): StoredApproval | undefined;
-  /** The record of workspace `house` one of whose cards is post `ref` (`StoredCard.ref`), if any. */
-  byCard(house: string, ref: string): StoredApproval | undefined;
+  /**
+   * The record of workspace `house` one of whose cards is post `ref` (`StoredCard.ref`) of channel `channel` (its key,
+   * `cardChannel`), if any: another channel's card under the same ref is not it (D11).
+   */
+  byCard(house: string, channel: string, ref: string): StoredApproval | undefined;
   /** The newest record of a request id. */
   byKey(namespace: ApprovalKeyNamespace, key: string): StoredApproval | undefined;
   /** Whether a request id was ever used, and for what request (its hash): kept after its record went. */
@@ -184,12 +187,17 @@ export class SqliteApprovalStore implements ApprovalStore {
     return row ? toApproval(row) : undefined;
   }
 
-  byCard(house: string, ref: string): StoredApproval | undefined {
-    // Its cards' JSON read where it is kept; a row whose cards are not JSON is no card's (`json_valid`).
-    const row = this.db.query<Row, [string, string]>(
-      "SELECT * FROM approvals WHERE house = ? AND json_valid(cards) AND EXISTS (SELECT 1 FROM json_each(approvals.cards) WHERE json_extract(json_each.value, '$.ref') = ?) ORDER BY rowid DESC LIMIT 1",
-    ).get(house, ref);
-    return row ? toApproval(row) : undefined;
+  byCard(house: string, channel: string, ref: string): StoredApproval | undefined {
+    // Its cards' JSON read where it is kept; a row whose cards are not JSON is no card's (`json_valid`). The newest whose
+    // card under that ref is the channel's, as read (`isCard`: a card kept without its channel's key goes by its place).
+    const rows = this.db.query<Row, [string, string]>(
+      "SELECT * FROM approvals WHERE house = ? AND json_valid(cards) AND EXISTS (SELECT 1 FROM json_each(approvals.cards) WHERE json_extract(json_each.value, '$.ref') = ?) ORDER BY rowid DESC",
+    ).all(house, ref);
+    for (const row of rows) {
+      const record = toApproval(row);
+      if (record?.cards.some((card) => isCard(card, channel, ref))) return record;
+    }
+    return undefined;
   }
 
   byKey(namespace: ApprovalKeyNamespace, key: string): StoredApproval | undefined {

@@ -276,7 +276,7 @@ export function gateRows(source: Source): void {
         expect([oldHttp.takes, newHttp.takes]).toEqual([1, 1]); // the request before the restart; the one with the right token after
 
         expect(() => oldMemory.ctx.timers.timeout(() => {}, 10)).toThrow();
-        expect(() => oldHttp.ctx.net!.listen("127.0.0.1", 0, async () => new Response("old"))).toThrow();
+        expect(() => oldHttp.ctx.net!.listen!("127.0.0.1", 0, async () => new Response("old"))).toThrow();
         expect(() => oldMemory.ctx.storage!.query("SELECT count(*) AS n FROM pet_memory").all()).toThrow();
         // Its raw tool and route, as its code captured them, reach nothing: what they use is refused.
         const tool = oldMemory.contributions.tools!.tools().find((each) => each.name === "memory_get")!;

@@ -85,6 +85,8 @@ import { HistoryRunner } from "../infra/history-runner";
 import type { HistorySearch } from "../infra/history-store";
 import type { Paths } from "../infra/paths";
 import type { Resolve } from "../infra/public-resolve";
+import type { OutboundDialer } from "../infra/outbound";
+import { outboundOverridesLine, parseOutboundOrigins, type OutboundOrigin } from "../core/outbound";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
 import { installKey, installKeyFile } from "../infra/secrets";
 import { householdRegistry, SqliteStore, type BotRecords, type ChatIds, type ChatRecords, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
@@ -248,6 +250,12 @@ export interface DaemonDeps {
   channels?: ChannelRegistry;
   /** How long a plugin's purge of a deleted bot's data may keep failing before it is left pending (a day unless given: tests). */
   purgeGiveUpMs?: number;
+  /**
+   * What plugins' `ctx.net` connects with (grant `outbound`, app/plugin-net.ts): the resolver and the dialer (tests
+   * replace these only, below every rule), and the local test servers `HOUSEHOLD_OUTBOUND_ORIGINS` sends named hosts
+   * to (parsed where the daemon starts). The system's resolver and the pinned dialer, and no override, unless given.
+   */
+  outbound?: { resolve?: Resolve; dialer?: OutboundDialer; ownAddresses?: () => string[]; origins?: ReadonlyMap<string, OutboundOrigin> };
   plugins?: { bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number } };
 }
 
@@ -398,6 +406,8 @@ export interface StatusReport {
   unreadableAgents?: number;
   /** How many unexpected errors were logged since the start, each under a ref (`house doctor`); none when there were none. */
   strayErrors?: number;
+  /** The hosts `HOUSEHOLD_OUTBOUND_ORIGINS` sends to local test servers (plugins' `ctx.net`): doctor and status warn while there are any. */
+  outboundOverrides?: string[];
   /** Approvals waiting for the owner's decision, and approval records that cannot be read (never carried out). */
   approvals?: { waiting: number; unreadable: number };
   /** The plugins that are not working (failed, degraded, kept off by the breaker), each with why, and those listening on ports. */
@@ -893,7 +903,7 @@ export async function startDaemon(deps: DaemonDeps) {
     });
   }
   // A press on an approval's card that ended (decided in the admin…) is told so, whatever the messenger.
-  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, post) => approvalService.endedCard(house, post), known: channelRegistry, tags: () => [...CORE_TAGS, ...plugins.contextTags()] });
+  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, channel, post) => approvalService.endedCard(house, channel, post), known: channelRegistry, tags: () => [...CORE_TAGS, ...plugins.contextTags()] });
   const houseMessages = new HouseMessages(house => {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
     return configured?.pets.filter(pet=>roleOf(pet)!=="scout").map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];
@@ -1133,6 +1143,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const backup = [...backupFindings(paths.stateDir).map(({ text }) => text), ...(holds?.status() ?? [])]; return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
+      ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       ...(() => {
         const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
         const unreadable = records.approvals.unreadable().length + unreadableApprovalCount(records);
@@ -1207,6 +1218,7 @@ export async function startDaemon(deps: DaemonDeps) {
       return agent ? { bot: memoryOwnerIn(placed, caller.house, caller.pet), role: roleOf(agent) } : undefined;
     },
     ...(deps.plugins?.timeouts ? { timeouts: deps.plugins.timeouts } : {}),
+    ...(deps.outbound ? { outbound: deps.outbound } : {}),
   });
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
   const features = new FeatureRegistry(() => plugins.switches());
@@ -3148,6 +3160,10 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   if (unreadable) events.error(unreadableAgentsLine(unreadable));
   const history = new HistoryRunner(paths.database, HISTORY_LIMITS.timeoutMs);
   const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API; // a fake Bot API, for the e2e run
+  // Plugins' named hosts sent to local test servers (development and QA): said at the start, and by doctor and status.
+  const outboundOrigins = parseOutboundOrigins(process.env.HOUSEHOLD_OUTBOUND_ORIGINS);
+  for (const problem of outboundOrigins.problems) events.error(problem);
+  if (outboundOrigins.origins.size) events.warn(outboundOverridesLine([...outboundOrigins.origins.keys()].map((key) => key.replace(/:443$/, ""))));
   const reservedPorts = new Set<number>();
   // The plugins' ports (the core's reserved before any plugin runs) and the crash-loop breaker's marker.
   const ports = new PortBook(reservedPorts);
@@ -3250,6 +3266,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       dataProblems: store.dataProblems.map((problem) => problem.error.message),
       parked: parkedLines(paths.stateDir),
       strayErrors: () => strays?.handled() ?? 0,
+      ...(outboundOrigins.origins.size ? { outbound: { origins: outboundOrigins.origins } } : {}),
       // A backup's holds: the VMs' raw lifecycle (a running VM whose main job is over still writes), their mounts.
       ...(runtime.pause && runtime.unpause && runtime.mountedShares && (runtime.machine ?? runtime.container) ? { backup: {
         runtime: { container: (runtime.machine ?? runtime.container)!.bind(runtime), pause: runtime.pause.bind(runtime), unpause: runtime.unpause.bind(runtime) },

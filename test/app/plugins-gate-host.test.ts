@@ -207,7 +207,7 @@ test("disable without activate: a describe-only plugin turned off has its kinds 
   const shapes = fixturePlugin("shapes", {
     describe: (lib: PluginLib) => ({ messenger: { platforms: [{ platform: "shape", label: "Shape", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "id" }, valid: () => true }], kinds: [{ spec: { kind: "shape-room", platform: "shape", audience: "group", label: "Shape room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string() }), checks: { chat: { accept: async (value: string) => ({ value, identity: value, shown: value }), identityOf: () => undefined, describe: () => null } } }] } }),
   }, { grants: ["messenger"], provides: { platforms: ["shape"], channelKinds: ["shape-room"] } });
-  const stuck = fixturePlugin("stuck", { activate: (ctx: PluginContext) => { stuckPort = ctx.net!.listen("127.0.0.1", 0, async () => new Response("still here")).port; return new Promise(() => {}); } }, { grants: ["listen"], defaultEnabled: false });
+  const stuck = fixturePlugin("stuck", { activate: (ctx: PluginContext) => { stuckPort = ctx.net!.listen!("127.0.0.1", 0, async () => new Response("still here")).port; return new Promise(() => {}); } }, { grants: ["listen"], defaultEnabled: false });
   const { daemon } = await baseline(g, { plugins: { bundled: [...bundledBut(), shapes, stuck], timeouts: { activate: 2000 } } });
   try {
     expect((await g.plugins()).shapes).toBe("active");
@@ -238,7 +238,7 @@ test("ports (M4): a plugin may not listen before Household's own servers are bou
   let held: number | undefined;
   const ears = fixturePlugin("ears", {
     activate: (ctx: PluginContext) => {
-      const attempt = (what: string, port: number) => { try { void ctx.net!.listen("127.0.0.1", port, async () => new Response("ears")).stop(); tried[what] = "listened"; } catch (error) { tried[what] = (error as Error).message; } };
+      const attempt = (what: string, port: number) => { try { void ctx.net!.listen!("127.0.0.1", port, async () => new Response("ears")).stop(); tried[what] = "listened"; } catch (error) { tried[what] = (error as Error).message; } };
       attempt("before the core is bound", 0);
       return undefined;
     },
@@ -251,10 +251,10 @@ test("ports (M4): a plugin may not listen before Household's own servers are bou
     const web = Number(new URL(((await g.status()).web as { url: string }).url).port);
     const agent = Number(new URL(g.gateway.policy.agentApi!).port);
     for (const [what, port] of Object.entries({ relay: g.gateway.relayPort, proxy: g.gateway.proxyPort, web, agent })) {
-      expect(() => ctx!.net!.listen("127.0.0.1", port, async () => new Response("no"))).toThrow(`port ${port} is Household's own`);
+      expect(() => ctx!.net!.listen!("127.0.0.1", port, async () => new Response("no"))).toThrow(`port ${port} is Household's own`);
       void what;
     }
-    held = ctx!.net!.listen("127.0.0.1", 0, async () => new Response("spy")).port;
+    held = ctx!.net!.listen!("127.0.0.1", 0, async () => new Response("spy")).port;
     expect(await (await fetch(`http://127.0.0.1:${held}/`)).text()).toBe("spy");
     // A hand edit moving the web UI onto it: said at the reload, the port in use kept.
     editConfig(g, (doc) => doc.setIn(["daemon", "webPort"], held));

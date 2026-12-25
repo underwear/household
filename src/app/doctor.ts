@@ -2,6 +2,7 @@ import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { isHouseFeature } from "../core/house-features";
+import { outboundOverridesLine } from "../core/outbound";
 import { parseManifestText, PLUGIN_ID, pluginSection } from "../core/plugin-manifest";
 import { readPluginManifest } from "../infra/plugin-sources";
 import { bundledPlugins, type BundledPlugin } from "./plugins";
@@ -237,6 +238,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
       }
       findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...channelProblemFindings(status), ...signedOutFindings(status), ...pluginFindings(status), ...paused);
       if (status.strayErrors) findings.push({ ok: true, warning: true, text: strayErrorsLine(status.strayErrors) });
+      findings.push(...outboundFindings(status));
     }
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
@@ -286,6 +288,10 @@ export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords"
  * What the running daemon says of the connectors and sources of bots' tools not working now: each failed on its own,
  * the others carry on; a reload that finds it working again clears it.
  */
+/** A warning while `HOUSEHOLD_OUTBOUND_ORIGINS` sends plugins' named hosts to local test servers (`StatusReport.outboundOverrides`). */
+export const outboundFindings = (status: Pick<StatusReport, "outboundOverrides">): Finding[] =>
+  status.outboundOverrides?.length ? [{ ok: true, warning: true, text: outboundOverridesLine(status.outboundOverrides) }] : [];
+
 /** The plugins not working: failed (a problem) or degraded (a warning), each with why (`StatusReport.plugins`). */
 export const pluginFindings = (status: Pick<StatusReport, "plugins">): Finding[] =>
   (status.plugins ?? []).filter((plugin) => plugin.state === "failed" || plugin.state === "degraded").map((plugin): Finding => (plugin.state === "failed" ? { ok: false, text: pluginLine(plugin) } : { ok: true, warning: true, text: pluginLine(plugin) }));

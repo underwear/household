@@ -8,6 +8,7 @@ import { signedOutLine, type SignedOutKey } from "../app/agents";
 import { unreadableApprovalsLine } from "../app/approval-routes";
 import { strayErrorsLine } from "../app/stray-errors";
 import { channelProblemLine, type ChannelProblem } from "../core/channels";
+import { outboundOverridesLine } from "../core/outbound";
 
 /** The roles of the subject kinds a daemon reported before agent subjects: a scout run's, a sign-in VM's. */
 const LEGACY_ROLES: Readonly<Record<string, string>> = { scout: "scout", household: "utility" };
@@ -98,6 +99,6 @@ export function approvalLines(report: { approvals?: { waiting: number; unreadabl
 export const pluginLines = (report: { plugins?: PluginStatus[] }): string[] => (report.plugins ?? []).map(pluginLine);
 
 /** What `house status` says of the data the database's migration left as it was (`StatusReport.dataProblems`). */
-export function dataLines(report: { dataProblems?: string[]; parked?: string[]; backup?: string[]; strayErrors?: number }): string[] {
-  return [...(report.dataProblems ?? []).map((problem) => `data: ${problem} (house doctor)`), ...(report.parked ?? []), ...(report.backup ?? []), ...(report.strayErrors ? [strayErrorsLine(report.strayErrors)] : [])];
+export function dataLines(report: { dataProblems?: string[]; parked?: string[]; backup?: string[]; strayErrors?: number; outboundOverrides?: string[] }): string[] {
+  return [...(report.dataProblems ?? []).map((problem) => `data: ${problem} (house doctor)`), ...(report.parked ?? []), ...(report.backup ?? []), ...(report.strayErrors ? [strayErrorsLine(report.strayErrors)] : []), ...(report.outboundOverrides?.length ? [outboundOverridesLine(report.outboundOverrides)] : [])];
 }

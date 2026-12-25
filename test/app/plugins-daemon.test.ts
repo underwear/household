@@ -56,9 +56,9 @@ test("a plugin listens only once the core is bound, never on a core port; turned
     manifest: manifest("ears", { grants: ["listen"] }),
     load: async () => ({
       activate: (ctx: PluginContext) => {
-        try { ctx.net!.listen("127.0.0.1", 0, async () => new Response("early")); } catch (error) { seen.early = (error as Error).message; }
+        try { ctx.net!.listen!("127.0.0.1", 0, async () => new Response("early")); } catch (error) { seen.early = (error as Error).message; }
         const cancel = ctx.timers.interval(() => {
-          try { seen.server = ctx.net!.listen("127.0.0.1", 0, async () => new Response("ears")); cancel(); } catch { /* not yet */ }
+          try { seen.server = ctx.net!.listen!("127.0.0.1", 0, async () => new Response("ears")); cancel(); } catch { /* not yet */ }
         }, 10);
       },
     }),
