@@ -1,28 +1,10 @@
-import { z } from "zod";
-import type { GoogleService } from "../../core/google-connectors";
-import { HouseholdError } from "../../core/errors";
-import type { ApprovalFact, ApprovalPreview } from "../../core/approvals";
-import type { ApprovalBlob, ApprovalBlobInfo, ApprovalOperationDescriptor } from "../../core/approval-records";
+import type { ApprovalBlob, ApprovalBlobInfo, ApprovalFact, ApprovalOperationDescriptor, ApprovalPreview, PluginLib, z } from "../../plugin-api/index.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { decodeBytes, parseAddressList, parseContentType, parseDisposition, parseMailboxes, type Mailbox } from "../../core/mime";
+import { decodeBytes, parseAddressList, parseContentType, parseDisposition, parseMailboxes, type Mailbox } from "./mime.ts";
+import type { GoogleService } from "./services.ts";
 
-const id = z.string().min(1).max(256).refine(v => v !== "." && v !== ".." && !/[\/\\\x00-\x1f]/.test(v), "invalid Google resource id");
-const text = z.string().max(2000);
-const page = { pageToken: text.optional(), maxResults: z.number().int().min(1).max(50).default(20) };
 const enc = encodeURIComponent;
-/** One header line's worth: no CR or LF, so a value cannot add headers of its own. */
-const header = z.string().max(998).refine(v => !/[\r\n]/.test(v), "no line breaks in headers");
-const addresses = z.array(header.refine(v => v.includes("@"), "an email address")).max(100);
-/** What a written Drive file holds: text in, converted by Drive when `mimeType` names a Google format. */
-const content = { content: z.string().max(1024 * 1024).optional(), contentType: z.enum(["text/plain", "text/markdown", "text/csv", "text/html", "application/json"]).default("text/plain") };
-const when = z.union([z.strictObject({ dateTime: z.iso.datetime({ offset: true }), timeZone: text.optional() }), z.strictObject({ date: z.iso.date() })]);
-const event = { summary: text.optional(), description: z.string().max(8000).optional(), location: text.optional(), attendees: addresses.optional(), recurrence: z.array(text).max(10).optional() };
-const sendUpdates = z.enum(["all", "externalOnly", "none"]).default("none");
-const mail = { to: addresses.default([]), cc: addresses.optional(), bcc: addresses.optional(), subject: header.default(""), text: z.string().max(200_000).default(""), html: z.string().max(500_000).optional(), threadId: id.optional(), inReplyTo: header.optional(), references: header.optional() };
 const fileFields = "id,name,mimeType,modifiedTime,webViewLink,parents";
-/** A path relative to the pet's ~/.household/outbox, as mail attachments take it. */
-const outboxPath = z.string().min(1).max(1024).refine(v => !v.includes("\0") && v.split("/").every(part => part && part !== "." && part !== ".."), "a path relative to ~/.household/outbox, without . or .. components");
-const mediaType = z.string().max(255).regex(/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i, "a MIME type such as application/pdf");
 /** What a Google Docs, Sheets, Slides or Drawings file can be downloaded as. */
 export const DRIVE_EXPORTS = {
   "application/pdf": "pdf",
@@ -59,16 +41,6 @@ interface OperationSpec<S extends z.ZodType> extends Omit<OperationInfo<S>, "ver
 interface Operation extends OperationInfo {
   request: (input: unknown, seed: string) => { params: unknown; path: string; query?: Record<string, unknown>; body?: Body };
 }
-const defineOperation = <S extends z.ZodType>({ path, query, body, version = 1, ...info }: OperationSpec<S>): Operation => ({
-  ...info,
-  version,
-  request: (input, seed) => {
-    const parsed = info.schema.safeParse(input);
-    if (!parsed.success) throw new HouseholdError(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
-    const a = parsed.data;
-    return { params: a, path: path(a), query: query?.(a), body: body?.(a, seed) };
-  },
-});
 const json = (value: unknown): Body => ({ type: "application/json", data: JSON.stringify(value) });
 const defined = (value: Record<string, unknown>) => Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined));
 
@@ -134,50 +106,6 @@ function upload(metadata: Record<string, unknown>, contentType: string, data: st
 const driveMeta = ({ name, mimeType, parents, description }: { name?: string; mimeType?: string; parents?: string[]; description?: string }) => defined({ name, mimeType, parents, description });
 const eventBody = ({ summary, description, location, start, end, attendees, recurrence }: { summary?: string; description?: string; location?: string; start?: unknown; end?: unknown; attendees?: string[]; recurrence?: string[] }) => defined({ summary, description, location, start, end, recurrence, attendees: attendees?.map((email) => ({ email })) });
 
-/** Closed operation registry: no supplied hosts, URLs, headers, HTTP methods or arbitrary paths. */
-export const GOOGLE_OPERATIONS = {
-  "gmail.messages.list": defineOperation({ service: "gmail", description: "Search mail using Gmail q syntax. Follow nextPageToken with pageToken; read returned IDs with gmail.messages.get.", schema: z.strictObject({ q: text.optional(), ...page }), path: () => "/gmail/v1/users/me/messages", query: a => a }),
-  "gmail.messages.get": defineOperation({ service: "gmail", description: "Read one message, its headers and decoded text/HTML parts. Attachment data is not fetched.", schema: z.strictObject({ id }), path: a => `/gmail/v1/users/me/messages/${enc(a.id)}`, query: () => ({ format: "full" }), message: true }),
-  "gmail.threads.get": defineOperation({ service: "gmail", description: "Read messages in a thread with decoded body parts.", schema: z.strictObject({ id }), path: a => `/gmail/v1/users/me/threads/${enc(a.id)}`, query: () => ({ format: "full" }), message: true }),
-  "gmail.labels.list": defineOperation({ service: "gmail", description: "List mail labels.", schema: z.strictObject({}), path: () => "/gmail/v1/users/me/labels" }),
-  "gmail.drafts.list": defineOperation({ service: "gmail", description: "List drafts (IDs and their message IDs).", schema: z.strictObject(page), path: () => "/gmail/v1/users/me/drafts", query: a => a }),
-  "gmail.messages.send": defineOperation({ service: "gmail", write: true, method: "POST", description: "Send an email as this account. to/cc/bcc are addresses («Name <a@b.c>» or a@b.c); text is the plain body, html an optional alternative. To reply, pass the thread's threadId and the original's Message-ID header as inReplyTo (and references).", schema: z.strictObject({ ...mail, to: addresses.min(1) }), path: () => "/gmail/v1/users/me/messages/send", body: (a, seed) => json(defined({ raw: mimeMessage(a, seed), threadId: a.threadId })) }),
-  "gmail.drafts.create": defineOperation({ service: "gmail", write: true, method: "POST", description: "Save a draft for the owner to review and send. Same fields as gmail.messages.send; to may be empty.", schema: z.strictObject(mail), path: () => "/gmail/v1/users/me/drafts", body: (a, seed) => json({ message: defined({ raw: mimeMessage(a, seed), threadId: a.threadId }) }) }),
-  "gmail.drafts.send": defineOperation({ service: "gmail", write: true, method: "POST", description: "Send an existing draft by its draft id. When the owner approves each change, Household reads the draft into an email (to, cc, bcc, subject, text, HTML, attachments, reply headers), shows that, sends it as a new message in the draft's thread and deletes the draft; a draft with anything else (another header, an inline image, text it cannot decode) is refused.", schema: z.strictObject({ id }), path: () => "/gmail/v1/users/me/drafts/send", body: a => json({ id: a.id }) }),
-  "gmail.messages.modify": defineOperation({ service: "gmail", write: true, method: "POST", description: "Add or remove labels on a message: mark read (remove UNREAD), archive (remove INBOX), star (add STARRED), or a label id from gmail.labels.list.", schema: z.strictObject({ id, addLabelIds: z.array(id).max(20).default([]), removeLabelIds: z.array(id).max(20).default([]) }), path: a => `/gmail/v1/users/me/messages/${enc(a.id)}/modify`, body: a => json({ addLabelIds: a.addLabelIds, removeLabelIds: a.removeLabelIds }) }),
-  "gmail.messages.trash": defineOperation({ service: "gmail", write: true, method: "POST", description: "Move a message to Trash (Gmail empties it after 30 days). There is no permanent delete.", schema: z.strictObject({ id }), path: a => `/gmail/v1/users/me/messages/${enc(a.id)}/trash` }),
-  "drive.files.list": defineOperation({ service: "drive", description: "Search Drive using Drive v3 q syntax (for example trashed = false and name contains 'report'). Returns metadata, not content.", schema: z.strictObject({ q: text.default("trashed = false"), pageToken: text.optional(), pageSize: z.number().int().min(1).max(50).default(20), orderBy: text.optional() }), path: () => "/drive/v3/files", query: a => ({ ...a, fields: "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,size,webViewLink,description)", supportsAllDrives: true, includeItemsFromAllDrives: true }) }),
-  "drive.files.get": defineOperation({ service: "drive", description: "Read file metadata. Use export for Google Docs, Sheets and Slides text.", schema: z.strictObject({ id }), path: a => `/drive/v3/files/${enc(a.id)}`, query: () => ({ fields: "id,name,mimeType,description,modifiedTime,size,webViewLink,exportLinks", supportsAllDrives: true }) }),
-  "drive.files.export": defineOperation({ service: "drive", description: "Read a Google Workspace document as text/plain, text/csv (Sheets first sheet), or text/markdown (Docs). Large responses are refused; to get a file (PDF, scan, photo, or a Doc as PDF/DOCX) use drive.files.download.", schema: z.strictObject({ id, mimeType: z.enum(["text/plain", "text/csv", "text/markdown"]).default("text/plain") }), path: a => `/drive/v3/files/${enc(a.id)}/export`, query: a => ({ mimeType: a.mimeType }), text: true }),
-  "drive.files.create": defineOperation({ service: "drive", write: true, method: "POST", description: "Create a file or folder. With content (text up to 1 MiB, of contentType), the file holds it — for a PDF, image or any other file from your home use drive.files.upload; mimeType application/vnd.google-apps.document (or .spreadsheet for CSV) converts it to a Google Doc or Sheet, application/vnd.google-apps.folder makes a folder. parents are folder ids.", schema: z.strictObject({ name: text.min(1), mimeType: text.optional(), parents: z.array(id).max(1).optional(), description: text.optional(), ...content }), path: a => (a.content === undefined ? "/drive/v3/files" : "/upload/drive/v3/files"), query: a => ({ ...(a.content === undefined ? {} : { uploadType: "multipart" }), supportsAllDrives: true, fields: fileFields }), body: (a, seed) => (a.content === undefined ? json(driveMeta(a)) : upload(driveMeta(a), a.contentType, a.content, seed)) }),
-  "drive.files.update": defineOperation({ service: "drive", write: true, method: "PATCH", description: "Rename, describe, move (addParents/removeParents folder ids) or replace a file's content (text, of contentType; a Google Doc takes it as its new text).", schema: z.strictObject({ id, name: text.min(1).optional(), description: text.optional(), addParents: z.array(id).max(1).optional(), removeParents: z.array(id).max(10).optional(), ...content }), path: a => `${a.content === undefined ? "" : "/upload"}/drive/v3/files/${enc(a.id)}`, query: a => defined({ ...(a.content === undefined ? {} : { uploadType: "multipart" }), addParents: a.addParents?.join(","), removeParents: a.removeParents?.join(","), supportsAllDrives: true, fields: fileFields }), body: (a, seed) => (a.content === undefined ? json(driveMeta(a)) : upload(driveMeta(a), a.contentType, a.content, seed)) }),
-  "drive.files.upload": defineOperation({ service: "drive", write: true, method: "POST", file: "upload", description: "Upload a file from your home to Drive as is: a PDF, scan, photo, Office document or archive, up to 50 MiB. path is relative to your ~/.household/outbox (put the file there first). name defaults to the file's name; contentType is guessed from its extension when omitted. parents are folder ids.", schema: z.strictObject({ path: outboxPath, name: text.min(1).optional(), contentType: mediaType.optional(), parents: z.array(id).max(1).optional(), description: text.optional() }), path: () => "/upload/drive/v3/files", query: () => ({ uploadType: "resumable", supportsAllDrives: true, fields: fileFields }) }),
-  "drive.files.download": defineOperation({ service: "drive", file: "download", description: "Download a Drive file into your inbox, up to 50 MiB, and return its path there: PDFs, scans, photos, any stored file as is. Google Docs, Sheets, Slides and Drawings are exported, as exportMimeType (default application/pdf). Folders cannot be downloaded.", schema: z.strictObject({ id, exportMimeType: z.enum(Object.keys(DRIVE_EXPORTS) as [keyof typeof DRIVE_EXPORTS]).optional() }), path: a => `/drive/v3/files/${enc(a.id)}`, query: () => ({ fields: "id,name,mimeType,size", supportsAllDrives: true }) }),
-  "drive.files.trash": defineOperation({ service: "drive", write: true, method: "PATCH", description: "Move a file or folder to Trash (restorable for 30 days). There is no permanent delete and no sharing.", schema: z.strictObject({ id }), path: a => `/drive/v3/files/${enc(a.id)}`, query: () => ({ supportsAllDrives: true, fields: fileFields }), body: () => json({ trashed: true }) }),
-  "calendar.calendarList.list": defineOperation({ service: "calendar", description: "List accessible calendars and their IDs.", schema: z.strictObject(page), path: () => "/calendar/v3/users/me/calendarList", query: a => a }),
-  "calendar.events.list": defineOperation({ service: "calendar", description: "List events. calendarId defaults to primary. timeMin/timeMax are RFC3339 with timezone. Recurrences are expanded; results ordered by start time.", schema: z.strictObject({ calendarId: id.default("primary"), timeMin: z.iso.datetime({ offset: true }).optional(), timeMax: z.iso.datetime({ offset: true }).optional(), q: text.optional(), ...page }), path: a => `/calendar/v3/calendars/${enc(a.calendarId)}/events`, query: ({ calendarId, ...a }) => ({ ...a, singleEvents: true, orderBy: "startTime" }) }),
-  "calendar.events.get": defineOperation({ service: "calendar", description: "Read an event's details.", schema: z.strictObject({ calendarId: id.default("primary"), id }), path: a => `/calendar/v3/calendars/${enc(a.calendarId)}/events/${enc(a.id)}` }),
-  "calendar.events.insert": defineOperation({ service: "calendar", write: true, method: "POST", description: "Create an event. start/end are {dateTime (RFC3339 with offset), timeZone?} or {date: YYYY-MM-DD} for all-day (end exclusive). attendees are emails; sendUpdates (default none) decides whether Google emails them.", schema: z.strictObject({ calendarId: id.default("primary"), ...event, summary: text.min(1), start: when, end: when, sendUpdates }), path: a => `/calendar/v3/calendars/${enc(a.calendarId)}/events`, query: a => ({ sendUpdates: a.sendUpdates }), body: a => json(eventBody(a)) }),
-  "calendar.events.patch": defineOperation({ service: "calendar", write: true, method: "PATCH", description: "Change an event: only the fields given. attendees replaces the whole list. sendUpdates as in insert.", schema: z.strictObject({ calendarId: id.default("primary"), id, ...event, start: when.optional(), end: when.optional(), sendUpdates }), path: a => `/calendar/v3/calendars/${enc(a.calendarId)}/events/${enc(a.id)}`, query: a => ({ sendUpdates: a.sendUpdates }), body: a => json(eventBody(a)) }),
-  "calendar.events.delete": defineOperation({ service: "calendar", write: true, method: "DELETE", description: "Delete (cancel) an event. sendUpdates as in insert.", schema: z.strictObject({ calendarId: id.default("primary"), id, sendUpdates }), path: a => `/calendar/v3/calendars/${enc(a.calendarId)}/events/${enc(a.id)}`, query: a => ({ sendUpdates: a.sendUpdates }) }),
-} satisfies Record<string, Operation>;
-export type GoogleOperation = keyof typeof GOOGLE_OPERATIONS;
-/**
- * An operation's request from its arguments. `seed`: what its multipart boundaries are drawn from (a stored approval's
- * id: rebuilt byte for byte after a restart); a random one when the request is not rebuilt.
- */
-export function googleRequest(operation: string, input: unknown, seed: string = randomUUID()) {
-  if (!Object.hasOwn(GOOGLE_OPERATIONS, operation)) throw new HouseholdError("Unknown Google operation; call household_connectors_google_operations");
-  const spec: Operation = GOOGLE_OPERATIONS[operation as GoogleOperation];
-  const { params, path, query, body } = spec.request(input, seed);
-  const url = new URL(path, "https://www.googleapis.com");
-  for (const [key, value] of Object.entries(query ?? {})) if (value !== undefined) url.searchParams.set(key, String(value));
-  return { params, url, spec, init: { method: spec.method ?? "GET", ...(body ? { body: body.data, headers: { "content-type": body.type } } : {}) } };
-}
-/** The operations a pet can use: reads of `services`, and changes only on `writable` ones. */
-export function operationCatalog(services: GoogleService[], writable: GoogleService[] = []) {
-  return Object.entries(GOOGLE_OPERATIONS).filter(([, op]: [string, Operation]) => (op.write ? writable : services).includes(op.service)).map(([name, op]) => ({ name, description: op.description, write: "write" in op, parameters: z.toJSONSchema(op.schema) }));
-}
 
 /**
  * A MIME part's declared charset (`text/plain; charset="ISO-8859-1"`, parameters read per RFC 2045 and 2231, so a
@@ -340,27 +268,8 @@ export function draftMessage(message: unknown): { fields: DraftFields; files: Dr
   return { fields, files };
 }
 
-/** What a composed draft is checked against: an email's fields, and a References header as long as a thread makes it. */
-const draftSchema = z.strictObject({ ...mail, from: addresses.element.optional(), references: z.string().max(16_000).refine(v => !/[\r\n]/.test(v), "no line breaks in headers").optional() });
 /** All of a draft's attachments together, at most (Gmail takes 25 MB a message, encoded). */
 export const MAX_DRAFT_ATTACHMENT_BYTES = 18 * 1024 * 1024;
-
-/**
- * A draft's new message, composed by the builder an email sent uses (`mimeMessage`), and what its card shows: the
- * same fields, and each attachment's name, type, size and sha256. Undefined when the fields are no email's.
- */
-export function composeDraft(id: string, fields: DraftFields, files: readonly MailAttachment[], seed: string = randomUUID()): { review: Record<string, unknown>; url: URL; body: string } | undefined {
-  const parsed = draftSchema.safeParse(fields);
-  if (!parsed.success) return undefined;
-  const mail = parsed.data;
-  const raw = mimeMessage({ ...mail, attachments: files }, seed);
-  const attachments = files.map((file) => ({ name: file.name, type: file.type, size: file.bytes.length, sha256: createHash("sha256").update(file.bytes).digest("hex") }));
-  return {
-    review: { id, ...mail, ...(attachments.length ? { attachments } : {}) },
-    url: new URL("/gmail/v1/users/me/messages/send", "https://www.googleapis.com"),
-    body: JSON.stringify(defined({ raw, threadId: mail.threadId })),
-  };
-}
 
 /**
  * A change's card, from what the owner reviews (the parameters as sent; a draft as read back), showing every parameter
@@ -368,7 +277,7 @@ export function composeDraft(id: string, fields: DraftFields, files: readonly Ma
  */
 export function googleApprovalPreview(operation: string, reviewed: unknown): ApprovalPreview | undefined {
   // Recipients not read unambiguously: no card of its own (the generic one lists the parameters as given).
-  const unreadable = (): never => { throw new HouseholdError("recipients cannot be read as addresses"); };
+  const unreadable = (): never => { throw new Error("recipients cannot be read as addresses"); };
   /** Where a Cc or Bcc line really goes, when that is not just what it says. */
   const whereTo = (label: string, line: string, written: string): ApprovalFact[] => {
     const addresses = recipientAddresses(line) ?? unreadable();
@@ -418,50 +327,147 @@ function eventTime(time: unknown, optional = false): string | undefined {
 export interface GoogleWire { method: string; url: string; headers: Record<string, string>; body?: string }
 /** Every approval of Google's: its provider as stored. */
 export const GOOGLE_PROVIDER = "connector:google";
-const wire = ({ url, init }: ReturnType<typeof googleRequest>): GoogleWire => ({
-  method: init.method, url: url.toString(), headers: { ...((init as { headers?: Record<string, string> }).headers ?? {}) },
-  ...((init as { body?: string }).body !== undefined ? { body: (init as { body?: string }).body } : {}),
-});
-/**
- * A draft sent as a new message, as approved: the draft (`draftId`) at the revision the owner was shown, and the
- * fields its message is composed from; its attachments are the approval's blobs. Never a token.
- */
-const draftSendContent = z.strictObject({ draftId: id, revision: z.string().min(1).max(256), fields: draftSchema });
-export type DraftSendContent = z.output<typeof draftSendContent>;
-/** A file uploaded to Drive, as approved: where it came from, what it is called there; its bytes are the approval's blob. */
-const uploadContent = z.strictObject({ path: outboxPath, name: text.min(1), contentType: mediaType, parents: z.array(id).max(1).optional(), description: text.optional() });
-export type UploadContent = z.output<typeof uploadContent>;
 const blobFacts = (blobs: readonly ApprovalBlobInfo[]) => blobs.map(({ name, type, size, sha256 }) => ({ name: name ?? "attachment", type, size, sha256 }));
 /** The attachments of a draft sent, as `mimeMessage` takes them. */
 export const draftAttachments = (blobs: readonly ApprovalBlob[]): MailAttachment[] => blobs.map(({ name, type, bytes }) => ({ name: name ?? "attachment", type, bytes }));
 
 /**
- * The approvals of Google's changes, declared without a connection (p2-design.md §2.2): each write operation's content
- * (its parameters, as its schema parses them), what the owner is shown of it, and its request rebuilt from it and a
- * seed. A draft sent and a Drive upload carry what was read (the draft's fields, the file) as content and blobs.
+ * What needs Household's zod (`lib.z`) and its errors (`lib.userError`): the operations' schemas and the requests they
+ * build, a draft composed, the approvals' descriptors. The same code as before Google was a plugin, made by each
+ * `describe` and `activate` from what the plugin is handed (none of it is module state).
  */
-export const GOOGLE_APPROVAL_OPERATIONS: readonly ApprovalOperationDescriptor[] = Object.entries(GOOGLE_OPERATIONS).flatMap(([name, op]: [string, Operation]): ApprovalOperationDescriptor[] => {
-  if (!op.write) return [];
-  const base = { provider: GOOGLE_PROVIDER, id: name, version: op.version, keys: "writes" as const };
-  if (name === "gmail.drafts.send") {
-    const descriptor: ApprovalOperationDescriptor<DraftSendContent> = {
-      ...base, content: draftSendContent,
-      preview: (c, blobs) => googleApprovalPreview(name, { id: c.draftId, ...c.fields, ...(blobs.length ? { attachments: blobFacts(blobs) } : {}) }),
-      request: (c, seed, blobs): GoogleWire => ({ method: "POST", url: "https://www.googleapis.com/gmail/v1/users/me/messages/send", headers: { "content-type": "application/json" }, body: JSON.stringify(defined({ raw: mimeMessage({ ...c.fields, attachments: draftAttachments(blobs) }, seed), threadId: c.fields.threadId })) }),
-    };
-    return [descriptor as ApprovalOperationDescriptor];
+export function googleOperations(lib: Pick<PluginLib, "z" | "userError">) {
+  const z = lib.z;
+  const id = z.string().min(1).max(256).refine(v => v !== "." && v !== ".." && !/[\/\\\x00-\x1f]/.test(v), "invalid Google resource id");
+  const text = z.string().max(2000);
+  const page = { pageToken: text.optional(), maxResults: z.number().int().min(1).max(50).default(20) };
+  /** One header line's worth: no CR or LF, so a value cannot add headers of its own. */
+  const header = z.string().max(998).refine(v => !/[\r\n]/.test(v), "no line breaks in headers");
+  const addresses = z.array(header.refine(v => v.includes("@"), "an email address")).max(100);
+  /** What a written Drive file holds: text in, converted by Drive when `mimeType` names a Google format. */
+  const content = { content: z.string().max(1024 * 1024).optional(), contentType: z.enum(["text/plain", "text/markdown", "text/csv", "text/html", "application/json"]).default("text/plain") };
+  const when = z.union([z.strictObject({ dateTime: z.iso.datetime({ offset: true }), timeZone: text.optional() }), z.strictObject({ date: z.iso.date() })]);
+  const event = { summary: text.optional(), description: z.string().max(8000).optional(), location: text.optional(), attendees: addresses.optional(), recurrence: z.array(text).max(10).optional() };
+  const sendUpdates = z.enum(["all", "externalOnly", "none"]).default("none");
+  const mail = { to: addresses.default([]), cc: addresses.optional(), bcc: addresses.optional(), subject: header.default(""), text: z.string().max(200_000).default(""), html: z.string().max(500_000).optional(), threadId: id.optional(), inReplyTo: header.optional(), references: header.optional() };
+  /** A path relative to the pet's ~/.household/outbox, as mail attachments take it. */
+  const outboxPath = z.string().min(1).max(1024).refine(v => !v.includes("\0") && v.split("/").every(part => part && part !== "." && part !== ".."), "a path relative to ~/.household/outbox, without . or .. components");
+  const mediaType = z.string().max(255).regex(/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i, "a MIME type such as application/pdf");
+  const defineOperation = <S extends z.ZodType>({ path, query, body, version = 1, ...info }: OperationSpec<S>): Operation => ({
+    ...info,
+    version,
+    request: (input, seed) => {
+      const parsed = info.schema.safeParse(input);
+      if (!parsed.success) throw lib.userError(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
+      const a = parsed.data;
+      return { params: a, path: path(a), query: query?.(a), body: body?.(a, seed) };
+    },
+  });
+  /** Closed operation registry: no supplied hosts, URLs, headers, HTTP methods or arbitrary paths. */
+  const GOOGLE_OPERATIONS = {
+    "gmail.messages.list": defineOperation({ service: "gmail", description: "Search mail using Gmail q syntax. Follow nextPageToken with pageToken; read returned IDs with gmail.messages.get.", schema: z.strictObject({ q: text.optional(), ...page }), path: () => "/gmail/v1/users/me/messages", query: a => a }),
+    "gmail.messages.get": defineOperation({ service: "gmail", description: "Read one message, its headers and decoded text/HTML parts. Attachment data is not fetched.", schema: z.strictObject({ id }), path: a => `/gmail/v1/users/me/messages/${enc(a.id)}`, query: () => ({ format: "full" }), message: true }),
+    "gmail.threads.get": defineOperation({ service: "gmail", description: "Read messages in a thread with decoded body parts.", schema: z.strictObject({ id }), path: a => `/gmail/v1/users/me/threads/${enc(a.id)}`, query: () => ({ format: "full" }), message: true }),
+    "gmail.labels.list": defineOperation({ service: "gmail", description: "List mail labels.", schema: z.strictObject({}), path: () => "/gmail/v1/users/me/labels" }),
+    "gmail.drafts.list": defineOperation({ service: "gmail", description: "List drafts (IDs and their message IDs).", schema: z.strictObject(page), path: () => "/gmail/v1/users/me/drafts", query: a => a }),
+    "gmail.messages.send": defineOperation({ service: "gmail", write: true, method: "POST", description: "Send an email as this account. to/cc/bcc are addresses («Name <a@b.c>» or a@b.c); text is the plain body, html an optional alternative. To reply, pass the thread's threadId and the original's Message-ID header as inReplyTo (and references).", schema: z.strictObject({ ...mail, to: addresses.min(1) }), path: () => "/gmail/v1/users/me/messages/send", body: (a, seed) => json(defined({ raw: mimeMessage(a, seed), threadId: a.threadId })) }),
+    "gmail.drafts.create": defineOperation({ service: "gmail", write: true, method: "POST", description: "Save a draft for the owner to review and send. Same fields as gmail.messages.send; to may be empty.", schema: z.strictObject(mail), path: () => "/gmail/v1/users/me/drafts", body: (a, seed) => json({ message: defined({ raw: mimeMessage(a, seed), threadId: a.threadId }) }) }),
+    "gmail.drafts.send": defineOperation({ service: "gmail", write: true, method: "POST", description: "Send an existing draft by its draft id. When the owner approves each change, Household reads the draft into an email (to, cc, bcc, subject, text, HTML, attachments, reply headers), shows that, sends it as a new message in the draft's thread and deletes the draft; a draft with anything else (another header, an inline image, text it cannot decode) is refused.", schema: z.strictObject({ id }), path: () => "/gmail/v1/users/me/drafts/send", body: a => json({ id: a.id }) }),
+    "gmail.messages.modify": defineOperation({ service: "gmail", write: true, method: "POST", description: "Add or remove labels on a message: mark read (remove UNREAD), archive (remove INBOX), star (add STARRED), or a label id from gmail.labels.list.", schema: z.strictObject({ id, addLabelIds: z.array(id).max(20).default([]), removeLabelIds: z.array(id).max(20).default([]) }), path: a => `/gmail/v1/users/me/messages/${enc(a.id)}/modify`, body: a => json({ addLabelIds: a.addLabelIds, removeLabelIds: a.removeLabelIds }) }),
+    "gmail.messages.trash": defineOperation({ service: "gmail", write: true, method: "POST", description: "Move a message to Trash (Gmail empties it after 30 days). There is no permanent delete.", schema: z.strictObject({ id }), path: a => `/gmail/v1/users/me/messages/${enc(a.id)}/trash` }),
+    "drive.files.list": defineOperation({ service: "drive", description: "Search Drive using Drive v3 q syntax (for example trashed = false and name contains 'report'). Returns metadata, not content.", schema: z.strictObject({ q: text.default("trashed = false"), pageToken: text.optional(), pageSize: z.number().int().min(1).max(50).default(20), orderBy: text.optional() }), path: () => "/drive/v3/files", query: a => ({ ...a, fields: "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,size,webViewLink,description)", supportsAllDrives: true, includeItemsFromAllDrives: true }) }),
+    "drive.files.get": defineOperation({ service: "drive", description: "Read file metadata. Use export for Google Docs, Sheets and Slides text.", schema: z.strictObject({ id }), path: a => `/drive/v3/files/${enc(a.id)}`, query: () => ({ fields: "id,name,mimeType,description,modifiedTime,size,webViewLink,exportLinks", supportsAllDrives: true }) }),
+    "drive.files.export": defineOperation({ service: "drive", description: "Read a Google Workspace document as text/plain, text/csv (Sheets first sheet), or text/markdown (Docs). Large responses are refused; to get a file (PDF, scan, photo, or a Doc as PDF/DOCX) use drive.files.download.", schema: z.strictObject({ id, mimeType: z.enum(["text/plain", "text/csv", "text/markdown"]).default("text/plain") }), path: a => `/drive/v3/files/${enc(a.id)}/export`, query: a => ({ mimeType: a.mimeType }), text: true }),
+    "drive.files.create": defineOperation({ service: "drive", write: true, method: "POST", description: "Create a file or folder. With content (text up to 1 MiB, of contentType), the file holds it — for a PDF, image or any other file from your home use drive.files.upload; mimeType application/vnd.google-apps.document (or .spreadsheet for CSV) converts it to a Google Doc or Sheet, application/vnd.google-apps.folder makes a folder. parents are folder ids.", schema: z.strictObject({ name: text.min(1), mimeType: text.optional(), parents: z.array(id).max(1).optional(), description: text.optional(), ...content }), path: a => (a.content === undefined ? "/drive/v3/files" : "/upload/drive/v3/files"), query: a => ({ ...(a.content === undefined ? {} : { uploadType: "multipart" }), supportsAllDrives: true, fields: fileFields }), body: (a, seed) => (a.content === undefined ? json(driveMeta(a)) : upload(driveMeta(a), a.contentType, a.content, seed)) }),
+    "drive.files.update": defineOperation({ service: "drive", write: true, method: "PATCH", description: "Rename, describe, move (addParents/removeParents folder ids) or replace a file's content (text, of contentType; a Google Doc takes it as its new text).", schema: z.strictObject({ id, name: text.min(1).optional(), description: text.optional(), addParents: z.array(id).max(1).optional(), removeParents: z.array(id).max(10).optional(), ...content }), path: a => `${a.content === undefined ? "" : "/upload"}/drive/v3/files/${enc(a.id)}`, query: a => defined({ ...(a.content === undefined ? {} : { uploadType: "multipart" }), addParents: a.addParents?.join(","), removeParents: a.removeParents?.join(","), supportsAllDrives: true, fields: fileFields }), body: (a, seed) => (a.content === undefined ? json(driveMeta(a)) : upload(driveMeta(a), a.contentType, a.content, seed)) }),
+    "drive.files.upload": defineOperation({ service: "drive", write: true, method: "POST", file: "upload", description: "Upload a file from your home to Drive as is: a PDF, scan, photo, Office document or archive, up to 50 MiB. path is relative to your ~/.household/outbox (put the file there first). name defaults to the file's name; contentType is guessed from its extension when omitted. parents are folder ids.", schema: z.strictObject({ path: outboxPath, name: text.min(1).optional(), contentType: mediaType.optional(), parents: z.array(id).max(1).optional(), description: text.optional() }), path: () => "/upload/drive/v3/files", query: () => ({ uploadType: "resumable", supportsAllDrives: true, fields: fileFields }) }),
+    "drive.files.download": defineOperation({ service: "drive", file: "download", description: "Download a Drive file into your inbox, up to 50 MiB, and return its path there: PDFs, scans, photos, any stored file as is. Google Docs, Sheets, Slides and Drawings are exported, as exportMimeType (default application/pdf). Folders cannot be downloaded.", schema: z.strictObject({ id, exportMimeType: z.enum(Object.keys(DRIVE_EXPORTS) as [keyof typeof DRIVE_EXPORTS]).optional() }), path: a => `/drive/v3/files/${enc(a.id)}`, query: () => ({ fields: "id,name,mimeType,size", supportsAllDrives: true }) }),
+    "drive.files.trash": defineOperation({ service: "drive", write: true, method: "PATCH", description: "Move a file or folder to Trash (restorable for 30 days). There is no permanent delete and no sharing.", schema: z.strictObject({ id }), path: a => `/drive/v3/files/${enc(a.id)}`, query: () => ({ supportsAllDrives: true, fields: fileFields }), body: () => json({ trashed: true }) }),
+    "calendar.calendarList.list": defineOperation({ service: "calendar", description: "List accessible calendars and their IDs.", schema: z.strictObject(page), path: () => "/calendar/v3/users/me/calendarList", query: a => a }),
+    "calendar.events.list": defineOperation({ service: "calendar", description: "List events. calendarId defaults to primary. timeMin/timeMax are RFC3339 with timezone. Recurrences are expanded; results ordered by start time.", schema: z.strictObject({ calendarId: id.default("primary"), timeMin: z.iso.datetime({ offset: true }).optional(), timeMax: z.iso.datetime({ offset: true }).optional(), q: text.optional(), ...page }), path: a => `/calendar/v3/calendars/${enc(a.calendarId)}/events`, query: ({ calendarId, ...a }) => ({ ...a, singleEvents: true, orderBy: "startTime" }) }),
+    "calendar.events.get": defineOperation({ service: "calendar", description: "Read an event's details.", schema: z.strictObject({ calendarId: id.default("primary"), id }), path: a => `/calendar/v3/calendars/${enc(a.calendarId)}/events/${enc(a.id)}` }),
+    "calendar.events.insert": defineOperation({ service: "calendar", write: true, method: "POST", description: "Create an event. start/end are {dateTime (RFC3339 with offset), timeZone?} or {date: YYYY-MM-DD} for all-day (end exclusive). attendees are emails; sendUpdates (default none) decides whether Google emails them.", schema: z.strictObject({ calendarId: id.default("primary"), ...event, summary: text.min(1), start: when, end: when, sendUpdates }), path: a => `/calendar/v3/calendars/${enc(a.calendarId)}/events`, query: a => ({ sendUpdates: a.sendUpdates }), body: a => json(eventBody(a)) }),
+    "calendar.events.patch": defineOperation({ service: "calendar", write: true, method: "PATCH", description: "Change an event: only the fields given. attendees replaces the whole list. sendUpdates as in insert.", schema: z.strictObject({ calendarId: id.default("primary"), id, ...event, start: when.optional(), end: when.optional(), sendUpdates }), path: a => `/calendar/v3/calendars/${enc(a.calendarId)}/events/${enc(a.id)}`, query: a => ({ sendUpdates: a.sendUpdates }), body: a => json(eventBody(a)) }),
+    "calendar.events.delete": defineOperation({ service: "calendar", write: true, method: "DELETE", description: "Delete (cancel) an event. sendUpdates as in insert.", schema: z.strictObject({ calendarId: id.default("primary"), id, sendUpdates }), path: a => `/calendar/v3/calendars/${enc(a.calendarId)}/events/${enc(a.id)}`, query: a => ({ sendUpdates: a.sendUpdates }) }),
+  } satisfies Record<string, Operation>;
+  /**
+   * An operation's request from its arguments. `seed`: what its multipart boundaries are drawn from (a stored approval's
+   * id: rebuilt byte for byte after a restart); a random one when the request is not rebuilt.
+   */
+  function googleRequest(operation: string, input: unknown, seed: string = randomUUID()) {
+    if (!Object.hasOwn(GOOGLE_OPERATIONS, operation)) throw lib.userError("Unknown Google operation; call household_connectors_google_operations");
+    const spec: Operation = GOOGLE_OPERATIONS[operation as keyof typeof GOOGLE_OPERATIONS];
+    const { params, path, query, body } = spec.request(input, seed);
+    const url = new URL(path, "https://www.googleapis.com");
+    for (const [key, value] of Object.entries(query ?? {})) if (value !== undefined) url.searchParams.set(key, String(value));
+    return { params, url, spec, init: { method: spec.method ?? "GET", ...(body ? { body: body.data, headers: { "content-type": body.type } } : {}) } };
   }
-  if (name === "drive.files.upload") {
-    const descriptor: ApprovalOperationDescriptor<UploadContent> = {
-      ...base, content: uploadContent,
-      preview: (c, blobs) => googleApprovalPreview(name, { ...c, ...(blobs[0] ? { size: blobs[0].size, sha256: blobs[0].sha256 } : {}) }),
-      // The resumable session's start: its metadata; the bytes go to the session it opens, inside the execution only.
-      request: (c, seed, blobs): GoogleWire => {
-        const { url, init } = googleRequest(name, { path: c.path, name: c.name, contentType: c.contentType, ...(c.parents ? { parents: c.parents } : {}), ...(c.description !== undefined ? { description: c.description } : {}) }, seed);
-        return { method: init.method, url: url.toString(), headers: { "content-type": "application/json; charset=UTF-8", "x-upload-content-type": c.contentType, "x-upload-content-length": String(blobs[0]?.size ?? 0) }, body: JSON.stringify(defined({ name: c.name, parents: c.parents, description: c.description })) };
-      },
+  /** What a composed draft is checked against: an email's fields, and a References header as long as a thread makes it. */
+  const draftSchema = z.strictObject({ ...mail, from: addresses.element.optional(), references: z.string().max(16_000).refine(v => !/[\r\n]/.test(v), "no line breaks in headers").optional() });
+
+  /**
+   * A draft's new message, composed by the builder an email sent uses (`mimeMessage`), and what its card shows: the
+   * same fields, and each attachment's name, type, size and sha256. Undefined when the fields are no email's.
+   */
+  function composeDraft(id: string, fields: DraftFields, files: readonly MailAttachment[], seed: string = randomUUID()): { review: Record<string, unknown>; url: URL; body: string } | undefined {
+    const parsed = draftSchema.safeParse(fields);
+    if (!parsed.success) return undefined;
+    const mail = parsed.data;
+    const raw = mimeMessage({ ...mail, attachments: files }, seed);
+    const attachments = files.map((file) => ({ name: file.name, type: file.type, size: file.bytes.length, sha256: createHash("sha256").update(file.bytes).digest("hex") }));
+    return {
+      review: { id, ...mail, ...(attachments.length ? { attachments } : {}) },
+      url: new URL("/gmail/v1/users/me/messages/send", "https://www.googleapis.com"),
+      body: JSON.stringify(defined({ raw, threadId: mail.threadId })),
     };
-    return [descriptor as ApprovalOperationDescriptor];
   }
-  return [{ ...base, content: op.schema, preview: (c) => googleApprovalPreview(name, c), request: (c, seed) => wire(googleRequest(name, c, seed)) }];
-});
+  const wire = ({ url, init }: ReturnType<typeof googleRequest>): GoogleWire => ({
+    method: init.method, url: url.toString(), headers: { ...((init as { headers?: Record<string, string> }).headers ?? {}) },
+    ...((init as { body?: string }).body !== undefined ? { body: (init as { body?: string }).body } : {}),
+  });
+  /**
+   * A draft sent as a new message, as approved: the draft (`draftId`) at the revision the owner was shown, and the
+   * fields its message is composed from; its attachments are the approval's blobs. Never a token.
+   */
+  const draftSendContent = z.strictObject({ draftId: id, revision: z.string().min(1).max(256), fields: draftSchema });
+  /** A file uploaded to Drive, as approved: where it came from, what it is called there; its bytes are the approval's blob. */
+  const uploadContent = z.strictObject({ path: outboxPath, name: text.min(1), contentType: mediaType, parents: z.array(id).max(1).optional(), description: text.optional() });
+  /**
+   * The approvals of Google's changes, declared without a connection (p2-design.md §2.2): each write operation's content
+   * (its parameters, as its schema parses them), what the owner is shown of it, and its request rebuilt from it and a
+   * seed. A draft sent and a Drive upload carry what was read (the draft's fields, the file) as content and blobs.
+   */
+  const GOOGLE_APPROVAL_OPERATIONS: readonly ApprovalOperationDescriptor[] = Object.entries(GOOGLE_OPERATIONS).flatMap(([name, op]: [string, Operation]): ApprovalOperationDescriptor[] => {
+    if (!op.write) return [];
+    const base = { provider: GOOGLE_PROVIDER, id: name, version: op.version, keys: "writes" as const };
+    if (name === "gmail.drafts.send") {
+      const descriptor: ApprovalOperationDescriptor<DraftSendContent> = {
+        ...base, content: draftSendContent,
+        preview: (c, blobs) => googleApprovalPreview(name, { id: c.draftId, ...c.fields, ...(blobs.length ? { attachments: blobFacts(blobs) } : {}) }),
+        request: (c, seed, blobs): GoogleWire => ({ method: "POST", url: "https://www.googleapis.com/gmail/v1/users/me/messages/send", headers: { "content-type": "application/json" }, body: JSON.stringify(defined({ raw: mimeMessage({ ...c.fields, attachments: draftAttachments(blobs) }, seed), threadId: c.fields.threadId })) }),
+      };
+      return [descriptor as ApprovalOperationDescriptor];
+    }
+    if (name === "drive.files.upload") {
+      const descriptor: ApprovalOperationDescriptor<UploadContent> = {
+        ...base, content: uploadContent,
+        preview: (c, blobs) => googleApprovalPreview(name, { ...c, ...(blobs[0] ? { size: blobs[0].size, sha256: blobs[0].sha256 } : {}) }),
+        // The resumable session's start: its metadata; the bytes go to the session it opens, inside the execution only.
+        request: (c, seed, blobs): GoogleWire => {
+          const { url, init } = googleRequest(name, { path: c.path, name: c.name, contentType: c.contentType, ...(c.parents ? { parents: c.parents } : {}), ...(c.description !== undefined ? { description: c.description } : {}) }, seed);
+          return { method: init.method, url: url.toString(), headers: { "content-type": "application/json; charset=UTF-8", "x-upload-content-type": c.contentType, "x-upload-content-length": String(blobs[0]?.size ?? 0) }, body: JSON.stringify(defined({ name: c.name, parents: c.parents, description: c.description })) };
+        },
+      };
+      return [descriptor as ApprovalOperationDescriptor];
+    }
+    return [{ ...base, content: op.schema, preview: (c) => googleApprovalPreview(name, c), request: (c, seed) => wire(googleRequest(name, c, seed)) }];
+  });
+  return { GOOGLE_OPERATIONS, googleRequest, composeDraft, GOOGLE_APPROVAL_OPERATIONS };
+}
+/** Google's operations as `googleOperations` makes them. */
+export type GoogleOperations = ReturnType<typeof googleOperations>;
+export type GoogleOperation = keyof GoogleOperations["GOOGLE_OPERATIONS"];
+/** A draft sent as a new message, as approved (its content, parsed). */
+export interface DraftSendContent { draftId: string; revision: string; fields: DraftFields }
+/** A file uploaded to Drive, as approved (its content, parsed). */
+export interface UploadContent { path: string; name: string; contentType: string; parents?: string[]; description?: string }

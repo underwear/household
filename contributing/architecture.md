@@ -38,7 +38,7 @@ web (own package) ──► /api of the daemon; types from src/
   `node:url`).
 - **infra**: IO behind narrow interfaces: config file (`config-store.ts`, `config-schema.ts`), SQLite
   (`sqlite-schema.ts`, `sqlite-store.ts`, other `*-store.ts`), the gateway (`proxy-server.ts`, `mitm-server.ts`,
-  `relay-server.ts`), the microVM runtime, provider clients (`google/`, `slack/`, `microsoft/`, `mail/`,
+  `relay-server.ts`), the microVM runtime, provider clients (`slack/`, `microsoft/`, `mail/`,
   `whatsapp/`), inbox pollers, the web and control servers, the event log. It does not import `app`.
 - **agent-adapters / channel-adapters**: one folder per harness or messenger, implementing a core contract.
   They do their own IO towards their service and may use npm packages for it, but of the repository they import
@@ -863,6 +863,17 @@ call into the plugin through its `run`, async ones under a deadline):
 - **Off**: its tools go at once; `/connectors` lists its accounts from the bindings alone with `needsPlugin`; access
   stays editable; disconnecting answers 409. `GET /api/plugins/:id/pending` lists its `connector_pending` rows
   (`connectors`) for `house plugin pending` and the admin alike.
+- **Google** is the first bundled connector plugin (`src/plugins/google/`, P4.7), on by default: its descriptors and
+  operations are the code that ran in core (`operations.ts`, moved with `git mv` and made once per `describe` and
+  `activate` from `lib`, so the request pins in `test/infra/fixtures` still hold for it, and so do approvals waiting
+  since before), its MIME parsing moved with it (`mime.ts`: core had no other user), and its connections stay in
+  `house.connectors.google.v1`, every entry fail-closed (`store.ts`). Its legacy grant (`LEGACY_GRANTS.google`) gives it
+  that key, `HOUSEHOLD_GOOGLE_CLIENT_ID`/`_SECRET` through `hostEnv`, and the `gmail-draft:` lock prefix; its tools keep
+  their names because they are made from its kind. Core keeps only what re-adoption reads of its list
+  (`core/google-connectors.ts`). Its `execute` sends `built` and declared follow-ups only (an upload's bytes to the
+  session it opened, a sent draft's revision check and deletion), which `test/plugins/connector-execute.test.ts` checks
+  at the wire for every write of every bundled connector plugin; `test/app/google-upgrade.test.ts` starts from a
+  database and blobs main's own code left (`test/fixtures/google-upgrade`).
 
 ## Other subsystems
 

@@ -1,12 +1,16 @@
 import { createHash } from "node:crypto";
 import type { ApprovalBlob } from "../../src/core/approval-records";
-import { googleRequest, GOOGLE_APPROVAL_OPERATIONS, GOOGLE_OPERATIONS, GOOGLE_PROVIDER } from "../../src/infra/google/operations";
+import { googleOperations, GOOGLE_PROVIDER } from "../../src/plugins/google/operations.ts";
+import { pluginLib } from "../../src/app/plugin-host";
 import { microsoftRequest, MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
 import { MAIL_APPROVAL_OPERATIONS } from "../../src/infra/mail/operations";
 import { SLACK_APPROVAL_OPERATIONS, SLACK_PROVIDER } from "../../src/infra/slack/operations";
 import { WHATSAPP_APPROVAL_OPERATIONS } from "../../src/infra/whatsapp/operations";
 import { slackUpload, type SlackUploadWire } from "../../src/infra/slack/files";
 import type { SlackFetch } from "../../src/infra/slack/client";
+
+/** Google's operations as its plugin makes them (with the zod and errors Household hands it). */
+export const { googleRequest, GOOGLE_APPROVAL_OPERATIONS, GOOGLE_OPERATIONS } = googleOperations(pluginLib());
 
 /** Arguments for every Google operation: the bare minimum, and one with every field its request is built from. */
 export const GOOGLE_SAMPLES: Record<keyof typeof GOOGLE_OPERATIONS, Record<string, unknown>[]> = {

@@ -16,7 +16,6 @@ import { knownAgents } from "../../src/app/agents";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { KeeperOptions } from "../../src/app/subscription-keys";
-import { GoogleConnectors } from "../../src/app/google-connectors";
 import { MicrosoftConnectors } from "../../src/app/microsoft-connectors";
 import { SlackConnectors } from "../../src/app/slack-connectors";
 import { MailConnectors } from "../../src/app/mail-connectors";
@@ -2917,7 +2916,7 @@ test("the person's message reaches the pet's session; its reply through MCP reac
     expect(runtime.execs).toContain(`household.work.sibling: tmux load-buffer -b household - < <household-message id="m2">\n<household-header>\n${header}\n</household-header>\n<household-content>\nhow's it going?\n</household-content>\n</household-message>`);
 
     const tools = await callMcp(paths, "sibling", { method: "tools/list" });
-    expect(tools.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["reply", "react", "history", "household_connectors_mail_accounts", "household_connectors_mail_operations", "household_connectors_mail_request", "household_connectors_mail_send_message", "household_connectors_mail_send_status", "household_connectors_mail_cancel_send", "household_connectors_microsoft_accounts", "household_connectors_microsoft_operations", "household_connectors_microsoft_request", "household_connectors_slack_accounts", "household_connectors_slack_operations", "household_connectors_slack_request", "household_connectors_google_accounts", "household_connectors_google_operations", "household_connectors_google_request", "preview_open", "preview_list", "preview_close", "secret_request", "volume_request", "workspace_resources", "sideworker_spawn", "sideworker_profiles", "sideworkers", "sideworker_close", "house_members", "house_send", "send_file", "disk_status", "channel_tools", "channel_tool", "edit_reply", "places", "place_create", "channel_format", "network_list", "network_request", "environment_setup", "environment_on_start", "environment_get", "environment_update"]);
+    expect(tools.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["reply", "react", "history", "household_connectors_mail_accounts", "household_connectors_mail_operations", "household_connectors_mail_request", "household_connectors_mail_send_message", "household_connectors_mail_send_status", "household_connectors_mail_cancel_send", "household_connectors_microsoft_accounts", "household_connectors_microsoft_operations", "household_connectors_microsoft_request", "household_connectors_slack_accounts", "household_connectors_slack_operations", "household_connectors_slack_request", "preview_open", "preview_list", "preview_close", "secret_request", "volume_request", "workspace_resources", "sideworker_spawn", "sideworker_profiles", "sideworkers", "sideworker_close", "house_members", "house_send", "send_file", "disk_status", "channel_tools", "channel_tool", "edit_reply", "places", "place_create", "channel_format", "network_list", "network_request", "environment_setup", "environment_on_start", "environment_get", "environment_update", "household_connectors_google_accounts", "household_connectors_google_operations", "household_connectors_google_request"]);
     const replyTo = (args: object) => callMcp(paths, "sibling", { method: "tools/call", params: { name: "reply", arguments: args } });
     expect((await replyTo({ text: "fine" })).result).toEqual({ content: [{ type: "text", text: '{"id":"m5","channel":"c1","place":"pet:sibling@c1"}' }] });
     expect(channel.calls).toContain("post 🤖 Sibling: fine");
@@ -3337,7 +3336,7 @@ test("a grant update that finds a bot's sign-in gone holds it and drops its toke
   const tokens = () => policyOf(paths).tokens.map(({ pet }) => pet);
   // Who may act through a connection, as the connectors were last told; and the reload a shrink queues, held at its
   // publication, so what the shrink itself did shows.
-  const callers = spyOn(GoogleConnectors.prototype, "setHouses");
+  const callers = spyOn(MicrosoftConnectors.prototype, "setHouses");
   const plane = planes.get(paths.stateDir)!;
   const publish = plane.reconcile.bind(plane);
   const { promise: reloadHeld, resolve: letReloadGo } = Promise.withResolvers<void>();
@@ -3386,7 +3385,7 @@ test("a bot found unable to run loses its access before anything waits on what w
   await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
   await config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
   await connect(config, "work");
-  const callers = spyOn(GoogleConnectors.prototype, "setHouses");
+  const callers = spyOn(MicrosoftConnectors.prototype, "setHouses");
   const daemon = await startDaemon({ ...deps, agents, keepers, networkResolve: async () => ["140.82.112.6"] });
   try {
     const asChair = relayed(paths, "chair");
@@ -3419,7 +3418,7 @@ test("a bot found unable to run loses its access before anything waits on what w
  * fail (its store, say). Restored by `restore`.
  */
 function connectorServices() {
-  const kinds = { google: GoogleConnectors, microsoft: MicrosoftConnectors, slack: SlackConnectors, mail: MailConnectors } as const;
+  const kinds = { microsoft: MicrosoftConnectors, slack: SlackConnectors, mail: MailConnectors } as const;
   const made = new Map<keyof typeof kinds, { available(caller: { house: string; pet: string }): boolean }>();
   const failing = new Set<keyof typeof kinds>();
   const updated: (keyof typeof kinds)[] = [];
@@ -3479,7 +3478,7 @@ test("a bot found unable to run is refused at the gateway, the relay, the agent 
   const { promise: published, resolve: letPublish } = Promise.withResolvers<void>();
   try {
     const token = env.services.tokens.tokenFor({ house: "work", pet: "chair" });
-    const all = { google: true, microsoft: true, slack: true, mail: true };
+    const all = { microsoft: true, slack: true, mail: true };
     expect(await env.chairAccess(token, relayed(env.paths, "chair"))).toEqual({ relay: "taken", tools: "some", connectors: all });
     // Its sign-in goes; a grant update finds it, and its publication (certificates first) is held open.
     const publish = env.plane.reconcile.bind(env.plane);
@@ -3490,7 +3489,7 @@ test("a bot found unable to run is refused at the gateway, the relay, the agent 
     await waitFor(() => holding);
     // Still in the published policy, and refused everywhere all the same.
     expect(policyOf(env.paths).tokens.map(({ pet }) => pet)).toContain("chair");
-    const none = { google: false, microsoft: false, slack: false, mail: false };
+    const none = { microsoft: false, slack: false, mail: false };
     expect(await env.chairAccess(token, relayed(env.paths, "chair"))).toEqual({ relay: "refused", tools: "none", connectors: none });
     letPublish();
     await granted;
@@ -3581,15 +3580,15 @@ test("a connector whose update fails holds up no other, lifts no revocation, and
   try {
     const token = env.services.tokens.tokenFor({ house: "work", pet: "chair" });
     env.sign.in = false;
-    connectors.fail("google");
+    connectors.fail("microsoft");
     connectors.updated.length = 0;
     env.runtime.calls = [];
     await env.grant("api.github.com");
-    // Google's update failed: the others are told all the same, and chair is refused by every connector.
-    await waitFor(() => connectors.updated.includes("microsoft"));
-    expect(connectors.updated.slice(0, 3)).toEqual(["microsoft", "mail", "slack"]);
-    expect(await env.chairAccess(token, relayed(env.paths, "chair"))).toEqual({ relay: "refused", tools: "none", connectors: { google: false, microsoft: false, slack: false, mail: false } });
-    expect(env.lines.some((line) => line.includes("connector Google is not working: its bots' access could not be updated"))).toBe(true);
+    // Microsoft's update failed: the others are told all the same, and chair is refused by every connector.
+    await waitFor(() => connectors.updated.includes("slack"));
+    expect(connectors.updated.slice(0, 2)).toEqual(["mail", "slack"]);
+    expect(await env.chairAccess(token, relayed(env.paths, "chair"))).toEqual({ relay: "refused", tools: "none", connectors: { microsoft: false, slack: false, mail: false } });
+    expect(env.lines.some((line) => line.includes("connector Microsoft To Do is not working: its bots' access could not be updated"))).toBe(true);
     await waitFor(() => env.runtime.calls.includes("stop household.work.chair"));
   } finally { connectors.restore(); await env.daemon.stop(); }
 }, 20_000);

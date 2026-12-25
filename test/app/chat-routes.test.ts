@@ -5,7 +5,7 @@ import { Chat, type OwnerCard } from "../../src/app/chat";
 import { ConnectorWrites } from "../../src/app/connector-writes";
 import { RENDER_CAP, TOO_LONG_TO_REVIEW } from "../../src/core/card";
 import { entryLines } from "../../src/cli/chat";
-import { googleApprovalPreview } from "../../src/infra/google/operations";
+import { googleApprovalPreview } from "../../src/plugins/google/operations.ts";
 import { CHAT_ROUTES, chatRoutes, type EndedRun } from "../../src/app/chat-routes";
 import { CHAT_MARKER } from "../../src/app/chat-mask";
 import { Dialogs } from "../../src/app/dialogs";

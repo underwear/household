@@ -25,9 +25,6 @@ import type { ConnectorBindings } from "./connector-host";
 import type { CallerGate } from "./revocations";
 import type { ToolProvider } from "./agent-routes";
 import { ProviderHealth, connectorKey, toolsKey } from "./provider-health";
-import { GoogleConnectors } from "./google-connectors";
-import { googleConnectorRoutes } from "./google-connector-routes";
-import { googleConnectorTools } from "./google-connector-tools";
 import { MailConnectors, type MailApproval } from "./mail-connectors";
 import { mailConnectorRoutes } from "./mail-connector-routes";
 import { mailConnectorTools } from "./mail-connector-tools";
@@ -40,7 +37,6 @@ import { slackConnectorTools } from "./slack-connector-tools";
 import { WhatsAppConnectors } from "./whatsapp-connectors";
 import { whatsappConnectorRoutes } from "./whatsapp-connector-routes";
 import { whatsappConnectorTools } from "./whatsapp-connector-tools";
-import { GOOGLE_APPROVAL_OPERATIONS } from "../infra/google/operations";
 import { MICROSOFT_APPROVAL_OPERATIONS } from "../infra/microsoft/operations";
 import { MAIL_APPROVAL_OPERATIONS } from "../infra/mail/operations";
 import { SLACK_APPROVAL_OPERATIONS } from "../infra/slack/operations";
@@ -186,12 +182,11 @@ export interface ConnectorKind {
 /** Every kind of connector, in the order they are told of a reload, forget a bot and stop. WhatsApp only with its store. */
 export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
   const { store, writes, incarnation, bindings } = options;
-  // Mail and Google share one pair of file stores, Slack and WhatsApp have their own each.
+  // Mail has one pair of file stores, Slack and WhatsApp have their own each.
   let mailFiles: ConnectorFiles | undefined;
   const shared = () => (mailFiles ??= options.files());
   const whatsapp = options.whatsapp;
   return [
-    { provider: "google", label: "Google", approvals: GOOGLE_APPROVAL_OPERATIONS, build: (gate) => connector(new GoogleConnectors(store, { writes, files: shared(), incarnation, gate, bindings }), googleConnectorRoutes, googleConnectorTools, (service, house, id, pets, policy) => service.setPets(house, id, pets, policy)) },
     { provider: "microsoft", label: "Microsoft To Do", approvals: MICROSOFT_APPROVAL_OPERATIONS, build: (gate) => connector(new MicrosoftConnectors(store, { writes, incarnation, gate, bindings }), microsoftConnectorRoutes, microsoftConnectorTools, (service, house, id, pets, policy) => service.setPets(house, id, pets, policy)) },
     { provider: "mail", label: "Email", approvals: MAIL_APPROVAL_OPERATIONS, build: (gate) => connector(new MailConnectors(store, { files: shared(), approval: options.mailApproval, writes, incarnation, gate, bindings }), mailConnectorRoutes, mailConnectorTools, (service, house, id, pets, policy) => service.setAccess(house, id, pets, policy)) },
     { provider: "slack", label: "Slack", approvals: SLACK_APPROVAL_OPERATIONS, build: (gate) => connector(new SlackConnectors(store, { files: options.files(), writes, incarnation, gate, bindings }), slackConnectorRoutes, slackConnectorTools, (service, house, id, pets, policy) => service.setPets(house, id, pets, policy)) },
@@ -407,9 +402,9 @@ export function everyConnector(connectors: readonly Connector[], ask: (connector
 }
 
 /** The order the admin and `house connector ls` list the kinds in, and their routes are asked in. */
-const LISTING: readonly ConnectorProvider[] = ["google", "slack", "microsoft", "mail", "whatsapp"];
+const LISTING: readonly ConnectorProvider[] = ["slack", "microsoft", "mail", "whatsapp"];
 /** The order a bot's tool list has the kinds' tools in. */
-const TOOLS: readonly ConnectorProvider[] = ["mail", "whatsapp", "microsoft", "slack", "google"];
+const TOOLS: readonly ConnectorProvider[] = ["mail", "whatsapp", "microsoft", "slack"];
 
 const inOrder = (connectors: readonly Connector[], order: readonly ConnectorProvider[]): Connector[] =>
   [...connectors].sort((a, b) => order.indexOf(a.provider) - order.indexOf(b.provider));

@@ -5,14 +5,13 @@ import type { MailConnectionView } from "../api";
 import { MicrosoftSetup, microsoftAccessWords, useMicrosoftConnections } from "./microsoft-connectors";
 import type { MicrosoftConnectionView } from "../api";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { CalendarDays, Files, Mail } from "lucide-react";
-import { api, type ConnectorSummary, type GoogleConnectionView, type GoogleConnectorsView, type GoogleService, type SlackConnectionView, type WorkspaceView } from "../api";
+import { api, type ConnectorSummary, type SlackConnectionView, type WorkspaceView } from "../api";
 import { SlackSetup, slackAccessWords, useSlackConnections } from "./slack-connectors";
 import { WhatsAppSettings, WhatsAppSetup, whatsappAccessWords, whatsappLinkWords, useWhatsAppConnections } from "./whatsapp-connectors";
 import type { WhatsAppConnectionView } from "../api";
 import { workspacePath, redirect } from "../router";
 import { Dialog, useDialog } from "./dialog";
-import { ChoiceList, FormGroup, SwitchList } from "./fields";
+import { ChoiceList, SwitchList } from "./fields";
 import { sharable } from "./connector-bots";
 import { Cell, List, ListRow, Page, Section } from "./layout";
 import { relative } from "./bot-crons";
@@ -20,27 +19,9 @@ import { ConnectFlow } from "./connect-flow";
 import type { ConnectorAccount } from "../../src/core/connectors";
 
 /** What can be connected: the first step of Add connector, and an account's mark and name in the list. */
-export const CONNECTOR_TYPES = [{ id: "mail", label: "Email", description: "Any mailbox over IMAP and SMTP: read, organize and send with your OK.", mark: "@" }, { id: "google", label: "Google", description: "Gmail, Drive and Calendar.", mark: "G" }, { id: "slack", label: "Slack", description: "Search and read conversations, as you.", mark: "S" }, { id: "microsoft", label: "Microsoft To Do", description: "Lists, tasks and checklists.", mark: "M" }, { id: "whatsapp", label: "WhatsApp", description: "Read chats and send messages, as a linked device. Pair with a QR code.", mark: "W" }] as const;
+export const CONNECTOR_TYPES = [{ id: "mail", label: "Email", description: "Any mailbox over IMAP and SMTP: read, organize and send with your OK.", mark: "@" }, { id: "slack", label: "Slack", description: "Search and read conversations, as you.", mark: "S" }, { id: "microsoft", label: "Microsoft To Do", description: "Lists, tasks and checklists.", mark: "M" }, { id: "whatsapp", label: "WhatsApp", description: "Read chats and send messages, as a linked device. Pair with a QR code.", mark: "W" }] as const;
 type ConnectorType = (typeof CONNECTOR_TYPES)[number]["id"];
-/** A Google account's services: what the owner picks to share (and what bots may do with each), and their names. */
-const SERVICES = [
-  { id: "gmail", label: "Gmail", read: "Search and read email", write: "Search, read, send, draft, label and trash email", icon: Mail },
-  { id: "drive", label: "Drive", read: "Find files and read documents", write: "Find, read, create, edit and trash files", icon: Files },
-  { id: "calendar", label: "Calendar", read: "Read calendars and events", write: "Read, create, change and delete events", icon: CalendarDays },
-] as const;
-/** How far bots may go with an account: read it, or act as its owner too. */
-const ACCESS = CONNECTOR_ACCESS_OPTIONS;
-/** «read and write», «read only», or which services can change when Google granted only some. */
-export const accessWords = ({ services, writable, writePolicy }: Pick<GoogleConnectionView, "services" | "writable" | "writePolicy">) =>
-  !writable.length || writePolicy === "disabled" ? "read only" : `${connectorAccessWords(connectorWritePolicy(writePolicy, true))}${services.every(s => writable.includes(s)) ? "" : ` (${servicesWords(writable)})`}`;
-const PRIVACY = "https://agents-household.dev/privacy/";
-const GOOGLE_DOCS = "https://agents-household.dev/docs/connectors/#google";
 const toggle = <T extends string>(values: T[], value: T) => (values.includes(value) ? values.filter((v) => v !== value) : [...values, value]);
-/** «Gmail, Drive and Calendar». */
-export const servicesWords = (services: readonly GoogleService[]) => {
-  const labels = SERVICES.filter((s) => services.includes(s.id)).map((s) => s.label);
-  return labels.length > 1 ? `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}` : (labels[0] ?? "No services");
-};
 
 /** A provider's mark, in the square the lists use for things that are not bots (a plugin's kind: its label's first letter). */
 function ConnectorMark({ type, mark }: { type?: ConnectorType; mark?: string }) {
@@ -68,12 +49,11 @@ export function ConnectorTrouble({ kinds }: { kinds: readonly ConnectorSummary[]
 }
 
 /**
- * A workspace's Connectors page: the outside accounts its bots may read (Google accounts, Slack users), one list, each
+ * A workspace's Connectors page: the outside accounts its bots may read (mailboxes, Slack users, plugins' kinds such as
+ * Google), one list, each
  * with its own bot access. Adding one is a dialog: the type, then the provider's own steps.
  */
 export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; notify: (text: string, warning?: boolean) => void }) {
-  const [view, setView] = useState<GoogleConnectorsView>();
-  const [error, setError] = useState("");
   /** The kinds of connector not working now, each with why: failed on its own, the others carry on. */
   const [troubled, setTroubled] = useState<ConnectorSummary[]>([]);
   /** Plugins' kinds (core's frame, one connect dialog for all): each with its accounts, its flows, what it needs while off. */
@@ -91,29 +71,15 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
   const microsoft = useMicrosoftConnections(house.name);
   const mail = useMailConnections(house.name);
   const whatsapp = useWhatsAppConnections(house.name);
-  const [setup, setSetup] = useState<{ type?: ConnectorType; existing?: GoogleConnectionView; slack?: SlackConnectionView; microsoft?: MicrosoftConnectionView; mail?: MailConnectionView; whatsapp?: WhatsAppConnectionView }>();
-  const [access, setAccess] = useState<{ google: GoogleConnectionView } | { slack: SlackConnectionView } | { microsoft: MicrosoftConnectionView } | { mail: MailConnectionView } | { whatsapp: WhatsAppConnectionView }>();
+  const [setup, setSetup] = useState<{ type?: ConnectorType; slack?: SlackConnectionView; microsoft?: MicrosoftConnectionView; mail?: MailConnectionView; whatsapp?: WhatsAppConnectionView }>();
+  const [access, setAccess] = useState<{ slack: SlackConnectionView } | { microsoft: MicrosoftConnectionView } | { mail: MailConnectionView } | { whatsapp: WhatsAppConnectionView }>();
   const dialog = useDialog();
-  const refresh = useCallback(async () => {
-    try {
-      setView(await api.googleConnections(house.name));
-      setError("");
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  }, [house.name]);
   useEffect(() => {
-    void refresh();
     // Which kinds are not working, and the plugins' kinds with their accounts: Household's own show their own views.
     void refreshSummaries();
-  }, [house.name, refresh, refreshSummaries]);
-  // Back from Google's sign-in: say so once, and drop the marker from the address (so it is said only once).
+  }, [house.name, refreshSummaries]);
   useEffect(() => {
     const query = new URLSearchParams(location.search);
-    if (query.get("google") === "connected") {
-      notify("Google account connected");
-      redirect(workspacePath(house.name, "connectors"));
-    }
     // Back from a plugin's kind's sign-in page (core's callback): said once, the marker dropped.
     const connected = query.get("connected");
     if (connected && /^[a-z][a-z0-9]{1,30}$/.test(connected)) {
@@ -121,28 +87,7 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
       redirect(workspacePath(house.name, "connectors"));
     }
   }, [house.name, notify]);
-  const connections = view?.connections ?? [];
-  const loaded = view !== undefined && slack.connections !== undefined && microsoft.connections !== undefined && mail.connections !== undefined && (whatsapp.connections !== undefined || !!whatsapp.error);
-  const disconnect = (c: GoogleConnectionView) =>
-    dialog.open({
-      title: `Disconnect ${c.email}?`,
-      body: "Its bots lose access on their next request. Other accounts stay connected; what bots already read stays in their history and backups.",
-      children: (
-        <p className="hint">
-          To revoke Household's access everywhere, use{" "}
-          <a className="text-link" href="https://myaccount.google.com/connections" target="_blank" rel="noreferrer">
-            Google Account connections ↗
-          </a>
-        </p>
-      ),
-      confirmLabel: "Disconnect",
-      danger: true,
-      onConfirm: async () => {
-        await api.disconnectGoogle(house.name, c.id);
-        await refresh();
-        notify(`${c.email} disconnected`);
-      },
-    });
+  const loaded = slack.connections !== undefined && microsoft.connections !== undefined && mail.connections !== undefined && (whatsapp.connections !== undefined || !!whatsapp.error);
   const disconnectSlack = (c: SlackConnectionView) =>
     dialog.open({
       title: `Disconnect ${c.team}?`,
@@ -182,7 +127,7 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
   });
   const botTitle = (name: string) => house.pets.find((p) => p.name === name)?.title ?? name;
   const waiting = (c: MailConnectionView) => (mail.sends ?? []).filter((s) => s.connection === c.id && s.state === "pending").length;
-  const failed = [mail.error && { what: "Mail", message: mail.error, retry: mail.refresh },microsoft.error && { what: "Microsoft", message: microsoft.error, retry: microsoft.refresh }, error && { what: "Google", message: error, retry: refresh }, slack.error && { what: "Slack", message: slack.error, retry: slack.refresh }, whatsapp.error && { what: "WhatsApp", message: whatsapp.error, retry: whatsapp.refresh }].filter(Boolean) as { what: string; message: string; retry: () => Promise<void> }[];
+  const failed = [mail.error && { what: "Mail", message: mail.error, retry: mail.refresh },microsoft.error && { what: "Microsoft", message: microsoft.error, retry: microsoft.refresh }, slack.error && { what: "Slack", message: slack.error, retry: slack.refresh }, whatsapp.error && { what: "WhatsApp", message: whatsapp.error, retry: whatsapp.refresh }].filter(Boolean) as { what: string; message: string; retry: () => Promise<void> }[];
   return (
     <Page
       title="Connectors"
@@ -213,19 +158,6 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
             <ConnectionRow key={c.id} house={house} type="mail" title={<span className="strong connector-email">{c.email}</span>}
               sub={`${c.title} · ${mailAccessWords(c)}`} connection={{ ...c, needsReconnect: false }} notices={mailNotices(mail.sends ?? [], c.id, botTitle)}
               onAccess={() => setAccess({ mail: c })} edit="Settings" onEdit={() => setSetup({ type: "mail", mail: c })} onDisconnect={() => disconnectMail(c)} />
-          ))}
-          {connections.map((c) => (
-            <ConnectionRow
-              key={c.id}
-              house={house}
-              type="google"
-              title={<span className="strong connector-email">{c.email}</span>}
-              sub={`Google · ${servicesWords(c.services)} · ${accessWords(c)}`}
-              connection={c}
-              onAccess={() => setAccess({ google: c })}
-              onEdit={() => setSetup({ type: "google", existing: c })}
-              onDisconnect={() => disconnect(c)}
-            />
           ))}
           {(microsoft.connections ?? []).map(c => (
             <ConnectionRow key={c.id} house={house} type="microsoft" title={<span className="strong connector-email">{c.account}</span>}
@@ -267,7 +199,7 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
         saved={async () => { await whatsapp.refresh(); notify(setup.whatsapp ? "WhatsApp paired again" : "WhatsApp connected"); }} />}
       {access && "whatsapp" in access && <WhatsAppSettings key={access.whatsapp.id} house={house.name} connection={access.whatsapp} options={sharable(house)} onClose={() => setAccess(undefined)}
         saved={async () => { await whatsapp.refresh(); notify("WhatsApp settings saved"); }} />}
-      {setup && setup.type !== "mail" && setup.type !== "slack" && setup.type !== "microsoft" && setup.type !== "whatsapp" && <ConnectorSetup onWhatsApp={() => setSetup({ type: "whatsapp" })} onMail={() => setSetup({ type: "mail" })} onMicrosoft={() => setSetup({ type: "microsoft" })} onSlack={() => setSetup({ type: "slack" })} plugins={plugins.filter((kind) => kind.ready)} onPlugin={(kind) => { setSetup(undefined); setFlowSetup({ kind }); }} house={house} ready={!!view?.ready} existing={setup.existing} onClose={() => setSetup(undefined)} />}
+      {setup && setup.type !== "mail" && setup.type !== "slack" && setup.type !== "microsoft" && setup.type !== "whatsapp" && <ConnectorSetup onWhatsApp={() => setSetup({ type: "whatsapp" })} onMail={() => setSetup({ type: "mail" })} onMicrosoft={() => setSetup({ type: "microsoft" })} onSlack={() => setSetup({ type: "slack" })} plugins={plugins.filter((kind) => kind.ready)} onPlugin={(kind) => { setSetup(undefined); setFlowSetup({ kind }); }} onClose={() => setSetup(undefined)} />}
       {flowSetup && <ConnectFlow key={`${flowSetup.kind.kind}/${flowSetup.existing?.id ?? "new"}`} house={house} kind={flowSetup.kind}
         existing={flowSetup.existing && { id: flowSetup.existing.id, account: flowSetup.existing.account, services: [], writable: [], bots: flowSetup.existing.bots, access: flowSetup.existing.access, needsReconnect: flowSetup.existing.needsReconnect }}
         onClose={() => setFlowSetup(undefined)} saved={async (account) => { await refreshSummaries(); notify(`${account} connected`); }} />}
@@ -297,21 +229,6 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
       {access && "microsoft" in access && <BotAccess house={house} title={access.microsoft.account} pets={access.microsoft.pets} policy={connectorWritePolicy(access.microsoft.writePolicy, access.microsoft.writable)}
         body={`Microsoft To Do, ${microsoftAccessWords(access.microsoft)}. Changes apply right away.`} onClose={() => setAccess(undefined)}
         save={async (pets, writePolicy) => { await api.shareMicrosoft(house.name, access.microsoft.id, pets, writePolicy); await microsoft.refresh(); notify("Bot access saved"); }} />}
-      {access && "google" in access && (
-        <BotAccess
-          key={access.google.id}
-          house={house}
-          title={access.google.email}
-          body={`${servicesWords(access.google.services)}, ${accessWords(access.google)}. Changes apply on a bot's next request, no restart.`}
-          pets={access.google.pets} policy={connectorWritePolicy(access.google.writePolicy, !!access.google.writable.length)}
-          onClose={() => setAccess(undefined)}
-          save={async (names, writePolicy) => {
-            await api.shareGoogle(house.name, access.google.id, names, writePolicy);
-            await refresh();
-            notify("Bot access saved");
-          }}
-        />
-      )}
       {access && "slack" in access && (
         <BotAccess
           key={access.slack.id}
@@ -399,92 +316,46 @@ function ConnectionRow({ house, type, mark, title, sub, connection: c, notices =
 
 
 /**
- * Add connector, in two steps: what to connect, then the provider's form (services and bots), which leaves for its
- * sign-in page. Reconnecting an account starts at the form, with that account's choices.
+ * Add connector: what to connect. A kind of Household's own then shows its own steps; a plugin's kind goes to the one
+ * connect dialog (its flows).
  */
-export function ConnectorSetup({ house, ready, existing, onClose, onSlack, onMicrosoft, onMail, onWhatsApp, plugins = [], onPlugin }: { onWhatsApp: () => void; onMail: () => void; onMicrosoft: () => void; /** Slack chosen: its own steps take over. */ onSlack: () => void; house: WorkspaceView; ready: boolean; existing?: GoogleConnectionView; onClose: () => void;
+export function ConnectorSetup({ onClose, onSlack, onMicrosoft, onMail, onWhatsApp, plugins = [], onPlugin }: { onWhatsApp: () => void; onMail: () => void; onMicrosoft: () => void; /** Slack chosen: its own steps take over. */ onSlack: () => void; onClose: () => void;
   /** The plugins' kinds that can be connected now; one chosen goes to the one connect dialog (`onPlugin`). */
   plugins?: readonly ConnectorSummary[]; onPlugin?: (kind: ConnectorSummary) => void }) {
-  const [step, setStep] = useState(existing ? 1 : 0);
-  const [type, setType] = useState<string>("google");
-  const [services, setServices] = useState<GoogleService[]>(existing?.services ?? ["gmail", "drive", "calendar"]);
-  const [pets, setBots] = useState<string[]>(existing?.pets ?? []);
-  const [access, setAccess] = useState<ConnectorWritePolicy>(connectorWritePolicy(existing?.writePolicy, !!existing?.writable.length));
+  const [type, setType] = useState<string>(plugins[0]?.kind ?? CONNECTOR_TYPES[0].id);
   return (
     <Dialog
       onClose={onClose}
       spec={{
-        title: existing ? `Reconnect ${existing.email}` : step === 0 ? "Add connector" : "Connect Google",
-        step: `connector-${step}`,
-        confirmLabel: step === 0 ? "Next" : "Continue to Google",
-        busyLabel: "Opening Google…",
-        // Without Household's Google client nothing can open Google's page: said in the dialog, not tried.
-        confirmDisabled: step === 1 && !ready,
-        back: step === 1 && !existing ? () => setStep(0) : undefined,
+        title: "Add connector",
+        step: "connector-0",
+        confirmLabel: "Next",
         onConfirm: async () => {
-          if (step === 0) {
-            const plugin = plugins.find((kind) => kind.kind === type);
-            if (plugin) { onPlugin?.(plugin); return "stay"; }
-            if (type === "mail") { onMail(); return "stay"; }
-            if (type === "slack") { onSlack(); return "stay"; }
-            if (type === "microsoft") { onMicrosoft(); return "stay"; }
-            if (type === "whatsapp") { onWhatsApp(); return "stay"; }
-            setStep(1);
-            return "stay";
-          }
-          if (!services.length) throw new Error("Choose at least one service.");
-          const { url } = await api.connectGoogle(house.name, services, pets, access !== "disabled", access, existing?.id);
-          window.location.assign(url);
+          const plugin = plugins.find((kind) => kind.kind === type);
+          if (plugin) { onPlugin?.(plugin); return "stay"; }
+          if (type === "mail") { onMail(); return "stay"; }
+          if (type === "slack") { onSlack(); return "stay"; }
+          if (type === "microsoft") { onMicrosoft(); return "stay"; }
+          if (type === "whatsapp") { onWhatsApp(); return "stay"; }
           return "stay";
         },
-        children:
-          step === 0 ? (
-            <ChoiceList
-              label="What to connect"
-              value={type}
-              onChange={(value) => setType(value)}
-              options={[
-                ...CONNECTOR_TYPES.filter((t) => !plugins.some((kind) => kind.kind === t.id)).map((t) => ({ value: t.id, label: t.label, description: t.description, icon: <ConnectorMark type={t.id} /> })),
-                ...plugins.map((kind) => ({ value: kind.kind, label: kind.label, description: kind.flows?.map((flow) => flow.label).join(" · ") ?? "", icon: <ConnectorMark mark={pluginMark(kind)} /> })),
-              ]}
-            />
-          ) : (
-            <>
-              <p className="dialog-text">
-                {existing
-                  ? "Sign in to this account again. Your choices here replace its services and bot access."
-                  : "Choose what to share, then pick the account on Google's page. Add more accounts the same way; each keeps its own access."}
-              </p>
-              {!ready && (
-                <p className="error" role="alert">
-                  This copy of Household can't connect Google accounts: Google sign-in comes with the official releases.{" "}
-                  <a className="text-link" href={GOOGLE_DOCS} target="_blank" rel="noreferrer">
-                    About Google accounts ↗
-                  </a>
-                </p>
-              )}
-              <ChoiceList label="Access" value={access} onChange={(value) => setAccess(value as ConnectorWritePolicy)} options={[...ACCESS]} />
-              <FormGroup title="Services">
-                <SwitchList label="Google services" options={SERVICES.map((s) => ({ value: s.id, label: s.label, description: s[access === "disabled" ? "read" : "write"] }))} on={services} onToggle={(id) => setServices(toggle(services, id as GoogleService))} />
-              </FormGroup>
-              <FormGroup title="Bot access">
-                <SwitchList label="Bot access" options={sharable(house, existing?.pets)} on={pets} onToggle={(id) => setBots(toggle(pets, id))} />
-                <p className="hint">Optional: with none, the account stays private until you grant access.</p>
-              </FormGroup>
-              <p className="hint">
-                Tokens stay on this host; what a bot reads goes to its AI provider and chat.{" "}
-                <a className="text-link" href={PRIVACY} target="_blank" rel="noreferrer">
-                  Privacy Policy ↗
-                </a>
-              </p>
-            </>
-          ),
+        children: (
+          <ChoiceList
+            label="What to connect"
+            value={type}
+            onChange={(value) => setType(value)}
+            options={[
+              ...CONNECTOR_TYPES.filter((t) => !plugins.some((kind) => kind.kind === t.id)).map((t) => ({ value: t.id, label: t.label, description: t.description, icon: <ConnectorMark type={t.id} /> })),
+              ...plugins.map((kind) => ({ value: kind.kind, label: kind.label, description: kind.flows?.map((flow) => flow.label).join(" · ") ?? "", icon: <ConnectorMark mark={pluginMark(kind)} /> })),
+            ]}
+          />
+        ),
       }}
     />
   );
 }
 
-/** Which bots may use one account; Google's take effect on a bot's next request, Slack's at once. */
+/** Which bots may use one account, and with what access: taken away at once. */
 export function BotAccess({ house, title, body, pets: initial, policy: initialPolicy, onClose, save }: { house: WorkspaceView; title: string; body: string; pets: string[]; policy: ConnectorWritePolicy; onClose: () => void; save: (pets: string[], policy: ConnectorWritePolicy) => Promise<void> }) {
   const [pets, setBots] = useState(initial);
   const [policy, setPolicy] = useState(initialPolicy);

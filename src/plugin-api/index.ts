@@ -18,3 +18,6 @@ export type {
   Channel, ChannelTool, Choices, External, InboundMessage, InboxPost, LinkButton, MessageRef, Place, PlaceKind, PostRef, ReplyMode, SeenChat, Sender, SenderRef, StatusView,
 } from "../core/channel";
 export type { Attachment, AttachmentKind, FileRef, OutgoingAttachment } from "../core/attachment";
+// The types of the zod a plugin is handed (`lib.z`): its schemas typed as Household's own are (its major version is part
+// of the plugin API).
+export type { z } from "zod";

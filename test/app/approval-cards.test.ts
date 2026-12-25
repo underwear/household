@@ -3,7 +3,10 @@ import type { z } from "zod";
 import { ConnectorWrites, connectorWriteCard, connectorWriteResult, showsAll, type ConnectorWriteView } from "../../src/app/connector-writes";
 import { approvalCards } from "../../src/app/approval-cards";
 import { approvalCard, oneLine, type ApprovalPreview } from "../../src/core/approvals";
-import { composeDraft, decodeMail, draftMessage, GOOGLE_OPERATIONS, googleApprovalPreview } from "../../src/infra/google/operations";
+import { decodeMail, draftMessage, googleApprovalPreview, googleOperations } from "../../src/plugins/google/operations.ts";
+import { pluginLib } from "../../src/app/plugin-host";
+
+const { composeDraft, GOOGLE_OPERATIONS } = googleOperations(pluginLib());
 import { createHash } from "node:crypto";
 import { SLACK_OPERATIONS, slackApprovalPreview } from "../../src/infra/slack/operations";
 import { MICROSOFT_OPERATIONS, microsoftApprovalPreview } from "../../src/infra/microsoft/operations";

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { ConnectorBindings } from "../../src/app/connector-host";
 import { connectionGone, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS } from "../../src/app/connectors";
-import { GoogleConnectors } from "../../src/app/google-connectors";
+import { mayUse, workspacePets } from "../../src/core/connector-bindings";
 import { CONNECTOR_MARK, legacyConnectorKey } from "../../src/core/connector-lists";
 import type { House } from "../../src/core/household";
 import { MigrationRegistry } from "../../src/infra/migration-registry";
@@ -44,7 +44,11 @@ const LISTS = { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTI
 /** A Google connection as Household 0.21 wrote it, bound to `pets` with full access. */
 const v021Google = (id: string, house: string, pets: string[], subject = id) => ({ ...V021_ENTRIES.google, id, house, subject, email: `${id}@example.org`, writable: ["gmail"], pets, writePolicy: "auto" });
 
-/** One run of a Household of this version over the database at `path`: its records, re-adoption at the start, Google over them. */
+/**
+ * One run of a Household of this version over the database at `path`: its records, re-adoption at the start, then
+ * Google's plugin as it reads its list (a removed workspace's connections forgotten, as its `forget` does) and core's
+ * frame as it checks who may use each connection (`mayUse` of the bindings, at each bot's live incarnation).
+ */
 function run(path: string, houses: House[]) {
   const store = new SqliteStore(path);
   const bindings = new ConnectorBindings(store.connectorBindings, {
@@ -53,11 +57,11 @@ function run(path: string, houses: House[]) {
     ensure: (house, name) => store.incarnations.ensure(house, name, "bot")?.id,
   });
   const report = bindings.adopt(store, LISTS, houses);
-  const google = new GoogleConnectors(store, { client: { id: "client-id", secret: "client-secret" }, fetcher: async () => Response.json({}), bindings, incarnation: (caller) => store.incarnations.current(caller.house, caller.pet)?.id });
-  google.setHouses(houses);
-  /** The connections each bot may use now, by id. */
-  const usable = (house: string, pet: string) => google.accounts({ house, pet }).map((each) => each.id).sort();
   const list = () => JSON.parse(store.get(legacyConnectorKey("google")) ?? "[]") as Record<string, unknown>[];
+  if (store.get(legacyConnectorKey("google")) !== undefined) store.set(legacyConnectorKey("google"), JSON.stringify(list().filter((c) => houses.some((house) => house.name === c.house))));
+  /** The connections each bot may use now, by id. */
+  const usable = (house: string, pet: string) => list().filter((c) => c.house === house && mayUse(workspacePets(houses, house), bindings.bots("google", house, c.id as string), pet)).map((c) => c.id as string).sort();
+  const google = { connected: (house: string, id: string) => list().some((c) => c.house === house && c.id === id) };
   return { store, bindings, report, google, usable, list };
 }
 
@@ -130,7 +134,7 @@ test("connect in v0.22, then restart: the binding is kept (re-adoption sees the 
   // A connection made in v0.22, as its sign-in leaves it: the entry fail-closed, the owner's choice in the records.
   first.store.set(legacyConnectorKey("google"), JSON.stringify([{ ...V021_ENTRIES.google, id: "g1", house: "work", pets: [CONNECTOR_MARK], writePolicy: "disabled" }]));
   first.bindings.choose("google", "work", "g1", { account: "me@example.org", accountId: "s-1", names: ["sibling", "chair"], writePolicy: "auto" });
-  first.google.setPets("work", "g1", ["sibling"], "approval");
+  first.bindings.choose("google", "work", "g1", { account: "me@example.org", accountId: "s-1", names: ["sibling"], writePolicy: "approval" });
   first.store.close();
   const again = run(path, [WORK]);
   expect(again.report).toEqual({ adopted: [], removed: [], unreadable: [] });
