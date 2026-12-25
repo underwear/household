@@ -135,8 +135,9 @@ export interface SourceUse {
   /** The source's id (`CredentialSource.id`). */
   source: string;
   /**
-   * Its keys' marker: the source's own (`CredentialSource.marker`), named here while the sources are built in with
-   * their harnesses.
+   * Its keys' marker: the source's own (`CredentialSource.marker`), the same object. Temporary: named here while the
+   * sources are built in with their harnesses, and a source is told its use by this identity; P6.2/P6.5a resolve a
+   * marker by the source's id instead, and this field goes.
    */
   marker: SubscriptionMarker;
   /** What people call such a key: `sign-in`, `subscription`. */
@@ -176,15 +177,20 @@ const fits = ({ prefix, minLength, maxLength }: KeyKindSpec["match"], value: str
 
 /**
  * How `agent` runs on a key of `provider` whose value is `value`, from what it declares: a sign-in of one of its
- * sources (`accepts`: the value is the source's marker, its account well-formed), else the first of its key kinds for
- * that provider whose shape the value has. Otherwise why not, never repeating the value.
+ * sources (`accepts`: the value starts with the source's marker, its account well-formed), else the first of its key
+ * kinds for that provider whose shape the value has. Otherwise why not, never repeating the value.
+ *
+ * Temporary until P6.2/P6.5a: the markers are the ones the harness's uses carry (`SourceUse.marker`), and a source is
+ * matched to its use by object identity (`knownCredentialSources`); then core resolves a marker by its source's id,
+ * from the installed sources, on or off.
  */
 export function matchKey(agent: Pick<AgentAdapter, "name" | "providers" | "keys" | "accepts" | "keyProblem">, provider: Provider, value: string): KeyMatch | { problem: string } {
   if (!agent.providers.includes(provider)) return { problem: `${agent.name} runs on ${agent.providers.join(" or ")} keys, not ${provider}` };
   for (const use of agent.accepts ?? []) {
     if (!value.startsWith(use.marker.prefix)) continue;
     const account = use.marker.account(value);
-    if (account === undefined) continue;
+    // A marker is never a credential, its account malformed or not: no key kind may take it (`sourceUseOf` agrees).
+    if (account === undefined) return { problem: agent.keyProblem };
     return {
       use: { kind: use.kind, ...(use.accountConnectors === undefined ? {} : { accountConnectors: use.accountConnectors }), env: { ...use.env(account) }, wire: copyWire(use.wire), ...(use.connectorWire ? { connectorWire: copyWire(use.connectorWire) } : {}) },
       account,
@@ -343,7 +349,8 @@ export interface AgentAdapter {
   readonly expectedMisses?: readonly ExpectedMiss[];
   /**
    * The longest its own hook waits for the answer to a dialog Household puts to its person: Household's wait ends
-   * `DIALOG_MARGIN_MS` before it, so its answer comes first. Absent: it sets no limit of its own.
+   * `DIALOG_MARGIN_MS` before it, so its answer comes first (never sooner than `DIALOG_MIN_WAIT_MS`: `dialogLimit`).
+   * Absent: it sets no limit of its own.
    */
   readonly dialogWaitMs?: number;
   /**
@@ -470,9 +477,18 @@ export interface PetContext {
 /** How long before a harness's own dialog limit (`AgentAdapter.dialogWaitMs`) Household's wait for its person ends. */
 export const DIALOG_MARGIN_MS = 30_000;
 
-/** The longest Household may wait for a person's answer to a dialog of `agent`; undefined: as long as it likes. */
+/**
+ * The least a dialog is put to its person for, whatever its harness declares: a harness whose own limit leaves less
+ * than this after the margin still gets it (a card with no time to answer would only be refused at once).
+ */
+export const DIALOG_MIN_WAIT_MS = 5_000;
+
+/**
+ * The longest Household may wait for a person's answer to a dialog of `agent`: its harness's own limit less the margin,
+ * at least `DIALOG_MIN_WAIT_MS`; undefined, as long as it likes, when the harness declares no finite limit.
+ */
 export const dialogLimit = (agent: Pick<AgentAdapter, "dialogWaitMs">): number | undefined =>
-  agent.dialogWaitMs === undefined ? undefined : agent.dialogWaitMs - DIALOG_MARGIN_MS;
+  agent.dialogWaitMs === undefined || !Number.isFinite(agent.dialogWaitMs) ? undefined : Math.max(DIALOG_MIN_WAIT_MS, agent.dialogWaitMs - DIALOG_MARGIN_MS);
 
 /** The harness of a bot whose config names none (the claude-code-tmux adapter's name). */
 export const DEFAULT_HARNESS = "claude-code-tmux";

@@ -35,6 +35,7 @@ export function knownAgents(): Agents {
  * entry here. A sign-in key no source here keeps never gets a token: its hosts stay closed.
  */
 export function knownCredentialSources(agents: Agents = knownAgents()): CredentialSource[] {
+  // Temporary until P6.2/P6.5a: a source is its harness's use by its id and the very marker object both name.
   return [claudeSignin, codexSubscription].filter((source) => agents.get(source.harness)?.accepts?.some((use) => use.source === source.id && use.marker === source.marker));
 }
 
