@@ -51,7 +51,7 @@ import { channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds, type Platf
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
-import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, SigninSourceView, SourceSigninStateView, SourceSigninView, WriteView } from "./web-views";
+import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, KeyView, MeView, SigninSourceView, SourceSigninStateView, SourceSigninView, WriteView } from "./web-views";
 import type { SigninAccount } from "../core/credential-source";
 import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
@@ -976,7 +976,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const household = deps.sideworkers?.expanded(read) ?? read;
       return json(household.houses.map((house) => houseView(house, states, household.keys, (index) => config.channelRef(read, house.name, index), (index) => config.ownerRef(read, house.name, index))));
     }],
-    ["GET", /^\/api\/keys$/, async () => json(keysOf(await config.load()))],
+    // The keys, a bare list (`house key signin` reads it too: cli/signin.ts).
+    ["GET", /^\/api\/keys$/, async () => json(keysOf(await config.load()) satisfies KeyView[])],
     // A new endpoint token, made here and given once to the form that asked (before it is saved): never again after.
     ["POST", /^\/api\/endpoint-token$/, async () => deps.generatedTokens ? json({ token: deps.generatedTokens.mint() }) : failure(503, "token generation is unavailable")],
     ["POST", /^\/api\/keys$/, async ({ request }) => {
