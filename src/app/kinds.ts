@@ -1,4 +1,3 @@
-import { slack, slackPrivate } from "../channel-adapters/slack";
 import { web, webChat } from "../channel-adapters/web";
 import { channelName, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type PlatformSpec } from "../core/channels";
 import { describedKinds, type MessengerContribution, type MessengerDescription } from "../core/messenger";
@@ -15,13 +14,12 @@ export type { ChannelKinds };
 export type Platforms = ReadonlyMap<string, PlatformSpec>;
 
 /**
- * The kinds of channel core knows, as their adapters describe them. A new kind is one more entry here (and its
- * messenger in `openChannels`); a plugin's come with what it describes (`ChannelRegistry.attach`), as the HTTP
- * endpoint's do.
+ * The kinds of channel core knows, as their adapters describe them: the web chat's. A messenger plugin's come with what
+ * it describes (`ChannelRegistry.attach`), as Telegram's, Slack's and the HTTP endpoint's do.
  */
-const KINDS: ChannelKindSpec[] = [slackPrivate, webChat];
+const KINDS: ChannelKindSpec[] = [webChat];
 /** Their platforms' descriptions (what an owner's id is), one per platform, from the platform's adapter package. */
-const PLATFORM_SPECS: PlatformSpec[] = [slack, web];
+const PLATFORM_SPECS: PlatformSpec[] = [web];
 
 /** Exactly one description for every platform a kind is on: checked once, when the build starts. */
 function registry(): { kinds: ChannelKinds; platforms: Platforms } {

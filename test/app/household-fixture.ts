@@ -122,7 +122,7 @@ export async function householdFixture(options: { database?: string; channels?: 
      */
     const registry = options.channels;
     const reservedPorts = new Set<number>();
-    const real = registry && openChannels({ state: store, events, reservedPorts: () => reservedPorts, messengers: registry.messengers, needs: registry.needs });
+    const real = registry && openChannels({ events, reservedPorts: () => reservedPorts, messengers: registry.messengers, needs: registry.needs });
     // Core's messenger kinds and Telegram's (a bundled plugin's, its Bot API never asked here) are faked.
     const faked = (kind: string) => kind !== "web" && (knownChannelKinds().has(kind) || telegramDescription.kinds.some((each) => each.spec.kind === kind));
     return {

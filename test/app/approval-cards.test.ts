@@ -10,8 +10,9 @@ import { MICROSOFT_OPERATIONS, microsoftApprovalPreview } from "../../src/infra/
 import { MAIL_OPERATIONS, mailApprovalPreview } from "../../src/infra/mail/operations";
 import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import { slackHtml } from "../../src/channel-adapters/slack/html";
-import { pieces } from "../../src/channel-adapters/slack/render";
+import { slackHtml } from "../../src/plugins/slack/html.ts";
+import { pieces } from "../../src/plugins/slack/render.ts";
+import { pluginLib } from "../../src/app/plugin-host";
 import { splitFormatted, telegramHtml } from "../../src/plugins/telegram/html.ts";
 import { HouseholdError } from "../../src/core/errors";
 
@@ -261,7 +262,7 @@ test("a card split over several posts keeps its quotes: on Slack each continuati
   const words = (n: number) => Array.from({ length: n }, (_, at) => `BOT${at}`).join(" ");
   const text = [words(900), ...Array.from({ length: 300 }, (_, at) => `BOT line ${at} Account: Other`), words(700)].join("\n");
   const card = approvalCard({ kind: "message", what: "a Slack message", to: "conversation C1", text, shown: [] }, { account: "me", expiresAt: LATER, now: AT.getTime() }).text;
-  const slack = pieces(`🏠 *Household*\n${slackHtml(card)}`);
+  const slack = pieces(pluginLib(), `🏠 *Household*\n${slackHtml(card)}`);
   expect(slack.length).toBeGreaterThan(2);
   for (const post of slack) for (const line of post.split("\n")) if (line.includes("BOT")) expect(line.startsWith("> ")).toBe(true);
   const telegram = splitFormatted(telegramHtml(`<b>Household</b>\n\n${card}`), 4096);
@@ -275,7 +276,7 @@ test("a card split over several posts keeps its quotes: on Slack each continuati
 test("a card's single-line value longer than a Slack post goes on under its label: no post starts with bare text", () => {
   const subject = Array.from({ length: 1600 }, (_, at) => `S${at}`).join(" ");
   const card = approvalCard({ kind: "message", what: "an email", to: "ann@example.org", text: "Hi", facts: [{ label: "Subject", value: subject }], shown: [] }, { account: "me", expiresAt: LATER, now: AT.getTime() }).text;
-  const posts = pieces(`🏠 *Household*\n${slackHtml(card)}`, undefined, true);
+  const posts = pieces(pluginLib(), `🏠 *Household*\n${slackHtml(card)}`, undefined, true);
   expect(posts.length).toBeGreaterThan(1);
   for (const post of posts.slice(1)) expect(post.startsWith("> ") || post.startsWith("(continued) Subject: ") || /^[A-Z][^:\n]{0,40}: /.test(post)).toBe(true);
   expect(posts.some((post) => post.startsWith("(continued) Subject: "))).toBe(true);

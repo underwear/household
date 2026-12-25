@@ -1,8 +1,7 @@
-import { checkSlackTokens, resolveSlackDm, slackTokenCheck, slackAppTokenCheck, SlackWebApi } from "../channel-adapters/slack";
-import { channelField, issueField, type ChannelConfig, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type WatchChats } from "../core/channels";
+import { channelField, issueField, type ChannelConfig, type ChannelKinds, type ChannelKindSpec, type FieldCheck } from "../core/channels";
 import { HouseholdError } from "../core/errors";
 import { secretWords } from "../core/redact";
-import type { House, Household } from "../core/household";
+import type { Household } from "../core/household";
 import { fieldIssueMessage, UNKNOWN_FIELD, type ConfigIssue } from "../core/workspace-problems";
 import { ConfigInvalid } from "../infra/config-schema";
 import type { AlsoChannel } from "../infra/config-store";
@@ -12,60 +11,11 @@ import { channelBotKey, inboxBotKey, knownChannelKinds, knownPlatforms, type Kno
 export type ChannelChecks = ReadonlyMap<string, ReadonlyMap<string, FieldCheck>>;
 
 /**
- * The FieldChecks of core's kinds' fields, from their adapter packages: Slack's tokens (its Web API at `slackApi`, the
- * real one when absent). A plugin's kinds' checks come with what it describes and gives (`ChannelRegistry`). Make one
- * per process: a check remembers what it learnt of the tokens it saw.
+ * The FieldChecks of core's kinds' fields: none now (the web chat has no field to check). A plugin's kinds' checks come
+ * with what it describes and gives (`ChannelRegistry`).
  */
-export function channelChecks(slackApi?: string): ChannelChecks {
-  return new Map([["slack-private", new Map([["token", slackTokenCheck(slackApi)], ["appToken", slackAppTokenCheck]])]]);
-}
-
-/**
- * How core's kinds whose chat can be picked (`ChannelKindSpec.pickChat`) watch the chats a bot not yet run by any channel
- * sees, by kind: none of core's now (a plugin's kinds list theirs through their setup's `watchChats`).
- */
-export function chatWatchers(): ReadonlyMap<string, WatchChats> {
+export function channelChecks(): ChannelChecks {
   return new Map();
-}
-
-/** One line of what the messengers say of the configured bots: whether the bot works, where it is, never a token. */
-export interface BotFinding {
-  ok: boolean;
-  text: string;
-}
-
-/**
- * What setting up and checking a core messenger's bot asks of it, beyond the fields' checks: a member's DM with a Slack
- * app, and the configured bots' health. A plugin's messenger has its setup (`Contributions.messenger.setup`).
- */
-export interface MessengerSetup {
-  /** The DM of workspace member `member` with the bot: the channel's chat, its owner's id and a link to it. */
-  memberDm: (token: string, member: string) => Promise<{ chat: string; owner: string; url: string }>;
-  /** `house doctor`'s look at the bots of `houses`, each asked of its messenger: one line per bot, in order. */
-  checkBots: (houses: House[]) => Promise<BotFinding[]>;
-  /** How core's kinds whose chat is picked watch a bot no channel runs, by kind (`chatWatchers`). */
-  chatWatchers: ReadonlyMap<string, WatchChats>;
-}
-
-/** Core's messengers' setup, from their adapter packages: Slack's Web API at `slackApi` (the real one when absent). */
-export function messengerSetup(slackApi?: string): MessengerSetup {
-  return {
-    memberDm: (token, member) => resolveSlackDm(token, member, new SlackWebApi(token, slackApi)),
-    checkBots: (houses) => slackApps(houses, slackApi),
-    chatWatchers: chatWatchers(),
-  };
-}
-
-/** Each Slack DM channel: its app's two tokens, and the DM, with Slack. */
-async function slackApps(houses: House[], slackApi: string | undefined): Promise<BotFinding[]> {
-  const findings: BotFinding[] = [];
-  for (const house of houses) for (const channel of house.channels) {
-    if (channel.kind !== "slack-private" || channel.unavailable) continue;
-    const appToken = channel.fields?.appToken;
-    const { ok, text } = await checkSlackTokens(channel.token, typeof appToken === "string" ? appToken : undefined, channel.chat, slackApi);
-    findings.push({ ok, text: `workspace ${house.name}, Slack channel ${channel.name ?? channel.chat}: ${text}` });
-  }
-  return findings;
 }
 
 /** What an owner is told who adds (or edits) a channel of a built-in kind: every workspace has its one already. */

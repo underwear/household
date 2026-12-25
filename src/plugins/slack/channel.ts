@@ -1,17 +1,11 @@
-import { slackHtml } from "./html";
-import type { Attachment, OutgoingAttachment } from "../../core/attachment";
-import { DownloadRefused, inboxPostText, RateLimited, type Channel, type InboxPost, type Choices, type InboundMessage, type LinkButton, type MessageRef, type Place, type PostRef, type SenderRef, type StatusView } from "../../core/channel";
-import { SlackBot, type SlackState } from "./bot";
-import { SlackError, statusCall } from "./api";
-import { isSlackChat, isSlackOwner } from "./kind";
-import { parseInbound, senderRef, messageRef, timestamp, type SlackPayload } from "./events";
-import { blocks, cut, escapeSlack, pieces, plainHtml, quietMarkdown, slackCommandsHtml, slackCommandsPlain, statusText } from "./render";
-import { HouseholdError } from "../../core/errors";
-export { SlackBot } from "./bot";
-export { slack, slackPrivate, slackTokenCheck, slackAppTokenCheck, isSlackBotToken, isSlackAppToken } from "./kind";
-export { SlackWebApi } from "./api";
-export { SlackAppTokenRefused, SlackSocketMode, SlackSocketUnavailable } from "./socket";
-export { checkSlackTokens, resolveSlackDm } from "./setup";
+import { slackHtml } from "./html.ts";
+import type { Attachment, Channel, Choices, InboundMessage, InboxPost, LinkButton, MessageRef, OutgoingAttachment, Place, PluginLib, PostRef, SenderRef, StatusView } from "../../plugin-api/index.ts";
+import type { SlackBot } from "./bot.ts";
+import { isSlackError, statusCall } from "./api.ts";
+import { isSlackChat, isSlackOwner } from "./kind.ts";
+import { parseInbound, senderRef, messageRef, timestamp, type SlackPayload } from "./events.ts";
+import { blocks, cut, escapeSlack, pieces, plainHtml, quietMarkdown, slackCommandsHtml, slackCommandsPlain, statusText } from "./render.ts";
+import type { SlackState } from "./runtime.ts";
 
 interface Shown { text: string; notice?: boolean; }
 const MAX_FILE = 20 * 1024 * 1024;
@@ -24,6 +18,7 @@ const EMOJI: Record<string, string> = { "👀": "eyes", "👍": "+1", "👎": "-
 
 /** Bot DM only. Persistent root cards give every pet a named, directly linkable Slack thread. */
 export class SlackChannel implements Channel {
+  private readonly lib: PluginLib;
   readonly inbox = "Inbox";
   readonly retainsIncomingSecrets = true;
   readonly team: string;
@@ -32,6 +27,8 @@ export class SlackChannel implements Channel {
   private readonly state: SlackState;
   private handler?: (message: InboundMessage) => Promise<string | void>;
   private checked?: Promise<void>;
+  /** Why its chat is no DM of its bot's workspace, as Slack last answered (its first post or event checks it); none: it is, or not yet asked. */
+  private misplaced?: string;
   private readonly creating = new Map<string, Promise<string>>();
   private readonly wanted = new Map<string, Place>();
   private mainPlace?: string;
@@ -41,7 +38,8 @@ export class SlackChannel implements Channel {
     if (!isSlackChat(address)) throw new Error("Slack private chat must be WORKSPACE:DM (T…:D…)");
     [this.team, this.chat] = address.split(":") as [string, string];
     this.prefix = `slack.${this.team}.${this.chat}`;
-    this.state = bot.options.state;
+    this.state = bot.runtime.state;
+    this.lib = bot.runtime.lib;
   }
   isSender(ref: SenderRef, id: string): boolean {
     if (!isSlackOwner(id)) return false;
@@ -53,9 +51,16 @@ export class SlackChannel implements Channel {
   private ready(): Promise<void> {
     return this.checked ??= (async () => {
       const me = await this.bot.me();
-      if (me.team_id !== this.team) throw new Error("Slack bot and channel belong to different workspaces");
+      if (me.team_id !== this.team) {
+        this.misplaced = `its bot is of Slack workspace ${me.team_id}, not of its chat's (${this.team}): check the bot token and the chat`;
+        throw new Error("Slack bot and channel belong to different workspaces");
+      }
       const { channel } = await this.bot.api.call<{ channel?: { is_im?: boolean } }>("conversations.info", { channel: this.chat });
-      if (!channel?.is_im) throw new Error("Slack private adapter requires a direct message conversation");
+      if (!channel?.is_im) {
+        this.misplaced = `its chat ${this.chat} is not a direct message with the Slack app: find your DM with the app again`;
+        throw new Error("Slack private adapter requires a direct message conversation");
+      }
+      this.misplaced = undefined;
     })().catch(error => { this.checked = undefined; throw error; });
   }
   private key(kind: string, id: string) { return `${this.prefix}.${kind}.${id}`; }
@@ -99,7 +104,7 @@ export class SlackChannel implements Channel {
   private async makeThread(place: Place): Promise<string> {
     const current = this.wanted.get(place.id) ?? place;
     const { ts } = await this.sendMessage({
-      channel: this.chat, text: plainHtml(current.title), blocks: blocks(this.rootText(current)), unfurl_links: false, unfurl_media: false,
+      channel: this.chat, text: plainHtml(current.title), blocks: blocks(this.lib, this.rootText(current)), unfurl_links: false, unfurl_media: false,
     });
     if (!timestamp(ts)) throw new Error("Slack did not return a thread timestamp");
     this.state.set(this.key("thread", place.id), ts);
@@ -112,14 +117,14 @@ export class SlackChannel implements Channel {
     for (let attempt = 0; ; attempt++) {
       try { return await this.bot.api.call<{ ts: string }>("chat.postMessage", params); }
       catch (error) {
-        if (!(error instanceof RateLimited) || error.retryAfterMs > 30_000 || attempt >= 2) throw error;
-        await Bun.sleep(Math.max(100, error.retryAfterMs));
+        if (!(error instanceof this.lib.RateLimited) || error.retryAfterMs > 30_000 || attempt >= 2) throw error;
+        await this.bot.runtime.pause(Math.max(100, error.retryAfterMs));
       }
     }
   }
   async ensurePlace(place: Place): Promise<void> { await this.where(place); }
-  /** Why it does not receive now: Slack refused its bot's app-level token. */
-  readerProblem(): string | undefined { return this.bot.problem(); }
+  /** Why it does not receive now: Slack refused its bot's app-level token, can't be reached, or its chat is no DM of its bot. */
+  readerProblem(): string | undefined { return this.bot.problem() ?? this.misplaced; }
   async placeLink(place: Place): Promise<string | undefined> {
     if (this.inInbox(place)) return `https://app.slack.com/client/${this.team}/${this.chat}`;
     const { thread_ts } = await this.where(place);
@@ -134,18 +139,18 @@ export class SlackChannel implements Channel {
         try {
           await this.ready();
           const text = `*${escapeSlack(place.title)}* now replies in Messages. Continue in the main conversation; this earlier test thread stays as history.`;
-          await this.bot.api.call("chat.update", { channel: this.chat, ts, text, blocks: blocks(text) });
+          await this.bot.api.call("chat.update", { channel: this.chat, ts, text, blocks: blocks(this.lib, text) });
           this.state.set(this.key("title", place.id), `main:${place.title}`);
-        } catch { this.bot.options.log.error("Slack main conversation migration notice failed"); }
+        } catch { this.bot.runtime.log.error("Slack main conversation migration notice failed"); }
       }
       return;
     }
     if (!ts || this.state.get(this.key("title", place.id)) === place.title) return;
     try {
       await this.ready();
-      await this.bot.api.call("chat.update", { channel: this.chat, ts, text: place.title, blocks: blocks(this.rootText(place)) });
+      await this.bot.api.call("chat.update", { channel: this.chat, ts, text: place.title, blocks: blocks(this.lib, this.rootText(place)) });
       this.state.set(this.key("title", place.id), place.title);
-    } catch { this.bot.options.log.error("Slack thread title update failed; will retry on reload"); }
+    } catch { this.bot.runtime.log.error("Slack thread title update failed; will retry on reload"); }
   }
   async post(place: Place, text: string, choices?: Choices): Promise<PostRef[]> {
     return this.send(place, quietMarkdown(text), choices, false);
@@ -154,12 +159,12 @@ export class SlackChannel implements Channel {
     return this.send(place, noticeText(text, format), choices, true);
   }
   noticePosts(text: string, format?: "plain" | "html"): number {
-    return pieces(noticeText(text, format), undefined, true).length;
+    return pieces(this.lib, noticeText(text, format), undefined, true).length;
   }
   /** 📥 its inbox, its title (a link to it), its text quoted. */
   async inboxPost(place: Place, post: InboxPost): Promise<PostRef[]> {
     const title = post.url && !/[<>|\s]/.test(post.url) ? `<${post.url.replace(/&/g, "&amp;")}|${escapeSlack(post.title).replace(/\|/g, "¦")}>` : escapeSlack(post.title);
-    const text = inboxPostText(post.text);
+    const text = this.lib.inboxPostText(post.text);
     return this.send(place, `📥 *${escapeSlack(post.inbox)}*\n*${title}*${text ? `\n${escapeSlack(text).split("\n").map(line => `> ${line}`).join("\n")}` : ""}`, undefined, true);
   }
   async quote(place: Place, heading: string, body: string): Promise<PostRef[]> {
@@ -167,14 +172,14 @@ export class SlackChannel implements Channel {
   }
   private async send(place: Place, text: string, choices: Choices | undefined, notice: boolean): Promise<PostRef[]> {
     const where = await this.where(place);
-    const split = pieces(text, undefined, notice);
+    const split = pieces(this.lib, text, undefined, notice);
     const result: PostRef[] = [];
     for (let i = 0; i < split.length; i++) {
       const body = split[i]!;
       const buttons = i === split.length - 1 ? choices : undefined;
       const attributed = notice ? body : `*${escapeSlack(place.title)}*\n${body}`;
       const { ts } = await this.sendMessage({
-        channel: this.chat, ...where, text: attributed, blocks: blocks(attributed, buttons), unfurl_links: false, unfurl_media: false,
+        channel: this.chat, ...where, text: attributed, blocks: blocks(this.lib, attributed, buttons), unfurl_links: false, unfurl_media: false,
       });
       if (!timestamp(ts)) throw new Error("Slack did not return a message timestamp");
       const ref = this.postRef(ts);
@@ -184,9 +189,9 @@ export class SlackChannel implements Channel {
     return result;
   }
   async editPost(place: Place, ref: PostRef, text: string, choices?: Choices): Promise<void> {
-    if (pieces(text).length > 1) throw new HouseholdError("Edited Slack reply is too long; send a new reply");
+    if (pieces(this.lib, text).length > 1) throw this.lib.userError("Edited Slack reply is too long; send a new reply");
     const body = `*${escapeSlack(place.title)}*\n${quietMarkdown(text)}`;
-    await this.update(ref, body, blocks(body, choices));
+    await this.update(ref, body, blocks(this.lib, body, choices));
     if (choices?.length) this.remember(ref, { text: body });
   }
   private async update(ref: PostRef, text: string, rendered: object[]): Promise<void> {
@@ -195,7 +200,7 @@ export class SlackChannel implements Channel {
   }
   async setChoices(ref: PostRef, choices: Choices, note?: string, replacement?: { text: string; format?: "plain" | "html"; link?: LinkButton }): Promise<void> {
     const shown = replacement ? { text: noticeText(replacement.text, replacement.format), notice: true } : this.shown(ref);
-    const rendered = blocks(shown.text, choices, note);
+    const rendered = blocks(this.lib, shown.text, choices, note);
     if (!choices.length && replacement?.link) rendered.push({ type: "actions", elements: [{ type: "button", action_id: "household_link", text: { type: "plain_text", text: cut(replacement.link.label, 75) }, url: replacement.link.url }] });
     await this.update(ref, shown.text, rendered);
     this.remember(ref, shown);
@@ -205,20 +210,20 @@ export class SlackChannel implements Channel {
     this.state.set(this.key("card", this.ts(ref)), "");
   }
   async postStatus(place: Place, view: StatusView): Promise<PostRef> {
-    return statusCall(async () => {
+    return statusCall(this.lib, async () => {
       const text = `🏠 *Household*\n${statusText(view)}`;
       const where = await this.where(place);
       const choices = view.state === "working" && view.stop ? [[view.stop]] : undefined;
-      const { ts } = await this.bot.api.call<{ ts: string }>("chat.postMessage", { channel: this.chat, ...where, text, blocks: blocks(text, choices), unfurl_links: false, unfurl_media: false });
+      const { ts } = await this.bot.api.call<{ ts: string }>("chat.postMessage", { channel: this.chat, ...where, text, blocks: blocks(this.lib, text, choices), unfurl_links: false, unfurl_media: false });
       const ref = this.postRef(ts);
       this.remember(ref, { text, notice: true });
       return ref;
     });
   }
   async editStatus(ref: PostRef, view: StatusView): Promise<void> {
-    return statusCall(async () => {
+    return statusCall(this.lib, async () => {
       const text = `🏠 *Household*\n${statusText(view)}`;
-      await this.update(ref, text, blocks(text, view.state === "working" && view.stop ? [[view.stop]] : undefined));
+      await this.update(ref, text, blocks(this.lib, text, view.state === "working" && view.stop ? [[view.stop]] : undefined));
       this.remember(ref, { text, notice: true });
     });
   }
@@ -234,16 +239,16 @@ export class SlackChannel implements Channel {
     const key = this.key("reaction", ts);
     const old = this.state.get(key);
     const name = emoji ? EMOJI[emoji] ?? emoji.replace(/^:|:$/g, "") : undefined;
-    if (name && !/^[a-z0-9_+\-]+$/.test(name)) throw new HouseholdError("Unsupported Slack emoji; use a Slack emoji name");
+    if (name && !/^[a-z0-9_+\-]+$/.test(name)) throw this.lib.userError("Unsupported Slack emoji; use a Slack emoji name");
     if (old === name) return;
     if (old) {
       try { await this.bot.api.call("reactions.remove", { channel: this.chat, timestamp: ts, name: old }); }
-      catch (error) { if (!(error instanceof SlackError && error.code === "no_reaction")) throw error; }
+      catch (error) { if (!(isSlackError(error) && error.code === "no_reaction")) throw error; }
       this.state.set(key, "");
     }
     if (name) {
       try { await this.bot.api.call("reactions.add", { channel: this.chat, timestamp: ts, name }); }
-      catch (error) { if (!(error instanceof SlackError && error.code === "already_reacted")) throw error; }
+      catch (error) { if (!(isSlackError(error) && error.code === "already_reacted")) throw error; }
       this.state.set(key, name);
     }
   }
@@ -273,33 +278,33 @@ export class SlackChannel implements Channel {
   async download(attachment: Attachment, signal: AbortSignal): Promise<Uint8Array> {
     const prefix = `${this.prefix}.file.`;
     const fileId = attachment.file.startsWith(prefix) ? attachment.file.slice(prefix.length) : "";
-    if (!/^F[A-Z0-9]+$/.test(fileId)) throw new DownloadRefused("Invalid Slack file reference");
-    if ((attachment.size ?? 0) > MAX_FILE) throw new DownloadRefused("Slack attachments are limited to 20 MB in this prototype");
+    if (!/^F[A-Z0-9]+$/.test(fileId)) throw new this.lib.DownloadRefused("Invalid Slack file reference");
+    if ((attachment.size ?? 0) > MAX_FILE) throw new this.lib.DownloadRefused("Slack attachments are limited to 20 MB in this prototype");
     await this.ready();
     const { file } = await this.bot.api.call<{ file?: { url_private_download?: string; url_private?: string; size?: number } }>("files.info", { file: fileId });
-    if (!file || (file.size ?? 0) > MAX_FILE) throw new DownloadRefused("Slack file is missing or larger than 20 MB");
+    if (!file || (file.size ?? 0) > MAX_FILE) throw new this.lib.DownloadRefused("Slack file is missing or larger than 20 MB");
     const url = new URL(file.url_private_download ?? file.url_private ?? "https://invalid.invalid");
-    if (url.protocol !== "https:" || url.hostname !== "files.slack.com" || url.username || url.password || url.port) throw new DownloadRefused("Slack file URL is not trusted");
+    if (url.protocol !== "https:" || url.hostname !== "files.slack.com" || url.username || url.password || url.port) throw new this.lib.DownloadRefused("Slack file URL is not trusted");
     const response = await this.bot.transport.fetch(url, { headers: { Authorization: `Bearer ${this.bot.options.token}` }, signal, timeoutMs: 30_000, maxBytes: MAX_FILE + 1024 * 1024 }).catch(() => { throw new Error("Slack file download failed"); });
     // A redirect is never followed (the token would go with it): it fails as an unreachable file does.
     if (REDIRECTS.has(response.status)) { await response.body?.cancel().catch(() => {}); throw new Error("Slack file download failed"); }
-    if (!response.ok || !response.body) throw new DownloadRefused("Slack file download was refused");
+    if (!response.ok || !response.body) throw new this.lib.DownloadRefused("Slack file download was refused");
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = []; let size = 0;
     try {
-      for (;;) { const part = await reader.read(); if (part.done) break; size += part.value.length; if (size > MAX_FILE) throw new DownloadRefused("Slack file exceeds 20 MB"); chunks.push(part.value); }
+      for (;;) { const part = await reader.read(); if (part.done) break; size += part.value.length; if (size > MAX_FILE) throw new this.lib.DownloadRefused("Slack file exceeds 20 MB"); chunks.push(part.value); }
     } finally { await reader.cancel().catch(() => {}); }
     const bytes = new Uint8Array(size); let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
     return bytes;
   }
   async sendAttachment(place: Place, attachment: OutgoingAttachment, signal?: AbortSignal): Promise<PostRef> {
-    if (!attachment.bytes.length || attachment.bytes.length > MAX_FILE) throw new HouseholdError("Slack files must be between 1 byte and 20 MB");
+    if (!attachment.bytes.length || attachment.bytes.length > MAX_FILE) throw this.lib.userError("Slack files must be between 1 byte and 20 MB");
     const where = await this.where(place);
     const upload = await this.bot.api.call<{ upload_url: string; file_id: string }>("files.getUploadURLExternal", { filename: attachment.name, length: attachment.bytes.length });
     const url = new URL(upload.upload_url);
-    if (url.protocol !== "https:" || !(url.hostname === "files.slack.com" || url.hostname.endsWith(".slack.com")) || url.username || url.password || url.port) throw new Error("Slack upload URL is not trusted");
-    // Slack documents files.slack.com; any host under slack.com is taken, and said once, so QA can confirm the list.
+    // Slack's upload host, files.slack.com, as Slack documents it and QA saw it: the only file host the plugin declares.
+    if (url.protocol !== "https:" || url.hostname !== "files.slack.com" || url.username || url.password || url.port) throw new Error("Slack upload URL is not trusted");
     this.bot.uploadingTo(url.hostname);
     // The upload URL is authorized by itself: no token goes with it, and a redirect is not followed (it fails).
     const response = await this.bot.transport.fetch(url, { method: "POST", body: new Blob([attachment.bytes as BlobPart]), ...(signal ? { signal } : {}), timeoutMs: 60_000 }).catch(() => { throw new Error("Slack file upload failed"); });

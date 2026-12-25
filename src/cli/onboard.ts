@@ -17,8 +17,8 @@ export interface OnboardDeps {
   config: ConfigStore;
   /** A bot token checked as `house channel add|set` checks it for a channel of `kind` (`chat`: the channel it replaces the bot of). */
   checkBot(token: string, household: Household, house: string, kind: string, chat?: string): Promise<{ own: Record<string, string>; also: AlsoChannel[]; bot: string }>;
-  /** A Slack app's two tokens checked, and the DM of member `member` with it: the channel's chat and its owner. */
-  checkSlack(tokens: { token: string; appToken: string }, member: string, household: Household, house: string): Promise<{ own: Record<string, string>; also: AlsoChannel[]; chat: string; owner: string }>;
+  /** A Slack app's two tokens checked, and the DM of member `member` with it (a channel of `kind`): the channel's chat and its owner. */
+  checkSlack(tokens: { token: string; appToken: string }, member: string, household: Household, house: string, kind: string): Promise<{ own: Record<string, string>; also: AlsoChannel[]; chat: string; owner: string }>;
   /** A configured bot's @username (of workspace `house`'s channel of `kind`), when its messenger tells. */
   botName(token: string, house: string, kind: string): Promise<string | undefined>;
   /** Watches a new bot for its owner and, with `group`, its group, for a few minutes (or until `signal` aborts). */
@@ -142,6 +142,7 @@ function whereToWrite(channel: Connected | undefined): string | undefined {
   if (!channel) return undefined;
   // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   if (channel.kind === "telegram-group") return "write in your Telegram group: each bot has its own topic there.";
+  // plugin-ids: house onboard offers Slack's DM from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   if (channel.kind === "slack-private") return "write to it in your DM with the Slack app.";
   // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   return `write to ${channel.bot ?? "your bot"} in Telegram${channel.kind === "telegram-private" ? ": it answers in its own thread." : "."}`;
@@ -342,6 +343,7 @@ async function channelOf(deps: OnboardDeps, house: string, outcome: Outcome): Pr
   const chosen = CHANNELS.find((each) => each.kind === kind)!;
   t.say(bold(chosen.label));
   guide(t, chosen.steps);
+  // plugin-ids: house onboard offers Slack's DM from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   return chosen.kind === "slack-private" ? slack(deps, house, chosen, outcome) : telegram(deps, house, chosen, outcome);
 }
 
@@ -440,7 +442,8 @@ async function slack(deps: OnboardDeps, house: string, chosen: ChannelOption, ou
   });
   t.say(bold("Your Slack account") + dim(" — it becomes the workspace's owner"));
   guide(t, SLACK_MEMBER_STEPS);
-  const found = await until(t, () => t.ask("Member ID: "), async (member) => deps.checkSlack({ token, appToken }, member, await config.load(), house));
+  const found = await until(t, () => t.ask("Member ID: "), async (member) => deps.checkSlack({ token, appToken }, member, await config.load(), house, chosen.kind));
+  // plugin-ids: house onboard's Slack step (its owner on Slack's platform) until plugins bring their own setup (step 5)
   await config.addChannel(house, { kind: chosen.kind, ...found.own, chat: found.chat }, found.also, { platform: "slack", id: found.owner });
   t.say(`${green("✓")} found your DM with the app.`);
   t.say();

@@ -90,9 +90,9 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
                       // plugin-ids: the HTTP endpoint's own summary, kept in web/ until plugins bring their views (p3-design.md §1)
                       : channel.kind === "http-endpoint"
                       ? endpointSummary(channel)
-                      : [...Object.entries(channel.fields).map(([key, value]) => (key in channel.shown ? (channel.shown[key] ?? "") : value)).filter(Boolean), ...(channel.kind === "slack-private" ? [] : [`chat ${channel.chat}`]), ...(channel.forwardGeneral ? ["General → default bot"] : [])].join(" · ")}
+                      : [...Object.entries(channel.fields).map(([key, value]) => (key in channel.shown ? (channel.shown[key] ?? "") : value)).filter(Boolean), ...(channel.kind === "slack-private" /* plugin-ids: a Slack DM's id says nothing to a person, in web/ until plugins bring views */ ? [] : [`chat ${channel.chat}`]), ...(channel.forwardGeneral ? ["General → default bot"] : [])].join(" · ")}
                     {/* A Slack DM's id says nothing to a person: a way to it instead. */}
-                    {channel.kind === "slack-private" && !channel.unavailable && (
+                    {channel.kind === "slack-private" /* plugin-ids: a link to Slack's DM, in web/ until plugins bring views */ && !channel.unavailable && (
                       <>
                         {" · "}
                         <a href={slackUrl(channel.chat)} target="_blank" rel="noreferrer" className="text-link">
@@ -298,7 +298,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
       />
     );
   }
-  if (spec.kind === "slack-private") return <SlackSetup house={house} spec={spec} channel={channel} onClose={onClose} back={() => setKind(undefined)} save={save} />;
+  if (spec.kind === "slack-private" /* plugin-ids: Slack's own form (slack-setup.tsx), in web/ until plugins bring views */) return <SlackSetup house={house} spec={spec} channel={channel} onClose={onClose} back={() => setKind(undefined)} save={save} />;
   return (
     <Dialog
       onClose={onClose}

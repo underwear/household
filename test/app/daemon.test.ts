@@ -59,7 +59,6 @@ import { spyOn } from "bun:test";
 import { createServer } from "node:net";
 import { removeChannelLine, runMore } from "../../src/cli/commands";
 import { doctor, outboundFindings } from "../../src/app/doctor";
-import { messengerSetup } from "../../src/app/channel-fields";
 import { runEndpoints } from "../../src/cli/endpoints";
 import { runInboxes } from "../../src/cli/inboxes";
 import { runConnectors } from "../../src/cli/connectors";
@@ -1212,7 +1211,7 @@ test("a bot given to a second workspace by hand pauses the one not running it, w
     expect(await pausedOf(paths)).toEqual(["home"]);
     // `house doctor` says what the daemon did: home is paused for the bot; work, later in the file, is not blamed.
     const fine = async () => ({ ok: true, stdout: "", stderr: "" });
-    const findings = await doctor({ paths, config: deps.config, agents: deps.agents, run: fine, msb: fine, messengers: { ...messengerSetup("http://127.0.0.1:9"), checkBots: async () => [] } });
+    const findings = await doctor({ paths, config: deps.config, agents: deps.agents, run: fine, msb: fine });
     expect(findings.filter(({ text }) => text.startsWith("workspace "))).toEqual([{ ok: false, text: "workspace home is paused: channel 1 runs on a bot another workspace's channel gives too. Its bots wait; fix it and it starts." }]);
     await daemon.stop();
     // A start with neither running it: the later one in the file.
@@ -2027,7 +2026,7 @@ async function budgetByHand(paths: ReturnType<typeof resolvePaths>, cpus: number
 
 /** The web chat as Household opens it (built in, `openChannels`); the other channels, the tests' fakes. */
 const withWebChat = (deps: ReturnType<typeof setup>["deps"]) => {
-  const real = openChannels({ state: deps.records, events: deps.events });
+  const real = openChannels({ events: deps.events });
   return (houses: House[]) => {
     const web = real(houses.map((house) => ({ ...house, channels: house.channels.filter((channel) => channel.kind === "web") })));
     const rest = deps.openChannels(houses.map((house) => ({ ...house, channels: house.channels.filter((channel) => channel.kind !== "web") })));
@@ -2836,7 +2835,7 @@ test("every workspace has an open web chat that household.yaml does not list: ea
   await config.createHouse("work");
   await config.createHouse("home");
   await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
-  const real = openChannels({ state: deps.records, events: deps.events });
+  const real = openChannels({ events: deps.events });
   const opened: Map<string, Map<string, Opened>>[] = [];
   const daemon = await startDaemon({ ...deps, openChannels: (houses: House[]) => { const result = real(houses); opened.push(result); return result; } });
   try {
@@ -3053,9 +3052,8 @@ test("a house whose token is not a bot's runs without a chat, says so in the log
   const { paths, config, lines, deps } = setup();
   await config.createHouse("work");
   await connect(config, "work", "not-a-bot-token");
-  const state = new SqliteStore(":memory:");
   // Telegram's plugin opens it; nothing answers at its Bot API: the channel only fails to poll.
-  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ state, events: deps.events, messengers: deps.channels.messengers, needs: deps.channels.needs, kinds: deps.channels.kinds }), outbound: { origins: telegramOrigins("http://127.0.0.1:1") } });
+  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ events: deps.events, messengers: deps.channels.messengers, needs: deps.channels.needs, kinds: deps.channels.kinds }), outbound: { origins: telegramOrigins("http://127.0.0.1:1") } });
   const problem = "plugin Telegram: its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather)";
   try {
     expect(lines.some((line) => line.includes(`ERROR workspace work, channel Telegram Bot DM (threaded): ${problem}`))).toBe(true);
@@ -3075,9 +3073,8 @@ test("a bot serves one house, whatever its token", async () => {
     await config.createHouse(house);
     await connect(config, house, token);
   }
-  const state = new SqliteStore(":memory:");
   // Telegram's plugin opens them; nothing answers at its Bot API: these channels only fail to poll.
-  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ state, events: deps.events, messengers: deps.channels.messengers, needs: deps.channels.needs, kinds: deps.channels.kinds }), outbound: { origins: telegramOrigins("http://127.0.0.1:1") } });
+  const daemon = await startDaemon({ ...deps, openChannels: openChannels({ events: deps.events, messengers: deps.channels.messengers, needs: deps.channels.needs, kinds: deps.channels.kinds }), outbound: { origins: telegramOrigins("http://127.0.0.1:1") } });
   try {
     expect(lines.some((line) => line.includes("ERROR workspace home, channel Telegram Bot DM (threaded): plugin Telegram: its bot is workspace work's, and a bot serves one workspace; no chat there"))).toBe(true);
     expect((await status(paths.socket))!.subjects.map((s) => subjectHouse(s.subject))).toEqual(["work", "home"]);
@@ -4275,7 +4272,7 @@ test("a bot on a sign-in key with no token on this Household runs (its calls ref
     expect(report.signedOut).toEqual([{ key: "mine", label: "Claude sign-in", bots: ["work/sibling"] }]);
     expect(signedOutLines(report)).toEqual([line]);
     const fine = async () => ({ ok: true, stdout: "", stderr: "" });
-    const findings = await doctor({ paths, config: deps.config, agents: deps.agents, run: fine, msb: fine, messengers: { ...messengerSetup("http://127.0.0.1:9"), checkBots: async () => [] } });
+    const findings = await doctor({ paths, config: deps.config, agents: deps.agents, run: fine, msb: fine });
     expect(findings.filter(({ text }) => text.startsWith("key "))).toEqual([{ ok: true, text: "key claude (subscription): bots work/chair" }, { ok: false, text: line }]);
   } finally {
     await daemon.stop();

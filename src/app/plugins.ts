@@ -5,6 +5,7 @@
  */
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
 import memory from "../plugins/memory/package.json" with { type: "json" };
+import slack from "../plugins/slack/package.json" with { type: "json" };
 import telegram from "../plugins/telegram/package.json" with { type: "json" };
 
 import { join } from "node:path";
@@ -40,11 +41,13 @@ export interface BundledPlugin {
 
 /**
  * The plugins Household ships. Their messengers' kinds and platforms are offered in this order, before core's (Telegram's
- * first, as before it was a plugin: a new channel's kind and an owner's platform default to it); the rest by id.
+ * first, then the HTTP endpoint's and Slack's, as before they were plugins: a new channel's kind and an owner's platform
+ * default to Telegram's); the rest by id.
  */
 export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: telegram, load: () => import("../plugins/telegram/daemon.ts"), files: () => bundledFiles("telegram") },
   { manifest: httpChannel, load: () => import("../plugins/http-channel/daemon.ts"), files: () => bundledFiles("http-channel") },
+  { manifest: slack, load: () => import("../plugins/slack/daemon.ts"), files: () => bundledFiles("slack") },
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory") },
 ];
 
@@ -78,4 +81,8 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     originEnv: [{ name: "HOUSEHOLD_TELEGRAM_API", host: "api.telegram.org" }],
     ownRoutes: [{ from: "onboarding/telegram", to: "plugins/telegram/setup/watch" }],
   },
+  // Slack's messenger, as Household kept it before it was a plugin (p4-design.md §4.11, §7.1): its records of each chat's
+  // threads, cards and reactions (`slack.<team>.<chat>.…`) and of each bot's events seen (`slack.<team>.<bot>.seen`),
+  // adopted in place. Not the Slack connector's record (`house.connectors.slack.v1`), which stays core's.
+  slack: { kv: { prefixes: ["slack."] } },
 };

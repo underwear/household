@@ -21,11 +21,11 @@ import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } fro
 import { join } from "node:path";
 import { knownAgents, reservedEnvOf } from "../../src/app/agents";
 import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
-import { channelChecks, fieldRefusal, messengerSetup } from "../../src/app/channel-fields";
+import { channelChecks, fieldRefusal } from "../../src/app/channel-fields";
 import { ConfigInvalid } from "../../src/infra/config-schema";
-import { configCheck } from "../../src/app/kinds";
+import { configCheck, ownerProblem } from "../../src/app/kinds";
 import { http, httpEndpoint, httpFeatures, withHttpChecks, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
-import { slack, slackPrivate } from "../../src/channel-adapters/slack";
+import { slack, slackActive, slackPrivate } from "../plugins/slack-kit";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup, telegramSetupDeps } from "../plugins/telegram-kit";
 import { bundledRegistry } from "../plugins/http-channel-kit";
 import { web, webChat } from "../../src/channel-adapters/web";
@@ -122,7 +122,9 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   /** The reload queue as removals see it: whether a job runs, and what they wait for. */
   const removalQueue = { busy: false, hold: Promise.resolve() as Promise<unknown> };
   // Telegram's token checks as its activation gives them (asking the fake Bot API), and its setup's wait when given.
-  const checks = withHttpChecks(channelChecks(slack.url), telegram.url);
+  // Slack's as its activation gives them, over the fake Slack; its setup finds a member's DM there.
+  const slackOn = slackActive(slack.url);
+  const checks = new Map([...withHttpChecks(channelChecks(), telegram.url), ...slackOn.checks]);
   const made = onboarding?.(store, telegram.url);
   const server = serveWeb({
     port: 0,
@@ -150,7 +152,8 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       platforms: withHttpPlatforms(),
       checks,
       features: httpFeatures(),
-      messengers: messengerSetup(slack.url),
+      resolveChat: slackOn.resolveChat,
+
       apply: async () => {
         applied.push("reload");
         await applyHold;
@@ -1358,6 +1361,24 @@ test("a Slack DM channel is saved to the DM Slack gives when it is saved: one th
   expect(work.channels.find((each) => each.kind === "slack-private")).toMatchObject({ chat: "TTEST:DONE", token: SLACK_BOT, fields: { appToken: SLACK_APP } });
   expect(work.people.owners).toContainEqual({ platform: "slack", id: "TTEST:U123" });
   expect(slack.calls.filter((method) => method === "conversations.open")).toHaveLength(3); // found once, then again at each save
+});
+
+test("a member's chat a plugin's setup finds is taken only with an owner of its kind's platform: anything else is refused, nothing written", async () => {
+  // A setup that names someone who is no Slack member as the owner (a plugin's mistake, or worse).
+  const { call, signIn, store, text } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ resolveChat: async () => ({ chat: "TTEST:DONE", owner: "100200300", url: "https://app.slack.com/client/TTEST/DONE" }) }));
+  await signIn();
+  const before = await text();
+  // What the owner check says (an id of another platform, a Telegram user's, as no Slack member): the refusal's own words.
+  const words = ownerProblem(withHttpPlatforms(), { platform: "slack", id: "100200300" })!;
+  expect(words).toContain("100200300");
+  const found = await call("POST", "/api/houses/work/slack/resolve", { token: SLACK_BOT, appToken: SLACK_APP, member: "U123" });
+  expect(found.status).toBe(400);
+  expect(((await found.json()) as { error: string }).error).toBe(words);
+  const added = await call("POST", "/api/houses/work/channels", { kind: "slack-private", chat: "TTEST:DONE", token: SLACK_BOT, appToken: SLACK_APP, slackMember: "U123" });
+  expect(added.status).toBe(400);
+  expect(((await added.json()) as { error: string }).error).toBe(words);
+  expect(await text()).toBe(before);
+  expect((await store.load()).houses[0]!.people.owners).not.toContainEqual({ platform: "slack", id: "100200300" });
 });
 
 test("inbox API creates, tests, polls, deduplicates, changes frequency and removes a host source", async () => {

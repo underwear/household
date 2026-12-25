@@ -1,5 +1,7 @@
-import type { Choices, StatusView } from "../../core/channel";
-import { HouseholdError } from "../../core/errors";
+import type { Choices, PluginLib, StatusView } from "../../plugin-api/index.ts";
+
+/** What refuses a post Slack cannot show, in words for the bot whose post it is (`lib.userError`). */
+export type Refuse = Pick<PluginLib, "userError">;
 
 export const escapeSlack = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 /**
@@ -14,8 +16,8 @@ export const plainHtml = (text: string) => text.replace(/<br\s*\/?\s*>/gi, "\n")
 export const quietMarkdown = (text: string) => text.replace(/<!(?:here|channel|everyone|subteam\^[^>]*)>/g, match => escapeSlack(match));
 export const cut = (text: string, length: number) => [...text].slice(0, length).join("");
 /** `labelled`: a notice of Household's (a card), whose lines are labelled; a line cut there goes on under its label. */
-export function pieces(text: string, limit = 2800, labelled = false): string[] {
-  if (!text.trim()) throw new HouseholdError("Nothing to post: the text is empty");
+export function pieces(lib: Refuse, text: string, limit = 2800, labelled = false): string[] {
+  if (!text.trim()) throw lib.userError("Nothing to post: the text is empty");
   const rest = [...text];
   const result: string[] = [];
   while (rest.length) {
@@ -36,7 +38,7 @@ export function pieces(text: string, limit = 2800, labelled = false): string[] {
   }
   return result;
 }
-export function choiceBlocks(choices: Choices = []): object[] {
+export function choiceBlocks(lib: Refuse, choices: Choices = []): object[] {
   const labels = choices.flat();
   const primary = /^(Run|Continue|Save|Yes, save|Yes, update|Запустить|Продолжить|Сохранить)$/i.test(labels[0] ?? "");
   const blocks: object[] = [];
@@ -51,14 +53,14 @@ export function choiceBlocks(choices: Choices = []): object[] {
       };
     }) });
   }
-  if (blocks.length > 40) throw new HouseholdError("Too many Slack button rows");
+  if (blocks.length > 40) throw lib.userError("Too many Slack button rows");
   return blocks;
 }
-export function blocks(text: string, choices?: Choices, note?: string): object[] {
+export function blocks(lib: Refuse, text: string, choices?: Choices, note?: string): object[] {
   return [
-    ...pieces(quietMarkdown(text)).map(text => ({ type: "section", text: { type: "mrkdwn", text, verbatim: true } })),
+    ...pieces(lib, quietMarkdown(text)).map(text => ({ type: "section", text: { type: "mrkdwn", text, verbatim: true } })),
     ...(note ? [{ type: "context", elements: [{ type: "plain_text", text: cut(note, 2000), emoji: true }] }] : []),
-    ...choiceBlocks(choices),
+    ...choiceBlocks(lib, choices),
   ];
 }
 export function statusText(view: StatusView): string {

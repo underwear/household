@@ -1,5 +1,7 @@
-import { slackCall, SLACK_API } from "./api";
-import { bunTransport, type SlackSocket, type SlackTransport } from "./transport";
+import type { Cancel } from "../../plugin-api/index.ts";
+import { slackCall, SLACK_API } from "./api.ts";
+import type { SlackRuntime } from "./runtime.ts";
+import { SOCKET_HOSTS, type SlackSocket, type SlackTransport } from "./transport.ts";
 
 /**
  * A Socket Mode client as a SlackBot drives it: its events (`slack_event`; `error`; `connected`, with the host, at every
@@ -15,11 +17,14 @@ export interface SocketClient {
 
 export interface SlackSocketModeOptions {
   appToken: string;
+  /** Its transport (`ctx.net`), its timers (the activation's), and redaction of the tickets Slack hands out. */
+  runtime: Pick<SlackRuntime, "transport" | "timeout" | "interval" | "mark">;
   /**
    * The Web API `apps.connections.open` is asked at (the real one unless given). Only with the real one are the socket
    * URLs it answers held to Slack's: `wss:` and a host under `slack.com`.
    */
   apiBase?: string;
+  /** In place of the runtime's (a test's). */
   transport?: SlackTransport;
   /** As in Slack's SDK: a pong awaited this long, a ping every third of it, a reconnect after it times the failures in a row. */
   clientPingTimeoutMs?: number;
@@ -55,6 +60,21 @@ export class SlackAppTokenRefused extends Error {
 }
 /** Slack could not be asked for a socket: unreachable, timed out, or an HTTP error. */
 export class SlackSocketUnavailable extends Error {}
+/**
+ * Slack handed out a socket URL on a host this plugin does not connect to (`host`: its name as a URL reads it, or
+ * undefined when it has none worth saying): nothing was dialed. Never the URL, whose ticket opens a socket.
+ */
+export class SlackSocketHostRefused extends Error {
+  constructor(readonly host: string | undefined) { super(`Slack handed out Socket Mode host ${host ?? "(an address that is no host name)"}, which this Household's Slack plugin doesn't connect to`); }
+}
+
+/** A socket URL's host name as it may be said: a plain DNS name, else undefined (never anything of its path or query). */
+function sayableHost(url: string): string | undefined {
+  try {
+    const host = new URL(url).hostname;
+    return /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/.test(host) ? host : undefined;
+  } catch { return undefined; }
+}
 
 interface Connection {
   socket: SlackSocket;
@@ -69,9 +89,9 @@ interface Connection {
   /** Told once it is let go (a stop waiting for it). */
   gone: (() => void)[];
   lastPong?: number;
-  pingTimer?: ReturnType<typeof setInterval>;
-  serverPingTimer?: ReturnType<typeof setTimeout>;
-  closeTimer?: ReturnType<typeof setTimeout>;
+  pingTimer?: Cancel;
+  serverPingTimer?: Cancel;
+  closeTimer?: Cancel;
 }
 
 /**
@@ -92,6 +112,7 @@ export class SlackSocketMode implements SocketClient {
   /** Whether the socket URLs must be Slack's (the real Web API is asked). */
   private readonly slackOnly: boolean;
   private readonly transport: SlackTransport;
+  private readonly runtime: SlackSocketModeOptions["runtime"];
   private readonly clientPingTimeoutMs: number;
   private readonly serverPingTimeoutMs: number;
   private readonly closeTimeoutMs: number;
@@ -105,7 +126,7 @@ export class SlackSocketMode implements SocketClient {
   private failures = 0;
   private connection?: Connection;
   /** A wait (before a reconnect, or the Retry-After of `apps.connections.open`) that a stop cuts short. */
-  private delay?: { timer: ReturnType<typeof setTimeout>; resolve: () => void };
+  private delay?: { cancel?: Cancel; resolve: () => void };
   private starts: { resolve: () => void; reject: (error: unknown) => void }[] = [];
   private lastHost?: string;
 
@@ -115,7 +136,8 @@ export class SlackSocketMode implements SocketClient {
     const base = options.apiBase ?? SLACK_API;
     this.base = base.endsWith("/") ? base : `${base}/`;
     this.slackOnly = options.apiBase === undefined;
-    this.transport = options.transport ?? bunTransport();
+    this.runtime = options.runtime;
+    this.transport = options.transport ?? options.runtime.transport;
     this.clientPingTimeoutMs = options.clientPingTimeoutMs ?? 5_000;
     this.serverPingTimeoutMs = options.serverPingTimeoutMs ?? 30_000;
     this.closeTimeoutMs = options.closeTimeoutMs ?? 30_000;
@@ -190,9 +212,10 @@ export class SlackSocketMode implements SocketClient {
       const outcome = await slackCall(this.transport, this.base, this.appToken, "apps.connections.open", {}, this.timeoutMs);
       if (!this.current(generation)) return undefined;
       if (outcome.kind === "ok" && typeof outcome.data.url === "string" && outcome.data.url) {
+        this.marked(outcome.data.url);
         if (this.slacks(outcome.data.url)) { this.failures = 0; return outcome.data.url; }
-        // Never the URL itself: its ticket opens a socket.
-        this.emit("error", new Error("Slack answered with a socket URL that is not Slack's"));
+        // Never the URL itself, only its host: its ticket opens a socket. Asked again: Slack may hand out a host it takes.
+        this.emit("error", new SlackSocketHostRefused(sayableHost(outcome.data.url)));
       }
       if (outcome.kind === "refused" && typeof outcome.error === "string" && FOR_GOOD.has(outcome.error)) throw new SlackAppTokenRefused(outcome.error);
       if (outcome.kind === "http" || outcome.kind === "request") throw new SlackSocketUnavailable("Slack could not be asked for a Socket Mode connection");
@@ -204,30 +227,48 @@ export class SlackSocketMode implements SocketClient {
     }
   }
 
-  /** Whether a socket URL may be opened: any, against a Web API of the caller's; else wss on a host under slack.com. */
+  /**
+   * Whether a socket URL may be opened: any, against a Web API of the caller's; else wss on one of the Socket Mode hosts
+   * the plugin declares (`SOCKET_HOSTS`), the only ones `ctx.net` would connect to.
+   */
   private slacks(url: string): boolean {
     if (!this.slackOnly) return true;
     try {
-      const { protocol, hostname, username, password } = new URL(url);
-      return protocol === "wss:" && !username && !password && hostname.endsWith(".slack.com");
+      const { protocol, hostname, username, password, port } = new URL(url);
+      return protocol === "wss:" && !username && !password && !port && SOCKET_HOSTS.includes(hostname);
     } catch { return false; }
+  }
+
+  /** The socket URL's ticket (and the URL), kept out of every line Household writes: a ticket opens a socket. */
+  private marked(url: string): void {
+    // By its app (the app token's public part, `xapp-1-A…`): each app's latest ticket in its own slot.
+    const app = this.appToken.split("-").slice(0, 3).join("-");
+    this.runtime.mark(`socket-mode/${app}/url`, url);
+    try {
+      const ticket = new URL(url).searchParams.get("ticket");
+      if (ticket) this.runtime.mark(`socket-mode/${app}/ticket`, ticket);
+    } catch { /* not a URL: the socket's open refuses it */ }
   }
 
   private backoff(): number {
     this.failures += 1;
     return Math.min(this.maxReconnectMs, this.clientPingTimeoutMs * this.failures);
   }
+  /** Waits `ms` on the activation's timers; once it has ended no timer is set, and the wait ends at once (its generation checked next). */
   private wait(ms: number): Promise<void> {
     return new Promise<void>(resolve => {
-      const timer = setTimeout(() => { this.delay = undefined; resolve(); }, ms);
-      this.delay = { timer, resolve };
+      const delay: { cancel?: Cancel; resolve: () => void } = { resolve };
+      this.delay = delay;
+      const cancel = this.runtime.timeout(() => { if (this.delay === delay) this.delay = undefined; resolve(); }, ms);
+      if (cancel === undefined) { if (this.delay === delay) this.delay = undefined; resolve(); return; }
+      delay.cancel = cancel;
     });
   }
   private cutDelay(): void {
     const delay = this.delay;
     if (!delay) return;
     this.delay = undefined;
-    clearTimeout(delay.timer);
+    delay.cancel?.();
     delay.resolve();
   }
   private reconnect(generation: number): void {
@@ -277,7 +318,7 @@ export class SlackSocketMode implements SocketClient {
     const socket = connection.socket;
     if (!socket.ping) return;
     let unanswered = 0;
-    connection.pingTimer = setInterval(() => {
+    connection.pingTimer = this.runtime.interval(() => {
       const now = Date.now();
       try {
         socket.ping!(`Ping from client (${now})`);
@@ -289,8 +330,8 @@ export class SlackSocketMode implements SocketClient {
   }
   private serverPinged(connection: Connection): void {
     if (connection.done) return;
-    clearTimeout(connection.serverPingTimer);
-    connection.serverPingTimer = setTimeout(() => this.drop(connection), this.serverPingTimeoutMs);
+    connection.serverPingTimer?.();
+    connection.serverPingTimer = this.runtime.timeout(() => this.drop(connection), this.serverPingTimeoutMs);
   }
 
   /** A close frame, unless one went or came already: then the connection is let go at once. */
@@ -298,15 +339,17 @@ export class SlackSocketMode implements SocketClient {
     if (connection.done) return;
     if (connection.closed || connection.closing) { this.letGo(connection); return; }
     connection.closing = true;
-    connection.closeTimer = setTimeout(() => this.letGo(connection), this.closeTimeoutMs);
+    connection.closeTimer = this.runtime.timeout(() => this.letGo(connection), this.closeTimeoutMs);
+    // No timer once the activation has ended: nothing waits for the server's close then.
+    if (connection.closeTimer === undefined) { try { connection.socket.close(1000); } catch { /* already gone */ } this.letGo(connection); return; }
     try { connection.socket.close(1000); } catch { this.letGo(connection); }
   }
   private letGo(connection: Connection): void {
     if (connection.done) return;
     connection.done = true;
-    clearInterval(connection.pingTimer);
-    clearTimeout(connection.serverPingTimer);
-    clearTimeout(connection.closeTimer);
+    connection.pingTimer?.();
+    connection.serverPingTimer?.();
+    connection.closeTimer?.();
     if (!connection.closed) { try { connection.socket.terminate?.(); } catch { /* already gone */ } }
     for (const resolve of connection.gone.splice(0)) resolve();
     if (this.connection !== connection) return;
