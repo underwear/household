@@ -33,7 +33,7 @@ test("the bundled plugins as the config wants them: on ones described, off ones 
     { id: "sleepy", on: false, failed: undefined, kinds: ["nap-chat"] },
   ]);
   expect(describedMessengers(read).flatMap((each) => each.kinds.map((kind) => kind.spec.kind))).toEqual(["room-chat"]);
-  expect(offBundled(read, "kind", "bad-chat")).toEqual({ id: "broken", label: "BROKEN", failed: true });
+  expect(offBundled(read, "kind", "bad-chat")).toEqual({ id: "broken", label: "BROKEN", failed: true, problem: "its code would not load" });
   expect(offBundled(read, "platform", "nap")).toEqual({ id: "sleepy", label: "SLEEPY" });
   expect(offBundled(read, "kind", "room-chat")).toBeUndefined(); // on: the registry's
   // Turned on in the config, the off one is read too (and its load runs).
@@ -46,7 +46,7 @@ test("attachBundled gives a registry the kinds of the bundled plugins on, and sa
   expect(registry.kinds().has("room-chat")).toBe(true);
   expect(registry.platforms().has("room")).toBe(true);
   expect(registry.needs("nap-chat")).toEqual({ id: "sleepy", label: "SLEEPY" });
-  expect(registry.needs("bad-chat")).toEqual({ id: "broken", label: "BROKEN", failed: true });
+  expect(registry.needs("bad-chat")).toEqual({ id: "broken", label: "BROKEN", failed: true, problem: "its code would not load" });
   const untouched = new ChannelRegistry();
   expect(await attachBundled(untouched, async () => { throw new Error("unreadable"); }, [rooms])).toEqual([]);
   expect(untouched.kinds().has("room-chat")).toBe(false);

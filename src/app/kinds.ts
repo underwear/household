@@ -80,7 +80,7 @@ export class ChannelRegistry {
   private described: () => readonly MessengerDescription[] = () => [];
   private contributed: () => ReadonlyMap<string, MessengerContribution> = () => new Map();
   private refused: (kind: string) => string | undefined = () => undefined;
-  private needed: (kind: string) => { id: string; label: string; failed?: boolean } | undefined = () => undefined;
+  private needed: (kind: string) => { id: string; label: string; failed?: boolean; problem?: string } | undefined = () => undefined;
   private active: () => ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> = () => new Map();
 
   /** `coreChecks`: core's kinds' field checks (`channelChecks`); the plugins' come with what they describe. */
@@ -90,7 +90,7 @@ export class ChannelRegistry {
    * The plugins' descriptions and messengers from now on (the plugin host's), and why a kind no plugin on describes
    * is refused (`refusal`: the plugin it needs is off or failed).
    */
-  attach(source: { described(): readonly MessengerDescription[]; messengers(): ReadonlyMap<string, MessengerContribution>; refusal?(kind: string): string | undefined; needs?(kind: string): { id: string; label: string; failed?: boolean } | undefined; checks?(): ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> }): void {
+  attach(source: { described(): readonly MessengerDescription[]; messengers(): ReadonlyMap<string, MessengerContribution>; refusal?(kind: string): string | undefined; needs?(kind: string): { id: string; label: string; failed?: boolean; problem?: string } | undefined; checks?(): ReadonlyMap<string, ReadonlyMap<string, FieldCheck>> }): void {
     this.described = () => source.described();
     this.active = () => source.checks?.() ?? new Map();
     this.contributed = () => source.messengers();
@@ -102,7 +102,7 @@ export class ChannelRegistry {
    * The plugin a kind no one knows now is of, installed but not on (off, or failed): its id and label, for the words an
    * unavailable channel of it is said with (`unavailableWords`). Undefined for a kind known now, or no plugin's.
    */
-  readonly needs = (kind: string): { id: string; label: string; failed?: boolean } | undefined => (this.kinds().has(kind) ? undefined : this.needed(kind));
+  readonly needs = (kind: string): { id: string; label: string; failed?: boolean; problem?: string } | undefined => (this.kinds().has(kind) ? undefined : this.needed(kind));
 
   /**
    * Every kind's field checks: core's, and those the plugins on describe or give at activation (each runs as the

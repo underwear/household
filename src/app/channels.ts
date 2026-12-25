@@ -20,7 +20,7 @@ export interface ChannelDeps {
    */
   messengers?: () => ReadonlyMap<string, MessengerContribution>;
   /** The plugin a kind no one knows now needs (installed, off or failed): what its unavailable channels are said with. */
-  needs?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
+  needs?: (kind: string) => { id: string; label: string; failed?: boolean; problem?: string } | undefined;
   /** The kinds known now (the live registry's: a plugin's while it is on), what a channel is named by in the log; core's when absent. */
   kinds?: () => ChannelKinds;
 }
