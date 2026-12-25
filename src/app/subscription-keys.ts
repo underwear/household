@@ -22,6 +22,8 @@ export class SubscriptionKeys {
   private readonly renewals = new Map<string, { count: number; waiting: Set<() => void> }>();
   /** The keys whose sign-in ended (`KeeperOptions.ended`): no token comes until one is published again. */
   private readonly ended = new Set<string>();
+  /** Who waits for no renewal of any key to be under way (`settled`). */
+  private readonly quiet = new Set<() => void>();
 
   constructor(
     private readonly directory: string,
@@ -80,6 +82,7 @@ export class SubscriptionKeys {
       renewal.count = Math.max(0, renewal.count + (underway ? 1 : -1));
       this.renewals.set(name, renewal);
       if (renewal.count === 0) this.settle(name);
+      if (!this.underway()) this.hushed();
     };
     const started: { stop(): void }[] = [];
     const next = { stop() { for (const keeper of started) keeper.stop(); } };
@@ -122,6 +125,25 @@ export class SubscriptionKeys {
     this.current?.stop();
     for (const name of [...this.renewals.keys()]) this.settle(name);
     this.renewals.clear();
+    this.hushed();
+  }
+
+  /**
+   * Resolves once no renewal of any key is under way (each one a keeper said started has its outcome), at once when
+   * none is: a stop waits for it, as a renewal's new tokens are the only live ones until they are saved. Whatever
+   * harness's keeper renews, it says so (`KeeperOptions.renewing`).
+   */
+  settled(): Promise<void> {
+    if (!this.underway()) return Promise.resolve();
+    return new Promise<void>((done) => { this.quiet.add(done); });
+  }
+
+  private underway(): boolean { return [...this.renewals.values()].some((renewal) => renewal.count > 0); }
+
+  /** Whoever waits for no renewal to be under way hears it. */
+  private hushed(): void {
+    for (const done of [...this.quiet]) done();
+    this.quiet.clear();
   }
 
   /**

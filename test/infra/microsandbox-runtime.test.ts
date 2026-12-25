@@ -8,7 +8,7 @@ import { FreezeState } from "../../src/infra/freezes";
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript } from "../../src/infra/environment-setup";
 import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } from "../../src/infra/guest-services";
 import { GUEST_TRUST_SETUP } from "../../src/infra/guest-trust";
-import { tempDir, fixedStorage } from "../helpers";
+import { tempDir, fixedStorage, waitFor } from "../helpers";
 import type { HomeVolume } from "../../src/core/names";
 
 /** Removes a VM the test owns outright, by name (`removeContainerIf` with nothing to check). */
@@ -320,6 +320,29 @@ test("cancel aborts in-flight commands and image work while later commands recei
   expect(await runtime.exec("pet", ["echo", "later"])).toEqual({ ok: true, output: "later" });
 });
 
+
+test("a lasting exec (a renewal's) outlives a stop's cancel, bounded by its own timeout; cancel(true) at the end kills it too", async () => {
+  const env = setup();
+  const held: { command: string[]; signal: AbortSignal; ended: Promise<void> }[] = [];
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
+    if (command[1] === "--version") return { ok: true, stdout: "msb 0.7.13", stderr: "" };
+    const ended = new Promise<void>((done) => options.signal!.addEventListener("abort", () => done(), { once: true }));
+    held.push({ command, signal: options.signal!, ended });
+    await ended;
+    return { ok: false, stdout: "", stderr: "" };
+  } });
+  const renewal = runtime.exec("household-utility-u-1", ["sh", "-c", "renew"], "token\n", 60_000, undefined, { lasting: true });
+  const other = runtime.exec("pet", ["sleep", "100"]);
+  await waitFor(() => held.length === 2);
+  const [lasting, plain] = [held.find((each) => each.command.includes("renew"))!, held.find((each) => each.command.includes("sleep"))!];
+  expect(lasting.command).toContain("60s"); // its own bound, msb's and the host's
+  runtime.cancel();
+  expect(await other).toEqual({ ok: false, output: "" });
+  expect([plain.signal.aborted, lasting.signal.aborted]).toEqual([true, false]);
+  runtime.cancel(true);
+  expect(await renewal).toEqual({ ok: false, output: "" });
+  expect(lasting.signal.aborted).toBe(true);
+});
 
 test("adoption reports idle/dead-job VMs as exited and managed main jobs survive new runtime instances", async () => {
   const env = setup(); env.states.set("pet", "Running");

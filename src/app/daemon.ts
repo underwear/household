@@ -280,6 +280,11 @@ const SKILLS_LOCK = "\0skills";
  * unavailable: a renewal under way (a refresh takes seconds) brings it back first, with no flap and no notice.
  */
 export const SIGNIN_GRACE_MS = 60_000;
+/**
+ * How long a stop waits for the sign-in renewals under way (their new tokens are the only live ones until saved)
+ * before it stops anything else: what a service manager's stop timeout must exceed.
+ */
+export const STOP_RENEWAL_WAIT_MS = 120_000;
 /** What `/backup/save` is asked: the export's lock nonce, a target, and for a home the owner it read. */
 const backupSaveRequest = z.object({
   nonce: z.string(),
@@ -961,7 +966,9 @@ export async function startDaemon(deps: DaemonDeps) {
     const release = async () => { utilities.delete(pet); await network().catch(() => {}); };
     try {
       await network();
-      const vm = await pets.runUtility(adapter, { house: UTILITY_SUBJECT, pet }, { HOUSEHOLD_UTILITY: mode }, progress);
+      // A renewal's commands outlast a stop's cancel: once it has handed the refresh token in, its new tokens are the
+      // only live ones until saved, and the stop waits for it (`stop`, below), whichever harness's source it is.
+      const vm = await pets.runUtility(adapter, { house: UTILITY_SUBJECT, pet }, { HOUSEHOLD_UTILITY: mode }, { ...(progress ? { progress } : {}), lasting: mode === "renew" });
       return { exec: vm.exec, close: async () => { await vm.close().catch(() => {}); await release(); } };
     } catch (error) {
       await pets.removeUtility(pet).catch(() => {}); // this one only: another key's may be mid-renewal
@@ -3111,8 +3118,9 @@ export async function startDaemon(deps: DaemonDeps) {
       sweepStop.abort(); // a removal of a set-aside home under way stops here; the next start resumes it
       const closed = control.stop();
       pets.stopWaiting();
-      // A renewal under way saves the only live tokens: waited for (up to two minutes) before anything stops.
-      await Promise.race([Promise.all(sources.map(({ live }) => live.idle?.())), Bun.sleep(120_000)]);
+      // A renewal under way saves the only live tokens: waited for (up to two minutes) before anything stops, any
+      // keeper's (each says when a renewal starts and ends) and any source's own jobs.
+      await Promise.race([Promise.all([subscriptionKeys.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(STOP_RENEWAL_WAIT_MS)]);
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
       subscriptionKeys.stop();
@@ -3155,8 +3163,11 @@ export function notReady(start: Pick<PetStart, "house" | "pet" | "output" | "exi
  */
 /** What `house start` runs on: the VM runtime (cancelled on a signal), the egress gateway and the pets' plane. */
 export interface DaemonServices {
-  /** The VM runtime: cancelled on a signal; with what a start resumes a backup's leftover pauses with, and holds use. */
-  runtime: { cancel(): void } & Partial<Pick<ContainerRuntime, "container" | "pause" | "unpause">> & {
+  /**
+   * The VM runtime: cancelled on a signal (a renewal's lasting commands spared), everything at the end of the stop;
+   * with what a start resumes a backup's leftover pauses with, and holds use.
+   */
+  runtime: { cancel(everything?: boolean): void } & Partial<Pick<ContainerRuntime, "container" | "pause" | "unpause">> & {
     machine?(name: string): Promise<import("../infra/runtime").ContainerInfo | undefined>;
     mountedShares?(): { shares: MountedShare[]; unknown?: string };
   };
@@ -3331,6 +3342,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   await signalled.promise;
   try {
     await daemon.stop();
+    runtime.cancel(true); // a renewal still running past the stop's wait: nothing saves its tokens any more
     // A stop for unexpected errors (a crash loop: exit 1) is no clean one: the exit it just recorded must stay, so two in
     // a row soon after starting keep the plugins they point at off (p3-design.md §3.6).
     if (exitCode === 0) try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }

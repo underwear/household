@@ -174,6 +174,11 @@ export const NO_MSB = "no msb executable outside the folders shared with bots: H
 export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
   readonly host = "host.microsandbox.internal";
   private running = new AbortController();
+  /**
+   * What a lasting command (`exec`'s `lasting`) is killed by: never a plain `cancel()`, only `cancel(true)`, once
+   * whatever waited for it has stopped waiting.
+   */
+  private lasting = new AbortController();
   private version?: Promise<void>;
   private readonly run: MicrosandboxRun;
   private readonly setupScripts = new Map<string, string>();
@@ -236,9 +241,18 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
   /** Why no VM may change now (`MicrosandboxStorageWatch.moved`); none when msb's storage is where it was. */
   storageMoved(): string | undefined { return this.storage.moved(); }
 
-  cancel(): void {
+  /**
+   * Kills the commands running now (an image build, a pull, an exec), so a stop does not wait for them; later commands
+   * run. A lasting exec (one whose outcome is the only copy of something, a sign-in renewal's) is spared unless
+   * `everything`.
+   */
+  cancel(everything = false): void {
     this.running.abort();
     this.running = new AbortController();
+    if (everything) {
+      this.lasting.abort();
+      this.lasting = new AbortController();
+    }
     this.options.builder.cancel();
   }
 
@@ -259,7 +273,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
    */
   private launch(args: string[], options: RunOptions): Promise<RunResult> {
     const executable = this.launchable();
-    return this.run([executable, ...args], { ...options, signal: this.running.signal, ...this.pinned() });
+    return this.run([executable, ...args], { ...options, signal: options.signal ?? this.running.signal, ...this.pinned() });
   }
 
   /**
@@ -832,7 +846,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     return PASSING_STATUS[status] ?? status.toLowerCase();
   }
 
-  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000, still?: CommitGuard): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true }> {
+  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000, still?: CommitGuard, { lasting = false }: { lasting?: boolean } = {}): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true }> {
     const freezes = this.options.freezes;
     // Frozen for a backup: nothing runs in it now, and that is no failure of the VM's (`frozen`).
     if (freezes?.frozen(name)) return { ok: false, output: "", frozen: true };
@@ -841,7 +855,8 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     let result: RunResult;
     try {
       // Its guard asked at the dispatch boundary (`msb`), after msb's readiness: refused, nothing is spawned.
-      try { result = await this.msb(["exec", "--stream", "--no-tty", "--timeout", `${Math.ceil(timeoutMs / 1000)}s`, name, "--", ...command], { stdin, timeoutMs: timeoutMs + 5_000 }, still); }
+      // A lasting one is bounded by its own timeout, never killed by a stop's cancel (`cancel`).
+      try { result = await this.msb(["exec", "--stream", "--no-tty", "--timeout", `${Math.ceil(timeoutMs / 1000)}s`, name, "--", ...command], { stdin, timeoutMs: timeoutMs + 5_000, ...(lasting ? { signal: this.lasting.signal } : {}) }, still); }
       catch (error) {
         if (error instanceof Lapsed) return { ok: false, output: "", fenced: true };
         throw error;

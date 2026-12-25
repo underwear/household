@@ -20,8 +20,12 @@ export interface ContainerRuntime {
    * Runs a command in a running container. A command that does not finish in time (5 s unless given) is killed and
    * fails. `still`: its commit guard, asked right before the command is spawned: refused, nothing runs (`fenced`).
    */
-  /** `frozen`: a backup froze the VM (before, or while it ran): nothing failed, it is not now (infra/freezes.ts). */
-  exec(container: string, command: string[], stdin?: string, timeoutMs?: number, still?: CommitGuard): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true }>;
+  /**
+   * `frozen`: a backup froze the VM (before, or while it ran): nothing failed, it is not now (infra/freezes.ts).
+   * `lasting`: its outcome is the only copy of something (a sign-in renewal's new tokens): a `cancel()` spares it, its
+   * own timeout bounds it.
+   */
+  exec(container: string, command: string[], stdin?: string, timeoutMs?: number, still?: CommitGuard, options?: { lasting?: boolean }): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true }>;
   /** Runs an interactive command in a container on the caller's terminal; resolves to its exit code. */
   attach(container: string, command: string[]): Promise<number>;
   /** A container by name (running or not, Household's or not), or undefined when there is none. */
@@ -39,8 +43,11 @@ export interface ContainerRuntime {
    * `restore`: the restore it is part of (its record's suffix), so that only its own `--abandon` puts the old files back.
    */
   loadVolume(volume: string, file: string, restore?: string): Promise<void>;
-  /** Kills the calls running now (an image build, say), so a shutdown does not wait for them; later calls run. */
-  cancel(): void;
+  /**
+   * Kills the calls running now (an image build, say), so a shutdown does not wait for them; later calls run. A lasting
+   * exec is spared unless `everything` (once nothing waits for it any more).
+   */
+  cancel(everything?: boolean): void;
 }
 
 export interface ContainerSpec {
