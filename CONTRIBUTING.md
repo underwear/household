@@ -92,6 +92,12 @@ Before you `start` it:
 - have Docker running: a checkout builds the bots' images locally unless its adapter code matches a release tag;
 - have `python3` and `openssl`. `house doctor` says what is still missing.
 
+To point a plugin's outbound traffic (`ctx.net`) at a local fake of its service, set
+`HOUSEHOLD_OUTBOUND_ORIGINS="api.example.org=http://127.0.0.1:9911,…"` for the daemon: each named host (an exact host,
+`:port` when not 443) goes to that server on this machine, unscreened and over plain http if the origin says so, while
+the plugin still asks for `https://api.example.org/…` and every other rule holds. `house status` and `house doctor`
+warn while it is set. Tests use `DaemonDeps.outbound` instead, which replaces only the resolver and the dialer.
+
 ## Where things live
 
 | Path | What |

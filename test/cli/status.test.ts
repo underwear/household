@@ -62,4 +62,5 @@ test("`house status` says what data the database's migration left as it was, and
   const problem = "the data of notes is version 3, newer than this Household knows (1): it is left as it is; update Household, or restore a backup from before";
   expect(dataLines({ dataProblems: [problem] })).toEqual([`data: ${problem} (house doctor)`]);
   expect(dataLines({})).toEqual([]);
+  expect(dataLines({ outboundOverrides: ["api.example.org"] })).toEqual(["outbound overrides are on: api.example.org go to local test servers (HOUSEHOLD_OUTBOUND_ORIGINS)"]);
 });
