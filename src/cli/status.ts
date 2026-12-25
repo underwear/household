@@ -7,6 +7,7 @@ import { troubleLine, type ProviderTrouble } from "../app/provider-health";
 import { signedOutLine, type SignedOutKey } from "../app/agents";
 import { unreadableApprovalsLine } from "../app/approval-routes";
 import { strayErrorsLine } from "../app/stray-errors";
+import { channelProblemLine, type ChannelProblem } from "../core/channels";
 import { outboundOverridesLine } from "../core/outbound";
 
 /** The roles of the subject kinds a daemon reported before agent subjects: a scout run's, a sign-in VM's. */
@@ -59,6 +60,11 @@ export function placementLines(report: { unavailable?: PlacementProblem[]; onLas
  */
 export function channelLines(report: { channelsUnavailable?: { house: string; channel: number; kind: string; reason: string }[] }): string[] {
   return (report.channelsUnavailable ?? []).map(({ house, channel, kind, reason }) => `channel ${channel} of workspace ${house} (${kind}): not open: ${reason}`);
+}
+
+/** What `house status` says of the open channels that do not receive now (`StatusReport.channelProblems`). */
+export function channelProblemLines(report: { channelProblems?: ChannelProblem[] }): string[] {
+  return (report.channelProblems ?? []).map(channelProblemLine);
 }
 
 /**

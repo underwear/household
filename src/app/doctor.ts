@@ -6,7 +6,7 @@ import { outboundOverridesLine } from "../core/outbound";
 import { parseManifestText, PLUGIN_ID, pluginSection } from "../core/plugin-manifest";
 import { readPluginManifest } from "../infra/plugin-sources";
 import { bundledPlugins, type BundledPlugin } from "./plugins";
-import { channelName, platformOf } from "../core/channels";
+import { channelName, channelProblemLine, platformOf } from "../core/channels";
 import { sameOwner, type Household } from "../core/household";
 import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
@@ -236,7 +236,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
         const at = findings.findIndex((finding) => finding.ok && finding.text.startsWith(`key ${key} (`));
         if (at >= 0) findings.splice(at, 1);
       }
-      findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...signedOutFindings(status), ...pluginFindings(status), ...paused);
+      findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...channelProblemFindings(status), ...signedOutFindings(status), ...pluginFindings(status), ...paused);
       if (status.strayErrors) findings.push({ ok: true, warning: true, text: strayErrorsLine(status.strayErrors) });
       findings.push(...outboundFindings(status));
     }
@@ -299,6 +299,13 @@ export const pluginFindings = (status: Pick<StatusReport, "plugins">): Finding[]
 export function degradedFindings(status: Pick<StatusReport, "degraded">): Finding[] {
   return (status.degraded ?? []).map((trouble): Finding => ({ ok: false, text: `${troubleLine(trouble)} (the daemon's log says what failed; house reload tries again)` }));
 }
+
+/**
+ * What the running daemon says of the open channels that do not receive now: a warning each, in `house status`'s words.
+ * Not a failure: some pass on their own (a reader waiting for another to let its bot go).
+ */
+export const channelProblemFindings = (status: Pick<StatusReport, "channelProblems">): Finding[] =>
+  (status.channelProblems ?? []).map((problem): Finding => ({ ok: true, warning: true, text: channelProblemLine(problem) }));
 
 /** What the running daemon says of the sign-in keys its bots run on with no token: a failure each. */
 export const signedOutFindings = (status: Pick<StatusReport, "signedOut">): Finding[] =>

@@ -4,7 +4,9 @@ import { writeFileSync } from "node:fs";
 import { knownAgents } from "../../src/app/agents";
 import { BotReservations, WrittenBots } from "../../src/app/bot-reservations";
 import { openChannels } from "../../src/app/channels";
-import { startDaemon, type ApiAnswer, type ApiCall } from "../../src/app/daemon";
+import { startDaemon, type ApiAnswer, type ApiCall, type StatusReport } from "../../src/app/daemon";
+import { channelProblemFindings } from "../../src/app/doctor";
+import { channelProblemLines } from "../../src/cli/status";
 import { ConfigStore } from "../../src/infra/config-store";
 import { callControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
@@ -233,8 +235,9 @@ test("a slow delivery in another workspace's inbox, stopped by the same reload, 
 
 test("a channel whose bot's old reader is slow to stop waits for it in the background: after the wait it says so and is not running, then reads by itself, no reload, the problem gone", async () => {
   const read = held();
-  const { api, inboxReads, reload, channelReads, channelProblem, warnings, violations } = await daemon(yaml({ group: false, inbox: X }), { hang: read.take, waitMs: 300 });
+  const { api, inboxReads, reload, channelReads, channelProblem, warnings, violations, paths } = await daemon(yaml({ group: false, inbox: X }), { hang: read.take, waitMs: 300 });
   stops.push(() => read.release()); // before the daemon stops: its inbox read ends then
+  const statusProblems = async () => (await callControl<StatusReport>(paths.socket, "/status"))?.channelProblems;
   await waitFor(() => inboxReads.includes("222"), 5000);
   const at = Date.now();
   expect(await reload(yaml({ group: true }))).toBe("applied");
@@ -243,6 +246,11 @@ test("a channel whose bot's old reader is slow to stop waits for it in the backg
   await Bun.sleep(500); // past the wait
   const waiting = "waiting for workspace work's inbox updates to stop reading this bot";
   expect(await channelProblem("work", "-42")).toBe(waiting);
+  // `house status` and `house doctor` say it too, in the same words.
+  const problems = await statusProblems();
+  expect(problems).toMatchObject([{ house: "work", problem: waiting }]);
+  expect(channelProblemFindings({ channelProblems: problems })).toEqual([{ ok: true, warning: true, text: `channel ${problems![0]!.channel} of workspace work (${problems![0]!.kind}): not receiving: ${waiting}` }]);
+  expect(channelProblemLines({ channelProblems: problems })).toEqual([channelProblemFindings({ channelProblems: problems })[0]!.text]);
   expect(channelReads("222")).toEqual([]); // the group's channel does not read the bot
   expect(channelReads("111").length).toBeGreaterThan(0); // the rest of the reload went on
   // Another reload meanwhile says the same, truthfully, and changes nothing.
@@ -252,6 +260,7 @@ test("a channel whose bot's old reader is slow to stop waits for it in the backg
   read.release();
   await waitFor(() => channelReads("222").length > 0, 5000);
   expect(await channelProblem("work", "-42")).toBeNull();
+  expect(await statusProblems()).toBeUndefined();
   expect(api.conflicts).toEqual([]);
   expect(violations).toEqual([]);
 }, 15_000);

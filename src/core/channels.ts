@@ -318,6 +318,10 @@ export const issueField = (issue: ConfigIssue): string | undefined => (typeof is
  * name; any other (one this build does not know may be anything) is said, not shown.
  */
 export const shownKind = (kind: string) => shownName(kind, "kind");
+/** An open channel that does not receive now, by its workspace and place (from 1), its kind as shown, and why. */
+export interface ChannelProblem { house: string; channel: number; kind: string; problem: string }
+/** What `house status` and `house doctor` say of it. */
+export const channelProblemLine = ({ house, channel, kind, problem }: ChannelProblem) => `channel ${channel} of workspace ${house} (${kind}): not receiving: ${problem}`;
 
 /** The channel's name: the config's, or its kind's label. Shown to pets in the header, and in the UI. */
 export const channelName = (kinds: ChannelKinds, channel: ChannelConfig) => channel.name ?? kinds.get(channel.kind)?.label ?? shownKind(channel.kind);

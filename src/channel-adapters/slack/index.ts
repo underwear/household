@@ -10,10 +10,14 @@ import { HouseholdError } from "../../core/errors";
 export { SlackBot } from "./bot";
 export { slack, slackPrivate, slackTokenCheck, slackAppTokenCheck, isSlackBotToken, isSlackAppToken } from "./kind";
 export { SlackWebApi } from "./api";
+export { SlackAppTokenRefused, SlackSocketMode, SlackSocketUnavailable } from "./socket";
 export { checkSlackTokens, resolveSlackDm } from "./setup";
 
 interface Shown { text: string; notice?: boolean; }
 const MAX_FILE = 20 * 1024 * 1024;
+/** The statuses `fetch` follows; Slack's file URLs are fetched without following them. A download's cap is MAX_FILE's
+ * own check below, the transport's (`maxBytes`) above it by more than a read brings at once. */
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 /** A notice of Household's as Slack shows it: its heading, then its text (HTML or plain) in Slack's markup. */
 const noticeText = (text: string, format?: "plain" | "html") => `🏠 *Household*\n${format === "html" ? slackHtml(slackCommandsHtml(text)) : slackCommandsPlain(escapeSlack(text))}`;
 const EMOJI: Record<string, string> = { "👀": "eyes", "👍": "+1", "👎": "-1", "❤️": "heart", "❤": "heart", "✅": "white_check_mark", "🎉": "tada", "🔥": "fire", "🤔": "thinking_face", "🙏": "pray" };
@@ -114,6 +118,8 @@ export class SlackChannel implements Channel {
     }
   }
   async ensurePlace(place: Place): Promise<void> { await this.where(place); }
+  /** Why it does not receive now: Slack refused its bot's app-level token. */
+  readerProblem(): string | undefined { return this.bot.problem(); }
   async placeLink(place: Place): Promise<string | undefined> {
     if (this.inInbox(place)) return `https://app.slack.com/client/${this.team}/${this.chat}`;
     const { thread_ts } = await this.where(place);
@@ -274,7 +280,9 @@ export class SlackChannel implements Channel {
     if (!file || (file.size ?? 0) > MAX_FILE) throw new DownloadRefused("Slack file is missing or larger than 20 MB");
     const url = new URL(file.url_private_download ?? file.url_private ?? "https://invalid.invalid");
     if (url.protocol !== "https:" || url.hostname !== "files.slack.com" || url.username || url.password || url.port) throw new DownloadRefused("Slack file URL is not trusted");
-    const response = await fetch(url, { headers: { Authorization: `Bearer ${this.bot.options.token}` }, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) }).catch(() => { throw new Error("Slack file download failed"); });
+    const response = await this.bot.transport.fetch(url, { headers: { Authorization: `Bearer ${this.bot.options.token}` }, signal, timeoutMs: 30_000, maxBytes: MAX_FILE + 1024 * 1024 }).catch(() => { throw new Error("Slack file download failed"); });
+    // A redirect is never followed (the token would go with it): it fails as an unreachable file does.
+    if (REDIRECTS.has(response.status)) { await response.body?.cancel().catch(() => {}); throw new Error("Slack file download failed"); }
     if (!response.ok || !response.body) throw new DownloadRefused("Slack file download was refused");
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = []; let size = 0;
@@ -291,8 +299,11 @@ export class SlackChannel implements Channel {
     const upload = await this.bot.api.call<{ upload_url: string; file_id: string }>("files.getUploadURLExternal", { filename: attachment.name, length: attachment.bytes.length });
     const url = new URL(upload.upload_url);
     if (url.protocol !== "https:" || !(url.hostname === "files.slack.com" || url.hostname.endsWith(".slack.com")) || url.username || url.password || url.port) throw new Error("Slack upload URL is not trusted");
-    const response = await fetch(url, { method: "POST", body: new Blob([attachment.bytes as BlobPart]), redirect: "error", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000) }).catch(() => { throw new Error("Slack file upload failed"); });
-    if (!response.ok) throw new Error("Slack file upload failed");
+    // Slack documents files.slack.com; any host under slack.com is taken, and said once, so QA can confirm the list.
+    this.bot.uploadingTo(url.hostname);
+    // The upload URL is authorized by itself: no token goes with it, and a redirect is not followed (it fails).
+    const response = await this.bot.transport.fetch(url, { method: "POST", body: new Blob([attachment.bytes as BlobPart]), ...(signal ? { signal } : {}), timeoutMs: 60_000 }).catch(() => { throw new Error("Slack file upload failed"); });
+    if (!response.ok) { await response.body?.cancel().catch(() => {}); throw new Error("Slack file upload failed"); }
     await this.bot.api.call("files.completeUploadExternal", { files: [{ id: upload.file_id, title: attachment.name }], channel_id: this.chat, ...where, initial_comment: escapeSlack(`${place.title}${attachment.caption ? `: ${attachment.caption}` : ""}`) });
     return `${this.prefix}.file.${upload.file_id}` as PostRef;
   }

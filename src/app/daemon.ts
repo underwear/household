@@ -62,7 +62,7 @@ import type { MountedShare } from "../infra/microsandbox-runtime";
 import { lockLive, readBackupLock, STAGING_DIR } from "../infra/backup-lock";
 import { HostHomeStorage, MAX_HOME } from "../infra/home-storage";
 import { basename, dirname, join } from "node:path";
-import { homeProblems, channelKey, channelName, shownKind } from "../core/channels";
+import { homeProblems, channelKey, channelName, shownKind, type ChannelProblem } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
 import { harnessMayRecover, HarnessWatch, HARNESS_RECOVERIES, HARNESS_WINDOW_MS, type Recovery } from "./harness-watch";
 import { Lifecycles } from "./lifecycle";
@@ -388,6 +388,11 @@ export interface StatusReport {
    * and place (from 1), its kind as `shownKind` shows it and why: never a value of its settings.
    */
   channelsUnavailable?: { house: string; channel: number; kind: string; reason: string }[];
+  /**
+   * The open channels that do not receive now (`Chat.problem`: one that could not open, a reader waiting for its bot,
+   * a messenger refusing its credentials), each by its workspace and place (from 1), its kind and why.
+   */
+  channelProblems?: ChannelProblem[];
   /**
    * Data the database's migration left as it was when the daemon started (newer than this Household knows, or its
    * upgrade failed), one line each.
@@ -1122,6 +1127,13 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => {
         const closed = (lastRead?.houses ?? []).flatMap((house) => house.channels.flatMap((channel, index) => channel.unavailable ? [{ house: house.name, channel: index + 1, kind: shownKind(channel.kind), reason: unavailableWords(channel, channelRegistry.needs) }] : []));
         return closed.length ? { channelsUnavailable: closed } : {};
+      })(),
+      ...(() => {
+        const problems = (lastRead?.houses ?? []).flatMap((house) => house.channels.flatMap((channel, index) => {
+          const problem = channel.unavailable ? undefined : chat.problem(house.name, channelKey(channel));
+          return problem === undefined ? [] : [{ house: house.name, channel: index + 1, kind: shownKind(channel.kind), problem }];
+        }));
+        return problems.length ? { channelProblems: problems } : {};
       })(),
       web: webStatus(), ...(operations.length ? { operations } : {}), ...(!shown ? { petStatusUnavailable: true as const } : {}),
       ...(cached ? { petStatusAgeMs: Math.max(0, Date.now() - cached.at) } : {}),

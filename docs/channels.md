@@ -53,6 +53,8 @@ Bots see only your DM with the app, not your Slack channels, and the app's token
 
 Then add the channel as **Slack Bot DM**. To revoke, remove the channel and delete the app.
 
+If Slack later refuses the app-level token (revoked, or the app removed), the channel stops receiving: the admin, `house status` and `house doctor` say so, and it receives again as soon as Slack accepts the token.
+
 </details>
 
 ## HTTP endpoint (beta)
