@@ -29,7 +29,7 @@ If an update finds records of sideworkers or scout runs it cannot read, it keeps
 To keep Household running after you log out and after a reboot, run `house start` as a launchd service on a Mac or a systemd user service on Linux. The service must:
 
 - **start it again whenever it exits, a clean exit too**: `KeepAlive` set to `true` for launchd, `Restart=always` for systemd. A service that restarts only on failure can leave Household down;
-- **give it three minutes to stop**: `ExitTimeOut` set to `180` for launchd, `TimeoutStopSec=180` for systemd. A stop waits up to two minutes for a sign-in renewal under way to save its new tokens, which are the only live ones until then. launchd's default of 20 seconds, or systemd's of 90, can cut it short, and the sign-in is lost: you sign in again. On systemd, also set `KillMode=mixed`, so the stop goes to Household alone and not to the renewal it waits for. `house doctor` warns about a service it finds without them;
+- **give it time to stop**: `TimeoutStopSec=150` and `KillMode=mixed` for systemd, `ExitTimeOut` set to `150` for launchd. A stop waits up to two minutes for a sign-in renewal under way to save its new tokens, the only live ones until then: a service that kills Household sooner can lose that sign-in, and you sign in again. systemd's default is 90 seconds, and `KillMode=mixed` sends the stop to Household alone, not to the renewal it waits for. launchd may hold a service to a shorter limit than its `ExitTimeOut` (60 seconds has been reported), and `launchctl kickstart -k` and `bootout` kill Household once that limit passes. `house doctor` warns about a service of this Household that lacks these settings;
 - **have a `PATH` that finds `python3` and `openssl`.**
 
 Run only one Household at a time. While a service runs it, stop and restart it through the service, not with Ctrl-C or `house start`.
@@ -57,7 +57,7 @@ Save this as `~/Library/LaunchAgents/dev.agents-household.house.plist`, with you
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>ExitTimeOut</key><integer>180</integer>
+  <key>ExitTimeOut</key><integer>150</integer>
   <key>StandardOutPath</key><string>/Users/YOU/Library/Logs/household.log</string>
   <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/household.log</string>
 </dict>
@@ -65,7 +65,7 @@ Save this as `~/Library/LaunchAgents/dev.agents-household.house.plist`, with you
 ```
 
 - Start it: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agents-household.house.plist`
-- Restart it, after an update say: `launchctl kickstart -k gui/$(id -u)/dev.agents-household.house`
+- Restart it, after an update say: `launchctl kickstart -k gui/$(id -u)/dev.agents-household.house`. To give a renewal under way its full two minutes, send only the stop signal instead, and `KeepAlive` starts it again: `launchctl kill SIGTERM gui/$(id -u)/dev.agents-household.house`
 - Stop it: `launchctl bootout gui/$(id -u)/dev.agents-household.house`
 
 A service set up from an earlier version of this example may lack `ExitTimeOut`: add it, then stop the service and start it again to load the change.
@@ -87,7 +87,7 @@ Description=Household
 ExecStart=%h/.household/bin/house start
 Restart=always
 RestartSec=5
-TimeoutStopSec=180
+TimeoutStopSec=150
 KillMode=mixed
 
 [Install]

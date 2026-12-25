@@ -11,15 +11,20 @@ import { join } from "node:path";
 export interface ServiceStop {
   file: string;
   manager: "launchd" | "systemd";
-  /** Seconds it gives a stop before it kills; its manager's default when its file sets none (`set` false). */
-  timeoutS: number;
+  /**
+   * Seconds it asks its manager to give a stop before it kills (launchd may give less: `SERVICE_STOP_TIMEOUT_S`);
+   * systemd's default when its file sets none (`set` false); none for a launchd job that sets none (launchd's own
+   * default, "system-defined", a few seconds).
+   */
+  timeoutS?: number;
   set: boolean;
   /** systemd: the stop signal goes to every process of the service at once, not only Household (`KillMode=control-group`, its default). */
   signalsAll?: boolean;
+  /** The state folder it gives Household (`HOUSEHOLD_STATE_DIR`), as written; none: the default one. */
+  stateDir?: string;
 }
 
-/** launchd's `ExitTimeOut` when a plist sets none (launchd.plist(5)); systemd's `DefaultTimeoutStopSec`. */
-const LAUNCHD_DEFAULT_S = 20;
+/** systemd's `DefaultTimeoutStopSec`. */
 const SYSTEMD_DEFAULT_S = 90;
 
 /** The files of `folder` with `suffix`, as text; none when it cannot be read. */
@@ -54,19 +59,23 @@ export function installedServices(home: string, platform: NodeJS.Platform): Serv
       // Ours: it runs `house … start`, by itself or through `/bin/sh -c 'exec "…/house" start'`.
       if (!/\/house"?\s+start\b|<string>[^<]*\/house<\/string>\s*<string>start<\/string>/.test(text)) return [];
       const timeout = /<key>ExitTimeOut<\/key>\s*<integer>(\d+)<\/integer>/.exec(text);
-      return [{ file, manager: "launchd" as const, timeoutS: timeout ? Number(timeout[1]) : LAUNCHD_DEFAULT_S, set: !!timeout }];
+      const stateDir = /<key>HOUSEHOLD_STATE_DIR<\/key>\s*<string>([^<]*)<\/string>/.exec(text)?.[1];
+      return [{ file, manager: "launchd" as const, ...(timeout ? { timeoutS: Number(timeout[1]) } : {}), set: !!timeout, ...(stateDir ? { stateDir } : {}) }];
     });
   }
   if (platform !== "linux") return [];
   return texts(join(home, ".config", "systemd", "user"), ".service").flatMap(({ file, text }) => {
     const settings = new Map<string, string>();
+    let stateDir: string | undefined;
     for (const line of text.split(/\r?\n/)) {
       const match = /^\s*([A-Za-z]+)\s*=\s*(.*?)\s*$/.exec(line);
       if (match) settings.set(match[1]!, match[2]!); // the last one counts, as for systemd
+      // Environment= lines add up; the last assignment of a variable counts. `%h` is the user's home.
+      if (match?.[1] === "Environment") for (const each of match[2]!.matchAll(/(?:^|\s)"?HOUSEHOLD_STATE_DIR=([^"\s]*)/g)) stateDir = each[1]!.replaceAll("%h", home);
     }
     if (!/\bhouse\s+start\b/.test(settings.get("ExecStart") ?? "")) return [];
     const given = settings.get("TimeoutStopSec") ?? settings.get("TimeoutSec");
     const timeoutS = given === undefined ? undefined : systemdSeconds(given);
-    return [{ file, manager: "systemd" as const, timeoutS: timeoutS ?? SYSTEMD_DEFAULT_S, set: timeoutS !== undefined, signalsAll: (settings.get("KillMode") ?? "control-group") === "control-group" }];
+    return [{ file, manager: "systemd" as const, timeoutS: timeoutS ?? SYSTEMD_DEFAULT_S, set: timeoutS !== undefined, signalsAll: (settings.get("KillMode") ?? "control-group") === "control-group", ...(stateDir ? { stateDir } : {}) }];
   });
 }

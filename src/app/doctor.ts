@@ -1,6 +1,6 @@
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { isHouseFeature } from "../core/house-features";
 import { outboundOverridesLine } from "../core/outbound";
 import { parseManifestText, PLUGIN_ID, pluginSection } from "../core/plugin-manifest";
@@ -63,7 +63,10 @@ export interface DoctorDeps {
   systemTmp?: string;
   /** The bundled plugins (the registry's unless a test says): whose switches, kinds and platforms the config may name. */
   bundled?: readonly BundledPlugin[];
-  /** Whose user services of `house start` to check, and on what system (`installedServices`); none: not checked. */
+  /**
+   * Whose user services of `house start` to check, and on what system (`installedServices`); only those that run this
+   * Household (its state folder) are. None: not checked.
+   */
   services?: { home: string; platform: NodeJS.Platform };
 }
 
@@ -74,13 +77,14 @@ export interface DoctorDeps {
 export function serviceStopFindings(services: readonly ServiceStop[]): Finding[] {
   const wait = `a stop waits up to ${STOP_RENEWAL_WAIT_MS / 60_000} minutes for a sign-in renewal to save its new tokens`;
   return services.flatMap(({ file, manager, timeoutS, set, signalsAll }): Finding[] => {
-    const given = `${timeoutS} s${set ? "" : ` (${manager}'s default)`}`;
+    const short = timeoutS === undefined || timeoutS < SERVICE_STOP_TIMEOUT_S;
+    const given = timeoutS === undefined ? "launchd's own short default" : `${timeoutS} s${set ? "" : ` (${manager}'s default)`}`;
     if (manager === "launchd") {
-      return timeoutS < SERVICE_STOP_TIMEOUT_S ? [{ ok: true, warning: true, text: `service ${file}: gives Household ${given} to stop, and ${wait}: add <key>ExitTimeOut</key><integer>${SERVICE_STOP_TIMEOUT_S}</integer>, then stop and start the service` }] : [];
+      return short ? [{ ok: true, warning: true, text: `service ${file}: gives Household ${given} to stop, and ${wait}: add <key>ExitTimeOut</key><integer>${SERVICE_STOP_TIMEOUT_S}</integer>, then stop and start the service` }] : [];
     }
-    const missing = [...(timeoutS < SERVICE_STOP_TIMEOUT_S ? [`TimeoutStopSec=${SERVICE_STOP_TIMEOUT_S}`] : []), ...(signalsAll ? ["KillMode=mixed"] : [])];
+    const missing = [...(short ? [`TimeoutStopSec=${SERVICE_STOP_TIMEOUT_S}`] : []), ...(signalsAll ? ["KillMode=mixed"] : [])];
     if (!missing.length) return [];
-    const why = [...(timeoutS < SERVICE_STOP_TIMEOUT_S ? [`gives Household ${given} to stop, and ${wait}`] : []), ...(signalsAll ? ["its stop signal reaches the commands Household waits for"] : [])].join("; ");
+    const why = [...(short ? [`gives Household ${given} to stop, and ${wait}`] : []), ...(signalsAll ? ["its stop signal reaches the commands Household waits for"] : [])].join("; ");
     return [{ ok: true, warning: true, text: `service ${file}: ${why}: add ${missing.join(" and ")} under [Service], then systemctl --user daemon-reload` }];
   });
 }
@@ -148,7 +152,9 @@ export async function doctor({ paths, config, agents, run, messengers, released,
       ? { ok: true, text: `openssl: ${firstLine(openssl.stdout)}` }
       : { ok: false, text: "openssl: not found; Household makes its certificates with it, install it" },
   );
-  if (services) findings.push(...serviceStopFindings(installedServices(services.home, services.platform)));
+  // Only a service of this Household: a dev run on its own state folder is told nothing of the one the machine runs.
+  const ours = (stateDir: string | undefined) => resolve(stateDir ?? join(services!.home, ".local", "state", "household")) === resolve(paths.stateDir);
+  if (services) findings.push(...serviceStopFindings(installedServices(services.home, services.platform).filter((service) => ours(service.stateDir))));
 
   const mode = (statSync(paths.configFile, { throwIfNoEntry: false })?.mode ?? 0) & 0o777;
   if (mode & 0o077) findings.push({ ok: false, text: `config: others can read it (mode ${mode.toString(8)}), and it holds keys and bot tokens; chmod 600 ${paths.configFile}` });

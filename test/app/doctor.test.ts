@@ -59,18 +59,22 @@ test("all good: every check passes (the daemon may be down); each key with its p
   expect(telegram.calls.map((call) => call.method)).toEqual(["getMe"]); // the only network call
 });
 
-test("a service of house start that would kill a stop short is a warning after the machine's checks; none is looked for unless asked", async () => {
+test("a service of this Household that would kill a stop short is a warning after the machine's checks; another Household's (a dev run beside it) or none asked for is not looked at", async () => {
   const { paths, config } = await setup(healthy);
   await house(config);
   const home = tempDir();
-  mkdirSync(join(home, "Library", "LaunchAgents"), { recursive: true });
-  writeFileSync(join(home, "Library", "LaunchAgents", "household.plist"), "<plist><dict><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>exec \"/Users/someone/.household/bin/house\" start</string></array></dict></plist>");
+  const agents = join(home, "Library", "LaunchAgents");
+  mkdirSync(agents, { recursive: true });
+  const plist = (env: string) => `<plist><dict><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>exec "/Users/someone/.household/bin/house" start</string></array><key>EnvironmentVariables</key><dict>${env}</dict></dict></plist>`;
+  writeFileSync(join(agents, "household.plist"), plist(`<key>HOUSEHOLD_STATE_DIR</key><string>${paths.stateDir}</string>`));
+  writeFileSync(join(agents, "machine.plist"), plist("")); // the machine's own Household, on the default state folder
   const base = { paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb };
   const found = await doctor({ ...base, services: { home, platform: "darwin" } });
   expect(found.slice(3, 5)).toEqual([
     { ok: true, text: "openssl: OpenSSL 4.0.3 29 Sep 2026" },
-    { ok: true, warning: true, text: `service ${join(home, "Library", "LaunchAgents", "household.plist")}: gives Household 20 s (launchd's default) to stop, and a stop waits up to 2 minutes for a sign-in renewal to save its new tokens: add <key>ExitTimeOut</key><integer>180</integer>, then stop and start the service` },
+    { ok: true, warning: true, text: `service ${join(agents, "household.plist")}: gives Household launchd's own short default to stop, and a stop waits up to 2 minutes for a sign-in renewal to save its new tokens: add <key>ExitTimeOut</key><integer>150</integer>, then stop and start the service` },
   ]);
+  expect(found.filter((finding) => finding.text.startsWith("service "))).toHaveLength(1);
   expect((await doctor(base)).some((finding) => finding.text.startsWith("service "))).toBe(false);
 });
 
