@@ -89,7 +89,7 @@ export class PluginInstalls {
       const warnings = [
         "a plugin runs as Household and could read every secret it holds: add only code you trust as much as Household itself",
         ...(override ? [OVERRIDE_WARNING] : []),
-        ...(manifest.unstable ? [`it brings a messenger, whose contract is not frozen yet: it works with Household ${manifest.engines?.household ?? "of this version"} only`] : []),
+        ...(manifest.unstable ? [`it brings a messenger made for Household ${manifest.engines?.household ?? "of this version"} only: its channels may offer bots tools, a part of the contract not frozen yet`] : []),
       ];
       const old = this.deps.records.get(manifest.id);
       const outbound = (manifest.outbound ?? []).map(formatOutboundEntry);

@@ -131,7 +131,7 @@ describe("the bundled HTTP channel", () => {
   });
 });
 
-test("a bundled plugin is this Household's own code: it loads whatever Household's version, while a local messenger plugin's range is still checked", async () => {
+test("a bundled plugin is this Household's own code: it loads whatever Household's version, while a local messenger plugin's range is still checked (any range: frozen)", async () => {
   const [major, minor] = VERSION.split(".").map(Number) as [number, number];
   const narrow = `>=${major}.${minor}.0 <${major}.${minor + 1}.0`;
   const local = (engines: unknown) => ({ name: "household-plugin-rooms", version: "1.0.0", type: "module", ...(engines === undefined ? {} : { engines }), household: { id: "rooms", label: "Rooms", description: "Chat rooms.", entry: { daemon: "./daemon.ts" }, grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] } } });
@@ -149,7 +149,8 @@ test("a bundled plugin is this Household's own code: it loads whatever Household
     const ownMinor = (v: string) => { const [a, b] = v.split(".").map(Number) as [number, number]; return `>=${a}.${b}.0 <${a}.${b + 1}.0`; };
     expect(validateManifest(local({ household: ownMinor(version) }), { ...context, bundled: false })).toMatchObject({ unstable: true, engines: { household: ownMinor(version) } });
     expect(() => validateManifest(local({ household: ">=0.0.1 <0.0.2" }), { ...context, bundled: false })).toThrow(`it is made for Household >=0.0.1 <0.0.2, and this is ${version}`);
-    expect(() => validateManifest(local({ household: ">=0.0.0" }), { ...context, bundled: false })).toThrow("within one minor version");
+    // Frozen (`messenger@1`): a wider range is taken; only its channels' tools (unstable) need one minor version.
+    expect(validateManifest(local({ household: ">=0.0.0" }), { ...context, bundled: false })).toMatchObject({ unstable: false, engines: { household: ">=0.0.0" } });
     expect(() => validateManifest(local(undefined), { ...context, bundled: false })).toThrow("engines.household");
   }
 });
@@ -332,6 +333,8 @@ test("upgrade: a household.yaml from before the HTTP channel was a plugin (an en
   expect((await house()).owners).toContainEqual(expect.objectContaining({ platform: "http", id: "homepod", problem: null }));
   const status = await callControl<StatusReport>(paths.socket, "/status");
   expect(status!.plugins).toEqual([{ id: "http-channel", label: "HTTP channel", state: "active", ports: [port] }]);
+  // Its messenger has no setup: the daemon's setup routes (core's, before a plugin's own routes) say so.
+  expect(await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "POST", path: "/api/plugins/http-channel/setup/bot-name", body: { house: "work", kind: "http-endpoint", token: TOKEN } })).toEqual({ status: 404, body: { error: "no messenger plugin http-channel with a setup" } });
   // Turned off: the port closes, the endpoint and its owner are kept, each said to need the plugin.
   expect((await callControl<{ status: number }>(paths.socket, "/api", { method: "POST", path: "/api/plugins/http-channel/disable" }))!.status).toBe(200);
   await until(async () => (await ask(TOKEN).then(() => "open", () => "closed")) === "closed");

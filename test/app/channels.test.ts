@@ -311,15 +311,15 @@ test("Slack opener reuses connections and refuses competing sockets for one app"
   const open = openChannels({ state: records, events });
   const token = "xoxb-synthetic-00000000000000000";
   const appToken = "xapp-1-ATEST-synthetic-00000000";
-  const dm: ChannelConfig = { kind: "slack-private", chat: "TTEST:DONE", token, appToken, pets: [] };
+  const dm: ChannelConfig = { kind: "slack-private", chat: "TTEST:DONE", token, fields: { appToken }, pets: [] };
   const make = (channels: ChannelConfig[]): House => ({ name: "lab", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [{ platform: "slack", id: "TTEST:UOWNER" }] }, channels });
   const first = open([make([dm])]).get("lab")!.get("slack-private:TTEST:DONE")!;
   const again = open([make([dm])]).get("lab")!.get("slack-private:TTEST:DONE")!;
   expect(first.channel).toBe(again.channel);
-  const competing = { ...dm, chat: "TOTHER:DTWO", token: "xoxb-other-synthetic-0000000000", appToken: "xapp-1-ATEST-rotated-0000000000" };
+  const competing = { ...dm, chat: "TOTHER:DTWO", token: "xoxb-other-synthetic-0000000000", fields: { appToken: "xapp-1-ATEST-rotated-0000000000" } };
   const result = open([make([dm, competing])]);
   expect(result.get("lab")!.get("slack-private:TOTHER:DTWO")!.problem).toContain("one workspace installation");
-  const bad = open([make([{ ...dm, appToken: undefined }])]);
+  const bad = open([make([{ ...dm, fields: {} }])]);
   expect(bad.get("lab")!.get("slack-private:TTEST:DONE")!.problem).toContain("app token");
 });
 

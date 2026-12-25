@@ -145,6 +145,7 @@ import { Revocations } from "./revocations";
 import { PluginHost, PortBook } from "./plugin-host";
 import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
+import { messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
@@ -1215,6 +1216,8 @@ export async function startDaemon(deps: DaemonDeps) {
     keptConnectorKinds: () => keptConnectorKinds(records.approvals.providers?.() ?? [], records.keysWithPrefix("house.connectors.")),
     houses: () => (appliedHousehold ?? lastRead ?? startRead)?.houses ?? [],
     ports, marker: pluginMarker, loader: deps.plugins?.loader ?? loadLocalPlugin,
+    // The one lock per messenger bot, shared with core's readers (an inbox on the same bot): plugins' `ctx.messenger`.
+    reservations,
     ...(deps.plugins?.storage ? { storage: deps.plugins.storage } : {}),
     // A plugin's deleted bots' data, drained through its hook as it is turned on and at each reload while it is on:
     // into the archive each row names (a new one of the name when that was moved or deleted since its deletion ended).
@@ -2534,8 +2537,11 @@ export async function startDaemon(deps: DaemonDeps) {
   const messengers = messengerSetup(deps.telegramApi);
   const onboarding = new Onboarding({
     ...(deviceLogin ? { deviceLogin: (name: string) => deviceLogin.flow.start(name) } : {}),
-    watch: messengers.watch,
-    checkGroup: messengers.checkGroup,
+    // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), core's own kinds by core's
+    // messengers, any other refused: a plugin's credential never reaches a core messenger's service.
+    ...onboardingSetups({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind), coreKinds: knownChannelKinds, core: messengers }),
+    // A plugin's kind of group is watched for its group too; core's kinds as ever (undefined).
+    needsGroup: (kind) => (plugins.setupFor(kind) ? channelRegistry.kinds().get(kind)?.audience === "group" : undefined),
     reserve: async (kind, token, stop) => {
       const bot = channelBotKey(kind, token);
       // Only a bot the config as written gives nothing: checked by the lock as it would grant it (`WrittenBots`).
@@ -2629,6 +2635,7 @@ export async function startDaemon(deps: DaemonDeps) {
         approvalRoutes: (request, surface) => approvalRouter(request, surface),
         pluginRoutes: (request, surface) => pluginRouter(request, surface),
         // A sideworker's path names its parent's data (as its tools do); memory's old paths still answer, for one release.
+        setupRoutes: messengerSetupRoutes({ host: plugins, config, kinds: channelRegistry.liveKinds, checks: channelRegistry.liveChecks, onboarding: () => onboarding }),
         pluginOwnerApi: pluginOwnerApi({ host: plugins, config, helperOf: (house, pet) => sideworkers.worker(house, pet)?.parent, aliases: Object.values(LEGACY_GRANTS).flatMap((grant) => grant.botRoutes ?? []) }),
         features,
         chatRoutes: chatRoutes({

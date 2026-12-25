@@ -235,8 +235,6 @@ export interface ChannelConfig {
   /** The owner's own words about it («test bot, delete later»): for the web UI only, never told to a pet or a chat. */
   note?: string;
   token: string;
-  /** Slack Socket Mode credential; host-only, never included in pet prompts. */
-  appToken?: string;
   chat: string;
   pets: string[];
   default?: string;
@@ -247,7 +245,8 @@ export interface ChannelConfig {
   forwardGeneral?: boolean;
   /**
    * Its kind's other fields, as its kind's schema read them (`ChannelKindSpec.schema`): what core does not name (an
-   * HTTP endpoint's port, the header its token comes in, …), its kind's alone to make sense of. None when it has none.
+   * HTTP endpoint's port, the header its token comes in, a Slack app's Socket Mode token `appToken`, …), its kind's alone
+   * to make sense of. None when it has none. household.yaml writes them beside the channel's other keys, as ever.
    */
   fields?: Readonly<Record<string, unknown>>;
   /**
@@ -265,14 +264,13 @@ export interface ChannelConfig {
 }
 
 /** The fields of a channel every kind's schema may read that `ChannelConfig` names itself; the rest are its `fields`. */
-const NAMED_FIELDS: ReadonlySet<string> = new Set(["token", "chat", "appToken", "forwardGeneral"]);
+const NAMED_FIELDS: ReadonlySet<string> = new Set(["token", "chat", "forwardGeneral"]);
 
 /** A channel's own field by its key (a kind's `ChannelKindField.key`), as read: one `ChannelConfig` names, or one of its `fields`. */
 export function channelField(channel: ChannelConfig, key: string): unknown {
   switch (key) {
     case "token": return channel.token;
     case "chat": return channel.chat;
-    case "appToken": return channel.appToken;
     case "forwardGeneral": return channel.forwardGeneral;
     default: return channel.fields?.[key];
   }
@@ -295,13 +293,12 @@ export function channelSecrets(kinds: ChannelKinds, channel: ChannelConfig): [ke
  * A channel's own fields as its kind's schema read them, split as `ChannelConfig` holds them: those it names, and the
  * rest as `fields`. `token` and `chat` as text (a chat id YAML keeps as a number).
  */
-export function splitFields(read: Record<string, unknown>): Pick<ChannelConfig, "token" | "chat" | "appToken" | "forwardGeneral" | "fields"> {
+export function splitFields(read: Record<string, unknown>): Pick<ChannelConfig, "token" | "chat" | "forwardGeneral" | "fields"> {
   const rest = Object.fromEntries(Object.entries(read).filter(([key]) => !NAMED_FIELDS.has(key)));
   const text = (value: unknown) => (typeof value === "string" ? value : typeof value === "number" ? String(value) : "");
   return {
     token: text(read.token),
     chat: text(read.chat),
-    ...(typeof read.appToken === "string" ? { appToken: read.appToken } : {}),
     ...(typeof read.forwardGeneral === "boolean" ? { forwardGeneral: read.forwardGeneral } : {}),
     ...(Object.keys(rest).length ? { fields: rest } : {}),
   };

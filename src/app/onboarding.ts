@@ -14,8 +14,10 @@ export interface OnboardingDeps {
   deviceLogin?: (name: string) => Promise<DeviceLogin>;
   /** Watches a new bot for its owner and, with `group`, its group (`messengerSetup`). */
   watch: WatchBot;
-  /** What a group the bot is in still needs. */
-  checkGroup: (token: string, chat: string) => Promise<FoundGroup>;
+  /** What a group the bot is in still needs, as a channel of `kind`. */
+  checkGroup: (token: string, chat: string, kind: string) => Promise<FoundGroup>;
+  /** Whether a new bot for a channel of `kind` is watched for its group too; undefined: core's rule (Telegram's forum group's). */
+  needsGroup?: (kind: string) => boolean | undefined;
   /**
    * Takes the one reservation of the bot of `token` (a channel of `kind`'s) for the setup's wait, with `stop` to end the
    * wait when something else is to read it (`BotReservations.take`); resolves to its end, called once the wait's reads
@@ -103,7 +105,8 @@ export class Onboarding {
     this.sweep();
     for (const [id, other] of this.listens) if (other.token === token) this.stop(id); // one wait per bot
     const id = randomUUID();
-    const entry: Listen = { token, house, kind, bot, state: { status: poll ? "waiting" : "manual", needsGroup: kind === "telegram-group" }, abort: new AbortController(), at: this.now() };
+    const needsGroup = this.deps.needsGroup?.(kind) ?? kind === "telegram-group";
+    const entry: Listen = { token, house, kind, bot, state: { status: poll ? "waiting" : "manual", needsGroup }, abort: new AbortController(), at: this.now() };
     this.listens.set(id, entry);
     if (poll) this.wait(entry);
     return id;
@@ -125,7 +128,7 @@ export class Onboarding {
     const entry = this.listening(id);
     const group = entry.state.group;
     if (!group) return;
-    entry.state.group = await this.deps.checkGroup(entry.token, group.id);
+    entry.state.group = await this.deps.checkGroup(entry.token, group.id, entry.kind);
     if (entry.state.contact && entry.state.group.problems.length === 0 && entry.state.status !== "manual") {
       entry.abort.abort();
       entry.state.status = "ready";
@@ -192,7 +195,7 @@ export class Onboarding {
       try {
         if (signal.aborted) return;
         const end = await this.deps.watch(entry.token, {
-          group: state.needsGroup, signal, timeoutMs: LISTEN_MS,
+          group: state.needsGroup, signal, timeoutMs: LISTEN_MS, house: entry.house, kind: entry.kind,
           onContact: (contact) => { if (!signal.aborted) state.contact = contact; },
           onGroup: (group) => { if (!signal.aborted) state.group = group; },
         });

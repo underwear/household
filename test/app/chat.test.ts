@@ -1,5 +1,5 @@
 import { CORE_TAGS } from "../../src/core/tags";
-import { HouseholdError } from "../../src/core/errors";
+import { HOUSEHOLD_BRAND, HouseholdError } from "../../src/core/errors";
 import { PAUSED_FENCE } from "../../src/app/delivery";
 import { scoutDecision } from "../../src/app/scouts";
 import { SecretRequests } from "../../src/app/secret-requests";
@@ -11,7 +11,7 @@ import { networkCard } from "../../src/app/network-requests";
 import { describe } from "../../src/app/live";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
-import { DownloadRefused, type Choices, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
+import { DownloadRefused, RateLimited, type Choices, type InboundMessage, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
 import { channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { httpRegistry } from "../plugins/http-channel-kit";
@@ -427,7 +427,7 @@ test("trust comes from the channel's ref of the sender and the house's owners, n
 test("a messenger that takes everyone for anyone makes no owner of another platform's sender: only channels on the platform of the one a message came through are asked", async () => {
   const { chat, calls, opened } = setup();
   // A DM (Telegram's) and a channel of another messenger whose `isSender` says yes to everything; an owner on each.
-  const SLOPPY: ChannelConfig = { kind: "slack-private", token: "xoxb-sloppy", appToken: "xapp-sloppy", chat: "T1:D1", pets: ["sibling"] };
+  const SLOPPY: ChannelConfig = { kind: "slack-private", token: "xoxb-sloppy", fields: { appToken: "xapp-sloppy" }, chat: "T1:D1", pets: ["sibling"] };
   const house = { ...work([DM, SLOPPY]), people: { owners: [{ platform: "telegram", id: "1" }, { platform: "slack", id: "U1" }] } };
   await chat.setHouses([house]);
   const [dm, sloppy] = [opened[0]!, opened[1]!];
@@ -459,7 +459,7 @@ test("a messenger that takes everyone for anyone makes no owner of another platf
  * both fakes mint `post-<n>` and `status-<n>`. Every sender of the other one is its platform's owner (`isSender` says
  * yes to all): its owner presses, so only the channel, never trust, keeps the DM's posts from it.
  */
-const OTHER: ChannelConfig = { kind: "slack-private", token: "xoxb-other", appToken: "xapp-other", chat: "T1:D1", pets: ["sibling"] };
+const OTHER: ChannelConfig = { kind: "slack-private", token: "xoxb-other", fields: { appToken: "xapp-other" }, chat: "T1:D1", pets: ["sibling"] };
 const OTHER_SIBLING = petPlaceKey("sibling", channelKey(OTHER));
 const twoMessengers = (): House => ({ ...work([DM, OTHER]), people: { owners: [{ platform: "telegram", id: "1" }, { platform: "slack", id: "U1" }] } });
 /** The log lines of presses through a channel on a post it did not make. */
@@ -571,6 +571,48 @@ test("a ref with a control character is no channel's: a message, press or reply 
   // The DM's own post as it was: its press goes to the bot.
   await dm.press("post-1", 0, "Pasta", { place: SIBLING });
   expect(calls.filter((call) => call.startsWith("send work/sibling")).map((call) => call.includes('"label":"Pasta"'))).toEqual([true]);
+  await chat.stop();
+});
+
+test("a channel's post refused for now (RateLimited, by its brand): the bot is told when to retry in core's words, and nothing is kept", async () => {
+  const { chat, opened, records } = setup();
+  await chat.setHouses([work()]);
+  const dm = opened[0]!;
+  // A plugin's copy of the class (its brand, no core prototype): core's words, with its wait.
+  dm.post = async () => { throw Object.assign(new Error("slow down, 12 seconds"), { [HOUSEHOLD_BRAND]: "RateLimited", retryAfterMs: 12_000 }); };
+  const refused = await chat.reply("work", "sibling", "Pasta?", undefined, "c1").catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(RateLimited);
+  expect([(refused as RateLimited).message, (refused as RateLimited).retryAfterMs]).toEqual(["rate limited: retry after 12 s", 12_000]);
+  // Core's own class goes on as it is; any other failure too.
+  const own = new RateLimited(3_000);
+  dm.post = async () => { throw own; };
+  expect(await chat.reply("work", "sibling", "Pasta?", undefined, "c1").catch((error: unknown) => error)).toBe(own);
+  const other = new Error("unreachable");
+  dm.post = async () => { throw other; };
+  expect(await chat.reply("work", "sibling", "Pasta?", undefined, "c1").catch((error: unknown) => error)).toBe(other);
+  expect(records.recordById("work", "c1", "m1")).toBeUndefined();
+  await chat.stop();
+});
+
+test("a kind of message this Household does not know (a newer messenger's, messenger@1 rule 4) is dropped and said once per channel; extra fields are fine", async () => {
+  const { chat, opened, calls, lines } = setup();
+  await chat.setHouses([twoMessengers()]);
+  const [dm, other] = [opened[0]!, opened[1]!];
+  const unknown = (id: string) => ({ ref: ref(id), place: SIBLING, from: { ref: "u1" as SenderRef, name: "Ann" }, external: {}, kind: "poll", question: "Lunch?" }) as unknown as InboundMessage;
+  await dm.say(unknown("poll.1"));
+  await dm.say(unknown("poll.2"));
+  await other.say({ ...unknown("poll.3"), place: OTHER_SIBLING } as InboundMessage);
+  expect(calls.filter((call) => call.startsWith("send"))).toEqual([]);
+  const said = lines.filter((line) => line.includes("a kind of message this Household does not know"));
+  expect(said).toHaveLength(2);
+  expect(said.join("\n")).not.toContain("Lunch?");
+  // A known kind with a field this Household does not read goes on as it is.
+  await dm.say({ ...text("still here", { place: SIBLING, ref: ref("t.1") }), mood: "sunny" } as unknown as InboundMessage);
+  expect(calls.filter((call) => call.startsWith("send work/sibling")).map((call) => call.endsWith("still here"))).toEqual([true]);
+  // Through a channel that is closing, too: its kind, the plugin's text, is never written into a log line.
+  await chat.setHouses([work([])]);
+  await dm.say({ ...unknown("poll.4"), kind: "evil\n[household] injected" } as unknown as InboundMessage);
+  expect(lines.some((line) => line.includes("injected"))).toBe(false);
   await chat.stop();
 });
 

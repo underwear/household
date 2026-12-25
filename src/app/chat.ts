@@ -4,7 +4,7 @@ import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
 import { withFiles, type OutgoingAttachment, type Attachment } from "../core/attachment";
-import { DownloadRefused, QUEUED_UNAVAILABLE, refShaped, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
+import { DownloadRefused, QUEUED_UNAVAILABLE, RateLimited, rateLimitedMs, refShaped, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
 import { audienceOf, defaultPet, homeChannel, inboxKey, channelKey, channelName, channelsOf, parsePlaceKey, petPlaceKey, type ChannelConfig } from "../core/channels";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -226,6 +226,9 @@ function textOf(message: InboundMessage): string {
 const postKey = (house: string, channel: string, ref: string) => JSON.stringify([house, channel, ref]);
 
 /** The refs a message names: its own, and the message or post it edits, replies to, presses or reacts on. */
+/** The kinds of `InboundMessage` this Household reads: any other a channel gives is dropped (`messenger@1`, rule 4). */
+const INBOUND_KINDS: ReadonlySet<string> = new Set(["text", "unsupported", "choice", "reaction"] satisfies InboundMessage["kind"][]);
+
 function refsOf(message: InboundMessage): unknown[] {
   switch (message.kind) {
     case "text": return [message.ref, message.edits, message.replyTo].filter((ref) => ref !== undefined);
@@ -348,6 +351,8 @@ export class Chat {
   private readonly strayPresses = new Set<string>();
   /** Channels (`house/key`) that gave a message with a ref Household refuses, logged this run: each once. */
   private readonly badRefs = new Set<string>();
+  /** The channels (`house/key`) that gave a kind of message this Household does not know: said once each (`messenger@1`, rule 4). */
+  private readonly unknownKinds = new Set<string>();
   /**
    * Where each pet's open dialogs are asked (by `house/pet`, then by board): each one's channel key and the place its
    * cards show in (`physicalPlace`). The owner's words in a place answer only the dialog asked there; each goes when
@@ -1048,7 +1053,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (!this.budget("replies", house, pet).take()) throw new HouseholdError(`too many replies (over ${repliesPerMinute} a minute): not sent, wait a little`);
     const live = this.live.turnOf(house, pet);
     if (attachment && !open.sendAttachment) throw new HouseholdError("this channel does not support sending files");
-    const posted = attachment ? [await open.sendAttachment!(where, attachment, signal)] : await open.post(where, text, choices, format, live?.answers);
+    let posted: PostRef[];
+    try {
+      posted = attachment ? [await open.sendAttachment!(where, attachment, signal)] : await open.post(where, text, choices, format, live?.answers);
+    } catch (error) {
+      // The channel refuses for now (`RateLimited`, read by its brand: a plugin's copy of the class too): the bot is told
+      // when to try again, in core's words, as it is of a core channel's. Nothing was kept of it.
+      const wait = rateLimitedMs(error);
+      if (wait !== undefined && !(error instanceof RateLimited)) throw new RateLimited(wait);
+      throw error;
+    }
     this.live.replied(live, { channel: open, place: where }, "pet");
     const record = this.posted(house, who, where, posted, { kind: "pet", name: pet }, text, attachment ? undefined : { format, parts: posted.length, ...(choices ? { buttons: choices } : {}) });
     this.delivery.answered(house, pet);
@@ -1592,6 +1606,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   private async receive(house: string, key: string, channel: Channel, message: InboundMessage, rawApproved?: string): Promise<string | void> {
     const configured = this.channels.house(house);
     const config = configured?.channels.find((candidate) => channelKey(candidate) === key);
+    // A kind of message this Household does not know (a newer messenger's): dropped before anything reads it, said once
+    // per channel, never its content (`messenger@1`, rule 4).
+    if (!INBOUND_KINDS.has((message as { kind?: unknown }).kind as string)) {
+      const said = `${house}/${key}`;
+      if (!this.unknownKinds.has(said)) {
+        keep(this.unknownKinds, said, () => this.unknownKinds.add(said));
+        this.events.info(`workspace ${house}: channel ${config ? channelName(this.known.kinds(), config) : key} gave a kind of message this Household does not know: dropped, and any more like it`);
+      }
+      return;
+    }
     // A channel that is closing (a reload took it away or replaced it) hears no more.
     if (!configured || !config || !this.channels.accepts(house, key, channel)) return this.events.info(`workspace ${house}: a ${message.kind} through channel ${key}, which is closing, was dropped`);
     // A ref with a control character is no channel's (`refShaped`): dropped before anything looks it up, said once.

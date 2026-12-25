@@ -641,14 +641,18 @@ export class TelegramChannel implements Channel, BotChat {
     }
   }
 
-  /** One sendMessage; a 429 is waited out (briefly) and tried again, so the pieces before it are not repeated. */
+  /**
+   * One sendMessage; a 429 is waited out (briefly) and tried again, so the pieces before it are not repeated. One it
+   * will not wait out (longer than MAX_POST_WAIT_S, or a third) is `RateLimited`, as status calls say it (O7).
+   */
   private async sendPiece(params: object, method = "sendMessage"): Promise<{ message_id: number }> {
     for (let attempt = 1; ; attempt++) {
       try {
         return await this.bot.api.call<{ message_id: number }>(method, params);
       } catch (error) {
         const { code, retryAfter } = error as TelegramError;
-        if (code !== 429 || !retryAfter || retryAfter > MAX_POST_WAIT_S || attempt >= 3) throw error;
+        if (code !== 429) throw error;
+        if (!retryAfter || retryAfter > MAX_POST_WAIT_S || attempt >= 3) throw new RateLimited((retryAfter ?? 5) * 1000);
         await pause(retryAfter * 1000);
       }
     }

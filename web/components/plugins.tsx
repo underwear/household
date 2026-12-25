@@ -180,7 +180,7 @@ export function PluginRow({ plugin, onToggle, onFinish, notify }: { plugin: Plug
       {plugin.grants.length > 0 && <p className="muted">It may: {plugin.grants.map((grant) => grant.words).join("; ")}.</p>}
       {plugin.ports.length > 0 && <p className="muted">Listens on port{plugin.ports.length === 1 ? "" : "s"} {plugin.ports.join(", ")}.</p>}
       {plugin.outbound && <p className="muted">Connects outward {outboundWords(plugin.outbound)}.</p>}
-      {plugin.unstable && <p className="muted">Its contract is not frozen yet: it works with this minor version of Household only.</p>}
+      {plugin.unstable && <p className="muted">A messenger made for this minor version of Household only: its channels may offer bots tools, a part of the contract not frozen yet.</p>}
       {plugin.hasSettings && notify && <PluginSettings plugin={plugin} notify={notify} />}
       {pending.length > 0 && (
         <div className="stack gap-1">

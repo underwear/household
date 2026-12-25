@@ -11,6 +11,7 @@ import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import type { BundledPlugin } from "../../src/app/plugins";
 import type { WantedChannel } from "../../src/core/messenger";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
+import { BotReservations } from "../../src/app/bot-reservations";
 import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
 import { tempDir, waitFor } from "../helpers";
 
@@ -46,6 +47,7 @@ interface Setup {
   pid?: number;
   /** The log's writes without holding up the caller take this long to land (`infoAsync`, `errorAsync`); none: no such writes. */
   slowLog?: number;
+  reservations?: BotReservations;
 }
 
 function setup(options: Setup = {}) {
@@ -72,6 +74,7 @@ function setup(options: Setup = {}) {
     loader: options.loader ?? (async (load) => { loads.push(load.folder); return loadLocalPlugin(load); }),
     callerOf: (caller) => ({ bot: caller.pet, role: "bot" }),
     timeouts: { describe: 200, activate: 200, deactivate: 200, inFlight: 200, ...options.timeouts },
+    ...(options.reservations ? { reservations: options.reservations } : {}),
   });
   return { host, lines, ports, records, loads, stateDir, marker };
 }
@@ -1113,6 +1116,155 @@ describe("re-review fixes", () => {
   });
 });
 
+describe("the frozen messenger contract (messenger@1) on the host", () => {
+  const room = { grants: ["messenger"], provides: { platforms: ["room"], channelKinds: ["room-chat"] } };
+  const describeRoom = `export function describe(lib) { return { messenger: { platforms: [{ platform: "room", label: "Room", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Room user" }, valid: () => true }], kinds: [{ spec: { kind: "room-chat", platform: "room", audience: "group", label: "Room chat", description: "A room.", chat: { key: "chat", label: "Room" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }) }] } }; }\n`;
+  /** A channel object of a fixture's, `extra` added to its members. */
+  const channelCode = (extra: string) => `({ inbox: "Lobby", isSender: () => false, start() {}, stop: async () => {}, post: async () => ["p1"], notice: async () => ["n1"], setChoices: async () => {}, resolve: async () => {}, postStatus: async () => "s1", editStatus: async () => {}, dropStatus: async () => {}, delivered: async () => {}, react: async () => {}, retitle: async () => {}, ${extra} })`;
+  const wanted = (house: House): WantedChannel[] => [{ id: "work/room-chat:lobby", house, key: "room-chat:lobby", config: { kind: "room-chat", token: "t", chat: "lobby", pets: ["sibling"] } }];
+  const work = { name: "work", pets: [{ name: "sibling" }], channels: [], features: {}, people: { owners: [] } } as unknown as House;
+
+  test("a messenger's setup has only watch, checkChat, botName and resolveChat, each a function", async () => {
+    const plugin = (id: string, setup: unknown) => bundled(id, { activate: () => ({ messenger: { reconcile: () => new Map(), setup } }) }, { grants: ["messenger"], provides: {} });
+    const { host } = setup({ bundled: [plugin("odd", { guess: async () => "x" }), plugin("half", { botName: "@bot" }), plugin("fine", { botName: async () => "@bot" })] });
+    await start(host, on("odd", "half", "fine"));
+    expect([view(host, "odd").reason, view(host, "half").reason, view(host, "fine").state]).toEqual([
+      expect.stringContaining('its messenger\'s setup has "guess", which is none of watch, checkChat, botName and resolveChat'),
+      expect.stringContaining("its messenger's setup's botName is not a function"),
+      "active",
+    ]);
+    expect([host.messengerSetup("fine") !== undefined, host.messengerSetup("odd"), host.messengerSetup("nobody")]).toEqual([true, "failed", undefined]);
+  });
+
+  test("a channel with the host's own input (`host`) is refused: only Household's own channels have one", async () => {
+    const stateDir = tempDir();
+    const records = new MemoryRecords();
+    addLocal(stateDir, records, "rooms", { "daemon.ts": `${describeRoom}export function activate() { return { messenger: { reconcile: (wanted) => new Map(wanted.map((each) => [each.id, { channel: ${channelCode("host: { write: async () => ({ ref: 'm', withheld: false }), press: async () => {}, live: () => ({ typing: false }) }")} }])) } }; }\n` }, room);
+    const { host } = setup({ stateDir, records });
+    await start(host, on("rooms"));
+    const opened = host.messengers()[0]!.reconcile(wanted(work), new Set());
+    expect(opened.get("work/room-chat:lobby")).toEqual({ problem: "plugin Rooms: it gave a channel with a host input (`host`), which only Household's own channels have" });
+  });
+
+  test("a channel's `host` is hidden whatever its object does later; its tools only from a plugin made for one minor version", async () => {
+    const stateDir = tempDir();
+    const records = new MemoryRecords();
+    // Its object gains a `host` after it was opened, and offers tools for bots (the unstable part).
+    const code = (id: string) => `${describeRoom.replaceAll("room", id)}const made = ${channelCode("tools: () => [{ name: 'widget', description: 'A widget.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, call: async () => ({ text: 'ok' }) }]")};\nexport function activate() { return { messenger: { reconcile: (wanted) => new Map(wanted.map((each) => [each.id, { channel: made }])) } }; }\nexport function later() { made.host = { write: async () => ({ ref: 'm', withheld: false }) }; }\n`;
+    addLocal(stateDir, records, "narrow", { "daemon.ts": code("narrow") }, { grants: ["messenger"], provides: { platforms: ["narrow"], channelKinds: ["narrow-chat"] } });
+    // A wider range than a minor: taken (the contract is frozen), but not its channels' tools.
+    const folder = addLocal(stateDir, records, "wide", { "daemon.ts": code("wide") }, { grants: ["messenger"], provides: { platforms: ["wide"], channelKinds: ["wide-chat"] } });
+    const wide = JSON.parse(readFileSync(join(folder, "package.json"), "utf8")) as Record<string, unknown>;
+    writeFileSync(join(folder, "package.json"), JSON.stringify({ ...wide, engines: { household: ">=0.21.0 <1.0.0" } }));
+    records.put({ ...records.get("wide")!, digest: digestPluginFolder(folder) });
+    const modules = new Map<string, { later(): void }>();
+    const { host, lines } = setup({ stateDir, records, loader: async (load) => { const module = await loadLocalPlugin(load) as { later(): void }; modules.set(load.folder.split("/").at(-1)!, module); return module; } });
+    await start(host, on("narrow", "wide"));
+    expect([view(host, "narrow").state, view(host, "wide").state, view(host, "narrow").unstable, view(host, "wide").unstable]).toEqual(["active", "active", true, false]);
+    const channelOf = (id: string) => {
+      const messenger = host.messengerMap().get(`${id}-chat`)!;
+      return messenger.reconcile([{ id: `work/${id}-chat:lobby`, house: work, key: `${id}-chat:lobby`, config: { kind: `${id}-chat`, token: "t", chat: "lobby", pets: ["sibling"] } }], new Set()).get(`work/${id}-chat:lobby`)!.channel!;
+    };
+    const narrow = channelOf("narrow"), widened = channelOf("wide");
+    expect(narrow.tools?.().map((tool) => tool.name)).toEqual(["widget"]);
+    expect([widened.tools, "tools" in widened]).toEqual([undefined, false]);
+    expect(lines.filter((line) => line.includes("tools for bots, a part of the messenger contract not frozen yet"))).toHaveLength(1);
+    for (const module of modules.values()) module.later();
+    expect([narrow.host, "host" in narrow, widened.host, "host" in widened]).toEqual([undefined, false, undefined, false]);
+  });
+});
+
+describe("ctx.messenger: the bot lock with the plugin's registered platform (p4-design.md §4.9, H1)", () => {
+  const platform = (name: string) => ({ platform: name, label: name, icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "User" }, valid: () => true });
+  const kind = (lib: PluginLib, name: string, on: string) => ({ spec: { kind: name, platform: on, audience: "private", label: name, description: "A chat.", chat: { key: "chat", label: "Chat" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }) });
+  /** A messenger plugin `id` on `platforms` (one kind on each, `<platform>-chat`), its ctx handed out. */
+  async function locks(platforms: string[], reservations = new BotReservations(50)) {
+    let ctx: PluginContext | undefined;
+    const env = setup({ reservations, bundled: [bundled("rooms", {
+      describe: (lib: PluginLib) => ({ messenger: { platforms: platforms.map(platform), kinds: platforms.map((each) => kind(lib, `${each}-chat`, each)) } }),
+      activate: (given: PluginContext) => { ctx = given; return { messenger: { reconcile: () => new Map() } }; },
+    }, { grants: ["messenger"], provides: { platforms, channelKinds: platforms.map((each) => `${each}-chat`) } })] });
+    await start(env.host, on("rooms"));
+    return { ...env, ctx: ctx!, reservations };
+  }
+  const forever = new AbortController().signal;
+
+  test("one platform: a bot is named by its id alone, its lock `<platform>:<id>`; another messenger's bot cannot be named", async () => {
+    const { ctx, reservations } = await locks(["room"]);
+    const release = await ctx.messenger!.holdBot("42", { words: () => "workspace work's channel Lobby\n(fake: owner)" }, forever);
+    expect(typeof release).toBe("function");
+    // The platform is the registration's: the lock core keys, with the reader's words made one plain line.
+    const holder = reservations.holderOf("room:42") as { kind: string; words(): string };
+    expect([holder.kind, holder.words()]).toEqual(["channel", "workspace work's channel Lobby (fake: owner)"]);
+    expect(reservations.holderOf("telegram:42")).toBeUndefined();
+    // Nothing it says names another platform: a kind not its own, an id with spaces, a platform-looking id.
+    await expect(ctx.messenger!.holdBot({ id: "42", kind: "telegram-private" }, { words: () => "x" }, forever)).rejects.toThrow("one of the plugin's own kinds");
+    await expect(ctx.messenger!.holdBot("4 2", { words: () => "x" }, forever)).rejects.toThrow("one word");
+    const sneaky = await ctx.messenger!.holdBot("telegram:42", { words: () => "x" }, forever);
+    expect([reservations.holderOf("room:telegram:42") !== undefined, reservations.holderOf("telegram:42")]).toEqual([true, undefined]);
+    release!();
+    sneaky!();
+    expect(reservations.holderOf("room:42")).toBeUndefined();
+  });
+
+  test("several platforms: a bot is named with one of its kinds, and the lock is on that kind's platform", async () => {
+    const { ctx, reservations } = await locks(["room", "hall"]);
+    await expect(ctx.messenger!.holdBot("7", { words: () => "x" }, forever)).rejects.toThrow("names a bot with one of its own kinds");
+    const release = await ctx.messenger!.holdBot({ id: "7", kind: "hall-chat" }, { words: () => "hall poller" }, forever);
+    expect([reservations.holderOf("hall:7") !== undefined, reservations.holderOf("room:7")]).toEqual([true, undefined]);
+    release!();
+  });
+
+  test("a reader for a while gives way to core's reader for good, and is refused while one holds the bot", async () => {
+    const { ctx, reservations } = await locks(["room"]);
+    const stops: string[] = [];
+    const release = await ctx.messenger!.takeBot("42", { kind: "setup", stop: (why) => void stops.push(why) }, forever);
+    // Core's own reader of the same bot (an inbox) stops the plugin's setup and takes the bot once it let go.
+    const inbox = reservations.hold("room:42", { kind: "inbox", words: () => "workspace work's inbox feed" }, forever);
+    await waitFor(() => stops.length === 1);
+    expect(stops).toEqual(["workspace work's inbox feed reads this bot now"]);
+    release();
+    const inboxRelease = (await inbox)!;
+    await expect(ctx.messenger!.takeBot("42", { kind: "watch", stop: () => {} }, forever)).rejects.toThrow("workspace work's inbox feed reads this bot");
+    inboxRelease();
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(ctx.messenger!.takeBot("42", { kind: "watch", stop: () => {} }, aborted.signal)).rejects.toThrow("stopped before");
+  });
+
+  test("a lock granted as the plugin ended is let go at once: holdBot gives nothing, takeBot refuses", async () => {
+    // Core's lock grants each only after the plugin is off (a grant racing its end), whatever its signal said.
+    const grants: (() => void)[] = [];
+    const released: string[] = [];
+    const late = (name: string) => new Promise<() => void>((resolve) => grants.push(() => resolve(() => void released.push(name))));
+    const reservations = { hold: () => late("held"), take: () => late("taken") } as unknown as BotReservations;
+    const { host, ctx } = await locks(["room"], reservations);
+    const held = ctx.messenger!.holdBot("1", { words: () => "poller" }, forever);
+    const taken = ctx.messenger!.takeBot("2", { kind: "watch", stop: () => {} }, forever).then(() => "granted", (error: Error) => error.message);
+    await host.disable("rooms");
+    for (const grant of grants) grant();
+    expect(await held).toBeUndefined();
+    expect(await taken).toBe("plugin Rooms is turned off");
+    expect(released.sort()).toEqual(["held", "taken"]);
+  });
+
+  test("every lock it holds is let go at its drain's end, and a wait for one stops", async () => {
+    const { host, ctx, reservations } = await locks(["room"]);
+    await ctx.messenger!.holdBot("1", { words: () => "poller one" }, forever);
+    await ctx.messenger!.takeBot("2", { kind: "watch", stop: () => {} }, forever);
+    const blocker = (await reservations.hold("room:3", { kind: "inbox", words: () => "an inbox" }, forever))!;
+    const waiting = ctx.messenger!.holdBot("3", { words: () => "poller three" }, forever);
+    expect([reservations.holderOf("room:1") !== undefined, reservations.holderOf("room:2") !== undefined]).toEqual([true, true]);
+    await host.disable("rooms");
+    expect(await waiting).toBeUndefined();
+    expect([reservations.holderOf("room:1"), reservations.holderOf("room:2")]).toEqual([undefined, undefined]);
+    blocker();
+    expect(reservations.holderOf("room:3")).toBeUndefined();
+    // Refused once it is off.
+    await expect(ctx.messenger!.holdBot("1", { words: () => "again" }, forever)).rejects.toThrow("turned off");
+  });
+});
+
 test("only a local messenger plugin is listed with a contract not frozen yet: a bundled one ships with Household", async () => {
   const stateDir = tempDir();
   const records = new MemoryRecords();
@@ -1206,7 +1358,7 @@ test("a plugin's messenger is told a channel's own config and of its workspace o
   const own = { kind: "room-chat", token: "own-room-token-0001", chat: "lobby", pets: ["sibling"] };
   const house = {
     name: "work", features: { httpChannels: true }, network: { kind: "allowlist", allow: [] },
-    pets: [{ name: "sibling", title: "Sibling", key: "claude" }],
+    pets: [{ name: "sibling", title: "Sibling", key: "claude" }, { name: "helper", sideworker: { parent: "sibling" } }],
     people: { owners: [{ platform: "room", id: "boss" }, { platform: "telegram", id: "100200300" }] },
     secrets: [{ name: "github", env: "GH_TOKEN", value: "ghp_secret_value_never_sent", hosts: [{ host: "api.github.com", port: 443 }], header: "authorization" }],
     channels: [own, { kind: "telegram-private", token: "777:other-channels-bot-token", chat: "100200300", pets: ["sibling"] }],
@@ -1215,8 +1367,9 @@ test("a plugin's messenger is told a channel's own config and of its workspace o
   } as unknown as House;
   host.messengers()[0]!.reconcile([{ id: "work/room-chat:lobby", house, key: "room-chat:lobby", config: own, mainPlace: "pet:sibling@room-chat:lobby" }], new Set());
   expect(given).toEqual([{
-    id: "work/room-chat:lobby", key: "room-chat:lobby", mainPlace: "pet:sibling@room-chat:lobby", config: own,
-    house: { name: "work", features: { httpChannels: true }, bots: [{ name: "sibling", title: "Sibling" }], owners: [{ platform: "room", id: "boss" }] },
+    id: "work/room-chat:lobby", key: "room-chat:lobby", name: "Room chat", mainPlace: "pet:sibling@room-chat:lobby", config: own,
+    // Which of its agents people see as the channel's own bots (`listedInChannel`): a bot, never a helper.
+    house: { name: "work", features: { httpChannels: true }, bots: [{ name: "sibling", title: "Sibling", listedInChannel: true }, { name: "helper", title: "helper", listedInChannel: false }], owners: [{ platform: "room", id: "boss" }] },
   }]);
   const said = JSON.stringify(given);
   for (const value of ["777:other-channels-bot-token", "ghp_secret_value_never_sent", "888:an-inbox-token", "/Users/someone/Photos", "100200300", "claude"]) expect(said).not.toContain(value);

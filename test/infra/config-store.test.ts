@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { configDigest, ConfigStore, NotFoundError } from "../../src/infra/config-store";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ENVIRONMENT_SETUP_MAX_BYTES } from "../../src/core/environment";
-import { configCheck } from "../../src/app/kinds";
+import { configCheck, knownChannelKinds } from "../../src/app/kinds";
+import { channelField, channelSecrets } from "../../src/core/channels";
 import { withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
 import { knownAgents } from "../../src/app/agents";
 import { workspaceProblems } from "../../src/core/workspace-problems";
@@ -706,12 +707,21 @@ test("a pet's lifecycle is written whole, a multi-line message as a block, read 
 });
 
 test("Slack DM configuration round-trips alongside Telegram; workspace identities and app token are retained", async () => {
-  const { config } = store("houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling:\n");
+  const { config, text } = store("houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling:\n");
   await config.addOwner("work", "slack", "TTEST:UOWNER");
   await config.addChannel("work", { kind: "slack-private", chat: "TTEST:DTEST", token: "xoxb-synthetic-0000000000000000", appToken: "xapp-1-ATEST-synthetic-00000000", pets: ["sibling"] });
   const house = (await config.load()).houses[0]!;
   expect(house.people.owners).toContainEqual({ platform: "slack", id: "TTEST:UOWNER" });
-  expect(house.channels[0]).toMatchObject({ kind: "slack-private", chat: "TTEST:DTEST", appToken: "xapp-1-ATEST-synthetic-00000000" });
+  // Its app token is read as one of its kind's own fields (p4-design.md §4.1), the YAML as it ever was: a key of the channel.
+  expect(house.channels[0]).toMatchObject({ kind: "slack-private", chat: "TTEST:DTEST", fields: { appToken: "xapp-1-ATEST-synthetic-00000000" } });
+  expect("appToken" in house.channels[0]!).toBe(false);
+  expect([channelField(house.channels[0]!, "appToken"), channelSecrets(knownChannelKinds(), house.channels[0]!)]).toEqual(["xapp-1-ATEST-synthetic-00000000", [["token", "xoxb-synthetic-0000000000000000"], ["appToken", "xapp-1-ATEST-synthetic-00000000"]]]);
+  const written = await text();
+  expect(written).toContain("appToken: xapp-1-ATEST-synthetic-00000000");
+  expect(written).not.toContain("fields");
+  // An edit of something else leaves it where it is, as it is.
+  await config.updatePet("work", "sibling", { title: "Sib" });
+  expect((await text()).replace("        title: Sib\n", "")).toBe(written);
   await expect(config.addChannel("work", { kind: "slack-private", chat: "TTEST:CGROUP", token: "xoxb-fake", appToken: "xapp-fake", pets: [] })).rejects.toThrow("workspace:DM");
   await expect(config.addChannel("work", { kind: "slack-private", chat: "TTEST:DOTHER", token: "xoxb-fake", pets: [] })).rejects.toThrow("appToken");
 });

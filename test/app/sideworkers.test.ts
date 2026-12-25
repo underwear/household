@@ -505,7 +505,7 @@ test("worker placement is captured before asynchronous setup, stays in one chann
   // The bot's turn (no place named) moves to Telegram while the worker is set up; a place named is resolved as it is.
   let selected = { channel: "slack-private:T:D", origin: "inbox@slack-private:T:D", publicOrigin: "inbox@c2" };
   const f = fixture({ place: (h, p, place) => place === undefined ? { ...selected } : fakeSpawnPlace(() => f.config)(h, p, place), resolveDirectory: async (_h, _p, cwd) => { selected = { channel: "telegram-private:1", origin: "inbox@telegram-private:1", publicOrigin: "inbox@c1" }; return cwd; } });
-  f.config.houses[0]!.channels.push({ kind: "slack-private", chat: "T:D", token: "test", appToken: "test", pets: ["parent"] });
+  f.config.houses[0]!.channels.push({ kind: "slack-private", chat: "T:D", token: "test", fields: { appToken: "test" }, pets: ["parent"] });
   const worker = await spawned(f, parent, { ...task, placement: "same" });
   expect(worker).toMatchObject({ channel: "slack-private:T:D", originPlace: "inbox@slack-private:T:D", place: "inbox@c2", placement: "same" });
   const resumed = new Sideworkers(f.deps);
