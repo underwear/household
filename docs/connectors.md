@@ -74,8 +74,8 @@ talk to its service; everything around it stays Household's, the same as for its
 ## Google
 
 Google comes as a [built-in plugin](../plugins/#built-in-plugins), on by default: one Google sign-in shares Gmail, Drive
-and Calendar, or only the ones you pick (picking none shares all three), and you can connect several accounts, each with
-its own access and bots. You sign in on Google's own page, from the connect dialog in the admin or from the terminal
+and Calendar, or only the ones you pick (a new connection starts with all three ticked; picking none is refused), and you
+can connect several accounts, each with its own access and bots. You sign in on Google's own page, from the connect dialog in the admin or from the terminal
 (`house connector add <workspace> google` gives you a link to open in the browser where the admin is signed in).
 
 - **What Google lets it change** depends on the access you choose: **Read only** asks Google for reading alone; **Ask me

@@ -1068,3 +1068,31 @@ test("m2: the release's bundled client secret (no environment) is redacted, mark
     expect(k.host.redactMarked("private-refresh")).toBe("[redacted]");
   } finally { delete global.HOUSEHOLD_BUNDLED_GOOGLE_SECRET; }
 });
+
+test("the prepare deadline aborts the call's signal: a draft read still under way when it passes is cut off, nothing sent", async () => {
+  const k = await setup(undefined, undefined, { deadlines: { prepare: 150 } });
+  const id = await k.connect("auto");
+  k.google.api = () => new Promise((resolve) => setTimeout(() => resolve(Response.json({ id: "draft-1", message: { id: "m", payload: plainDraft() } })), 1_000));
+  const before = k.google.signals.length;
+  await expect(k.request(caller, id, "gmail.drafts.send", { id: "draft-1" })).rejects.toThrow();
+  await waitFor(() => k.google.signals.length > before && k.google.signals[before]!.aborted);
+  expect(k.google.calls.some((c) => c.url.endsWith("/messages/send"))).toBe(false);
+});
+
+test("a disconnected account's token slots are let go (redacted an hour more, then not), the others' kept", async () => {
+  let skew = 0;
+  const k = await setup(undefined, undefined, { hostNow: () => Date.now() + skew });
+  k.google.token = (request) => {
+    const subject = k.google.subject;
+    if (new URLSearchParams(request.text).get("grant_type") === "refresh_token") k.google.refreshes++;
+    return Response.json({ access_token: `access-of-${subject}-account`, refresh_token: `refresh-of-${subject}-account`, expires_in: 3600, scope: ALL_SCOPES });
+  };
+  const first = await k.connect();
+  k.google.subject = "456"; k.google.email = "work@example.com";
+  await k.connect();
+  expect((await k.disconnect(first))!.status).toBe(200);
+  const shown = (text: string) => k.host.redactMarked(text);
+  expect(shown("refresh-of-123-account refresh-of-456-account")).toBe("[redacted] [redacted]");
+  skew = 61 * 60_000;
+  expect(shown("refresh-of-123-account refresh-of-456-account")).toBe("refresh-of-123-account [redacted]");
+});

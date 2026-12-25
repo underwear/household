@@ -22,7 +22,9 @@ export const CONNECTOR_USAGE = `  house connector ls <workspace>  its connectors
                                  one with a sign-in page prints a link to open in the browser where the admin is signed
                                  in (house dashboard), and waits; one that ends on a page of its own asks for that
                                  page's address. --flow picks how, when a kind has several; --reconnect signs in to an
-                                 account again. Some kinds are connected in the admin only (a QR code)
+                                 account again, asking for what it shares now unless the settings say otherwise. Google's
+                                 settings are {"services": [...]} (gmail, drive, calendar): {} shares all three unless you
+                                 choose otherwise, and none is refused. Some kinds are connected in the admin only (a QR code)
   house connector access <workspace> <kind> <id> [--bots a,b|none] [--access read|ask|full]
                                  change which bots use an account and what they may do (what you leave out stays);
                                  work under way through it stops. A connector not working can only lose bots or access

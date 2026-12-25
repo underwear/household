@@ -115,6 +115,8 @@ export interface GoogleKitOptions {
   files?: string;
   /** Files on disk (the database and its blobs): the secret scan reads them raw. */
   onDisk?: boolean;
+  /** The plugin host's clock (what its redaction slots lapse by): the system's unless given. */
+  hostNow?: () => number;
   /** Shorter deadlines of calls into the plugin (`PluginConnectorsDeps.deadlines`). */
   deadlines?: PluginConnectorsDeps["deadlines"];
 }
@@ -155,7 +157,7 @@ export async function googleKit(options: GoogleKitOptions = {}) {
     reservedIds: () => [], houses: () => houses, ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     coreNames: () => ({ kinds: [], platforms: [], connectors: ["slack", "microsoft", "mail", "whatsapp"], credentialSources: [] }),
     kv: store, connectorLists: new Map([...LEGACY_CONNECTOR_LISTS].map(([kind, shape]) => [legacyConnectorKey(kind), shape])),
-    hostEnv: options.hostEnv ?? CLIENT_ENV, outbound: google.outbound(), timeouts: { refreshWindow: 0 },
+    hostEnv: options.hostEnv ?? CLIENT_ENV, outbound: google.outbound(), timeouts: { refreshWindow: 0 }, ...(options.hostNow ? { now: options.hostNow } : {}),
     connectors: { register: (plugin) => frame!.register(plugin, () => []), removed: (...args) => frame!.removed(...args), relabel: (...args) => frame!.relabel(...args), active: (plugin) => frame!.activated(plugin), ended: (plugin, how) => frame!.ended(plugin, how) },
   });
   frame = new PluginConnectors({
