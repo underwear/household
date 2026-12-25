@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { builtDigest, PINNED_WORDS } from "../../src/app/plugin-connectors";
 import { RESTART_DETAIL, pinOf } from "../../src/core/approval-records";
 import { VERSION } from "../../src/app/version";
+import type { PluginPendingView } from "../../src/app/plugin-routes";
+import { runPlugins } from "../../src/cli/plugins";
 import { waitFor } from "../helpers";
 import { LedgerService, ledgerBundled, type LedgerOptions } from "../plugins/fixture-connector";
 import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
@@ -90,6 +92,7 @@ test("Carry-over: a new build that builds the same request keeps the change (its
     try {
       const connection = await connect(f);
       const { record } = await ask(f, connection, "carried");
+      await waitFor(() => recordOf(f, record.id).cards.length === 1, WAIT);
       await daemon.stop();
       daemon = await start(f, service, options, "ledger-files-2");
       const after = recordOf(f, record.id);
@@ -99,6 +102,9 @@ test("Carry-over: a new build that builds the same request keeps the change (its
       } else {
         expect([name, after.state, after.detail]).toEqual([name, "cancelled", outcome]);
         expect(service.sent).toEqual([]);
+        // Its card from the run before is closed (its buttons gone; its words are its record's detail), once its messenger is open.
+        await waitFor(() => recordOf(f, record.id).cards.length > 0 && recordOf(f, record.id).cards.every((card) => card.closed), WAIT);
+        expect(f.channel!.calls.some((call) => /^choices post-\d+: $/.test(call))).toBe(true);
       }
     } finally { await daemon.stop(); }
   }
@@ -252,5 +258,28 @@ test("Lifecycle: the plugin off in the config at a restart: its waiting change i
     expect(after).toMatchObject({ state: "cancelled", endReason: "no-provider" });
     expect(after.detail).toContain("needs plugin Ledger plugin, which is off");
     expect(service.sent).toEqual([]);
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("A removed workspace's connections still to forget: house plugin pending and the admin read them from one route, while the plugin is off", async () => {
+  const service = new LedgerService();
+  const f = await householdFixture();
+  const daemon = await start(f, service);
+  try {
+    const connection = await connect(f);
+    await f.api("POST", "/api/plugins/ledger/disable");
+    const removed = await f.api("DELETE", `/api/houses/${FIXTURE.house}?files=delete`);
+    expect(removed!.status).toBe(200);
+    for (let tries = 0; tries < 50 && ((await f.api("GET", "/api/plugins/ledger/pending"))!.body as PluginPendingView).connectors.length === 0; tries++) await Bun.sleep(100);
+    const view = (await f.api("GET", "/api/plugins/ledger/pending"))!.body as PluginPendingView;
+    expect(view.connectors).toMatchObject([{ kind: "ledger", house: FIXTURE.house, connection }]);
+    const said: string[] = [];
+    const log = console.log;
+    console.log = (line: string) => { said.push(line); };
+    try {
+      await runPlugins(f.paths, f.config, "plugin", ["pending", "ledger"], {}, async () => false, async <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown) => (await f.api(method, path, body))!.body as T);
+    } finally { console.log = log; }
+    expect(said[0]).toBe("plugin Ledger plugin still has to forget a connection of removed workspaces: forgotten when it is next on");
+    expect(said[1]).toContain(`${FIXTURE.house}: ledger connection ${connection} (workspace removed `);
   } finally { await daemon.stop(); }
 }, 60_000);

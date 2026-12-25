@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, ApiError, type PluginSettingsView, type PluginView } from "../api";
+import { api, ApiError, type ConnectorPendingView, type PluginSettingsView, type PluginView } from "../api";
 import { checkSettings, issueWords, settingFromText, type SettingField } from "../../src/core/plugin-settings";
 import { outboundWords } from "../../src/core/plugin";
 import { useDialog } from "./dialog";
@@ -142,6 +142,31 @@ function PluginSettings({ plugin, notify }: { plugin: PluginView; notify: (text:
   );
 }
 
+/**
+ * The connections of removed workspaces a plugin's connector kinds still have to forget (`connector_pending`), as
+ * `house plugin pending` lists them: forgotten through the plugin once it runs.
+ */
+export function ConnectorForgets({ rows, on }: { rows: readonly ConnectorPendingView[]; on: boolean }) {
+  if (rows.length === 0) return null;
+  return (
+    <div className="stack gap-1">
+      <p>It still has to forget {rows.length === 1 ? "a connection" : `${rows.length} connections`} of removed workspaces, {on ? "tried again at each reload" : "forgotten when it is next on"}:</p>
+      <ul className="muted">{rows.map((row) => <li key={`${row.kind}/${row.house}/${row.connection}`}>{row.house}: {row.kind} connection {row.connection} (workspace removed {new Date(row.since).toLocaleDateString()})</li>)}</ul>
+    </div>
+  );
+}
+
+/** A connector plugin's connections still to forget, read from what it still has to finish (`GET /api/plugins/:id/pending`). */
+function PluginConnectorForgets({ plugin }: { plugin: PluginView }) {
+  const [rows, setRows] = useState<ConnectorPendingView[]>([]);
+  useEffect(() => {
+    let live = true;
+    api.pluginPending(plugin.id).then((answer) => { if (live) setRows(answer.connectors ?? []); }, () => { if (live) setRows([]); });
+    return () => { live = false; };
+  }, [plugin.id, plugin.state]);
+  return <ConnectorForgets rows={rows} on={plugin.state === "active" || plugin.state === "degraded"} />;
+}
+
 /** A plugin's state in the owner's words. */
 function stateWords(plugin: PluginView): string {
   if (plugin.state === "active") return "On";
@@ -182,6 +207,7 @@ export function PluginRow({ plugin, onToggle, onFinish, notify }: { plugin: Plug
       {plugin.outbound && <p className="muted">Connects outward {outboundWords(plugin.outbound)}.</p>}
       {plugin.unstable && <p className="muted">A messenger made for this minor version of Household only: its channels may offer bots tools, a part of the contract not frozen yet.</p>}
       {plugin.hasSettings && notify && <PluginSettings plugin={plugin} notify={notify} />}
+      {plugin.provides.some((name) => name.startsWith("connector ")) && <PluginConnectorForgets plugin={plugin} />}
       {pending.length > 0 && (
         <div className="stack gap-1">
           <p>It still keeps data of {pending.length === 1 ? "a deleted bot" : `${pending.length} deleted bots`}, {plugin.state === "active" || plugin.state === "degraded" ? "archived and cleared at each reload until it works" : "archived and cleared when it is next on"}:</p>

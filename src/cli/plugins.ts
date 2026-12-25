@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import type { PendingView, PluginView } from "../app/plugin-host";
 import { outboundWords } from "../core/plugin";
-import type { PluginAddView, PluginFinishView, PluginPendingView, PluginSettingsView, PluginsView, PluginToggleView } from "../app/plugin-routes";
+import type { ConnectorPendingView, PluginAddView, PluginFinishView, PluginPendingView, PluginSettingsView, PluginsView, PluginToggleView } from "../app/plugin-routes";
 import { fieldZod, settingFromText, type SettingField } from "../core/plugin-settings";
 import type { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
@@ -55,6 +55,11 @@ export function pluginLines(view: PluginView): string[] {
 
 /** Who chose to finish pending data without its archive, in the owner's words. */
 const decidedBy = (by: string) => (by === "cli" ? "with house plugin pending" : by === "admin" ? "in the admin" : by);
+
+/** A removed workspace's connection a plugin still has to forget, as `house plugin pending` shows it. */
+export function connectorPendingLine(row: ConnectorPendingView): string {
+  return `  ${inline(row.house)}: ${inline(row.kind)} connection ${inline(row.connection)} (workspace removed ${new Date(row.since).toISOString().slice(0, 10)})`;
+}
 
 /** One deleted bot's data a plugin still keeps, as `house plugin pending` shows it. */
 export function pendingLine(row: PendingView): string {
@@ -241,7 +246,13 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
     const view = await request<PluginPendingView>("GET", `${pluginPath(id)}/pending`);
     if (values.json && !values["finish-without-archive"]) { sayJson(view); return true; }
     const label = inline(view.plugin.label);
-    if (view.pending.length === 0) { say(`plugin ${label}: no deleted bot's data waiting`); return true; }
+    // Its connector kinds' connections of removed workspaces, forgotten through it once it runs (p4-design.md §3.2).
+    const forgets = view.connectors ?? [];
+    if (forgets.length) {
+      say(`plugin ${label} still has to forget ${forgets.length === 1 ? "a connection" : `${forgets.length} connections`} of removed workspaces: ${view.plugin.state === "active" || view.plugin.state === "degraded" ? "tried again at each reload" : "forgotten when it is next on"}`);
+      for (const row of forgets) say(connectorPendingLine(row));
+    }
+    if (view.pending.length === 0) { if (!forgets.length) say(`plugin ${label}: no deleted bot's data waiting`); return true; }
     say(`plugin ${label} still keeps data of ${view.pending.length === 1 ? "a deleted bot" : `${view.pending.length} deleted bots`}: ${view.plugin.state === "active" || view.plugin.state === "degraded" ? "tried again at each reload" : "finished when it is next on"}`);
     for (const row of view.pending) say(pendingLine(row));
     if (!values["finish-without-archive"]) {

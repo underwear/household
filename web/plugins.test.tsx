@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PluginRow, PluginSettingsForm, PluginsSection, SettingsFields, savedWords, settingsDraft, settingsFromDraft } from "./components/plugins";
+import { ConnectorForgets, PluginRow, PluginSettingsForm, PluginsSection, SettingsFields, savedWords, settingsDraft, settingsFromDraft } from "./components/plugins";
 import type { PluginView } from "./api";
 import { settingFields } from "../src/core/plugin-settings";
 
@@ -156,4 +156,13 @@ test("saving says which names were dropped: ones this version of the plugin does
   expect(savedWords("Tuned", {})).toBe("Tuned: settings saved");
   expect(savedWords("Tuned", { dropped: ["fancy"] })).toBe("Tuned: settings saved; dropped fancy: this version of the plugin doesn't have it");
   expect(savedWords("Tuned", { dropped: ["a", "b"], applying: true })).toBe("Tuned: settings saved; dropped a, b: this version of the plugin doesn't have them (still applying)");
+});
+
+test("a connector plugin's connections of removed workspaces still to forget are listed, as house plugin pending lists them", () => {
+  const rows = [{ kind: "ledger", house: "old-work", connection: "conn-1", since: Date.UTC(2026, 11, 1) }];
+  const off = renderToStaticMarkup(<ConnectorForgets rows={rows} on={false} />);
+  expect(off).toContain("It still has to forget a connection of removed workspaces, forgotten when it is next on:");
+  expect(off).toContain("old-work: ledger connection conn-1 (workspace removed ");
+  expect(renderToStaticMarkup(<ConnectorForgets rows={[...rows, { ...rows[0]!, connection: "conn-2" }]} on />)).toContain("2 connections of removed workspaces, tried again at each reload");
+  expect(renderToStaticMarkup(<ConnectorForgets rows={[]} on />)).toBe("");
 });

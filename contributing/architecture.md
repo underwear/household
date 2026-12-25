@@ -771,13 +771,39 @@ call into the plugin through its `run`, async ones under a deadline):
   owner is asked; at once, its request built by the descriptor, with full access: its last check requires full access still, its files' bytes count against the approvals' memory caps
   while it runs, and a call stopped meanwhile sends nothing). The executor re-checks the binding,
   the access, the account and the service right before the claim, then the plugin's `recheck`, then rebuilds the request
-  from the record's id and hands it to `execute` as `built`. Lock keys are prefixed `connector:<kind>/`. Files go
+  from the record's id and hands it to `execute` as `built`. Lock keys are prefixed `connector:<kind>/`, but for a
+  prefix the id's legacy grant names (`LegacyGrant.lockPrefixes`, P4.7's `gmail-draft:`), kept byte for byte. Files go
   through core's `ConnectorFiles` (outbox reads of at most 50 MiB, inbox saves named by core).
+- **Build-pinned approvals** (§3.7): a durable record keeps `data.pin = {plugin, build, builtHash}` (no table: v0.21
+  ignores the key, export scrubs `data`). The build is `bundled:<version>+<files' digest>` (`BundledPlugin.files`:
+  the source folder's digest, or the release build's `HOUSEHOLD_BUNDLED_PLUGIN_FILES` define) or `local:<digest>`;
+  `builtHash` is `requestDigest` (`core/approval-records.ts`: canonical JSON with bytes as `{"$sha256"}`, an own
+  `$sha256` key refused), of the request built twice at ask time with equal digests (`DurableWrite.pin`). Before the
+  claim, `ApprovalService.byName` calls the executor's synchronous `build` after loading the content (then the plugin's
+  `recheck`) and again right before the claim: the pin must name the running build and the rebuilt request its digest;
+  what it returned is `execute`'s `built`. **Carry-over** runs in `register` (after the forgets, before binding), for
+  every waiting record of the plugin's kinds: same build kept; a new build kept only by proof (op@version declared,
+  blobs there, equal rebuilt digest: its pin moved, logged); a legacy row without a pin pinned under a bundled plugin,
+  cancelled under a local one; anything else cancelled with `data.cause`, so its card says why.
+- **Across a restart**: `claimStart` keeps records of any kind core doesn't run; once the config is read
+  (`settlePluginApprovals`, before `activateAll`), those whose plugin is off or not installed end `no-provider`. The
+  first reload's `adopt` defers (its `defer`, `PluginConnectors.undecided`) the records of a kind not carried over in
+  this run: they wait undecidable (409, "isn't working now") with an expiry but no fresh card, until the plugin counts as
+  on (`PluginHostDeps.connectors.active` → `carried` → `adoptDeferred`, the same `restoredCheck`, then `repost`).
+- **The lifecycle** (`PluginHostDeps.connectors.ended`, at the start of the host's disable or failure, before its
+  executors go): turned off by the owner, every waiting record of its kinds is cancelled with the off words
+  (`ApprovalService.cancelGone`; one under the deciding lock by its decision's own check, `withdrawnWith`); failed, what
+  it was preparing is cancelled and what waits stays (its executor `unavailable`). A durable record's withdrawal
+  signals are its call's and the narrowing controller's, never the plugin's generation. A claimed `execute` runs
+  through `PluginConnectorKind.execute`: it drains up to `EXECUTE_DRAIN_MS` (30 s) after a disable, and if it is still
+  unsettled when the run is let go (`Generation.released`), or fails once the generation finished, its call record's
+  ledger decides: nothing dispatched → `failed`, else `unknown`.
 - **Narrowing**: one controller per (kind, workspace, connection, agent) with a call under way, aborted when the owner
   takes a bot off or lowers the access, a bot is deleted, a reload loses the caller, the connection is disconnected or
   removed; `OperationCall.signal` is that, the call's own, and the plugin's generation.
 - **Off**: its tools go at once; `/connectors` lists its accounts from the bindings alone with `needsPlugin`; access
-  stays editable; disconnecting answers 409. Durable records of a kind are carried over across updates in P4.6.
+  stays editable; disconnecting answers 409. `GET /api/plugins/:id/pending` lists its `connector_pending` rows
+  (`connectors`) for `house plugin pending` and the admin alike.
 
 ## Other subsystems
 
