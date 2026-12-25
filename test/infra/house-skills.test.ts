@@ -37,12 +37,14 @@ test("filesystem editor rejects traversal, symlink parents/files, hard links, bi
   expect(readFileSync(join(outside, "secret"), "utf8")).toBe("PRIVATE");
 });
 
-test("editing scripts retains executable mode; unicode round trips exactly; pet edits conflict", async () => {
+test("editing scripts retains executable mode, under a strict umask too; unicode round trips exactly; pet edits conflict", async () => {
   const store = new HouseSkills(tempDir());
   const file = await store.write("work", "review/scripts/check.sh", "#!/bin/sh\n", null);
   const path = join(store.path("work"), file.path);
   chmodSync(path, 0o755);
-  const next = await store.write("work", file.path, "#!/bin/sh\necho 'Grüß dich 🐾'\n", file.revision);
+  const umask = process.umask(0o077);
+  let next;
+  try { next = await store.write("work", file.path, "#!/bin/sh\necho 'Grüß dich 🐾'\n", file.revision); } finally { process.umask(umask); }
   expect(statSync(path).mode & 0o777).toBe(0o755);
   expect((await store.read("work", file.path)).content).toBe(next.content);
   writeFileSync(path, "changed by pet");

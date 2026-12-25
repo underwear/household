@@ -413,7 +413,7 @@ test("no msb runs on a pin that is not intact: missing, a link, changed, not pri
   expect(watch.moved()).toContain("is not a plain file (a link?)");
   rmSync(pin); writeFileSync(pin, content.replace("{", "{\n  \"x\": 1,"), { mode: 0o600 });
   expect(watch.moved()).toContain("was changed");
-  rmSync(pin); writeFileSync(pin, content, { mode: 0o644 });
+  rmSync(pin); writeFileSync(pin, content); chmodSync(pin, 0o644); // chmod: a umask would narrow a creation mode
   expect(watch.moved()).toContain("is not private (mode 600)");
   // No msb process starts on it.
   const { MicrosandboxRuntime } = await import("../../src/infra/microsandbox-runtime");

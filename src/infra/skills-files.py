@@ -116,6 +116,8 @@ def run(q):
             f = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd)
             try:
                 with os.fdopen(f, 'wb') as stream:
+                    # It keeps its mode (a script stays 755) whatever the umask, which narrows what open creates.
+                    os.fchmod(stream.fileno(), mode)
                     stream.write(content); stream.flush(); os.fsync(stream.fileno())
                 os.rename(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
             finally:

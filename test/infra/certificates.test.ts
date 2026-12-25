@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { ensureCertificates } from "../../src/infra/certificates";
 import { tempDir } from "../helpers";
@@ -9,7 +9,7 @@ const read = (...paths: string[]) => paths.map((path) => readFileSync(path, "utf
 
 test("CA and leaf are created once, private, and the leaf chains to the CA for exactly the hosts", async () => {
   const dir = join(tempDir(), "tls");
-  mkdirSync(dir, { mode: 0o755 }); // an existing, too open dir is tightened
+  mkdirSync(dir); chmodSync(dir, 0o755); // an existing, too open dir is tightened (chmod: a umask would narrow a creation mode)
   const { files, leafChanged } = await ensureCertificates(dir, ["api.anthropic.com"]);
   expect(leafChanged).toBe(true);
   for (const path of [dir, files.leafDir]) expect(statSync(path).mode & 0o777).toBe(0o700);
