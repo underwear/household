@@ -134,6 +134,9 @@ export class Generation {
   end(): void { this.endDraining(); this.finish(); }
 }
 
+/** The start of every tool name of plugin `id`'s (`<id>_`, its dashes as underscores). */
+const toolPrefix = (id: string) => `${id.replaceAll("-", "_")}_`;
+
 /** How long after a plugin's end a write of its own token stores is still taken from any of its continuations (§2.6 b). */
 export const REFRESH_WINDOW_MS = 60_000;
 /** How long a refused ctx call that answers with a promise waits before it rejects (parking, §2.6): a stale loop turns once a second. */
@@ -911,6 +914,12 @@ export class PluginHost {
       if (connector) return `the connector kind ${connector} is plugin ${other.label}'s (installed, on or off)`;
       const source = own.sources.find((name) => theirs.sources.includes(name));
       if (source) return `the credential source ${source} is plugin ${other.label}'s (installed, on or off)`;
+      // Tools are named `<id>_…` (dashes as underscores): one id's start may not be another's (`a_` and `a_b_`), or a
+      // tool of one could take a name the other's would have.
+      if (manifest.grants.includes("bot-tools") && other.grants.includes("bot-tools")) {
+        const mine = toolPrefix(manifest.id), their = toolPrefix(other.id);
+        if (mine.startsWith(their) || their.startsWith(mine)) return `its tools would be named as plugin ${other.label}'s are (${mine}… and ${their}…): one id may not start another's that way`;
+      }
     }
     return undefined;
   }
@@ -1753,7 +1762,7 @@ export class PluginHost {
 
   private toolsProblem(entry: Entry, tools: unknown): string | undefined {
     if (!Array.isArray(tools)) return "its tools() gave no list";
-    const prefix = `${entry.id.replaceAll("-", "_")}_`;
+    const prefix = toolPrefix(entry.id);
     const names = new Set<string>();
     const core = new Set(this.deps.coreToolNames?.() ?? []);
     for (const tool of tools as PluginTool[]) {

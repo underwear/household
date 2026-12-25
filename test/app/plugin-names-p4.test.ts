@@ -215,3 +215,18 @@ describe("M-2: one owner per kept kind, read as it is now", () => {
     for (const id of ["tasks", "todos"]) await expect(installs.preview(source(connector(id, ["todo"])))).rejects.toThrow("refused: the connector kind todo is taken: Household keeps its accounts or waiting changes, and no one plugin (installed or removed) is theirs");
   });
 });
+
+test("minor 6: two plugins with tools whose ids would name tools alike (a_ and a_b_) are refused, at add and at load; ids that do not overlap are fine", async () => {
+  const store = new SqliteStore(":memory:");
+  const stateDir = tempDir();
+  installed(stateDir, store, manifest("cal", { grants: ["bot-tools"] }));
+  installed(stateDir, store, manifest("cal-sync", { grants: ["bot-tools"] }));
+  const { host, installs } = setup({ store, stateDir });
+  host.discover();
+  expect(view(host, "cal").state).toBe("disabled");
+  expect(view(host, "cal-sync")).toMatchObject({ state: "failed", reason: "its tools would be named as plugin Cal's are (cal_sync_… and cal_…): one id may not start another's that way" });
+  await expect(installs.preview(source(manifest("cal-x", { grants: ["bot-tools"] })))).rejects.toThrow("refused: its tools would be named as plugin Cal's are");
+  // Without tools on one side, or ids that do not start one another: fine.
+  expect((await installs.preview(source(manifest("cal-quiet", { grants: ["storage"] })))).manifest.id).toBe("cal-quiet");
+  expect((await installs.preview(source(manifest("calendar", { grants: ["bot-tools"] })))).manifest.id).toBe("calendar");
+});
