@@ -822,6 +822,13 @@ change them in the repository. Calling details of a tool belong in its MCP descr
   is refused.
 - **Version**: one, `version` in `package.json`. A release is a `vX.Y.Z` tag matching it
   (`.github/workflows/release.yml`).
+- **A release whose images job refuses an existing tag.** A fresh run of `images.yml` refuses a
+  `household-agent-*:<tag>` (or `<tag>-<arch>`) tag that it did not push: an earlier, abandoned run of the same
+  version, a dry run, someone else's push. Rerunning the failed jobs of the run that pushed it works; a new run never
+  will. Either bump the patch version and tag again (the safe way: nothing published is touched), or, only when no
+  release of that tag was ever published and nothing installed can have pulled it, delete those tags (and their
+  per-arch tags) from the GHCR packages by hand and run again. Never delete a tag or an untagged manifest of a
+  published release: installed Households pull it by digest.
 
 ## Logs
 

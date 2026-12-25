@@ -9,7 +9,8 @@ name: Images
 # its digest-* artifacts name the same digests) or, for a dispatch on a released tag, when that release's own
 # release-images.json names it; and only with provenance attested by images.yml at the tag's commit. A fresh run
 # refuses any other existing tag; a leg whose per-arch tag this run pushed already is skipped, and a merge whose tag is
-# exactly this run's legs is kept.
+# exactly this run's legs is kept, the index it made or kept recorded for the lock. These rules hold for this workflow
+# file only: an older images.yml dispatched at an older ref follows its own.
 #
 # Every action is pinned by commit (its version in the comment), buildx and BuildKit by version and digest. Nothing
 # from the inputs is expanded inside a script: they go through the environment. GHCR keeps untagged manifests: no
@@ -86,6 +87,12 @@ jobs:
         with:
           path: digests
           pattern: digest-*
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          path: digests
+          pattern: index-*
           merge-multiple: true
       - name: The release's lock, for a dispatch on a released tag
         if: github.event_name == 'workflow_dispatch'
@@ -184,6 +191,7 @@ jobs:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest || steps.leg.outputs.digest }}
           push-to-registry: true
+          create-storage-record: false
 
   merge:
     needs: [check, build]
@@ -231,6 +239,23 @@ jobs:
           arm64=$(cat "digests/$IMAGE-arm64")
           docker buildx imagetools create --tag "$repository:$TAG" "$repository@$amd64" "$repository@$arm64"
           docker buildx imagetools inspect "$repository:$TAG"
+      # The index this run made or kept (exactly its legs): lock takes the tag as this run's only with this digest.
+      - name: The index this run merged
+        id: index
+        run: bun scripts/image-lock.ts merged "$REGISTRY" "$TAG" "$IMAGE" --digests digests
+      - name: Its digest, handed on
+        env:
+          INDEX: ${{ steps.index.outputs.index }}
+        run: |
+          test -n "$INDEX"
+          mkdir -p merged
+          printf '%s\n' "$INDEX" > "merged/$IMAGE-index"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: index-${{ matrix.agent }}
+          path: merged/
+          if-no-files-found: error
+          overwrite: true
 
   lock:
     needs: [check, merge]
@@ -264,6 +289,12 @@ jobs:
         with:
           path: digests
           pattern: digest-*
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          path: digests
+          pattern: index-*
           merge-multiple: true
       - name: The release's lock, for a dispatch on a released tag
         if: github.event_name == 'workflow_dispatch'

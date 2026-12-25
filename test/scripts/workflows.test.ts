@@ -93,7 +93,7 @@ test("images.yml: an existing tag is adopted only through image-lock.ts; legs ke
   expect(push.with!.provenance).toBe(false);
   expect(String(push.with!.labels)).toContain("org.opencontainers.image.revision=${{ env.COMMIT }}");
   const attest = step(build!, uses("actions/attest-build-provenance"));
-  expect(attest.with).toEqual({ "subject-name": "${{ env.REGISTRY }}/${{ env.IMAGE }}", "subject-digest": "${{ steps.build.outputs.digest || steps.leg.outputs.digest }}", "push-to-registry": true });
+  expect(attest.with).toEqual({ "subject-name": "${{ env.REGISTRY }}/${{ env.IMAGE }}", "subject-digest": "${{ steps.build.outputs.digest || steps.leg.outputs.digest }}", "push-to-registry": true, "create-storage-record": false });
   const upload = step(build!, uses("actions/upload-artifact"));
   expect(upload.with).toMatchObject({ name: "digest-${{ matrix.agent }}-${{ matrix.arch }}", overwrite: true });
   // The digest is handed on before the attestation, so a rerun after a failed attestation keeps the leg and attests it.
@@ -104,6 +104,19 @@ test("images.yml: an existing tag is adopted only through image-lock.ts; legs ke
   const create = step(merge!, (each) => each.run?.includes("imagetools create") === true);
   expect(create.if).toBe("steps.merged.outputs.exists != 'true'");
   expect(create.run).toContain('docker buildx imagetools create --tag "$repository:$TAG" "$repository@$amd64" "$repository@$arm64"');
+  // The index it made or kept is handed on, after the merge, for lock to require.
+  const index = step(merge!, (each) => each.id === "index");
+  expect(index.run).toBe('bun scripts/image-lock.ts merged "$REGISTRY" "$TAG" "$IMAGE" --digests digests');
+  expect(merge!.steps!.indexOf(index)).toBeGreaterThan(merge!.steps!.indexOf(create));
+  expect(runs(merge!)).toContain('printf \'%s\\n\' "$INDEX" > "merged/$IMAGE-index"');
+  expect(step(merge!, uses("actions/upload-artifact")).with).toMatchObject({ name: "index-${{ matrix.agent }}", path: "merged/", overwrite: true });
+  // check and lock read this run's leg digests and merged indexes from the same folder.
+  for (const job of [check!, lock!]) {
+    expect(job.steps!.filter(uses("actions/download-artifact")).map((each) => each.with)).toEqual([
+      { path: "digests", pattern: "digest-*", "merge-multiple": true },
+      { path: "digests", pattern: "index-*", "merge-multiple": true },
+    ]);
+  }
 
   expect(needs(lock!).sort()).toEqual(["check", "merge"]);
   expect(runs(lock!)).toContain('bun scripts/image-lock.ts lock "$REGISTRY" "$TAG" "$COMMIT" release-images.json --digests digests "${released[@]}" $IMAGES');
