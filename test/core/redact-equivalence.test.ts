@@ -56,7 +56,9 @@ test("the same output with the forms split over patterns of any size, down to on
       expect(valuesRedactor(values, marker, min, limit)(text)).toBe(oldRedactValues(text, values, marker, min));
     }
   }
-});
+  // CPU-bound fuzzing (10,000 cases), nothing waited on: measured 0.6 s alone, 2.8-3.9 s beside four busy loops on
+  // efficiency cores, and once 5.02 s, past bun's default 5 s.
+}, 30_000);
 
 test("the same output when the forms are split over several patterns", () => {
   const { next, pick, word } = random(11);
@@ -67,7 +69,8 @@ test("the same output when the forms are split over several patterns", () => {
     const text = Array.from({ length: Math.floor(next() * 30) }, () => pick(pieces)).join("");
     expect(redactValues(text, values)).toBe(oldRedactValues(text, values));
   }
-});
+  // CPU-bound fuzzing, nothing waited on: measured 0.8 s alone, 2.6-4.0 s beside four busy loops on efficiency cores.
+}, 30_000);
 
 test("large inventories never throw, where one pattern would", () => {
   const secrets = Array.from({ length: 20 }, (_, index) => JSON.stringify({ type: "service_account", private_key: `-----BEGIN PRIVATE KEY-----\n${String(index).repeat(4000)}\n-----END PRIVATE KEY-----\n` }));

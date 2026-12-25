@@ -127,7 +127,9 @@ test("a second taker right after the first never clears its mutex, nor a clearer
     expect(readFileSync(mutex, "utf8")).toBe("dead");
     rmSync(`${mutex}.clear`);
   }
-});
+  // 800 rounds of file system calls, nothing waited on: measured 0.7 s alone, 3.0-4.8 s beside four busy loops on
+  // efficiency cores, close to bun's default 5 s.
+}, 30_000);
 
 test("a temporary file just written is swept only where no one writes one (age 0), never by the minute's sweep", () => {
   const dir = tempDir();

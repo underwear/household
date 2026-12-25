@@ -271,7 +271,9 @@ test("a failing renewal is tried again in 5 minutes whatever reloads come (each 
   const after = await startClaudeRefresh({ keys, onToken: () => {}, ended: (name) => void told.push(name) }, { store: over, state: new SigninState(), launch: failing });
   after.stop();
   expect(told).toEqual(["claude"]);
-});
+  // Most of it is real waits (two of 1.3 s, and the retry's): measured 3.6-3.7 s on every run, alone or beside four
+  // busy loops, which leaves bun's default 5 s little for the rest on a busier machine.
+}, 15_000);
 
 test("a sign-in replaces only a sign-in: another kind of key of that name is refused before a VM boots, and a mistyped code keeps the link", async () => {
   let launched = 0;
