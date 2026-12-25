@@ -220,7 +220,8 @@ test("connecting the same Microsoft account again cancels what waits on the conn
   await waitFor(() => s.store.approvals.list().some((record) => record.state === "pending"));
   await s.connect(true);
   const AGAIN = "its Microsoft To Do account was connected again, so this change was cancelled; nothing was done. Ask again.";
-  expect(String(await pending)).toContain(AGAIN);
+  // To its bot, a sentence of its own after the change's id.
+  expect(String(await pending)).toContain("). Its Microsoft To Do account was connected again, so this change was cancelled; nothing was done. Ask again. Do not retry");
   expect(s.store.approvals.list()[0]).toMatchObject({ state: "cancelled", detail: AGAIN, connection: id });
   expect(s.calls.slice(count).filter((call) => call.url.includes("/todo/lists") && call.init?.method === "POST")).toEqual([]);
 });

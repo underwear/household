@@ -736,6 +736,11 @@ test("what each removal says, resource by resource: never both gone unless both 
   expect(removalLines("bot 'a' removed", "work", { outcomes: [{ pet: "a", vm: "deleted", disk: "deleted", files: "deleted" }], later: ["Notes"] })).toEqual(["bot 'a' removed", "work/a: its VM was deleted, its Docker disk deleted; its home folder is deleted; its scheduled tasks, its queued messages and the data the plugins that are on keep of it are cleared", "plugin Notes is off: what it keeps of the deleted bot is archived and cleared when it is next on (`house plugin pending <id>`)"]);
   // Given its id (as the daemon gives it): the command that lists what it keeps, as it is typed.
   expect(removalLines("bot 'a' removed", "work", { later: ["Memory"], laterPlugins: [{ id: "memory", label: "Memory" }] }).at(-1)).toBe("plugin Memory is off: what it keeps of the deleted bot is archived and cleared when it is next on (`house plugin pending memory`)");
+  // A local plugin whose code was removed is said to be removed (never off): its rows wait for it to be added back.
+  expect(removalLines("bot 'a' removed", "work", { later: ["Memory", "demo"], laterPlugins: [{ id: "memory", label: "Memory" }, { id: "demo", label: "demo", removed: true }] }).slice(-2)).toEqual([
+    "plugin Memory is off: what it keeps of the deleted bot is archived and cleared when it is next on (`house plugin pending memory`)",
+    "plugin demo was removed: what it keeps of the deleted bot is archived and cleared when it is added back (`house plugin add <folder>`)",
+  ]);
 });
 
 test("the API says what became of the VM and of the disk: both deleted for a new VM's scoped disk", async () => {

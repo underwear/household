@@ -45,6 +45,9 @@ export type ApprovalPreview =
     shown: readonly string[];
   };
 
+/** A record's detail as a sentence of its own (a list's line, after an id): its first letter capitalised. */
+export const asSentence = (detail: string): string => detail.charAt(0).toUpperCase() + detail.slice(1);
+
 /** How a change the owner was asked for ended (`restarted`: Household restarted before it ran, nothing done). */
 export type ApprovalResult = "done" | "denied" | "expired" | "failed" | "unknown" | "closed" | "restarted";
 

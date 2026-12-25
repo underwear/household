@@ -1,6 +1,10 @@
 import { afterAll, expect, test } from "bun:test";
-import { watchSetup } from "../../src/channel-adapters/telegram";
+import { watchSetup as watchWith } from "../../src/plugins/telegram/first-contact.ts";
 import type { Contact, FoundGroup } from "../../src/core/onboarding";
+import { testRuntime } from "./telegram-kit";
+
+/** The setup's wait for a new bot's first message, as the plugin runs it, over the Bot API at `apiBase`. */
+const watchSetup = (token: string, { apiBase, ...options }: { apiBase: string } & Parameters<typeof watchWith>[2]) => watchWith(testRuntime(apiBase), token, options);
 
 /**
  * A Bot API over a fixed list of updates (offset n: those from n on), and a group whose settings the test changes:

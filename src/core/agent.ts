@@ -347,6 +347,11 @@ export interface AgentAdapter {
    */
   readonly dialogWaitMs?: number;
   /**
+   * Whether `value` is a placeholder it gives a pet in place of a key that none of its kinds matches (one made per
+   * account, say): typed as a key, it is refused. Absent: its placeholders are all values its kinds match.
+   */
+  isPlaceholder?(value: string): boolean;
+  /**
    * For each host its keys go to, every header that carries a credential there (`authorization`, `x-api-key`):
    * the gateway removes them all and sets just the pet's key's.
    */

@@ -1,4 +1,5 @@
-import { knownChannelKinds } from "../src/app/kinds";
+import { telegramDaemonDeps } from "./plugins/telegram-kit";
+import { withBundledKinds } from "./plugins/http-channel-kit";
 import { resolveMsbExecutable } from "../src/infra/microsandbox-paths";
 import { GUEST_METRICS } from "../src/infra/guest-metrics";
 import { metricSnapshot } from "../src/core/metrics";
@@ -20,7 +21,6 @@ import { importHousehold } from "../src/app/import";
 import { instanceId, PetPlane } from "../src/app/pet-plane";
 import { petContainer, petDockerDisk, petVolume } from "../src/core/names";
 import { homesRoot } from "../src/app/homes";
-import { openChannels } from "../src/app/channels";
 import type { AgentAdapter } from "../src/core/agent";
 import { ensureCertificates } from "../src/infra/certificates";
 import { ConfigStore } from "../src/infra/config-store";
@@ -107,16 +107,20 @@ beforeAll(async () => {
   store = new SqliteStore(paths.database);
   const tokens = new PetTokenRegistry(join(paths.stateDir, "pet-tokens.json"));
   const revocations = new Revocations();
-  deps = () => ({
-    paths, config: new ConfigStore(paths.configFile, knownChannelKinds), agents: new Map([[house, agent]]),
+  deps = () => {
+    // Telegram's channel opens through its plugin (the daemon's host), over the fake Bot API.
+    const tg = telegramDaemonDeps(telegram!.url, { state: store!, events: new EventLog(paths.eventLog, () => {}) });
+    return {
+    paths, config: new ConfigStore(paths.configFile, tg.channels.kinds), agents: new Map([[house, agent]]),
     network: new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, proxyPort: proxyPort!, relayPort: relayPort!, upstreamCa: readFileSync(tls.files.caCert, "utf8"), gate: revocations }),
     revocations,
     pets: new PetPlane(runtime!, join(paths.tlsDir, "ca.crt"), instanceId(paths.stateDir), 30_000, { host: runtime!.host, proxyPort: proxyPort!, relayPort: relayPort!, tokenFor: (identity) => tokens.tokenFor(identity) }),
     events: new EventLog(paths.eventLog, () => {}), messages: store!, records: store!, sessions: store!,
     history: { search: async () => ({ records: [], more: false }) },
-    openChannels: openChannels({ state: store!, events: new EventLog(paths.eventLog, () => {}), telegramApi: telegram!.url }),
+    ...tg,
     channelChecks: new Map(), webAssets: async () => new Map(),
-  });
+    };
+  };
   daemon = await startDaemon(deps());
   // startDaemon may report running with an unready pet: explicitly prove the OCI workload actually ran.
   expect(await exec(["cat", "/tmp/ready"])).toBe(`${house}\n`);
@@ -282,7 +286,7 @@ test.skipIf(!enabled)("a shared folder is mounted at /volumes/<name>, read-only 
 
 test.skipIf(!enabled)("recreating a VM restores configured system dependencies even when HOME says setup was complete", async () => {
   const setup = 'set -eu\nsudo sh -c \'printf "#!/bin/sh\\nprintf restored\\n" > /usr/local/bin/qa-restored; chmod 755 /usr/local/bin/qa-restored\'\necho installed >> "$HOME/restoration-count"\n';
-  await new ConfigStore(paths.configFile, knownChannelKinds).updatePetEnvironment(house, "probe", { setup });
+  await new ConfigStore(paths.configFile, withBundledKinds).updatePetEnvironment(house, "probe", { setup });
   await removeByName(runtime!, pet);
   await callControl(paths.socket, "/reload");
   expect(await exec(["/usr/local/bin/qa-restored"])).toBe("restored");

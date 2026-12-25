@@ -346,8 +346,8 @@ export interface WriteView {
    * when it is next on (p3-design.md §6.5).
    */
   later?: string[];
-  /** The same plugins, each with its id (what `house plugin pending <id>` takes). */
-  laterPlugins?: { id: string; label: string }[];
+  /** The same plugins, each with its id (what `house plugin pending <id>` takes); `removed`: a local one whose code was removed. */
+  laterPlugins?: { id: string; label: string; removed?: true }[];
   /**
    * Saved, and the workspace's config as written still pauses it (a problem the write did not add, typed in by hand):
    * why. Its bots wait until that is fixed.
@@ -362,12 +362,10 @@ export interface DeviceLoginView {
   code: string;
 }
 
-/** A Telegram bot checked for the setup, and the wait for its first message (by `id`). */
+/** A messenger's new bot checked for the setup, and the wait for its first message (by `id`): its plugin's setup's answer. */
 export interface BotListenView {
   id: string;
   bot: string;
-  /** Opens the chat with the bot. */
-  link: string;
 }
 
 export type { LoginStatus as DeviceLoginStatus, ListenStatus as BotListenStatus } from "./onboarding";

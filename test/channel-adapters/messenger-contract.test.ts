@@ -9,8 +9,7 @@ import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
 import { SlackWebApi } from "../../src/channel-adapters/slack/api";
 import { SlackSocketMode } from "../../src/channel-adapters/slack/socket";
 import { bunTransport, type SlackTransport } from "../../src/channel-adapters/slack/transport";
-import { TelegramBot, TelegramChannel } from "../../src/channel-adapters/telegram";
-import { keyboard } from "../../src/channel-adapters/telegram/keyboard";
+import { keyboard } from "../../src/plugins/telegram/keyboard.ts";
 import type { FileRef } from "../../src/core/attachment";
 import type { InboundMessage, Place, PostRef } from "../../src/core/channel";
 import { channelKey, petPlaceKey, type ChannelConfig } from "../../src/core/channels";
@@ -23,36 +22,42 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeTelegram } from "../fake-telegram";
 import { tempDir, waitFor } from "../helpers";
 import { roomsHost } from "../plugins/rooms-kit";
-import { httpChannelHost, withHttpKinds } from "../plugins/http-channel-kit";
+import { httpChannelHost, withBundledKinds, withHttpKinds } from "../plugins/http-channel-kit";
+import { telegramHost } from "../plugins/telegram-kit";
 import { ROOMS_MAX_DOWNLOAD, ROOMS_NOTICE } from "../plugins/fixture-messenger";
 import { messengerContract, type ContractRig, type Person } from "../plugins/messenger-contract";
 import { fakeSlack, rawSocketServer } from "./slack-fake";
 
 /*
  * The messenger contract suite (test/plugins/messenger-contract.ts) on today's messengers, each over a fake platform:
- * Telegram's and Slack's channels (core-side until P4.2 and P4.3b move them), the HTTP endpoint (a bundled plugin, through
- * its host), and Rooms, a fixture messenger plugin written only against the plugin API (through the host's guarded
+ * Telegram's (a bundled plugin since P4.2, through its host's guarded channel), Slack's channel (core-side until P4.3b
+ * moves it), the HTTP endpoint (a bundled plugin, through its host), and Rooms, a fixture messenger plugin written only against the plugin API (through the host's guarded
  * channel). What one of them does not meet yet is a known gap, named with the slice that closes it.
  */
 
 const workHouse = (channels: ChannelConfig[]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] }, channels } as unknown as House);
 const eventLog = () => new EventLog(join(tempDir(), "events.jsonl"), () => {});
 
-// ---- Telegram: a forum group (two people in it) against the fake Bot API ------------------------------------------
+// ---- Telegram: a forum group (two people in it) against the fake Bot API, through its plugin's host ------------------
 
 const TG_TOKEN = "123456:AAH4xContractSuiteTokenOnly0000000";
 const TG_GROUP = -1001234567890;
 const TG_PEOPLE: Record<Person, { id: number; is_bot: false; first_name: string }> = { a: { id: 1001, is_bot: false, first_name: "Ann" }, b: { id: 1002, is_bot: false, first_name: "Bob" } };
 
 messengerContract({
-  name: "Telegram",
+  name: "Telegram (a bundled plugin)",
   noticeMarker: "🏠 Household:",
-  configured: async () => ({ kinds: knownChannelKinds, channel: { kind: "telegram-group", token: TG_TOKEN, chat: String(TG_GROUP), pets: ["sibling"] } }),
+  configured: async () => ({ kinds: withBundledKinds, channel: { kind: "telegram-group", token: TG_TOKEN, chat: String(TG_GROUP), pets: ["sibling"] } }),
   async open(): Promise<ContractRig> {
     const api = fakeTelegram(TG_TOKEN);
-    const state = new Map<string, string>();
-    const bot = new TelegramBot({ name: "contract", token: TG_TOKEN, log: { info() {}, error() {} }, apiBase: api.url, retryMs: 10, pollSeconds: 1, state: { get: (key) => state.get(key), set: (key, value) => void state.set(key, value) } });
-    const channel = new TelegramChannel(bot, TG_GROUP, "workspace work's channel Group", "group");
+    // The plugin on in a host, as a daemon has it: its channel is the host's guarded one, its Bot API reached through
+    // ctx.net (the outbound override sending Telegram's host to the fake).
+    const tg = await telegramHost(api.url);
+    const messenger = tg.host.messengers()[0]!;
+    const config: ChannelConfig = { kind: "telegram-group", token: TG_TOKEN, chat: String(TG_GROUP), pets: [] };
+    const id = `work/${channelKey(config)}`;
+    const opened = messenger.reconcile([{ id, house: workHouse([config]), key: channelKey(config), config }], new Set());
+    const channel = opened.get(id)!.channel!;
     const received: InboundMessage[] = [];
     channel.start(async (message) => void received.push(message));
     let next = 1;
@@ -76,8 +81,11 @@ messengerContract({
       // Its long poll hangs: Telegram answers nothing for a minute.
       stall: async () => { await waitFor(() => api.sent("getUpdates").length > 0); api.slow("getUpdates", 60_000); await Bun.sleep(1_200); },
       uploaded: async () => new Uint8Array(await (api.messages.findLast((message) => message.document)!.document as Blob).arrayBuffer()),
-      extraField: () => openChannels({ state: new SqliteStore(":memory:"), events: eventLog(), telegramApi: api.url })([workHouse([{ kind: "telegram-group", token: TG_TOKEN, chat: String(TG_GROUP), pets: [], fields: { futureSetting: "on" } }])]).get("work")?.get(`telegram-group:${TG_GROUP}`),
-      close: async () => { await channel.stop(); api.stop(); },
+      extraField: () => {
+        const extra: ChannelConfig = { kind: "telegram-group", token: TG_TOKEN, chat: String(TG_GROUP), pets: [], fields: { futureSetting: "on" } };
+        return messenger.reconcile([{ id, house: workHouse([extra]), key: channelKey(extra), config: extra }], new Set()).get(id);
+      },
+      close: async () => { await channel.stop(); await tg.stop(); api.stop(); },
     };
   },
 });

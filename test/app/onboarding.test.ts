@@ -34,6 +34,8 @@ test("a group's watch: what is found comes along while it waits; Check again ask
   const onboarding = new Onboarding({
     watch: (_token, { onContact, onGroup, signal }) => { owner = onContact; found = onGroup; return new Promise((resolve) => signal.addEventListener("abort", () => resolve("timeout"))); },
     checkGroup: async (_token, chat) => ({ id: chat, title: "Home", problems: fixed ? [] : ["turn on Topics in the group's settings"] }),
+    // A group's kind is watched for its group too (the daemon's rule: its audience).
+    needsGroup: (kind) => kind === "telegram-group",
     apply: async () => {},
   });
   const id = onboarding.listen("4242:token", "home", "telegram-group", "@bot");

@@ -301,7 +301,7 @@ export class ChatChannels {
    */
   seenChats(house: string, bot: string): { chats: SeenChat[]; running: boolean } | undefined {
     const line = this.lines.get(house);
-    const on = line?.house.channels.filter((config) => !builtinKey(channelKey(config)) && channelBotKey(config.kind, config.token) === bot) ?? [];
+    const on = line?.house.channels.filter((config) => !builtinKey(channelKey(config)) && channelBotKey(this.known, config.kind, config.token) === bot) ?? [];
     if (!line || on.length === 0) return undefined;
     const chats = new Map<string, SeenChat>();
     const open = on.flatMap((config) => line.channels.get(channelKey(config)) ?? []);

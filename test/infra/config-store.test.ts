@@ -272,7 +272,7 @@ test("owners by platform: `owners: {telegram: [ids]}`; the old shapes say what t
   await expect(owners(" {telegram: ['']}\n")).rejects.toThrow("an owner id is a number or a string");
   // The web chat is built in: no config lists it. Its workspace's problem (the config reads), in the words it had.
   const fieldsOf = async (text: string) => workspaceProblems((await store(text).config.load()).houses, withHttpKinds()).filter(({ fields }) => fields).map(({ issue }) => issuesText([issue])).join("\n");
-  expect(await fieldsOf(`houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: web, token: b, chat: admin}\n`)).toBe("✖ Invalid discriminator value. Expected 'telegram-dm' | 'telegram-group' | 'telegram-plain-group' | 'slack-private' | 'telegram-private' | 'http-endpoint'\n  → at houses.work.channels[0].kind");
+  expect(await fieldsOf(`houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: web, token: b, chat: admin}\n`)).toBe("✖ Invalid discriminator value. Expected 'telegram-dm' | 'telegram-group' | 'telegram-plain-group' | 'telegram-private' | 'http-endpoint' | 'slack-private'\n  → at houses.work.channels[0].kind");
   const chat = `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-private, token: b, chat: 12345678901234567890}\n`;
   // A number YAML has rounded: the config is refused where it is, as it always was (an edit would write it back rounded).
   await expect(store(chat).config.load()).rejects.toThrow("✖ too large for a YAML number: quote it\n  → at houses.work.channels[0].chat");
@@ -322,7 +322,7 @@ test("owners are added to and removed from their platform's list, the ids read a
   expect(await text()).toContain('- "777" # quoted\n          - 100200300');
   await config.removeOwner("work", "telegram", " 777 ");
   expect((await config.load()).houses[0]!.people.owners).toEqual([{ platform: "telegram", id: "100200300" }]);
-  await expect(config.addOwner("work", "whatsapp", "1")).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, slack, http)");
+  await expect(config.addOwner("work", "whatsapp", "1")).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, http, slack)");
 });
 
 test("an edit that would break the config is refused and not written", async () => {
@@ -759,8 +759,9 @@ test("Telegram groups without topics take any group id, basic or supergroup, and
   for (const chat of ["1234567890", "-0123", "-9007199254740993", "group"]) {
     await expect(config.addChannel("work", {kind:"telegram-plain-group", token:"123456:fake-token", chat, pets:[]})).rejects.toThrow();
   }
-  // One chat, one mode: the supergroup cannot be a forum channel of the same bot as well.
-  await expect(config.addChannel("work", {kind:"telegram-group", token:"123456:fake-token", chat:"-1001234567890", pets:[]})).rejects.toThrow("choose one mode for it");
+  // One chat, one mode is Telegram's own rule now, its plugin's messenger's (it refuses the later channel when it opens
+  // them: test/app/channels.test.ts): the config takes both.
+  await config.addChannel("work", {kind:"telegram-group", token:"123456:fake-token", chat:"-1001234567890", pets:[]});
 });
 
 test("another harness drops the settings of the one before; the same harness keeps them", async () => {
@@ -795,11 +796,11 @@ test("forwarding General: written as true when on, removed when off; refused for
   await expect(config.addChannel("work", { kind: "telegram-dm", token: "123456:fake-token", chat: "124", pets: [], forwardGeneral: true })).rejects.toThrow();
 });
 
-test("ordinary Telegram DM persists and cannot duplicate a threaded connection to the same bot chat", async () => {
+test("ordinary Telegram DM persists; a threaded one of the same bot chat is the plugin's messenger's to refuse, not the config's", async () => {
   const { config } = store("houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {}\n");
   await config.addChannel("work", { kind: "telegram-dm", token: "123456:fake-token", chat: "123", pets: ["sibling"] });
   expect((await config.load()).houses[0]!.channels[0]).toMatchObject({ kind: "telegram-dm", chat: "123", pets: ["sibling"] });
-  await expect(config.addChannel("work", { kind: "telegram-private", token: "123456:fake-token", chat: "123", pets: [] })).rejects.toThrow("choose one mode for it");
+  await config.addChannel("work", { kind: "telegram-private", token: "123456:fake-token", chat: "123", pets: [] });
   await expect(config.addChannel("work", { kind: "telegram-dm", token: "123456:fake-token", chat: "-100123", pets: [] })).rejects.toThrow();
 });
 
@@ -885,7 +886,7 @@ test("a channel of a kind this Household doesn't have reads, kept as written and
   expect((await config.load()).houses[0]!.channels[0]).toEqual(house!.channels[0]!);
   // One more of a kind this build doesn't know is not written: refused as the schema refused it.
   const before = await text();
-  await expect(config.addChannel("work", { kind: "matrix-room", token: "t", chat: "!other:example.org" })).rejects.toThrow(`invalid config ${path}:\n✖ Invalid discriminator value. Expected 'telegram-dm' | 'telegram-group' | 'telegram-plain-group' | 'slack-private' | 'telegram-private' | 'http-endpoint'\n  → at houses.work.channels[2].kind`);
+  await expect(config.addChannel("work", { kind: "matrix-room", token: "t", chat: "!other:example.org" })).rejects.toThrow(`invalid config ${path}:\n✖ Invalid discriminator value. Expected 'telegram-dm' | 'telegram-group' | 'telegram-plain-group' | 'telegram-private' | 'http-endpoint' | 'slack-private'\n  → at houses.work.channels[2].kind`);
   expect(await text()).toBe(before);
   // The generic paths work on it: a bot's removal takes it out of its bots, and it is removed by its chat.
   await config.removePet("work", "sibling");
@@ -957,7 +958,7 @@ test("what keeps a workspace from applying, though the config reads, is refused 
   await config.addSecret("work", "one", { value: "v", hosts: ["a.example.com"], env: "TOKEN" });
   const refused = (said: string) => `invalid config ${path}:\n${said}`;
   await expect(config.addChannel("home", { kind: "telegram-dm", token: "11:aa", chat: "2" })).rejects.toThrow(refused("✖ houses.home.channels[0].token: the same bot as workspace work's, and a bot serves one workspace"));
-  await expect(config.addChannel("work", { kind: "telegram-dm", token: "11:aa", chat: "1" })).rejects.toThrow(refused("✖ houses.work.channels[1]: this Telegram chat already uses telegram-private; choose one mode for it"));
+  // (One chat, one mode is Telegram's plugin's rule now: its messenger refuses the later one, not the config.)
   await expect(config.addSecret("work", "two", { value: "v", hosts: ["b.example.com"], env: "TOKEN" })).rejects.toThrow(refused("✖ secrets 'one' and 'two' use the same environment variable 'TOKEN' in workspace 'work'"));
   await expect(config.addCapability("work", capabilityDefinitionSchema.parse({ name: "heroku", owner: "nobody" }))).rejects.toThrow(refused("✖ capability 'work/heroku' belongs to unknown scout blueprint 'nobody'"));
   await expect(config.addScout("work", scoutDefinitionSchema.parse({ name: "s1", description: "d", capabilities: ["missing"] }))).rejects.toThrow(refused("✖ scout 'work/s1': unknown capability 'missing'"));
@@ -1279,9 +1280,9 @@ test("saving refuses a key provider, owner platform or feature this build lacks,
   await expect(config.addKey("gpt", { provider: "mistral", value: "x" })).rejects.toThrow("unknown provider 'mistral' (known: anthropic, openai)");
   await expect(config.addKey("gem2", { provider: "gemini", value: "x" })).rejects.toThrow("unknown provider 'gemini' (known: anthropic, openai)");
   await expect(config.updateKey("gem", { provider: "mistral", value: "x" })).rejects.toThrow("unknown provider 'mistral' (known: anthropic, openai)");
-  await expect(config.addOwner("work", "whatsapp", "2")).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, slack, http)");
-  await expect(config.updateOwner("work", "whatsapp", "1", "Vera")).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, slack, http)");
-  await expect(config.addChannel("work", { kind: "telegram-private", token: "1:a", chat: "1" }, [], { platform: "whatsapp", id: "2" })).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, slack, http)");
+  await expect(config.addOwner("work", "whatsapp", "2")).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, http, slack)");
+  await expect(config.updateOwner("work", "whatsapp", "1", "Vera")).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, http, slack)");
+  await expect(config.addChannel("work", { kind: "telegram-private", token: "1:a", chat: "1" }, [], { platform: "whatsapp", id: "2" })).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, http, slack)");
   await expect(config.setHouseFeatures("work", { features: { teleport: true } as never, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).rejects.toThrow(JSON.stringify([{ code: "unrecognized_keys", keys: ["teleport"], path: ["features"], message: 'Unrecognized key: "teleport"' }], null, 2)); // as it always was: zod's
   expect(await text()).toBe(before);
 });

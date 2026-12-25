@@ -19,6 +19,8 @@ import { setWorkers } from "../agent-records-helpers";
 import { openChannels } from "../../src/app/channels";
 import { gatewayPorts } from "../../src/infra/gateway-ports";
 import { knownChannelKinds, type ChannelRegistry } from "../../src/app/kinds";
+import { withBundledKinds } from "../plugins/http-channel-kit";
+import { telegramDescription, telegramOrigins } from "../plugins/telegram-kit";
 
 /** The harness of the fixture's bot: a test's own, so a test can take it away (`Fixture.agents`). */
 export const FAKE_HARNESS = "fake-harness";
@@ -68,8 +70,11 @@ export async function householdFixture(options: { database?: string; channels?: 
   writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
   /** The running daemon's database: what the config's checks read of the sideworkers and scout runs (as `runDaemon` gives them). */
   let live: SqliteStore | undefined;
-  // Given a registry (`channels`), the config is read with the kinds the plugins on describe too, as `runDaemon` reads it.
-  const config = daemonConfig(paths.configFile, () => live?.agentRecords, (house) => services.pets.resourceAllocations(house), undefined, options.channels?.kinds);
+  // Given a registry (`channels`), the config is read with the kinds the plugins on describe too, as `runDaemon` reads it:
+  // until the daemon attaches its host to it, Telegram's as its plugin describes them (the fixture's chat is one). Without
+  // one, with the bundled messengers' kinds as they describe themselves.
+  options.channels?.attach({ described: () => [telegramDescription], messengers: () => new Map() });
+  const config = daemonConfig(paths.configFile, () => live?.agentRecords, (house) => services.pets.resourceAllocations(house), undefined, options.channels?.kinds ?? withBundledKinds);
   await config.createHouse(FIXTURE.house);
   await config.addPet(FIXTURE.house, FIXTURE.bot, { title: "Sibling", agent: FAKE_HARNESS, key: "fake" });
   await config.addOwner(FIXTURE.house, "telegram", FIXTURE.chat);
@@ -118,7 +123,8 @@ export async function householdFixture(options: { database?: string; channels?: 
     const registry = options.channels;
     const reservedPorts = new Set<number>();
     const real = registry && openChannels({ state: store, events, reservedPorts: () => reservedPorts, messengers: registry.messengers, needs: registry.needs });
-    const faked = (kind: string) => kind !== "web" && knownChannelKinds().has(kind);
+    // Core's messenger kinds and Telegram's (a bundled plugin's, its Bot API never asked here) are faked.
+    const faked = (kind: string) => kind !== "web" && (knownChannelKinds().has(kind) || telegramDescription.kinds.some((each) => each.spec.kind === kind));
     return {
       paths, config, agents, pets: services.pets, revocations: services.revocations, events,
       messages: store, records: store, sessions: store,
@@ -131,6 +137,8 @@ export async function householdFixture(options: { database?: string; channels?: 
         return opened;
       },
       channelChecks: new Map(),
+      // The Telegram plugin's Bot API, should anything ask it, is a port where nothing answers: never Telegram's.
+      outbound: { origins: telegramOrigins("http://127.0.0.1:1") },
       ...(registry ? { channels: registry, reservedPorts } : {}),
       webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html><title>Household</title>"), type: "text/html;charset=utf-8" }]]),
     };

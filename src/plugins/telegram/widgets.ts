@@ -1,30 +1,31 @@
-import { deflateSync } from "node:zlib";
-import type { ChannelTool, Place, PostRef } from "../../core/channel";
-import { HouseholdError } from "../../core/errors";
+import type { ChannelTool, Place, PostRef } from "../../plugin-api/index.ts";
 
 const dataProperty = { type: "string", description: "Complete state string (usually JSON), at most 1024 UTF-8 bytes. Empty clears it." };
 
+/** What Telegram takes of a widget's HTML: its size compressed with zlib at level 9 (a raw deflate and zlib's 6 bytes of frame). */
+const zlibSize = (html: string) => Bun.deflateSync(html, { level: 9 }).length + 6;
+
 /** Keep validation here: MCP schemas describe tools but are not runtime validators. */
-function validate(args: Record<string, unknown>, sending: boolean): Record<string, unknown> {
+function validate(args: Record<string, unknown>, sending: boolean, userError: (message: string) => Error): Record<string, unknown> {
   const allowed = sending ? ["html", "caption", "chat_data", "public_data", "width", "height"] : ["chat_data", "public_data"];
-  if (Object.keys(args).some(key => !allowed.includes(key))) throw new HouseholdError("Unknown widget argument");
+  if (Object.keys(args).some(key => !allowed.includes(key))) throw userError("Unknown widget argument");
   for (const key of ["chat_data", "public_data", "caption"]) {
     const value = args[key];
     if (value !== undefined && (typeof value !== "string" || (key === "caption" ? [...value].length : Buffer.byteLength(value)) > 1024))
-      throw new HouseholdError(`${key} must be a string of at most 1024 ${key === "caption" ? "characters" : "UTF-8 bytes"}`);
+      throw userError(`${key} must be a string of at most 1024 ${key === "caption" ? "characters" : "UTF-8 bytes"}`);
   }
   if (sending) {
-    if (typeof args.html !== "string" || !args.html.trim() || Buffer.byteLength(args.html) > 32768 || deflateSync(args.html, { level: 9 }).length > 4096)
-      throw new HouseholdError("html must be nonempty, at most 32768 UTF-8 bytes and 4096 bytes compressed with zlib level 9");
+    if (typeof args.html !== "string" || !args.html.trim() || Buffer.byteLength(args.html) > 32768 || zlibSize(args.html) > 4096)
+      throw userError("html must be nonempty, at most 32768 UTF-8 bytes and 4096 bytes compressed with zlib level 9");
     for (const key of ["width", "height"]) {
       if (args[key] !== undefined && (typeof args[key] !== "number" || !Number.isInteger(args[key]) || args[key] < 0 || args[key] > 600))
-        throw new HouseholdError(`${key} must be an integer from 0 to 600`);
+        throw userError(`${key} must be an integer from 0 to 600`);
     }
-  } else if (args.chat_data === undefined && args.public_data === undefined) throw new HouseholdError("Provide chat_data or public_data");
+  } else if (args.chat_data === undefined && args.public_data === undefined) throw userError("Provide chat_data or public_data");
   return args;
 }
 
-export function widgetTools(ops: {
+export function widgetTools(userError: (message: string) => Error, ops: {
   send(place: Place, params: Record<string, unknown>, signal?: AbortSignal): Promise<PostRef>;
   update(place: Place, target: PostRef, params: Record<string, unknown>, signal?: AbortSignal): Promise<void>;
 }): ChannelTool[] {
@@ -37,8 +38,8 @@ export function widgetTools(ops: {
       width: { type: "integer", minimum: 0, maximum: 600 }, height: { type: "integer", minimum: 0, maximum: 600 },
     } },
     async call({ place, signal }, args) {
-      validate(args, true);
-      if (typeof args.caption !== "string" || !args.caption.trim()) throw new HouseholdError("A nonempty caption is required");
+      validate(args, true, userError);
+      if (typeof args.caption !== "string" || !args.caption.trim()) throw userError("A nonempty caption is required");
       const post = await ops.send(place, args, signal);
       return { post, text: `Widget: ${args.caption}` };
     },
@@ -47,8 +48,8 @@ export function widgetTools(ops: {
     description: "Replace chat_data and/or public_data of your widget in this place. Pass its Household message id as channel_tool.id. Omitted data stays unchanged; empty string clears it. HTML cannot be edited.",
     inputSchema: { type: "object", additionalProperties: false, properties: { chat_data: dataProperty, public_data: dataProperty } },
     async call({ place, target, signal }, args) {
-      validate(args, false);
-      if (!target) throw new HouseholdError("A widget target is required");
+      validate(args, false, userError);
+      if (!target) throw userError("A widget target is required");
       await ops.update(place, target, args, signal);
       return { text: "Widget data updated" };
     },

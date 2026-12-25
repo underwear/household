@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ChatPickList, ChatPickSession, chatFieldAfter, type ChatPickState, type ChatWatchCalls, type PickClock } from "./components/chat-picker";
 import { ChannelDialog } from "./components/channels";
-import { telegramDm, telegramPlainGroup } from "../src/channel-adapters/telegram/kind";
+import { telegramDm, telegramPlainGroup } from "../src/plugins/telegram/kind.ts";
 import type { ChatWatchView, WorkspaceView } from "./api";
 
 /** Timers that run when the test says: each by its delay, in order. */

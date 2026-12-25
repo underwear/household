@@ -11,6 +11,7 @@ import { ChannelRegistry } from "../../src/app/kinds";
 import { instanceId } from "../../src/app/pet-plane";
 import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import { VERSION } from "../../src/app/version";
+import { TIMING } from "../../src/app/mailbox";
 import { basisOf } from "../../src/core/approval-records";
 import type { InboundMessage, SenderRef } from "../../src/core/channel";
 import { approvalRunFile } from "../../src/infra/approval-store";
@@ -30,6 +31,14 @@ import { FAKE_HARNESS, FIXTURE, FIXTURE_CONNECTION, fakeHarness, fixtureDatabase
  * a waiting Google change; and an archive (`house export`) made before the gate's start. The channels open as the
  * daemon opens them (the real web chat and the plugins' messengers; core's messengers faked: nothing reaches Telegram).
  */
+
+/**
+ * How long a message may take to reach a bot's agent (or its queue) here. Delivery batches for `TIMING.batchMs` (1.2 s)
+ * on purpose, and measured locally under load every delivery took 1.2 to 1.33 s (108 of them); a hosted CI
+ * runner is several times slower and stalls now and then, which a flat 5 s did not always cover. Polled every 20 ms, so a
+ * delivery that comes is seen at once: the margin costs only a run that fails anyway.
+ */
+const DELIVERED_MS = TIMING.batchMs + 15_000;
 
 /** A database Household v0.20.2 left, with memories for `work/sibling` and `work/other` (memory-daemon.test.ts says how it was made). */
 export const FROM_MAIN = join(import.meta.dir, "..", "fixtures", "memory-upgrade", "main-b4417a95.db");
@@ -53,6 +62,11 @@ export const CORE_A = "Prefers short answers. Lives in Valencia. Μνήμη: own
 
 /** The bundled plugins but those named (`[]`: all of them). */
 export const bundledBut = (...ids: string[]): BundledPlugin[] => bundledPlugins().filter((plugin) => !ids.includes((plugin.manifest as { household: { id: string } }).household.id));
+/**
+ * None of the step-3 gate's pilots (the HTTP channel, memory): the bundled plugins without them. Telegram's stays, the
+ * fixture's chat being its (a plugin since P4.2).
+ */
+export const noPilots = (): BundledPlugin[] => bundledBut("http-channel", "memory");
 
 /** What the spied pilots' activations were given and gave: each activation's ctx, in order. */
 export interface Spied {
@@ -226,7 +240,7 @@ export async function gateFixture(options: { source?: Source } = {}) {
     expect(await fetch(`http://127.0.0.1:${port}/`, { method: "POST" }).then((answer) => answer.status, () => 0)).toBe(401);
     // A caller that hangs up soon: its message stays queued for A, which is not ready.
     await post(port, QUEUED_THROUGH_ENDPOINT, ENDPOINT_TOKEN, AbortSignal.timeout(300));
-    await waitFor(() => queued(f, A).some((each) => each.text.includes(QUEUED_THROUGH_ENDPOINT)), 5000);
+    await waitFor(() => queued(f, A).some((each) => each.text.includes(QUEUED_THROUGH_ENDPOINT)), DELIVERED_MS);
     // The pilots as local copies: Household's own turned off (an id that is on is never added over), the copies added
     // with --override (`house plugin add`, over the control socket) and on; they replace Household's own from the next
     // start.
@@ -316,7 +330,7 @@ export async function gateFixture(options: { source?: Source } = {}) {
      */
     answer: async (pet: string, words: string, reply: string) => {
       const vm = `household.${FIXTURE.house}.${pet}`;
-      await waitFor(() => gate.sentTo(vm).some((exec) => exec.includes(words)), 5000);
+      await waitFor(() => gate.sentTo(vm).some((exec) => exec.includes(words)), DELIVERED_MS);
       const typed = gate.sentTo(vm).findLast((exec) => exec.includes(words))!.slice(`${vm}: fake-send `.length);
       await gate.events(pet, [{ kind: "prompt-accepted", text: typed, turn: words }]);
       const place = /"place":\{"id":"([^"]+)"/.exec(typed.slice(typed.lastIndexOf("<household-message")))?.[1];
@@ -325,7 +339,8 @@ export async function gateFixture(options: { source?: Source } = {}) {
       return said;
     },
     /** The plugins as the API lists them: id → state (and why, when not working). */
-    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
+    // The step-3 gate's plugins (the pilots and the test's own), not Telegram's: the fixture's chat is its, on throughout.
+    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).filter(({ id }) => id !== "telegram").map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
     status: async () => (await callControl<StatusReport>(f.paths.socket, "/status"))!,
     /** The owner writes to `pet` in the web chat: resolves once it is kept, to its record's id. */
     webWrite: async (pet: string, words: string) => {
@@ -338,7 +353,7 @@ export async function gateFixture(options: { source?: Source } = {}) {
     /** Someone writes in the Telegram-kind chat; resolves once the message is kept, to the trust its header has. */
     sayInChat: async (from: SenderRef, words: string) => {
       await f.channel!.say(text(words, { from: { ref: from, name: from === GUEST ? "Guest" : "Oleg" } }));
-      await waitFor(() => trustOf(f, words) !== undefined, 5000);
+      await waitFor(() => trustOf(f, words) !== undefined, DELIVERED_MS);
       return trustOf(f, words);
     },
     /** The trust the header of the message with `words` has, once it is kept. */
