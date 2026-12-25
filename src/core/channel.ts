@@ -1,6 +1,6 @@
 import type { Attachment, OutgoingAttachment } from "./attachment";
 import { timerMs } from "./clock";
-import { HOUSEHOLD_BRAND, HouseholdError, isBranded, type Brand } from "./errors";
+import { HOUSEHOLD_BRAND, HouseholdError, isBranded, ownValue, type Brand } from "./errors";
 
 /**
  * Handles a channel gives out and takes back: a message from the person (one version of it), something
@@ -121,7 +121,7 @@ export class StatusGone extends Error {
 /** How long a refusal of a channel's (`RateLimited`, by its brand) asks to wait, capped as a timer is; undefined for any other error. */
 export function rateLimitedMs(error: unknown): number | undefined {
   if (!isBranded(error, "RateLimited")) return undefined;
-  const ms = (error as { retryAfterMs?: unknown }).retryAfterMs;
+  const ms = ownValue(error, "retryAfterMs");
   return typeof ms === "number" ? timerMs(ms) : 0;
 }
 

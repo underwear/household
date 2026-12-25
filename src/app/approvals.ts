@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { HouseholdError, isBranded } from "../core/errors";
+import { HouseholdError, isBranded, ownValue } from "../core/errors";
 import { NotDone, OPEN_STATES, isCard, RESTART_DETAIL, type DoneThen, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
 import { basisBlobs, type ApprovalChange, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import type { Admission, CallerGate } from "./revocations";
@@ -635,11 +635,12 @@ export class ApprovalService {
     try {
       const outcome = await live.executor.execute(live.controller.signal);
       // Read by their brands (`lib`'s classes, a plugin's executor's as core's own).
-      if (isBranded(outcome, "DoneThen") && typeof (outcome as DoneThen).afterwards === "function") return await this.doneThen(id, live, outcome as DoneThen);
+      const afterwards = ownValue(outcome, "afterwards");
+      if (isBranded(outcome, "DoneThen") && typeof afterwards === "function") return await this.doneThen(id, live, { result: ownValue(outcome, "result"), afterwards: afterwards as DoneThen["afterwards"] } as DoneThen);
       live.result = outcome;
       this.end(id, ["executing"], "done", undefined, { result: outcome });
     } catch (error) {
-      const words = (error as { message?: unknown } | null)?.message;
+      const words = ownValue(error, "message");
       if (isBranded(error, "NotDone") && typeof words === "string") this.end(id, ["executing"], "failed", words, undefined, error);
       else this.end(id, ["executing"], "unknown", isBranded(error, "MayHaveHappened") && typeof words === "string" ? words : "The change may have happened. Inspect the account; this request will never execute again.", undefined, error);
     }

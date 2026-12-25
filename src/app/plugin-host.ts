@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import type { Server } from "bun";
 import { join } from "node:path";
 import { z } from "zod";
-import { HouseholdError } from "../core/errors";
+import { brandOf, HouseholdError } from "../core/errors";
 import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel } from "../core/channel";
 import { DoneThen, MayHaveHappened, NotDone } from "../core/approval-records";
 import { inboxKey, parsePlaceKey, petPlaceKey, topicPlaceKey } from "../core/channels";
@@ -811,6 +811,8 @@ export class PluginHost {
 
   private callFailure(entry: Entry, what: string, error: unknown): Error {
     if (error instanceof HouseholdError) return error;
+    // What core reads by its brand (a channel's StatusGone, an executor's outcome) goes on as it is, never as a failure.
+    if (brandOf(error) !== undefined) return error as Error;
     return new PluginFailure(entry.label, this.failureWords(entry, what, error), entry.id);
   }
 

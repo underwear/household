@@ -111,3 +111,46 @@ async function waitPending(s: ReturnType<typeof durable>) {
     await Bun.sleep(5);
   }
 }
+
+test("M-3: a StatusGone a plugin's channel throws keeps its brand through the host's call; a plain error is the plugin's failure; a getter is never run", async () => {
+  const { PluginHost, PortBook, PluginFailure } = await import("../../src/app/plugin-host");
+  const { markerPath, StartMarker } = await import("../../src/app/plugin-breaker");
+  const { FakeChannel } = await import("./fake-channel");
+  const { tempDir } = await import("../helpers");
+  let throwing: unknown;
+  class Gone extends FakeChannel {
+    override async postStatus(): Promise<never> { throw throwing; }
+  }
+  const stateDir = tempDir();
+  const plugins = new PluginHost({
+    stateDir, version: "0.21.3", records: new SqliteStore(":memory:").plugins, log: { info() {}, warn() {}, error() {} }, redact: (value) => value,
+    bundled: [{
+      manifest: { name: "household-plugin-rooms", version: "1.0.0", type: "module", household: { id: "rooms", label: "Rooms", description: "A fixture.", entry: { daemon: "./daemon.ts" }, grants: ["messenger"] } },
+      load: async () => ({ activate: (ctx: import("../../src/core/plugin").PluginContext) => {
+        throwing = new ctx.lib.StatusGone("the post is gone");
+        return { messenger: { reconcile: (wanted: { id: string }[]) => new Map(wanted.map(({ id }) => [id, { channel: new Gone() }])) } };
+      } }),
+    }],
+    reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }), houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: async () => ({}),
+  });
+  plugins.discover();
+  await plugins.prepare({ rooms: { enabled: true } });
+  await plugins.activateAll();
+  const wanted = [{ id: "work/room", key: "room", house: { name: "work", pets: [], features: {} }, config: { kind: "chat-room", chat: "room" } }] as never;
+  const channel = plugins.messengers()[0]!.reconcile(wanted, new Set()).get("work/room")!.channel!;
+  const caught = async () => { try { await channel.postStatus({ kind: "pet-thread", pet: "x" } as never, { state: "over", title: "Done" }); } catch (error) { return error; } return undefined; };
+  expect(isBranded(await caught(), "StatusGone")).toBe(true);
+  expect(rateLimitedMs(await caught())).toBeUndefined();
+  throwing = new Error("its own trouble");
+  expect(await caught()).toBeInstanceOf(PluginFailure);
+  // A brand behind a getter (code of the plugin's) is never run, and reads as no brand.
+  let ran = false;
+  const sneaky = new Error("sneaky");
+  Object.defineProperty(sneaky, HOUSEHOLD_BRAND, { get: () => { ran = true; return "StatusGone"; } });
+  throwing = sneaky;
+  expect(await caught()).toBeInstanceOf(PluginFailure);
+  const retry = Object.defineProperty(Object.assign(new Error("x"), { [HOUSEHOLD_BRAND]: "RateLimited" }), "retryAfterMs", { get: () => { ran = true; return 5; } });
+  expect(rateLimitedMs(retry)).toBe(0);
+  expect(ran).toBe(false);
+  await plugins.stopAll();
+});

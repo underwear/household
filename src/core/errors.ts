@@ -15,7 +15,25 @@ export class OwnerError extends Error {}
 export const HOUSEHOLD_BRAND: unique symbol = Symbol.for("household.brand");
 export type Brand = "RateLimited" | "StatusGone" | "DownloadRefused" | "NotDone" | "MayHaveHappened" | "DoneThen";
 
+/**
+ * `value`'s own property `key` as data, never through a getter (or a proxy) of a plugin's that would run code of its
+ * outside its call; undefined when there is none, it is an accessor, or reading it throws.
+ */
+export function ownValue(value: unknown, key: PropertyKey): unknown {
+  if (!value || (typeof value !== "object" && typeof value !== "function")) return undefined;
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    return descriptor && "value" in descriptor ? descriptor.value : undefined;
+  } catch { return undefined; }
+}
+
+/** The brand `value` carries (an instance of one of `lib`'s classes, or of core's own), read as its own data. */
+export function brandOf(value: unknown): Brand | undefined {
+  const brand = ownValue(value, HOUSEHOLD_BRAND);
+  return typeof brand === "string" && ["RateLimited", "StatusGone", "DownloadRefused", "NotDone", "MayHaveHappened", "DoneThen"].includes(brand) ? brand as Brand : undefined;
+}
+
 /** Whether `value` carries `brand` (an instance of that class of `lib`'s, or of core's own). */
 export function isBranded(value: unknown, brand: Brand): boolean {
-  return !!value && typeof value === "object" && (value as { [HOUSEHOLD_BRAND]?: unknown })[HOUSEHOLD_BRAND] === brand;
+  return brandOf(value) === brand;
 }
