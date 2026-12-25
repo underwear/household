@@ -443,7 +443,9 @@ export class ApprovalService {
         const stopped = live.withdrawnWith === undefined && !live.controller.signal.aborted ? live.executor.unavailable?.() : undefined;
         if (stopped !== undefined) return { refused: "unavailable", words: stopped, closed: false };
         const detail = live.withdrawnWith ?? (error instanceof HouseholdError ? error.message : live.controller.signal.aborted ? `access was revoked or the call was cancelled. Nothing changed.` : "Approval could not be completed. Nothing changed.");
-        this.end(id, ["pending"], "cancelled", detail, { decidedBy, decidedAt: this.now() }, error);
+        // Withdrawn for a cause of its own (its plugin turned off): its card says that cause.
+        const data = live.withdrawnWith !== undefined ? this.store.get(id)?.data : undefined;
+        this.end(id, ["pending"], "cancelled", detail, { decidedBy, decidedAt: this.now(), ...(data ? { data: { ...data, cause: true } } : {}) }, error);
         return { ended: "cancelled", detail };
       }
       // From here to the claim, no wait: nothing can come between the last check and the claim.
