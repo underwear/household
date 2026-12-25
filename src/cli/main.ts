@@ -12,7 +12,8 @@ import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from
 import { attachBundled, offBundled, type BundledRead } from "../app/bundled-kinds";
 import { channelChecks, checkFields } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
-import { releasedImageFor } from "../app/agent-images";
+import { imageSources } from "../app/agent-images";
+import { images } from "./images";
 import { exportHousehold } from "../app/export";
 import { importHousehold } from "../app/import";
 import { abandonImport, withBackupLocks } from "../app/backup-guard";
@@ -69,6 +70,8 @@ const COMMANDS = `  house --version                Household's version (and the 
   house reload                   check the config, then apply it to the running daemon
   house update [<tag>]           install the newest release (or that one) where install.sh put Household; restart to run it
   house doctor                   check images, microsandbox, openssl, the config, the keys, bots and the daemon
+  house images [pull]            each harness's image (pinned by digest in a release) and whether it is downloaded and
+                                 verified; pull downloads and verifies them now (house update does, for a new release)
   house ls                       keys, secrets, workspaces and bots from the config: never a key's or secret's value,
                                  only its last four characters, length and sha256 fingerprint (values are write-only)
   house key add <name> --provider anthropic|openai [--value <value>] [--note <text>]
@@ -249,7 +252,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, sources: reado
 async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
     paths, config, agents: knownAgents(), run: runCommand,
-    released: (tag, contextDir) => releasedImageFor(tag, contextDir), systemTmp: tmpdir(), services: { home: homedir(), platform: process.platform },
+    images: imageSources(), systemTmp: tmpdir(), services: { home: homedir(), platform: process.platform },
   });
   for (const { ok, text, warning } of findings) say(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);
   process.exitCode = findings.every((finding) => finding.ok) ? 0 : 1;
@@ -444,6 +447,7 @@ async function main(argv: string[]): Promise<void> {
   if (command === "status" && args.length === 0) return status(paths);
   if (command === "dashboard" && args.length === 0) return dashboard(paths, !values["no-open"]);
   if (command === "doctor" && args.length === 0) return checkUp(paths, config);
+  if (command === "images" && (args.length === 0 || (args.length === 1 && args[0] === "pull"))) return images(paths, args[0] === "pull");
   // A bot that cannot run holds up nothing else: the daemon's reload says which, and why (its warnings).
   if (command === "reload" && args.length === 0) return notifyDaemon(paths);
   // The old secret files: an agent's key and a bot's token moved into household.yaml.

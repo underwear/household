@@ -11,7 +11,7 @@ import type { Household } from "../core/household";
 import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
-import { placePets, signedOutLine, type Agents, type PlacedPet } from "./agents";
+import { placePets, reservedEnvOf, signedOutLine, type Agents, type PlacedPet } from "./agents";
 import { unavailableWords } from "./channels";
 import { ChannelRegistry, configWarnings, workspaceOwnerProblems } from "./kinds";
 import { readBundled, describedMessengers, offBundled, pluginDoctorFindings, type BundledRead } from "./bundled-kinds";
@@ -24,9 +24,9 @@ import { keptVmLine, leftoverHomeLine, unresolvedHomeLine } from "./deletions";
 import { unreadableAgentsLine } from "./agent-records";
 import { unreadableApprovalsLine } from "./approval-routes";
 import { troubleLine } from "./provider-health";
-import { IMAGE_REGISTRY } from "./agent-images";
+import { imageStatusLine, imageStatuses } from "./agent-images";
+import type { ImageSource } from "../core/image-lock";
 import { agentImage } from "./pet-plane";
-import { VERSION } from "./version";
 import { parkedFindings } from "./parked";
 import { backupFindings } from "./backup-guard";
 import { microvmRuntime, standaloneMsbIsolation } from "./runtime-services";
@@ -50,8 +50,8 @@ export interface DoctorDeps {
   agents: Agents;
   /** Runs a command: its stdout, or why it failed in `stderr`. */
   run: (command: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
-  /** The released image of an agent's build context, or undefined when it is built here; all are built here when absent. */
-  released?: (tag: string, contextDir: string) => Promise<string | undefined>;
+  /** Where each agent image comes from (`imageSources`); all are built here when absent. */
+  images?: (tag: string, contextDir: string) => Promise<ImageSource>;
   /** The msb to check (`resolveMsbExecutable`, outside the shared folders) unless a test says; none: refused. */
   msb?: (args: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
   /** Where msb's config is read from: this process's environment and the platform's files unless a test says. */
@@ -117,12 +117,14 @@ const firstLine = (text: string) => text.split("\n")[0]!.trim();
  * Checks what Household needs, in plain words: Docker (only to build images the release does not publish), openssl, the config (only its owner may read it: it holds
  * the keys and bot tokens; each pet has a key), each configured bot with its messenger (the only network calls), the daemon.
  */
-export async function doctor({ paths, config, agents, run, released, microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services }: DoctorDeps): Promise<Finding[]> {
+export async function doctor({ paths, config, agents, run, images = async () => ({ kind: "build" }), microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services }: DoctorDeps): Promise<Finding[]> {
   const findings: Finding[] = [];
-  const built: string[] = [];
-  for (const agent of agents.values()) if (!(await released?.(agentImage(agent), agent.imageContext))) built.push(agent.name);
-  if (built.length === 0) findings.push({ ok: true, text: `images: release v${VERSION} from ${IMAGE_REGISTRY}, no Docker needed` });
-  else {
+  // Each harness's image: pinned (and whether msb holds it, verified), built here, or not obtainable.
+  const statuses = await imageStatuses([...agents.values()].map((agent) => ({ harness: agent.name, image: agentImage(agent), context: agent.imageContext })), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
+  findings.push(...statuses.filter((status) => status.source.kind !== "build").map(imageStatusLine));
+  const built = statuses.filter((status) => status.source.kind === "build").map((status) => status.harness);
+  if (built.length) {
+    findings.push({ ok: true, text: `images built here: this is a development checkout (${built.join(", ")})` });
     const docker = await run(["docker", "info", "--format", "{{.OperatingSystem}}, Docker {{.ServerVersion}}"]);
     findings.push(
       docker.ok
@@ -168,7 +170,7 @@ export async function doctor({ paths, config, agents, run, released, microsandbo
     registry.attach({ described: () => describedHere, messengers: () => new Map(), needs: (kind) => offBundled(installed, "kind", kind) });
     const kinds = registry.kinds(), platforms = registry.platforms();
     // Read again with them, as the daemon reads it: an HTTP endpoint's fields are checked too, not kept unread.
-    if (describedHere.length) household = await new ConfigStore(paths.configFile, () => kinds).load().catch(() => household!);
+    if (describedHere.length) household = await new ConfigStore(paths.configFile, () => kinds, reservedEnvOf()).load().catch(() => household!);
     const { placed: pets, unavailable } = placePets(agents, household, kinds);
     const houses = household.houses.map((house) => house.name).join(", ") || "none";
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });

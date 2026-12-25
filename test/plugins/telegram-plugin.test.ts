@@ -228,7 +228,7 @@ test("with Telegram's plugin off, a Telegram channel's bot is still its: an inbo
   const yaml = `houses:\n  work:\n    network: {allow: []}\n    features: {inboxes: true}\n    channels:\n      - {kind: telegram-dm, token: "${TOKEN}", chat: ${OWNER}, pets: []}\n`;
   await Bun.write(path, yaml);
   // Read with core's kinds alone (the plugin off, or not there): the channel is closed, its kind unknown.
-  const off = new ConfigStore(path, knownChannelKinds);
+  const off = new ConfigStore(path, knownChannelKinds, []);
   const [house] = (await off.load()).houses;
   expect(house!.channels[0]!.unavailable).toEqual({ cause: "kind" });
   // An inbox on the same bot (another token of it, too) is refused as it is with the plugin on.

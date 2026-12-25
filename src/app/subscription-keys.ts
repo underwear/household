@@ -1,5 +1,5 @@
 import type { AgentKey } from "../core/keys";
-import { subscriptionMarker } from "../core/agent";
+import { sourceUseOf } from "../core/agent";
 import { writeSecrets } from "../infra/secrets";
 import type { PlacedPet } from "./agents";
 import { keySecret } from "./gateway";
@@ -55,10 +55,10 @@ export class SubscriptionKeys {
    * without a token (their bots unready), never the others'.
    */
   async prepare(placed: readonly PlacedPet[], keys: AgentKey[], houses: readonly Pick<House, "name" | "secrets">[] = []) {
-    // Each key a bot runs on that names a sign-in, by the harness whose marker it is (the bot's own).
+    // Each key a bot runs on that names a sign-in, by the harness that accepts the source whose marker it is (the bot's own).
     const byHarness = new Map<string, AgentKey[]>();
     for (const key of keys) {
-      const harness = placed.find((pet) => pet.key === key.name && subscriptionMarker(pet.agent, key.value))?.agent.name;
+      const harness = placed.find((pet) => pet.key === key.name && sourceUseOf(pet.agent, key.value))?.agent.name;
       if (harness) byHarness.set(harness, [...(byHarness.get(harness) ?? []), key]);
     }
     const tokens = new Map<string, string>();

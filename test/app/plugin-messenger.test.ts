@@ -75,7 +75,7 @@ function fixture(valid: (id: string) => boolean = (id) => /^[a-z]+$/.test(id)) {
     "    people:", "      owners: {chat: [boss]}",
     "    channels:", "      - {kind: chat-room, chat: room-1, pets: [sibling]}", "      - {kind: chat-room, chat: lobby, pets: [sibling]}", "",
   ].join("\n"));
-  const config = new ConfigStore(path, registry.kinds);
+  const config = new ConfigStore(path, registry.kinds, []);
   const sent: MessageDraft[] = [];
   const delivery = {
     send: (_house: string, _pet: string, draft: MessageDraft) => { sent.push(draft); return { activity: "idle" as const, queued: 1 }; },

@@ -2,6 +2,7 @@ import { normalizeCommand } from "./terminology";
 import { readFileSync } from "node:fs";
 import type { ApiAnswer, ApiCall } from "../app/daemon";
 import { formatLogLine, formatLogTime, LOG_KINDS, readLog, type LogFilter, type LogKind, type LogPage } from "../app/household-log";
+import { expectedMissesOf, knownAgents } from "../app/agents";
 import { isPetLogSource, PET_LOG_SOURCES, type PetLogView } from "../app/pet-logs";
 import type { ChatWatchStartView, ChatWatchView, HouseView, KeyView, SecretView } from "../app/web-views";
 import { keptVmLine, outcomeLine, type KeptVm } from "../app/deletions";
@@ -388,10 +389,11 @@ async function showLog(paths: Paths, values: MoreValues): Promise<void> {
     for (const line of page.lines) say(formatLogLine(line, !values.follow));
     return page.cursor;
   };
-  const first = readLog(paths.eventLog, { limit: lineCount(values.lines, 50), filter });
+  const expected = expectedMissesOf(knownAgents());
+  const first = readLog(paths.eventLog, { limit: lineCount(values.lines, 50), filter, expected });
   if (first.searchedFrom) note(`searched back to ${formatLogTime(first.searchedFrom, true)}: older lines were not looked at`);
   const cursor = print(first);
-  if (values.follow) await follow(cursor, async (after) => print(readLog(paths.eventLog, { after, limit: 10_000, filter })), 500);
+  if (values.follow) await follow(cursor, async (after) => print(readLog(paths.eventLog, { after, limit: 10_000, filter, expected })), 500);
 }
 
 async function showPetLog(paths: Paths, house: string, pet: string, values: MoreValues): Promise<void> {

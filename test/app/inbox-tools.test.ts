@@ -86,7 +86,7 @@ test("the API refuses an inbox name that carries its address (bots see the name)
  const dir=tempDir(), path=join(dir,"household.yaml");
  writeFileSync(path,[`version: ${CONFIG_VERSION}`,"houses:","  work:","    network: {allow: []}","    features: {inboxes: true}","    pets:","      alice: {}",
    "    channels:",`      - {kind: telegram-private, chat: "100", token: "4242:${"A".repeat(35)}", pets: [alice]}`,"    inboxes: []",""].join("\n"));
- const config=new ConfigStore(path, knownChannelKinds), s=new SqliteStore(':memory:');
+ const config=new ConfigStore(path, knownChannelKinds, []), s=new SqliteStore(':memory:');
  const service=new HouseInboxes(s,{post:async()=>{},pet:()=>{}},async()=>({items:[]}),()=>1_000_000,s.inboxEvents);
  const api=webRoutes({auth:new WebAuth(new SqliteStore(":memory:")),config,agents:knownAgents(),channelKinds:knownChannelKinds(),platforms:knownPlatforms(),
    checks:channelChecks(),apply:async()=>{service.setHouses((await config.load()).houses);},petStates:async()=>[],channelProblem:()=>undefined,

@@ -24,6 +24,16 @@ An older release refuses a config or database a newer one has changed, so restor
 
 If an update finds records of sideworkers or scout runs it cannot read, it keeps them aside, as they were, and runs without them; `house doctor` says how many. Once you have looked, `house migrate forget-unreadable` drops them.
 
+### How Household checks the images bots run on
+
+Every bot runs in a VM booted from its harness's image, which a release downloads from the registry it was published to. A name and a version tag in a registry can be pointed at other files later, by anyone who can publish there, so Household does not trust them. Each release carries the exact digests (content fingerprints) of the images it was built and tested with. Household downloads an image only by its digest, and checks what it got against the digest before any bot starts on it. An image that doesn't match is refused, and Household never falls back to a tag or to some other image.
+
+What this protects against: an image replaced in the registry after the release, and a download altered on its way to you. It doesn't protect against a release that was compromised when it was built: the digests are the ones its build produced.
+
+`house update` downloads and checks the new release's images before it switches to it, so the restart doesn't wait for a download. The first update into a release that pins its images comes from an older `house`, which doesn't do this yet: that once, the images download when Household starts. Once an image has been downloaded, Household keeps it and starts bots without the network. If a pinned image isn't there yet and can't be downloaded (you're offline, the registry is down), the bots on that harness don't start, and Household's log and `house doctor` say why. Each restart or `house reload` tries the download again. `house images` shows each harness's image and whether it is downloaded and verified, and `house images pull` downloads them now.
+
+Running Household from a source checkout is different. A checkout of a release tag, with the images' sources unchanged, pulls them by the digests published with that release, as an installed release does (and builds them from the checkout if it can't). Any other checkout builds them itself, and `house doctor` says so.
+
 ## Run it in the background
 
 To keep Household running after you log out and after a reboot, run `house start` as a launchd service on a Mac or a systemd user service on Linux. The service must:

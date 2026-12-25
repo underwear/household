@@ -2,11 +2,11 @@ import { Deletions } from "../../src/app/deletions";
 import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents, placePets } from "../../src/app/agents";
+import { knownAgents, placePets, reservedEnvOf } from "../../src/app/agents";
 import { channelChecks } from "../../src/app/channel-fields";
 import { petKeys } from "../../src/app/keys";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "../../src/app/credentials";
-import { configCheck } from "../../src/app/kinds";
+import { configCheck, householdConfig } from "../../src/app/kinds";
 import { httpFeatures, withHttpChecks, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
 import { WebAuth } from "../../src/app/web-auth";
 import { webRoutes } from "../../src/app/web-routes";
@@ -24,7 +24,7 @@ const CONFIG = `version: 4\nkeys:\n  claude: {provider: anthropic, value: ${KEY}
 function store(config = CONFIG) {
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, config);
-  return { config: new ConfigStore(path, withHttpKinds, configCheck(knownAgents(), undefined, withHttpPlatforms)), text: () => readFileSync(path, "utf8") };
+  return { config: new ConfigStore(path, withHttpKinds, [], configCheck(knownAgents(), undefined, withHttpPlatforms)), text: () => readFileSync(path, "utf8") };
 }
 
 test("the placeholder is swapped where it stands, or inside Basic credentials; nowhere else", () => {
@@ -40,9 +40,9 @@ test("a secret names exact hosts and a variable of its own", () => {
   expect(secretHost("*.github.com")).toMatchObject({ problem: expect.stringContaining("never a wildcard") });
   expect(secretHost("*")).toMatchObject({ problem: expect.stringContaining("never a wildcard") });
   expect(secretHost("10.0.0.1")).toMatchObject({ problem: expect.stringContaining("not an IP address") });
-  expect(envProblem("GITHUB_TOKEN")).toBeUndefined();
-  for (const reserved of ["HTTPS_PROXY", "ANTHROPIC_API_KEY", "HOUSEHOLD_X", "PATH", "NODE_EXTRA_CA_CERTS"]) expect(envProblem(reserved)).toContain("set by Household");
-  expect(envProblem("github-token")).toContain("A–Z");
+  expect(envProblem("GITHUB_TOKEN", reservedEnvOf())).toBeUndefined();
+  for (const reserved of ["HTTPS_PROXY", "ANTHROPIC_API_KEY", "HOUSEHOLD_X", "PATH", "NODE_EXTRA_CA_CERTS"]) expect(envProblem(reserved, reservedEnvOf())).toContain("set by Household");
+  expect(envProblem("github-token", reservedEnvOf())).toContain("A–Z");
 });
 
 test("secrets live inside a house; values and headers change in place", async () => {
@@ -56,6 +56,13 @@ test("secrets live inside a house; values and headers change in place", async ()
   await expect(config.addSecret("work", "github", { value: "x", hosts: ["a.com"], env: "A" })).rejects.toThrow("already exists");
   await expect(config.addSecret("work", "wild", { value: "x", hosts: ["*.github.com"], env: "A" })).rejects.toThrow("never a wildcard");
   await expect(config.addSecret("work", "proxy", { value: "x", hosts: ["a.com"], env: "HTTPS_PROXY" })).rejects.toThrow("set by Household");
+  // A name a harness keeps for itself, as the Household's config store has them (`householdConfig`): in a secret, in a
+  // capability's key, or written into the file by hand.
+  const live = householdConfig(join(tempDir(), "household.yaml"));
+  await live.createHouse("work");
+  await expect(live.addSecret("work", "harness", { value: "x", hosts: ["a.com"], env: "ANTHROPIC_BASE_URL" })).rejects.toThrow("ANTHROPIC_BASE_URL is set by Household or the agent itself");
+  await expect(live.addSecret("work", "harness", { value: "x", hosts: ["a.com"], env: "CODEX_HOME" })).rejects.toThrow("set by Household");
+  expect(() => live.schemas.capabilityDefinition.parse({ name: "c", keys: [{ secret: "k", via: "vm", env: "OPENAI_API_KEY" }] })).toThrow("set by Household");
   await expect(config.updateSecret("mars", "github", { note: "unknown" })).rejects.toThrow("unknown workspace 'mars'");
   await config.removeSecret("work", "github");
   expect((await config.load()).houses[0]!.secrets ?? []).toEqual([]);

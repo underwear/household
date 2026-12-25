@@ -33,7 +33,7 @@ function setup(bundled: BundledPlugin[]) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port\n  webPort: 0\nkeys: {}\n");
   const ports = new PortBook();
-  const config = new ConfigStore(paths.configFile, knownChannelKinds, (household) => ports.problems(household.daemon, (id) => id));
+  const config = new ConfigStore(paths.configFile, knownChannelKinds, [], (household) => ports.problems(household.daemon, (id) => id));
   const store = new SqliteStore(":memory:");
   const lines: string[] = [];
   const services = testServices(paths, new FakeRuntime());
@@ -137,7 +137,7 @@ function rooms(): BundledPlugin {
 test("a plugin kind's field checks run as its code when a channel is saved; its platform's owners are no problem while it is on; off, both are refused in words", async () => {
   const { paths, deps } = setup([rooms()]);
   const registry = new ChannelRegistry(new Map());
-  const config = new ConfigStore(paths.configFile, registry.kinds, configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }, registry.platforms));
+  const config = new ConfigStore(paths.configFile, registry.kinds, [], configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }, registry.platforms));
   await config.createHouse("work");
   const daemon = await startDaemon({ ...deps, config, channels: registry });
   const post = (body: Record<string, unknown>) => callControl<{ status: number; body: { error?: string } }>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/channels", body: { label: "plain", ...body } });

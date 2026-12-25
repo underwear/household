@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { LOCK_ASSET } from "../app/agent-images";
 import { VERSION } from "../app/version";
 import { HouseholdError } from "../core/errors";
 import { runCommand } from "../infra/process";
@@ -25,12 +26,28 @@ export interface UpdateOptions {
   binary?: string;
   fetchImpl?: typeof fetch;
   log?: (text: string) => void;
+  /**
+   * Downloads and verifies the new release's harness images by digest (its own `house images pull`), so its first start
+   * waits for none; how it went. A failure installs the release all the same: the images download when it starts. Not
+   * run for a release whose SHA256SUMS lists no image lock (one from before images were pinned: it has no such command).
+   */
+  prepull?: (house: string) => Promise<{ ok: boolean; output: string }>;
 }
+
+/** How long `house update` gives the new release's images to download (several hundred MB each, the first time). */
+const PREPULL_MS = 60 * 60_000;
+
+/** The new release's own `house images pull`. */
+const prepullImages = async (house: string) => {
+  const result = await runCommand([house, "images", "pull"], { timeoutMs: PREPULL_MS });
+  return { ok: result.ok, output: `${result.stdout}${result.stderr}`.trim() };
+};
 
 /**
  * `house update`: what install.sh does, from the house it installed. The release is downloaded, checked against its
- * SHA256SUMS, unpacked into `<home>/releases/<tag>`, and `<home>/current` moved to it in one rename; the release
- * before stays, to go back to. A running daemon goes on with its files until it is restarted.
+ * SHA256SUMS, unpacked into `<home>/releases/<tag>`, its harness images downloaded and verified by digest (`prepull`),
+ * and `<home>/current` moved to it in one rename; the release before stays, to go back to. A running daemon goes on
+ * with its files until it is restarted.
  */
 export async function update(options: UpdateOptions = {}, env: Record<string, string | undefined> = process.env): Promise<{ tag: string; changed: boolean }> {
   const log = options.log ?? say;
@@ -52,7 +69,10 @@ export async function update(options: UpdateOptions = {}, env: Record<string, st
   const downloads = options.downloads ?? env.HOUSEHOLD_DOWNLOADS ?? `https://github.com/${REPO}/releases/download`;
   log(`Household ${tag} for ${platform}`);
   const [bytes, sums] = await Promise.all([download(fetchImpl, `${downloads}/${tag}/${archive}`), download(fetchImpl, `${downloads}/${tag}/SHA256SUMS`)]);
-  const expected = new TextDecoder().decode(sums).split("\n").find((line) => line.endsWith(`  ${archive}`) || line.endsWith(` ${archive}`))?.split(/\s+/)[0];
+  const sumLines = new TextDecoder().decode(sums).split("\n");
+  const expected = sumLines.find((line) => line.endsWith(`  ${archive}`) || line.endsWith(` ${archive}`))?.split(/\s+/)[0];
+  // A release with images pinned by digest publishes its lock beside the archives; one before (a rollback) has none.
+  const pinned = sumLines.some((line) => line.trim().split(/\s+\*?/)[1] === LOCK_ASSET);
   if (!expected) throw new HouseholdError(`SHA256SUMS of ${tag} has no line for ${archive}`);
   if (new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== expected) throw new HouseholdError(`${archive} does not match its checksum: not installed`);
 
@@ -66,6 +86,12 @@ export async function update(options: UpdateOptions = {}, env: Record<string, st
     renameSync(join(staging, `household-${tag}-${platform}`), join(releases, tag));
     const ok = await runCommand([join(releases, tag, "bin", "house"), "--version"]);
     if (!ok.ok) throw new HouseholdError(`the downloaded workspace does not run; ${previous} stays current`);
+    if (pinned) {
+      log("Downloading and verifying its harness images (minutes, the first time)…");
+      const images = await (options.prepull ?? prepullImages)(join(releases, tag, "bin", "house"));
+      for (const line of images.output.split("\n").filter(Boolean)) log(`  ${line}`);
+      if (!images.ok) log("! Its images could not all be downloaded now: they download when Household next starts");
+    }
     // One rename: a link swapped over another, never a moment without one.
     symlinkSync(join("releases", tag), join(home, "current.new"));
     renameSync(join(home, "current.new"), join(home, "current"));

@@ -3,6 +3,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } fr
 import osDefault, * as osModule from "node:os";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import type { SourceUse, SubscriptionMarker } from "../src/core/agent";
 import { channelKey, inboxKey, parsePlaceKey, petPlaceKey } from "../src/core/channels";
 import type { Clock } from "../src/core/clock";
 import { HouseholdError } from "../src/core/errors";
@@ -196,4 +197,12 @@ export function listenerCount(signal: AbortSignal): () => number {
   signal.addEventListener = ((...args: Parameters<AbortSignal["addEventListener"]>) => { count++; add(...args); }) as AbortSignal["addEventListener"];
   signal.removeEventListener = ((...args: Parameters<AbortSignal["removeEventListener"]>) => { count--; remove(...args); }) as AbortSignal["removeEventListener"];
   return () => count;
+}
+
+/**
+ * A harness's use of a credential source of no vendor (`AgentAdapter.accepts`): its keys' marker (`prefix`, then the
+ * account `account` reads), what people call them, and what its bots do without a token. No placeholders, no wire.
+ */
+export function fakeSourceUse(source: string, marker: SubscriptionMarker, withoutToken: SourceUse["withoutToken"]): SourceUse {
+  return { source, marker, kind: "sign-in", env: () => ({}), wire: [], withoutToken };
 }

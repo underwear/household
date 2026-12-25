@@ -2,7 +2,7 @@ import { Deletions } from "../../src/app/deletions";
 import { expect, test } from "bun:test";
 import { appendFileSync, existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents } from "../../src/app/agents";
+import { expectedMissesOf, knownAgents } from "../../src/app/agents";
 import { channelChecks } from "../../src/app/channel-fields";
 import { formatLogLine, logLine, readLog } from "../../src/app/household-log";
 import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
@@ -226,7 +226,7 @@ function routes(petLog?: Parameters<typeof webRoutes>[0]["petLog"]) {
   const eventLog = logFile(daemon("house work created"), deny, request);
   return webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")),
-    config: new ConfigStore(configFile, knownChannelKinds, configCheck(knownAgents())),
+    config: new ConfigStore(configFile, knownChannelKinds, [], configCheck(knownAgents())),
     agents: knownAgents(),
     channelKinds: knownChannelKinds(),
     platforms: knownPlatforms(),
@@ -277,9 +277,11 @@ test("a pet's VM logs: by source, 409 while its VM is not running, 404 for no su
 });
 
 test("Claude Code's managed-settings 404 on every start is no problem; another 404 still is", () => {
-  const settings = logLine({ ...request, target: "api.anthropic.com:443/api/claude_code/settings", status: 404 } as never);
+  // Each harness declares the misses it takes in its stride (`AgentAdapter.expectedMisses`).
+  const expected = expectedMissesOf(knownAgents());
+  const settings = logLine({ ...request, target: "api.anthropic.com:443/api/claude_code/settings", status: 404 } as never, expected);
   expect(settings?.level).toBe("info");
-  expect(logLine({ ...request, target: "api.anthropic.com:443/v1/messages", status: 404 } as never)?.level).toBe("warn");
+  expect(logLine({ ...request, target: "api.anthropic.com:443/v1/messages", status: 404 } as never, expected)?.level).toBe("warn");
 });
 
 test("the gateway's own 426 to a WebSocket is no problem (the client uses HTTPS instead); a host's own 426 still is", () => {

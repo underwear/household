@@ -26,7 +26,10 @@ import type { Opened } from "../../src/app/chat";
 import { WebChannel } from "../../src/channel-adapters/web";
 import { ConfigStore } from "../../src/infra/config-store";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
-import { capabilityDefinitionSchema } from "../../src/infra/config-schema";
+import { configSchemas } from "../../src/infra/config-schema";
+
+/** A capability as the config store checks it (with no harness's reserved names: none matter here). */
+const capabilityDefinitionSchema = configSchemas([]).capabilityDefinition;
 import { callControl, serveControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
@@ -82,7 +85,7 @@ function setup() {
   // The kinds the daemon knows (core's, and the plugins' on, as it attaches its plugin host): what the config is read with.
   // Before it starts, the bundled messengers' as they describe themselves (Telegram's kinds: a config written first).
   const registry = bundledRegistry();
-  const config = new ConfigStore(paths.configFile, registry.kinds);
+  const config = new ConfigStore(paths.configFile, registry.kinds, []);
   const runtime = new FakeRuntime();
   const agents = knownAgents();
   const store = new SqliteStore(":memory:");
@@ -827,7 +830,7 @@ test("pets come up; the house gets the hosts its pets' keys go to; each pet's ke
 });
 
 /** A harness like Claude Code's under another name, its session in a file of its own (one a reset would clear). */
-const tester = (withoutToken: "empty" | "refuse" = "empty", own: Partial<AgentAdapter> = {}): AgentAdapter => ({ ...claudeCodeTmux, name: "tester", sessionFile: ".tester-session", subscription: { ...claudeCodeTmux.subscription!, withoutToken }, ...own });
+const tester = (withoutToken: "empty" | "refuse" = "empty", own: Partial<AgentAdapter> = {}): AgentAdapter => ({ ...claudeCodeTmux, name: "tester", sessionFile: ".tester-session", accepts: [{ ...claudeCodeTmux.accepts![0]!, withoutToken }], ...own });
 
 /** What the daemon's status says each bot that cannot run as configured needs, and which run on their last working settings. */
 const placement = async (paths: ReturnType<typeof resolvePaths>) => {

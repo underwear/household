@@ -149,7 +149,7 @@ test("two crash loops soon after starting, from no plugin's code: the third star
   }
   // Household stopped: `house plugin disable` turns it off in household.yaml itself.
   writeFileSync(paths.configFile, readFileSync(paths.configFile, "utf8").replace("    enabled: true\n", "    enabled: true # on for now\n"));
-  expect(await runPlugins(paths, new ConfigStore(paths.configFile, knownChannelKinds), "plugin", ["disable", "quiet"], {})).toBe(true);
+  expect(await runPlugins(paths, new ConfigStore(paths.configFile, knownChannelKinds, []), "plugin", ["disable", "quiet"], {})).toBe(true);
   expect(readFileSync(paths.configFile, "utf8")).toContain("  quiet:\n    enabled: false # on for now\n");
 }, 60_000);
 

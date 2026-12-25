@@ -11,7 +11,7 @@ import { NAME_PATTERN } from "../core/names";
 import { blueprintCapabilities, blueprintInstallHosts, blueprintNetwork, routineBlocker, routineFor, scoutBase, scoutBaseChanges, scoutKeys, scoutNetworkWords, scoutProblems, staleDraftMessage, type CapabilityDefinition, type ScoutBase, type ScoutDefinition } from "../core/scouts";
 import { formatAllowEntry, isAllowed, type AllowEntry } from "../core/network-policy";
 import type { PetIdentity } from "../infra/agent-api";
-import { capabilityDefinitionSchema, scoutDefinitionSchema } from "../infra/config-schema";
+import { scoutDefinitionSchema } from "../infra/config-schema";
 import { capabilityDefinitionInput, NotFoundError, ScoutRevisionError, scoutDefinitionInput, type ConfigStore } from "../infra/config-store";
 import type { McpTool } from "../infra/mcp-server";
 import type { KeyValueStore } from "../infra/sqlite-store";
@@ -297,7 +297,7 @@ export class ScoutDrafts {
       if (!parsed.success) throw new HouseholdError(z.prettifyError(parsed.error));
       const definition: DraftedScout = { name, ...(parsed.data.title ? { title: parsed.data.title } : {}), ...(parsed.data.emoji ? { emoji: parsed.data.emoji } : {}), description: parsed.data.description, instructions: parsed.data.instructions, capabilities: parsed.data.capabilities };
       if (own) {
-        const setup = capabilityDefinitionSchema.safeParse(capabilityDefinitionInput(own));
+        const setup = this.deps.config.schemas.capabilityDefinition.safeParse(capabilityDefinitionInput(own));
         if (!setup.success) throw new HouseholdError(`setup: ${z.prettifyError(setup.error)}`);
         // A list the bot emptied stays said ([]): a draft that names none keeps the current ones (`compose`).
         own = { ...setup.data as CapabilityDefinition, ...(own.installHosts ? { installHosts: own.installHosts } : {}) };

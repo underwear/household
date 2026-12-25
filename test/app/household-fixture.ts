@@ -35,7 +35,8 @@ export function fakeHarness(name = FAKE_HARNESS): AgentAdapter {
     models: ["small"],
     defaultModel: "small",
     providers: ["anthropic"],
-    useKey: () => ({ kind: "API key", env: { FAKE_KEY: "fake-key-placeholder" }, wire: [] }),
+    keys: [{ provider: "anthropic", kind: "API key", match: { prefix: "" }, env: { FAKE_KEY: "fake-key-placeholder" }, wire: [] }],
+    keyProblem: "not a key",
     credentialHeaders: [],
     isReady: async (exec) => {
       const { output } = await exec(["screen"]);

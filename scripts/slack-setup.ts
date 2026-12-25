@@ -6,7 +6,7 @@
 import { parseArgs } from "node:util";
 import { stat } from "node:fs/promises";
 import { api } from "../src/cli/commands";
-import { ConfigStore } from "../src/infra/config-store";
+import { householdConfig } from "../src/app/kinds";
 import { resolvePaths } from "../src/infra/paths";
 
 const KIND = "slack-private";
@@ -32,7 +32,7 @@ try {
   const found = await api<{ chat: string; owner: string; url: string }>(paths, "POST", "/api/plugins/slack/setup/resolve-chat", { house: workspace ?? "slack-setup", kind: KIND, fields, member: values.user });
   if (values.apply) {
     if (!workspace || !botNames) throw new Error("--apply requires --workspace and --bots");
-    const household = await new ConfigStore(paths.configFile).load();
+    const household = await householdConfig(paths.configFile).load();
     const house = household.houses.find((each) => each.name === workspace);
     if (!house) throw new Error("Workspace not found");
     const pets = botNames.split(",").map((value) => value.trim()).filter(Boolean);
