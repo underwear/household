@@ -8,7 +8,7 @@ import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
 import { buildConnectors, ConnectorNotWorking, connectionGone, connectorKinds, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
 import { ProviderHealth, toolsKey, type ProviderTrouble } from "./provider-health";
-import { petContainer } from "../core/names";
+import { PET_NAME_PATTERN, petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { Poller } from "../infra/inbox-pollers";
@@ -2062,6 +2062,14 @@ export async function startDaemon(deps: DaemonDeps) {
     // One snapshot of what to delete: its names' access is revoked, and exactly those intents are carried out. One
     // asked while the revocation is published waits for the next reload (held back meanwhile: still in force). An intent
     // whose name is another's now ends first, before anything of anyone's access changes.
+    // A bot's deletion under a name no bot can have is complete as it is: Household 0.21's removal of a workspace plans
+    // one for each name its connectors' lists bind, the mark of a fail-closed entry among them (p4-design.md §7.2).
+    // Nothing of it exists to delete: ended, nothing touched, said once.
+    for (const intent of deletions.active()) {
+      if (roleOfIntent(intent) !== "bot" || PET_NAME_PATTERN.test(intent.pet)) continue;
+      deletions.done(intent.id);
+      events.info(`a deletion in workspace ${intent.house} names no bot (${JSON.stringify(intent.pet)}): an older Household asked it for a connection's placeholder; nothing to delete, so it ends here`);
+    }
     const snapshot = deletions.active().filter((intent) => {
       if (roleOfIntent(intent) === "scout" || !superseded(intent)) return true;
       supersede(intent);
