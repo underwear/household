@@ -40,7 +40,7 @@ function blank() {
 
 test("export lists every plugin with its data's version: bundled ones, local ones (an override standing for its bundled id), never a removed one", async () => {
   const { paths, deps, lines } = blank();
-  await new ConfigStore(paths.configFile, knownChannelKinds).createHouse("work");
+  await new ConfigStore(paths.configFile, knownChannelKinds, []).createHouse("work");
   const store = new SqliteStore(paths.database);
   store.plugins.put({ id: "notes", version: "0.3.1", digest: "sha256:x", grants: ["storage"], override: false, addedAt: 1 });
   store.plugins.put({ id: "chat", version: "2.1.0-dev", digest: "sha256:y", grants: [], override: true, addedAt: 1 });

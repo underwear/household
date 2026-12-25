@@ -96,7 +96,8 @@ beforeAll(async () => {
     ...claudeCodeTmux, name: house, imageContext: context, models: ["fixture"], defaultModel: "fixture", dialogs: undefined,
     env: ({ eventsUrl, mcpUrl }) => ({ HOUSEHOLD_EVENTS_URL: eventsUrl, HOUSEHOLD_MCP_URL: mcpUrl, FIXTURE_ENTRYPOINT_ID: house }),
     credentialHeaders: [{ target, headers: ["authorization", "x-api-key"] }],
-    useKey: () => ({ kind: "fixture", env: { FIXTURE_API_KEY: "placeholder" }, wire: [{ target, header: "authorization", prefix: "Bearer " }] }),
+    keys: [{ provider: "anthropic", kind: "fixture", match: { prefix: "" }, env: { FIXTURE_API_KEY: "placeholder" }, wire: [{ target, header: "authorization", prefix: "Bearer " }] }],
+    keyProblem: "not a key",
     isReady: async (run) => ({ ready: (await run(["sh", "-c", 'test "$(cat /tmp/ready)" = "$FIXTURE_ENTRYPOINT_ID" && kill -0 "$(cat /tmp/main.pid)"'])).ok }),
     dialogVisible: async () => false,
     send: async (run, text) => (await run(["sh", "-c", 'kill -0 "$(cat /tmp/main.pid)" && mkdir -p "$HOME/memory" && cat >> "$HOME/memory/inbox"'], text)).ok ? { status: "sent" } : { status: "refused", reason: "fixture workload is not running" },
@@ -110,7 +111,7 @@ beforeAll(async () => {
     // Telegram's channel opens through its plugin (the daemon's host), over the fake Bot API.
     const tg = telegramDaemonDeps(telegram!.url, { state: store!, events: new EventLog(paths.eventLog, () => {}) });
     return {
-    paths, config: new ConfigStore(paths.configFile, tg.channels.kinds), agents: new Map([[house, agent]]),
+    paths, config: new ConfigStore(paths.configFile, tg.channels.kinds, []), agents: new Map([[house, agent]]),
     network: new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, proxyPort: proxyPort!, relayPort: relayPort!, upstreamCa: readFileSync(tls.files.caCert, "utf8"), gate: revocations }),
     revocations,
     pets: new PetPlane(runtime!, join(paths.tlsDir, "ca.crt"), instanceId(paths.stateDir), 30_000, { host: runtime!.host, proxyPort: proxyPort!, relayPort: relayPort!, tokenFor: (identity) => tokens.tokenFor(identity) }),
@@ -285,7 +286,7 @@ test.skipIf(!enabled)("a shared folder is mounted at /volumes/<name>, read-only 
 
 test.skipIf(!enabled)("recreating a VM restores configured system dependencies even when HOME says setup was complete", async () => {
   const setup = 'set -eu\nsudo sh -c \'printf "#!/bin/sh\\nprintf restored\\n" > /usr/local/bin/qa-restored; chmod 755 /usr/local/bin/qa-restored\'\necho installed >> "$HOME/restoration-count"\n';
-  await new ConfigStore(paths.configFile, withBundledKinds).updatePetEnvironment(house, "probe", { setup });
+  await new ConfigStore(paths.configFile, withBundledKinds, []).updatePetEnvironment(house, "probe", { setup });
   await removeByName(runtime!, pet);
   await callControl(paths.socket, "/reload");
   expect(await exec(["/usr/local/bin/qa-restored"])).toBe("restored");

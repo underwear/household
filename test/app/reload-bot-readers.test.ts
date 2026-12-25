@@ -116,7 +116,7 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
     }
   };
   // The daemon's own config store; a reload can be held between its read of the config and its apply (`holdReloads`).
-  const config = new ConfigStore(paths.configFile, telegram.channels.kinds);
+  const config = new ConfigStore(paths.configFile, telegram.channels.kinds, []);
   let gate: Promise<void> | undefined;
   let held = 0;
   const loadWithDigest = config.loadWithDigest.bind(config);
@@ -460,7 +460,7 @@ test("a CLI-style write through its own config store, then a reload asked for wh
   const first = askReload();
   await waitFor(hold.reached, 5000); // a reload under way
   // `house channel add` writes the config itself, then asks for a reload, which queues behind the one under way.
-  await new ConfigStore(paths.configFile, withBundledKinds).addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] });
+  await new ConfigStore(paths.configFile, withBundledKinds, []).addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] });
   const second = askReload();
   // Stopped at the request, not when the queued reload gets to run (the one under way still waits).
   await waitFor(() => api.calls.length > 0 && hold.reached(), 2000);
@@ -487,7 +487,7 @@ test("a queued request for a bot a CLI-style write gives away, asked for while a
   const hold = holdReloads();
   const first = askReload();
   await waitFor(hold.reached, 5000);
-  await new ConfigStore(paths.configFile, withBundledKinds).addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] });
+  await new ConfigStore(paths.configFile, withBundledKinds, []).addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] });
   const second = askReload();
   expect(await queued).toBe("workspace work's channel Telegram Bot Group uses this bot now: the setup cannot watch it");
   hold.open();

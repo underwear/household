@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { actionOf, HOME, program, short, shortPath } from "../../src/agent-adapters/claude-code-tmux/actions";
 import { BASH_DESCRIPTIONS, claudeCodeTmux, inputBox, isClaudeReady, modeMismatch, PLACEHOLDER_API_KEY, PLACEHOLDER_TOKEN } from "../../src/agent-adapters/claude-code-tmux";
-import type { Exec } from "../../src/core/agent";
+import { dialogLimit, keyUse, type Exec } from "../../src/core/agent";
 import { DIALOG_WAIT_MS } from "../../src/app/chat";
 import { MCP_SERVER } from "../../src/core/instructions";
 
@@ -52,20 +52,20 @@ test("provisioning: CA trust in env; the key's placeholder by its kind, the real
   const mcpProxy = { host: "mcp-proxy.anthropic.com", port: 443 };
   expect(claudeCodeTmux.credentialHeaders).toEqual([{ target: anthropic, headers: ["authorization", "x-api-key"] }, { target: mcpProxy, headers: ["authorization", "x-api-key"] }]); // all stripped
   // A subscription's OAuth token (`claude setup-token`): Bearer; an API key: x-api-key. The value is never in env.
-  expect(claudeCodeTmux.useKey("anthropic", "sk-ant-oat01-real")).toEqual({
+  expect(keyUse(claudeCodeTmux, "anthropic", "sk-ant-oat01-real")).toEqual({
     kind: "subscription",
     env: { CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN },
     wire: [{ target: anthropic, header: "authorization", prefix: "Bearer " }],
   });
-  expect(claudeCodeTmux.useKey("anthropic", "sk-ant-api03-real")).toEqual({
+  expect(keyUse(claudeCodeTmux, "anthropic", "sk-ant-api03-real")).toEqual({
     kind: "API key",
     env: { ANTHROPIC_API_KEY: PLACEHOLDER_API_KEY },
     wire: [{ target: anthropic, header: "x-api-key", prefix: "" }],
   });
-  const unknown = claudeCodeTmux.useKey("anthropic", "hunter2-not-a-key");
+  const unknown = keyUse(claudeCodeTmux, "anthropic", "hunter2-not-a-key");
   expect(unknown).toEqual({ problem: expect.stringContaining("not an Anthropic key") });
   expect(JSON.stringify(unknown)).not.toContain("hunter2"); // never repeats the value
-  expect(claudeCodeTmux.useKey("openai", "sk-x")).toEqual({ problem: "claude-code-tmux runs on anthropic keys, not openai" });
+  expect(keyUse(claudeCodeTmux, "openai", "sk-x")).toEqual({ problem: "claude-code-tmux runs on anthropic keys, not openai" });
   // claude's question about an API key counts as a dialog on screen (should it come anyway).
   expect(inputBox("Detected a custom API key in your environment\n❯ 1. Yes")).toBeUndefined();
   expect(claudeCodeTmux.home).toBe("/home/agent");
@@ -363,6 +363,9 @@ test("hooks come from a root-owned --settings file for all supported events, thr
     expect(hooks).toEqual([expected] as never);
   }
   expect(settings.hooks.PermissionRequest[0].hooks[0].timeout).toBeGreaterThan(DIALOG_WAIT_MS / 1000 + 30);
+  // The adapter declares that limit, so Household's own wait stays below it (`dialogLimit`).
+  expect(claudeCodeTmux.dialogWaitMs).toBe(settings.hooks.PermissionRequest[0].hooks[0].timeout * 1000);
+  expect(dialogLimit(claudeCodeTmux)).toBeGreaterThanOrEqual(DIALOG_WAIT_MS);
   // Root-owned, so old homes get them too: Household's tools never ask, auto mode's opt-in never shows.
   expect(settings.permissions).toEqual({ allow: ["mcp__household"] });
   expect(settings.skipAutoPermissionPrompt).toBe(true);

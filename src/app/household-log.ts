@@ -1,3 +1,4 @@
+import { expectedMiss, type ExpectedMiss } from "../core/agent";
 import type { Subject } from "../core/egress";
 import { formatCursor, parseCursor } from "../core/log-cursor";
 import { describeAgent, escapeControls, EVENT_LOG_ROTATION, repeats, type HouseholdEvent } from "../infra/event-log";
@@ -59,14 +60,6 @@ const PET_IN_MESSAGE = /\b(?:bot|pet) '?([a-z][\w-]*)\/([a-z][\w-]*)/;
 const HOUSE_IN_MESSAGE = /\b(?:workspace|house) '?([a-z][\w-]*)/;
 
 /**
- * Answers a harness gets on every start and takes in its stride, so no problem: Claude Code asks for its account's
- * managed settings, and an account with none gets a 404.
- */
-const EXPECTED_MISSES = [{ status: 404, method: "GET", target: /^api\.anthropic\.com(?::443)?\/api\/claude_code\/settings$/ }];
-const expectedMiss = (event: { status: number; method: string; target: string }) =>
-  EXPECTED_MISSES.some((miss) => miss.status === event.status && miss.method === event.method && miss.target.test(event.target));
-
-/**
  * The house of a logged subject. A line written before agent subjects (`scout` and `household` kinds) names its
  * house as `name`, as a house's own does: events.jsonl keeps them.
  */
@@ -74,8 +67,11 @@ function houseOf(subject: Subject): string {
   return "house" in subject ? subject.house : (subject as { name: string }).name;
 }
 
-/** An event as a log line; undefined for a record that is no event. */
-export function logLine(event: HouseholdEvent): LogEvent | undefined {
+/**
+ * An event as a log line; undefined for a record that is no event. `expected`: answers the harnesses take in their
+ * stride (`AgentAdapter.expectedMisses`), shown as no problem.
+ */
+export function logLine(event: HouseholdEvent, expected: readonly ExpectedMiss[] = []): LogEvent | undefined {
   if (event.type === "daemon") {
     const pet = PET_IN_MESSAGE.exec(event.message);
     const house = pet?.[1] ?? HOUSE_IN_MESSAGE.exec(event.message)?.[1];
@@ -95,7 +91,7 @@ export function logLine(event: HouseholdEvent): LogEvent | undefined {
       // The gateway's own 426 to a WebSocket tells the client to use HTTPS, which it then does: no problem. A host's
       // own 426 is shown as any other.
       const refusedWebSocket = event.status === 426 && event.reason === WEBSOCKET_REFUSED;
-      const level = event.status >= 500 ? "error" : event.status >= 400 && !refusedWebSocket && !expectedMiss(event) ? "warn" : "info";
+      const level = event.status >= 500 ? "error" : event.status >= 400 && !refusedWebSocket && !expectedMiss(expected, event) ? "warn" : "info";
       return { at: event.ts, kind: "network", level, ...whose, text: escapeControls(`${event.method} ${event.target} → ${event.status}${event.swapped ? " · credential filled in" : ""}${why}`) };
     }
     const level = event.verdict === "ALLOW" ? "info" : event.verdict === "DENY" ? "warn" : "error";
@@ -114,11 +110,11 @@ export function matches(line: LogEvent, filter: LogFilter): boolean {
 }
 
 /** The lines that fit the filter; `seen` gets the time of the first event read, fitting or not. */
-function parse(lines: FileLine[], filter: LogFilter, seen?: (at: string) => void): LogLine[] {
+function parse(lines: FileLine[], filter: LogFilter, expected: readonly ExpectedMiss[], seen?: (at: string) => void): LogLine[] {
   const fit: LogLine[] = [];
   for (const raw of lines) {
     try {
-      const line = logLine(JSON.parse(raw.text) as HouseholdEvent);
+      const line = logLine(JSON.parse(raw.text) as HouseholdEvent, expected);
       if (!line) continue;
       if (seen) {
         seen(line.at);
@@ -139,23 +135,23 @@ const last = <T>(lines: T[], count: number): T[] => (count > 0 ? lines.slice(-co
  * Reads the Household log (events.jsonl and its rotated files). Without `after`: the last `limit` lines that fit
  * the filter, looking back as far as the scan's budget allows. With `after` (a page's cursor): what was appended
  * since, up to `limit` (the newest), and the cursor after it; it goes on through a rotation, and a log replaced
- * meanwhile is read from its start.
+ * meanwhile is read from its start. `expected`: as `logLine`'s.
  */
-export function readLog(path: string, { after, limit, filter = {} }: { after?: string; limit: number; filter?: LogFilter }, scan = SCAN): LogPage {
+export function readLog(path: string, { after, limit, filter = {}, expected = [] }: { after?: string; limit: number; filter?: LogFilter; expected?: readonly ExpectedMiss[] }, scan = SCAN): LogPage {
   const count = Math.max(0, Math.floor(limit));
   if (after === undefined) {
     let found: LogLine[] = [];
     let oldest: string | undefined;
     const { end, complete } = readBackward(path, scan, (lines) => {
       if (count === 0) return true;
-      found = [...parse(lines, filter, (at) => (oldest = at)), ...found];
+      found = [...parse(lines, filter, expected, (at) => (oldest = at)), ...found];
       return found.length >= count;
     });
     const short = !complete && found.length < count && oldest !== undefined;
     return { lines: last(found, count), cursor: formatCursor(end), ...(short ? { searchedFrom: oldest } : {}) };
   }
   const { lines, next } = readForward(path, scan, parseCursor(after));
-  const fit = parse(lines, filter);
+  const fit = parse(lines, filter, expected);
   const skipped = Math.max(0, fit.length - count);
   return { lines: last(fit, count), cursor: formatCursor(next), ...(skipped ? { skipped } : {}) };
 }

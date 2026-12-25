@@ -51,9 +51,9 @@ test("bridge paginates account-native models without inference and adapter refus
   expect(seen.methods).not.toContain("turn/start");
   const commands: string[][] = [];
   const exec = async (command: string[], stdin?: string) => { commands.push(command); expect(stdin).toBeUndefined(); const response = await env.call(); return { ok: response.ok, output: await response.text() }; };
-  expect((await codexAppServer.listModels!(exec, { name: "one", provider: "openai", value: "codex-chatgpt:account-one" })).map(({ id }) => id)).toEqual(["gpt-6-astra", "gpt-6-luna"]);
-  await expect(codexAppServer.listModels!(exec, { name: "two", provider: "openai", value: "codex-chatgpt:account-two" })).rejects.toThrow("unavailable for this account");
-  await expect(codexAppServer.listModels!(exec, { name: "api", provider: "openai", value: "sk-actual-secret-not-forwarded" })).rejects.toThrow("unavailable for this account");
+  expect((await codexAppServer.listModels!(exec, { provider: "openai", kind: "subscription", account: "account-one" })).map(({ id }) => id)).toEqual(["gpt-6-astra", "gpt-6-luna"]);
+  await expect(codexAppServer.listModels!(exec, { provider: "openai", kind: "subscription", account: "account-two" })).rejects.toThrow("unavailable for this account");
+  await expect(codexAppServer.listModels!(exec, { provider: "openai", kind: "API key" })).rejects.toThrow("unavailable for this account");
   expect(JSON.stringify(commands)).not.toContain("sk-actual-secret");
 });
 

@@ -22,7 +22,7 @@ import { assertName } from "../core/names";
 import { DEFAULT_SECRET_HEADER, KEY_MOVED, SECRET_MOVED, secretMoves, type Secret } from "../core/secrets";
 import { allowEntryError, formatAllowEntry, parseAllowEntry, parseEndpoint, sameEndpoint, type AllowEntry } from "../core/network-policy";
 import { workspaceProblems } from "../core/workspace-problems";
-import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, unknownKindIssue, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, capabilityDefinitionSchema } from "./config-schema";
+import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, unknownKindIssue, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, configSchemas, type ConfigSchemas } from "./config-schema";
 import { withFileLock } from "./file-lock";
 import { CONFIG_MIGRATIONS, CONFIG_VERSION, type ConfigMigration } from "./config-migrations";
 import { configVersionOf, setConfigVersion, setIn, unshared } from "./yaml-doc";
@@ -147,6 +147,9 @@ export class ConfigStore {
   /**
    * `kinds`: the channel kinds whose adapters read their channels' own fields (the registry's, `knownChannelKinds`), asked
    * each time a config is read or written; a channel of any other kind is kept as written, unavailable. `check`: what the schema cannot tell (the app's).
+   * `reservedEnv`: the environment variable name prefixes the harnesses keep for themselves (`envProblem`), which no
+   * secret or capability key may take: required, so no store forgets them (the app's `householdConfig` gives the
+   * harnesses'; a test that needs none passes `[]`).
    * `allocations`: what runs in a workspace besides its configured bots (the daemon's sideworkers and scout runs, with
    * their names: core/agent-records.ts `workspaceAllocations`), for an edit's checks; none: nothing does.
    */
@@ -160,9 +163,13 @@ export class ConfigStore {
   constructor(
     private readonly path: string,
     private readonly kinds: () => ChannelKinds,
+    readonly reservedEnv: readonly string[],
     private readonly check: (household: Household) => string[] = () => [],
     private readonly allocations?: (house: string) => ResourceAllocation[],
-  ) {}
+  ) { this.schemas = configSchemas(reservedEnv); }
+
+  /** The schemas it checks a config and a capability with, for its `reservedEnv`. */
+  readonly schemas: ConfigSchemas;
 
   /**
    * A config's revision: how many writes the file has had from any store (`writeCount`, the daemon's, the CLI's, an
@@ -296,7 +303,7 @@ export class ConfigStore {
     const doc = parseDocument(text);
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}`);
     if (configVersionOf(doc) > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household`);
-    return this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds()), text, count);
+    return this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds(), this.schemas), text, count);
   }
 
   /** The config, read under the lock: never an edit half done. */
@@ -545,7 +552,7 @@ export class ConfigStore {
 
   async addCapability(house: string, definition: CapabilityDefinition): Promise<Household> {
     const raw = capabilityDefinitionInput(definition);
-    capabilityDefinitionSchema.parse(raw);
+    this.schemas.capabilityDefinition.parse(raw);
     return this.edit((doc, household) => {
       if (knownHouse(household, house).capabilities?.some(capability => capability.name === definition.name)) throw new HouseholdError(`capability '${definition.name}' already exists`);
       append(doc, ["houses", house, "capabilities"], raw);
@@ -556,7 +563,7 @@ export class ConfigStore {
   async updateCapability(house: string, name: string, definition: CapabilityDefinition): Promise<Household> {
     if (definition.name !== name) throw new HouseholdError("A capability's name cannot be changed");
     const raw = capabilityDefinitionInput(definition);
-    capabilityDefinitionSchema.parse(raw);
+    this.schemas.capabilityDefinition.parse(raw);
     return this.edit((doc, household) => {
       const index = knownHouse(household, house).capabilities?.findIndex(capability => capability.name === name) ?? -1;
       if (index < 0) throw new NotFoundError(`unknown capability '${house}/${name}'`);
@@ -603,7 +610,7 @@ export class ConfigStore {
     scoutDefinitionSchema.parse(raw);
     if (own && own.owner !== definition.name) throw new HouseholdError(`capability '${own.name}' is not the own capability of scout '${definition.name}'`);
     const ownRaw = own && capabilityDefinitionInput(own);
-    if (ownRaw) capabilityDefinitionSchema.parse(ownRaw);
+    if (ownRaw) this.schemas.capabilityDefinition.parse(ownRaw);
     return this.edit((doc, household) => {
       const found = knownHouse(household, house), index = found.scouts?.findIndex(scout => scout.name === definition.name) ?? -1;
       const changes = expected ? scoutBaseChanges(expected, scoutBase(found, definition.name), definition.name) : [];
@@ -1024,7 +1031,7 @@ export class ConfigStore {
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}${wildcardHint(doc.errors[0]!.message)}`);
     const version = configVersionOf(doc);
     if (version > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household (config version ${version}, this one knows up to ${CONFIG_VERSION}): update Household, or restore the backup taken before it migrated (house migrate backups)`);
-    return { doc, household: this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds()), text, await this.writeCount()), text };
+    return { doc, household: this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds(), this.schemas), text, await this.writeCount()), text };
   }
 
   /** The config's version: the last config migration it has had (0: none yet, or no config at all). */
@@ -1047,7 +1054,7 @@ export class ConfigStore {
       migration.change(doc);
       const changed = doc.toString() !== before;
       setConfigVersion(doc, migration.id);
-      parseHousehold(doc.toJS(), this.path, this.kinds());
+      parseHousehold(doc.toJS(), this.path, this.kinds(), this.schemas);
       await this.countWrite();
       await writeWhole(this.path, doc.toString());
       return changed ? "changed" : "unchanged";
@@ -1100,7 +1107,7 @@ export class ConfigStore {
       // Most edits return nothing of the kind (a one-line arrow may return whatever its call does).
       const returned: unknown = change(doc, household), touched = Array.isArray(returned) ? returned as PropertyKey[][] : [];
       let written: Household;
-      try { written = parseHousehold(doc.toJS(), this.path, this.kinds()); } // an edit that breaks the config is not written
+      try { written = parseHousehold(doc.toJS(), this.path, this.kinds(), this.schemas); } // an edit that breaks the config is not written
       catch (error) {
         if (error instanceof ConfigInvalid) throw new ConfigInvalid(error.source, error.issues, error.list, "edit", touched);
         throw error;

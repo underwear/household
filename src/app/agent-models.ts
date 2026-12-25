@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { AgentModel, Exec } from "../core/agent";
+import { matchKey, type AgentModel, type Exec, type ModelsKey } from "../core/agent";
 import { HouseholdError } from "../core/errors";
 import type { Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
@@ -70,8 +70,10 @@ export class AgentModels {
     if (!key) throw new NotFoundError(`unknown key '${keyName}'`);
     // Said without the provider's name: one this harness doesn't take may be anything the file holds.
     if (!agent.providers.includes(key.provider)) throw new HouseholdError(`key '${keyName}' is not of a provider harness ${name} takes`);
-    const use = agent.useKey(key.provider, key.value);
-    if ("problem" in use) throw new HouseholdError(use.problem);
+    const match = matchKey(agent, key.provider, key.value);
+    if ("problem" in match) throw new HouseholdError(match.problem);
+    // What discovery is told of the key: never its value.
+    const told: ModelsKey = { provider: key.provider, kind: match.use.kind, ...(match.account === undefined ? {} : { account: match.account }) };
     const id = fingerprint(name, key);
     let source: AgentModelsView["source"] = "default";
     let models: AgentModel[] | undefined;
@@ -85,7 +87,7 @@ export class AgentModels {
       if (!request) {
         request = (async () => {
           try {
-            const result = publicModels(await agent.listModels!(this.options.exec(candidate.house, candidate.pet), key));
+            const result = publicModels(await agent.listModels!(this.options.exec(candidate.house, candidate.pet), told));
             const after = this.options.applied().keys.find(({ name }) => name === keyName);
             const latest = (await this.options.configured()).keys.find(({ name }) => name === keyName);
             if (!after || !latest || fingerprint(name, after) !== id || fingerprint(name, latest) !== id) return undefined;

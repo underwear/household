@@ -3,10 +3,10 @@ import { parse } from "yaml";
 
 import { withHttpKinds } from "../plugins/http-channel-kit";
 import { workspaceProblemReasons, workspaceProblems } from "../../src/core/workspace-problems";
-import { parseHousehold } from "../../src/infra/config-schema";
+import { configSchemas, parseHousehold } from "../../src/infra/config-schema";
 import { unavailableWords } from "../../src/app/channels";
 
-const read = (text: string) => parseHousehold(parse(text), "test", withHttpKinds());
+const read = (text: string) => parseHousehold(parse(text), "test", withHttpKinds(), configSchemas([]));
 
 const CONFIG = `houses:
   home:

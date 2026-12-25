@@ -4,11 +4,10 @@ import { parseArgs } from "node:util";
 import { stat } from "node:fs/promises";
 import { SlackWebApi } from "../src/channel-adapters/slack/api";
 import { isSlackAppToken, slackTokenCheck } from "../src/channel-adapters/slack/kind";
-import { ConfigStore } from "../src/infra/config-store";
 import { resolvePaths } from "../src/infra/paths";
 import { callControl } from "../src/infra/control-socket";
 import { channelChecks, checkFields } from "../src/app/channel-fields";
-import { knownChannelKinds } from "../src/app/kinds";
+import { householdConfig, knownChannelKinds } from "../src/app/kinds";
 
 try {
   const { values } = parseArgs({ options: { credentials: { type: "string" }, user: { type: "string" }, workspace: { type: "string" }, bots: { type: "string" }, house: { type: "string" }, pets: { type: "string" }, apply: { type: "boolean" } } });
@@ -34,7 +33,7 @@ try {
     const paths = resolvePaths();
     const daemon = await callControl<{ status: number; body: { channelKinds?: { kind: string }[] } }>(paths.socket, "/api", { method: "GET", path: "/api/me" });
     if (daemon && !daemon.body.channelKinds?.some(kind => kind.kind === "slack-private")) throw new Error("The running daemon has no Slack adapter. Restart Household from this checkout before applying the channel.");
-    const config = new ConfigStore(paths.configFile);
+    const config = householdConfig(paths.configFile);
     const household = await config.load();
     const house = household.houses.find(house => house.name === workspace);
     if (!house) throw new Error("Workspace not found");
