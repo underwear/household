@@ -10,6 +10,7 @@ import { whatsappOperation } from "../../src/infra/whatsapp/operations";
 import { HouseholdError } from "../../src/core/errors";
 import type { House } from "../../src/core/household";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
+import { expectOlderReadersBindNoBot, recordedBindings, restartedBots, unmarked } from "./connector-list-fixtures";
 
 const caller = { house: "home", pet: "alice" };
 const ME = { jid: "34600111222@s.whatsapp.net", phone: "34600111222", name: "Igor" };
@@ -39,7 +40,7 @@ function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   const files = { read: async () => new Uint8Array([9]), save: async (_c: unknown, name: string, bytes: Uint8Array) => { saved.push({ name, bytes }); return `inbox/${name}`; } };
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new WhatsAppConnectors(store, { data: store.whatsapp, files, writes, factory, incarnation: (c) => lives.get(c.pet), gate });
+  const service = new WhatsAppConnectors(store, { data: store.whatsapp, files, writes, factory, incarnation: (c) => lives.get(c.pet), gate, bindings: recordedBindings(store, (_house, pet) => lives.get(pet)) });
   service.setHouses([house, { ...house, name: "other" }]);
   /** Pairs a phone: the pairing's client shows a QR, then the phone approves it. */
   const connect = async (input: Record<string, unknown> = {}, me = ME) => {
@@ -106,7 +107,7 @@ test("pairing shows a QR as an image, then becomes a connection that keeps its c
   expect(s.clients[0]!.ended).toBe(false);
   // Keys of the pairing survive; a restart starts the same pairing again.
   s.store.whatsapp.authSet(s.clients[0]!.options.auth, [["creds", "{}"]]);
-  const again = new WhatsAppConnectors(s.store, { data: s.store.whatsapp, factory: (o) => { s.clients.push({ options: o } as Fake); return { end() {} } as any; } });
+  const again = new WhatsAppConnectors(s.store, { data: s.store.whatsapp, bindings: recordedBindings(s.store), factory: (o) => { s.clients.push({ options: o } as Fake); return { end() {} } as any; } });
   again.setHouses([s.house]);
   expect(s.clients.at(-1)!.options.auth).toBe(s.clients[0]!.options.auth);
   expect(s.store.whatsapp.authGet(s.clients[0]!.options.auth, "creds")).toBe("{}");
@@ -525,4 +526,27 @@ test("a send whose bot loses its access while its recipient is looked up sends n
   s.hooks.resolving = undefined;
   await s.service.request(caller, id, "messages.send", { to: "+34600111222", text: "hi" }, revocations.fence(caller).signal);
   expect(client.sent).toEqual([{ chat: "34600111222@s.whatsapp.net", text: "hi" }]);
+});
+
+test("N1, M6: every write (a pairing, an access edit, a pairing again, an unlink) leaves WhatsApp's list as v0.21 and v0.20 read it, bound to no bot; a restart keeps every binding; a write of real names throws, nothing written", async () => {
+  const s = setup();
+  const placed = s.house.pets;
+  const { id, client } = await s.connect({ writePolicy: "auto" });
+  expectOlderReadersBindNoBot(s.store, "whatsapp", placed);
+  expect(s.service.list("home").connections[0]).toMatchObject({ pets: ["alice"], writePolicy: "auto" });
+  s.service.setAccess("home", id, { pets: ["alice", "bob"], writePolicy: "approval", name: "Phone" });
+  expect(s.service.list("home").connections[0]).toMatchObject({ name: "Phone", pets: ["alice", "bob"], writePolicy: "approval" });
+  expectOlderReadersBindNoBot(s.store, "whatsapp", placed);
+  // Unlinked by WhatsApp, then paired again: the same connection, its bots kept.
+  client.options.events.loggedOut();
+  expect(s.service.list("home").connections[0]!.needsReconnect).toBe(true);
+  expectOlderReadersBindNoBot(s.store, "whatsapp", placed);
+  const again = await s.connect({ connection: id, pets: ["alice", "bob"], writePolicy: "approval" });
+  expect(again.id).toBe(id);
+  expectOlderReadersBindNoBot(s.store, "whatsapp", placed);
+  expect(restartedBots(s.store, [s.house], "whatsapp", (_house, pet) => s.lives.get(pet))).toEqual({ adopted: 0, bots: { [id]: ["alice", "bob"] } });
+  const raw = unmarked(s.store, "whatsapp", ["alice"]);
+  expect(() => s.service.setHouses([s.house])).toThrow("Household was about to store the bots or access of a whatsapp connection in its list (an entry names bots); nothing was written");
+  expect(s.store.get("house.connectors.whatsapp.v1")).toBe(raw);
+  s.service.stop();
 });

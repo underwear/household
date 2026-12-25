@@ -16,6 +16,7 @@ import { changedLook, type ChannelFacts, type ChatRecord, type ChatSender, type 
 import { coreMigrations, factsColumn, floorKey, migrate, mint } from "./sqlite-schema";
 import { MigrationRegistry, type OwnerProblem } from "./migration-registry";
 import { pluginHostMigrations, SqlitePluginRecords } from "./plugin-store";
+import { connectorHostMigrations, SqliteConnectorBindingStore } from "./connector-binding-store";
 import { SqlitePluginStorage } from "./plugin-sql";
 import { MessageStatusListeners } from "./message-status";
 import { HouseholdError } from "../core/errors";
@@ -81,6 +82,7 @@ export const BOT_TABLES_KEPT: Readonly<Record<string, string>> = {
   agents: "the spawned agents' records: a bot's sideworkers go with it (`Sideworkers.expanded`), its scout runs stay, each with its own cleanup (D-4)",
   approvals: "the owner's record of what bots asked to do outside: a deletion withdraws those still waiting (`ConnectorWrites.forgetBot`) and keeps the rest under the deleted incarnation, so a bot made again under the name never sees or replays them",
   plugin_pending: "a deleted bot's data a plugin that was off still holds (P3.5): the row is that deletion's own record, by incarnation, drained when the plugin is next on",
+  connector_bindings: "which bots use each connection, each by its incarnation (P4.4): not the records' own to clear; a deletion takes the bot off every connection through the scope `connector bindings` (each connector's `forgetBot`, `ConnectorBindings.forget`), and a bot made again under its name never matches its incarnation",
 };
 
 /**
@@ -334,9 +336,11 @@ export function privateFiles(path: string, chmod: (path: string, mode: number) =
 
 /**
  * The owners of Household's database, in the order they migrate: its core (required), then the plugin host's records
- * (optional: when they fail, local plugins are unknown that start, and nothing else stops).
+ * (optional: when they fail, local plugins are unknown that start, and nothing else stops), then the connectors' bindings
+ * (optional: when they fail, no bot uses any connector that run, `ConnectorBindings` answering fail-closed). Both
+ * optional owners are unknown to Household 0.21 and 0.20, which leave their tables alone: a downgrade still opens it.
  */
-export const householdRegistry = () => new MigrationRegistry([coreMigrations(), pluginHostMigrations()]);
+export const householdRegistry = () => new MigrationRegistry([coreMigrations(), pluginHostMigrations(), connectorHostMigrations()]);
 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
 export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
@@ -351,6 +355,8 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   readonly approvals: ApprovalStore;
   /** The local plugins' records (owner `plugin-host`): they refuse when its tables could not be made. */
   readonly plugins: SqlitePluginRecords;
+  /** The connectors' bindings (owner `connector-host`): unreadable when its tables could not be made. */
+  readonly connectorBindings: SqliteConnectorBindingStore;
   /** Its files that could not be made its owner's alone as it opened, one line each (`privateFiles`). */
   readonly fileWarnings: readonly string[];
   /** The owners' data its schema migration left behind as it opened (newer than this Household knows, or failed). */
@@ -383,6 +389,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.agentRecords = new SqliteAgentRecords(this.db);
     this.approvals = new SqliteApprovalStore(this.db);
     this.plugins = new SqlitePluginRecords(this.db);
+    this.connectorBindings = new SqliteConnectorBindingStore(this.db);
   }
 
   /**

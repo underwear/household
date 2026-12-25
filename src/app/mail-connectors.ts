@@ -3,7 +3,7 @@ import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBinding
 import { repostCards, type ApprovalCardHooks, type ConnectorWrites, type DurableWrite } from "./connector-writes";
 import { APPROVAL_STATES, basisOf, DoneThen, MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomUUID } from "node:crypto";
-import { mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
+import { MAIL_FAIL_CLOSED, mailBindingFields, mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
 import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
@@ -15,6 +15,9 @@ import { chunkedSha256, type ApprovalEnd, type InRunExecutor } from "./approvals
 import { isMailSend, mailCardOf, mailClosing, mailSendOf, sentCopyNote, type MailCardView } from "./mail-approval";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
+import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
+import { connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
+import type { ConnectorBindings } from "./connector-host";
 
 const KEY = "house.connectors.mail.v1";
 const MAX_ATTACHMENT = 25 * 1024 * 1024, APPROVAL_MS = 10 * 60_000;
@@ -69,6 +72,8 @@ export interface MailConnectorsOptions {
   /** The caller's live incarnation: a send is its bot's, never a bot's made later under its name. */
   incarnation?: (caller: PetIdentity) => string | undefined;
   gate?: CallerGate;
+  /** Who uses each connection, and how: Household's records (required: no connector binds anyone on its own). */
+  bindings: ConnectorBindings;
 }
 /**
  * Driver failures before anything reached the mailbox: the connection or its TLS failing before the login, the login
@@ -98,6 +103,7 @@ export class MailConnectors {
   private readonly writes?: ConnectorWrites;
   private readonly incarnation: (caller: PetIdentity) => string | undefined;
   private readonly gate?: CallerGate;
+  private readonly bindings: ConnectorBindings;
   constructor(private store: KeyValueStore, options: MailConnectorsOptions) {
     this.files = options.files;
     this.approval = options.approval;
@@ -106,10 +112,22 @@ export class MailConnectors {
     this.writes = options.writes;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
+    this.bindings = options.bindings;
     // Its changes and emails asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
     if (this.writes) for (const descriptor of MAIL_APPROVAL_OPERATIONS) this.writes.bind(descriptor, descriptor.keys === "smtp" ? this.sendExecutor() : this.changeExecutor(descriptor), this.gate, "core");
   }
   private connections(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
+  /**
+   * Its list written: every entry fail-closed with the mark (its bots, sending and mailbox changes are Household's
+   * records'), or nothing written at all (`guardedConnectorList`, p4-design.md N1).
+   */
+  private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(guardedConnectorList("mail", MAIL_FAIL_CLOSED, items))); }
+  /** The bots bound to `c` now, each still the bot chosen (its live incarnation): what every call and claim is checked against. */
+  private bots(c: Connection) { return this.bindings.bots("mail", c.house, c.id); }
+  /** What its owner lets `c`'s bots do: its write policy, sending and mailbox changes (none with no binding). */
+  private grantOf(c: Pick<Connection, "house" | "id">): { writePolicy: ConnectorWritePolicy; sendPolicy: MailConnectionInput["sendPolicy"]; allowManage: boolean } {
+    return { writePolicy: this.bindings.policy("mail", c.house, c.id), ...mailBindingFields(this.bindings.fields("mail", c.house, c.id)) };
+  }
   /** The approvals every email goes through: the connectors' shared records and service. */
   private approvals() {
     if (!this.writes) throw new HouseholdError("Sending mail is unavailable in this Household. Nothing was sent.");
@@ -123,7 +141,7 @@ export class MailConnectors {
     const { house, revision, imap, smtp, ...view } = c;
     const { password: _imapPassword, ...inbound } = imap;
     const outbound = smtp && (({ password, ...rest }) => rest)(smtp);
-    return structuredClone({ ...view, writePolicy: mailWritePolicy(c), imap: inbound, ...(outbound ? { smtp: outbound } : {}) });
+    return structuredClone({ ...view, ...this.grantOf(c), pets: this.bots(c), imap: inbound, ...(outbound ? { smtp: outbound } : {}) });
   }
   private house(name: string) { const h = this.houses.find(h => h.name === name); if (!h || this.stopped) throw new HouseholdError("Workspace unavailable"); return h; }
   /** The owner's choice of bots, checked: enabled bots it may bind now, or ones bound to it already (`bound`). */
@@ -134,15 +152,15 @@ export class MailConnectors {
   }
   available(caller: PetIdentity) { return !this.gate?.revoked(caller) && !this.stopped && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
-  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && !this.stopped && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
+  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && !this.stopped && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), this.bots(c), caller.pet); }
   accounts(caller: PetIdentity) {
-    return this.connections().filter(c => this.usable(caller, c)).map(c => ({ id: c.id, title: c.title, email: c.email, sendPolicy: c.sendPolicy, writePolicy: mailWritePolicy(c), allowManage: c.allowManage, draftsFolder: c.draftsFolder, trashFolder: c.trashFolder }));
+    return this.connections().filter(c => this.usable(caller, c)).map(c => { const grant = this.grantOf(c); return { id: c.id, title: c.title, email: c.email, sendPolicy: grant.sendPolicy, writePolicy: grant.writePolicy, allowManage: grant.allowManage, draftsFolder: c.draftsFolder, trashFolder: c.trashFolder }; });
   }
   catalog(caller: PetIdentity) { const accounts = this.accounts(caller); return accounts.length ? mailCatalog(accounts.some(c => c.allowManage && mailWritePolicy(c) !== "disabled")) : []; }
   private allowed(caller: PetIdentity, id: string, manage = false) {
     const c = this.connections().find(c => c.id === id && this.usable(caller, c));
     if (!c) throw new HouseholdError("Mail connection unavailable to this bot");
-    if (manage && (!c.allowManage || mailWritePolicy(c) === "disabled")) throw new HouseholdError("Mailbox changes are disabled for this connection");
+    if (manage && (!this.grantOf(c).allowManage || this.grantOf(c).writePolicy === "disabled")) throw new HouseholdError("Mailbox changes are disabled for this connection");
     return c;
   }
   private accountIdentity(c: Connection) { return hash([c.id, c.imap.host, c.imap.port, c.imap.username]); }
@@ -160,10 +178,23 @@ export class MailConnectors {
    * its name anew); work under way for it is cancelled.
    */
   forgetBot(house: string, pet: string, incarnation?: string) {
+    const touched = this.bindings.forget("mail", house, pet);
+    // Each connection it was bound to changed: a new revision (what was approved on it is bound to it as it was).
     const items = this.connections();
-    const bound = items.filter(c => c.house === house && c.pets.includes(pet));
-    for (const c of bound) { c.pets = c.pets.filter(name => name !== pet); c.revision = randomUUID(); this.abort(c.id); }
-    if (bound.length) this.store.set(KEY, JSON.stringify(items));
+    const bound = items.filter(c => c.house === house && touched.includes(c.id));
+    // Until this start took the older Households' lists in, the list is theirs: no revision of this one's is written.
+    if (!this.bindings.usable()) { for (const c of bound) this.abort(c.id); return this.forgetSends(house, pet, incarnation); }
+    for (const c of bound) { c.revision = randomUUID(); this.abort(c.id); }
+    // The list and the records together: the records keep the revision written (re-adoption tells an older
+    // Household's save by it), so one never moves without the other.
+    if (bound.length) this.bindings.atomically(() => {
+      this.write(items);
+      for (const c of bound) this.bindings.patchFields("mail", house, c.id, { revision: c.revision });
+    });
+    this.forgetSends(house, pet, incarnation);
+  }
+  /** A deleted bot's emails: those waiting cancelled, all kept under the deleted incarnation. */
+  private forgetSends(house: string, pet: string, incarnation?: string) {
     // Its emails (of the deleted incarnation, and its name's from before incarnations): those waiting are cancelled; one
     // being submitted finishes as it would. All stay in the owner's record, under the deleted incarnation (those from
     // before stamped so): a bot made again under its name never sees them, nor replays them.
@@ -177,7 +208,7 @@ export class MailConnectors {
     }
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
-  boundBots(house: string) { return [...new Set(this.connections().filter(c => c.house === house).flatMap(c => c.pets))]; }
+  boundBots(house: string) { return this.bindings.names("mail", house); }
   /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
   secretValues(): string[] { return this.connections().flatMap(c => [c.imap.password, ...(c.smtp?.password ? [c.smtp.password] : [])]); }
   /** A connection changed or went: its emails waiting are cancelled (what was approved is bound to it as it was), its work stops. */
@@ -201,10 +232,10 @@ export class MailConnectors {
     // All or nothing: what it reads first (which may fail, and then changes nothing); then the workspaces swapped and
     // the work of callers lost cancelled, measured against the workspaces it had.
     const all = this.connections(), kept = all.filter(c => houses.some(h => h.name === c.house));
-    const lost = all.filter(c => !kept.includes(c) || callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), c.pets));
+    const lost = all.filter(c => !kept.includes(c) || callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), this.bots(c)));
     this.houses = structuredClone(houses);
     for (const c of lost) this.abort(c.id);
-    this.store.set(KEY, JSON.stringify(kept));
+    this.write(kept);
     for (const r of this.records()) if ((r.state === "preparing" || r.state === "pending") && !this.available({ house: r.house, pet: r.agent })) this.withdraw(r.id, "The requesting bot is no longer available.");
   }
   /** A workspace's connections, and its emails (those under way first, then the newest; at most 100), as their records say. */
@@ -221,7 +252,7 @@ export class MailConnectors {
       if (value.writePolicy === "disabled") { value.allowManage = false; value.sendPolicy = "disabled"; }
       else if (value.sendPolicy !== "disabled") value.sendPolicy = value.writePolicy;
     }
-    value.pets = this.pets(house, value.pets, old?.pets);
+    value.pets = this.pets(house, value.pets, old && this.bots(old));
     for (const kind of ["imap", "smtp"] as const) {
       const endpoint = value[kind], prior = old?.[kind];
       if (!endpoint) continue;
@@ -250,12 +281,32 @@ export class MailConnectors {
     await this.driver(config, "probe", {});
     this.house(house);
     const all = this.connections(), now = old && all.find(c => c.id === old.id && c.house === house);
-    config.pets = this.pets(house, stillChosen(config.pets, chosen, pet => this.incarnation({ house, pet })), now?.pets);
+    config.pets = this.pets(house, stillChosen(config.pets, chosen, pet => this.incarnation({ house, pet })), now && this.bots(now));
     if (old && !all.some(c => c.id === old.id && c.revision === old.revision)) throw new HouseholdError("Connection changed while testing; reopen it");
     if (!old && all.filter(c => c.house === house).length >= 20) throw new HouseholdError("Maximum 20 mail connections per workspace");
-    const c: Connection = { ...config, id: old?.id ?? randomUUID(), house, revision: randomUUID(), connectedAt: old?.connectedAt ?? new Date(this.now()).toISOString() };
+    // Its entry fail-closed with the mark, with no write policy of its own; the bots, sending and mailbox changes chosen
+    // go to Household's records alone (N1), first: records that can't take them now refuse the save.
+    const { writePolicy: _writePolicy, ...settings } = config;
+    const c: Connection = { ...settings, pets: [CONNECTOR_MARK], sendPolicy: "disabled", allowManage: false, id: old?.id ?? randomUUID(), house, revision: randomUUID(), connectedAt: old?.connectedAt ?? new Date(this.now()).toISOString() };
+    this.bindings.choose("mail", house, c.id, { account: c.email, names: config.pets, writePolicy: mailWritePolicy(config), fields: { sendPolicy: config.sendPolicy, allowManage: config.allowManage, revision: c.revision } });
     if (old) this.abort(old.id);
-    this.store.set(KEY, JSON.stringify([...all.filter(c => c.id !== old?.id), c]));
+    this.write([...all.filter(c => c.id !== old?.id), c]);
+    return this.view(c);
+  }
+  /**
+   * The owner's choice of a connection's bots and access alone (the generic access route), as a save of its settings
+   * would make it: read only turns sending and mailbox changes off; another access is what sending asks, when it sends.
+   */
+  setAccess(house: string, id: string, pets: string[], policy?: ConnectorWritePolicy) {
+    this.house(house);
+    const c = this.connections().find(c => c.id === id && c.house === house);
+    if (!c) throw new HouseholdError("Mail connection not found");
+    const names = this.pets(house, pets, this.bots(c));
+    const grant = this.grantOf(c);
+    const writePolicy = policy !== undefined ? connectorWritePolicySchema.parse(policy) : grant.writePolicy;
+    const fields = writePolicy === "disabled" ? { sendPolicy: "disabled" as const, allowManage: false } : { sendPolicy: grant.sendPolicy === "disabled" ? grant.sendPolicy : writePolicy, allowManage: grant.allowManage };
+    this.bindings.choose("mail", house, id, { account: c.email, names, writePolicy, fields: { ...fields, revision: c.revision } });
+    this.abort(id);
     return this.view(c);
   }
   disconnect(house: string, id: string) {
@@ -264,7 +315,8 @@ export class MailConnectors {
     if (!items.some(c => c.house === house && c.id === id)) throw new HouseholdError("Mail connection not found");
     // What waits for approval on it (a change, an email) is cancelled first, saying why (its card, its record, its bot).
     this.writes?.connectionRemoved("mail", house, id, "email");
-    this.abort(id); this.store.set(KEY, JSON.stringify(items.filter(c => c.house !== house || c.id !== id)));
+    this.abort(id); this.write(items.filter(c => c.house !== house || c.id !== id));
+    this.bindings.remove("mail", house, id);
   }
   /** Whether its connection `id` of workspace `house` is kept now (the start's check of what waited: `connectionGone`). */
   connected(house: string, id: string) { return this.connections().some(c => c.house === house && c.id === id); }
@@ -306,14 +358,14 @@ export class MailConnectors {
         throw new HouseholdError(manage ? `${reason} The mailbox may have changed; inspect it before retrying.` : reason);
       }
     };
-    if (manage && (mailWritePolicy(c) === "approval" || (clientRequestId !== undefined && this.writes))) {
+    if (manage && (this.grantOf(c).writePolicy === "approval" || (clientRequestId !== undefined && this.writes))) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
       const review = { ...params, ...(operation === "messages.trash" ? { destination: c.trashFolder } : {}), ...(operation === "drafts.save" ? { mailbox: c.draftsFolder } : {}) };
       // Asked for approval: carried out by name from what is approved (its parameters, the folder as named now).
       const descriptor = MAIL_APPROVAL_OPERATIONS.find((each) => each.id === operation)!;
       const content = { params, ...(operation === "messages.trash" ? { destination: c.trashFolder } : {}), ...(operation === "drafts.save" ? { mailbox: c.draftsFolder, messageId: `<${randomUUID()}@household.local>`, date: new Date(this.now()).toUTCString() } : {}) };
       const durable: DurableWrite = { descriptor, accountId: this.accountOf(c), prepare: async () => ({ content, blobs: [], review }) };
-      return this.writes.run({ caller, gate: this.gate, provider: "mail", connection: id, account: c.email, operation, requireApproval: mailWritePolicy(c) === "approval", params, review, label: "the mailbox", preview: (reviewed) => mailApprovalPreview(operation, reviewed), clientRequestId, signal: combined, validate: () => { this.allowed(caller, id, true); }, execute, durable });
+      return this.writes.run({ caller, gate: this.gate, provider: "mail", connection: id, account: c.email, operation, requireApproval: this.grantOf(c).writePolicy === "approval", params, review, label: "the mailbox", preview: (reviewed) => mailApprovalPreview(operation, reviewed), clientRequestId, signal: combined, validate: () => { this.allowed(caller, id, true); }, execute, durable });
     }
     return execute(combined);
   }
@@ -376,7 +428,7 @@ export class MailConnectors {
     return this.records({ house: caller.house, agent: caller.pet }).filter(r => this.mine(r, caller) && (!id || r.id === id) && accounts.some(c => c.id === r.connection)).flatMap(r => mailSendOf(r) ?? []);
   }
   /** Whether the connection sends nothing now. */
-  private sendingOff(c: Connection) { return c.sendPolicy === "disabled" || mailWritePolicy(c) === "disabled" || !c.smtp; }
+  private sendingOff(c: Connection) { const grant = this.grantOf(c); return grant.sendPolicy === "disabled" || grant.writePolicy === "disabled" || !c.smtp; }
   /**
    * An email to send (p2-design.md §2.2): kept as a stored approval in its own key space (`smtp`), its request id and
    * message hashed as they always were, so a request id used before (even before the records) never sends again. Its
@@ -407,7 +459,7 @@ export class MailConnectors {
     }
     if (store.used("smtp", key)) throw new HouseholdError("clientRequestId was already used; its message history has expired. No message was resent. Inspect Sent before considering a new send.");
     this.budget(caller);
-    const asked = mailWritePolicy(c) === "approval";
+    const asked = this.grantOf(c).writePolicy === "approval";
     const recordId = randomUUID(), created = this.now(), incarnation = this.incarnation(caller);
     // Its bot's admission as it asks (`revocations`): fenced off by a revocation, it is never sent.
     const admitted = this.gate?.admit(caller);

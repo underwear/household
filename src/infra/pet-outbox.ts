@@ -2,6 +2,7 @@ import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import helper from "./pet-outbox-files.py" with { type: "text" };
+import { pythonProcess } from "./host-python";
 
 /** The helper's refusals, by exit code, in the words the bot reads: never its output, which is not ours to vouch for. */
 const REFUSALS: Record<number, string> = {
@@ -24,12 +25,16 @@ export class PetOutboxFiles {
     }
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("invalid outbox size limit");
     const home = join(await realpath(this.homes), volume);
-    const proc = Bun.spawn(["python3", "-c", helper, JSON.stringify({ home, path, maxBytes })], {
-      stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 30_000, killSignal: "SIGKILL",
-    });
-    const [data, error, code] = await Promise.all([
-      new Response(proc.stdout).arrayBuffer(), new Response(proc.stderr).text(), proc.exited,
-    ]);
+    const python = await pythonProcess(["-c", helper, JSON.stringify({ home, path, maxBytes })]);
+    let data: ArrayBuffer, error: string, code: number;
+    try {
+      const proc = Bun.spawn(python.command, {
+        cwd: python.cwd, env: python.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 30_000, killSignal: "SIGKILL",
+      });
+      [data, error, code] = await Promise.all([
+        new Response(proc.stdout).arrayBuffer(), new Response(proc.stderr).text(), proc.exited,
+      ]);
+    } finally { await python.done().catch(() => {}); }
     const refusal = REFUSALS[code];
     if (refusal) throw new HouseholdError(refusal);
     // Anything else (a traceback, a kill) is Household's own failure: for the log, never for the bot.

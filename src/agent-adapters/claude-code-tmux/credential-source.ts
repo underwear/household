@@ -265,7 +265,12 @@ export interface ClaudeRefreshOptions {
   renewing?(name: string, underway: boolean): void;
   /** The key has no token, and none comes until it is signed in again: `KeeperOptions.ended`. */
   ended?(name: string): void;
+  /** Whether a renewal may start now (false once Household is stopping): `KeeperOptions.mayRenew`. */
+  mayRenew?(): boolean;
 }
+
+/** A renewal not started because Household is stopping (`mayRenew`): no failure, and nothing to schedule. */
+class RenewalsClosed extends Error {}
 
 /**
  * Keeps `keys` (sign-ins) fresh: each token published as it is, renewed in a VM 90 minutes before it runs out, one job
@@ -303,8 +308,12 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
   const renewKey = (name: string, org: string) => state.lock(name, async () => {
     const current = await store.credentials(name); // gone (the key was removed): nothing to renew
     if (current.expiresAt - now() >= RENEW_BEFORE_MS) return; // renewed meanwhile
+    // Asked right before the VM that will rotate the tokens boots: none once Household is stopping.
+    if (options.mayRenew?.() === false) throw new RenewalsClosed();
     const vm = await deps.launch();
     try {
+      // A stop that began while the VM booted: it closes unused, before the refresh token goes in.
+      if (options.mayRenew?.() === false) throw new RenewalsClosed();
       const account = await renew(vm.exec, current, (fresh) => store.saveCredentials(name, fresh, now()));
       // Tokens for another account would hand the bots someone else's connectors: kept, never published.
       if (account && account.orgId !== org) { state.foreign.add(name); throw new Error("another account"); }
@@ -348,8 +357,9 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       } else {
         later(credentials.expiresAt - RENEW_BEFORE_MS - now(), () => keep(name, org, false));
       }
-    } catch {
-      if (stopped) return;
+    } catch (error) {
+      // Household is stopping: nothing to schedule, and no failure to say (a renewal cut by the stop is the stop's).
+      if (stopped || error instanceof RenewalsClosed || options.mayRenew?.() === false) return;
       state.retryAt.set(name, now() + RETRY_MS);
       // A token still alive goes on being used until it runs out; renewal is tried again meanwhile.
       const stored = await store.credentials(name).catch(() => undefined);

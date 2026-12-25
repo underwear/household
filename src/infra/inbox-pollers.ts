@@ -4,7 +4,7 @@ import { telegramBotReader } from "./inbox-pollers/telegram";
 import { digest, jsonGet } from "./inbox-pollers/common";
 import { pollFeed, pollHealth, pollJsonWatch } from "./inbox-pollers/watchers";
 import { InboxPollError, pollResultSchema, type PollResult, type PollSource, type InboxItem } from "../core/house-inboxes";
-import { runCommand } from "./process";
+import { runPython } from "./host-python";
 import mailHelper from "./inbox-mail.py" with { type: "text" };
 
 /**
@@ -118,7 +118,7 @@ export function transitions(current: Snapshot, cursor: string | undefined, scope
 const pollLegacy = async (source: Exclude<PollSource, { kind: "rss" | "health" | "json-watch" | "telegram-bot" }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, _name?: string, scope = ""): Promise<PollResult> => {
   try {
     if (source.kind === "imap" || source.kind === "pop3") {
-      const result = await runCommand(["python3", "-c", mailHelper], { stdin: JSON.stringify({ source, cursor, initial }), timeoutMs: 60_000, signal });
+      const result = await runPython(["-c", mailHelper], { stdin: JSON.stringify({ source, cursor, initial }), timeoutMs: 60_000, signal });
       if (!result.ok) {
         let code = "mail";
         try { code = z.object({ error: z.enum(["mail", "certificate", "certificate-config", "starttls", "authentication", "tls", "connection", "host-not-found", "refused", "refused-local", "unreachable", "timeout"]) }).parse(JSON.parse(result.stdout)).error; } catch {}

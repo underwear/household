@@ -72,8 +72,8 @@ async function saveSubscription(keys: CredentialKeys, name: string, file: string
  * A subscription belongs to Household's config, independently of any host Codex installation: Household's own Codex
  * signs in (a device code, so from any browser, a phone too) into its own auth store. `say` shows a line to the person
  * at the terminal; Codex's own sign-in prompts go to the terminal directly. `refresher` renews an expired login kept
- * from before: the process's one (its source's, started once). The daemon's is another process's: a refresh here can meet
- * one there, as it always could.
+ * from before: the process's one (its source's, started once). Another process's refresher is not seen: the CLI runs
+ * this only with no daemon running, and keeps one from starting meanwhile (`cli/codex.ts`).
  */
 export async function connectCodex(root: string, keys: CredentialKeys, name: string, say: (line: string) => void, refresher: LoginRefresher, note?: string): Promise<void> {
   const { existing, home, file, present } = await dedicatedHome(root, keys, name);

@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RELEASE_BUILD_ENV, releaseBuildArgv } from "../../scripts/release-build-flags";
 import { tempDir } from "../helpers";
+import { statSync, symlinkSync } from "node:fs";
+import { packRelease } from "../../scripts/release-build-flags";
 
 const REPO = join(import.meta.dir, "../..");
 const inputs = (metafile: string) => Object.keys(JSON.parse(readFileSync(metafile, "utf8")).inputs as Record<string, unknown>);
@@ -89,3 +91,33 @@ test("in the compiled binary: a local .ts plugin loads; a refused one never reac
     await sink.stop(true);
   }
 }, 120_000);
+
+test("the release archive's modes are the same under a strict umask: directories and executables 755, other files 644, links as they are", () => {
+  const dist = tempDir(), name = "household-v0.0.0-test";
+  const umask = process.umask(0o077);
+  let listing: string;
+  try {
+    mkdirSync(join(dist, name, "bin"), { recursive: true });
+    mkdirSync(join(dist, name, "share", "builtin-skills"), { recursive: true });
+    writeFileSync(join(dist, name, "bin", "house"), "#!/bin/sh\n", { mode: 0o755 });
+    writeFileSync(join(dist, name, "share", "builtin-skills", "SKILL.md"), "skill\n");
+    // A link to a plain file (outside the folder, so nothing else sets its mode back): a chmod through it would make it 755.
+    writeFileSync(join(dist, "target"), "plain\n");
+    symlinkSync("../../target", join(dist, name, "bin", "link"));
+    packRelease(dist, name);
+    listing = Bun.spawnSync(["tar", "-tvzf", `${name}.tar.gz`], { cwd: dist, stdout: "pipe" }).stdout.toString();
+    expect(statSync(join(dist, "target")).mode & 0o777).toBe(0o600);
+  } finally {
+    process.umask(umask);
+  }
+  const modes = Object.fromEntries(listing.trim().split("\n").map((line) => [line.trim().split(/\s+/).find((word) => word.startsWith(name))!.replace(/\/$/, ""), line.slice(0, 10)]));
+  expect(modes).toEqual({
+    [name]: "drwxr-xr-x",
+    [`${name}/bin`]: "drwxr-xr-x",
+    [`${name}/bin/house`]: "-rwxr-xr-x",
+    [`${name}/bin/link`]: expect.stringMatching(/^l/),
+    [`${name}/share`]: "drwxr-xr-x",
+    [`${name}/share/builtin-skills`]: "drwxr-xr-x",
+    [`${name}/share/builtin-skills/SKILL.md`]: "-rw-r--r--",
+  });
+});

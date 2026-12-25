@@ -18,6 +18,9 @@ export const CONNECTOR_USAGE = `  house connector ls <workspace>  its connectors
                                  connect an account: a kind with a form (email) takes the admin's form as JSON, from the
                                  file or stdin; one with a device code shows the code and waits for it to be entered;
                                  one with a sign-in page or a QR code is connected in the admin (house dashboard)
+  house connector access <workspace> <kind> <id> [--bots a,b|none] [--access read|ask|full]
+                                 change which bots use an account and what they may do (what you leave out stays);
+                                 work under way through it stops. A connector not working can only lose bots or access
   house connector rm <workspace> <kind> <id>  disconnect it: its bots lose access, its sign-in is deleted here`;
 
 export interface ConnectorValues {
@@ -90,6 +93,20 @@ export async function runConnectors(paths: Paths, command: string | undefined, a
     }
     await api(paths, "POST", `${at}/cancel`, { id: started.id }).catch(() => undefined);
     throw new HouseholdError("the code was not entered in time: run it again for a new one");
+  }
+  if (verb === "access" && house && kind && rest && args.length === 4) {
+    const found = await kindOf(paths, house, kind);
+    const account = found.accounts.find((each) => each.id === rest);
+    const access = values.access === undefined ? undefined : ACCESS[values.access];
+    if (values.access !== undefined && !access) throw new UsageError("--access read, ask or full");
+    if (values.pets === undefined && !access) throw new UsageError("say what changes: --bots a,b (or none) and/or --access read|ask|full");
+    // Bots left out stay as they are; `none` takes every bot off.
+    const pets = values.pets === undefined ? account?.bots : values.pets.trim() === "none" ? [] : values.pets.split(",").map((pet) => pet.trim()).filter(Boolean);
+    if (pets === undefined) throw new HouseholdError(`no ${found.label} account ${rest} in workspace '${house}' (house connector ls ${house})`);
+    await api(paths, "PATCH", `/api/houses/${enc(house)}/connectors/${enc(found.kind)}/${enc(rest)}/access`, { pets, ...(access ? { writePolicy: access } : {}) });
+    const after = (await kindOf(paths, house, kind)).accounts.find((each) => each.id === rest);
+    say(after ? `${found.label} account ${rest}: bots: ${after.bots.join(", ") || "-"}  ${connectorAccessWords(after.access)}` : `${found.label} account ${rest}: changed`);
+    return true;
   }
   if (verb === "rm" && house && kind && rest && args.length === 4) {
     const found = await kindOf(paths, house, kind);
