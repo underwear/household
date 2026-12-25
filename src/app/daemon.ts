@@ -4,6 +4,7 @@ import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { holdInstanceLock } from "../infra/instance-lock";
+import { STOP_RENEWAL_WAIT_MS } from "../core/stop-bounds";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
 import { buildConnectors, ConnectorNotWorking, connectionGone, connectorKinds, LEGACY_CONNECTOR_LISTS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
@@ -280,11 +281,6 @@ const SKILLS_LOCK = "\0skills";
  * unavailable: a renewal under way (a refresh takes seconds) brings it back first, with no flap and no notice.
  */
 export const SIGNIN_GRACE_MS = 60_000;
-/**
- * How long a stop waits for the sign-in renewals under way (their new tokens are the only live ones until saved)
- * before it stops anything else: what a service manager's stop timeout must exceed.
- */
-export const STOP_RENEWAL_WAIT_MS = 120_000;
 /** What `/backup/save` is asked: the export's lock nonce, a target, and for a home the owner it read. */
 const backupSaveRequest = z.object({
   nonce: z.string(),

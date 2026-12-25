@@ -34,6 +34,8 @@ import { microvmRuntime, standaloneMsbIsolation } from "./runtime-services";
 import { strayErrorsLine } from "./stray-errors";
 import { overlapOf, protectedFolderList } from "../infra/volume-folders";
 import { defaultMicrosandboxPaths, microsandboxPaths, relocatedMicrosandboxPaths, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
+import { installedServices, type ServiceStop } from "../infra/service-units";
+import { SERVICE_STOP_TIMEOUT_S, STOP_RENEWAL_WAIT_MS } from "../core/stop-bounds";
 
 /** One line of `house doctor`. */
 export interface Finding {
@@ -61,6 +63,26 @@ export interface DoctorDeps {
   systemTmp?: string;
   /** The bundled plugins (the registry's unless a test says): whose switches, kinds and platforms the config may name. */
   bundled?: readonly BundledPlugin[];
+  /** Whose user services of `house start` to check, and on what system (`installedServices`); none: not checked. */
+  services?: { home: string; platform: NodeJS.Platform };
+}
+
+/**
+ * The installed services of `house start` that would kill it before its stop is done (it waits up to two minutes for a
+ * sign-in renewal to save its new tokens), or that send their stop signal to the commands it waits for: what to set.
+ */
+export function serviceStopFindings(services: readonly ServiceStop[]): Finding[] {
+  const wait = `a stop waits up to ${STOP_RENEWAL_WAIT_MS / 60_000} minutes for a sign-in renewal to save its new tokens`;
+  return services.flatMap(({ file, manager, timeoutS, set, signalsAll }): Finding[] => {
+    const given = `${timeoutS} s${set ? "" : ` (${manager}'s default)`}`;
+    if (manager === "launchd") {
+      return timeoutS < SERVICE_STOP_TIMEOUT_S ? [{ ok: true, warning: true, text: `service ${file}: gives Household ${given} to stop, and ${wait}: add <key>ExitTimeOut</key><integer>${SERVICE_STOP_TIMEOUT_S}</integer>, then stop and start the service` }] : [];
+    }
+    const missing = [...(timeoutS < SERVICE_STOP_TIMEOUT_S ? [`TimeoutStopSec=${SERVICE_STOP_TIMEOUT_S}`] : []), ...(signalsAll ? ["KillMode=mixed"] : [])];
+    if (!missing.length) return [];
+    const why = [...(timeoutS < SERVICE_STOP_TIMEOUT_S ? [`gives Household ${given} to stop, and ${wait}`] : []), ...(signalsAll ? ["its stop signal reaches the commands Household waits for"] : [])].join("; ");
+    return [{ ok: true, warning: true, text: `service ${file}: ${why}: add ${missing.join(" and ")} under [Service], then systemctl --user daemon-reload` }];
+  });
 }
 
 /**
@@ -94,7 +116,7 @@ const firstLine = (text: string) => text.split("\n")[0]!.trim();
  * Checks what Household needs, in plain words: Docker (only to build images the release does not publish), openssl, the config (only its owner may read it: it holds
  * the keys and bot tokens; each pet has a key), each configured bot with its messenger (the only network calls), the daemon.
  */
-export async function doctor({ paths, config, agents, run, messengers, released, microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins() }: DoctorDeps): Promise<Finding[]> {
+export async function doctor({ paths, config, agents, run, messengers, released, microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services }: DoctorDeps): Promise<Finding[]> {
   const findings: Finding[] = [];
   const built: string[] = [];
   for (const agent of agents.values()) if (!(await released?.(agentImage(agent), agent.imageContext))) built.push(agent.name);
@@ -126,6 +148,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
       ? { ok: true, text: `openssl: ${firstLine(openssl.stdout)}` }
       : { ok: false, text: "openssl: not found; Household makes its certificates with it, install it" },
   );
+  if (services) findings.push(...serviceStopFindings(installedServices(services.home, services.platform)));
 
   const mode = (statSync(paths.configFile, { throwIfNoEntry: false })?.mode ?? 0) & 0o777;
   if (mode & 0o077) findings.push({ ok: false, text: `config: others can read it (mode ${mode.toString(8)}), and it holds keys and bot tokens; chmod 600 ${paths.configFile}` });
