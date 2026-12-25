@@ -16,10 +16,14 @@ import { join } from "node:path";
 export const RELEASE_BUILD_ENV = { NODE_ENV: "production" } as const;
 
 /** The command that compiles `house` (or `entry`, for a test) for `target` (a `bun-…` target, or `bun` for this machine). */
-export function releaseBuildArgv(options: { target: string; googleSecret: string; outfile: string; metafile?: string; entry?: string }): string[] {
+// `HOUSEHOLD_BUNDLED_PLUGIN_FILES`: the digest of each bundled plugin's files (src/plugins/<id>/), by id, as JSON. The
+// binary has no source folder to digest, and a bundled plugin's build (p4-design.md §3.7, what a waiting change is
+// pinned to) is its version and this digest.
+export function releaseBuildArgv(options: { target: string; googleSecret: string; outfile: string; metafile?: string; entry?: string; pluginFiles?: Readonly<Record<string, string>> }): string[] {
   return [
     "bun", "build", "--compile", `--target=${options.target}`, "--production", "--sourcemap",
     "--define", `HOUSEHOLD_BUNDLED_GOOGLE_SECRET=${JSON.stringify(options.googleSecret)}`,
+    "--define", `HOUSEHOLD_BUNDLED_PLUGIN_FILES=${JSON.stringify(JSON.stringify(options.pluginFiles ?? {}))}`,
     options.entry ?? "src/cli/main.ts", "--outfile", options.outfile, ...(options.metafile ? [`--metafile=${options.metafile}`] : []),
   ];
 }

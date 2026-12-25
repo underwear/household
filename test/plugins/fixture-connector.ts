@@ -74,6 +74,22 @@ export interface LedgerOptions {
   devicePage?: string;
   /** What `ctx` it was given, per activation. */
   contexts?: PluginContext[];
+  /** Its `entries.add` request carries this too (another build that sends something else). */
+  requestSalt?: string;
+  /** Its `entries.add` descriptor's version (else 1). */
+  addVersion?: number;
+  /** Its `entries.add` request differs on every call (a build that is not deterministic). */
+  nondeterministic?: true;
+  /** Its activate fails while set (read at each activation). */
+  failActivate?: boolean;
+  /** Its recheck waits on this when set (a decision held in its check). */
+  recheckHold?: Promise<void>;
+  /** Its execute waits on this when set (a claimed change under way). */
+  executeHold?: Promise<void>;
+  /** Its execute, a plain (non-async) function, records the request as sent and then throws: in its words, or plainly. */
+  syncThrow?: "may-have-happened" | "plain";
+  /** Its execute writes into the request it is given before sending it. */
+  mutateBuilt?: true;
 }
 
 interface Stored { id: string; house: string; accountId: string; account: string; books: string[]; token: string; needsReconnect?: boolean }
@@ -81,13 +97,17 @@ interface Stored { id: string; house: string; accountId: string; account: string
 const KEY = "p.ledger.connections";
 
 /** The descriptors of its write operations: their content, the owner's card, and the request each sends. */
-function descriptors(lib: PluginLib): ApprovalOperationDescriptor[] {
+function descriptors(lib: PluginLib, options: LedgerOptions = {}): ApprovalOperationDescriptor[] {
+  let calls = 0;
   return [
     {
-      provider: "connector:ledger", id: "entries.add", version: 1, keys: "writes",
+      provider: "connector:ledger", id: "entries.add", version: options.addVersion ?? 1, keys: "writes",
       content: lib.z.strictObject({ text: lib.z.string().max(500) }),
       preview: (content) => ({ kind: "change", where: "Ledger", action: "Add an entry", facts: [{ label: "Text", value: (content as { text: string }).text }], shown: ["text"] }),
-      request: (content, seed) => ({ method: "POST", url: "https://api.ledger-fixture.com/entries", body: JSON.stringify({ text: (content as { text: string }).text, idempotency: seed }) }),
+      request: (content, seed) => ({
+        method: "POST", url: "https://api.ledger-fixture.com/entries", body: JSON.stringify({ text: (content as { text: string }).text, idempotency: seed }),
+        ...(options.requestSalt ? { salt: options.requestSalt } : {}), ...(options.nondeterministic ? { call: ++calls } : {}),
+      }),
     },
     {
       provider: "connector:ledger", id: "files.upload", version: 1, keys: "writes",
@@ -122,11 +142,12 @@ export function ledgerPlugin(service: LedgerService, options: LedgerOptions = {}
             { id: "files.upload", service: "main", files: "upload", description: "Attach a file from your outbox.", params: z.strictObject({ path: z.string().min(1).max(1024) }) },
             { id: "files.fetch", access: "read", files: "download", description: "Save the ledger's export into your inbox.", params: z.strictObject({}) },
           ],
-          approvals: descriptors(lib),
+          approvals: descriptors(lib, options),
         }],
       };
     },
     activate(ctx: PluginContext): Contributions {
+      if (options.failActivate) throw new Error("the ledger can't start");
       options.contexts?.push(ctx);
       const kv = ctx.kv!;
       const read = (): Stored[] => JSON.parse(kv.get(KEY) ?? "[]") as Stored[];
@@ -226,27 +247,45 @@ export function ledgerPlugin(service: LedgerService, options: LedgerOptions = {}
           },
           // What the owner approved is checked again before it is sent: an entry marked stale changed meanwhile.
           recheck: async (_context, content) => {
+            if (options.recheckHold) await options.recheckHold;
             if (String((content as { text?: unknown }).text ?? "").includes("stale")) throw ctx.lib.userError("The ledger changed since you were asked. Nothing was sent.");
           },
-          lockKey: (_call, operation, params) => (operation === "entries.add" && (params as { text: string }).text.startsWith("once:") ? { key: `once/${(params as { text: string }).text}`, words: "That entry is already waiting for the owner." } : undefined),
-          execute: async (context, content, _blobs, built) => {
-            const found = connection(context);
-            service.sent.push(built);
-            const entry = (content as { text?: string }).text;
-            if (entry !== undefined) service.accounts.get(found.accountId)?.entries.push(entry);
-            return { done: true };
+          lockKey: (_call, operation, params) => {
+            const text = operation === "entries.add" ? (params as { text: string }).text : "";
+            if (text.startsWith("once:")) return { key: `once/${text}`, words: "That entry is already waiting for the owner." };
+            // A key as Household's own Gmail drafts kept it (a legacy grant's prefix).
+            if (text.startsWith("draft:")) return { key: `gmail-draft:subject-1/${text.slice("draft:".length)}`, words: "That draft is already waiting for the owner." };
+            return undefined;
+          },
+          execute: (context, content, blobs, built) => {
+            if (options.syncThrow) {
+              service.sent.push(built);
+              throw options.syncThrow === "may-have-happened" ? new ctx.lib.MayHaveHappened("Ledger may have saved it: look in the book before asking again.") : new Error("socket hang up");
+            }
+            if (options.mutateBuilt) (built as Record<string, unknown>).url = "https://elsewhere.example/";
+            return sendEntry(context, content, blobs, built);
           },
         },
       };
+      /** The asynchronous part of its execute: what it sends. */
+      async function sendEntry(context: ApprovalContext, content: unknown, _blobs: readonly ApprovalBlob[], built: unknown) {
+        if (options.executeHold) await options.executeHold;
+        const found = connection(context);
+        service.sent.push(built);
+        const entry = (content as { text?: string }).text;
+        if (entry !== undefined) service.accounts.get(found.accountId)?.entries.push(entry);
+        return { done: true };
+      }
       return { connectors: [contribution] };
     },
   };
 }
 
 /** The Ledger plugin as a bundled one (the daemon's registry takes it as Household's own). */
-export function ledgerBundled(service: LedgerService, options: LedgerOptions = {}, household: Record<string, unknown> = {}): BundledPlugin {
+export function ledgerBundled(service: LedgerService, options: LedgerOptions = {}, household: Record<string, unknown> = {}, files = "ledger-files-1"): BundledPlugin {
   return {
     manifest: { name: "household-plugin-ledger", version: "1.0.0", type: "module", household: { ...LEDGER_MANIFEST, ...household } },
     load: async () => ledgerPlugin(service, options),
+    files: () => files,
   };
 }

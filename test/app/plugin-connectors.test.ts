@@ -4,8 +4,9 @@ import { ApprovalService } from "../../src/app/approvals";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
 import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
-import { PluginConnectors } from "../../src/app/plugin-connectors";
-import { PluginHost, PortBook } from "../../src/app/plugin-host";
+import { PINNED_WORDS, PluginConnectors } from "../../src/app/plugin-connectors";
+import { pinOf, type ApprovalExecutor } from "../../src/core/approval-records";
+import { PluginHost, PortBook, type LegacyGrant, type PluginConnectorKind, type RunEnd } from "../../src/app/plugin-host";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import type { BundledPlugin } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
@@ -29,7 +30,7 @@ const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }, 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
-async function harness(options: LedgerOptions & { bundled?: (service: LedgerService) => BundledPlugin[]; approval?: ConnectorWriteApproval; taken?: string[]; before?: (writes: ConnectorWrites) => void; byteCaps?: { workspaceBytes: number; totalBytes: number } } = {}) {
+async function harness(options: LedgerOptions & { bundled?: (service: LedgerService) => BundledPlugin[]; approval?: ConnectorWriteApproval; taken?: string[]; before?: (writes: ConnectorWrites) => void; byteCaps?: { workspaceBytes: number; totalBytes: number }; legacy?: Record<string, LegacyGrant>; kinds?: (kinds: PluginConnectorKind[]) => PluginConnectorKind[]; timeouts?: { inFlight?: number; executeDrain?: number; refreshWindow?: number } } = {}) {
   const service = new LedgerService();
   const stateDir = tempDir();
   const store = new SqliteStore(":memory:");
@@ -51,11 +52,11 @@ async function harness(options: LedgerOptions & { bundled?: (service: LedgerServ
     stateDir, version: "0.23.0", bundled: options.bundled?.(service) ?? [ledgerBundled(service, options)], records: store.plugins, log: { info: (line) => lines.push(line), warn: (line) => lines.push(line), error: (line) => lines.push(line) }, redact: (text) => text,
     reservedIds: () => [], houses: () => [house], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     coreNames: () => ({ kinds: [], platforms: [], connectors: ["mail", "whatsapp"], credentialSources: [] }),
-    kv: store, timeouts: { refreshWindow: 0 },
-    connectors: { register: (plugin) => frame!.register(plugin, () => options.taken ?? []), removed: (...args) => frame!.removed(...args), relabel: (...args) => frame!.relabel(...args) },
+    kv: store, timeouts: { refreshWindow: 0, ...options.timeouts }, ...(options.legacy ? { legacy: options.legacy } : {}),
+    connectors: { register: (plugin) => frame!.register(plugin, () => options.taken ?? []), removed: (...args) => frame!.removed(...args), relabel: (...args) => frame!.relabel(...args), active: (plugin) => frame!.activated(plugin), ended: (plugin, how) => frame!.ended(plugin, how) },
   });
   frame = new PluginConnectors({
-    kinds: () => host.connectorKinds(), bindings, writes, gate: { revoked: () => false, admit: () => ({}) as never, admitted: () => true, fence: (_c, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }), fenced: (_a, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }) },
+    kinds: () => (options.kinds ?? ((kinds) => kinds))(host.connectorKinds()), bindings, writes, gate: { revoked: () => false, admit: () => ({}) as never, admitted: () => true, fence: (_c, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }), fenced: (_a, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }) },
     files: () => files, incarnation, webOrigin: () => "http://127.0.0.1:7777", mark: (plugin, slot, value) => host.markFor(plugin, slot, value), unmark: (plugin, slot) => { unmarked.push(slot); host.releaseFor(plugin, slot); }, trouble: (plugin, reason) => host.troubleFor(plugin, reason),
     redact: (text) => host.redactMarked(text), log: (line) => lines.push(line), devicePollMs: 20, ...(options.byteCaps ? { byteCaps: options.byteCaps } : {}),
   });
@@ -456,6 +457,226 @@ describe("the review's rows: write policy, error paths, the executor's checks", 
     expect((await h.frame.routes(new Request(`http://household${next}`)))!.status).toBe(400);
     const opened = await h.frame.routes(new Request(`http://127.0.0.1:7777${next}`, { headers: { cookie: "household_session_7777=session-one" } }));
     expect(opened!.status).toBe(303);
+  });
+});
+
+describe("build-pinned approvals (p4-design.md §3.7)", () => {
+  async function waitingOn(h: Awaited<ReturnType<typeof harness>>, id: string, text: string) {
+    const call = h.tool("alice", "request", { connection: id, operation: "entries.add", clientRequestId: `pin-${text.replace(/\W/g, "-")}`, params: { text } });
+    call.catch(() => undefined);
+    await waitFor(() => h.store.approvals.list().some((each) => each.state === "pending" && (each.params as { text?: string }).text === text));
+    return { record: h.store.approvals.list().find((each) => (each.params as { text?: string }).text === text)!, call };
+  }
+  test("a request built differently each time is never put to the owner: refused at ask time, nothing waits, the plugin degraded", async () => {
+    const h = await harness({ nondeterministic: true });
+    const id = await h.connect(["alice"], "approval");
+    // Refused at once, never left waiting for the owner (a race, so a regression fails cleanly instead of hanging).
+    const asked = h.tool("alice", "request", { connection: id, operation: "entries.add", clientRequestId: "nd-1", params: { text: "moving" } }).then(() => "made", (error: Error) => error.message);
+    expect(await Promise.race([asked, Bun.sleep(2_000).then(() => "still waiting for the owner")])).toContain("not the same twice");
+    expect(h.store.approvals.list().filter((each) => each.state === "pending")).toEqual([]);
+    expect(h.host.list().find((each) => each.id === "ledger")).toMatchObject({ state: "degraded" });
+  });
+
+  test("a change from before its kind was a plugin, under a local copy: cancelled at carry-over (no proof); under a bundled one, pinned", async () => {
+    for (const bundled of [false, true]) {
+      const h = await harness({ kinds: (kinds) => kinds.map((each) => ({ ...each, bundled })) });
+      const id = await h.connect(["alice"], "approval");
+      const { record } = await waitingOn(h, id, "legacy entry");
+      const { pin: _, ...data } = record.data;
+      h.store.approvals.update(record.id, ["pending"], { data }, Date.now());
+      // Failed (what waits, waits), then on again: carry-over runs as it is turned on.
+      await h.host.strayError("ledger", undefined);
+      expect(h.store.approvals.get(record.id)!.state).toBe("pending");
+      h.host.retry("ledger");
+      await h.host.reconcile({ ledger: { enabled: true } });
+      const after = h.store.approvals.get(record.id)!;
+      if (bundled) expect(pinOf(after.data)).toEqual(pinOf(record.data));
+      else expect(after).toMatchObject({ state: "cancelled", detail: PINNED_WORDS.unproven("Ledger") });
+    }
+  });
+
+  test("the plugin failing cancels what it was preparing; what waits, waits", async () => {
+    const h = await harness();
+    const id = await h.connect(["alice"], "approval");
+    const { record } = await waitingOn(h, id, "kept waiting");
+    h.service.prepareHold = new Promise<void>(() => {});
+    void h.tool("alice", "request", { connection: id, operation: "entries.add", clientRequestId: "prep-1", params: { text: "preparing" } }).catch(() => undefined);
+    await waitFor(() => h.store.approvals.list().some((each) => each.state === "preparing"));
+    await h.host.strayError("ledger", undefined);
+    expect(h.store.approvals.list().find((each) => each.idempotencyKey !== record.idempotencyKey && each.state !== "pending")).toMatchObject({ state: "cancelled", detail: PINNED_WORDS.failedPreparing("Ledger") });
+    expect(h.store.approvals.get(record.id)!.state).toBe("pending");
+    // The owner then turns the failed plugin off: what waited on it is cancelled with the off words.
+    await h.host.reconcile({ ledger: { enabled: false } });
+    expect(h.store.approvals.get(record.id)).toMatchObject({ state: "cancelled", detail: PINNED_WORDS.off("Ledger") });
+  });
+
+  test("the plugin failing while a change is being decided: the decision is refused as not working, and the change waits", async () => {
+    const options: Parameters<typeof harness>[0] & LedgerOptions = {};
+    const h = await harness(options);
+    const id = await h.connect(["alice"], "approval");
+    const { record } = await waitingOn(h, id, "held in its check");
+    let release: () => void = () => {};
+    options.recheckHold = new Promise<void>((resolve) => { release = resolve; });
+    const deciding = h.approvals.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+    await Bun.sleep(20);
+    await h.host.strayError("ledger", undefined);
+    release();
+    // (Its executor is let go with its run, so the words are the general ones for a connector not working.)
+    expect(await deciding).toMatchObject({ refused: "unavailable", closed: false });
+    expect(h.store.approvals.get(record.id)!.state).toBe("pending");
+    expect(h.service.sent).toEqual([]);
+  });
+
+  test("lock keys: a plugin's are prefixed with its kind; a legacy grant's prefix (gmail-draft:) stays byte-equal and still blocks a second card for the same draft, Household's own record's included", async () => {
+    for (const granted of [true, false]) {
+      const h = await harness(granted ? { legacy: { ledger: { lockPrefixes: ["gmail-draft:"] } } } : {});
+      const id = await h.connect(["alice"], "approval");
+      const { record } = await waitingOn(h, id, "draft:d1");
+      expect(record.lockKey).toBe(granted ? "gmail-draft:subject-1/d1" : "connector:ledger/gmail-draft:subject-1/d1");
+      await expect(h.tool("alice", "request", { connection: id, operation: "entries.add", clientRequestId: "draft-again", params: { text: "draft:d1" } })).rejects.toThrow("That draft is already waiting for the owner.");
+      // A draft Household's own Gmail asked about (core's record, its key as it always was).
+      h.store.approvals.insert({ ...record, id: "core-gmail-draft-0000", provider: "connector:google", idempotencyKey: "core-key", lockKey: "gmail-draft:subject-1/d2", cards: [] });
+      const second = h.tool("alice", "request", { connection: id, operation: "entries.add", clientRequestId: "draft-d2", params: { text: "draft:d2" } });
+      if (granted) await expect(second).rejects.toThrow("That draft is already waiting for the owner.");
+      else { second.catch(() => undefined); await waitFor(() => h.store.approvals.list().some((each) => each.lockKey === "connector:ledger/gmail-draft:subject-1/d2")); }
+    }
+  });
+
+  test("outcomes by the ledger: an execute still under way when its plugin is let go ends failed if it sent nothing, unknown if it sent something; never retried", async () => {
+    for (const [dispatched, how] of [[0, "off"], [1, "off"], [0, "failed"], [1, "failed"], [0, "stop"], [1, "stop"]] as const) {
+      let cut: () => void = () => {};
+      const h = await harness({ kinds: (kinds) => kinds.map((each) => ({ ...each, execute: <T>() => ({ promise: new Promise<T>(() => {}), dispatched: () => dispatched, cut: new Promise<RunEnd>((resolve) => { cut = () => resolve(how); }), ended: () => how }) })) });
+      const id = await h.connect(["alice"], "approval");
+      const { record } = await waitingOn(h, id, "cut off");
+      await h.approvals.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+      await waitFor(() => h.store.approvals.get(record.id)!.state === "executing");
+      cut();
+      await waitFor(() => h.store.approvals.get(record.id)!.state !== "executing");
+      // In the words of why it was cut off.
+      expect([how, h.store.approvals.get(record.id)]).toMatchObject([how, dispatched === 0 ? { state: "failed", detail: PINNED_WORDS.cutOff("Ledger", how, false) } : { state: "unknown", detail: PINNED_WORDS.cutOff("Ledger", how, true) }]);
+    }
+  });
+
+  test("a claimed execute drains past the usual deadline when its plugin is turned off (its own, longer one): it ends done; past that, by its ledger", async () => {
+    for (const [executeDrain, outcome] of [[3_000, "done"], [50, "failed"]] as const) {
+      // The fixture reads its options as it runs: its execute waits on the hold set below.
+      const options: Parameters<typeof harness>[0] & LedgerOptions = { timeouts: { inFlight: 20, executeDrain, refreshWindow: 5_000 } };
+      const h = await harness(options);
+      const id = await h.connect(["alice"], "approval");
+      const { record } = await waitingOn(h, id, `drained ${outcome}`);
+      let release: () => void = () => {};
+      options.executeHold = new Promise<void>((resolve) => { release = resolve; });
+      await h.approvals.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+      await waitFor(() => h.store.approvals.get(record.id)!.state === "executing");
+      const off = h.host.disable("ledger");
+      setTimeout(release, 300);
+      await off;
+      await waitFor(() => h.store.approvals.get(record.id)!.state !== "executing", 5_000);
+      expect([executeDrain, h.store.approvals.get(record.id)!.state]).toEqual([executeDrain, outcome]);
+      if (outcome === "failed") expect(h.store.approvals.get(record.id)!.detail).toBe(PINNED_WORDS.cutOff("Ledger", "off", false));
+    }
+  });
+
+  test("M1: a plain (non-async) execute that throws while its plugin is on is judged as any execute: its own MayHaveHappened words, a plain error unknown; never 'turned off'", async () => {
+    for (const syncThrow of ["may-have-happened", "plain"] as const) {
+      const h = await harness({ syncThrow });
+      const id = await h.connect(["alice"], "approval");
+      const { record } = await waitingOn(h, id, `thrown ${syncThrow}`);
+      await h.approvals.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+      await waitFor(() => !["pending", "executing"].includes(h.store.approvals.get(record.id)!.state));
+      const after = h.store.approvals.get(record.id)!;
+      expect([syncThrow, after.state]).toEqual([syncThrow, "unknown"]);
+      expect(after.detail).toBe(syncThrow === "may-have-happened" ? "Ledger may have saved it: look in the book before asking again." : "The change may have happened. Inspect the account; this request will never execute again.");
+      expect(h.service.sent).toHaveLength(1);
+    }
+  });
+
+  test("m7c: an execute rejecting with an AbortError once its generation's signal fired goes by the ledger", async () => {
+    for (const [dispatched, how] of [[0, "off"], [1, "off"], [0, "failed"], [1, "failed"], [0, "stop"], [1, "stop"]] as const) {
+      const generation = new AbortController();
+      const h = await harness({
+        kinds: (kinds) => kinds.map((each) => ({
+          ...each, signal: generation.signal,
+          execute: <T>() => ({ promise: new Promise<T>((_, reject) => { generation.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }); }), dispatched: () => dispatched, cut: new Promise<RunEnd>(() => {}), ended: () => how }),
+        })),
+      });
+      const id = await h.connect(["alice"], "approval");
+      const { record } = await waitingOn(h, id, `aborted ${dispatched} ${how}`);
+      await h.approvals.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+      await waitFor(() => h.store.approvals.get(record.id)!.state === "executing");
+      generation.abort();
+      await waitFor(() => h.store.approvals.get(record.id)!.state !== "executing");
+      // In the words of why its run is ending (turned off, failed, Household stopping).
+      expect([how, h.store.approvals.get(record.id)]).toMatchObject([how, dispatched === 0 ? { state: "failed", detail: PINNED_WORDS.cutOff("Ledger", how, false) } : { state: "unknown", detail: PINNED_WORDS.cutOff("Ledger", how, true) }]);
+    }
+    expect(new Set((["off", "failed", "stop"] as const).map((how) => PINNED_WORDS.cutOff("Ledger", how, false))).size).toBe(3);
+  });
+
+  test("m1: execute is given the frozen plain copy that was hashed: a plugin writing into it fails, nothing sent", async () => {
+    const h = await harness({ mutateBuilt: true });
+    const id = await h.connect(["alice"], "approval");
+    const { record } = await waitingOn(h, id, "frozen");
+    await h.approvals.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+    await waitFor(() => !["pending", "executing"].includes(h.store.approvals.get(record.id)!.state));
+    expect(h.store.approvals.get(record.id)!.state).toBe("unknown");
+    expect(h.service.sent).toEqual([]);
+  });
+
+  test("m7a: the executor's build refuses a stale pin's build, and another request's hash; the right pin gives the request", async () => {
+    const executors: ApprovalExecutor[] = [];
+    const h = await harness({ before: (writes) => { const bind = writes.bind.bind(writes); writes.bind = (descriptor, executor, own, owner) => { if (descriptor.id === "entries.add") executors.push(executor); return bind(descriptor, executor, own, owner); }; } });
+    const id = await h.connect(["alice"], "approval");
+    const { record } = await waitingOn(h, id, "built now");
+    const pin = pinOf(record.data)!;
+    const context = { id: record.id, house: "home", agent: "alice", connection: id, accountId: record.accountId, account: record.account };
+    const build = executors.at(-1)!.build!;
+    expect(() => build(context, { text: "built now" }, [], { ...pin, build: "bundled:0.0.1+stale" })).toThrow(PINNED_WORDS.changed("Ledger"));
+    expect(() => build(context, { text: "built now" }, [], { ...pin, builtHash: "0".repeat(64) })).toThrow(PINNED_WORDS.changed("Ledger"));
+    expect(() => build(context, { text: "built now" }, [], undefined)).toThrow(PINNED_WORDS.changed("Ledger"));
+    const built = build(context, { text: "built now" }, [], pin);
+    expect(built).toEqual({ method: "POST", url: "https://api.ledger-fixture.com/entries", body: JSON.stringify({ text: "built now", idempotency: record.id }) });
+    expect(Object.isFrozen(built)).toBe(true);
+  });
+
+  test("§11: a pinned bundled change carried to an override copy of the same plugin: byte-identical kept (pinned to the copy), one byte changed cancelled; pinned to another plugin, cancelled", async () => {
+    for (const [name, salt, plugin, outcome] of [["identical", undefined, "ledger", "kept"], ["one byte changed", "x", "ledger", "cancelled"], ["another plugin", undefined, "other", "cancelled"]] as const) {
+      let local = false;
+      const options: Parameters<typeof harness>[0] & LedgerOptions = { kinds: (kinds) => kinds.map((each) => (local ? { ...each, bundled: false, build: "local:sha256:override-copy" } : each)) };
+      const h = await harness(options);
+      const id = await h.connect(["alice"], "approval");
+      const { record } = await waitingOn(h, id, `carried ${name}`);
+      if (plugin !== "ledger") h.store.approvals.update(record.id, ["pending"], { data: { ...record.data, pin: { ...pinOf(record.data)!, plugin } } }, Date.now());
+      // The override copy comes in (another build of the same id), as at the next start.
+      await h.host.strayError("ledger", undefined);
+      local = true;
+      if (salt) options.requestSalt = salt;
+      h.host.retry("ledger");
+      await h.host.reconcile({ ledger: { enabled: true } });
+      const after = h.store.approvals.get(record.id)!;
+      if (outcome === "kept") expect([name, after.state, pinOf(after.data)]).toEqual([name, "pending", { plugin: "ledger", build: "local:sha256:override-copy", builtHash: pinOf(record.data)!.builtHash }]);
+      else expect([name, after.state, after.detail]).toEqual([name, "cancelled", plugin === "ledger" ? PINNED_WORDS.updated("Ledger") : PINNED_WORDS.otherPlugin("Ledger")]);
+    }
+  });
+
+  test("m2: a broken plugins.<id> section at a reload is a failure, not the owner turning it off: what waits, waits; fixed, it is on again and carried over", async () => {
+    const h = await harness();
+    const id = await h.connect(["alice"], "approval");
+    const { record } = await waitingOn(h, id, "kept through a typo");
+    await h.host.reconcile({ ledger: { enabled: "yes" } });
+    expect(h.host.list().find((each) => each.id === "ledger")).toMatchObject({ state: "failed" });
+    expect(h.store.approvals.get(record.id)!.state).toBe("pending");
+    await h.host.reconcile({ ledger: { enabled: true } });
+    expect(h.host.list().find((each) => each.id === "ledger")).toMatchObject({ state: "active" });
+    expect(h.store.approvals.get(record.id)!.state).toBe("pending");
+    // Turned off for real by the owner afterwards: cancelled with the off words.
+    await h.host.reconcile({ ledger: { enabled: false } });
+    expect(h.store.approvals.get(record.id)).toMatchObject({ state: "cancelled", detail: PINNED_WORDS.off("Ledger") });
+  });
+
+  test("m5: a legacy lock prefix that reaches into connector: or is under 4 characters is refused when granted", () => {
+    for (const prefix of ["connector:ledger/", "gm:", ""]) {
+      expect(() => new PluginHost({ legacy: { ledger: { lockPrefixes: [prefix] } } } as unknown as ConstructorParameters<typeof PluginHost>[0])).toThrow("legacy lock prefix");
+    }
   });
 });
 

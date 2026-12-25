@@ -1,4 +1,4 @@
-import type { ZodType } from "zod";
+import { z, type ZodType } from "zod";
 import type { ApprovalPreview } from "./approvals";
 import { parsePlaceKey } from "./channels";
 import { HOUSEHOLD_BRAND, HouseholdError, type Brand } from "./errors";
@@ -244,6 +244,104 @@ export const basisOf = (basis: ApprovalBasis): string => canonical({
   blobs: basis.blobs,
 });
 
+/**
+ * A fresh plain copy of a built request (p4-design.md §3.7), made once: what is hashed and what is carried out are this
+ * same copy, so a request that reads differently each time it is read (a getter, a proxy) can't send other than what was
+ * hashed. Plain data only: objects of `Object.prototype` (or none) with enumerable own data properties under string keys,
+ * lists with only their items (no holes, no other keys), strings, finite numbers, booleans, null, and byte arrays
+ * (`Uint8Array`, copied). An object's property that is `undefined` is left out. Anything else throws, never invoking an
+ * accessor; so does an object of its own with a `$sha256` key (it would read as bytes in the digest) or a `__proto__` key.
+ */
+export function plainRequest(value: unknown): unknown {
+  const copy = (item: unknown, at: string, depth: number): unknown => {
+    if (depth > 64) throw new Error("canonical: the request is nested too deeply");
+    if (item === null || typeof item === "string" || typeof item === "boolean") return item;
+    if (typeof item === "number") { if (!Number.isFinite(item)) throw new Error(`canonical: ${at || "the request"} is not a finite number`); return item; }
+    if (item instanceof Uint8Array) return new Uint8Array(item);
+    if (typeof item !== "object") throw new Error(`canonical: ${at || "the request"} is ${item === undefined ? "undefined" : `a ${typeof item}`}`);
+    const keys = Reflect.ownKeys(item);
+    if (keys.some((key) => typeof key === "symbol")) throw new Error(`canonical: ${at || "the request"} has a symbol key`);
+    const field = (key: string) => {
+      const descriptor = Object.getOwnPropertyDescriptor(item, key);
+      if (!descriptor || !("value" in descriptor)) throw new Error(`canonical: ${at}.${key} is an accessor, not data`);
+      return descriptor;
+    };
+    if (Array.isArray(item)) {
+      const length = field("length").value as number;
+      if (keys.length !== length + 1 || keys.some((key) => key !== "length" && !/^(0|[1-9]\d*)$/.test(String(key)))) throw new Error(`canonical: ${at || "the request"} is a list with holes or other keys`);
+      const items: unknown[] = [];
+      for (let index = 0; index < length; index++) {
+        const descriptor = field(String(index));
+        if (descriptor.value === undefined) throw new Error(`canonical: ${at}[${index}] is undefined`);
+        items.push(copy(descriptor.value, `${at}[${index}]`, depth + 1));
+      }
+      return items;
+    }
+    const prototype = Object.getPrototypeOf(item);
+    if (prototype !== Object.prototype && prototype !== null) throw new Error(`canonical: ${at || "the request"} is not plain data`);
+    const out: Record<string, unknown> = {};
+    for (const key of keys as string[]) {
+      const descriptor = field(key);
+      if (!descriptor.enumerable) throw new Error(`canonical: ${at}.${key} is not enumerable`);
+      if (key === "$sha256") throw new Error("canonical: the request has a $sha256 key of its own");
+      // An own `__proto__` (JSON.parse makes one) would set the copy's prototype if assigned: refused outright, and
+      // every property defined, never assigned.
+      if (key === "__proto__") throw new Error(`canonical: ${at || "the request"} has a __proto__ key`);
+      if (descriptor.value !== undefined) Object.defineProperty(out, key, { value: copy(descriptor.value, `${at}.${key}`, depth + 1), enumerable: true, writable: true, configurable: true });
+    }
+    return out;
+  };
+  return copy(value, "", 0);
+}
+
+/** A plain request (`plainRequest`) frozen all the way down, its lists and objects (byte arrays can't be frozen). */
+export function frozenRequest<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !(value instanceof Uint8Array)) {
+    for (const each of Object.values(value)) frozenRequest(each);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/**
+ * A built request as the text its digest is the hash of (p4-design.md §3.7): canonical JSON of its plain copy
+ * (`plainRequest`, whose refusals it throws), with every byte array written as `{"$sha256": <its hash>}`. `sha256` is the
+ * app's (core does no hashing itself).
+ */
+export function requestCanonical(value: unknown, sha256: (data: Uint8Array | string) => string): string {
+  const hashed = (item: unknown): unknown => {
+    if (item instanceof Uint8Array) return { $sha256: sha256(item) };
+    if (Array.isArray(item)) return item.map(hashed);
+    if (item !== null && typeof item === "object") return Object.fromEntries(Object.entries(item).map(([key, each]) => [key, hashed(each)]));
+    return item;
+  };
+  return canonical(hashed(plainRequest(value)));
+}
+
+/** A built request's digest (`builtHash`): the hash of its canonical text (`requestCanonical`). Throws as it does. */
+export const requestDigest = (value: unknown, sha256: (data: Uint8Array | string) => string): string => sha256(requestCanonical(value, sha256));
+
+/**
+ * What a waiting change of a plugin's connector is pinned to (p4-design.md §3.7), kept in its record's `data.pin`: the
+ * plugin, the build of its code the owner was asked under (`bundled:<version>+<files' digest>`, `local:<digest>`), and
+ * the digest of the request that build made of it. It is carried out only under that build, and only if the request
+ * rebuilt then has that digest.
+ */
+export interface ApprovalPin {
+  plugin: string;
+  build: string;
+  builtHash: string;
+}
+
+const pinSchema = z.strictObject({ plugin: z.string().min(1).max(200), build: z.string().min(1).max(300), builtHash: z.string().regex(/^[0-9a-f]{64}$/) });
+
+/** A record's pin, read from its `data` (`data.pin`); none when it has none, or one that is not a pin. */
+export function pinOf(data: unknown): ApprovalPin | undefined {
+  const raw = typeof data === "object" && data !== null ? (data as { pin?: unknown }).pin : undefined;
+  const parsed = pinSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
+}
+
 /** What a restart does with a record, decided from it alone (`restartFate`). */
 export type RestartFate =
   | { fate: "unchanged" }
@@ -420,7 +518,15 @@ export interface ApprovalExecutor<P = unknown, C = unknown> {
   unavailable?(context: ApprovalContext): string | undefined;
   authorize(context: ApprovalContext): void;
   recheck?(context: ApprovalContext, content: C, signal: AbortSignal): Promise<void>;
-  execute(context: ApprovalContext, content: C, blobs: readonly ApprovalBlob[], signal: AbortSignal): Promise<unknown>;
+  /**
+   * A plugin's operation (p4-design.md §3.7): synchronous, with no IO, after `recheck` and again right before the claim:
+   * the request built now from the record's content and blobs, checked against its `pin` (the record's `data.pin`, none
+   * when it has none): throws a `HouseholdError` when it may not be carried out under the code running now, or would
+   * not send exactly what the owner approved. What it returns is what `execute` is given as `built`.
+   */
+  build?(context: ApprovalContext, content: C, blobs: readonly ApprovalBlob[], pin: ApprovalPin | undefined): unknown;
+  /** `built`: what `build` returned right before the claim (an executor with `build` only). */
+  execute(context: ApprovalContext, content: C, blobs: readonly ApprovalBlob[], signal: AbortSignal, built?: unknown): Promise<unknown>;
 }
 
 /** An approval as the admin and `house approvals` show it (`/api/approvals`): no bytes, no keys. */

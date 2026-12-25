@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
 import { approvalCard, asSentence, clockTime, oneLine, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
 import { html } from "../core/card";
-import type { ApprovalBlob, ApprovalExecutor, ApprovalOperationDescriptor, StoredCard } from "../core/approval-records";
+import type { ApprovalBlob, ApprovalExecutor, ApprovalOperationDescriptor, ApprovalPin, StoredCard } from "../core/approval-records";
 import { ApprovalService, decidedWhere, NOT_WORKING, waitingLine, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
 import { APPROVAL_STATES, ASKED_CHANGE, ASKED_EMAIL, askedFor, basisOf, connectionRemovedDetail, type ApprovalState } from "../core/approval-records";
@@ -89,6 +89,12 @@ export interface DurableWrite {
   lock?: { key: string; words: string };
   /** None: its content is its parameters as reviewed, no blobs. */
   prepare?(signal: AbortSignal): Promise<{ content: unknown; blobs: ApprovalBlob[]; review: unknown }>;
+  /**
+   * A plugin's operation (p4-design.md §3.7): what the record is pinned to (`data.pin`), from its id, its content (as it
+   * is parsed back before it runs) and its blobs, before the owner is asked. Throws a `HouseholdError` when it can't be
+   * pinned (nothing is then asked).
+   */
+  pin?(id: string, content: unknown, blobs: readonly ApprovalBlob[]): ApprovalPin;
 }
 
 /** The hash of a value's JSON: a request id's key and a request's hash, byte for byte as they always were. */
@@ -561,8 +567,10 @@ export class ConnectorWrites {
       const parts = [...new Set(checked.error.issues.map((issue) => issue.path.map(String).join(".") || "its content"))].join(", ");
       throw new HouseholdError(`Household can't put this change to the owner as it is (${parts} can't be kept as given), so it wasn't asked. Nothing was done.`);
     }
+    // Pinned to the code that built its request, before anything is shown (a plugin's: `data.pin`).
+    const pin = durable.pin?.(w.id, checked.data, prepared.blobs);
     w.params = structuredClone(prepared.review);
-    this.service.prepared(w.id, { params: w.params });
+    this.service.prepared(w.id, { params: w.params, ...(pin ? { data: { ...(w.label ? { label: w.label } : {}), pin } } : {}) });
     const blobs = prepared.blobs.map(({ name, type, size, sha256 }) => ({ ...(name !== undefined ? { name } : {}), type, size, sha256 }));
     let preview: ApprovalPreview | undefined;
     try {
@@ -671,6 +679,23 @@ export class ConnectorWrites {
       if (record.provider !== providerOf(provider) || record.connection !== connection || !isWaiting(record)) continue;
       this.service.cancelFor(record.id, connectionRemovedDetail(label, how, askedFor(this.previewOf(record) ?? basisPreview(record), record.keyNamespace === "smtp" ? ASKED_EMAIL : ASKED_CHANGE)));
     }
+  }
+  /**
+   * A kind's provider gone for good (its plugin turned off or removed by the owner): every change of it being prepared
+   * or waiting (in this run, kept from the run before, or undecidable for now) is cancelled with `detail` on its record,
+   * its card and to its bot; one being decided by its decision's own check, with the same words. Returns how many.
+   */
+  providerGone(provider: ConnectorProvider, detail: (record: StoredApproval) => string): number {
+    let count = 0;
+    for (const record of this.store.list()) {
+      if (record.provider !== providerOf(provider) || !isWaiting(record)) continue;
+      if (this.service.cancelGone(record.id, detail(record))) count++;
+    }
+    return count;
+  }
+  /** A kind's provider failed: what it was preparing is cancelled with `detail` (what waits, waits). */
+  providerFailed(provider: ConnectorProvider, detail: string): void {
+    for (const record of this.store.list()) if (record.provider === providerOf(provider) && record.state === "preparing") this.service.cancelGone(record.id, detail);
   }
   stop() {
     this.stopped = true;
