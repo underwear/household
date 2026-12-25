@@ -1292,6 +1292,7 @@ export async function startDaemon(deps: DaemonDeps) {
     kinds: () => plugins.connectorKinds(), bindings: connectorBindings, writes: connectorWrites, gate: revocations, files: connectorOptions.files, incarnation: incarnationOf,
     webOrigin: () => (web ? `http://127.0.0.1:${web.port}` : undefined),
     mark: (plugin, slot, value) => plugins.markFor(plugin, slot, value),
+    unmark: (plugin, slot) => plugins.releaseFor(plugin, slot),
     trouble: (plugin, reason) => plugins.troubleFor(plugin, reason),
     redact: (text) => pluginRedact(redactSecrets(text, loggedSecrets())),
     log: (line) => events.info(line),

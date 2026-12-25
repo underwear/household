@@ -734,7 +734,8 @@ A plugin with the grant `connector` describes each kind it provides statically (
 an unmarked operation being a write) and contributes its operations and its flows' provider steps at `activate`
 (`ConnectorContribution`). `core/connector-contract.ts` holds the static rules both are checked against (the host runs
 the plugin's code, inside `call`, and hands the results there: an operation's JSON Schema is made of the very schema the
-described copy wraps). Core's frame is `app/plugin-connectors.ts` (`PluginConnectors`), one `Connector` per installed
+described copy wraps, and must be strict all the way down: every object `additionalProperties: false`, no records,
+patterns, `any` or `custom`; one that can't be made is refused). Core's frame is `app/plugin-connectors.ts` (`PluginConnectors`), one `Connector` per installed
 plugin kind beside core's own (the daemon's `allConnectors`), reading the kinds live (`PluginHost.connectorKinds`, each
 call into the plugin through its `run`, async ones under a deadline):
 
@@ -755,7 +756,8 @@ call into the plugin through its `run`, async ones under a deadline):
   begin/<token>`: `/login` goes on to `next` only for a signed-in browser and only for that path shape
   (`signedInPath`), and the begin route binds the record to the browser's session. A pasted address is checked by core
   (`checkedPaste`) before `exchange` gets its code. A device flow's polls are core's timers, cleared at stop. A form's
-  secret fields are marked for redaction before the plugin sees them. A binding comes only from a flow's result, with
+  secret fields are marked for redaction before the plugin sees them, and let go (redacted an hour more) once the flow
+  is over; a flow's failure is shown through the same redaction. A binding comes only from a flow's result, with
   the flow's own bots (`stillChosen`) and access; a reconnect moves its connection's binding only onto the same
   `accountId`; a fresh flow onto an account already connected drops the old connection's binding and cancels what waited
   on it once the plugin no longer lists it. `ctx.connectors` only narrows (`removed`) or renames (`relabel`).
@@ -766,7 +768,8 @@ call into the plugin through its `run`, async ones under a deadline):
   plugin lists it (`needsReconnect`, the service), the budget (`callsPerMinute`, bursts of 10); a read's answer capped at
   `maxResultBytes` and fenced; a write through the access and the writable service, the plugin's synchronous `validate`
   under any access, then `ConnectorWrites` (a durable record from the plugin's `prepare` and its descriptor when the
-  owner is asked; at once, its request built by the descriptor, with full access). The executor re-checks the binding,
+  owner is asked; at once, its request built by the descriptor, with full access: its last check requires full access still, its files' bytes count against the approvals' memory caps
+  while it runs, and a call stopped meanwhile sends nothing). The executor re-checks the binding,
   the access, the account and the service right before the claim, then the plugin's `recheck`, then rebuilds the request
   from the record's id and hands it to `execute` as `built`. Lock keys are prefixed `connector:<kind>/`. Files go
   through core's `ConnectorFiles` (outbox reads of at most 50 MiB, inbox saves named by core).

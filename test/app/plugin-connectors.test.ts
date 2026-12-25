@@ -16,6 +16,7 @@ import { LedgerService, ledgerBundled, ledgerPlugin, type LedgerOptions } from "
 import type { Contributions, Described, PluginContext, PluginLib } from "../../src/core/plugin";
 import { z } from "zod";
 import { recordedBindings } from "./connector-list-fixtures";
+import { SecretSlots } from "../../src/core/secret-slots";
 
 /*
  * Core's frame around a plugin's connector kind (p4-design.md §3.1, §3.2, §3.5, §3.9), over the fixture Ledger plugin
@@ -28,7 +29,7 @@ const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }, 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
-async function harness(options: LedgerOptions & { bundled?: (service: LedgerService) => BundledPlugin[]; approval?: ConnectorWriteApproval; taken?: string[]; before?: (writes: ConnectorWrites) => void } = {}) {
+async function harness(options: LedgerOptions & { bundled?: (service: LedgerService) => BundledPlugin[]; approval?: ConnectorWriteApproval; taken?: string[]; before?: (writes: ConnectorWrites) => void; byteCaps?: { workspaceBytes: number; totalBytes: number } } = {}) {
   const service = new LedgerService();
   const stateDir = tempDir();
   const store = new SqliteStore(":memory:");
@@ -44,6 +45,7 @@ async function harness(options: LedgerOptions & { bundled?: (service: LedgerServ
     save: async (_caller: PetIdentity, name: string, bytes: Uint8Array) => { const path = `.household/inbox/${name}`; inbox.set(path, bytes); return path; },
   };
   const lines: string[] = [];
+  const unmarked: string[] = [];
   let frame: PluginConnectors | undefined;
   const host = new PluginHost({
     stateDir, version: "0.23.0", bundled: options.bundled?.(service) ?? [ledgerBundled(service, options)], records: store.plugins, log: { info: (line) => lines.push(line), warn: (line) => lines.push(line), error: (line) => lines.push(line) }, redact: (text) => text,
@@ -54,8 +56,8 @@ async function harness(options: LedgerOptions & { bundled?: (service: LedgerServ
   });
   frame = new PluginConnectors({
     kinds: () => host.connectorKinds(), bindings, writes, gate: { revoked: () => false, admit: () => ({}) as never, admitted: () => true, fence: (_c, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }), fenced: (_a, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }) },
-    files: () => files, incarnation, webOrigin: () => "http://127.0.0.1:7777", mark: (plugin, slot, value) => host.markFor(plugin, slot, value), trouble: (plugin, reason) => host.troubleFor(plugin, reason),
-    redact: (text) => host.redactMarked(text), log: (line) => lines.push(line), devicePollMs: 20,
+    files: () => files, incarnation, webOrigin: () => "http://127.0.0.1:7777", mark: (plugin, slot, value) => host.markFor(plugin, slot, value), unmark: (plugin, slot) => { unmarked.push(slot); host.releaseFor(plugin, slot); }, trouble: (plugin, reason) => host.troubleFor(plugin, reason),
+    redact: (text) => host.redactMarked(text), log: (line) => lines.push(line), devicePollMs: 20, ...(options.byteCaps ? { byteCaps: options.byteCaps } : {}),
   });
   options.before?.(writes);
   host.discover();
@@ -72,7 +74,7 @@ async function harness(options: LedgerOptions & { bundled?: (service: LedgerServ
     const found = frame!.tools("ledger").find((each) => each.name === `household_connectors_ledger_${name}`)!;
     return found.call({ house: "home", pet }, args, signal).then((text) => JSON.parse(text) as unknown);
   };
-  return { service, store, host, frame, approvals, writes, bindings, lives, outbox, inbox, lines, connect, tool };
+  return { service, store, host, frame, approvals, writes, bindings, lives, outbox, inbox, lines, unmarked, connect, tool };
 }
 
 describe("registration and the generated tools", () => {
@@ -320,4 +322,149 @@ test("write-only credentials: every route of core's frame answered a success onc
   for (const route of PLUGIN_CONNECTOR_ROUTES) {
     expect([`${route.method} ${route.pattern.source}`, answers.some((answer) => answer.method === route.method && route.pattern.test(answer.path) && answer.status >= 200 && answer.status < 400)]).toEqual([`${route.method} ${route.pattern.source}`, true]);
   }
+});
+
+describe("the review's rows: write policy, error paths, the executor's checks", () => {
+  /** A change asked with Ask me first, waiting: its record and its call. */
+  async function waiting(h: Awaited<ReturnType<typeof harness>>, id: string, text: string) {
+    const call = h.tool("alice", "request", { connection: id, operation: "entries.add", clientRequestId: `ask-${text.replaceAll(" ", "-")}`, params: { text } });
+    call.catch(() => undefined);
+    await waitFor(() => h.store.approvals.list().some((each) => each.state === "pending" && (each.params as { text?: string }).text === text));
+    return { record: h.store.approvals.list().find((each) => (each.params as { text?: string }).text === text)!, call };
+  }
+  const stored = (h: Awaited<ReturnType<typeof harness>>) => JSON.parse(h.store.get("p.ledger.connections") ?? "[]") as { id: string; accountId: string; books: string[] }[];
+
+  test("M1: full access lowered to Ask me first while the change is prepared: not made, nothing sent (at once, and with a clientRequestId)", async () => {
+    for (const clientRequestId of [undefined, "lowered-1"]) {
+      const h = await harness();
+      const id = await h.connect(["alice"], "auto");
+      let release: () => void = () => {};
+      h.service.prepareHold = new Promise<void>((resolve) => { release = resolve; });
+      const call = h.tool("alice", "request", { connection: id, operation: "entries.add", params: { text: "made without asking?" }, ...(clientRequestId ? { clientRequestId } : {}) });
+      call.catch(() => undefined);
+      await waitFor(() => h.service.preparing === 1);
+      // Lowered in Household's records alone (as after a restart nothing in memory knows): only the last check sees it.
+      h.bindings.choose("ledger", "home", id, { account: "Bob's ledger", accountId: "acct-2", names: ["alice"], writePolicy: "approval" });
+      release();
+      await expect(call).rejects.toThrow("access changed meanwhile");
+      expect(h.service.sent).toEqual([]);
+      expect(h.service.accounts.get("acct-2")!.entries).toEqual([]);
+    }
+  });
+
+  test("M1: a full-access change whose call was stopped while it was prepared is not executed (the signal checked right before execute)", async () => {
+    const h = await harness();
+    const id = await h.connect(["alice"], "auto");
+    let release: () => void = () => {};
+    h.service.prepareHold = new Promise<void>((resolve) => { release = resolve; });
+    const stop = new AbortController();
+    const call = h.tool("alice", "request", { connection: id, operation: "entries.add", params: { text: "stopped" } }, stop.signal);
+    call.catch(() => undefined);
+    await waitFor(() => h.service.preparing === 1);
+    stop.abort();
+    release();
+    await expect(call).rejects.toThrow("stopped before anything was sent");
+    expect(h.service.sent).toEqual([]);
+  });
+
+  test("m2: a form's secret quoted by the plugin's failure never comes back in the answer, and never reaches the log", async () => {
+    for (const submitEcho of ["user", "plain"] as const) {
+      const h = await harness({ submitEcho });
+      const key = "ledger-api-key-0123456789";
+      const answer = (await h.frame.routes(new Request("http://household/api/houses/home/connectors/ledger/flows", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ flow: "form", fields: { apiKey: key }, pets: [] }) })).catch((error: Error) => Response.json({ error: error.message }, { status: 400 })))!;
+      const text = await answer.text();
+      expect([submitEcho, answer.status]).toEqual([submitEcho, 400]);
+      expect([submitEcho, text.includes(key)]).toEqual([submitEcho, false]);
+      expect([submitEcho, h.lines.join("\n").includes(key)]).toEqual([submitEcho, false]);
+      // Its secret field's slot let go once the flow was over (still redacted for its retirement time).
+      expect(h.unmarked.length).toBe(1);
+      expect(h.host.redactMarked(`said ${key}`)).toBe("said [redacted]");
+    }
+  });
+
+  test("m5: a full-access change's files count against the memory caps while it runs; past them, refused, nothing sent", async () => {
+    const h = await harness({ byteCaps: { workspaceBytes: 40, totalBytes: 1000 } });
+    const id = await h.connect(["alice"], "auto");
+    h.outbox.set("small.txt", new Uint8Array(30));
+    let release: () => void = () => {};
+    h.service.prepareHold = new Promise<void>((resolve) => { release = resolve; });
+    const first = h.tool("alice", "request", { connection: id, operation: "files.upload", params: { path: "small.txt" } });
+    const second = h.tool("alice", "request", { connection: id, operation: "files.upload", params: { path: "small.txt" } });
+    second.catch(() => undefined);
+    await waitFor(() => h.service.preparing === 2);
+    release();
+    expect(await first).toMatchObject({ data: { done: true } });
+    await expect(second).rejects.toThrow("Too many files are being sent at once");
+    expect(h.service.sent).toHaveLength(1);
+    // Let go once it ended: the next one goes.
+    expect(await h.tool("alice", "request", { connection: id, operation: "files.upload", params: { path: "small.txt" } })).toMatchObject({ data: { done: true } });
+  });
+
+  test("m3: the owner narrows a connection while its plugin can't list its connections", async () => {
+    const h = await harness();
+    const id = await h.connect(["alice", "bob"], "auto");
+    h.service.failConnections = true;
+    h.frame.list()[0]!.access!("home", id, ["alice"], "disabled");
+    expect(h.bindings.binding("ledger", "home", id)).toMatchObject({ writePolicy: "disabled", pets: [{ name: "alice" }] });
+  });
+
+  test("the executor's last checks: a waiting change approved after its account, service, access or bot changed, or what it shows changed, is not made", async () => {
+    const cases: [string, (h: Awaited<ReturnType<typeof harness>>, id: string) => void, string][] = [
+      ["signed in to another account", (h, id) => h.store.set("p.ledger.connections", JSON.stringify(stored(h).map((each) => (each.id === id ? { ...each, accountId: "acct-1" } : each)))), "signed in to another account"],
+      ["its service no longer writable", (h, id) => h.store.set("p.ledger.connections", JSON.stringify(stored(h).map((each) => (each.id === id ? { ...each, books: ["archive"] } : each)))), "can't be changed"],
+      ["set to read only", (h, id) => h.bindings.choose("ledger", "home", id, { account: "Bob's ledger", accountId: "acct-2", names: ["alice"], writePolicy: "disabled" }), "read only"],
+      ["its bot removed", (h, id) => h.bindings.choose("ledger", "home", id, { account: "Bob's ledger", accountId: "acct-2", names: [], writePolicy: "approval" }), "no longer has this Ledger account"],
+      ["stale since it was asked (the plugin's recheck)", () => {}, "changed since you were asked"],
+    ];
+    for (const [name, change, words] of cases) {
+      const h = await harness();
+      const id = await h.connect(["alice"], "approval");
+      // Changed in the records alone, as after a restart: nothing in memory hears of it, only the claim's checks.
+      const { record, call } = await waiting(h, id, name.startsWith("stale") ? "stale entry" : "an entry");
+      change(h, id);
+      await h.approvals.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+      await expect([name, await call.then(() => "made", (error: Error) => error.message)]).toEqual([name, expect.stringContaining(words)]);
+      expect([name, h.service.sent]).toEqual([name, []]);
+      // Ended before anything was claimed or sent: cancelled by the claim's check, or failed by the plugin's recheck.
+      expect([name, ["cancelled", "failed"].includes(h.store.approvals.get(record.id)!.state)]).toEqual([name, true]);
+    }
+  });
+
+  test("flows: a paste from another session, a second callback while the first exchange runs, the CLI's link opened over the control socket: refused", async () => {
+    const h = await harness();
+    const post = (path: string, body: unknown, cookie?: string) => h.frame.routes(new Request(`http://127.0.0.1:7777${path}`, { method: "POST", headers: { "content-type": "application/json", ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) }));
+    // Paste: begun by one admin session, pasted from another.
+    const begun = await (await post("/api/houses/home/connectors/ledger/flows", { flow: "paste", pets: [] }, "household_session_7777=session-one"))!.json() as { id: string; url: string };
+    const signedIn = h.service.signIn(begun.url, "acct-2");
+    await expect(post(`/api/houses/home/connectors/ledger/flows/${begun.id}/paste`, { url: `https://pages.ledger-fixture.com/callback/?state=${signedIn.state}&code=${signedIn.code}` }, "household_session_7777=session-two")).rejects.toThrow("does not match this admin");
+    expect(h.service.exchanges).toEqual([]);
+    // A second callback while the first one's exchange is under way: the flow was used once.
+    const oauth = await (await post("/api/houses/home/connectors/ledger/flows", { flow: "oauth", pets: [] }, "household_session_7777=session-one"))!.json() as { url: string };
+    const code = h.service.signIn(oauth.url, "acct-1");
+    let release: () => void = () => {};
+    h.service.exchangeHold = new Promise<void>((resolve) => { release = resolve; });
+    const callback = () => h.frame.routes(new Request(`http://127.0.0.1:7777/api/connectors/ledger/callback?state=${code.state}&code=${code.code}`, { headers: { cookie: "household_oauth_7777=session-one" } }));
+    const first = callback();
+    await waitFor(() => h.service.exchanges.length === 1);
+    expect((await callback())!.status).toBe(400);
+    release();
+    expect((await first)!.status).toBe(303);
+    expect(h.service.exchanges).toHaveLength(1);
+    // The CLI's link, opened over the control socket (no browser session): refused, the flow left as it was.
+    const cli = await (await h.frame.routes(new Request("http://household/api/houses/home/connectors/ledger/flows", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ flow: "oauth", pets: [] }) })))!.json() as { id: string; link: string };
+    const next = new URL(cli.link).searchParams.get("next")!;
+    expect((await h.frame.routes(new Request(`http://household${next}`)))!.status).toBe(400);
+    const opened = await h.frame.routes(new Request(`http://127.0.0.1:7777${next}`, { headers: { cookie: "household_session_7777=session-one" } }));
+    expect(opened!.status).toBe(303);
+  });
+});
+
+test("SecretSlots.release: a slot let go stays redacted for its retirement time, then is dropped", () => {
+  let now = 0;
+  const slots = new SecretSlots(() => now);
+  slots.mark("connect/ledger/f1/apiKey", "ledger-api-key-0123456789");
+  slots.release("connect/ledger/f1/apiKey");
+  expect(slots.values()).toEqual(["ledger-api-key-0123456789"]);
+  now += 60 * 60_000 + 1;
+  expect(slots.values()).toEqual([]);
 });

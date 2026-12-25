@@ -35,6 +35,13 @@ export class LedgerService {
   hold?: Promise<void>;
   /** Signals of calls under way (what a narrowing aborts). */
   readonly signals: AbortSignal[] = [];
+  /** A write's prepare waits on this when set; `preparing` counts the prepares entered. */
+  prepareHold?: Promise<void>;
+  preparing = 0;
+  /** An exchange waits on this when set (a callback under way). */
+  exchangeHold?: Promise<void>;
+  /** Its connections can't be listed (its data unreadable) while set. */
+  failConnections = false;
 
   /** The owner signs in on the provider's page the URL names, as `account`: the code it redirects back with. */
   signIn(url: string, account: string): { code: string; state: string; redirect: string } {
@@ -61,6 +68,8 @@ export interface LedgerOptions {
   authorize?: (given: { state: string; challenge: string; redirectUri: string; access: string }) => string | undefined;
   /** What its flows' handlers give back as the new connection (else the right one). */
   made?: (connection: { connection: string; account: string; accountId: string }) => unknown;
+  /** A form's submit fails quoting the key it was given: in the plugin's own words (`user`), or as a plain error. */
+  submitEcho?: "user" | "plain";
   /** Its device start's page (else the provider's own). */
   devicePage?: string;
   /** What `ctx` it was given, per activation. */
@@ -134,12 +143,13 @@ export function ledgerPlugin(service: LedgerService, options: LedgerOptions = {}
         const given = { connection: made.id, account: made.account, accountId: made.accountId };
         return (options.made?.(given) ?? given) as { connection: string; account: string; accountId: string };
       };
-      const exchange = (a: { house: string; fields: Record<string, unknown>; code: string; verifier: string; redirectUri: string }) => {
+      const exchange = async (a: { house: string; fields: Record<string, unknown>; code: string; verifier: string; redirectUri: string }) => {
         service.exchanges.push(a.code);
+        if (service.exchangeHold) await service.exchangeHold;
         const issued = service.codes.get(a.code);
         service.codes.delete(a.code);
         if (!issued || issued.challenge !== createHash("sha256").update(a.verifier).digest("base64url") || issued.redirect !== a.redirectUri) throw ctx.lib.userError("Ledger refused the code");
-        return Promise.resolve(connect(a.house, issued.account, Array.isArray(a.fields.books) ? a.fields.books as string[] : []));
+        return connect(a.house, issued.account, Array.isArray(a.fields.books) ? a.fields.books as string[] : []);
       };
       // Write permissions asked for only when the owner chose an access that can change something.
       const authorize = (a: { state: string; challenge: string; redirectUri: string; access: string }) => options.authorize?.(a)
@@ -152,7 +162,10 @@ export function ledgerPlugin(service: LedgerService, options: LedgerOptions = {}
       };
       const contribution: ConnectorContribution = {
         kind: "ledger",
-        connections: (house) => read().filter((each) => each.house === house).map(view),
+        connections: (house) => {
+          if (service.failConnections) throw new Error("the plugin's data can't be read");
+          return read().filter((each) => each.house === house).map(view);
+        },
         flows: {
           oauth: { authorize, exchange },
           paste: { authorize, exchange },
@@ -174,6 +187,8 @@ export function ledgerPlugin(service: LedgerService, options: LedgerOptions = {}
           },
           form: {
             submit: async (a) => {
+              if (options.submitEcho === "user") throw ctx.lib.userError(`Ledger refused the key ${String(a.fields.apiKey)}`);
+              if (options.submitEcho === "plain") throw new Error(`no account for ${String(a.fields.apiKey)}`);
               const account = service.keys.get(String(a.fields.apiKey ?? ""));
               if (!account) throw ctx.lib.userError("Ledger does not know this API key");
               return connect(a.house, account, []);
@@ -199,6 +214,8 @@ export function ledgerPlugin(service: LedgerService, options: LedgerOptions = {}
             if (operation === "entries.add" && (params as { text: string }).text.includes("forbidden")) throw ctx.lib.userError("Ledger won't take that entry. Nothing was sent.");
           },
           prepare: async (call, operation, params) => {
+            service.preparing++;
+            if (service.prepareHold) await service.prepareHold;
             if (operation !== "files.upload") return { content: params, blobs: [], review: params as Record<string, unknown> };
             const path = (params as { path: string }).path;
             const bytes = await call.files!.read(path, 1024 * 1024);
@@ -206,6 +223,10 @@ export function ledgerPlugin(service: LedgerService, options: LedgerOptions = {}
             const sha256 = createHash("sha256").update(bytes).digest("hex");
             const blobs: ApprovalBlob[] = [{ name, type: "application/octet-stream", size: bytes.length, sha256, bytes }];
             return { content: { name }, blobs, review: { path, name, size: bytes.length, sha256 } };
+          },
+          // What the owner approved is checked again before it is sent: an entry marked stale changed meanwhile.
+          recheck: async (_context, content) => {
+            if (String((content as { text?: unknown }).text ?? "").includes("stale")) throw ctx.lib.userError("The ledger changed since you were asked. Nothing was sent.");
           },
           lockKey: (_call, operation, params) => (operation === "entries.add" && (params as { text: string }).text.startsWith("once:") ? { key: `once/${(params as { text: string }).text}`, words: "That entry is already waiting for the owner." } : undefined),
           execute: async (context, content, _blobs, built) => {

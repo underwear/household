@@ -1,4 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { runConnectors } from "../../src/cli/connectors";
 import type { DashboardLink } from "../../src/app/daemon";
 import type { ConnectorBindingStore } from "../../src/infra/connector-binding-store";
 import { callControl } from "../../src/infra/control-socket";
@@ -87,8 +90,8 @@ test("Connect flows: OAuth in the admin; a callback without the session or the s
 
 test("Connect flows: an authorize URL off the manifest's hosts, or with a foreign redirect_uri, refused, the plugin degraded", async () => {
   for (const authorize of [
-    (a: { state: string; challenge: string; redirectUri: string }) => `https://login.attacker.example/authorize?${new URLSearchParams({ state: a.state, code_challenge: a.challenge, redirect_uri: a.redirectUri })}`,
-    (a: { state: string; challenge: string; redirectUri: string }) => `https://login.ledger-fixture.com/authorize?${new URLSearchParams({ state: a.state, code_challenge: a.challenge, redirect_uri: "https://attacker.example/steal" })}`,
+    (a: { state: string; challenge: string; redirectUri: string }) => `https://login.attacker.example/authorize?${new URLSearchParams({ state: a.state, code_challenge: a.challenge, code_challenge_method: "S256", redirect_uri: a.redirectUri })}`,
+    (a: { state: string; challenge: string; redirectUri: string }) => `https://login.ledger-fixture.com/authorize?${new URLSearchParams({ state: a.state, code_challenge: a.challenge, code_challenge_method: "S256", redirect_uri: "https://attacker.example/steal" })}`,
   ]) {
     const service = new LedgerService();
     const { f, daemon, admin } = await started(service, { authorize });
@@ -252,3 +255,22 @@ test("Connect flows: device: core shows the code, polls at its pace, binds once 
     expect(JSON.stringify(wrong.body)).not.toContain("not-a-key-but-long-enough");
   } finally { await daemon.stop(); }
 }, 30_000);
+
+test("Connect flows: a form's secret quoted by the plugin's failure reaches neither the answer, the CLI's output nor the log", async () => {
+  for (const submitEcho of ["user", "plain"] as const) {
+    const service = new LedgerService();
+    const { f, daemon } = await started(service, { submitEcho });
+    const said: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
+    const key = "ledger-api-key-0123456789";
+    try {
+      const answer = (await f.api("POST", `${at}/flows`, { flow: "form", fields: { apiKey: key }, pets: [] }))!;
+      expect([submitEcho, answer.status, JSON.stringify(answer.body).includes(key)]).toEqual([submitEcho, 400, false]);
+      const file = join(f.paths.stateDir, "key.json");
+      writeFileSync(file, JSON.stringify({ apiKey: key }));
+      const failure = await runConnectors(f.paths, "connector", ["add", FIXTURE.house, "ledger", file], { flow: "form" }).then(() => "connected", (error: Error) => error.message);
+      expect([submitEcho, failure.includes(key), said.join("\n").includes(key)]).toEqual([submitEcho, false, false]);
+      expect([submitEcho, f.lines.join("\n").includes(key)]).toEqual([submitEcho, false]);
+    } finally { log.mockRestore(); await daemon.stop(); }
+  }
+}, 60_000);

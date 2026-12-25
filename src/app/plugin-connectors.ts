@@ -13,6 +13,7 @@ import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
 import { storableName } from "../infra/pet-inbox";
 import type { ToolProvider } from "./agent-routes";
+import { APPROVAL_CAPS } from "./approvals";
 import type { ConnectorBindings } from "./connector-host";
 import type { ConnectorWrites, DurableWrite } from "./connector-writes";
 import type { Connector, ConnectorFiles, ConnectorRoutes } from "./connectors";
@@ -52,14 +53,17 @@ export interface PluginConnectorsDeps {
   incarnation: (caller: PetIdentity) => string | undefined;
   /** The admin's address on this computer (`http://127.0.0.1:<port>`), for a sign-in begun from the CLI; none while it is off. */
   webOrigin(): string | undefined;
-  /** A value a plugin's code is handed (a connect form's secret field), redacted from then on. */
+  /** A value a plugin's code is handed (a connect form's secret field), redacted from then on; `unmark` lets it go (its flow is over). */
   mark(plugin: string, slot: string, value: string): void;
+  unmark?(plugin: string, slot: string): void;
   /** A plugin made degraded with why (what it gave was refused). */
   trouble(plugin: string, reason: string): void;
   /** Text as the owner may be shown it: every secret Household knows taken out. */
   redact(text: string): string;
   log(line: string): void;
   now?: () => number;
+  /** The memory caps full-access changes' files count against (`APPROVAL_CAPS` unless given: tests). */
+  byteCaps?: { workspaceBytes: number; totalBytes: number };
   /** How long between a device flow's polls, when not the provider's interval (tests). */
   devicePollMs?: number;
 }
@@ -94,7 +98,14 @@ interface Flow {
   outcome?: { connection: string; account: string } | { error: string };
   device?: { userCode: string; verificationUri: string; intervalS: number; handle: string };
   controller: AbortController;
+  /** The redaction slots of its secret fields, let go once it is over (still redacted for an hour then). */
+  marks: string[];
 }
+
+/** The most flow records of one kind kept at once, finished ones included (the oldest finished go first). */
+export const FLOW_RECORDS_MAX = 100;
+/** How often finished and expired flows are swept, besides at each begin. */
+export const FLOW_SWEEP_MS = 60_000;
 
 const nonce = () => randomBytes(32).toString("base64url");
 const json = (value: unknown, init: ResponseInit = {}) => Response.json(value, { ...init, headers: { "cache-control": "no-store", ...(init.headers ?? {}) } });
@@ -310,6 +321,8 @@ export class PluginConnectors {
     for (const id of [...this.flows.keys()]) this.endFlow(id, "Household stopped");
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    if (this.sweeper) clearInterval(this.sweeper);
+    this.sweeper = undefined;
   }
 
   // ---- registration (p4-design.md §3.1, D15) -----------------------------------------------------------------------
@@ -490,12 +503,15 @@ export class PluginConnectors {
     if (write.validate) found.run("write check", () => write.validate!(call, spec.id, params, policy === "approval" ? "approval" : "auto"));
     const descriptor = found.described.approvals.find((each) => each.id === spec.id)!;
     const lock = write.lockKey ? this.lockOf(found, () => write.lockKey!(call, spec.id, params)) : undefined;
+    // Its last check before anything is done: still its bot's, its account, its service; and, for a change made at once
+    // (full access), still full access: lowered to Ask me first meanwhile, it is not made without the owner.
     const still = () => {
       if (!this.usable(kind, caller, view.id)) throw new HouseholdError(`Its bot lost its access to this ${label} account. Nothing changed.`);
       const now = this.kind(kind);
       if (!now?.active || !now.contribution) throw new HouseholdError(`${label} isn't working now. Nothing changed.`);
       const again = this.writeRefusal(kind, label, caller.house, this.connectionsOf(now as PluginConnectorKind & { contribution: ConnectorContribution }, caller.house).find((each) => each.id === view.id), spec, view.accountId);
       if (again) throw new HouseholdError(`${again}. Nothing changed.`);
+      if (policy === "auto" && this.deps.bindings.policy(kind, caller.house, view.id) !== "auto") throw new HouseholdError(`This ${label} account's access changed meanwhile, so the change was not made: ask again. Nothing changed.`);
     };
     const prepare = async (preparing: AbortSignal) => {
       if (!write.prepare) return { content: params, blobs: [] as ApprovalBlob[], review: params as Record<string, unknown> };
@@ -512,10 +528,34 @@ export class PluginConnectors {
     const checked = descriptor.content.safeParse(JSON.parse(JSON.stringify(prepared.content ?? null)));
     if (!checked.success) throw new HouseholdError(`Household can't carry out this change as it is (its content can't be kept as given). Nothing was done.`);
     const context = (seed: string): ApprovalContext => ({ id: seed, house: caller.house, agent: caller.pet, ...(this.deps.incarnation(caller) ? { incarnation: this.deps.incarnation(caller)! } : {}), connection: view.id, accountId: view.accountId, account: view.account });
-    const execute = (executing: AbortSignal) => this.executeWith(kind, descriptor, context(randomUUID()), checked.data, prepared.blobs, executing);
-    if (clientRequestId !== undefined) return this.deps.writes.run({ ...base, params: prepared.review, requireApproval: false, execute });
-    still();
-    return execute(signal);
+    // Its files' bytes count against the memory caps of changes under way while it runs (as a waiting change's do).
+    const bytes = prepared.blobs.reduce((total, blob) => total + blob.bytes.length, 0);
+    const release = this.holdBytes(caller.house, bytes);
+    try {
+      // Through the call's own signal too: narrowed meanwhile (a bot taken off, the access lowered), nothing is done.
+      const execute = (executing: AbortSignal) => this.executeWith(kind, descriptor, context(randomUUID()), checked.data, prepared.blobs, AbortSignal.any([executing, signal]));
+      if (clientRequestId !== undefined) return await this.deps.writes.run({ ...base, params: prepared.review, requireApproval: false, execute, held: () => bytes });
+      still();
+      return await execute(signal);
+    } finally { release(); }
+  }
+
+  /** In-memory bytes of full-access changes under way, by workspace: counted against `APPROVAL_CAPS` (refused past them). */
+  private readonly inFlightBytes = new Map<string, number>();
+  private holdBytes(house: string, bytes: number): () => void {
+    if (bytes === 0) return () => {};
+    const workspace = (this.inFlightBytes.get(house) ?? 0) + bytes;
+    const total = [...this.inFlightBytes.values()].reduce((sum, each) => sum + each, 0) + bytes;
+    const caps = this.deps.byteCaps ?? APPROVAL_CAPS;
+    if (workspace > caps.workspaceBytes || total > caps.totalBytes) throw new HouseholdError("Too many files are being sent at once: wait for the changes under way to end. Nothing was done.");
+    this.inFlightBytes.set(house, workspace);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (this.inFlightBytes.get(house) ?? 0) - bytes;
+      if (left > 0) this.inFlightBytes.set(house, left); else this.inFlightBytes.delete(house);
+    };
   }
 
   /** A write's lock as the plugin names it, prefixed with its kind (`connector:<kind>/<key>`, §3.7): none when it gives none. */
@@ -536,7 +576,10 @@ export class PluginConnectors {
     let built: unknown;
     try { built = descriptor.request(content, context.id, blobs); } catch { throw new NotDone(`${found.described.label} could not build this change's request. Nothing was done.`); }
     return this.holding(kind, context.house, context.connection ?? "", context.agent, async (held) => {
-      const data: unknown = await found.run("execute", () => found.contribution.write.execute(context, content, blobs, built, AbortSignal.any([signal, held])), CONNECTOR_DEADLINES_MS.execute);
+      // Stopped before it started (narrowed, withdrawn): nothing was sent.
+      const executing = AbortSignal.any([signal, held]);
+      if (executing.aborted) throw new NotDone(`The ${found.described.label} change was stopped before anything was sent (its bot's access changed). Nothing was done.`);
+      const data: unknown = await found.run("execute", () => found.contribution.write.execute(context, content, blobs, built, executing), CONNECTOR_DEADLINES_MS.execute);
       // Done: what it says of it is kept within the kind's bound, else said to be done alone.
       const max = found.described.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES;
       return { trust: "external", data: jsonBytes(data) > max ? { done: true, note: "its answer was too large to keep" } : data };
@@ -581,7 +624,10 @@ export class PluginConnectors {
   private access(kind: string, house: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy): PluginConnectionView {
     const found = this.kind(kind);
     const binding = this.deps.bindings.binding(kind, house, id);
-    const view = found?.active && found.contribution ? this.connectionsOf(found as PluginConnectorKind & { contribution: ConnectorContribution }, house).find((each) => each.id === id) : undefined;
+    let view: ConnectionView | undefined;
+    // Its plugin's list failing never keeps the owner from changing a binding Household keeps (narrowing above all).
+    try { view = found?.active && found.contribution ? this.connectionsOf(found as PluginConnectorKind & { contribution: ConnectorContribution }, house).find((each) => each.id === id) : undefined; }
+    catch (error) { if (!binding) throw error; view = undefined; }
     if (!binding && !view) throw new HouseholdError("Connection not found");
     const bound = this.deps.bindings.bots(kind, house, id);
     const chosen = ownerBindings(this.houseOf(house).pets, pets, bound);
@@ -671,12 +717,26 @@ export class PluginConnectors {
     for (const [id, flow] of this.flows) if (flow.expires <= now) this.endFlow(id, "it expired", true);
   }
 
+  /** Expired flows swept on a timer too (cleared at stop), so finished ones never pile up between begins. */
+  private sweeper?: ReturnType<typeof setInterval>;
+  private sweepLater(): void {
+    if (this.sweeper || this.stopped) return;
+    this.sweeper = setInterval(() => this.sweep(), FLOW_SWEEP_MS);
+    this.sweeper.unref?.();
+  }
+
+  /** A flow over (connected, failed, ended): what it marked for redaction let go. */
+  private settled(flow: Flow): void {
+    for (const slot of flow.marks.splice(0)) this.deps.unmark?.(flow.plugin, slot);
+  }
+
   /** A flow ended without a connection: its handlers told to stop, its record forgotten (or kept as failed, `keep`). */
   private endFlow(id: string, why: string, forget = true): void {
     const flow = this.flows.get(id);
     if (!flow) return;
     flow.controller.abort();
     if (flow.status === "pending") { flow.status = "failed"; flow.outcome = { error: `The sign-in ended: ${why}` }; }
+    this.settled(flow);
     if (forget) this.flows.delete(id);
   }
 
@@ -720,22 +780,32 @@ export class PluginConnectors {
     const chosen = ownerBindings(workspace.pets, pets, reconnects ? this.deps.bindings.bots(kind, house, reconnects) : []);
     if (!chosen) throw new HouseholdError("Select configured bots from this workspace");
     this.sweep();
+    this.sweepLater();
+    // Finished flows are kept for their creator to read, within a bound: the oldest finished go first.
+    const records = [...this.flows.values()].filter((flow) => flow.kind === kind);
+    for (const old of records.filter((flow) => flow.status !== "pending").slice(0, Math.max(0, records.length - FLOW_RECORDS_MAX + 1))) this.flows.delete(old.id);
     if ([...this.flows.values()].filter((flow) => flow.kind === kind && flow.status === "pending").length >= FLOW_CAP) throw new HouseholdError(`Too many ${label} sign-ins under way; finish one or try again in ten minutes`);
     const flow: Flow = {
       id: nonce().slice(0, 32), kind, plugin: found.plugin, generation: found.generation ?? 0, house, flow: spec.kind, fields: fields.data, creator: session,
       ...(reconnects ? { reconnects } : {}), pets: chosen, chosen: chosenIncarnations(chosen, (pet) => this.deps.incarnation({ house, pet })), writePolicy: access.data,
-      expires: this.now() + FLOW_TTL_MS, status: "pending", controller: new AbortController(),
+      expires: this.now() + FLOW_TTL_MS, status: "pending", controller: new AbortController(), marks: [],
     };
     // A form's secrets are redacted from the moment they arrive: before the plugin is handed them.
-    for (const key of secretFieldKeys(spec.fields)) if (typeof flow.fields[key] === "string" && flow.fields[key]) this.deps.mark(found.plugin, `connect/${kind}/${flow.id}/${key}`, flow.fields[key] as string);
+    for (const key of secretFieldKeys(spec.fields)) {
+      if (typeof flow.fields[key] !== "string" || !flow.fields[key]) continue;
+      const slot = `connect/${kind}/${flow.id}/${key}`;
+      this.deps.mark(found.plugin, slot, flow.fields[key] as string);
+      flow.marks.push(slot);
+    }
     this.flows.set(flow.id, flow);
     try {
       if (spec.kind === "oauth" || spec.kind === "paste") return this.beginRedirect(found, flow, session, origin);
       if (spec.kind === "device") return { view: await this.beginDevice(found, flow) };
       return { view: await this.submitForm(found, flow) };
     } catch (error) {
-      this.flows.delete(flow.id);
-      throw error;
+      this.endFlow(flow.id, "it failed");
+      // As the owner may be shown it: a form's secret the plugin's words quote never comes back (`wordsOf` redacts).
+      throw new HouseholdError(this.wordsOf(error, found));
     }
   }
 
@@ -835,6 +905,7 @@ export class PluginConnectors {
     flow.status = "failed";
     flow.outcome = { error: words };
     flow.controller.abort();
+    this.settled(flow);
   }
 
   /** An error as the owner is shown it: a refusal's own words (redacted), anything else a fixed line naming the plugin. */
@@ -891,6 +962,7 @@ export class PluginConnectors {
     flow.status = "connected";
     flow.outcome = { connection: made.connection, account: made.account };
     flow.controller.abort();
+    this.settled(flow);
     this.deps.log(`connector ${label}: an account was connected in workspace ${house}`);
   }
 
