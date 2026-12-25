@@ -755,7 +755,7 @@ export class PluginConnectors {
     const state = nonce(), verifier = nonce();
     const challenge = createHash("sha256").update(verifier).digest("base64url");
     const handlers = found.contribution.flows[flow.flow]!;
-    const given: unknown = found.run(`${flow.flow} flow's authorize`, () => handlers.authorize!({ house: flow.house, fields: { ...flow.fields }, state, challenge, redirectUri }));
+    const given: unknown = found.run(`${flow.flow} flow's authorize`, () => handlers.authorize!({ house: flow.house, fields: { ...flow.fields }, access: flow.writePolicy, state, challenge, redirectUri }));
     const checked = checkedAuthorizeUrl(given, { browserHosts: found.connect.browserHosts, state, challenge, redirectUri });
     if ("refused" in checked) {
       this.deps.trouble(found.plugin, `its sign-in address was refused: ${checked.refused}`);
@@ -778,7 +778,7 @@ export class PluginConnectors {
   /** `device`: the plugin's start checked (an https page on a declared host), then core polls it at its pace. */
   private async beginDevice(found: PluginConnectorKind & { described: DescribedConnector; contribution: ConnectorContribution }, flow: Flow): Promise<FlowView> {
     const handlers = found.contribution.flows.device!;
-    const given: unknown = await found.run("device flow's start", () => handlers.start!({ house: flow.house, fields: { ...flow.fields }, signal: flow.controller.signal }), CONNECTOR_DEADLINES_MS.flow);
+    const given: unknown = await found.run("device flow's start", () => handlers.start!({ house: flow.house, fields: { ...flow.fields }, access: flow.writePolicy, signal: flow.controller.signal }), CONNECTOR_DEADLINES_MS.flow);
     const checked = checkedDeviceStart(given, found.connect.browserHosts);
     if ("refused" in checked) {
       this.deps.trouble(found.plugin, `its device sign-in was refused: ${checked.refused}`);

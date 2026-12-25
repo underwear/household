@@ -133,6 +133,23 @@ function tweakedActivate(service: LedgerService, change: (given: Contributions) 
   return { manifest: ledgerBundled(service).manifest, load: async () => { const plugin = ledgerPlugin(service); return { ...plugin, activate: (ctx: PluginContext) => { const given = plugin.activate!(ctx) as Contributions; change(given); return given; } }; } };
 }
 
+describe("connect flows' provider steps (§3.3)", () => {
+  test("authorize and a device start are told the access chosen, so write permissions are asked only for it; never the bots", async () => {
+    const given: Record<string, unknown>[] = [];
+    const h = await harness({ authorize: (a) => { given.push(a); return undefined; } });
+    for (const writePolicy of ["disabled", "approval", "auto"] as const) {
+      const begun = await h.frame.begin("ledger", "home", { flow: "oauth", pets: ["alice"], writePolicy }, "session", "http://127.0.0.1:7777");
+      h.service.signIn(begun.view.url!, "acct-1");
+    }
+    expect(h.service.scopes).toEqual(["entries:read", "entries:read entries:write", "entries:read entries:write"]);
+    expect(given.map((each) => each.access)).toEqual(["disabled", "approval", "auto"]);
+    for (const each of given) expect(Object.keys(each).sort()).toEqual(["access", "challenge", "fields", "house", "redirectUri", "state"]);
+    await h.frame.begin("ledger", "home", { flow: "device", pets: ["alice"], writePolicy: "approval" }, "session", "http://127.0.0.1:7777");
+    expect(h.service.deviceAccess).toEqual(["approval"]);
+  });
+
+});
+
 describe("the request pipeline (§3.5)", () => {
   test("a bot bound reads, its answer fenced; a bot not bound, a scout, a deleted-and-remade bot: refused", async () => {
     const h = await harness();

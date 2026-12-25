@@ -20,6 +20,9 @@ export class LedgerService {
   readonly keys = new Map<string, string>([["ledger-api-key-0123456789", "acct-2"]]);
   /** Codes issued on its sign-in page, by code: the account, the challenge they were issued for, the redirect. */
   readonly codes = new Map<string, { account: string; challenge: string; redirect: string }>();
+  /** The scopes each sign-in page was opened with (what `authorize` asked for), in order; each device start's access. */
+  readonly scopes: string[] = [];
+  readonly deviceAccess: string[] = [];
   /** Device codes waiting, by handle: the account once approved. */
   readonly devices = new Map<string, { house: string; account?: string; polls: number }>();
   /** Every exchange the plugin made (a code it was handed). */
@@ -38,6 +41,7 @@ export class LedgerService {
     const page = new URL(url);
     const code = `code-${randomUUID()}`;
     const redirect = page.searchParams.get("redirect_uri") ?? "https://pages.ledger-fixture.com/callback/";
+    this.scopes.push(page.searchParams.get("scope") ?? "");
     this.codes.set(code, { account, challenge: page.searchParams.get("code_challenge") ?? "", redirect });
     return { code, state: page.searchParams.get("state") ?? "", redirect };
   }
@@ -54,7 +58,7 @@ export const LEDGER_MANIFEST = {
 /** How the fixture misbehaves, for the rows that check core refuses it. */
 export interface LedgerOptions {
   /** Its authorize URL, made from what core gave it (else its own, correct one). */
-  authorize?: (given: { state: string; challenge: string; redirectUri: string }) => string;
+  authorize?: (given: { state: string; challenge: string; redirectUri: string; access: string }) => string | undefined;
   /** What its flows' handlers give back as the new connection (else the right one). */
   made?: (connection: { connection: string; account: string; accountId: string }) => unknown;
   /** Its device start's page (else the provider's own). */
@@ -137,8 +141,9 @@ export function ledgerPlugin(service: LedgerService, options: LedgerOptions = {}
         if (!issued || issued.challenge !== createHash("sha256").update(a.verifier).digest("base64url") || issued.redirect !== a.redirectUri) throw ctx.lib.userError("Ledger refused the code");
         return Promise.resolve(connect(a.house, issued.account, Array.isArray(a.fields.books) ? a.fields.books as string[] : []));
       };
-      const authorize = (a: { state: string; challenge: string; redirectUri: string }) => options.authorize?.(a)
-        ?? `https://login.ledger-fixture.com/authorize?${new URLSearchParams({ client_id: "ledger-client", state: a.state, code_challenge: a.challenge, code_challenge_method: "S256", redirect_uri: a.redirectUri })}`;
+      // Write permissions asked for only when the owner chose an access that can change something.
+      const authorize = (a: { state: string; challenge: string; redirectUri: string; access: string }) => options.authorize?.(a)
+        ?? `https://login.ledger-fixture.com/authorize?${new URLSearchParams({ client_id: "ledger-client", state: a.state, code_challenge: a.challenge, code_challenge_method: "S256", redirect_uri: a.redirectUri, scope: a.access === "disabled" ? "entries:read" : "entries:read entries:write" })}`;
       const connection = (call: OperationCall | ApprovalContext) => {
         const id = "connection" in call ? call.connection : undefined;
         const found = read().find((each) => each.id === id);
@@ -155,6 +160,7 @@ export function ledgerPlugin(service: LedgerService, options: LedgerOptions = {}
             start: async (a) => {
               const handle = `device-${randomUUID()}`;
               service.devices.set(handle, { house: a.house, polls: 0 });
+              service.deviceAccess.push(a.access);
               return { userCode: "LEDG-1234", verificationUri: options.devicePage ?? "https://login.ledger-fixture.com/device", intervalS: 5, expiresInS: 600, handle };
             },
             poll: async (handle) => {

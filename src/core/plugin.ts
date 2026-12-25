@@ -158,6 +158,13 @@ export interface ConnectFlowSpec {
 }
 
 /**
+ * The access the owner chose in a flow's last step (read only, ask me first, full access), as a flow's provider steps
+ * are told it so they ask the provider for write permissions only when they are needed. Never the bots: those are
+ * Household's alone.
+ */
+export type ConnectAccess = "disabled" | "approval" | "auto";
+
+/**
  * One operation a connector carries out for bots, declared statically. Unmarked, an operation is a write: it changes
  * the account, and goes through the connection's access (read only, ask first, full access) and the owner's cards.
  */
@@ -201,14 +208,16 @@ export interface NewConnection {
 /**
  * A flow's provider steps (§3.3). Core makes `state`, the PKCE verifier and its challenge, and the redirect; checks
  * the URL `authorize` gives (its host, its `state`, its challenge, its `redirect_uri`), and a pasted address before
- * `exchange` sees only its code. The plugin never sees the bots or the access chosen: core binds them from the flow.
+ * `exchange` sees only its code. The plugin never sees the bots chosen, and binds nothing: core binds the bots and the
+ * access from the flow. It is told the access (`authorize`, `start`), only so it asks the provider for write
+ * permissions when they are needed.
  */
 export interface ConnectHandlers {
-  /** `oauth`, `paste`: synchronous, no IO. */
-  authorize?(a: { house: string; fields: Record<string, unknown>; state: string; challenge: string; redirectUri: string }): URL | string;
+  /** `oauth`, `paste`: synchronous, no IO. `access`: what the owner chose, so write scopes are asked only for it. */
+  authorize?(a: { house: string; fields: Record<string, unknown>; access: ConnectAccess; state: string; challenge: string; redirectUri: string }): URL | string;
   exchange?(a: { house: string; fields: Record<string, unknown>; code: string; verifier: string; redirectUri: string; signal: AbortSignal }): Promise<NewConnection>;
   /** `device`: the code the owner enters at `verificationUri` (https, on a `household.connect.browserHosts` host). */
-  start?(a: { house: string; fields: Record<string, unknown>; signal: AbortSignal }): Promise<{ userCode: string; verificationUri: string; intervalS: number; expiresInS: number; handle: string }>;
+  start?(a: { house: string; fields: Record<string, unknown>; access: ConnectAccess; signal: AbortSignal }): Promise<{ userCode: string; verificationUri: string; intervalS: number; expiresInS: number; handle: string }>;
   poll?(handle: string, signal: AbortSignal): Promise<"pending" | NewConnection>;
   /** `form`: its fields, secret ones included (given once, and redacted from then on). */
   submit?(a: { house: string; fields: Record<string, unknown>; signal: AbortSignal }): Promise<NewConnection>;
