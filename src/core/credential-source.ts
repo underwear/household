@@ -133,8 +133,6 @@ export interface DeviceLogin {
 export interface DeviceSignin {
   /** Key `name`'s sign-in for a browser: resolves once its link and code are known. */
   start(name: string, note?: string): Promise<DeviceLogin>;
-  /** The same at a terminal: its own prompts go to the terminal, `say` shows a line there. Resolves once saved. */
-  inTerminal(name: string, say: (line: string) => void, note?: string): Promise<void>;
 }
 
 /** How a source mints a new sign-in. */

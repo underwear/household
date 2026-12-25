@@ -2,6 +2,8 @@ import { closeSync, mkdirSync, openSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 
+/** What `house onboard` says to do when the Household it started does not answer in time. */
+const ONBOARD_AGAIN = "run `house onboard` again (what is set up so far is kept)";
 /** How long `house onboard` waits for a Household it started in the background to answer, and how often it asks. */
 export const START_WAIT_MS = 60_000;
 const ASK_EVERY_MS = 500;
@@ -18,14 +20,16 @@ export interface BackgroundStart {
   say(text: string): void;
   timeoutMs?: number;
   wait?: (ms: number) => Promise<void>;
+  /** What to do once it answers, said when it does not in time (default: `house onboard`'s). */
+  again?: string;
 }
 
 /**
- * A running Household for what `house onboard` must ask of it (a plugin's setup, a Claude sign-in's VM): the one that
- * answers, else one started in the background (never in this process, which onboarding still needs), waited for until
+ * A running Household for what `house onboard` or `house key signin` must ask of it (a plugin's setup, any sign-in): the
+ * one that answers, else one started in the background (never in this process, which still needs it), waited for until
  * it answers, at most `timeoutMs`. One that does not answer in time is said in plain words, with what to do instead.
  */
-export async function ensureDaemon({ up, start, log, say, timeoutMs = START_WAIT_MS, wait = (ms) => Bun.sleep(ms) }: BackgroundStart): Promise<void> {
+export async function ensureDaemon({ up, start, log, say, timeoutMs = START_WAIT_MS, wait = (ms) => Bun.sleep(ms), again = ONBOARD_AGAIN }: BackgroundStart): Promise<void> {
   if (await up()) return;
   say(`Starting Household in the background (its log: ${log})…`);
   start();
@@ -34,7 +38,7 @@ export async function ensureDaemon({ up, start, log, say, timeoutMs = START_WAIT
     if (await up()) return;
   }
   // Not told to start another: the one started may still be coming up, and a second would meet its lock.
-  throw new HouseholdError(`Household did not answer within ${Math.round(timeoutMs / 1000)} s of starting in the background: it may still be starting: check \`house status\`, or see its log: ${log}; then run \`house onboard\` again (what is set up so far is kept)`);
+  throw new HouseholdError(`Household did not answer within ${Math.round(timeoutMs / 1000)} s of starting in the background: it may still be starting: check \`house status\`, or see its log: ${log}; then ${again}`);
 }
 
 /** Where a Household started in the background by `house onboard` writes what it says. */

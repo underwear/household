@@ -37,7 +37,7 @@ import { onboard } from "./onboard";
 import { update } from "./update";
 import { consoleTerminal, hiddenLine } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
-import { daemonLog, onboardingDaemon, startDetached } from "./background-daemon";
+import { daemonLog, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
@@ -74,10 +74,11 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  a command line stays in the shell's history)
   house key signin <sign-in> <name> [--link | --code <code>] [--note <text>]
                                  sign key <name> in through one of Household's sign-ins (claude-signin, codex-chatgpt):
-                                 its own login, made by the running Household, as the admin's Keys page does. Again
-                                 to sign in anew. A link for any browser, then the code it shows (without a
-                                 terminal to answer in: --link prints the link, --code gives the code within 10
-                                 minutes); or a link and a code to enter there (--note: the new key's note)
+                                 its own login, made by Household (started in the background if it isn't running),
+                                 as the admin's Keys page does. Again to sign in anew. A link for any browser, then
+                                 the code it shows (without a terminal to answer in: --link prints the link, --code
+                                 gives the code within 10 minutes); or a link and a code to enter there (--note: the
+                                 new key's note)
   house key claude <name> [--link | --code <code>]
                                  the same as house key signin claude-signin <name>: sign in to Claude; bots on it
                                  can get the account's claude.ai connectors
@@ -430,8 +431,15 @@ async function main(argv: string[]): Promise<void> {
   // Its platforms too: an owner on a platform of a bundled plugin on is checked as the daemon checks it.
   const config = householdConfig(paths.configFile, configCheck(knownAgents(), undefined, registry.platforms, registry.kinds), undefined, registry.kinds);
   const withPlugins = () => attachBundled(registry, async () => (await householdConfig(paths.configFile).load()).plugins);
-  // The key commands: no credential source is started here while a daemon runs (it does every sign-in, `signin.ts`).
-  const keys: KeyCommandDeps = { paths, config, sources: () => knownCredentialSources(), io: { say, ask: (question) => consoleTerminal().ask(question) } };
+  // The key commands: no credential source is ever started here. The daemon makes every sign-in (`signin.ts`): one not
+  // running is started in the background first, as `house onboard` starts it.
+  const keys: KeyCommandDeps = {
+    paths, config, sources: () => knownCredentialSources(), io: { say, ask: (question) => consoleTerminal().ask(question) },
+    ensureDaemon: () => ensureDaemon({
+      up: async () => (await callControl(paths.socket, "/status")) !== undefined, log: daemonLog(paths.stateDir), say, again: "run this again",
+      start: () => startDetached({ execPath: process.execPath, argv: process.argv, env: process.env, stateDir: paths.stateDir }),
+    }),
+  };
   const [givenCommand, ...givenArgs] = positionals;
   const { command, args } = normalizeCommand(givenCommand, givenArgs);
 
@@ -457,12 +465,11 @@ async function main(argv: string[]): Promise<void> {
     return notifyDaemon(paths);
   }
   // A sign-in, by its source's id (`house key signin`), or by its old word (`house key claude|codex <name>`): the
-  // daemon makes it and reloads by itself; one made here with no daemon is applied at its next start.
+  // daemon makes it and reloads by itself.
   if (command === "key" && (args[0] === "signin" ? args.length === 3 : LEGACY_SIGNIN_WORDS.has(args[0] ?? "") && args.length === 2)) {
     if (values.local) throw new UsageError("Household no longer copies this machine's login: `house key signin <sign-in> <name>` signs it in on its own");
     const [source, name] = args[0] === "signin" ? [args[1]!, args[2]!] : [LEGACY_SIGNIN_WORDS.get(args[0]!)!, args[1]!];
-    const where = await keySignin(keys, source, name, { ...(values.link ? { link: true } : {}), ...(values.code === undefined ? {} : { code: values.code }), ...(values.note === undefined ? {} : { note: values.note }) });
-    return where === "here" ? notifyDaemon(paths) : undefined;
+    return keySignin(keys, source, name, { ...(values.link ? { link: true } : {}), ...(values.code === undefined ? {} : { code: values.code }), ...(values.note === undefined ? {} : { note: values.note }) });
   }
   if (command === "key" && args[0] === "set" && args.length === 2 && values["allow-overage"] !== undefined) {
     const allowOverage = { on: true, off: false }[values["allow-overage"]];

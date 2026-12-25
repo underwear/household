@@ -165,8 +165,8 @@ export function takeBackupLock(stateDir: string, kind: LockState["kind"], { mode
 }
 
 /**
- * The daemon's lock for a command that can also go through a running daemon (an export, `house parked`, a ChatGPT
- * sign-in): held, or "daemon" when a daemon holds it (running, or still starting). Another command holding it refuses,
+ * The daemon's lock for a command that can also go through a running daemon (an export, `house parked`, a key's
+ * removal): held, or "daemon" when a daemon holds it (running, or still starting). Another command holding it refuses,
  * saying which.
  */
 export async function holdUnlessDaemon(stateDir: string, holder: "export" | "parked" | "signin"): Promise<InstanceLock | "daemon"> {

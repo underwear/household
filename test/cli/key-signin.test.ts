@@ -6,6 +6,7 @@ import { credentialRoot } from "../../src/app/credential-sources";
 import type { ApiCall } from "../../src/app/daemon";
 import { configCheck, knownChannelKinds } from "../../src/app/kinds";
 import { keyRemove, keySignin, type KeyCommandDeps } from "../../src/cli/signin";
+import { ensureDaemon } from "../../src/cli/background-daemon";
 import type { CredentialSource } from "../../src/core/credential-source";
 import { ConfigStore } from "../../src/infra/config-store";
 import { serveControl } from "../../src/infra/control-socket";
@@ -32,14 +33,13 @@ function household() {
   return { dirs, paths, config };
 }
 
-/** The built-in sources as spies: what they declare, and a start that throws and is listed in `started`. */
-function spySources(start?: (source: CredentialSource) => ReturnType<CredentialSource["start"]>) {
+/** The built-in sources as spies: what they declare, and a start that throws and is listed in `started` (never, in the CLI). */
+function spySources() {
   const started: string[] = [];
   const sources: CredentialSource[] = knownCredentialSources().map((source) => ({
     ...source,
     start: () => {
       started.push(source.id);
-      if (start) return start(source);
       throw new Error(`source ${source.id} started in the CLI`);
     },
   }));
@@ -71,15 +71,17 @@ async function fakeDaemon(paths: Paths, { deviceDoneAt = Infinity } = {}) {
       return { status: 404, body: { error: `not here: ${method} ${path}` } };
     },
   });
-  stops.push(() => control.stop());
-  return { calls, said: () => calls.map(({ method, path }) => `${method} ${path}`) };
+  let stopped = false;
+  const stop = async () => { if (!stopped) { stopped = true; await control.stop(); } };
+  stops.push(stop);
+  return { calls, stop, said: () => calls.map(({ method, path }) => `${method} ${path}`) };
 }
 
-function deps(paths: Paths, config: ConfigStore, sources: CredentialSource[], answers: string[] = []) {
+function deps(paths: Paths, config: ConfigStore, sources: CredentialSource[], answers: string[] = [], ensureDaemon: () => Promise<void> = async () => { throw new Error("no Household was to be started"); }) {
   const said: string[] = [];
   const asked: string[] = [];
   const io = { say: (line = "") => { said.push(line); }, ask: async (question: string) => { asked.push(question); return answers.shift() ?? ""; } };
-  const keyDeps: KeyCommandDeps = { paths, config, sources: () => sources, io };
+  const keyDeps: KeyCommandDeps = { paths, config, sources: () => sources, io, ensureDaemon };
   return { keyDeps, said, asked };
 }
 
@@ -89,7 +91,7 @@ test("with a daemon running, no credential source runs in the CLI: sign-ins of e
   const daemon = await fakeDaemon(paths, { deviceDoneAt: 3 });
   // A code sign-in at the terminal: what it means, its link, the code typed back under the sign-in's id.
   const run = deps(paths, config, spies.sources, ["code-from-page"]);
-  expect(await keySignin(run.keyDeps, "claude-signin", "fresh", { pollMs: 20 })).toBe("daemon");
+  await keySignin(run.keyDeps, "claude-signin", "fresh", { pollMs: 20 });
   expect(run.said).toContain("  · Your bots can use this account's connectors.");
   expect(run.said).toContain("     https://claude.example/oauth?state=abc");
   expect(run.said).toContain("✓ key 'fresh' signed in: me@example.com · Home · max.");
@@ -104,7 +106,7 @@ test("with a daemon running, no credential source runs in the CLI: sign-ins of e
   expect(daemon.calls.find(({ path }) => path === "/api/sources/claude-signin/keys/fresh/code")?.body).toEqual({ code: "code-by-key" });
   // A device sign-in: its link and code shown as the web shows them, followed by key until done.
   const device = deps(paths, config, spies.sources);
-  expect(await keySignin(device.keyDeps, "codex-chatgpt", "fresh", { note: "family", pollMs: 10 })).toBe("daemon");
+  await keySignin(device.keyDeps, "codex-chatgpt", "fresh", { note: "family", pollMs: 10 });
   expect(device.said).toContain("Open https://auth.example/device on any device, sign in, and enter the code WXYZ-12345.");
   expect(device.said).toContain("key 'fresh' signed in; its sign-in stays with Household");
   expect(daemon.calls.find(({ method, path }) => method === "POST" && path === "/api/sources/codex-chatgpt/signin")?.body).toEqual({ key: "fresh", note: "family" });
@@ -167,28 +169,35 @@ test("with no daemon, a key's removal starts no source: it holds the daemon's lo
   expect(spies.started).toEqual([]);
 });
 
-test("with no daemon, a code sign-in is refused (its VM is the daemon's), and a device sign-in runs here holding the lock, starting that source alone", async () => {
+test("with no daemon, a sign-in of either kind starts Household in the background first and goes through it: no source starts in the CLI", async () => {
   const { paths, config } = household();
-  let lockedDuring: unknown;
-  const spies = spySources((source) => ({
-    refresh: async () => ({ stop() {} }),
-    info: () => undefined,
-    mint: { kind: "device", flow: {
-      start: async () => { throw new Error("not for a browser here"); },
-      inTerminal: async (name, say) => {
-        lockedDuring = await holdInstanceLock(paths.stateDir).then((lock) => { lock.release(); return undefined; }, (error: Error) => error);
-        say(`${source.id} signed in ${name} here`);
-      },
-    } },
-  }));
-  const run = deps(paths, config, spies.sources);
-  await expect(keySignin(run.keyDeps, "claude-signin", "fresh")).rejects.toThrow("a Claude sign-in runs in a VM Household starts: start Household (house start), then run this again");
+  const spies = spySources();
+  let ensured = 0;
+  let daemon: Awaited<ReturnType<typeof fakeDaemon>> | undefined;
+  // As `ensureDaemon` does: a Household brought up (here, the fake one), then the sign-in asks it.
+  const ensure = async () => { ensured++; daemon ??= await fakeDaemon(paths, { deviceDoneAt: 2 }); };
+  const code = deps(paths, config, spies.sources, ["code-from-page"], ensure);
+  await keySignin(code.keyDeps, "claude-signin", "fresh", { pollMs: 20 });
+  expect(code.said).toContain("✓ key 'fresh' signed in: me@example.com · Home · max.");
+  expect(ensured).toBe(1);
+  await daemon!.stop();
+  daemon = undefined;
+  const device = deps(paths, config, spies.sources, [], ensure);
+  await keySignin(device.keyDeps, "codex-chatgpt", "fresh", { note: "family", pollMs: 10 });
+  expect(device.said).toContain("Open https://auth.example/device on any device, sign in, and enter the code WXYZ-12345.");
+  expect(ensured).toBe(2);
+  expect(daemon!.said()).toContain("POST /api/sources/codex-chatgpt/signin");
+  await daemon!.stop();
+  // What it asks is checked first, against the declarations: a typo or a wrong option starts no Household.
+  const refused = deps(paths, config, spies.sources, [], ensure);
+  await expect(keySignin(refused.keyDeps, "nope", "fresh")).rejects.toThrow("no sign-in 'nope' in this Household: claude-signin, codex-chatgpt");
+  await expect(keySignin(refused.keyDeps, "codex-chatgpt", "fresh", { link: true })).rejects.toThrow("leave out --link and --code");
+  await expect(keySignin(refused.keyDeps, "claude-signin", "fresh", { note: "x" })).rejects.toThrow("leave out --note");
+  expect(ensured).toBe(2);
+  // A Household that does not come up: said in ensureDaemon's words, with what to do.
+  const late = deps(paths, config, spies.sources, [], () => ensureDaemon({ up: async () => false, start: () => {}, log: "/state/daemon.log", say: () => {}, timeoutMs: 30, wait: () => Bun.sleep(5), again: "run this again" }));
+  await expect(keySignin(late.keyDeps, "codex-chatgpt", "fresh")).rejects.toThrow("Household did not answer within 0 s of starting in the background: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run this again");
   expect(spies.started).toEqual([]);
-  expect(await keySignin(run.keyDeps, "codex-chatgpt", "fresh", { note: "family" })).toBe("here");
-  expect(spies.started).toEqual(["codex-chatgpt"]);
-  expect(run.said).toEqual(["codex-chatgpt signed in fresh here"]);
-  expect((lockedDuring as InstanceLockHeld).holder).toBe("signin");
-  (await holdInstanceLock(paths.stateDir)).release();
 });
 
 /** `house …` in a child process of its own, killed whatever happens to the test. */

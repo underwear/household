@@ -15,8 +15,8 @@ Steps 4–8 are what `house onboard` asks for, one at a time, in a terminal; the
 doing them (it needs a real terminal, it asks questions).
 
 4. **A key** for the harness the user wants. Ask which account: the bots work as it, and use its plan.
-   - **Claude subscription, recommended: Household's own sign-in.** It needs the daemon (`house start`, step 9,
-     first). `house key signin claude-signin claude --link` prints a link; the user opens it on any device, signs
+   - **Claude subscription, recommended: Household's own sign-in.** It runs in the daemon (started in the
+     background when it isn't running). `house key signin claude-signin claude --link` prints a link; the user opens it on any device, signs
      in, and gives you the code Claude shows; then `house key signin claude-signin claude --code '<code>'` within
      10 minutes (`house key claude claude --link` / `--code` is the same). Claude Code
      itself signs in, in a short-lived VM; the Claude on the user's machine is untouched. Household renews it by

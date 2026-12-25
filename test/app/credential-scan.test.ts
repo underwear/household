@@ -120,7 +120,6 @@ function fixture() {
       } } },
       { source: { id: "codex-chatgpt", service: "ChatGPT" }, mint: { kind: "device", flow: {
         start: async () => ({ url: "https://auth.example/codex/device", code: "ABCD-12345", done: new Promise<void>(() => {}), cancel: () => {} }),
-        inTerminal: async () => {},
       } } },
     ],
   });

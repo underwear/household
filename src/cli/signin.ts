@@ -1,6 +1,6 @@
 import type { KeysView, SigninSourceView, SourceSigninStateView, SourceSigninView } from "../app/web-views";
 import { holdUnlessDaemon } from "../app/backup-guard";
-import { configKeys, credentialRoot, removeSigninFolders } from "../app/credential-sources";
+import { removeSigninFolders } from "../app/credential-sources";
 import type { CredentialSource } from "../core/credential-source";
 import { HouseholdError } from "../core/errors";
 import { assertName } from "../core/names";
@@ -16,9 +16,9 @@ import { UsageError } from "./usage";
  * Signing a key in at the terminal (`house key signin <source> <name>`, its old forms `house key claude|codex`, and
  * `house onboard`), and removing a key with what its sign-in kept. Each refresh of a source's store rotates its refresh
  * token, so one process alone may touch the stores: with a daemon running, its `/api/sources/…` routes do everything
- * (the web's routes), and this process starts no source and runs no harness. With none, a device sign-in runs here
- * holding the daemon's lock (no daemon starts meanwhile), and a key's removal deletes its folders by their declared
- * place, starting nothing.
+ * (the web's routes), and this process starts no source and runs no harness. With none, a sign-in starts Household in
+ * the background first (as `house onboard` does); a key's removal holds the daemon's lock (no daemon starts meanwhile)
+ * and deletes its folders by their declared place, starting nothing.
  */
 
 /** Where a sign-in speaks and asks: the terminal's lines (`house onboard`'s, or print.ts's). */
@@ -178,41 +178,28 @@ async function withProgress<T>(io: SigninIo, paths: Paths, source: string, key: 
 export interface KeyCommandDeps {
   paths: Paths;
   config: ConfigStore;
-  /** The credential sources this build declares: read, and never started while a daemon runs. */
+  /** The credential sources this build declares: read only, never started in this process. */
   sources: () => readonly CredentialSource[];
   io: SigninIo;
+  /** A Household that answers: the running one, else one started in the background and waited for (`ensureDaemon`). */
+  ensureDaemon: () => Promise<void>;
 }
 
 /**
- * `house key signin <source> <key>`: through the running daemon; with none, a device sign-in here, holding the
- * daemon's lock until it ends. Resolves to whether it ran here (the config changed with no daemon to reload).
+ * `house key signin <source> <key>`: always through the daemon, which makes every sign-in. With none running, what is
+ * asked is checked against the sources' declarations first (a typo starts nothing), then Household is started in the
+ * background, as `house onboard` does, and the sign-in goes through it.
  */
-export async function keySignin(deps: KeyCommandDeps, source: string, key: string, options: SigninOptions = {}): Promise<"daemon" | "here"> {
+export async function keySignin(deps: KeyCommandDeps, source: string, key: string, options: SigninOptions = {}): Promise<void> {
   assertName("key", key); // before anything is asked or started for it
-  if (await daemonUp(deps.paths)) {
-    await signInThroughDaemon(deps.paths, deps.io, source, key, options);
-    return "daemon";
+  if (!(await daemonUp(deps.paths))) {
+    const signing = deps.sources().filter((each) => each.connect !== undefined);
+    const declared = signing.find((each) => each.id === source);
+    if (!declared?.connect) throw unknownSource(source, signing.map(({ id }) => id));
+    checkOptions(declared.connect, declared.service, options);
+    await deps.ensureDaemon();
   }
-  const signing = deps.sources().filter((each) => each.connect !== undefined);
-  const declared = signing.find((each) => each.id === source);
-  if (!declared?.connect) throw unknownSource(source, signing.map(({ id }) => id));
-  checkOptions(declared.connect, declared.service, options);
-  if (declared.connect !== "device") throw new HouseholdError(`a ${declared.service} sign-in runs in a VM Household starts: start Household (house start), then run this again`);
-  const held = await holdUnlessDaemon(deps.paths.stateDir, "signin");
-  if (held === "daemon") throw new HouseholdError("Household is starting: run this again once it is up");
-  try {
-    // No daemon runs, and none starts until this ends: this process alone touches the source's stores.
-    const live = declared.start({ root: credentialRoot(deps.paths.configFile, declared), keys: configKeys(deps.config) });
-    try {
-      if (live.mint?.kind !== "device") throw new HouseholdError(`this Household cannot sign in to ${declared.service} here`);
-      await live.mint.flow.inTerminal(key, (line) => deps.io.say(line), options.note);
-    } finally {
-      await live.stop?.();
-    }
-  } finally {
-    held.release();
-  }
-  return "here";
+  await signInThroughDaemon(deps.paths, deps.io, source, key, options);
 }
 
 /**
