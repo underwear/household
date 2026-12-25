@@ -198,6 +198,8 @@ test("Telegram off, re-enabled: the poll ends, the old poller's ctx.net is refus
     expect(old!.onMessage.length).toBeGreaterThan(0);
     for (const onMessage of old!.onMessage) await onMessage({ kind: "text", ref: `telegram.${TG_BOT}.${TG_OWNER}.9999` as MessageRef, from: { ref: `telegram.user.${TG_OWNER}` as SenderRef, name: "Oleg" }, external: {}, text: "through the old activation" }).catch(() => undefined);
     expect(messengerSnapshot(g).messages.length).toBe(messages);
+    // Dropped by the host, as it comes (core's chat would drop it too: its channel is closing).
+    expect(g.lines.filter((line) => line.includes("plugin telegram: a call after it was turned off (a message from its old channel), dropped")).length).toBeGreaterThanOrEqual(1);
     // The poll ended: nothing asked Telegram meanwhile, and the offset is where it was.
     expect(tgSent(g, "getUpdates").length).toBe(polls);
     expect(kept()).toBe(offsetAtOff);
@@ -478,10 +480,15 @@ test("Draining: on again within the window it waits and says so, nothing written
     const on = (await g.api("POST", "/api/plugins/telegram/enable", {}))!.body as { done: string; plugin: { state: string } };
     expect(on.done).toMatch(/^turning on in [12] s: the previous run is still finishing$/);
     expect(on.plugin.state).toBe("disabled");
-    expect(spied).toHaveLength(1);
-    await waitFor(() => spied.length === 2, 5_000);
-    expect(messengerSnapshot(g).kv).toEqual(records);
-    expect(tgSent(g, "getUpdates").length).toBe(polls);
+    // Watched until its new activation: while it waits, Telegram is never asked, and its records never change.
+    const meanwhile = new Set<string>();
+    await waitFor(() => {
+      if (spied.length > 1) return true;
+      if (tgSent(g, "getUpdates").length !== polls) meanwhile.add("Telegram asked");
+      if (JSON.stringify(messengerSnapshot(g).kv) !== JSON.stringify(records)) meanwhile.add("its records written");
+      return false;
+    }, 5_000);
+    expect([...meanwhile]).toEqual([]);
     await waitFor(() => tgSent(g, "getUpdates").length > polls, 5_000);
     expect((await g.plugins()).find((plugin) => plugin.id === "telegram")!.state).toBe("active");
 
