@@ -21,9 +21,14 @@ export interface PluginPreview {
   digest: string;
   manifest: { id: string; label: string; version: string; description: string; engines: string };
   grants: { grant: PluginGrant; words: string }[];
+  /** The hosts it connects to (`household.outbound.hosts`, canonical): none without the grant `outbound`. */
+  outbound: string[];
   warnings: string[];
-  /** The local plugin of its id it replaces (off), to compare. */
-  replaces?: { version: string; digest: string; grants: string[] };
+  /**
+   * The local plugin of its id it replaces (off), to compare: its grants and the outbound hosts the owner approved
+   * (none known for one added before they were recorded: every host is then new).
+   */
+  replaces?: { version: string; digest: string; grants: string[]; outbound: string[]; /** Its hosts the replaced one was not approved for. */ newHosts: string[] };
 }
 
 export const OVERRIDE_WARNING = "it shares the built-in's data. If it migrates that data, removing it leaves data newer than the built-in, which then stays off until Household is updated.";
@@ -87,13 +92,15 @@ export class PluginInstalls {
         ...(manifest.unstable ? [`it brings a messenger, whose contract is not frozen yet: it works with Household ${manifest.engines?.household ?? "of this version"} only`] : []),
       ];
       const old = this.deps.records.get(manifest.id);
+      const outbound = (manifest.outbound ?? []).map(formatOutboundEntry);
       this.staged.set(nonce, { override, at: this.now() });
       return {
         nonce, digest,
         manifest: { id: manifest.id, label: manifest.label, version: manifest.version, description: manifest.description, engines: manifest.engines?.household ?? "" },
-        grants: manifest.grants.map((grant) => ({ grant, words: grantWords(grant, (manifest.outbound ?? []).map(formatOutboundEntry)) })),
+        grants: manifest.grants.map((grant) => ({ grant, words: grantWords(grant, outbound) })),
+        outbound,
         warnings,
-        ...(old ? { replaces: { version: old.version, digest: old.digest, grants: old.grants } } : {}),
+        ...(old ? { replaces: { version: old.version, digest: old.digest, grants: old.grants, outbound: old.outbound ?? [], newHosts: outbound.filter((host) => !(old.outbound ?? []).includes(host)) } } : {}),
       };
     } catch (error) {
       rmSync(dir, { recursive: true, force: true });
@@ -123,7 +130,7 @@ export class PluginInstalls {
         rmSync(aside, { recursive: true, force: true });
       }
       renameSync(dir, target);
-      const record = { id: manifest.id, version: manifest.version, digest, grants: manifest.grants, override: staged.override, addedAt: this.now(), botData: manifest.provides.botData === true };
+      const record = { id: manifest.id, version: manifest.version, digest, grants: manifest.grants, override: staged.override, addedAt: this.now(), botData: manifest.provides.botData === true, ...(manifest.outbound?.length ? { outbound: manifest.outbound.map(formatOutboundEntry) } : {}) };
       this.deps.records.put(record);
       this.deps.host.installedLocal(record);
       return record;

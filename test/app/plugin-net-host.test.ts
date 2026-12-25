@@ -6,6 +6,7 @@ import { PluginHost, PortBook } from "../../src/app/plugin-host";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import type { BundledPlugin } from "../../src/app/plugins";
 import type { PluginRecords } from "../../src/infra/plugin-store";
+import { pluginLines } from "../../src/cli/plugins";
 import { tempDir, waitFor } from "../helpers";
 
 /*
@@ -82,6 +83,7 @@ describe("ctx.net in the plugin host", () => {
     expect(Object.keys(contexts.caller!.net!).sort()).toEqual(["fetch", "socket"]);
     expect(Object.keys(contexts.ears!.net!)).toEqual(["listen"]);
     expect(contexts.quiet!.net).toBeUndefined();
+    expect(host.list().find((each) => each.id === "ears")!.outbound).toBeUndefined();
     expect(host.list().find((each) => each.id === "caller")!.grants).toEqual([{ grant: "outbound", words: "connects from this computer to: api.example.org, files.example.org:8443" }]);
   });
 
@@ -111,5 +113,8 @@ describe("ctx.net in the plugin host", () => {
     expect(await rejection(net.fetch!("https://api.example.org/echo"))).toBe("plugin Caller is turned off");
     expect(await rejection(net.socket!("wss://api.example.org/ws"))).toBe("plugin Caller is turned off");
     expect(host.outboundLedger("caller")).toEqual({ dispatched: 3, refused: 1 });
+    const view = host.list().find((each) => each.id === "caller")!;
+    expect(view.outbound).toEqual({ dispatched: 3, refused: 1 });
+    expect(pluginLines(view)).toContain("  connects outward since Household started: 3 requests sent, 1 refused");
   });
 });

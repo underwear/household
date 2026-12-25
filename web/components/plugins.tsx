@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, ApiError, type PluginSettingsView, type PluginView } from "../api";
 import { checkSettings, issueWords, settingFromText, type SettingField } from "../../src/core/plugin-settings";
+import { outboundWords } from "../../src/core/plugin";
 import { useDialog } from "./dialog";
 import { Fold, SelectField, Switch, TextField } from "./fields";
 import { Section } from "./layout";
@@ -178,6 +179,7 @@ export function PluginRow({ plugin, onToggle, onFinish, notify }: { plugin: Plug
       <p>{stateWords(plugin)}</p>
       {plugin.grants.length > 0 && <p className="muted">It may: {plugin.grants.map((grant) => grant.words).join("; ")}.</p>}
       {plugin.ports.length > 0 && <p className="muted">Listens on port{plugin.ports.length === 1 ? "" : "s"} {plugin.ports.join(", ")}.</p>}
+      {plugin.outbound && <p className="muted">Connects outward {outboundWords(plugin.outbound)}.</p>}
       {plugin.unstable && <p className="muted">Its contract is not frozen yet: it works with this minor version of Household only.</p>}
       {plugin.hasSettings && notify && <PluginSettings plugin={plugin} notify={notify} />}
       {pending.length > 0 && (

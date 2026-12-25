@@ -148,6 +148,8 @@ export interface PluginView {
    * it kept of those bots stays in its tables (a bot of the same name may see it once it is on again).
    */
   pendingUnclearable?: true;
+  /** With the grant `outbound`: what its `ctx.net` sent (requests dispatched) and refused since Household started. */
+  outbound?: OutboundLedger;
 }
 
 /** An installed plugin that is not on now, as the owner is told a name of it needs it: its id, its label, whether it failed. */
@@ -1973,6 +1975,7 @@ export class PluginHost {
         ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
+        ...(manifest?.grants.includes("outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),
         ...(entry.drainFailed || entry.drainFailing ? { pendingFailing: true as const } : {}),
         ...(((entry.drainFailed || entry.drainFailing) && entry.drainNoHook) || (!entry.activation?.gen.alive && this.unclearableRows(entry.id)) ? { pendingUnclearable: true as const } : {}),
       };

@@ -23,6 +23,12 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   outbound: "connects from this computer to the hosts it names",
 };
 
+/**
+ * What `house plugin ls` and the admin say of a plugin's outbound requests since Household started (its ledger). Here,
+ * not in core/outbound.ts, which the admin's bundle cannot take (`node:url`).
+ */
+export const outboundWords = (ledger: { dispatched: number; refused: number }) => `since Household started: ${ledger.dispatched} ${ledger.dispatched === 1 ? "request" : "requests"} sent, ${ledger.refused} refused`;
+
 /** A grant in the owner's words for one manifest: `outbound` with the hosts it names (`household.outbound.hosts`). */
 export function grantWords(grant: PluginGrant, outbound: readonly string[] = []): string {
   return grant === "outbound" && outbound.length ? `connects from this computer to: ${outbound.join(", ")}` : GRANT_WORDS[grant];

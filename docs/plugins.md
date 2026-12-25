@@ -73,6 +73,10 @@ never by way of a redirect that leads there or to a host it didn't name. When a 
 its credentials (`Authorization`, cookies) are not sent along. A plugin's error names only the host it tried, never the
 rest of the address, where some services carry a token.
 
+When you replace a local plugin with a new version, `house plugin add` says which hosts are new ("new hosts: …") next
+to any new grants, so a version that starts sending your data somewhere else doesn't slip through. While a plugin runs,
+its entry in the admin and in `house plugin ls` counts its requests sent and refused since Household started.
+
 This matters because bots hand plugins addresses and identifiers: whatever a bot says, a plugin's requests can't be
 turned against Household itself or the machines around it. A plugin may name a host with a wildcard
 (`*.example.org`), but never one under which anyone can register a name (`*.co.uk`, a hosting service's shared domain):

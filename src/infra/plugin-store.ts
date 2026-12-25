@@ -42,6 +42,12 @@ export interface PluginRecord {
   removedAt?: number;
   /** Whether it keeps bots' data (`provides.botData` as added); undefined for a row from before this was recorded. */
   botData?: boolean;
+  /**
+   * The outbound hosts the owner approved (`household.outbound.hosts` as added, canonical); undefined for a row from
+   * before this was recorded. Kept inside `grants`' JSON as its one object (`{"outbound": [...]}`), which v0.21 and
+   * v0.20 skip as they read only its strings: no schema step, so a downgrade still reads the records.
+   */
+  outbound?: string[];
 }
 
 /** What the host reads and writes of the records. */
@@ -110,9 +116,20 @@ interface Row { id: string; version: string; digest: string; grants: string; ove
 
 const recordOf = (row: Row): PluginRecord => {
   let grants: string[] = [];
-  try { const parsed: unknown = JSON.parse(row.grants); if (Array.isArray(parsed)) grants = parsed.filter((each): each is string => typeof each === "string"); } catch { /* a row written by hand: no grants */ }
-  return { id: row.id, version: row.version, digest: row.digest, grants, override: row.override === 1, addedAt: row.added_at, ...(row.removed_at === null ? {} : { removedAt: row.removed_at }), ...(row.bot_data === null || row.bot_data === undefined ? {} : { botData: row.bot_data === 1 }) };
+  let outbound: string[] | undefined;
+  try {
+    const parsed: unknown = JSON.parse(row.grants);
+    if (Array.isArray(parsed)) {
+      grants = parsed.filter((each): each is string => typeof each === "string");
+      const hosts = parsed.find((each): each is { outbound: unknown } => !!each && typeof each === "object" && !Array.isArray(each) && "outbound" in each)?.outbound;
+      if (Array.isArray(hosts)) outbound = hosts.filter((each): each is string => typeof each === "string");
+    }
+  } catch { /* a row written by hand: no grants */ }
+  return { id: row.id, version: row.version, digest: row.digest, grants, override: row.override === 1, addedAt: row.added_at, ...(row.removed_at === null ? {} : { removedAt: row.removed_at }), ...(row.bot_data === null || row.bot_data === undefined ? {} : { botData: row.bot_data === 1 }), ...(outbound ? { outbound } : {}) };
 };
+
+/** `grants`' JSON: the grants' names, then the approved outbound hosts as one object when there are any. */
+const grantsJson = (record: Pick<PluginRecord, "grants" | "outbound">) => JSON.stringify([...record.grants, ...(record.outbound?.length ? [{ outbound: record.outbound }] : [])]);
 
 /** The records in `household.db`; refuses with the owner's words when the `plugin-host` tables could not be made. */
 export class SqlitePluginRecords implements PluginRecords {
@@ -138,7 +155,7 @@ export class SqlitePluginRecords implements PluginRecords {
     this.ready();
     this.db.run(
       "INSERT INTO plugins (id, source, version, digest, grants, override, added_at, removed_at, bot_data) VALUES (?, 'local', ?, ?, ?, ?, ?, NULL, ?) ON CONFLICT (id) DO UPDATE SET version = excluded.version, digest = excluded.digest, grants = excluded.grants, override = excluded.override, added_at = excluded.added_at, removed_at = NULL, bot_data = excluded.bot_data",
-      [record.id, record.version, record.digest, JSON.stringify(record.grants), record.override ? 1 : 0, record.addedAt, record.botData === undefined ? null : record.botData ? 1 : 0],
+      [record.id, record.version, record.digest, grantsJson(record), record.override ? 1 : 0, record.addedAt, record.botData === undefined ? null : record.botData ? 1 : 0],
     );
   }
 
