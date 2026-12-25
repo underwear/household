@@ -4,7 +4,7 @@ import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
 import { withFiles, type OutgoingAttachment, type Attachment } from "../core/attachment";
-import { DownloadRefused, QUEUED_UNAVAILABLE, refShaped, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
+import { DownloadRefused, QUEUED_UNAVAILABLE, RateLimited, rateLimitedMs, refShaped, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
 import { audienceOf, defaultPet, homeChannel, inboxKey, channelKey, channelName, channelsOf, parsePlaceKey, petPlaceKey, type ChannelConfig } from "../core/channels";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -1053,7 +1053,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (!this.budget("replies", house, pet).take()) throw new HouseholdError(`too many replies (over ${repliesPerMinute} a minute): not sent, wait a little`);
     const live = this.live.turnOf(house, pet);
     if (attachment && !open.sendAttachment) throw new HouseholdError("this channel does not support sending files");
-    const posted = attachment ? [await open.sendAttachment!(where, attachment, signal)] : await open.post(where, text, choices, format, live?.answers);
+    let posted: PostRef[];
+    try {
+      posted = attachment ? [await open.sendAttachment!(where, attachment, signal)] : await open.post(where, text, choices, format, live?.answers);
+    } catch (error) {
+      // The channel refuses for now (`RateLimited`, read by its brand: a plugin's copy of the class too): the bot is told
+      // when to try again, in core's words, as it is of a core channel's. Nothing was kept of it.
+      const wait = rateLimitedMs(error);
+      if (wait !== undefined && !(error instanceof RateLimited)) throw new RateLimited(wait);
+      throw error;
+    }
     this.live.replied(live, { channel: open, place: where }, "pet");
     const record = this.posted(house, who, where, posted, { kind: "pet", name: pet }, text, attachment ? undefined : { format, parts: posted.length, ...(choices ? { buttons: choices } : {}) });
     this.delivery.answered(house, pet);

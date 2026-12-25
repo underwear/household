@@ -1,5 +1,5 @@
 import { CORE_TAGS } from "../../src/core/tags";
-import { HouseholdError } from "../../src/core/errors";
+import { HOUSEHOLD_BRAND, HouseholdError } from "../../src/core/errors";
 import { PAUSED_FENCE } from "../../src/app/delivery";
 import { scoutDecision } from "../../src/app/scouts";
 import { SecretRequests } from "../../src/app/secret-requests";
@@ -11,7 +11,7 @@ import { networkCard } from "../../src/app/network-requests";
 import { describe } from "../../src/app/live";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
-import { DownloadRefused, type Choices, type InboundMessage, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
+import { DownloadRefused, RateLimited, type Choices, type InboundMessage, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
 import { channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { httpRegistry } from "../plugins/http-channel-kit";
@@ -571,6 +571,26 @@ test("a ref with a control character is no channel's: a message, press or reply 
   // The DM's own post as it was: its press goes to the bot.
   await dm.press("post-1", 0, "Pasta", { place: SIBLING });
   expect(calls.filter((call) => call.startsWith("send work/sibling")).map((call) => call.includes('"label":"Pasta"'))).toEqual([true]);
+  await chat.stop();
+});
+
+test("a channel's post refused for now (RateLimited, by its brand): the bot is told when to retry in core's words, and nothing is kept", async () => {
+  const { chat, opened, records } = setup();
+  await chat.setHouses([work()]);
+  const dm = opened[0]!;
+  // A plugin's copy of the class (its brand, no core prototype): core's words, with its wait.
+  dm.post = async () => { throw Object.assign(new Error("slow down, 12 seconds"), { [HOUSEHOLD_BRAND]: "RateLimited", retryAfterMs: 12_000 }); };
+  const refused = await chat.reply("work", "sibling", "Pasta?", undefined, "c1").catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(RateLimited);
+  expect([(refused as RateLimited).message, (refused as RateLimited).retryAfterMs]).toEqual(["rate limited: retry after 12 s", 12_000]);
+  // Core's own class goes on as it is; any other failure too.
+  const own = new RateLimited(3_000);
+  dm.post = async () => { throw own; };
+  expect(await chat.reply("work", "sibling", "Pasta?", undefined, "c1").catch((error: unknown) => error)).toBe(own);
+  const other = new Error("unreachable");
+  dm.post = async () => { throw other; };
+  expect(await chat.reply("work", "sibling", "Pasta?", undefined, "c1").catch((error: unknown) => error)).toBe(other);
+  expect(records.recordById("work", "c1", "m1")).toBeUndefined();
   await chat.stop();
 });
 
