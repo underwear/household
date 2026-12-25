@@ -378,6 +378,26 @@ describe("the second layer: what SQLite compiled of a statement", () => {
     }
   });
 
+  test("another's virtual table written, its write begun or renamed: each virtual-table opcode that names one is judged on its own", () => {
+    const db = database();
+    const read: SqlReader = finalized(db);
+    /** What SQLite compiled of a statement with the opcodes `without` taken out: what is left is judged alone. */
+    const refusal = (sql: string, ddl: boolean, without: readonly string[] = []) => {
+      const filtered: SqlReader = (text, ...params) => {
+        const rows = read<{ opcode: string }>(text, ...params);
+        return (text === `EXPLAIN ${sql}` ? rows.filter((op) => !without.includes(op.opcode)) : rows) as never;
+      };
+      try { inspectCompiled(filtered, sql, notes, ddl); return undefined; } catch (error) { if (!(error instanceof PluginSqlRefused)) throw error; return error.message; }
+    };
+    const another = expect.stringContaining("it reaches a virtual table that is not its own");
+    // A write compiles to VUpdate, then VBegin: each refuses it without the other.
+    for (const sql of ["INSERT INTO pet_memory_search (rowid, key, value) VALUES (1, 'k', 'v')", "INSERT INTO pet_memory_search(pet_memory_search) VALUES('rebuild')"]) {
+      for (const without of [[], ["VBegin"], ["VUpdate"]]) expect([sql, without, refusal(sql, false, without)]).toEqual([sql, without, another]);
+    }
+    // A rename: VRename alone names it (its other opens are SQLite's schema, a schema change's own work).
+    expect(refusal("ALTER TABLE pet_memory_search RENAME TO p_notes__zz", true)).toEqual(another);
+  });
+
   test("functions: fts3_tokenizer and SQLite's own refused by name in what was compiled", () => {
     expect(compiledRefusal("SELECT fts3_tokenizer('simple')")).toContain(`the function "fts3_tokenizer" is not one a plugin may call`);
     expect(compiledRefusal("SELECT sqlite_version()")).toContain(`the function "sqlite_version"`);
