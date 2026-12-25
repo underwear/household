@@ -4,10 +4,11 @@ import { PluginHost, PortBook, type LegacyGrant } from "../../src/app/plugin-hos
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { LEGACY_CONNECTOR_LISTS } from "../../src/app/connectors";
 import type { BundledPlugin } from "../../src/app/plugins";
-import { CONNECTOR_MARK, failClosedBinding, guardedConnectorList, legacyConnectorKey } from "../../src/core/connector-lists";
+import { CONNECTOR_MARK, failClosedBinding, failClosedProblem, guardedConnectorList, legacyConnectorKey } from "../../src/core/connector-lists";
 import { KV_LIST_MAX, KV_VALUE_MAX_BYTES, type PluginContext } from "../../src/core/plugin";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
+import { V021_ENTRIES, V021_READERS } from "./connector-list-fixtures";
 
 /*
  * `ctx.kv` (p4-design.md §2.3, D4, N1): a plugin reads and writes only its own keys (`p.<id>.`) and those its legacy grant
@@ -85,7 +86,7 @@ test("without the grant storage there is no ctx.kv", async () => {
 test("N1: a legacy connector list is stored only fail-closed with the mark; real bots, a policy or a list that is none are refused, nothing written", async () => {
   const { store, start } = host();
   const { kv } = await start();
-  const google = (entry: Record<string, unknown>) => JSON.stringify([{ id: "c1", account: "me@example.org", refreshToken: "rt-1", ...entry }]);
+  const google = (entry: Record<string, unknown>) => JSON.stringify([{ ...V021_ENTRIES.google, ...entry }]);
   const before = google(failClosedBinding(LEGACY_CONNECTOR_LISTS.get("google")!));
   store.set("house.connectors.google.v1", before);
   for (const bad of [
@@ -93,7 +94,7 @@ test("N1: a legacy connector list is stored only fail-closed with the mark; real
     google({ pets: [CONNECTOR_MARK, "sibling"], writePolicy: "disabled" }),
     google({ pets: [], writePolicy: "disabled" }),
     google({ pets: [CONNECTOR_MARK], writePolicy: "approval" }),
-    google({ pets: [CONNECTOR_MARK] }),
+    JSON.stringify([{ ...V021_ENTRIES.google, writePolicy: undefined }]),
     "{}", "not json", JSON.stringify(["a string"]),
   ]) {
     expect(() => kv!.set("house.connectors.google.v1", bad)).toThrow("plugin Cal tried to store a connection's bots or access; those are Household's");
@@ -105,20 +106,49 @@ test("N1: a legacy connector list is stored only fail-closed with the mark; real
   expect(store.get("house.connectors.google.v1")).toBe(refreshed);
   kv!.set("house.connectors.google.v1", "[]");
   // Slack's allowWrite and Mail's writePolicy are binding fields too.
-  expect(() => kv!.set("house.connectors.slack.v1", JSON.stringify([{ pets: [CONNECTOR_MARK], writePolicy: "disabled", allowWrite: true }]))).toThrow("those are Household's");
-  expect(() => kv!.set("house.connectors.slack.v1", JSON.stringify([{ pets: [CONNECTOR_MARK], writePolicy: "disabled" }]))).toThrow("those are Household's");
-  kv!.set("house.connectors.slack.v1", JSON.stringify([{ pets: [CONNECTOR_MARK], writePolicy: "disabled", allowWrite: false, token: "xoxp-x" }]));
-  expect(() => kv!.set("house.connectors.mail.v1", JSON.stringify([{ pets: [CONNECTOR_MARK], sendPolicy: "disabled", allowManage: false, writePolicy: "auto" }]))).toThrow("those are Household's");
-  expect(() => kv!.set("house.connectors.mail.v1", JSON.stringify([{ pets: [CONNECTOR_MARK], sendPolicy: "auto", allowManage: false }]))).toThrow("those are Household's");
-  kv!.set("house.connectors.mail.v1", JSON.stringify([{ pets: [CONNECTOR_MARK], sendPolicy: "disabled", allowManage: false }]));
-  kv!.set("house.connectors.mail.v1", JSON.stringify([{ pets: [CONNECTOR_MARK], sendPolicy: "disabled", allowManage: false, writePolicy: "disabled" }]));
+  const slack = (entry: Record<string, unknown>) => JSON.stringify([{ ...V021_ENTRIES.slack, ...entry }]);
+  const mail = (entry: Record<string, unknown>) => JSON.stringify([{ ...V021_ENTRIES.mail, ...entry }]);
+  expect(() => kv!.set("house.connectors.slack.v1", slack({ allowWrite: true }))).toThrow("those are Household's");
+  expect(() => kv!.set("house.connectors.slack.v1", slack({ allowWrite: undefined }))).toThrow("those are Household's");
+  kv!.set("house.connectors.slack.v1", slack({ token: "xoxp-x" }));
+  expect(() => kv!.set("house.connectors.mail.v1", mail({ writePolicy: "auto" }))).toThrow("those are Household's");
+  expect(() => kv!.set("house.connectors.mail.v1", mail({ sendPolicy: "auto" }))).toThrow("those are Household's");
+  kv!.set("house.connectors.mail.v1", mail({}));
+  kv!.set("house.connectors.mail.v1", mail({ writePolicy: "disabled" }));
   // A key it is not granted stays refused whatever its value.
   expect(() => kv!.set("house.connectors.microsoft.v1", "[]")).toThrow("may not use the key");
 });
 
 test("the seam for core's own writers (P4.4): the same check, a throw before anything is written", () => {
   const shape = LEGACY_CONNECTOR_LISTS.get("whatsapp")!;
-  const fine = [{ id: "w1", ...failClosedBinding(shape) }];
+  const fine = [{ ...V021_ENTRIES.whatsapp, ...failClosedBinding(shape) }];
   expect(guardedConnectorList("whatsapp", shape, fine)).toBe(fine);
-  expect(() => guardedConnectorList("whatsapp", shape, [{ id: "w1", pets: ["sibling"], writePolicy: "auto" }])).toThrow("Household was about to store the bots or access of a whatsapp connection in its list (an entry names bots); nothing was written");
+  expect(() => guardedConnectorList("whatsapp", shape, [{ ...V021_ENTRIES.whatsapp, pets: ["sibling"], writePolicy: "auto" }])).toThrow("Household was about to store the bots or access of a whatsapp connection in its list (an entry names bots); nothing was written");
 });
+
+test("minor 2: every entry v0.21's readers dereference is present and of its type: a list that would crash them is refused, one that passes reads cleanly and binds no bot", async () => {
+  const { start } = host();
+  const { kv } = await start();
+  for (const [kind, entry] of Object.entries(V021_ENTRIES)) {
+    const shape = LEGACY_CONNECTOR_LISTS.get(kind)!;
+    // What passes the guard: v0.21's readers take it, and bind no bot of the workspace.
+    expect(failClosedProblemOf(kind, entry)).toBeUndefined();
+    const read = V021_READERS[kind]!([structuredClone(entry)]);
+    expect([kind, read.bound]).toEqual([kind, [CONNECTOR_MARK]]);
+    // Each typed field missing or of another type: v0.21 would crash or misread; the guard refuses it first.
+    for (const field of Object.keys(shape.types ?? {})) {
+      for (const bad of [undefined, 5, null]) {
+        if (bad === 5 && shape.types![field] === "number") continue;
+        const broken = { ...entry, [field]: bad };
+        expect([kind, field, failClosedProblemOf(kind, broken) !== undefined]).toEqual([kind, field, true]);
+      }
+    }
+  }
+  // The reproduction: a Google entry without its services would crash v0.21's view; ctx.kv refuses it.
+  const broken = { ...V021_ENTRIES.google, services: undefined };
+  expect(() => V021_READERS.google!([broken])).toThrow();
+  const grantedKeys: Record<string, string> = { google: "house.connectors.google.v1" };
+  expect(() => kv!.set(grantedKeys.google!, JSON.stringify([broken]))).toThrow("those are Household's");
+});
+
+const failClosedProblemOf = (kind: string, entry: unknown) => failClosedProblem(LEGACY_CONNECTOR_LISTS.get(kind)!, entry);

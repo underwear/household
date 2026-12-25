@@ -9,6 +9,7 @@ import { failClosedBinding, legacyConnectorKey } from "../../src/core/connector-
 import type { PluginContext, PluginTool } from "../../src/core/plugin";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir, waitFor } from "../helpers";
+import { V021_ENTRIES } from "./connector-list-fixtures";
 
 /*
  * Draining and parking (p4-design.md §2.6, N2, M2): a disable ends the generation at once for new entries (step 1), but
@@ -76,7 +77,7 @@ function host(fixture: Fixture, options: { now?: () => number; inFlight?: number
   return { plugins, store, lines, start, runTool, record, ctx: () => ctx!, windowsClosed: () => closed };
 }
 
-const GOOGLE = (token: string) => JSON.stringify([{ id: "c1", refreshToken: token, ...failClosedBinding(LEGACY_CONNECTOR_LISTS.get("google")!) }]);
+const GOOGLE = (token: string) => JSON.stringify([{ ...V021_ENTRIES.google, refreshToken: token, ...failClosedBinding(LEGACY_CONNECTOR_LISTS.get("google")!) }]);
 
 test("a call in flight at the disable drains: its kv writes land, its fetch works before the deadline, and its signal fires only at the drain's end", async () => {
   const first = gate();
@@ -218,7 +219,7 @@ test("a shared refresh promise whose starting call settled first: its write of i
   ]);
   expect(f.store.get("house.connectors.google.v1")).toBe(GOOGLE("rt-2"));
   // Still under the shape guard: real bots are refused even inside the window.
-  expect(() => f.ctx().kv!.set("house.connectors.google.v1", JSON.stringify([{ id: "c1", pets: ["sibling"], writePolicy: "auto" }]))).toThrow("tried to store a connection's bots or access");
+  expect(() => f.ctx().kv!.set("house.connectors.google.v1", JSON.stringify([{ ...V021_ENTRIES.google, pets: ["sibling"], writePolicy: "auto" }]))).toThrow("tried to store a connection's bots or access");
   // Past 60 s: refused.
   clock += 2_000;
   expect(() => f.ctx().kv!.set("p.cal.access", "at-3")).toThrow("plugin Cal is turned off");

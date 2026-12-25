@@ -27,7 +27,23 @@ export const legacyConnectorKey = (kind: string) => `house.connectors.${kind}.v1
 export interface FailClosedShape {
   fields: Readonly<Record<string, unknown>>;
   ifPresent?: Readonly<Record<string, unknown>>;
+  /**
+   * The fields an older Household's reader dereferences, each with its JSON type (`strings`: a list of texts), so no
+   * writer leaves an entry that would crash it (a spread of a missing list); `maybe`: the same, when present.
+   */
+  types?: Readonly<Record<string, FieldType>>;
+  maybe?: Readonly<Record<string, FieldType>>;
 }
+
+/** A field's JSON type, as an older reader takes it. */
+export type FieldType = "string" | "number" | "boolean" | "object" | "strings";
+
+const typed = (value: unknown, type: FieldType): boolean => {
+  if (type === "strings") return Array.isArray(value) && value.every((each) => typeof each === "string");
+  if (type === "object") return !!value && typeof value === "object" && !Array.isArray(value);
+  if (type === "number") return typeof value === "number" && Number.isFinite(value);
+  return typeof value === type;
+};
 
 /** The binding fields of an entry in the fail-closed shape with the mark: what every writer puts there. */
 export function failClosedBinding(shape: FailClosedShape): Record<string, unknown> {
@@ -42,6 +58,8 @@ export function failClosedProblem(shape: FailClosedShape, entry: unknown): strin
   if (!Array.isArray(pets) || pets.length !== 1 || pets[0] !== CONNECTOR_MARK) return "an entry names bots";
   for (const [field, value] of Object.entries(shape.fields)) if (fields[field] !== value) return `an entry's ${field} is not ${JSON.stringify(value)}`;
   for (const [field, value] of Object.entries(shape.ifPresent ?? {})) if (Object.hasOwn(fields, field) && fields[field] !== value) return `an entry's ${field} is not ${JSON.stringify(value)}`;
+  for (const [field, type] of Object.entries(shape.types ?? {})) if (!typed(fields[field], type)) return `an entry's ${field} is not ${type === "strings" ? "a list of texts" : `a ${type}`}`;
+  for (const [field, type] of Object.entries(shape.maybe ?? {})) if (Object.hasOwn(fields, field) && !typed(fields[field], type)) return `an entry's ${field} is not ${type === "strings" ? "a list of texts" : `a ${type}`}`;
   return undefined;
 }
 

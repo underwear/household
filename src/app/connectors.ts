@@ -189,11 +189,20 @@ export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
  * `writePolicy` is read before its `sendPolicy` and `allowManage` (`mailWritePolicy`), so it is absent or read only.
  */
 export const LEGACY_CONNECTOR_LISTS: ReadonlyMap<string, FailClosedShape> = new Map<string, FailClosedShape>([
-  ["google", { fields: { writePolicy: "disabled" } }],
-  ["microsoft", { fields: { writePolicy: "disabled" } }],
-  ["whatsapp", { fields: { writePolicy: "disabled" } }],
-  ["slack", { fields: { writePolicy: "disabled", allowWrite: false } }],
-  ["mail", { fields: { sendPolicy: "disabled", allowManage: false }, ifPresent: { writePolicy: "disabled" } }],
+  // The types: what 0.21's readers dereference (their `view`, `setHouses`, `boundBots`, `secretValues`), as 0.21 wrote it.
+  ["google", { fields: { writePolicy: "disabled" }, maybe: { writable: "strings" }, types: {
+    id: "string", house: "string", email: "string", services: "strings", connectedAt: "string", needsReconnect: "boolean", subject: "string", accessToken: "string", refreshToken: "string", expiresAt: "number",
+  } }],
+  ["microsoft", { fields: { writePolicy: "disabled" }, types: {
+    id: "string", house: "string", account: "string", displayName: "string", writable: "boolean", connectedAt: "string", needsReconnect: "boolean", subject: "string", clientId: "string", accessToken: "string", refreshToken: "string", expiresAt: "number",
+  } }],
+  ["whatsapp", { fields: { writePolicy: "disabled" }, types: { id: "string", house: "string", phone: "string", jid: "string", auth: "string", connectedAt: "string", needsReconnect: "boolean" } }],
+  ["slack", { fields: { writePolicy: "disabled", allowWrite: false }, types: {
+    id: "string", house: "string", teamId: "string", team: "string", userId: "string", user: "string", scopes: "strings", connectedAt: "string", needsReconnect: "boolean", token: "string",
+  } }],
+  ["mail", { fields: { sendPolicy: "disabled", allowManage: false }, ifPresent: { writePolicy: "disabled" }, maybe: { smtp: "object" }, types: {
+    id: "string", house: "string", revision: "string", connectedAt: "string", title: "string", email: "string", displayName: "string", draftsFolder: "string", trashFolder: "string", imap: "object",
+  } }],
 ]);
 
 /** The approvals' providers declared (each kind's, `connector:<kind>`) and the operations they carry out by name. */
