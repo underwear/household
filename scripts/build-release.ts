@@ -10,9 +10,10 @@
 import { cpSync, mkdirSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { buildWebBundle, writeWebBundle } from "../src/infra/web-bundle";
+import { packRelease } from "./release-build-flags";
 import pkg from "../package.json" with { type: "json" };
 import { MICROSANDBOX_VERSION } from "../src/infra/microsandbox-runtime";
-import { normalizeReleaseModes, RELEASE_BUILD_ENV, releaseBuildArgv, releaseTarArgv } from "./release-build-flags";
+import { RELEASE_BUILD_ENV, releaseBuildArgv } from "./release-build-flags";
 
 const TARGETS: Record<string, { bun: string; codex: string; msb: string; msbSha256: string }> = {
   "darwin-arm64": { bun: "bun-darwin-arm64", codex: "aarch64-apple-darwin", msb: "darwin-aarch64", msbSha256: "5eb53ca1d6beb36caa64d19602284b9ce37872eff340a8db0542ab91b5808c96" },
@@ -77,6 +78,5 @@ cpSync(join(root, "src", "builtin-skills"), join(out, "share", "builtin-skills")
 await writeWebBundle(await buildWebBundle(join(root, "web", "index.html")), join(out, "share", "web"));
 
 run(["chmod", "755", join(out, "bin", "house"), join(out, "bin", "codex")]);
-normalizeReleaseModes(out);
-run(releaseTarArgv(name), dist);
+packRelease(dist, name);
 console.log(`dist/${name}.tar.gz`);

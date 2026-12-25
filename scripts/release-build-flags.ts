@@ -39,8 +39,11 @@ export function normalizeReleaseModes(dir: string): void {
   chmodSync(dir, 0o755);
 }
 
-/** The command that packs the release folder `name` (in the current directory) into `<name>.tar.gz`, on `platform`. */
-export function releaseTarArgv(name: string, platform: NodeJS.Platform = process.platform): string[] {
+/** Packs the release folder `dist/name` into `dist/<name>.tar.gz`, its modes made the same first (`normalizeReleaseModes`). */
+export function packRelease(dist: string, name: string, platform: NodeJS.Platform = process.platform): void {
+  normalizeReleaseModes(join(dist, name));
   // macOS tar would add its extended attributes, which Linux tar warns about.
-  return ["tar", ...(platform === "darwin" ? ["--no-xattrs", "--no-mac-metadata"] : []), "-czf", `${name}.tar.gz`, name];
+  const tar = ["tar", ...(platform === "darwin" ? ["--no-xattrs", "--no-mac-metadata"] : []), "-czf", `${name}.tar.gz`, name];
+  const result = Bun.spawnSync(tar, { cwd: dist, stdout: "inherit", stderr: "inherit" });
+  if (result.exitCode !== 0) throw new Error(`tar failed (${result.exitCode})`);
 }
