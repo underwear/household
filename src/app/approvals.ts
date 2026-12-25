@@ -167,7 +167,7 @@ export class ApprovalService {
    * so no plugin ever carries out what another owner's records were approved for (D15). Returns how to unbind it (only
    * itself).
    */
-  bind(descriptor: ApprovalOperationDescriptor, executor: ApprovalExecutor, owner = "core"): () => void {
+  bind(descriptor: ApprovalOperationDescriptor, executor: ApprovalExecutor, owner: string): () => void {
     const key = `${descriptor.provider}/${descriptor.id}@${descriptor.version}`;
     const held = this.bound.get(key);
     if (held && held.owner !== owner) throw new HouseholdError(`${key} is carried out by ${held.owner === "core" ? "Household itself" : held.owner}: ${owner} may not carry it out too`);

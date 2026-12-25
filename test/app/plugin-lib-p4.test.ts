@@ -24,7 +24,7 @@ function durable(execute: () => Promise<unknown>) {
   const blobs = new ApprovalBlobStore(":memory:");
   const service = new ApprovalService({ store: store.approvals, blobs: () => blobs });
   const writes = new ConnectorWrites(store, { ask: async () => undefined }, Date.now, 600_000, () => "life-1", undefined, service);
-  writes.bind(SEND, { authorize: () => {}, execute: async () => execute() });
+  writes.bind(SEND, { authorize: () => {}, execute: async () => execute() }, undefined, "core");
   const ask = (text: string, request: string) => writes.run({
     caller: { house: "home", pet: "alice" }, provider: "google", connection: "conn-1", account: "me@example.org", operation: "test.send", params: { text }, clientRequestId: request,
     signal: new AbortController().signal, validate: () => {}, execute: async (): Promise<unknown> => { throw new Error("a durable change runs by its executor"); },

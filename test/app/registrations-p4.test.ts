@@ -27,13 +27,13 @@ test("bind: another owner's key is refused with a throw and the executor stays; 
   const blobs = new ApprovalBlobStore(":memory:");
   const service = new ApprovalService({ store: store.approvals, blobs: () => blobs });
   const core = { authorize: () => {}, execute: async () => "core's" };
-  const unbindCore = service.bind(SEND, core);
+  const unbindCore = service.bind(SEND, core, "core");
   expect(() => service.bind(SEND, { authorize: () => {}, execute: async () => "the plugin's" }, "plugin:jmap")).toThrow("connector:mail/messages.send@1 is carried out by Household itself: plugin:jmap may not carry it out too");
   const executorOf = () => (service as unknown as { bound: Map<string, { executor: unknown; owner: string }> }).bound.get("connector:mail/messages.send@1");
   expect(executorOf()).toMatchObject({ executor: core, owner: "core" });
   // Core's own again (its connector made again): replaced.
   const again = { authorize: () => {}, execute: async () => "core's again" };
-  service.bind(SEND, again);
+  service.bind(SEND, again, "core");
   expect(executorOf()?.executor).toBe(again);
   unbindCore(); // the first binding's unbind: not its own any more, nothing happens
   expect(executorOf()?.executor).toBe(again);
@@ -42,7 +42,7 @@ test("bind: another owner's key is refused with a throw and the executor stays; 
   const first = service.bind(other, core, "plugin:cal");
   service.bind(other, again, "plugin:cal");
   expect(() => service.bind(other, core, "plugin:squat")).toThrow("connector:cal/messages.send@1 is carried out by plugin:cal: plugin:squat may not carry it out too");
-  expect(() => service.bind(other, core)).toThrow("is carried out by plugin:cal: core may not carry it out too");
+  expect(() => service.bind(other, core, "core")).toThrow("is carried out by plugin:cal: core may not carry it out too");
   first();
   expect((service as unknown as { bound: Map<string, unknown> }).bound.has("connector:cal/messages.send@1")).toBe(true);
   // Through a connector's writes, the owner is passed on.

@@ -380,7 +380,7 @@ export class ConnectorWrites {
    * what its durable records are carried out by. While the connector is not working (its own gate, `own`, refuses a
    * caller the shared one admits), a decision on one is refused, and it waits. Returns how to unbind it.
    */
-  bind(descriptor: ApprovalOperationDescriptor, executor: ApprovalExecutor, own?: CallerGate, owner = "core"): () => void {
+  bind(descriptor: ApprovalOperationDescriptor, executor: ApprovalExecutor, own: CallerGate | undefined, owner: string): () => void {
     return this.service.bind(descriptor, {
       ...executor,
       unavailable: (context) => {
