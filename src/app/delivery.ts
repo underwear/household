@@ -1,4 +1,5 @@
 import { inboxDigest } from "../core/inbox-digest";
+import { parsePlaceKey } from "../core/channels";
 import { effectivePetHome } from "../core/household";
 import { fetched } from "../core/attachment";
 import { block, CLOCK_TAG, tagFreeJson } from "../core/tags";
@@ -498,12 +499,14 @@ export class Delivery {
   /**
    * Queues a message for `pet` (Chat decides who: the routing rule). One whose `ref` the house already has is a
    * repeat (a channel replaying) and is dropped. An edit (`edits`) of a message still queued for that pet
-   * replaces its text; otherwise it goes as a new message, marked as an edit.
+   * replaces its text; otherwise it goes as a new message, marked as an edit. Refs are their channel's own (D11): a
+   * message written in a place is a repeat, or edits, only of one written through the same channel.
    */
   send(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued?: number; waiting?: true } {
-    if (draft.ref !== undefined && this.store.byRef(house, draft.ref)) return this.state(house, pet);
+    const channel = parsePlaceKey(draft.place)?.channel;
+    if (draft.ref !== undefined && this.store.byRef(house, draft.ref, channel)) return this.state(house, pet);
     if (draft.edits === undefined) return this.queue(house, pet, draft);
-    const latest = this.store.byRef(house, draft.edits);
+    const latest = this.store.byRef(house, draft.edits, channel);
     const box = this.boxes.get(key(house, pet));
     // Kept in the store only (a bot with no mailbox yet, held): a queued message just changes there.
     if (!box && this.waiting.has(key(house, pet)) && latest?.pet === pet && latest.status === "received") {
@@ -546,7 +549,7 @@ export class Delivery {
    * (whatever its place): what waits goes now, joined by nothing after it. False for a repeat (a channel replaying), which is dropped.
    */
   reject(house: string, pet: string, draft: MessageDraft): boolean {
-    if (draft.ref !== undefined && this.store.byRef(house, draft.ref)) return false;
+    if (draft.ref !== undefined && this.store.byRef(house, draft.ref, parsePlaceKey(draft.place)?.channel)) return false;
     this.store.add(house, pet, draft, "rejected");
     this.boxes.get(key(house, pet))?.inbox.close();
     void this.flush(house, pet);

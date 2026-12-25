@@ -2657,6 +2657,26 @@ test("an unavailable bot keeps its mailbox, paused: what reaches it is stored, d
   } finally { delivery.stop(); }
 });
 
+test("a message's ref is its channel's own (D11): another channel's message under it is no repeat, and its edit changes nothing queued from the first", async () => {
+  const { delivery, pet, statuses } = setup();
+  try {
+    await delivery.hold("work", "sibling");
+    delivery.setPets([], [pet]);
+    const [dm, other] = ["pet:sibling@telegram-private:1", "pet:sibling@slack-private:T1:D1"];
+    const say = (text: string, place: string, fields: { ref: string; edits?: string }) =>
+      delivery.send("work", "sibling", { text, origin: "chat", place, ref: fields.ref as MessageRef, ...(fields.edits ? { edits: fields.edits as MessageRef } : {}) });
+    say("owner's words", dm, { ref: "r1" });
+    say("an edit of the DM's, through another channel", other, { ref: "r1.e", edits: "r1" }); // a message of its own
+    say("second", dm, { ref: "r2" });
+    say("another channel's, same ref", other, { ref: "r2" }); // not a repeat of the DM's
+    expect(statuses()).toEqual(["owner's words:received", "an edit of the DM's, through another channel:received", "second:received", "another channel's, same ref:received"]);
+    // Through its own channel: a repeat is dropped, an edit changes its message.
+    say("second again", dm, { ref: "r2" });
+    say("owner's words, edited", dm, { ref: "r1.d", edits: "r1" });
+    expect(statuses()).toEqual(["owner's words, edited:received", "an edit of the DM's, through another channel:received", "second:received", "another channel's, same ref:received"]);
+  } finally { delivery.stop(); }
+});
+
 test("a resume meant for a restart never lets an unavailable bot's queue out", async () => {
   const { delivery, pet, sent, send } = setup();
   try {

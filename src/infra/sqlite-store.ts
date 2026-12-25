@@ -36,8 +36,12 @@ export interface MessageStore {
   setText(id: number, text: string): void;
   /** The message's files, as Household has fetched them now. */
   setAttachments(id: number, attachments: Attachment[]): void;
-  /** The newest message of the house that is `ref` or an edit of it, with the pet it went to. */
-  byRef(house: string, ref: MessageRef): (Message & { pet: string }) | undefined;
+  /**
+   * The newest message of the house that is `ref` or an edit of it, with the pet it went to. `channel` (a channel's
+   * key): only a message written in one of that channel's places (refs are the channel's own: another channel may
+   * mint the same); left out, any (a message with no place: a cron's, a helper's task).
+   */
+  byRef(house: string, ref: MessageRef, channel?: string): (Message & { pet: string }) | undefined;
   /** A pet's messages not answered or failed yet, oldest first. */
   unfinished(house: string, pet: string): Message[];
   /** The ids of a pet's messages the security system refused after message `after`, oldest first. */
@@ -88,12 +92,16 @@ export interface ChatRecords {
   /**
    * Remembers a message under the next id of its place's channel, with the refs of all its pieces (the first is
    * its `ref`), in the journals of `journals` (pets). One the house already has (a channel replaying) is returned
-   * as it is: its journals were decided when it was first written. Never throws for a place it cannot read (it is
-   * then in no channel). Kept for good: the pets' history (`history-store.ts`).
+   * as it is (one its place's channel has: another channel's under the same ref is another message, D11): its journals
+   * were decided when it was first written. Never throws for a place it cannot read (it is then in no channel). Kept
+   * for good: the pets' history (`history-store.ts`).
    */
   remember(house: string, record: NewChatRecord): ChatRecord;
-  /** An edit: message `original` gets the edit's `ref` too, its new text and channel facts. Undefined if it is unknown. */
-  revise(house: string, original: string, ref: string, text: string, excerpt: string, facts: ChannelFacts): ChatRecord | undefined;
+  /**
+   * An edit: message `original` gets the edit's `ref` too, its new text and channel facts. Undefined if it is unknown
+   * (in channel `channel`, Household's id, when given: as for `recordByRef`).
+   */
+  revise(house: string, original: string, ref: string, text: string, excerpt: string, facts: ChannelFacts, channel?: string): ChatRecord | undefined;
   /**
    * Whether message `id` of channel `channel` is in the pet's journal, after `floor` (`IncarnationStore.historyFloor`:
    * the agent under the name now; undefined, none: never).
@@ -106,18 +114,38 @@ export interface ChatRecords {
    * inbox event that was posted nowhere (a silent inbox's, kept for its history only).
    */
   botRecords(house: string, pet: string, channel: string, page: { floor: number; before?: number; limit: number }): { records: ChatRecord[]; more: boolean };
-  /** The choices of the message one of whose pieces is `ref` are made: a later press on it is answered, not taken. */
-  markResolved(house: string, ref: string): void;
+  /**
+   * The choices of the message one of whose pieces is `ref` are made: a later press on it is answered, not taken.
+   * `channel`, as for `recordByRef`.
+   */
+  markResolved(house: string, ref: string, channel?: string): void;
   /**
    * What the message one of whose pieces is `ref` shows now: `change` made to its look (`changedLook`). Nothing for a
-   * ref no record has (a status post, a notice never recorded).
+   * ref no record has (a status post, a notice never recorded). `channel`, as for `recordByRef`.
    */
-  setLook(house: string, ref: string, change: Partial<PostLook>): void;
+  setLook(house: string, ref: string, change: Partial<PostLook>, channel?: string): void;
   /** Message `id` of channel `channel` (Household's ids). */
   recordById(house: string, channel: string, id: string): ChatRecord | undefined;
-  /** The message one of whose pieces (or versions) is `ref`. */
-  recordByRef(house: string, ref: string): ChatRecord | undefined;
+  /**
+   * The message one of whose pieces (or versions) is `ref`. A ref is its channel's own (another channel may mint the
+   * same, D11): `channel` (Household's id) finds only that channel's message. Left out: whichever has it (tests,
+   * maintenance); Chat always names the channel (`ChannelRecords`).
+   */
+  recordByRef(house: string, ref: string, channel?: string): ChatRecord | undefined;
+  /** Whether a record of another channel than `channel` (Household's id) has piece `ref` as its channel gave it. */
+  refElsewhere(house: string, ref: string, channel: string): boolean;
 }
+
+/**
+ * The records as Chat reads them by a channel's ref: always of the channel it came through or went to (Household's id),
+ * never whichever channel minted the same ref (D11).
+ */
+export type ChannelRecords = Omit<ChatRecords, "recordByRef" | "markResolved" | "setLook" | "revise"> & {
+  recordByRef(house: string, ref: string, channel: string): ChatRecord | undefined;
+  markResolved(house: string, ref: string, channel: string): void;
+  setLook(house: string, ref: string, change: Partial<PostLook>, channel: string): void;
+  revise(house: string, original: string, ref: string, text: string, excerpt: string, facts: ChannelFacts, channel: string): ChatRecord | undefined;
+};
 
 export type NewChatRecord = Omit<ChatRecord, "id" | "ref" | "text" | "resolved" | "at"> & { refs: string[]; text: string; journals: string[] };
 
@@ -236,6 +264,12 @@ export interface ChatRow {
   /** JSON, `PostLook`: how it shows now (migration 23); NULL as posted. */
   look?: string | null;
 }
+
+/**
+ * A post's ref as `chat_refs` keeps it when another channel's record has that ref already (`indexRef`): under its own
+ * channel's name (Household's id), behind a separator no channel's ref starts with. Never shown, never parsed.
+ */
+const scopedRef = (channel: string, ref: string) => `\u001f${channel}\u001f${ref}`;
 
 /** A look as the column keeps it: NULL when it says nothing. */
 const lookColumn = (look: PostLook | undefined): string | null => (look && Object.keys(look).length > 0 ? JSON.stringify(look) : null);
@@ -411,12 +445,13 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.db.run("UPDATE messages SET attachments = ?, updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id = ?", [JSON.stringify(attachments), id]);
   }
 
-  byRef(house: string, ref: MessageRef): (Message & { pet: string }) | undefined {
-    const row = this.db
-      .query<Row, [string, string, string]>(
-        "SELECT * FROM messages WHERE house = ? AND (ref = ? OR edits = ?) ORDER BY id DESC LIMIT 1",
-      )
-      .get(house, ref, ref);
+  byRef(house: string, ref: MessageRef, channel?: string): (Message & { pet: string }) | undefined {
+    // A place key names its channel after its first `@` (`parsePlaceKey`).
+    const row = channel === undefined
+      ? this.db.query<Row, [string, string, string]>("SELECT * FROM messages WHERE house = ? AND (ref = ? OR edits = ?) ORDER BY id DESC LIMIT 1").get(house, ref, ref)
+      : this.db.query<Row, [string, string, string, string]>(
+        "SELECT * FROM messages WHERE house = ? AND (ref = ? OR edits = ?) AND instr(place, '@') > 0 AND substr(place, instr(place, '@') + 1) = ? ORDER BY id DESC LIMIT 1",
+      ).get(house, ref, ref, channel);
     return row ? { ...toMessage(row), pet: row.pet } : undefined;
   }
 
@@ -463,10 +498,11 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
 
   remember(house: string, { refs, journals, ...record }: NewChatRecord): ChatRecord {
     return this.db.transaction(() => {
-      const known = this.recordByRef(house, refs[0]!);
-      if (known) return known;
       const at = parsePlaceKey(record.place);
       const channel = at ? this.channelId(house, at.channel) : null;
+      // Known in its own channel only: another channel's post under the same ref is another post (D11).
+      const known = this.recordByRef(house, refs[0]!, channel ?? undefined);
+      if (known) return known;
       // Each channel counts on from its last message, and from the house's last one before K2 (migration 13).
       const { seq } = this.db
         .query<{ seq: number }, [string, string | null, string]>(
@@ -478,18 +514,39 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
           house, channel, seq, refs[0]!, record.place, record.pet, JSON.stringify(record.sender), record.excerpt, record.text, record.relayed ? 1 : 0, factsColumn(record.facts), record.outgoing ? JSON.stringify(record.outgoing) : null, lookColumn(record.look),
         ]).lastInsertRowid,
       );
-      for (const ref of refs) this.db.run("INSERT OR IGNORE INTO chat_refs (house, ref, record) VALUES (?, ?, ?)", [house, ref, key]);
+      for (const ref of refs) this.indexRef(house, channel, ref, key);
       for (const pet of journals) this.db.run("INSERT OR IGNORE INTO chat_journal (house, pet, record) VALUES (?, ?, ?)", [house, pet, key]);
-      return this.recordByRef(house, refs[0]!)!;
+      return this.recordAt(key)!.record;
     })();
   }
 
-  revise(house: string, original: string, ref: string, text: string, excerpt: string, facts: ChannelFacts): ChatRecord | undefined {
-    const key = this.keyOf(house, original);
-    if (key === undefined) return undefined;
-    this.db.run("UPDATE chat_messages SET text = ?, excerpt = ?, facts = ? WHERE id = ?", [text, excerpt, factsColumn(facts), key]);
-    this.db.run("INSERT OR IGNORE INTO chat_refs (house, ref, record) VALUES (?, ?, ?)", [house, ref, key]);
-    return this.recordByRef(house, ref);
+  revise(house: string, original: string, ref: string, text: string, excerpt: string, facts: ChannelFacts, channel?: string): ChatRecord | undefined {
+    return this.db.transaction(() => {
+      const key = this.keyOf(house, original, channel);
+      if (key === undefined) return undefined;
+      this.db.run("UPDATE chat_messages SET text = ?, excerpt = ?, facts = ? WHERE id = ?", [text, excerpt, factsColumn(facts), key]);
+      this.indexRef(house, this.recordAt(key)?.channel ?? null, ref, key);
+      return this.recordAt(key)?.record;
+    })();
+  }
+
+  /**
+   * Piece `ref` of record `key` (of channel `channel`, Household's id), findable by it from now on. A ref is its channel's
+   * own: one another channel's record has already (a messenger minting the same, D11) is kept under its channel's name
+   * (`scopedRef`), so neither channel's post takes the other's place. The same channel's: the first stays, as ever.
+   */
+  private indexRef(house: string, channel: string | null, ref: string, key: number): void {
+    const taken = this.db.query<{ record: number; channel: string | null }, [string, string]>(
+      "SELECT chat_refs.record, chat_messages.channel_id AS channel FROM chat_refs LEFT JOIN chat_messages ON chat_messages.id = chat_refs.record WHERE chat_refs.house = ? AND chat_refs.ref = ?",
+    ).get(house, ref);
+    if (!taken) this.db.run("INSERT INTO chat_refs (house, ref, record) VALUES (?, ?, ?)", [house, ref, key]);
+    else if (taken.record !== key && channel !== null && taken.channel !== channel) this.db.run("INSERT OR IGNORE INTO chat_refs (house, ref, record) VALUES (?, ?, ?)", [house, scopedRef(channel, ref), key]);
+  }
+
+  /** Record `key` (`chat_messages.id`), with Household's id of its channel. */
+  private recordAt(key: number): { record: ChatRecord; channel: string | null } | undefined {
+    const row = this.db.query<ChatRow, [number]>("SELECT * FROM chat_messages WHERE id = ?").get(key);
+    return row ? { record: toRecord(row), channel: row.channel_id } : undefined;
   }
 
   inJournal(house: string, pet: string, channel: string, id: string, floor: number | undefined): boolean {
@@ -515,14 +572,14 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     return { records: rows.slice(0, limit).map(toRecord), more: rows.length > limit };
   }
 
-  markResolved(house: string, ref: string): void {
-    const key = this.keyOf(house, ref);
+  markResolved(house: string, ref: string, channel?: string): void {
+    const key = this.keyOf(house, ref, channel);
     if (key !== undefined) this.db.run("UPDATE chat_messages SET resolved = 1 WHERE id = ?", [key]);
   }
 
-  setLook(house: string, ref: string, change: Partial<PostLook>): void {
+  setLook(house: string, ref: string, change: Partial<PostLook>, channel?: string): void {
     this.db.transaction(() => {
-      const key = this.keyOf(house, ref);
+      const key = this.keyOf(house, ref, channel);
       if (key === undefined) return;
       const row = this.db.query<{ look: string | null }, [number]>("SELECT look FROM chat_messages WHERE id = ?").get(key);
       if (!row) return;
@@ -538,16 +595,28 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     return row ? toRecord(row) : undefined;
   }
 
-  recordByRef(house: string, ref: string): ChatRecord | undefined {
-    const row = this.db
-      .query<ChatRow, [string, string]>("SELECT chat_messages.* FROM chat_refs JOIN chat_messages ON chat_messages.id = chat_refs.record WHERE chat_refs.house = ? AND chat_refs.ref = ?")
-      .get(house, ref);
-    return row ? toRecord(row) : undefined;
+  recordByRef(house: string, ref: string, channel?: string): ChatRecord | undefined {
+    const key = this.keyOf(house, ref, channel);
+    return key === undefined ? undefined : this.recordAt(key)?.record;
   }
 
-  /** The key (`chat_messages.id`) of the record one of whose pieces (or versions) is `ref`. */
-  private keyOf(house: string, ref: string): number | undefined {
-    return this.db.query<{ record: number }, [string, string]>("SELECT record FROM chat_refs WHERE house = ? AND ref = ?").get(house, ref)?.record;
+  refElsewhere(house: string, ref: string, channel: string): boolean {
+    // As the channel gave it: kept so by the record that had it first (`indexRef`), whatever channel that was.
+    return this.db.query<{ one: number }, [string, string, string]>(
+      "SELECT 1 AS one FROM chat_refs JOIN chat_messages ON chat_messages.id = chat_refs.record WHERE chat_refs.house = ? AND chat_refs.ref = ? AND chat_messages.channel_id IS NOT ?",
+    ).get(house, ref, channel) !== null;
+  }
+
+  /**
+   * The key (`chat_messages.id`) of the record one of whose pieces (or versions) is `ref`: of channel `channel`
+   * (Household's id) when given, by its ref as kept or under its channel's name (`indexRef`).
+   */
+  private keyOf(house: string, ref: string, channel?: string): number | undefined {
+    if (channel === undefined) return this.db.query<{ record: number }, [string, string]>("SELECT record FROM chat_refs WHERE house = ? AND ref = ?").get(house, ref)?.record;
+    return this.db.query<{ record: number }, [string, string, string, string]>(
+      `SELECT chat_refs.record FROM chat_refs JOIN chat_messages ON chat_messages.id = chat_refs.record
+        WHERE chat_refs.house = ?1 AND chat_refs.ref IN (?2, ?3) AND chat_messages.channel_id = ?4 ORDER BY chat_refs.ref = ?2 DESC LIMIT 1`,
+    ).get(house, ref, scopedRef(channel, ref), channel)?.record;
   }
 
   channelId(house: string, key: string): string {
