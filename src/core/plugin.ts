@@ -295,6 +295,15 @@ export interface PluginContext {
   readonly settings: { get(): Record<string, unknown>; onChange(listener: (settings: Record<string, unknown>) => void): void };
   readonly houses: { list(): HouseRef[]; switchOn(house: string): boolean; bot(house: string, name: string): BotRef | undefined };
   readonly timers: { timeout(fn: () => void, ms: number): Cancel; interval(fn: () => void, ms: number): Cancel };
+  /**
+   * Redaction (p4-design.md §2.4): `value` is what `slot` holds now (a connection's access token, say), taken out of
+   * every line Household's log writes, of `ctx.log` and of the errors it shows. A slot holds one value: the one it
+   * replaces stays redacted until `expiresAt` (ms since the epoch) when given, else for an hour. Values shorter than 8
+   * characters are ignored; a mark never fails.
+   */
+  readonly secrets: { mark(slot: string, value: string, expiresAt?: number): void };
+  /** The daemon's environment variables its manifest names (`household.hostEnv`) that are set: each one redacted. */
+  readonly hostEnv?: Readonly<Record<string, string>>;
   /** Grant `storage`: Household's database, its own tables only; refused once this activation ends. */
   readonly storage?: PluginSql;
   /** Grant `listen` or `outbound`: what each of them gives (`PluginNet`). */

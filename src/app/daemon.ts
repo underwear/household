@@ -148,7 +148,7 @@ import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
-import { pluginOfFailure, pluginsDir } from "./plugin-host";
+import { pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
@@ -257,7 +257,11 @@ export interface DaemonDeps {
    * to (parsed where the daemon starts). The system's resolver and the pinned dialer, and no override, unless given.
    */
   outbound?: { resolve?: Resolve; dialer?: OutboundDialer; ownAddresses?: () => string[]; origins?: ReadonlyMap<string, OutboundOrigin> };
-  plugins?: { bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number } };
+  plugins?: {
+    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number };
+    /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
+    hostEnv?: Readonly<Record<string, string>>;
+  };
 }
 
 /** No local plugin records (a daemon given none: tests): nothing installed, and nothing can be. */
@@ -620,13 +624,19 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The connectors' own (`Connector.secretValues`), once they exist below. */
   let connectorSecrets: () => string[] = () => [];
   /**
+   * What the plugins marked for redaction (`ctx.secrets.mark`, their host environment values), once their host exists
+   * below: their own memory keeps a replaced value as long as it may be used (p4-design.md §2.4), so they never crowd
+   * out what the log's memory keeps.
+   */
+  let pluginSecrets: () => string[] = () => [];
+  /**
    * What the owner's log redacts a failure with: every secret Household holds now (the config's, the live sign-in tokens,
    * the connectors', every scout run's, the bots' relay tokens) and every one it has seen since the start. Throws when one
    * of them cannot be read.
    */
-  const loggedSecrets = () => secretsSeen.with([
+  const loggedSecrets = () => [...secretsSeen.with([
     ...savedSecrets(), ...liveSubscriptionTokens(), ...connectorSecrets(), ...scouts.allSecretValues(), ...deps.petTokens?.() ?? [],
-  ]);
+  ]), ...pluginSecrets()];
   const failures = failureLog((text) => events.error(text), () => loggedSecrets());
   /**
    * An error's words as the log may keep them: every secret held or seen (`loggedSecrets`), `more` (a connector's own),
@@ -1215,7 +1225,9 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     ...(deps.plugins?.timeouts ? { timeouts: deps.plugins.timeouts } : {}),
     ...(deps.outbound ? { outbound: deps.outbound } : {}),
+    ...(deps.plugins?.hostEnv ? { hostEnv: deps.plugins.hostEnv } : {}),
   });
+  pluginSecrets = () => plugins.secretValues();
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
   const features = new FeatureRegistry(() => plugins.switches());
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
@@ -3258,7 +3270,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       webAssets: () => (COMPILED ? readWebBundle(join(releaseShare(), "web")) : buildWebBundle(WEB_ENTRY)),
       reservedPorts,
       // Plugins' data in the database: the database copied aside before a plugin's data is upgraded.
-      plugins: { bundled, records: store.plugins, storage: store.pluginStorage((owner) => backUpDatabase(paths, `plugin-${owner}`)), marker, ports },
+      plugins: { bundled, records: store.plugins, storage: store.pluginStorage((owner) => backUpDatabase(paths, `plugin-${owner}`)), marker, ports, hostEnv: pluginHostEnv(process.env, LEGACY_GRANTS) },
       dataProblems: store.dataProblems.map((problem) => problem.error.message),
       parked: parkedLines(paths.stateDir),
       strayErrors: () => strays?.handled() ?? 0,

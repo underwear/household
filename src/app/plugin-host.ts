@@ -8,7 +8,8 @@ import { DoneThen, MayHaveHappened, NotDone } from "../core/approval-records";
 import { inboxKey, parsePlaceKey, petPlaceKey, topicPlaceKey } from "../core/channels";
 import { credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { timerMs } from "../core/clock";
-import { redactValues, sanitizeDescription } from "../core/redact";
+import { redactValues, sanitizeDescription, valuesRedactor } from "../core/redact";
+import { SecretSlots } from "../core/secret-slots";
 import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
 import type { RegisteredFeature } from "../core/house-features";
@@ -285,6 +286,23 @@ export interface LegacyGrant {
   features?: readonly string[];
   tag?: string;
   botRoutes?: readonly { from: string; to: string }[];
+  /** The daemon's environment variables it read before it was a plugin (`HOUSEHOLD_GOOGLE_CLIENT_ID`): its `hostEnv` may name them. */
+  env?: readonly string[];
+  /**
+   * The keys of Household's key-value records it kept before it was a plugin (`ctx.kv`): exact keys
+   * (`house.connectors.google.v1`), reached by `get`, `set` and `delete` alone, and prefixes (`telegram.`), listed too.
+   */
+  kv?: { keys?: readonly string[]; prefixes?: readonly string[] };
+}
+
+/**
+ * The daemon's environment variables plugins may read (`ctx.hostEnv`), taken once from `env` where the daemon starts:
+ * every `HOUSEHOLD_P_…` (each plugin's own, `ownEnvPrefix`) and those a legacy grant names. Nothing else of the
+ * environment reaches a plugin.
+ */
+export function pluginHostEnv(env: Readonly<Record<string, string | undefined>>, legacy: Readonly<Record<string, LegacyGrant>>): Record<string, string> {
+  const granted = new Set(Object.values(legacy).flatMap((grant) => grant.env ?? []));
+  return Object.fromEntries(Object.entries(env).filter((pair): pair is [string, string] => typeof pair[1] === "string" && (pair[0].startsWith("HOUSEHOLD_P_") || granted.has(pair[0]))));
 }
 
 /** Why a plugin is failed when its data is newer than its code knows (B14 `newer`): left as it is. */
@@ -343,6 +361,11 @@ export interface PluginHostDeps {
   callerOf?: CallerOf;
   timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number }>;
   now?: () => number;
+  /**
+   * The daemon's environment variables plugins may read (`ctx.hostEnv`), read once where the daemon starts: those named
+   * `HOUSEHOLD_P_…` and the legacy-granted ones. A plugin sees only those its manifest names (`household.hostEnv`).
+   */
+  hostEnv?: Readonly<Record<string, string>>;
   /**
    * What plugins' `ctx.net.fetch` and `ctx.net.socket` connect with (grant `outbound`): the system's resolver, this
    * machine's addresses and the pinned dialer unless given. Tests replace the resolver and the dialer only, below the
@@ -526,6 +549,10 @@ export class PluginHost {
   private readonly now: () => number;
   /** The connector kinds Household keeps something of, as read at the start (`keptKinds`). */
   private kept: ReadonlySet<string> | undefined;
+  /** What each plugin marked for redaction, by id (`ctx.secrets.mark`). */
+  private readonly slots = new Map<string, SecretSlots>();
+  /** The redactor of what they marked, as of a version of it (`redact`). */
+  private marked: { version: string; redact: (text: string) => string } | undefined;
 
   constructor(private readonly deps: PluginHostDeps) {
     this.now = deps.now ?? Date.now;
@@ -536,6 +563,32 @@ export class PluginHost {
       origins: deps.outbound?.origins ?? new Map(),
       ...(deps.outbound?.resolveTimeoutMs === undefined ? {} : { resolveTimeoutMs: deps.outbound.resolveTimeoutMs }),
     };
+  }
+
+  /** What plugin `id` marked for redaction (`ctx.secrets.mark`), kept across its activations. */
+  private slotsOf(id: string): SecretSlots {
+    let slots = this.slots.get(id);
+    if (!slots) this.slots.set(id, slots = new SecretSlots(this.now));
+    return slots;
+  }
+
+  /**
+   * Every value the plugins marked for redaction and still keep redacted (`ctx.secrets.mark`, their host environment
+   * values among them): what every line the event log writes is redacted of, besides Household's own secrets.
+   */
+  secretValues(): string[] {
+    return [...this.slots.values()].flatMap((slots) => slots.values());
+  }
+
+  /**
+   * Text as the log and the owner may see it: every secret Household knows taken out (`deps.redact`), then every value
+   * the plugins marked, through a redactor made again only when what they mark changes.
+   */
+  private redact(text: string): string {
+    const redacted = this.deps.redact(text);
+    const version = [...this.slots].map(([id, slots]) => `${id}:${slots.version()}`).join(",");
+    if (this.marked?.version !== version) this.marked = { version, redact: valuesRedactor(this.secretValues()) };
+    return this.marked.redact(redacted);
   }
 
   /** What `id`'s `ctx.net` dispatched and refused since the start (none when it never connected). */
@@ -564,7 +617,7 @@ export class PluginHost {
   private failureWords(entry: Entry, what: string, error: unknown): string {
     const ref = errorRef();
     let words: string;
-    try { words = this.deps.redact(String(error instanceof Error ? error.message : error)).slice(0, 500); } catch { words = "(its message withheld)"; }
+    try { words = this.redact(String(error instanceof Error ? error.message : error)).slice(0, 500); } catch { words = "(its message withheld)"; }
     this.deps.log.error(`plugin ${entry.id}: ${what} failed (ref ${ref}): ${words}`);
     return `${shownCallback(what)} failed (ref ${ref})`;
   }
@@ -641,7 +694,7 @@ export class PluginHost {
   /** The manifest context for `id`: this Household, the names reserved now, what its id keeps from before. */
   private manifestContext(bundled: boolean, id?: string) {
     const legacy = id ? this.deps.legacy?.[id] : undefined;
-    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}) };
+    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) };
   }
 
   /** A manifest's `household.id` before it is validated (for the legacy grants of its id). */
@@ -717,7 +770,7 @@ export class PluginHost {
   private keptKinds(): ReadonlySet<string> | undefined {
     if (!this.kept) {
       try { this.kept = new Set(this.deps.keptConnectorKinds?.() ?? []); }
-      catch (error) { this.deps.log.error(`plugins: the connector kinds Household keeps could not be read (${this.deps.redact((error as Error).message)}): every connector plugin is refused until they can be`); return undefined; }
+      catch (error) { this.deps.log.error(`plugins: the connector kinds Household keeps could not be read (${this.redact((error as Error).message)}): every connector plugin is refused until they can be`); return undefined; }
     }
     return this.kept;
   }
@@ -1218,7 +1271,7 @@ export class PluginHost {
     const lineOf = (message: string) => {
       if (!gen.alive && !this.disabling.has(activation)) throw new HouseholdError(offWords(entry.label));
       let line: string;
-      try { line = this.deps.redact(String(message)).slice(0, 2000); } catch { line = "(a line withheld: it could not be redacted)"; }
+      try { line = this.redact(String(message)).slice(0, 2000); } catch { line = "(a line withheld: it could not be redacted)"; }
       return `plugin ${entry.id}: ${line}`;
     };
     const say = (level: "info" | "warn" | "error") => (message: string) => { this.deps.log[level](lineOf(message)); };
@@ -1279,10 +1332,28 @@ export class PluginHost {
           return cancel;
         },
       },
+      // Redaction (§2.4): never refused, never failing; a value marked after the end is redacted all the same.
+      secrets: Object.freeze({ mark: (slot: string, value: string, expiresAt?: number) => { try { this.slotsOf(entry.id).mark(slot, value, expiresAt); } catch { /* a mark never fails */ } } }),
+      ...(manifest.hostEnv?.length ? { hostEnv: this.hostEnvOf(entry, manifest.hostEnv) } : {}),
       ...(manifest.grants.includes("storage") && this.deps.storage ? { storage: this.storageOf(entry, activation) } : {}),
       ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, live) } : {}),
     };
     return ctx;
+  }
+
+  /**
+   * `ctx.hostEnv`: the values of the daemon's environment variables the manifest names (`household.hostEnv`) that are
+   * set, as the composition root read them once; each one marked for redaction.
+   */
+  private hostEnvOf(entry: Entry, names: readonly string[]): Readonly<Record<string, string>> {
+    const values: Record<string, string> = {};
+    for (const name of names) {
+      const value = this.deps.hostEnv?.[name];
+      if (typeof value !== "string") continue;
+      values[name] = value;
+      this.slotsOf(entry.id).mark(`hostEnv/${name}`, value);
+    }
+    return Object.freeze(values);
   }
 
   /** `ctx.net`: `listen` with the grant `listen`, `fetch` and `socket` with the grant `outbound` (app/plugin-net.ts). */
@@ -1302,7 +1373,7 @@ export class PluginHost {
         alive: () => gen.alive,
         onEnd: (fn) => gen.onEnd(fn),
         offWords: () => offWords(entry.label),
-        redact: (text) => this.deps.redact(text),
+        redact: (text) => this.redact(text),
         enter: (what, fn) => {
           if (!gen.alive) return;
           try { this.call(entry.id, gen, what, fn); } catch { /* its failure is logged with a ref by `call`; the socket goes on */ }
@@ -1565,7 +1636,7 @@ export class PluginHost {
   private messengerProblem(entry: Entry, text: string, secrets: readonly string[]): string {
     let words: string;
     try {
-      words = this.deps.redact(String(text));
+      words = this.redact(String(text));
       for (const secret of secrets) if (secret.length >= 4) words = words.split(secret).join("[redacted]");
     } catch { words = "(its words withheld: they could not be redacted)"; }
     words = words.replace(/[\p{Cc}\p{Cf}]+/gu, " ");
