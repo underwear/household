@@ -17,7 +17,10 @@ import type { KeyValueStore } from "../infra/sqlite-store";
  * and access fail-closed with the mark. At every start, before any connector runs, an entry whose binding fields are
  * anything else is the owner's latest choice in an older Household (a downgrade, edits there, an upgrade again): it is
  * taken in, stamped with today's incarnations, and fail-closed again; a connection gone from its list loses its binding.
- * So access is never wider than the owner's latest choice, in either direction.
+ * So access is never wider than the owner's latest choice, in either direction. While a downgrade to a pre-0.22
+ * Household is supported, every kind's connections stay in its legacy list: a kind that moved them elsewhere would read
+ * here as "every connection gone". Re-adoption, the write guard and the mark retire together, by an appended
+ * `connector-host` step, in the release that ends that support.
  */
 
 /** Where re-adoption keeps, verbatim and by kind, a list it could not read (catalogue entry `kept`). */
@@ -386,7 +389,7 @@ export function connectorRecordLines(bindings: ConnectorBindings, label: (provid
     ...(trouble ? { problem: trouble } : {}),
     warnings: [
       ...report.unreadable.map((each) => `the ${label(each.provider)} connections' list can't be read (${each.why}): Household left it and its bots as they were, and kept a copy; no bot can use it until it is fixed or connected again`),
-      ...(pending.length ? [`${pending.length} connection(s) of removed workspaces wait for their plugin to be turned on, to be forgotten (house plugin pending)`] : []),
+      ...(pending.length ? [`${pending.length} connection(s) of removed workspaces wait for their plugin to be turned on, to be forgotten`] : []),
     ],
     notes: report.adopted.map((each) => adoptedLine(label(each.provider), each.account)),
   };

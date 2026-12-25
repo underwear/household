@@ -2061,9 +2061,6 @@ export async function startDaemon(deps: DaemonDeps) {
       deletions.done(intent.id);
       events.info(`bot ${intent.house}/${intent.pet}: its deletion was not carried out: the name is another bot's now; nothing was removed`);
     };
-    // One snapshot of what to delete: its names' access is revoked, and exactly those intents are carried out. One
-    // asked while the revocation is published waits for the next reload (held back meanwhile: still in force). An intent
-    // whose name is another's now ends first, before anything of anyone's access changes.
     // A bot's deletion under a name no bot can have is complete as it is: Household 0.21's removal of a workspace plans
     // one for each name its connectors' lists bind, the mark of a fail-closed entry among them (p4-design.md §7.2).
     // Nothing of it exists to delete: ended, nothing touched, said once.
@@ -2072,6 +2069,9 @@ export async function startDaemon(deps: DaemonDeps) {
       deletions.done(intent.id);
       events.info(`a deletion in workspace ${intent.house} names no bot (${JSON.stringify(intent.pet)}): an older Household asked it for a connection's placeholder; nothing to delete, so it ends here`);
     }
+    // One snapshot of what to delete: its names' access is revoked, and exactly those intents are carried out. One
+    // asked while the revocation is published waits for the next reload (held back meanwhile: still in force). An intent
+    // whose name is another's now ends first, before anything of anyone's access changes.
     const snapshot = deletions.active().filter((intent) => {
       if (roleOfIntent(intent) === "scout" || !superseded(intent)) return true;
       supersede(intent);

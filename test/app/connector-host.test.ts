@@ -243,7 +243,7 @@ test("status and doctor: why no bot can use any connector, a list that can't be 
   s.bindings.follow([], (provider) => provider !== "plugin-kind");
   const lines = connectorRecordLines(s.bindings, label);
   expect(lines).toEqual({
-    warnings: ["the Slack connections' list can't be read (it is not JSON): Household left it and its bots as they were, and kept a copy; no bot can use it until it is fixed or connected again", "1 connection(s) of removed workspaces wait for their plugin to be turned on, to be forgotten (house plugin pending)"],
+    warnings: ["the Slack connections' list can't be read (it is not JSON): Household left it and its bots as they were, and kept a copy; no bot can use it until it is fixed or connected again", "1 connection(s) of removed workspaces wait for their plugin to be turned on, to be forgotten"],
     notes: ["the bots of Google account me@example.org were taken from your choice in an older Household"],
   });
   expect(connectorRecordFindings({ connectorRecords: { problem: "none can", warnings: ["w"], notes: ["n"] } })).toEqual([{ ok: false, text: "none can" }, { ok: true, warning: true, text: "w" }, { ok: true, text: "n" }]);
