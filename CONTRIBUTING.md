@@ -89,7 +89,8 @@ Before you `start` it:
 - use workspace names of its own: VM names (`household.<workspace>.<bot>`) are shared by the whole machine;
 - have microsandbox exactly at the pinned version (`MICROSANDBOX_VERSION` in `src/infra/microsandbox-runtime.ts`), as
   `msb` on `PATH` or at the path in `HOUSEHOLD_MSB`;
-- have Docker running: a checkout builds the bots' images locally unless its adapter code matches a release tag;
+- have Docker running: a checkout builds the bots' images locally unless its adapter code matches a release tag (then
+  it pulls them by the digests in that release's published `release-images.json`, and builds if it cannot);
 - have `python3` and `openssl`. `house doctor` says what is still missing.
 
 To point a plugin's outbound traffic (`ctx.net`) at a local fake of its service, set
