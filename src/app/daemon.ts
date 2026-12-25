@@ -110,7 +110,7 @@ import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
 import { cronTools } from "./cron-tools";
-import { subscriptionMarker, type AgentAdapter } from "../core/agent";
+import { sourceUseOf, type AgentAdapter } from "../core/agent";
 import { DEFAULT_AGENT, knownAgents, knownCredentialSources, lapseNoticeTargets, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
@@ -874,7 +874,7 @@ export async function startDaemon(deps: DaemonDeps) {
       chat.onDelivery(update);
       if (update.kind === "delivered" && update.messages.some(message => message.origin === "chat")) sideworkers.humanMessage(update.house, update.pet);
     },
-    askPerson: (house, pet, dialog, signal) => askRedactedDialog(dialog, text => scouts.redact(house, pet, text), shown => chat.ask(house, pet, shown, signal)),
+    askPerson: (house, pet, dialog, signal, limitMs) => askRedactedDialog(dialog, text => scouts.redact(house, pet, text), shown => chat.ask(house, pet, shown, signal, limitMs)),
     timezone: deps.crons ? () => timezone : undefined,
     // The context blocks, as a list: each plugin's on (memory's among them: its switch on in the workspace, read for the bot
     // whose data the agent uses: a sideworker's parent), then the house's scouts. Their revisions in one, so a change to
@@ -1493,7 +1493,7 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The bots placed on sign-in `key` that never run without its token (`withoutToken: "refuse"`). */
   const refusingOn = (key: string) => placed.filter((pet) => {
     const value = appliedHousehold?.keys.find((each) => each.name === key)?.value;
-    return pet.key === key && value !== undefined && subscriptionMarker(pet.agent, value)?.withoutToken === "refuse";
+    return pet.key === key && value !== undefined && sourceUseOf(pet.agent, value)?.withoutToken === "refuse";
   });
   /** Each sign-in whose token went, with its grace period's timer. */
   const lapsing = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1531,7 +1531,7 @@ export async function startDaemon(deps: DaemonDeps) {
         // Whichever step found it gone (this one, or a reload or grant meanwhile): their chats are told, never holding up
         // the queue (a messenger slow or failing). A bot of a paused workspace is said to be paused instead, not this.
         const gone = lapseNoticeTargets(waiting(), heldHouses);
-        const label = (pet: PlacedPet) => subscriptionMarker(pet.agent, household.keys.find((each) => each.name === key)?.value ?? "")?.label ?? "sign-in";
+        const label = (pet: PlacedPet) => sourceUseOf(pet.agent, household.keys.find((each) => each.name === key)?.value ?? "")?.marker.label ?? "sign-in";
         for (const pet of gone) {
           events.info(`bot ${pet.house}/${pet.pet}: unavailable: key '${key}' (${label(pet)}) has no token; its chat is told`);
           void chat.notice(pet.house, pet.pet, signinLapsedNotice(lifecycleTitle(pet.house, pet.pet), key, label(pet)), "notice", "home")

@@ -181,7 +181,7 @@ export function DraftDialog({ house, draft, current, routine, onClose, done }: {
  * A capability: what it is, its install script, its network, its keys, its skills and its history. One Save makes a
  * new revision of description, install and network; keys are added and removed on their own (each a secret).
  */
-export function CapabilityPage({ house, name, refresh, notify }: { house: WorkspaceView; name: string; refresh: () => Promise<void>; notify: Notify }) {
+export function CapabilityPage({ house, name, reservedEnv = [], refresh, notify }: { house: WorkspaceView; name: string; /** `MeView.reservedEnv`. */ reservedEnv?: readonly string[]; refresh: () => Promise<void>; notify: Notify }) {
   const [view, setView] = useState<CapabilityDetailView>();
   const [error, setError] = useState<string>();
   const [form, setForm] = useState<CapabilityInput>();
@@ -362,7 +362,7 @@ export function CapabilityPage({ house, name, refresh, notify }: { house: Worksp
           </Cluster>
         </Panel>
       </Section>}
-      {addingKey && <KeyDialog capability={capability} onClose={() => setAddingKey(false)} save={async key => { await capabilityApi.addKey(house.name, name, key); await load(); notify(`Key ${key.secret} added`); }} />}
+      {addingKey && <KeyDialog capability={capability} reservedEnv={reservedEnv} onClose={() => setAddingKey(false)} save={async key => { await capabilityApi.addKey(house.name, name, key); await load(); notify(`Key ${key.secret} added`); }} />}
       {reviewing && <DraftDialog house={house} draft={reviewing} current={saved && { name, ...saved }} routine={capability.routineScouts} onClose={() => setReviewing(undefined)} done={async applied => { setForm(undefined); await load(); notify(applied ? "Draft applied as a new revision" : "Draft discarded"); }} />}
       {duplicating && <DuplicateDialog house={house.name} name={name} onClose={() => setDuplicating(false)} done={async copy => { await refresh(); navigate(capabilityPath(house.name, copy)); notify(`Copied to ${copy}`); }} />}
       {dialog.element}
@@ -382,13 +382,13 @@ function Stat({ icon: Icon, label, value, sub, warn, links }: { icon: typeof Glo
 }
 
 /** A key for a capability: a new secret, kept for it alone, its value given once here. */
-function KeyDialog({ capability, onClose, save }: { capability: CapabilityView; onClose: () => void; save: (key: { secret: string; value: string; hosts: string[]; via: "gateway" | "vm"; env: string }) => Promise<void> }) {
+function KeyDialog({ capability, reservedEnv, onClose, save }: { capability: CapabilityView; reservedEnv: readonly string[]; onClose: () => void; save: (key: { secret: string; value: string; hosts: string[]; via: "gateway" | "vm"; env: string }) => Promise<void> }) {
   const [secret, setSecret] = useState(`${capability.name}-key`);
   const [value, setValue] = useState("");
   const [env, setEnv] = useState("");
   const [via, setVia] = useState<"gateway" | "vm">("gateway");
   const [hosts, setHosts] = useState(capability.network.allow.map(entry => entry.replace(/:443$/, "")).join(", "));
-  const envError = env ? envProblem(env.trim()) : undefined;
+  const envError = env ? envProblem(env.trim(), reservedEnv) : undefined;
   return (
     <Dialog onClose={onClose} spec={{
       title: `Add a key to ${capability.name}`,

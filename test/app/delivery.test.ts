@@ -43,6 +43,8 @@ const contentsIn = (prompt: string) => [...prompt.matchAll(/<household-content>\
 function setup(
   options: {
     nativeClaude?: boolean;
+    /** Its harness's own limit on a dialog's wait (`AgentAdapter.dialogWaitMs`). */
+    dialogWaitMs?: number;
     deliveryPolicy?: (house: string, pet: string) => { blocked: boolean; firstRef?: MessageRef };
     memory?: () => {revision: number | string; text: string};
     sanitizeEvent?: (house: string, pet: string, event: AgentEvent) => AgentEvent;
@@ -75,8 +77,12 @@ function setup(
     models: ["m"],
     defaultModel: "m",
     providers: ["anthropic"],
-    useKey: () => ({ kind: "test", env: {}, wire: [] }),
+    keys: [{ provider: "anthropic", kind: "test", match: { prefix: "" }, env: {}, wire: [] }],
+    keyProblem: "not a key",
     credentialHeaders: [],
+    // Its prompts may come back in Claude Code's paste envelope, as they did for every harness before it was declared.
+    sameSubmission: claudeCodeTmux.sameSubmission,
+    ...(options.dialogWaitMs === undefined ? {} : { dialogWaitMs: options.dialogWaitMs }),
     isReady: async () => ({ ready: true }),
     isIdle: options.idle ?? (async () => true),
     translate: options.nativeClaude ? claudeCodeTmux.translate : (payload) => ("waits" in (payload as object) ? [dialog] : [payload as AgentEvent]),
@@ -104,8 +110,10 @@ function setup(
   const store = options.store ?? new SqliteStore(":memory:");
   const updates: DeliveryUpdate[] = [];
   const asked: DialogQuestion[] = [];
-  const ask: AskPerson = async (_house, _pet, dialog, signal) => {
+  const limits: (number | undefined)[] = [];
+  const ask: AskPerson = async (_house, _pet, dialog, signal, limitMs) => {
     asked.push(dialog);
+    limits.push(limitMs);
     return options.answer?.(signal);
   };
   const clock = fakeClock();
@@ -125,7 +133,7 @@ function setup(
     delivery.send("work", "sibling", { text: `text ${n}`, origin: "chat", ref: `r${n}` as MessageRef, header: fromChat(n, relayed), place });
   /** What each send carried, by Household's ids. */
   const prompts = () => sent.map(({ text }) => idsIn(text));
-  return { delivery, pet, agent, sent, lines, post, has, send, edit, store, updates, statuses, asked, clock, say, prompts, interrupts };
+  return { delivery, pet, agent, sent, lines, post, has, send, edit, store, updates, statuses, asked, limits, clock, say, prompts, interrupts };
 }
 
 test("automatic review decisions remain inline progress after ordinary events exhaust the budget and never become notices", async () => {
@@ -756,6 +764,18 @@ test("a dialog waits for the person's answer, which goes back in the agent's ter
     await waitFor(() => sent.length === 1);
   } finally {
     delivery.stop();
+  }
+});
+
+test("a dialog is put to the person for no longer than its harness's own limit allows, less a margin; without one, as long as Household waits", async () => {
+  for (const [dialogWaitMs, limit] of [[90_000, 60_000], [undefined, undefined]] as const) {
+    const { delivery, limits } = setup({ answer: () => ({ kind: "answers", answers: [{ chosen: ["Red"] }] }), visible: async () => true, ...(dialogWaitMs === undefined ? {} : { dialogWaitMs }) });
+    try {
+      await delivery.onPayload("work", "sibling", { waits: question });
+      expect(limits).toEqual([limit]);
+    } finally {
+      delivery.stop();
+    }
   }
 });
 

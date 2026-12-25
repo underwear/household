@@ -3,16 +3,16 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { parse, stringify } from "yaml";
 import { ConfigStore } from "../../src/infra/config-store";
-import { parseHousehold } from "../../src/infra/config-schema";
+import { configSchemas, parseHousehold } from "../../src/infra/config-schema";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { tempDir } from "../helpers";
 import { budgetProblems } from "../../src/core/resources";
 
 const config = { houses: { work: { resources: { cpus: 8, memoryMiB: 8192 }, network: { allow: [] }, pets: { sibling: { cpus: 2, memoryMiB: 2048, enabled: false } } } } };
 test("a budget its bots go past (typed in by hand) still loads: the daemon pauses that workspace alone; an edit that goes past it is refused", async () => {
-  expect(parseHousehold(config, "test", knownChannelKinds()).houses[0]!.resources).toEqual({ cpus: 8, memoryMiB: 8192 });
+  expect(parseHousehold(config, "test", knownChannelKinds(), configSchemas([])).houses[0]!.resources).toEqual({ cpus: 8, memoryMiB: 8192 });
   const over = structuredClone(config); over.houses.work.resources.cpus = 1;
-  expect(parseHousehold(over, "test", knownChannelKinds()).houses[0]!.resources).toEqual({ cpus: 1, memoryMiB: 8192 });
+  expect(parseHousehold(over, "test", knownChannelKinds(), configSchemas([])).houses[0]!.resources).toEqual({ cpus: 1, memoryMiB: 8192 });
   const path = join(tempDir(), "household.yaml");
   await Bun.write(path, "# Keep this comment\n" + stringify(config));
   const store = new ConfigStore(path, knownChannelKinds);
@@ -68,7 +68,7 @@ test("saving and the reload weigh a budget by one rule: an edit is refused exact
     const path = join(tempDir(), "household.yaml");
     await Bun.write(path, stringify({ houses: { work: { network: { allow: [] }, pets: {} } } }));
     const store = new ConfigStore(path, knownChannelKinds);
-    const wanted = parseHousehold({ houses: { work: { network: { allow: [] }, ...(each.resources ? { resources: each.resources } : {}), pets: each.pets } } }, "test", knownChannelKinds()).houses[0]!;
+    const wanted = parseHousehold({ houses: { work: { network: { allow: [] }, ...(each.resources ? { resources: each.resources } : {}), pets: each.pets } } }, "test", knownChannelKinds(), configSchemas([])).houses[0]!;
     const paused = budgetProblems(wanted).length > 0;
     // The same config reached by saving: its budget, then its bots one by one (any order would do: only the end counts).
     const save = async () => {

@@ -3,7 +3,10 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { ConfigStore, capabilityDefinitionInput } from "../../src/infra/config-store";
 import type { CapabilityDefinition } from "../../src/core/scouts";
-import { capabilityDefinitionSchema, parseHousehold, scoutDefinitionSchema } from "../../src/infra/config-schema";
+import { configSchemas, parseHousehold, scoutDefinitionSchema } from "../../src/infra/config-schema";
+
+/** A capability as the config store checks it (with no harness's reserved names: none matter here). */
+const capabilityDefinitionSchema = configSchemas([]).capabilityDefinition;
 import { houseSecrets, scoutSecrets } from "../../src/core/secrets";
 import { capabilityKind, routineBlocker, scoutInstallHosts, scoutsBlock, scoutKeys, scoutLimits, scoutNetwork, scoutProblems } from "../../src/core/scouts";
 import { workspaceProblems } from "../../src/core/workspace-problems";
@@ -21,9 +24,9 @@ test("scout and capability defaults and validation", () => {
   expect(() => definition({ capabilities: ["a", "a"] })).toThrow();
   expect(() => capability({ keys: [{ secret: "token", via: "vm", env: "HOME" }] })).toThrow(); // reserved variable
   expect(() => capability({ network: { any: false, allow: [] } })).toThrow("at least one host");
-  expect(() => parseHousehold(config([definition(), definition()]), "test", knownChannelKinds())).toThrow("unique");
+  expect(() => parseHousehold(config([definition(), definition()]), "test", knownChannelKinds(), configSchemas([]))).toThrow("unique");
   // What keeps a workspace from applying is its workspace's (paused, an edit refused), not the config's.
-  const missing = parseHousehold(config([definition({ capabilities: ["missing"] })]), "test", knownChannelKinds());
+  const missing = parseHousehold(config([definition({ capabilities: ["missing"] })]), "test", knownChannelKinds(), configSchemas([]));
   expect(workspaceProblems(missing.houses, knownChannelKinds()).map(({ issue, reason }) => [issue.message, reason])).toEqual([["scout 'work/breaker': unknown capability 'missing'", "scout blueprint 1's capability 1 is none this workspace has"]]);
 });
 
@@ -72,7 +75,7 @@ test("capability keys never appear in pet placements; a scout gets only its capa
     "scout-token": secret(), "vm-token": secret({ env: "VM_TOKEN" }),
     "house-token": secret({ onlyForCapabilities: undefined, env: "HOUSE_TOKEN" }),
     "other-token": secret({ onlyForCapabilities: ["other"], env: "OTHER_TOKEN" }),
-  }, [heroku]), "test", knownChannelKinds());
+  }, [heroku]), "test", knownChannelKinds(), configSchemas([]));
   const keys = scoutKeys(household.houses[0]!.scouts![0]!, household.houses[0]!.capabilities!);
   expect(houseSecrets(household.houses[0]!.secrets ?? []).map(item => item.name)).toEqual(["house-token"]);
   expect(scoutSecrets(household.houses[0]!.secrets ?? [], keys).map(item => item.name)).toEqual(["scout-token"]);
@@ -83,16 +86,16 @@ test("capability keys never appear in pet placements; a scout gets only its capa
 test("a capability cannot take a house secret or another capability's", () => {
   const heroku = capability({ keys: [{ secret: "token", via: "gateway" }] });
   for (const fields of [{ onlyForCapabilities: undefined }, { onlyForCapabilities: ["other"] }]) {
-    expect(workspaceProblems(parseHousehold(config([], { token: secret(fields) }, [heroku]), "test", knownChannelKinds()).houses, knownChannelKinds()).map(({ issue }) => issue.message)).toEqual(["capability 'work/heroku' key 'token' must be a secret restricted to this capability and workspace"]);
+    expect(workspaceProblems(parseHousehold(config([], { token: secret(fields) }, [heroku]), "test", knownChannelKinds(), configSchemas([])).houses, knownChannelKinds()).map(({ issue }) => issue.message)).toEqual(["capability 'work/heroku' key 'token' must be a secret restricted to this capability and workspace"]);
   }
-  expect(parseHousehold(config([], { token: secret({ houses: undefined }) }), "test", knownChannelKinds()).houses[0]!.secrets).toHaveLength(1);
+  expect(parseHousehold(config([], { token: secret({ houses: undefined }) }), "test", knownChannelKinds(), configSchemas([])).houses[0]!.secrets).toHaveLength(1);
 });
 
 test("earlier scouts load as blueprints (their own keys, setup, agent and call dropped); a v1 scout-only secret stays restricted", () => {
   const household = parseHousehold({
     secrets: { old: { value: "synthetic", hosts: ["api.example.com"], env: "OLD", houses: ["work"], onlyForScouts: ["breaker"] } },
     houses: { work: { network: { allow: [] }, scouts: [{ name: "breaker", agent: "a", key: "k", description: "x", setup: "echo", network: { open: true } }] } },
-  }, "test", knownChannelKinds());
+  }, "test", knownChannelKinds(), configSchemas([]));
   expect(household.houses[0]!.scouts).toEqual([{ name: "breaker", description: "x", instructions: "", capabilities: [] }]); // kept in place: edits address scouts by index
   expect(household.houses[0]!.secrets![0]!.onlyForCapabilities).toEqual([]);
   expect(houseSecrets(household.houses[0]!.secrets ?? [])).toEqual([]); // never the pets'

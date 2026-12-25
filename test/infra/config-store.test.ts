@@ -14,7 +14,10 @@ import { houseFeatures, unknownFeatures } from "../../src/core/house-features";
 import { callerOwner, channelKey, channelName, type ChannelKindSpec } from "../../src/core/channels";
 import { unavailableWords } from "../../src/app/channels";
 import { z } from "zod";
-import { capabilityDefinitionSchema, issuesText, scoutDefinitionSchema } from "../../src/infra/config-schema";
+import { configSchemas, issuesText, scoutDefinitionSchema } from "../../src/infra/config-schema";
+
+/** A capability as the config store checks it (with no harness's reserved names: none matter here). */
+const capabilityDefinitionSchema = configSchemas([]).capabilityDefinition;
 import { tempDir } from "../helpers";
 
 function store(initial?: string) {

@@ -6,7 +6,9 @@ import { parse } from "yaml";
 import type { z } from "zod";
 import { BOT_REFERENCE, PET_NAME_PATTERN } from "../../src/core/names";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
-import { householdFileSchema } from "../../src/infra/config-schema";
+import { configSchemas } from "../../src/infra/config-schema";
+
+const householdFileSchema = configSchemas([]).householdFile;
 import { ConfigStore } from "../../src/infra/config-store";
 import { tempDir } from "../helpers";
 

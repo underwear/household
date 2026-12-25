@@ -25,7 +25,8 @@ async function setup() {
   const adapter = { ...codexAppServer, async listModels(exec: Parameters<NonNullable<typeof codexAppServer.listModels>>[0], key: Parameters<NonNullable<typeof codexAppServer.listModels>>[1]) {
     if (offline) throw new Error("offline");
     await exec(["models"]);
-    return discover(key.name);
+    // Discovery is told the key's account, never its name or value: the fake answers by the key whose account it is.
+    return discover(key.account === "account-two" ? "two" : "one");
   } };
   const agents = new Map([[adapter.name, adapter]]);
   const options = {

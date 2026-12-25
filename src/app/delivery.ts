@@ -3,7 +3,7 @@ import { parsePlaceKey } from "../core/channels";
 import { effectivePetHome } from "../core/household";
 import { fetched } from "../core/attachment";
 import { block, CLOCK_TAG, tagFreeJson } from "../core/tags";
-import { sendOutcome, sendRecord, type Exec, type ScreenDialog, type SendResult } from "../core/agent";
+import { dialogLimit, sameSubmission, sendOutcome, sendRecord, type Exec, type ScreenDialog, type SendResult } from "../core/agent";
 import type { AgentEvent, DialogKind, TurnProgress } from "../core/agent-events";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -53,17 +53,6 @@ const VITAL: AgentEvent["kind"][] = ["prompt-accepted", "turn-finished", "turn-f
 /** A message with files not fetched yet: the pet gets it once they are (or once they failed). */
 const unfetched = (message: Message) => message.attachments?.some((attachment) => !fetched(attachment)) ?? false;
 
-/** Compare the prompt body, allowing Claude's whole-paste transport envelope, never stripping content tags. */
-export const sameText = (typed: string, accepted: string) => {
-  const plain = (text: string) => text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").replace(/\s+/g, " ").trim();
-  const expected = plain(typed);
-  const actual = plain(accepted);
-  if (expected === actual) return true;
-  // Claude can repeat the id on the closing tag. Only unwrap a complete, matching pair.
-  const paste = actual.match(/^<pasted_content id=(["'])([^"']+)\1>([\s\S]*)<\/pasted_content(?: id=\1\2\1)?>$/);
-  return paste !== null && expected === plain(paste[3]!);
-};
-
 /** Give delayed hooks time to arrive; elapsed time alone never proves a scheduled turn ended. */
 const CRON_QUIET_MS = 60_000;
 /**
@@ -74,9 +63,10 @@ const RESUMED_SILENT_MS = 15 * 60_000;
 
 /**
  * Puts a pet's dialog to its person; resolves to their answer, or undefined when it stays in the pet's session.
- * `signal` aborts when the agent stops waiting.
+ * `signal` aborts when the agent stops waiting. `limitMs`: the longest it may wait, its harness's own limit before
+ * (`dialogLimit`); absent: none.
  */
-export type AskPerson = (house: string, pet: string, dialog: DialogQuestion, signal?: AbortSignal) => Promise<DialogAnswer | undefined>;
+export type AskPerson = (house: string, pet: string, dialog: DialogQuestion, signal?: AbortSignal, limitMs?: number) => Promise<DialogAnswer | undefined>;
 
 /** How long a stop waits for each dialog it ended to give its agent the stop (`Delivery.interrupt`). */
 const STOP_DECIDED_MS = 1_000;
@@ -484,7 +474,7 @@ export class Delivery {
     let outcome: "given" | "fenced" | "none" = "none";
     try {
       if (combined.aborted) return undefined;
-      const answer = await this.askPerson(house, pet, dialog, combined);
+      const answer = await this.askPerson(house, pet, dialog, combined, dialogLimit(box.agent));
       // Held meanwhile (its workspace paused, say): no answer goes to its VM; the dialog stays in its session.
       if (this.fenced(house, pet) !== undefined) { outcome = "fenced"; return undefined; }
       if (combined.aborted || answer === undefined) return undefined;
@@ -880,7 +870,7 @@ export class Delivery {
     let finish!: () => void;
     const done = new Promise<void>(resolve => { finish = resolve; });
     const observe = (event: AgentEvent) => {
-      if (event.kind === "prompt-accepted" && sameText(text, event.text)) {
+      if (event.kind === "prompt-accepted" && sameSubmission(box.agent, text, event.text)) {
         accepted = true;
         turn = event.turn;
       }
@@ -1208,7 +1198,7 @@ export class Delivery {
    * another way, or not at all); none when the prompt is not one of Household's.
    */
   private typedAs(box: Mailbox, prompt: string): Message[] {
-    const at = box.typed.findIndex((typed) => sameText(typed.text, prompt));
+    const at = box.typed.findIndex((typed) => sameSubmission(box.agent, typed.text, prompt));
     if (at < 0) return [];
     const typed = box.typed.splice(0, at + 1).at(-1)!;
     typed.accepted = true;

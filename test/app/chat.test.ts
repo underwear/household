@@ -987,6 +987,16 @@ test("a held bot's dialog (its workspace paused) takes no answer: a press answer
   await chat.stop();
 });
 
+test("a dialog waits for its person no longer than its harness allows (`limitMs`), however long Household would wait", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const started = Date.now();
+  expect(await chat.ask("work", "sibling", color, undefined, 30)).toMatchObject({ kind: "timeout" }); // Household's own wait: a minute
+  expect(Date.now() - started).toBeLessThan(10_000);
+  expect(opened[0]!.calls.length).toBeGreaterThan(0); // it was put to the person
+  await chat.stop();
+});
+
 test("a pet's dialog is put to the person: a press or text in the pet's place answers it; text elsewhere is a message", async () => {
   const { chat, calls, opened } = setup();
   await chat.setHouses([work()]);

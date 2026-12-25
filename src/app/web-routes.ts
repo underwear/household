@@ -37,7 +37,7 @@ import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
-import { agentHosts, agentOf, DEFAULT_AGENT, typedKeyProblem, type Agents } from "./agents";
+import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, typedKeyProblem, type Agents } from "./agents";
 import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
@@ -943,7 +943,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { files } = await petSkills(house!, pet!); const b = await bodyOf(request, z.strictObject({path:z.string(), revision:z.string()}));
       return json(await files.delete(b.path, b.revision));
     }],
-    ["GET", /^\/api\/me$/, async () => json({ version: deps.version, state: deps.state(), agents, channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, noteMax: NOTE_MAX, host } satisfies MeView)],
+    ["GET", /^\/api\/me$/, async () => json({ version: deps.version, state: deps.state(), agents, channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, reservedEnv: deps.config.reservedEnv, noteMax: NOTE_MAX, host } satisfies MeView)],
     ["GET", /^\/api\/agents\/([^/]+)\/models$/, async ({ request, params: [agent] }) => {
       const key = new URL(request.url).searchParams.get("key");
       if (!key) throw new HouseholdError("choose a key before loading native models");
@@ -1247,6 +1247,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         after: query.get("after") ?? undefined,
         limit: Math.min(count(query, "limit") ?? 300, 2000),
         filter: { house: query.get("house") || undefined, pet: query.get("pet") || undefined, kinds: kinds as LogKind[] | undefined, problems: query.get("problems") === "true", query: query.get("q") || undefined },
+        expected: expectedMissesOf(deps.agents),
       }));
     }],
     ["GET", at("/pets/([^/]+)/logs"), async ({ request, params: [house, pet] }) => {

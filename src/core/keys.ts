@@ -1,8 +1,8 @@
 /**
  * Agent-provider keys: the Household's credentials for the model providers its pets' agents call. A key is one
  * provider's; there may be any number, several of one provider, each named as the person likes, and each pet names the
- * one it runs on (`pets.<p>.key`). A pet never sees a key's value: the gateway puts it on the wire for it (see
- * `AgentAdapter.useKey`).
+ * one it runs on (`pets.<p>.key`). A pet never sees a key's value, nor does its harness: core tells its kind by what the
+ * harness declares, and the gateway puts it on the wire for it (see `matchKey`).
  *
  * A provider is a name the harnesses' adapters take (`AgentAdapter.providers`): household.yaml may hold any, and a key
  * of one no adapter of this build takes (its harness removed, or the config from a newer Household) is kept as written

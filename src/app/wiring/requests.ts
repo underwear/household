@@ -81,6 +81,7 @@ export function wireRequests(wiring: RequestWiring) {
     changed: network.changed,
   });
   const secretRequests = new SecretRequests({
+    reservedEnv: config.reservedEnv,
     house: name => applied()?.houses.find(house => house.name === name),
     secrets: name => applied()?.houses.find(house => house.name === name)?.secrets ?? [],
     save: async (house, name, value, hosts, env, header) => {
