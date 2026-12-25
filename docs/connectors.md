@@ -72,7 +72,21 @@ talk to its service; everything around it stays Household's, the same as for its
 
 ## Google
 
-Google lets an app reach your Gmail, Drive and Calendar only through a sign-in client Google has reviewed. Household's comes with its official releases; a copy built from source has none, so it can't connect Google accounts. Install a release to connect Google. One sign-in can share several services, and you can connect several accounts, each with its own access and bots.
+Google comes as a [built-in plugin](../plugins/#built-in-plugins), on by default: one Google sign-in shares Gmail, Drive
+and Calendar, or only the ones you pick (picking none shares all three), and you can connect several accounts, each with
+its own access and bots. You sign in on Google's own page, from the connect dialog in the admin or from the terminal
+(`house connector add <workspace> google` gives you a link to open in the browser where the admin is signed in).
+
+- **What Google lets it change** depends on the access you choose: **Read only** asks Google for reading alone; **Ask me
+  first** and **Full access** ask to change things too. If you leave a permission unticked on Google's page, that service
+  stays readable but bots can't change it; reconnect the account to grant it.
+- **A draft is always sent as the email it reads as**: under every access, Household reads a draft into an email (its
+  recipients, subject, text and attachments), sends that as a new message in the draft's thread and deletes the draft;
+  it never sends the draft as stored. A draft it can't read faithfully is refused.
+- **Turning it off** takes its tools from your bots at once and cancels changes waiting for your approval; its accounts,
+  with their bots and access, stay as they are for when it is on again.
+
+Google lets an app reach your Gmail, Drive and Calendar only through a sign-in client Google has reviewed. Household's comes with its official releases; a copy built from source has none, so it can't connect Google accounts: its connect dialog says so. Install a release to connect Google.
 
 ## WhatsApp
 
@@ -87,4 +101,4 @@ WhatsApp has no sign-in for apps, so Household joins your account as a **linked 
 
 ## Disconnect
 
-Disconnecting cuts the bots off at once, cancels changes waiting for approval and deletes the stored sign-in (for WhatsApp, also the kept chats, and the device is unlinked from the phone); what bots already read stays in their history. To revoke fully, also remove Household's access at the provider: its connected apps, or the app password you made for it.
+Disconnecting cuts the bots off at once, cancels changes waiting for approval and deletes the stored sign-in (for WhatsApp, also the kept chats, and the device is unlinked from the phone); what bots already read stays in their history. To revoke fully, also remove Household's access at the provider: its connected apps (for Google, [your Google Account's connections](https://myaccount.google.com/connections), which covers every Household signed in to that account), or the app password you made for it.

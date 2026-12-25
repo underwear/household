@@ -41,6 +41,13 @@ their settings.
   ports close; each endpoint shows that it needs the plugin, an owner who calls through one (`http` in the owners) is
   nobody's owner meanwhile, the **HTTP channels** switch is kept but not shown, and `house endpoint` says the plugin is
   off. No other plugin may take its names (the `http` owners, the endpoint kind) while it is installed, on or off.
+- **Google** brings the [Google connector](../connectors/#google): Gmail, Drive and Calendar for the bots you choose.
+  It is on by default, so a household that connected Google accounts before keeps them with nothing to change: the
+  same sign-ins, the same bots and access, the same tool names for its bots, and every change still waiting for your
+  approval, which is sent exactly as you were shown it. It connects only to Google's own servers, and sends your
+  browser only to Google's sign-in page. Turned off, its bots lose its tools at once, its accounts stay listed (you can
+  still take bots or access away), and changes waiting for your approval are cancelled. No other plugin may take its
+  connector (`google`) while it is installed, on or off.
 - **Memory** keeps each bot's [memory](../instructions/#memory): durable notes across sessions, the `core` note it is
   given at every start and the topic notes it looks up. It is on by default and brings a workspace switch,
   **Memory**, also on by default. Turned off for a workspace, that workspace's bots and their sideworkers lose their
