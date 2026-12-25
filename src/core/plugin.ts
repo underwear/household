@@ -301,7 +301,12 @@ export interface PluginKv {
 /** One step of a plugin's own schema (B14, owner `<id>`): SQL, or code given its database. Synchronous. */
 export type PluginMigration = string | ((db: PluginSql) => undefined);
 
-/** What `activate(ctx)` is given: bound to one activation generation, refused once it ends (§3.7). */
+/**
+ * What `activate(ctx)` is given: bound to one activation generation, refused once it ends (§3.7). When it is turned
+ * off, a call into its code that entered before keeps a live ctx while it drains (p4-design.md §2.6): its `kv` writes
+ * land, and it may start requests until the drain deadline; its `signal` fires at the drain's end. Code it left running
+ * after its call settled (a loop started in `activate`) is refused, and its promises from ctx reject only after a second.
+ */
 export interface PluginContext {
   readonly plugin: { id: string; version: string; generation: number };
   /** Aborted when this activation ends (turned off, failed, timed out). */
@@ -315,7 +320,11 @@ export interface PluginContext {
    */
   readonly settings: { get(): Record<string, unknown>; onChange(listener: (settings: Record<string, unknown>) => void): void };
   readonly houses: { list(): HouseRef[]; switchOn(house: string): boolean; bot(house: string, name: string): BotRef | undefined };
-  readonly timers: { timeout(fn: () => void, ms: number): Cancel; interval(fn: () => void, ms: number): Cancel };
+  /**
+   * Timers bound to this activation. `sleep` waits `ms` (abortable by `signal`), and rejects once this activation's
+   * signal fires; after it is turned off, a sleep refused rejects only after a second, so a loop that retries waits.
+   */
+  readonly timers: { timeout(fn: () => void, ms: number): Cancel; interval(fn: () => void, ms: number): Cancel; sleep(ms: number, signal?: AbortSignal): Promise<void> };
   /**
    * Redaction (p4-design.md §2.4): `value` is what `slot` holds now (a connection's access token, say), taken out of
    * every line Household's log writes, of `ctx.log` and of the errors it shows. A slot holds one value: the one it

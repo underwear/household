@@ -43,7 +43,18 @@ export interface OutboundLedger {
 export interface NetScope {
   label: string;
   entries: readonly OutboundEntry[];
+  /** Its code may still be entered (a socket's listeners told): not past its generation's end. */
   alive(): boolean;
+  /**
+   * A new request or socket may start now: before the end, or from a call still draining until the drain deadline
+   * (p4-design.md §2.6). Refused: it parks (`park`).
+   */
+  admit(): boolean;
+  /** A refused call's promise: rejected with `error` only after a moment (parking), so a stale loop does not spin. */
+  park(error: Error): Promise<never>;
+  /** A request dispatched (the dialer called after every rule passed): counted for the call it runs under too. */
+  dispatched?(): void;
+  /** Runs `fn` when everything open must close: the generation's finish (the drain's end). */
   onEnd(fn: () => void): void;
   /** What a call after the end is told. */
   offWords(): string;
@@ -147,7 +158,7 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
   }
 
   async function netFetch(input: string | URL, init: PluginFetchInit = {}): Promise<Response> {
-    live();
+    if (!scope.admit()) return scope.park(off());
     let target = checked(outboundTarget(urlText(input), "https:"));
     const { timeoutMs, follow, maxBytes } = fetchBounds(init);
     let method = typeof init.method === "string" ? init.method.toUpperCase() : "GET";
@@ -184,7 +195,7 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     };
     /** Why the exchange stopped, as the plugin is told. */
     const stopped = (error: unknown) => {
-      if (ended || !scope.alive()) return off();
+      if (ended) return off();
       if (timedOut) return fail(`could not reach ${target.authority}: the request took longer than ${timeoutMs / 1000} s`);
       if (signal?.aborted) return signal.reason as unknown;
       return unreachable(target, error);
@@ -194,10 +205,11 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
       for (let hop = 0; ; hop++) {
         let pinned: PinnedTarget;
         try { pinned = await pin(target, controller.signal); } catch (error) { throw error === CUT ? stopped(undefined) : error; }
-        if (ended || !scope.alive()) throw off();
+        if (ended || !scope.admit()) throw off();
         if (controller.signal.aborted) throw stopped(undefined);
         const request: DialRequest = { method, path: target.path, headers, body, signal: controller.signal };
         scope.ledger.dispatched++;
+        scope.dispatched?.();
         let response: Response;
         try { response = await io.dialer.fetch(pinned, request); } catch (error) { throw stopped(error); }
         const location = response.headers.get("location");
@@ -274,7 +286,7 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
   }
 
   async function netSocket(input: string | URL, options: PluginSocketOptions = {}): Promise<PluginSocket> {
-    live();
+    if (!scope.admit()) return scope.park(off());
     const target = checked(outboundTarget(urlText(input), "wss:"));
     const protocols = options.protocols ?? [];
     if (!Array.isArray(protocols) || protocols.length > 10 || !protocols.every((protocol) => typeof protocol === "string" && TOKEN.test(protocol))) throw fail("gave subprotocols that are not names");
@@ -293,12 +305,13 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
       pinned = await pin(target, opening.signal);
     } catch (error) {
       clearTimeout(timer);
-      throw error !== CUT ? error : timedOut && scope.alive() ? tooSlow() : off();
+      throw error !== CUT ? error : timedOut ? tooSlow() : off();
     } finally {
       open.delete(cutWhileResolving);
     }
-    if (!scope.alive()) { clearTimeout(timer); throw off(); }
+    if (!scope.admit()) { clearTimeout(timer); throw off(); }
     scope.ledger.dispatched++;
+    scope.dispatched?.();
     let ws: WebSocket;
     try { ws = io.dialer.socket(pinned, target.path, protocols); } catch (error) { clearTimeout(timer); throw unreachable(target, error); }
     ws.binaryType = "arraybuffer";
@@ -360,12 +373,13 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
         ws.onclose = null;
         if (error === undefined) resolve(); else reject(error);
       }
-      const late = () => settle(scope.alive() ? tooSlow() : off());
+      const late = () => settle(timedOut ? tooSlow() : off());
       if (opening.signal.aborted) { late(); return; }
       opening.signal.addEventListener("abort", late, { once: true });
       failOpen = settle;
-      const gone = () => settle(closed || !scope.alive() ? off() : fail(`could not reach ${target.authority}`));
-      ws.onopen = () => settle(closed || !scope.alive() ? off() : undefined);
+      // Closed meanwhile: the generation finished (its `closer` failed the wait already), or it was cut.
+      const gone = () => settle(closed ? off() : fail(`could not reach ${target.authority}`));
+      ws.onopen = () => settle(closed ? off() : undefined);
       ws.onerror = gone;
       ws.onclose = gone;
     }).catch((error: unknown) => { terminate(); throw error; });

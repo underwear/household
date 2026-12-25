@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
 import type { Server } from "bun";
 import { join } from "node:path";
@@ -67,23 +68,73 @@ const KV_KEY = new RegExp(`^[\\x20-\\x7e]{1,${KV_KEY_MAX}}$`);
 export const pluginsDir = (stateDir: string) => join(stateDir, "plugins");
 export const stagingDir = (stateDir: string) => join(pluginsDir(stateDir), ".staging");
 
-/** A generation of a plugin's code: live until it ends, then everything bound to it refuses. */
+/**
+ * One call into a plugin's code (`PluginHost.call`), carried by the `AsyncLocalStorage` store of everything it starts
+ * (p4-design.md §2.6, N2): its plugin and generation, when it entered, whether it has settled (resolved, rejected, or
+ * given up at its deadline: a continuation it left running after that counts as outside), and what its `ctx.net`
+ * dispatched (§2.2 step 8, the outcome rules' ledger). `drains`: it holds the drain open (a request to the plugin's own
+ * server does not: the server's close answers it, P3 §3.4).
+ */
+export interface CallRecord {
+  plugin: string;
+  generation: number;
+  entered: number;
+  settled: boolean;
+  drains: boolean;
+  ledger: { dispatched: number };
+}
+
+/**
+ * A generation of a plugin's code. It ends in two steps (§2.6): at its end (disable step 1) nothing new enters the
+ * plugin's code (its servers and timers close, every ctx call refuses but a pending call's), and the calls that entered
+ * before keep a live ctx while they drain; at its finish (step 6, after the drain deadline) its signal fires and
+ * everything still open (requests, sockets, sleeps) is closed. A failure ends and finishes it at once (`end`).
+ */
 export class Generation {
   private live = true;
+  private done = false;
   /** Calls into the plugin's code under this generation, still running. */
   inFlight = 0;
+  /** Those calls' records, while they run. */
+  readonly records = new Set<CallRecord>();
+  /** When it ended (step 1), and until when a pending call may start a new request (the drain deadline). */
+  endedAt?: number;
+  drainUntil?: number;
   private readonly enders: (() => void)[] = [];
+  private readonly finishers: (() => void)[] = [];
   readonly controller = new AbortController();
   constructor(readonly id: number) {}
+  /** Not ended: its code may be entered. */
   get alive(): boolean { return this.live; }
+  /** Finished: its signal has fired, everything of it is closed. */
+  get finished(): boolean { return this.done; }
+  /** Runs `fn` at its end (step 1), or now when it has ended. */
   onEnd(fn: () => void): void { if (this.live) this.enders.push(fn); else fn(); }
-  end(): void {
+  /** Runs `fn` at its finish (step 6), or now when it has finished. */
+  onFinish(fn: () => void): void { if (!this.done) this.finishers.push(fn); else fn(); }
+  /** Step 1: nothing new enters; what entered before drains. `at`: the time it ended. */
+  endDraining(at?: number): void {
     if (!this.live) return;
     this.live = false;
-    this.controller.abort();
+    this.endedAt = at;
     for (const fn of this.enders.splice(0)) { try { fn(); } catch { /* a resource that will not close: nothing more to do */ } }
   }
+  /** Step 6: its signal fires, everything still open closes. */
+  finish(): void {
+    this.endDraining();
+    if (this.done) return;
+    this.done = true;
+    this.controller.abort();
+    for (const fn of this.finishers.splice(0)) { try { fn(); } catch { /* a resource that will not close: nothing more to do */ } }
+  }
+  /** Ends and finishes it at once (a failure, a timeout): nothing drains. */
+  end(): void { this.endDraining(); this.finish(); }
 }
+
+/** How long after a plugin's end a write of its own token stores is still taken from any of its continuations (§2.6 b). */
+export const REFRESH_WINDOW_MS = 60_000;
+/** How long a refused ctx call that answers with a promise waits before it rejects (parking, §2.6): a stale loop turns once a second. */
+export const PARK_MS = 1_000;
 
 /** Why a local plugin whose code changed in this run is not loaded again: Bun keeps the first code by its path. */
 /**
@@ -160,6 +211,8 @@ export interface PluginView {
   pendingUnclearable?: true;
   /** With the grant `outbound`: what its `ctx.net` sent (requests dispatched) and refused since Household started. */
   outbound?: OutboundLedger;
+  /** Wanted on, and turned on in this many seconds: its previous run is still finishing (§2.6 c). */
+  startsIn?: number;
 }
 
 /** An installed plugin that is not on now, as the owner is told a name of it needs it: its id, its label, whether it failed. */
@@ -229,6 +282,10 @@ interface Entry {
   drainFailing?: true;
   /** That failure: it gives no way to clear a bot's data (no `botData`). Finishing then forgets the rows, while it is off. */
   drainNoHook?: true;
+  /** Turned off with its token stores open to its continuations until then (§2.6 b): turned on again only after it. */
+  window?: number;
+  /** The wait for that window to close, when it was wanted on meanwhile. */
+  windowTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface Activation {
@@ -364,7 +421,13 @@ export interface PluginHostDeps {
   coreToolNames?(): Iterable<string>;
   /** Who calls a tool: whose bot-scoped data, and the role. */
   callerOf?: CallerOf;
-  timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number }>;
+  /**
+   * The host's bounds: `inFlight` is the drain deadline (calls entered before a disable drain that long at most);
+   * `refreshWindow`, how long after it a plugin's own token stores still take its writes (§2.6 b), and a re-enable waits.
+   */
+  timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number; refreshWindow: number }>;
+  /** A plugin turned on while its previous run's window was open: its window has closed now, a reload turns it on. */
+  windowClosed?(): void;
   now?: () => number;
   /**
    * Household's key-value records, for plugins' `ctx.kv` (grant `storage`): its own keys (`p.<id>.`) and those a legacy
@@ -565,6 +628,11 @@ export class PluginHost {
   private readonly now: () => number;
   /** The connector kinds Household keeps something of, as read at the start (`keptKinds`). */
   private kept: ReadonlySet<string> | undefined;
+  /** The record of the plugin call each piece of plugin code runs under (§2.6): what ctx is let through for. */
+  private readonly calls = new AsyncLocalStorage<CallRecord>();
+  /** Refused ctx promises waiting to reject (`park`), and timers waiting for a window to close: cleared at the host's stop. */
+  private readonly parked = new Set<ReturnType<typeof setTimeout>>();
+  private readonly windowTimers = new Set<ReturnType<typeof setTimeout>>();
   /** What each plugin marked for redaction, by id (`ctx.secrets.mark`). */
   private readonly slots = new Map<string, SecretSlots>();
   /** The redactor of what they marked, as of a version of it (`redact`). */
@@ -612,8 +680,8 @@ export class PluginHost {
     return { ...(this.ledgers.get(id) ?? { dispatched: 0, refused: 0 }) };
   }
 
-  private timeout(kind: "describe" | "activate" | "deactivate" | "inFlight"): number {
-    return this.deps.timeouts?.[kind] ?? { describe: DESCRIBE_TIMEOUT_MS, activate: ACTIVATE_TIMEOUT_MS, deactivate: DEACTIVATE_TIMEOUT_MS, inFlight: IN_FLIGHT_WAIT_MS }[kind];
+  private timeout(kind: "describe" | "activate" | "deactivate" | "inFlight" | "refreshWindow"): number {
+    return this.deps.timeouts?.[kind] ?? { describe: DESCRIBE_TIMEOUT_MS, activate: ACTIVATE_TIMEOUT_MS, deactivate: DEACTIVATE_TIMEOUT_MS, inFlight: IN_FLIGHT_WAIT_MS, refreshWindow: REFRESH_WINDOW_MS }[kind];
   }
 
   /** The label of a plugin, for the owner's words. */
@@ -672,32 +740,71 @@ export class PluginHost {
    * Runs `fn` (plugin code) under `gen`: refused once it has ended, counted while in flight, and its failure caught and
    * told as the plugin's (`PluginFailure`, with a ref), never its message as is, unless it is a `lib.userError`.
    */
-  call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T): T {
+  call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T, options: { drains?: boolean } = {}): T {
     const entry = this.entries.get(id);
     if (!entry || !gen?.alive) throw new HouseholdError(offWords(entry?.label ?? id));
     // In the start's parse, the plugin whose callback runs is the one in its phase: a death here is its own.
     if (this.parsing) {
       this.parsing = false;
       this.deps.marker.enter(id, "parse");
-      try { return this.call(id, gen, what, fn); } finally { this.parsing = true; this.deps.marker.leave(id); }
+      try { return this.call(id, gen, what, fn, options); } finally { this.parsing = true; this.deps.marker.leave(id); }
     }
+    // Its record goes with everything it starts (§2.6): settled once its answer has come, whatever it left running.
+    const record: CallRecord = { plugin: id, generation: gen.id, entered: this.now(), settled: false, drains: options.drains ?? true, ledger: { dispatched: 0 } };
+    const settle = () => { record.settled = true; gen.records.delete(record); gen.inFlight--; };
+    gen.records.add(record);
     gen.inFlight++;
     let async = false;
     try {
-      const result = fn();
+      const result = this.calls.run(record, fn);
       if (result && typeof (result as { then?: unknown }).then === "function") {
         async = true;
         return (result as unknown as Promise<unknown>).then(
           (value) => value,
           (error) => { throw this.callFailure(entry, what, error); },
-        ).finally(() => { gen.inFlight--; }) as T;
+        ).finally(settle) as T;
       }
       return result;
     } catch (error) {
       throw this.callFailure(entry, what, error);
     } finally {
-      if (!async) gen.inFlight--;
+      if (!async) settle();
     }
+  }
+
+  /**
+   * Whether plugin `entry`'s generation `gen` lets a ctx call of kind `what` through now (§2.6). Before its end, every
+   * one. After it, only from a call of that generation still pending (its record not settled): a new request or sleep
+   * until the drain deadline, a `kv` read or write until 60 s after the end; and, the refresh exemption (§2.6 b), a
+   * `kv-refresh` (its own token stores: a legacy connector list, a `p.<id>.` key) from any of its continuations, settled
+   * or not, for those 60 s. Nothing else.
+   */
+  private admits(entry: Entry, gen: Generation, what: "ctx" | "net" | "kv" | "kv-refresh"): boolean {
+    if (gen.alive) return true;
+    const at = this.now();
+    // Ended with no time (a failure, a timeout: ended and finished at once): nothing drains, nothing is exempt.
+    const sinceEnd = gen.endedAt === undefined ? Number.POSITIVE_INFINITY : at - gen.endedAt;
+    const record = this.calls.getStore();
+    const pending = !!record && record.plugin === entry.id && record.generation === gen.id && !record.settled;
+    if (pending) {
+      if (what === "ctx") return !gen.finished;
+      if (what === "net") return !gen.finished && at < (gen.drainUntil ?? 0);
+      return sinceEnd < this.timeout("refreshWindow");
+    }
+    return what === "kv-refresh" && sinceEnd < this.timeout("refreshWindow");
+  }
+
+  /**
+   * A refused ctx call that answers with a promise (`net.fetch`, `net.socket`, `timers.sleep`): it rejects only after
+   * `PARK_MS`, on a timer that holds nothing up, so a stale loop that catches and retries turns once a second instead of
+   * spinning. At the host's stop these timers are cleared and their promises left as they are (`stopAll`).
+   */
+  private park<T>(error: Error): Promise<T> {
+    return new Promise<T>((_, reject) => {
+      const timer = setTimeout(() => { this.parked.delete(timer); reject(error); }, PARK_MS);
+      timer.unref?.();
+      this.parked.add(timer);
+    });
   }
 
   private callFailure(entry: Entry, what: string, error: unknown): Error {
@@ -1201,7 +1308,9 @@ export class PluginHost {
       return;
     }
     const gen = new Generation(++this.generations);
-    entry.describeGen!.onEnd(() => gen.end());
+    // Its describe-generation's end and finish are this one's too (a failure ends both at once; a disable drains).
+    entry.describeGen!.onEnd(() => gen.endDraining(entry.describeGen?.endedAt));
+    entry.describeGen!.onFinish(() => gen.finish());
     const activation: Activation = { gen, contributions: {}, servers: new Set(), listeners: [], wrappers: new WeakMap(), leaving: [] };
     entry.activation = activation;
     gen.onEnd(() => { for (const server of activation.servers) void server.stop(); });
@@ -1281,11 +1390,16 @@ export class PluginHost {
   /** Its `ctx`, bound to the activation's generation: every call refused once it has ended. */
   private context(entry: Entry, activation: Activation): PluginContext {
     const { gen } = activation;
-    const live = () => { if (!gen.alive) throw new HouseholdError(offWords(entry.label)); };
+    const off = () => new HouseholdError(offWords(entry.label));
+    // Live, or a call that entered before the end and is still pending (draining, §2.6): refused otherwise.
+    const live = () => { if (!this.admits(entry, gen, "ctx")) throw off(); };
+    // What would start something new of the plugin's own (a timer, a listener): refused from its end on, drained or not.
+    const strict = () => { if (!gen.alive) throw off(); };
     const manifest = entry.manifest!;
-    // The log alone stays open past the generation's end, while the disable protocol is under way (`disabling`).
+    // The log stays open past the generation's end for the calls that drain, and while the disable protocol is under
+    // way (`disabling`), so a plugin may say what it has to say as it lets go.
     const lineOf = (message: string) => {
-      if (!gen.alive && !this.disabling.has(activation)) throw new HouseholdError(offWords(entry.label));
+      if (!this.admits(entry, gen, "ctx") && !this.disabling.has(activation)) throw off();
       let line: string;
       try { line = this.redact(String(message)).slice(0, 2000); } catch { line = "(a line withheld: it could not be redacted)"; }
       return `plugin ${entry.id}: ${line}`;
@@ -1319,7 +1433,7 @@ export class PluginHost {
       lib: this.lib,
       settings: {
         get: () => { live(); return { ...entry.settings }; },
-        onChange: (listener) => { live(); activation.listeners.push(listener); },
+        onChange: (listener) => { strict(); activation.listeners.push(listener); },
       },
       houses: {
         list: () => { live(); return this.deps.houses().map((house) => ({ name: house.name, bots: house.pets.map((pet) => pet.name) })); },
@@ -1332,7 +1446,7 @@ export class PluginHost {
       },
       timers: {
         timeout: (fn, ms) => {
-          live();
+          strict();
           const timer = setTimeout(timerCallback(() => { timers.delete(cancel); fn(); }), ms);
           timer.unref?.();
           const cancel = () => { clearTimeout(timer); timers.delete(cancel); };
@@ -1340,20 +1454,21 @@ export class PluginHost {
           return cancel;
         },
         interval: (fn, ms) => {
-          live();
+          strict();
           const timer = setInterval(timerCallback(fn), Math.max(ms, 10));
           timer.unref?.();
           const cancel = () => { clearInterval(timer); timers.delete(cancel); };
           timers.add(cancel);
           return cancel;
         },
+        sleep: (ms, signal) => this.sleep(entry, gen, ms, signal),
       },
       // Redaction (§2.4): never refused, never failing; a value marked after the end is redacted all the same.
       secrets: Object.freeze({ mark: (slot: string, value: string, expiresAt?: number) => { try { this.slotsOf(entry.id).mark(slot, value, expiresAt); } catch { /* a mark never fails */ } } }),
       ...(manifest.hostEnv?.length ? { hostEnv: this.hostEnvOf(entry, manifest.hostEnv) } : {}),
       ...(manifest.grants.includes("storage") && this.deps.storage ? { storage: this.storageOf(entry, activation) } : {}),
-      ...(manifest.grants.includes("storage") && this.deps.kv ? { kv: this.kvOf(entry, live) } : {}),
-      ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, live) } : {}),
+      ...(manifest.grants.includes("storage") && this.deps.kv ? { kv: this.kvOf(entry, gen) } : {}),
+      ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, strict) } : {}),
     };
     return ctx;
   }
@@ -1373,6 +1488,25 @@ export class PluginHost {
     return Object.freeze(values);
   }
 
+  /**
+   * `ctx.timers.sleep` (§2.5, §2.6): resolves after `ms` (as a timer may wait it), rejects when `signal` aborts or the
+   * generation finishes (its signal fires at the drain's end). After its end, a call that is not draining is refused
+   * and parks (`park`).
+   */
+  private sleep(entry: Entry, gen: Generation, ms: number, signal?: AbortSignal): Promise<void> {
+    const off = new HouseholdError(offWords(entry.label));
+    if (!this.admits(entry, gen, "net")) return this.park(off);
+    return new Promise<void>((resolve, reject) => {
+      const done = () => { signal?.removeEventListener("abort", abort); gen.controller.signal.removeEventListener("abort", abort); };
+      const timer = setTimeout(() => { done(); resolve(); }, timerMs(Number(ms)));
+      timer.unref?.();
+      const abort = () => { clearTimeout(timer); done(); reject(signal?.aborted ? signal.reason : off); };
+      if (signal?.aborted || gen.finished) { abort(); return; }
+      signal?.addEventListener("abort", abort, { once: true });
+      gen.controller.signal.addEventListener("abort", abort, { once: true });
+    });
+  }
+
   /** `ctx.net`: `listen` with the grant `listen`, `fetch` and `socket` with the grant `outbound` (app/plugin-net.ts). */
   private netOf(entry: Entry, activation: Activation, live: () => void): PluginNet {
     const { gen } = activation;
@@ -1388,7 +1522,13 @@ export class PluginHost {
         label: entry.label,
         entries: manifest.outbound ?? [],
         alive: () => gen.alive,
-        onEnd: (fn) => gen.onEnd(fn),
+        // A new request after the end: from a call still draining, until the drain deadline; any other parks (§2.6).
+        admit: () => this.admits(entry, gen, "net"),
+        park: (error) => this.park(error),
+        // What it dispatched, counted for the call it runs under too (the outcome rules' ledger, §2.2 step 8).
+        dispatched: () => { const record = this.calls.getStore(); if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },
+        // Everything still open closes at the drain's end (its finish, step 6), not at its end.
+        onEnd: (fn) => gen.onFinish(fn),
         offWords: () => offWords(entry.label),
         redact: (text) => this.redact(text),
         enter: (what, fn) => {
@@ -1409,9 +1549,17 @@ export class PluginHost {
    * legacy grant names; `list` only a prefix inside its own or a granted prefix, so an exact key granted is never listed
    * with its neighbours. Matching is literal. A connector list it was granted is stored only fail-closed (N1).
    */
-  private kvOf(entry: Entry, live: () => void): PluginKv {
+  private kvOf(entry: Entry, gen: Generation): PluginKv {
     const kv = this.deps.kv!;
     const own = `p.${entry.id}.`;
+    // After the end: a call still pending writes until 60 s after it; its own token stores (a `p.<id>.` key, a legacy
+    // connector list) take a read or a write from any continuation for those 60 s (§2.6 b: a shared refresh promise's).
+    // Refused, a call throws: a loop's catch then sleeps, which parks.
+    const gate = (key: string) => {
+      const refresh = key.startsWith(own) || this.deps.connectorLists?.has(key) === true;
+      if (!this.admits(entry, gen, refresh ? "kv-refresh" : "kv")) throw new HouseholdError(offWords(entry.label));
+    };
+    const live = () => { if (!this.admits(entry, gen, "kv")) throw new HouseholdError(offWords(entry.label)); };
     const grant = this.deps.legacy?.[entry.id]?.kv;
     const keys = new Set(grant?.keys ?? []);
     const prefixes = grant?.prefixes ?? [];
@@ -1423,10 +1571,10 @@ export class PluginHost {
       return key;
     };
     return Object.freeze({
-      get: (key: string) => { live(); return kv.get(keyOf(key)); },
+      get: (key: string) => { const name = keyOf(key); gate(name); return kv.get(name); },
       set: (key: string, value: string) => {
-        live();
         const name = keyOf(key);
+        gate(name);
         if (typeof value !== "string") throw refused("may store text only");
         if (Buffer.byteLength(value, "utf8") > KV_VALUE_MAX_BYTES) throw refused(`may store at most ${KV_VALUE_MAX_BYTES / 1024 / 1024} MiB under one key`);
         const shape = this.deps.connectorLists?.get(name);
@@ -1452,9 +1600,10 @@ export class PluginHost {
   private storageOf(entry: Entry, activation: Activation): PluginSql {
     const { gen } = activation;
     const off = () => offWords(entry.label);
-    const live = () => { if (!gen.alive) throw new HouseholdError(off()); };
+    // A call draining still reaches its tables until the drain's end (§2.6), when the handle closes.
+    const live = () => { if (!this.admits(entry, gen, "ctx")) throw new HouseholdError(off()); };
     const handle = this.deps.storage!.open(this.scopeOf(entry), off);
-    gen.onEnd(() => handle.close());
+    gen.onFinish(() => handle.close());
     return Object.freeze({
       run: (sql: string, params?: unknown[]) => { live(); return handle.run(sql, params); },
       query: <Row = unknown>(sql: string) => {
@@ -1510,7 +1659,8 @@ export class PluginHost {
           address,
           keepOpen: (seconds: number) => { try { bun?.timeout(request, whole(seconds, 1, LISTEN_IDLE_MAX_S, idle)); } catch { /* a connection already gone */ } },
         });
-        return this.call(entry.id, gen, "a request to its server", () => fetch(request, connection));
+        // A request to its own server does not hold the drain open: the server's close answers it (P3 §3.4).
+        return this.call(entry.id, gen, "a request to its server", () => fetch(request, connection), { drains: false });
       }),
     });
     const bound = server.port ?? port;
@@ -1984,6 +2134,8 @@ export class PluginHost {
       const settingsFixed = entry.state === "failed" && entry.settingsFailed !== undefined && entry.settingsFailed !== settingsKey(wanted.settings);
       if (!running && wanted.on && (!was || entry.state !== "failed" || settingsFixed)) {
         if (entry.state === "failed" && entry.breaker) continue;
+        // Its previous run's window is still open (§2.6 c): never two generations writing the same token stores.
+        if (this.waitsForWindow(entry)) continue;
         if (settingsFixed) this.deps.log.info(`plugin ${entry.label}: its settings in household.yaml changed: trying it again`);
         const ok = await this.enable(entry, wanted.settings);
         if (ok) done.push(`plugin ${entry.label} turned on`);
@@ -2039,6 +2191,26 @@ export class PluginHost {
       try { this.deps.records.markUnclearable?.(entry.id, !hook); } catch { /* the records cannot be written: known until the restart */ }
       throw error;
     }
+  }
+
+  /**
+   * Whether `entry` must wait before it is turned on again: its previous run's continuations may still write its own
+   * token stores (§2.6 b) until its window closes. Then a reload is asked for (`windowClosed`), which turns it on.
+   */
+  private waitsForWindow(entry: Entry): boolean {
+    const left = (entry.window ?? 0) - this.now();
+    if (left <= 0) { delete entry.window; return false; }
+    if (!entry.windowTimer) {
+      const timer = setTimeout(() => {
+        this.windowTimers.delete(timer);
+        delete entry.windowTimer;
+        try { this.deps.windowClosed?.(); } catch { /* the reload will come with the next change */ }
+      }, left + 10);
+      timer.unref?.();
+      entry.windowTimer = timer;
+      this.windowTimers.add(timer);
+    }
+    return true;
   }
 
   /** Its settings as the config has them now; its listeners told when they changed. */
@@ -2098,11 +2270,24 @@ export class PluginHost {
     const hadActivation = !!activation?.gen.alive;
     // Its log stays open while it lets go (its abort handlers, deactivate), closed once this protocol is over.
     if (hadActivation && activation) this.disabling.add(activation);
-    activation?.gen.end();
-    own.describeGen?.end();
+    // Step 1 (§2.6): nothing new enters its code; the calls that entered before keep a live ctx while they drain (their
+    // kv writes land; new requests until the drain deadline). Nothing plugin-visible is aborted yet.
+    const endedAt = this.now();
+    const until = endedAt + this.timeout("inFlight");
+    if (activation) activation.gen.drainUntil = until;
+    activation?.gen.endDraining(endedAt);
+    own.describeGen?.endDraining(endedAt);
     if (hadActivation) {
-      const until = this.now() + this.timeout("inFlight");
-      while (((activation?.gen.inFlight ?? 0) > 0 || (own.describeGen?.inFlight ?? 0) > 0) && this.now() < until) await Bun.sleep(20);
+      // Draining: until every call that holds it open has settled (a request to its own server does not), or the deadline.
+      const draining = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drains && !record.settled);
+      while ((draining(activation?.gen) || draining(own.describeGen)) && this.now() < until) await Bun.sleep(20);
+    }
+    // Step 6: its signal fires (and each pending call's), everything still open closes (requests, sockets, sleeps).
+    own.describeGen?.finish();
+    activation?.gen.finish();
+    // Its own token stores take a continuation's write for a while yet (§2.6 b): turned on again only once that is over.
+    if (hadActivation && own.manifest?.grants.includes("storage") && this.deps.kv) own.window = endedAt + this.timeout("refreshWindow");
+    if (hadActivation) {
       const deactivate = own.module?.deactivate;
       if (deactivate) {
         try { await timed(Promise.resolve().then(() => deactivate()), this.timeout("deactivate"), "deactivate did not finish within its time"); }
@@ -2150,9 +2335,15 @@ export class PluginHost {
     return breaker;
   }
 
-  /** Stops every plugin (Household stops): each one's disable protocol. */
+  /**
+   * Stops every plugin (Household stops): each one's disable protocol. Then the refused promises still parked are left
+   * unsettled, their timers cleared (no rejection fires into whatever runs after), and so are the waits for a window.
+   */
   async stopAll(): Promise<void> {
     for (const entry of this.sorted()) if (entry.describeGen?.alive) await this.disable(entry);
+    for (const timer of [...this.parked, ...this.windowTimers]) clearTimeout(timer);
+    this.parked.clear();
+    this.windowTimers.clear();
   }
 
   // ---- what is shown -------------------------------------------------------------------------------------------------
@@ -2172,6 +2363,7 @@ export class PluginHost {
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(manifest?.grants.includes("outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),
+        ...(entry.wanted && !entry.describeGen?.alive && (entry.window ?? 0) > this.now() ? { startsIn: Math.ceil(((entry.window ?? 0) - this.now()) / 1000) } : {}),
         ...(entry.drainFailed || entry.drainFailing ? { pendingFailing: true as const } : {}),
         ...(((entry.drainFailed || entry.drainFailing) && entry.drainNoHook) || (!entry.activation?.gen.alive && this.unclearableRows(entry.id)) ? { pendingUnclearable: true as const } : {}),
       };

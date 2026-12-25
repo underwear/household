@@ -37,7 +37,7 @@ export interface PluginsView {
 /** What turning a plugin on or off came to: it on its own row, and what was done ("tried again": the breaker's mark cleared). */
 export interface PluginToggleView {
   plugin: PluginView;
-  done: "turned on" | "tried again" | "turned off" | "waits for a restart" | "turned on, but it failed";
+  done: "turned on" | "tried again" | "turned off" | "waits for a restart" | "turned on, but it failed" | `turning on in ${number} s: the previous run is still finishing`;
   /** The reload goes on past the wait (it starts bots): its result is the log's. */
   applying?: true;
 }
@@ -248,7 +248,10 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const now = viewOf(id)!;
         // On in household.yaml, but not running: said so, never as if it were (a restart to load its new code, or its failure).
         const done: PluginToggleView["done"] = state.applying ? (failed || breaker ? "tried again" : "turned on")
-          : now.reason === RESTART_WORDS ? "waits for a restart" : now.state === "failed" ? "turned on, but it failed" : failed || breaker ? "tried again" : "turned on";
+          : now.reason === RESTART_WORDS ? "waits for a restart" : now.state === "failed" ? "turned on, but it failed"
+          // Its previous run still finishing (p4-design.md §2.6 c): on as soon as it has, by a reload of its own.
+          : now.startsIn !== undefined && now.state === "disabled" ? `turning on in ${now.startsIn} s: the previous run is still finishing`
+          : failed || breaker ? "tried again" : "turned on";
         return json({ plugin: now, done, ...state } satisfies PluginToggleView);
       }
       await deps.config.setPlugin(id, { enabled: false });

@@ -155,7 +155,10 @@ function net(options: NetOptions = {}) {
     label: "Fixture",
     entries: (options.hosts ?? DECLARED).map(entry),
     alive: () => gen.alive,
-    onEnd: (fn) => gen.onEnd(fn),
+    // No draining here (the host's, test/app/plugin-drain-p4.test.ts): a call after the end is refused at once.
+    admit: () => gen.alive,
+    park: (error) => Promise.reject(error),
+    onEnd: (fn) => gen.onFinish(fn),
     offWords: () => "plugin Fixture is turned off",
     redact: (text) => text.replaceAll("s3cretvalue", "[redacted]"),
     enter: (what, fn) => { if (!gen.alive) return; try { fn(); } catch (error) { failures.push(`${what}: ${(error as Error).message}`); } },
