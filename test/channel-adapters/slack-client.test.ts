@@ -20,8 +20,8 @@ function pluginShaped(): SlackTransport {
   return {
     fetch: bun.fetch,
     async socket(url) {
-      const { send, close, onMessage, onClose } = await bun.socket(url);
-      return { send, close, onMessage, onClose } satisfies SlackSocket;
+      const socket = await bun.socket(url);
+      return { protocol: socket.protocol, send: socket.send, close: socket.close, onMessage: socket.onMessage, onClose: socket.onClose } satisfies SlackSocket;
     },
   };
 }
@@ -205,3 +205,46 @@ test("Web API: a call that takes too long is request_failed; file redirects fail
   await expect(channel.sendAttachment({ id: "inbox", kind: "house-inbox", title: "Inbox" }, { kind: "document", name: "a.txt", bytes: new Uint8Array([1]) })).rejects.toThrow("Slack file upload failed");
   expect(fake.http.map(request => request.path)).not.toContain("/api/files.completeUploadExternal");
 }, 10_000);
+
+test("the transport bounds as ctx.net does: a body past maxBytes, a message past maxMessageBytes (1009)", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request, server) {
+      if (new URL(request.url).pathname === "/link") { server.upgrade(request); return undefined; }
+      return new Response("x".repeat(2048));
+    },
+    websocket: { open(ws) { ws.send("small"); ws.send("y".repeat(2048)); }, message() {} },
+  });
+  stops.push(() => server.stop(true));
+  const transport = bunTransport();
+  expect(await (await transport.fetch(`http://127.0.0.1:${server.port}/`, { maxBytes: 2048 })).text()).toHaveLength(2048);
+  await expect((await transport.fetch(`http://127.0.0.1:${server.port}/`, { maxBytes: 1000 })).text()).rejects.toThrow("larger than 1000 bytes");
+  const socket = await transport.socket(`ws://127.0.0.1:${server.port}/link`, { maxMessageBytes: 1000 });
+  expect(socket.protocol).toBe("");
+  const got: (string | Uint8Array)[] = [];
+  let closed: number | undefined;
+  socket.onMessage(data => got.push(data));
+  socket.onClose(code => { closed = code; });
+  await waitFor(() => closed !== undefined);
+  expect(got).toEqual(["small"]);
+  expect(closed).toBe(1009);
+}, 10_000);
+
+test("a Slack download over 20 MB is refused by the channel's own cap, as before, not cut by the transport's", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  const file = Buffer.alloc(22 * 1024 * 1024);
+  const files = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(file) });
+  stops.push(() => files.stop(true));
+  const big: SlackTransport = {
+    fetch: (url, init) => bunTransport().fetch(String(url).replace("https://files.slack.com", `http://127.0.0.1:${files.port}`), init),
+    socket: url => bunTransport().socket(url),
+  };
+  const bot = new SlackBot({ token: BOT, appToken: APP, state: new Map(), log: { info() {}, error() {} }, api: new SlackWebApi(BOT, fake.api), socket: () => ({ on() {}, start: async () => {}, disconnect: async () => {} }), transport: big });
+  const channel = new SlackChannel(bot, "TTEST:DTEST");
+  channel.start(async () => {});
+  stops.push(() => channel.stop());
+  const download = channel.download({ kind: "document", file: "slack.TTEST.DTEST.file.F0FILE1" as never, size: 1 }, new AbortController().signal);
+  await expect(download).rejects.toBeInstanceOf(DownloadRefused);
+  await expect(download).rejects.toThrow("Slack file exceeds 20 MB");
+}, 20_000);
