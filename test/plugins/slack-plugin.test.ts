@@ -19,7 +19,7 @@ import { slackHost } from "./slack-kit";
 import { pluginLib } from "../../src/app/plugin-host";
 import type { PluginFetchInit, PluginSocket, PluginSocketOptions } from "../../src/core/plugin";
 import { staticBotTokenCheck } from "../../src/plugins/slack/kind.ts";
-import { netTransport } from "../../src/plugins/slack/transport.ts";
+import { netTransport, SOCKET_HOSTS } from "../../src/plugins/slack/transport.ts";
 
 /*
  * Slack's messenger as a bundled plugin (p4-design.md §4.11, P4.3b), through its host and core's openChannels as a daemon
@@ -161,24 +161,34 @@ test("its manifest connects to exactly Slack's four hosts, port 443: the Web API
   expect(manifest.household.outbound.hosts).toEqual(["slack.com", "files.slack.com", "wss-primary.slack.com", "wss-backup.slack.com"]);
   const validated = validateManifest(slackManifest, { version: VERSION, reservedIds: new Set(), bundled: true });
   expect(validated.outbound).toEqual(["slack.com", "files.slack.com", "wss-primary.slack.com", "wss-backup.slack.com"].map((host) => ({ host, port: 443, wildcard: false })));
+  // The Socket Mode hosts its client takes are the manifest's, exactly.
+  expect([...SOCKET_HOSTS]).toEqual(manifest.household.outbound.hosts.filter((host) => host.startsWith("wss-")));
   // Its records are Slack's messenger's alone: the Slack connector's list (`house.connectors.slack.v1`) is never its.
   expect(LEGACY_GRANTS.slack).toEqual({ kv: { prefixes: ["slack."] } });
   expect("house.connectors.slack.v1".startsWith("slack.")).toBe(false);
 });
 
-test("a Socket Mode host Slack would hand out that the manifest does not name is refused before anything is dialed: the channel says Slack can't be reached", async () => {
+test("a Socket Mode host Slack hands out that the manifest does not name is refused before anything is dialed: logged once by its host alone, and the channel says Household needs an update, not that Slack is down", async () => {
   const fake = fakeSlack({ socketUrl: () => `wss://wss-tertiary.slack.com/link/?ticket=${TICKET}` });
   stops.push(() => fake.stop());
-  const sk = await slackHost(fake.port);
+  const lines: string[] = [];
+  const sk = await slackHost(fake.port, { log: lines });
   stops.push(() => sk.stop());
   const channel = sk.host.messengers()[0]!.reconcile([{ id: `work/${channelKey(dm)}`, house: workspace() as never, key: channelKey(dm), config: dm }], new Set()).get(`work/${channelKey(dm)}`)!.channel!;
   channel.start(async () => {});
   stops.push(() => channel.stop());
-  await waitFor(() => sk.host.outboundLedger("slack").refused > 0, 5_000);
-  expect(fake.sockets).toEqual([]);
+  // Slack is asked again (it may hand out a host the plugin takes): the host is said once, however often it comes.
+  await waitFor(() => fake.http.filter((call) => call.path === "/api/apps.connections.open").length >= 2, 15_000);
   await waitFor(() => channel.readerProblem?.() !== undefined, 5_000);
-  expect(channel.readerProblem!()).toContain("Slack");
-});
+  const said = "Slack handed out Socket Mode host wss-tertiary.slack.com, which this Household's Slack plugin doesn't connect to";
+  expect(channel.readerProblem!()).toBe(`${said}: Household needs an update to connect (Slack itself answers); it keeps trying`);
+  expect(lines.filter((line) => line.includes("wss-tertiary"))).toEqual([`ERROR plugin slack: ${said}`]);
+  expect(lines.join("\n")).not.toContain(TICKET);
+  expect(lines.join("\n")).not.toContain("can't be reached");
+  // Nothing was dialed: no socket opened, and ctx.net was never asked for that host.
+  expect(fake.sockets).toEqual([]);
+  expect(sk.host.outboundLedger("slack").refused).toBe(0);
+}, 20_000);
 
 test("its tokens and the Socket Mode ticket are marked for redaction: Household's lines never show them", async () => {
   const { fake, sk, open } = await plugin();

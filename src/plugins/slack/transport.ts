@@ -11,6 +11,12 @@ import type { PluginNet } from "../../plugin-api/index.ts";
  * client takes only there), and the WebSocket hosts `apps.connections.open` answers with (`wss-primary.slack.com`,
  * `wss-backup.slack.com`).
  */
+/**
+ * The Socket Mode hosts the plugin connects to: those its manifest declares (QA saw Slack hand out these two alone). One
+ * Slack hands out beyond them is refused before anything is dialed, and said as needing an update of Household.
+ */
+export const SOCKET_HOSTS: readonly string[] = ["wss-primary.slack.com", "wss-backup.slack.com"];
+
 export interface SlackFetchInit {
   method?: string;
   headers?: Record<string, string>;

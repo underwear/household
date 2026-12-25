@@ -266,10 +266,10 @@ function toFake(fake: ReturnType<typeof fakeSlack>, opened: string[] = []): Slac
   };
 }
 
-test("against Slack's own Web API, only wss URLs on a host under slack.com are opened; the others are an error, never quoted", async () => {
+test("against Slack's own Web API, only wss URLs on the Socket Mode hosts the plugin declares are opened; the others are an error naming the host alone, never the URL", async () => {
   const fake = fakeSlack();
   stops.push(() => fake.stop());
-  const handed = ["ws://wss-primary.slack.com/link/?ticket=t0", "wss://evil.example/link/?ticket=t1", "wss://slack.com.evil.example/link/?ticket=t2", "wss://u:p@wss-primary.slack.com/link/?ticket=t3", "wss://slack.com/link/?ticket=t4", "wss://wss-backup.slack.com/link/?ticket=t5"];
+  const handed = ["ws://wss-primary.slack.com/link/?ticket=t0", "wss://evil.example/link/?ticket=t1", "wss://slack.com.evil.example/link/?ticket=t2", "wss://u:p@wss-primary.slack.com/link/?ticket=t3", "wss://slack.com/link/?ticket=t4", "wss://wss-tertiary.slack.com/link/?ticket=t5", "wss://wss-primary.slack.com:8443/link/?ticket=t6", "not a url", "wss://wss-backup.slack.com/link/?ticket=t8"];
   let asked = 0;
   fake.on("apps.connections.open", () => ({ ok: true, url: handed[asked++] }));
   const opened: string[] = [];
@@ -280,7 +280,9 @@ test("against Slack's own Web API, only wss URLs on a host under slack.com are o
   await socket.start();
   expect(opened).toEqual(["wss-backup.slack.com"]);
   expect(socket.host).toBe("wss-backup.slack.com");
-  expect(errors.map(String)).toEqual(Array(5).fill("Error: Slack answered with a socket URL that is not Slack's"));
+  const said = (host: string) => `Error: Slack handed out Socket Mode host ${host}, which this Household's Slack plugin doesn't connect to`;
+  expect(errors.map(String)).toEqual([said("wss-primary.slack.com"), said("evil.example"), said("slack.com.evil.example"), said("wss-primary.slack.com"), said("slack.com"), said("wss-tertiary.slack.com"), said("wss-primary.slack.com"), said("(an address that is no host name)")]);
+  expect(JSON.stringify(errors.map(String))).not.toMatch(/ticket|t\d/);
 });
 
 test("every hello says its host; the bot logs each new Socket Mode host once, for QA's list of hosts", async () => {

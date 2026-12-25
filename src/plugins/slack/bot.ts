@@ -4,7 +4,7 @@ import { SlackWebApi } from "./api.ts";
 import type { SlackIdentity } from "./kind.ts";
 import type { SlackPayload } from "./events.ts";
 import type { SlackRuntime } from "./runtime.ts";
-import { SlackAppTokenRefused, SlackSocketMode, type SocketClient } from "./socket.ts";
+import { SlackAppTokenRefused, SlackSocketHostRefused, SlackSocketMode, type SocketClient } from "./socket.ts";
 import type { SlackTransport } from "./transport.ts";
 export type { SocketClient } from "./socket.ts";
 
@@ -57,6 +57,12 @@ export class SlackBot {
    * once as it goes down, and again only once it is back (an outage tries again every 30 s at most: never a line each).
    */
   private down?: string;
+  /**
+   * Why the socket cannot connect until Household is updated: Slack hands out a Socket Mode host the plugin does not
+   * connect to (never an outage); each such host said in the log once.
+   */
+  private unsupported?: string;
+  private readonly unsupportedHosts = new Set<string>();
   constructor(readonly options: SlackBotOptions) {
     this.runtime = options.runtime;
     this.transport = options.runtime.transport;
@@ -74,7 +80,7 @@ export class SlackBot {
     }).catch(error => { this.identity = undefined; throw error; });
   }
   /** Why this bot's channels do not receive now: Slack refused its app-level token, or can't be reached. Undefined: they receive. */
-  problem(): string | undefined { return this.refused ?? this.down; }
+  problem(): string | undefined { return this.refused ?? this.unsupported ?? this.down; }
   /** An upload's host, said in the log the first time it is seen. */
   uploadingTo(host: string): void {
     if (this.uploadHosts.has(host)) return;
@@ -88,6 +94,12 @@ export class SlackBot {
     this.refused = problem;
     this.runtime.log.error(problem);
   }
+  /** Slack handed out a Socket Mode host the plugin does not connect to: its host said once, the channel's problem until a socket is up. */
+  private hostRefused(error: SlackSocketHostRefused): void {
+    const host = error.host ?? "(an address that is no host name)";
+    if (!this.unsupportedHosts.has(host)) { this.unsupportedHosts.add(host); this.runtime.log.error(error.message); }
+    this.unsupported = `${error.message}: Household needs an update to connect (Slack itself answers); it keeps trying`;
+  }
   /** The socket is down for now, for `problem`: said when that is new (not each try), the channel's problem until it is back. */
   private wentDown(problem: string): void {
     if (this.down === problem) return;
@@ -98,6 +110,7 @@ export class SlackBot {
   private connected(host: string | undefined): void {
     if (this.refused) { this.refused = undefined; this.runtime.log.info("Slack accepts the app-level token again"); }
     if (this.down) { this.down = undefined; this.runtime.log.info("Slack is reachable again: Socket Mode connected"); }
+    this.unsupported = undefined;
     if (host === undefined) return;
     if (this.socketHosts.has(host)) return;
     this.socketHosts.add(host);
@@ -116,6 +129,7 @@ export class SlackBot {
     this.identity = undefined;
     this.refused = undefined;
     this.down = undefined;
+    this.unsupported = undefined;
     this.options.releaseIdentity?.(this);
   }
   /** Its socket closed and no reconnect waiting: the plugin is turned off (or Household stops), or its last chat left. */
@@ -139,6 +153,7 @@ export class SlackBot {
     socket.on("error", (error: unknown) => {
       if (this.generation !== generation) return;
       if (error instanceof SlackAppTokenRefused) this.refusedBy(error);
+      else if (error instanceof SlackSocketHostRefused) this.hostRefused(error);
       else this.wentDown(UNREACHABLE);
     });
     socket.on("connected", (host: unknown) => { if (this.generation === generation) this.connected(typeof host === "string" ? host : undefined); });

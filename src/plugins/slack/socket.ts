@@ -1,7 +1,7 @@
 import type { Cancel } from "../../plugin-api/index.ts";
 import { slackCall, SLACK_API } from "./api.ts";
 import type { SlackRuntime } from "./runtime.ts";
-import type { SlackSocket, SlackTransport } from "./transport.ts";
+import { SOCKET_HOSTS, type SlackSocket, type SlackTransport } from "./transport.ts";
 
 /**
  * A Socket Mode client as a SlackBot drives it: its events (`slack_event`; `error`; `connected`, with the host, at every
@@ -60,6 +60,21 @@ export class SlackAppTokenRefused extends Error {
 }
 /** Slack could not be asked for a socket: unreachable, timed out, or an HTTP error. */
 export class SlackSocketUnavailable extends Error {}
+/**
+ * Slack handed out a socket URL on a host this plugin does not connect to (`host`: its name as a URL reads it, or
+ * undefined when it has none worth saying): nothing was dialed. Never the URL, whose ticket opens a socket.
+ */
+export class SlackSocketHostRefused extends Error {
+  constructor(readonly host: string | undefined) { super(`Slack handed out Socket Mode host ${host ?? "(an address that is no host name)"}, which this Household's Slack plugin doesn't connect to`); }
+}
+
+/** A socket URL's host name as it may be said: a plain DNS name, else undefined (never anything of its path or query). */
+function sayableHost(url: string): string | undefined {
+  try {
+    const host = new URL(url).hostname;
+    return /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/.test(host) ? host : undefined;
+  } catch { return undefined; }
+}
 
 interface Connection {
   socket: SlackSocket;
@@ -197,9 +212,10 @@ export class SlackSocketMode implements SocketClient {
       const outcome = await slackCall(this.transport, this.base, this.appToken, "apps.connections.open", {}, this.timeoutMs);
       if (!this.current(generation)) return undefined;
       if (outcome.kind === "ok" && typeof outcome.data.url === "string" && outcome.data.url) {
-        if (this.slacks(outcome.data.url)) { this.failures = 0; this.marked(outcome.data.url); return outcome.data.url; }
-        // Never the URL itself: its ticket opens a socket.
-        this.emit("error", new Error("Slack answered with a socket URL that is not Slack's"));
+        this.marked(outcome.data.url);
+        if (this.slacks(outcome.data.url)) { this.failures = 0; return outcome.data.url; }
+        // Never the URL itself, only its host: its ticket opens a socket. Asked again: Slack may hand out a host it takes.
+        this.emit("error", new SlackSocketHostRefused(sayableHost(outcome.data.url)));
       }
       if (outcome.kind === "refused" && typeof outcome.error === "string" && FOR_GOOD.has(outcome.error)) throw new SlackAppTokenRefused(outcome.error);
       if (outcome.kind === "http" || outcome.kind === "request") throw new SlackSocketUnavailable("Slack could not be asked for a Socket Mode connection");
@@ -211,12 +227,15 @@ export class SlackSocketMode implements SocketClient {
     }
   }
 
-  /** Whether a socket URL may be opened: any, against a Web API of the caller's; else wss on a host under slack.com. */
+  /**
+   * Whether a socket URL may be opened: any, against a Web API of the caller's; else wss on one of the Socket Mode hosts
+   * the plugin declares (`SOCKET_HOSTS`), the only ones `ctx.net` would connect to.
+   */
   private slacks(url: string): boolean {
     if (!this.slackOnly) return true;
     try {
-      const { protocol, hostname, username, password } = new URL(url);
-      return protocol === "wss:" && !username && !password && hostname.endsWith(".slack.com");
+      const { protocol, hostname, username, password, port } = new URL(url);
+      return protocol === "wss:" && !username && !password && !port && SOCKET_HOSTS.includes(hostname);
     } catch { return false; }
   }
 
