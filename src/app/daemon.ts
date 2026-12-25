@@ -121,7 +121,7 @@ import { coalesced } from "./coalesced";
 import { codeSignin, configKeys, deviceSignin, forgetSignin, keepersOf, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
-import { ChannelRegistry, channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
+import { ChannelRegistry, channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, liveMap, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery, PAUSED_FENCE } from "./delivery";
 import { Dialogs } from "./dialogs";
@@ -152,7 +152,7 @@ import { messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
-import { pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
+import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
@@ -200,10 +200,8 @@ export interface DaemonDeps {
   /** Where the pets' history searches run, off the daemon's connection. */
   history: HistorySearch;
   openChannels: OpenChannels;
-  /** What checks the channel kinds' fields a form gives (a bot token: its shape, with Telegram). */
+  /** What checks core's channel kinds' fields a form gives (a Slack app's tokens, with Slack). */
   channelChecks: ChannelChecks;
-  /** The Telegram Bot API the web's setup asks (a fake one in tests); Telegram's when not given. */
-  telegramApi?: string;
   /** The web UI's signed-in browsers. */
   sessions: SessionStore;
   /** The web UI's files, built at the start. A failure leaves the UI off, nothing else. */
@@ -1009,7 +1007,7 @@ export async function startDaemon(deps: DaemonDeps) {
   // One reader per messenger bot (`BotReservations`), and what the config as last written gives a channel or an inbox
   // (`WrittenBots`): a list of a bot's groups or the setup's wait never gets the lock of a bot so given, and stops the
   // moment a config write gives it so (`followWrittenConfig`, whatever wrote it).
-  const writtenBots = deps.writtenBots ?? new WrittenBots();
+  const writtenBots = deps.writtenBots ?? new WrittenBots(channelRegistry);
   const reservations = deps.reservations ?? new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
   await followWrittenConfig(config, writtenBots, reservations).catch(() => undefined); // a config that cannot be read: the first reload says so
   /**
@@ -1280,7 +1278,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const features = new FeatureRegistry(() => plugins.switches());
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
   // their kinds' channels (`openChannels`, through this registry).
-  channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind), needs: (kind) => plugins.offOwner("kind", kind) });
+  channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind), needs: (kind) => plugins.offOwner("kind", kind), checks: () => plugins.activeChecks() });
   // Adding a local plugin (from the CLI only): never from a folder a bot can write, bots' homes or Household's own.
   const pluginInstalls = new PluginInstalls({
     stateDir: paths.stateDir, host: plugins, records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
@@ -2592,16 +2590,19 @@ export async function startDaemon(deps: DaemonDeps) {
       throw error;
     }
   };
-  const messengers = messengerSetup(deps.telegramApi);
+  const messengers = messengerSetup();
   const onboarding = new Onboarding({
     ...(deviceLogin ? { deviceLogin: (name: string, note?: string) => deviceLogin.flow.start(name, note) } : {}),
-    // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), core's own kinds by core's
-    // messengers, any other refused: a plugin's credential never reaches a core messenger's service.
-    ...onboardingSetups({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind), coreKinds: knownChannelKinds, core: messengers }),
-    // A plugin's kind of group is watched for its group too; core's kinds as ever (undefined).
-    needsGroup: (kind) => (plugins.setupFor(kind) ? channelRegistry.kinds().get(kind)?.audience === "group" : undefined),
+    // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), any other refused: a plugin's
+    // credential never reaches anything but its own plugin.
+    ...onboardingSetups({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),
+    // A kind of group (its audience) is watched for its group too.
+    needsGroup: (kind) => channelRegistry.kinds().get(kind)?.audience === "group",
     reserve: async (kind, token, stop) => {
-      const bot = channelBotKey(kind, token);
+      // A plugin's setup takes the bot's lock itself, in its watch (`MessengerSetup.watch`, `ctx.messenger.takeBot`): core
+      // takes it here for its own kinds, the bot told apart by the live registry.
+      if (plugins.setupFor(kind)) return () => {};
+      const bot = channelBotKey(channelRegistry, kind, token);
       // Only a bot the config as written gives nothing: checked by the lock as it would grant it (`WrittenBots`).
       if (bot === undefined) return () => {};
       return reservations.take(bot, { kind: "setup", stop: (why) => void stop(why) });
@@ -2665,7 +2666,8 @@ export async function startDaemon(deps: DaemonDeps) {
         },
         onboarding,
         chatWatches,
-        chatWatchers: messengers.chatWatchers,
+        // Core's kinds' and the plugins' on (their setup's `watchChats`), as they are at each use.
+        chatWatchers: liveMap(() => new Map([...messengers.chatWatchers, ...plugins.chatWatchers()])),
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
         msbShareCheck: (share) => pets.msbShareCheck(share),
@@ -2695,7 +2697,8 @@ export async function startDaemon(deps: DaemonDeps) {
         approvalRoutes: (request, surface) => approvalRouter(request, surface),
         pluginRoutes: (request, surface) => pluginRouter(request, surface),
         // A sideworker's path names its parent's data (as its tools do); memory's old paths still answer, for one release.
-        setupRoutes: messengerSetupRoutes({ host: plugins, config, kinds: channelRegistry.liveKinds, checks: channelRegistry.liveChecks, onboarding: () => onboarding }),
+        // The paths a messenger plugin's setup answered before it was one (Telegram's `/api/onboarding/telegram…`), for one release.
+        setupRoutes: messengerSetupRoutes({ host: plugins, config, kinds: channelRegistry.liveKinds, platforms: channelRegistry.livePlatforms, checks: channelRegistry.liveChecks, onboarding: () => onboarding, aliases: Object.values(LEGACY_GRANTS).flatMap((grant) => grant.ownRoutes ?? []) }),
         pluginOwnerApi: pluginOwnerApi({ host: plugins, config, helperOf: (house, pet) => sideworkers.worker(house, pet)?.parent, aliases: Object.values(LEGACY_GRANTS).flatMap((grant) => grant.botRoutes ?? []) }),
         features,
         chatRoutes: chatRoutes({
@@ -3031,6 +3034,8 @@ export async function startDaemon(deps: DaemonDeps) {
   } catch (error) {
     // Its approvals' timers first: an expiry scheduled by what the start had adopted never fires into a closed store.
     approvalService.stop();
+    await chatWatches.stopAll();
+    onboarding.stopAll();
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
@@ -3042,9 +3047,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await stopSignins();
     await network.stop();
     denies.stop();
-    await chatWatches.stopAll();
     await chat.stop();
-    onboarding.stopAll();
     await agentApi?.stop();
     await web?.stop();
     await control.stop();
@@ -3179,11 +3182,13 @@ export async function startDaemon(deps: DaemonDeps) {
       // not from the signal (what stops before takes a moment): deadlines from the signal are P6.3's (p6-design §4.7).
       await Promise.race([Promise.all([subscriptionKeys.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(STOP_RENEWAL_WAIT_MS)]);
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
+      // A list of a bot's chats and a setup's wait read through a messenger plugin's code: ended before the plugins are.
+      await chatWatches.stopAll();
+      onboarding.stopAll();
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
       subscriptionKeys.stop();
       stopLapses();
       await stopSignins();
-      await chatWatches.stopAll();
       await chat.stop();
       // Resumes a backup could not do stay recorded (backup-frozen.json): the next start does them.
       holds?.stop();
@@ -3262,10 +3267,11 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const unreadable = backup ? unreadableAgentCount(store) : 0;
   if (unreadable) events.error(unreadableAgentsLine(unreadable));
   const history = new HistoryRunner(paths.database, HISTORY_LIMITS.timeoutMs);
-  const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API; // a fake Bot API, for the e2e run
-  // Plugins' named hosts sent to local test servers (development and QA): said at the start, and by doctor and status.
-  const outboundOrigins = parseOutboundOrigins(process.env.HOUSEHOLD_OUTBOUND_ORIGINS);
-  for (const problem of outboundOrigins.problems) events.error(problem);
+  // Plugins' named hosts sent to local test servers (development and QA, the legacy variables standing for theirs): said
+  // at the start, and by doctor and status.
+  const originsText = outboundOriginsText(process.env, LEGACY_GRANTS);
+  const outboundOrigins = parseOutboundOrigins(originsText.text);
+  for (const problem of [...originsText.problems, ...outboundOrigins.problems]) events.error(problem);
   if (outboundOrigins.origins.size) events.warn(outboundOverridesLine([...outboundOrigins.origins.keys()].map((key) => key.replace(/:443$/, ""))));
   const reservedPorts = new Set<number>();
   // The plugins' ports (the core's reserved before any plugin runs) and the crash-loop breaker's marker.
@@ -3281,9 +3287,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   }));
   // An edit that moves the web or agent port onto one a plugin holds now is refused (p3-design.md §4).
   // The kinds the config is parsed with and the messengers channels open through: core's and the plugins' on.
-  const checks = channelChecks(telegramApi);
+  const checks = channelChecks();
   const channelRegistry = new ChannelRegistry(checks);
-  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents(), undefined, channelRegistry.platforms)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
+  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents(), undefined, channelRegistry.platforms, channelRegistry.kinds)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
   const signalled = Promise.withResolvers<void>();
   let stopping = false;
   const onSignal = (name: string) => {
@@ -3337,8 +3343,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   })();
   try { marker.beginStart(localOn); } catch { /* the marker cannot be written: this start is not kept */ }
   if (marker.loopNotLocal()) events.error(START_LOOP_WORDS);
-  // One lock per messenger bot, for the channels' pollers and for the daemon's other readers alike.
-  const writtenBots = new WrittenBots();
+  // One lock per messenger bot, for the channels' pollers and for the daemon's other readers alike, its bots told apart by
+  // the live registry (a plugin's while it is on).
+  const writtenBots = new WrittenBots(channelRegistry);
   const reservations = new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
   try {
     daemon = await startDaemon({
@@ -3356,12 +3363,11 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       whatsapp: store.whatsapp,
       records: store,
       history,
-      openChannels: openChannels({ state: store, events, telegramApi, reservedPorts: () => reservedPorts, reservations, messengers: channelRegistry.messengers, needs: channelRegistry.needs }),
+      openChannels: openChannels({ state: store, events, reservedPorts: () => reservedPorts, messengers: channelRegistry.messengers, needs: channelRegistry.needs, kinds: channelRegistry.kinds }),
       channels: channelRegistry,
       reservations,
       writtenBots,
       channelChecks: checks,
-      telegramApi,
       sessions: store,
       webAssets: () => (COMPILED ? readWebBundle(join(releaseShare(), "web")) : buildWebBundle(WEB_ENTRY)),
       reservedPorts,

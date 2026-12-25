@@ -319,3 +319,19 @@ export function redactProviderText(text: string, values: Iterable<string>): stri
   const said = [status ? `HTTP ${status}` : undefined, code].filter(Boolean).join(", ");
   return `The model provider refused the request${said ? ` (${said})` : ""}. Its message may have quoted part of a key, so it is not shown.`;
 }
+
+/** The most a messenger's words for one of its secrets may be, as they are shown. */
+export const SECRET_WORDS_MAX = 100;
+
+/**
+ * What a messenger says of one of its secrets (a bot token's check: the bot's name), as Household may show it: `read`'s
+ * answer redacted of `value` in every form, made one plain line of at most SECRET_WORDS_MAX characters; undefined when
+ * there is nothing to show, when it said anything of the secret at all (a redaction left in it), or when it failed.
+ */
+export function secretWords(read: () => unknown, value: string): string | undefined {
+  let said: unknown;
+  try { said = read(); } catch { return undefined; }
+  if (typeof said !== "string") return undefined;
+  const line = sanitizeDescription(redactValues(said, [value]), SECRET_WORDS_MAX);
+  return line && !line.includes("[redacted]") ? line : undefined;
+}

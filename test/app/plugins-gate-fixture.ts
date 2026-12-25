@@ -62,6 +62,11 @@ export const CORE_A = "Prefers short answers. Lives in Valencia. Μνήμη: own
 
 /** The bundled plugins but those named (`[]`: all of them). */
 export const bundledBut = (...ids: string[]): BundledPlugin[] => bundledPlugins().filter((plugin) => !ids.includes((plugin.manifest as { household: { id: string } }).household.id));
+/**
+ * None of the step-3 gate's pilots (the HTTP channel, memory): the bundled plugins without them. Telegram's stays, the
+ * fixture's chat being its (a plugin since P4.2).
+ */
+export const noPilots = (): BundledPlugin[] => bundledBut("http-channel", "memory");
 
 /** What the spied pilots' activations were given and gave: each activation's ctx, in order. */
 export interface Spied {
@@ -334,7 +339,8 @@ export async function gateFixture(options: { source?: Source } = {}) {
       return said;
     },
     /** The plugins as the API lists them: id → state (and why, when not working). */
-    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
+    // The step-3 gate's plugins (the pilots and the test's own), not Telegram's: the fixture's chat is its, on throughout.
+    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).filter(({ id }) => id !== "telegram").map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
     status: async () => (await callControl<StatusReport>(f.paths.socket, "/status"))!,
     /** The owner writes to `pet` in the web chat: resolves once it is kept, to its record's id. */
     webWrite: async (pet: string, words: string) => {

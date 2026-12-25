@@ -327,7 +327,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
             {!house.owners.some((owner) => owner.platform === spec.platform) && (
               <p className="hint">You can add an owner later under Owners. Until then, everyone on this platform is a guest.</p>
             )}
-            {spec.kind === "telegram-private" && <p className="hint">{betaTag}{" "}Threaded Mode is in beta. Topic behavior may vary between Telegram clients.</p>}
+            {spec.kind === "telegram-private" /* plugin-ids: Telegram's own advice on its threaded DM, in web/ until plugins bring views */ && <p className="hint">{betaTag}{" "}Threaded Mode is in beta. Topic behavior may vary between Telegram clients.</p>}
             {spec.kind === "http-endpoint" /* plugin-ids: the endpoint's own advice, in web/ until plugins bring views */ && <p className="hint">{betaTag}{" "}Keep the endpoint on your network, or behind HTTPS at your router.</p>}
             {spec.callerOwner !== undefined && !channel && <EndpointCaller owner={callerOwns} onChange={setCallerOwns} path={chat.trim()} />}
             <ChannelIssues channel={channel} shown={[spec.chat.key, ...spec.fields.map((field) => field.key)]} />
@@ -410,7 +410,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
                 <Switch label="Forward General to the default bot" on={forwardGeneral} onChange={setForwardGeneral} />
                 <p className="hint">
                   {forwardGeneral
-                    ? `Messages written in General are forwarded to ${chosen.length > 1 ? "the default bot" : "the bot"}'s own ${spec.kind === "telegram-group" ? "topic" : "thread"}, and it answers there.${spec.kind === "telegram-group" ? " Everyone in the group can reach it from General." : ""}`
+                    ? `Messages written in General are forwarded to ${chosen.length > 1 ? "the default bot" : "the bot"}'s own ${spec.audience === "group" ? "topic" : "thread"}, and it answers there.${spec.audience === "group" ? " Everyone in the group can reach it from General." : ""}`
                     : "Messages written in General are ignored: nobody gets them."}
                 </p>
               </div>

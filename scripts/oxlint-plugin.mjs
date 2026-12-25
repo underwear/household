@@ -295,13 +295,15 @@ const PLUGIN_GLOBALS = new Set([
 ]);
 /**
  * The members of `Bun` a plugin may read: pure helpers that reach nothing outside the plugin (hashing, escaping,
- * comparing, formatting, parsing, the clock). Every other member (servers, sockets, processes, files, the shell, SQL,
+ * comparing, formatting, parsing, compressing, the clock). Every other member (servers, sockets, processes, files, the shell, SQL,
  * S3, Redis, DNS, globs, sleep, the environment) is reported, and so are a computed member and `Bun` as a value.
  */
 const PLUGIN_BUN_PURE = new Set([
   "hash", "CryptoHasher", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "MD4", "MD5",
   "escapeHTML", "deepEquals", "deepMatch", "inspect", "nanoseconds", "stringWidth", "stripANSI", "peek",
   "semver", "TOML", "randomUUIDv7", "version", "revision",
+  // Compression in memory, nothing reached: Telegram's widgets are measured as zlib compresses them.
+  "deflateSync",
 ]);
 /** The global objects: a member read of one is the global of that name; one used as a value reaches them all. */
 const GLOBAL_OBJECTS = new Set(["globalThis", "self", "window"]);
