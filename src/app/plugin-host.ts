@@ -101,6 +101,8 @@ export class Generation {
   /** When it ended (step 1), and until when a pending call may start a new request (the drain deadline). */
   endedAt?: number;
   drainUntil?: number;
+  /** Its continuations' writes of its own token stores are taken after the end (§2.6 b): an owner's turning off only. */
+  exempt = false;
   private readonly enders: (() => void)[] = [];
   private readonly finishers: (() => void)[] = [];
   readonly controller = new AbortController();
@@ -801,7 +803,7 @@ export class PluginHost {
       if (what === "net") return !gen.finished && at < (gen.drainUntil ?? 0);
       return sinceEnd < this.timeout("refreshWindow");
     }
-    return what === "kv-refresh" && sinceEnd < this.timeout("refreshWindow");
+    return what === "kv-refresh" && gen.exempt && sinceEnd < this.timeout("refreshWindow");
   }
 
   /**
@@ -2277,21 +2279,24 @@ export class PluginHost {
    * forgets what it registered. One with no live activation (it only described itself, or its activation failed)
    * takes the short way: no `deactivate`.
    */
-  async disable(entry: Entry | string): Promise<void> {
+  async disable(entry: Entry | string, how: "off" | "failed" | "stop" = "off"): Promise<void> {
     const own = typeof entry === "string" ? this.entries.get(entry) : entry;
     if (!own) return;
+    // A failure (an error nothing handled) ends it at once: nothing drains, nothing is exempt, no window (§2.6 is for
+    // the owner's turning off). A daemon stop drains within its bound, but exempts nothing and leaves no window.
+    if (how === "failed") { own.activation?.gen.end(); own.describeGen?.end(); }
     const activation = own.activation;
-    const hadActivation = !!activation?.gen.alive;
+    const hadActivation = !!activation && (activation.gen.alive || how === "failed");
     // Its log stays open while it lets go (its abort handlers, deactivate), closed once this protocol is over.
     if (hadActivation && activation) this.disabling.add(activation);
     // Step 1 (§2.6): nothing new enters its code; the calls that entered before keep a live ctx while they drain (their
     // kv writes land; new requests until the drain deadline). Nothing plugin-visible is aborted yet.
     const endedAt = this.now();
     const until = endedAt + this.timeout("inFlight");
-    if (activation) activation.gen.drainUntil = until;
+    if (activation) { activation.gen.drainUntil = until; activation.gen.exempt = how === "off"; }
     activation?.gen.endDraining(endedAt);
     own.describeGen?.endDraining(endedAt);
-    if (hadActivation) {
+    if (hadActivation && how !== "failed") {
       // Draining: until every call that holds it open has settled (a request to its own server does not), or the deadline.
       const draining = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drains && !record.settled);
       while ((draining(activation?.gen) || draining(own.describeGen)) && this.now() < until) await Bun.sleep(20);
@@ -2300,7 +2305,7 @@ export class PluginHost {
     own.describeGen?.finish();
     activation?.gen.finish();
     // Its own token stores take a continuation's write for a while yet (§2.6 b): turned on again only once that is over.
-    if (hadActivation && own.manifest?.grants.includes("storage") && this.deps.kv) this.windows.set(own.id, endedAt + this.timeout("refreshWindow"));
+    if (how === "off" && hadActivation && own.manifest?.grants.includes("storage") && this.deps.kv) this.windows.set(own.id, endedAt + this.timeout("refreshWindow"));
     if (hadActivation) {
       const deactivate = own.module?.deactivate;
       if (deactivate) {
@@ -2325,7 +2330,7 @@ export class PluginHost {
   async strayError(id: string, ref: string | undefined): Promise<void> {
     const entry = this.entries.get(id);
     if (!entry) return;
-    await this.disable(entry);
+    await this.disable(entry, "failed");
     entry.state = "failed";
     entry.reason = `an error nothing handled came from its code${ref ? ` (ref ${ref})` : ""}; turn it on again to try it once more`;
   }
@@ -2354,7 +2359,8 @@ export class PluginHost {
    * unsettled, their timers cleared (no rejection fires into whatever runs after), and so are the waits for a window.
    */
   async stopAll(): Promise<void> {
-    for (const entry of this.sorted()) if (entry.describeGen?.alive) await this.disable(entry);
+    // All at once, within one bound (the drain deadline): a stop is no disable (§2.6), so nothing is exempt after it.
+    await Promise.all(this.sorted().filter((entry) => entry.describeGen?.alive).map((entry) => this.disable(entry, "stop")));
     for (const timer of [...this.parked, ...this.windowTimers]) clearTimeout(timer);
     this.parked.clear();
     this.windowTimers.clear();

@@ -159,9 +159,11 @@ test("a detached loop after its call settled is refused and parked: it turns abo
   });
   await f.start();
   await Bun.sleep(50);
-  const before = served.filter((path) => path === "/loop").length;
-  expect(before).toBeGreaterThan(0);
+  expect(served.filter((path) => path === "/loop").length).toBeGreaterThan(0);
   await f.plugins.reconcile({ cal: { enabled: false } });
+  // What was under way as it ended has landed by now; nothing after.
+  await Bun.sleep(50);
+  const before = served.filter((path) => path === "/loop").length;
   const started = Date.now();
   // The event loop answers at once while the loop is parked.
   for (let index = 0; index < 5; index++) {
@@ -266,7 +268,7 @@ test("parked promises: each rejects after a second on a timer that holds nothing
   expect(late).toEqual([]);
 });
 
-test("a plugin that fails is ended at once: nothing drains, and no continuation of it is exempt (a stray error disables: that one drains)", async () => {
+test("a plugin that fails is ended at once: nothing drains, and no continuation of it is exempt (a stray error too)", async () => {
   const answers: (() => void)[] = [];
   const outcome: string[] = [];
   const later = (ctx: PluginContext) => {
@@ -283,14 +285,47 @@ test("a plugin that fails is ended at once: nothing drains, and no continuation 
   answers[0]!();
   await Bun.sleep(10);
   expect(outcome).toEqual(["plugin Cal is turned off"]);
-  // An error nothing handled, from its code: turned off by the disable protocol, which drains: the exemption applies.
-  const g = host({ activate: later });
-  await g.start();
+  // An error nothing handled, from its code: failed at once too, with no drain, no exemption and no window.
+  const g = host({ activate: later, tool: () => new Promise<string>(() => {}) });
+  const ctx = await g.start();
+  void g.runTool();
+  const started = Date.now();
   await g.plugins.strayError("cal", undefined);
+  expect(Date.now() - started).toBeLessThan(1_000); // its pending tool call is not waited for
+  expect(ctx.signal.aborted).toBe(true);
   expect(g.plugins.list()[0]).toMatchObject({ state: "failed" });
+  expect(g.plugins.list()[0]!.startsIn).toBeUndefined();
   answers[1]!();
   await Bun.sleep(10);
-  expect(outcome).toEqual(["plugin Cal is turned off", "stored"]);
+  expect(outcome).toEqual(["plugin Cal is turned off", "plugin Cal is turned off"]);
+});
+
+test("a daemon stop is no disable: every plugin drains at once within one bound, nothing is exempt after it, no window", async () => {
+  const stateDir = tempDir();
+  const store = new SqliteStore(":memory:");
+  const writes: (() => string)[] = [];
+  const plugin = (id: string): BundledPlugin => ({
+    manifest: { name: `household-plugin-${id}`, version: "1.0.0", type: "module", household: { id, label: id, description: "A fixture.", entry: { daemon: "./daemon.ts" }, grants: ["storage", "bot-tools"] } },
+    load: async () => ({ activate: (ctx: PluginContext) => {
+      writes.push(() => { try { ctx.kv!.set(`p.${id}.access`, "late"); return "stored"; } catch (error) { return (error as Error).message; } });
+      return { tools: { tools: () => [{ name: `${id}_wait`, description: "Waits.", inputSchema: { type: "object" as const }, call: () => new Promise<string>(() => {}) }] } };
+    } }),
+  });
+  const plugins = new PluginHost({
+    stateDir, version: "0.21.3", bundled: [plugin("one"), plugin("two"), plugin("three")], records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (text) => text,
+    reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }), houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: async () => ({}),
+    callerOf: (caller) => ({ bot: caller.pet, role: "bot" }), kv: store, timeouts: { describe: 500, activate: 500, deactivate: 500, inFlight: 600 },
+  });
+  plugins.discover();
+  await plugins.prepare({ one: { enabled: true }, two: { enabled: true }, three: { enabled: true } });
+  await plugins.activateAll();
+  for (const provider of plugins.toolProviders()) void provider.tools()[0]!.call({ house: "work", pet: "sibling" }, {});
+  const started = Date.now();
+  await plugins.stopAll();
+  // Three pending calls, one bound (600 ms), not three in a row.
+  expect(Date.now() - started).toBeLessThan(1_300);
+  expect(writes.map((write) => write())).toEqual(["plugin one is turned off", "plugin three is turned off", "plugin two is turned off"]);
+  expect(plugins.list().map((view) => view.startsIn)).toEqual([undefined, undefined, undefined]);
 });
 
 test("M-1: the window is the id's, not its entry's: a remove and add again, or an --override over it, within the window still waits", async () => {
