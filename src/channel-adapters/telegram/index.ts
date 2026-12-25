@@ -76,6 +76,12 @@ export class TelegramChannel implements Channel, BotChat {
   private readonly creating = new Map<string, Promise<number>>();
   /** The title each place is to have, as the last reload said (`retitle`). */
   private readonly wanted = new Map<string, string>();
+  /**
+   * The posts of each place, one after another (by place id): the chat posts to one place at once (a bot's reply, a
+   * notice of Household's, a card), and each goes only once the one asked before it is in, so they reach Telegram in
+   * that order and a split reply's pieces stay together.
+   */
+  private readonly lanes = new Map<string, Promise<void>>();
   /** Renames of this chat's threads, one at a time. */
   private renames: Promise<void> = Promise.resolve();
   /** A rename that failed passingly, by place: a use of the place tries it again, not more than once a minute. */
@@ -237,8 +243,7 @@ export class TelegramChannel implements Channel, BotChat {
   private async postRich(place: Place, text: string, choices?: Choices): Promise<PostRef[]> {
     if (this.chat < 0) throw new HouseholdError("Rich replies are not supported in Telegram groups; use regular Telegram HTML");
     const markdown = richMarkdown(place, text, !this.flat || this.attributeDm(place));
-    const where = await this.where(place);
-    const sent = await this.sendPiece({ chat_id: this.chat, ...where, rich_message: { markdown }, ...(choices ? { reply_markup: keyboard(choices) } : {}) }, "sendRichMessage");
+    const sent = await this.inOrder(place, async () => this.sendPiece({ chat_id: this.chat, ...await this.where(place), rich_message: { markdown }, ...(choices ? { reply_markup: keyboard(choices) } : {}) }, "sendRichMessage"));
     if (choices) this.remember(sent.message_id, { text: markdown, rich: true });
     return [postRef(this.prefix, sent.message_id)];
   }
@@ -282,7 +287,7 @@ export class TelegramChannel implements Channel, BotChat {
 
   /** Upload bytes, never a host path or a remote URL. Only explicit rate-limit refusals are retried. */
   async sendAttachment(place: Place, attachment: OutgoingAttachment, signal?: AbortSignal): Promise<PostRef> {
-    const { kind, name, bytes, mime } = attachment;
+    const { kind, name, bytes } = attachment;
     const limit = (kind === "photo" ? 10 : 50) * 1024 * 1024;
     if (bytes.byteLength === 0) throw new HouseholdError("cannot send an empty file");
     if (bytes.byteLength > limit) throw new HouseholdError(`Telegram ${kind} limit is ${limit / 1024 / 1024} MB`);
@@ -294,6 +299,10 @@ export class TelegramChannel implements Channel, BotChat {
     }
     const caption = this.attributeDm(place) ? `${place.title}: ${attachment.caption ?? ""}`.trimEnd() : attachment.caption && looksLikeNotice(attachment.caption) ? `${place.title}: ${attachment.caption}` : attachment.caption;
     if ((caption?.length ?? 0) > 1024) throw new HouseholdError("Telegram attachment captions must be at most 1024 characters");
+    return this.inOrder(place, () => this.upload(place, attachment, caption, signal));
+  }
+
+  private async upload(place: Place, { kind, name, bytes, mime }: OutgoingAttachment, caption: string | undefined, signal?: AbortSignal): Promise<PostRef> {
     const where = await this.where(place);
     const form = new FormData();
     form.set("chat_id", String(this.chat));
@@ -328,13 +337,12 @@ export class TelegramChannel implements Channel, BotChat {
 
   async noticeReply(place: Place, text: string, to: PostRef): Promise<PostRef[]> {
     const id = messageIdOf(this.prefix, to);
-    const where = await this.where(place);
-    const sent = await this.sendPiece({
-      chat_id: this.chat, ...where, text: `${NOTICE} ${text}`.slice(0, MAX_TEXT),
+    const sent = await this.inOrder(place, async () => this.sendPiece({
+      chat_id: this.chat, ...await this.where(place), text: `${NOTICE} ${text}`.slice(0, MAX_TEXT),
       entities: [{ type: "bold", offset: 0, length: NOTICE.length }],
       ...(id === undefined ? {} : { reply_parameters: { message_id: id, allow_sending_without_reply: true } }),
       ...NO_PREVIEW,
-    });
+    }));
     return [postRef(this.prefix, sent.message_id)];
   }
 
@@ -424,9 +432,10 @@ export class TelegramChannel implements Channel, BotChat {
    * has a newer view by then.
    */
   async postStatus(place: Place, view: StatusView): Promise<PostRef> {
-    const where = await this.where(place);
-    const params = { chat_id: this.chat, ...where, ...statusMessage(view), disable_notification: true };
-    const sent = await statusCall(() => this.bot.api.call<{ message_id: number }>("sendMessage", params));
+    const sent = await this.inOrder(place, async () => {
+      const params = { chat_id: this.chat, ...await this.where(place), ...statusMessage(view), disable_notification: true };
+      return statusCall(() => this.bot.api.call<{ message_id: number }>("sendMessage", params));
+    });
     return postRef(this.prefix, sent.message_id);
   }
 
@@ -593,7 +602,21 @@ export class TelegramChannel implements Channel, BotChat {
   }
 
   /** Sends the pieces: `entities` apply to the first, quotes to each, the keyboard goes under the last; resolves to their refs. */
-  private async send(place: Place, pieces: string[], { entities, reply_markup, quoteOffset, pieceEntities, quiet }: { entities?: object[]; reply_markup?: InlineKeyboard; quoteOffset?: number; pieceEntities?: object[][]; /** A notice of Household's: no link previews. */ quiet?: boolean }): Promise<PostRef[]> {
+  private send(place: Place, pieces: string[], options: { entities?: object[]; reply_markup?: InlineKeyboard; quoteOffset?: number; pieceEntities?: object[][]; /** A notice of Household's: no link previews. */ quiet?: boolean }): Promise<PostRef[]> {
+    return this.inOrder(place, () => this.sendNow(place, pieces, options));
+  }
+
+  /** Runs a post of `place` once the ones asked before it are in (failed or not): see `lanes`. */
+  private inOrder<T>(place: Place, post: () => Promise<T>): Promise<T> {
+    const before = this.lanes.get(place.id) ?? Promise.resolve();
+    const mine = before.then(post);
+    const done = mine.then(() => undefined, () => undefined);
+    this.lanes.set(place.id, done);
+    void done.then(() => { if (this.lanes.get(place.id) === done) this.lanes.delete(place.id); });
+    return mine;
+  }
+
+  private async sendNow(place: Place, pieces: string[], { entities, reply_markup, quoteOffset, pieceEntities, quiet }: { entities?: object[]; reply_markup?: InlineKeyboard; quoteOffset?: number; pieceEntities?: object[][]; quiet?: boolean }): Promise<PostRef[]> {
     const where = await this.where(place);
     const refs: PostRef[] = [];
     for (const [i, piece] of pieces.entries()) {
@@ -619,8 +642,7 @@ export class TelegramChannel implements Channel, BotChat {
   async forward(ref: MessageRef, place: Place): Promise<PostRef[]> {
     const messageId = messageIdOf(this.prefix, ref);
     if (messageId === undefined || this.flat || place.kind === "house-inbox") return [];
-    const where = await this.where(place);
-    const sent = await this.sendPiece({ chat_id: this.chat, from_chat_id: this.chat, message_id: messageId, ...where }, "forwardMessage");
+    const sent = await this.inOrder(place, async () => this.sendPiece({ chat_id: this.chat, from_chat_id: this.chat, message_id: messageId, ...await this.where(place) }, "forwardMessage"));
     return [postRef(this.prefix, sent.message_id)];
   }
 

@@ -219,9 +219,8 @@ test("a place's thread is made once, on first need, named with its title; a mess
   const channel = listen(open());
   await Promise.all([channel.post(sibling, "one"), channel.post(sibling, "two")]);
   expect(api.sent("createForumTopic")).toEqual([{ chat_id: OWNER, name: "🐾 Sibling" }]);
-  // Both in that one thread. Asked at once, the two go as two requests at once: which reaches Telegram first is its
-  // network's (on Linux either does), no part of this.
-  expect(api.sent("sendMessage").map((params) => [params.message_thread_id, params.text]).sort()).toEqual([[100, "one"], [100, "two"]]);
+  // Both in that one thread, in the order asked (one place's posts go one after another).
+  expect(api.sent("sendMessage").map((params) => [params.message_thread_id, params.text])).toEqual([[100, "one"], [100, "two"]]);
 
   api.push({ message: fromOwner({ text: "in the thread", message_thread_id: 100, is_topic_message: true }) });
   api.push({ message: fromOwner({ text: "in someone else's thread", message_thread_id: 55, is_topic_message: true }, 2) });
@@ -234,6 +233,29 @@ test("a place's thread is made once, on first need, named with its title; a mess
   expect([...state.keys()].some((key) => key.includes(TOKEN.split(":")[1]!))).toBe(false); // keys use the bot id only
   expect(state.get(`telegram.123456.${OWNER}.thread.c1`)).toBe("100"); // kept by the place's id
 });
+
+test("one place's posts go one after another, in the order asked: a split reply's pieces stay together, a notice or card asked meanwhile goes after; another place's don't wait", async () => {
+  const { api, open } = setup();
+  const channel = open();
+  await channel.ensurePlace(sibling);
+  api.slow("sendMessage", 150);
+  const long = `${"a".repeat(4000)} ${"b".repeat(100)}`;
+  const reply = channel.post(sibling, long);
+  const notice = channel.notice(sibling, "Household restarted");
+  const card = channel.notice(sibling, "<b>Send this?</b>", [["Send"]], "html");
+  const elsewhere = channel.post(inbox, "in General");
+  // The reply's first piece is on its way; General's post went at once, the rest wait their turn.
+  await waitFor(() => api.sent("sendMessage").length >= 2, 2000);
+  await Bun.sleep(60);
+  expect(api.sent("sendMessage").map((params) => params.text.slice(0, 10)).sort()).toEqual(["aaaaaaaaaa", "in General"]);
+  await Promise.all([reply, notice, card, elsewhere]);
+  const inThread = api.sent("sendMessage").filter((params) => params.message_thread_id === 100).map((params) => params.text);
+  expect(inThread.map((text) => text.trim().at(-1))).toEqual(["a", "b", "d", "?"]);
+  // A failed post does not stop the ones after it.
+  api.fail("sendMessage", 400, "Bad Request: chat not found");
+  const [failed, after] = await Promise.allSettled([channel.post(sibling, "lost"), channel.post(sibling, "next")]);
+  expect([failed.status, after.status]).toEqual(["rejected", "fulfilled"]);
+}, 10_000);
 
 test("a new title renames the place's thread (once); nothing is renamed before there is a thread; a new thread gets the new title", async () => {
   const { api, state, lines, open } = setup();
