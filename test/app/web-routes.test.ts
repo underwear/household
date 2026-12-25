@@ -610,9 +610,9 @@ test("a removal behind a reload under way answers that it waits (202), then runs
   expect(await waiting.json()).toEqual({ queued: true });
   expect(deletions.active()).toEqual([]);
   release();
-  await Bun.sleep(50);
+  // It runs, then reloads: its deletion is recorded by then.
+  await waitFor(() => applied.length > 0);
   expect(deletions.active()).toMatchObject([{ pet: "old", vm: "id:o" }]);
-  expect(applied.length).toBeGreaterThan(0);
   // Not behind one: the answer says what became of it.
   removalQueue.busy = false;
   const before = await text();
