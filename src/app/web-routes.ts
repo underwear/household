@@ -238,7 +238,7 @@ type Route = [method: string, pattern: RegExp, handle: (call: Call) => Promise<R
 const nameBody = z.strictObject({ name: z.string() });
 /** A sign-in started: its key, and the note of a new one where its source takes one (`house key signin … --note`). */
 const signinBody = z.strictObject({ key: z.string(), note: z.string().max(500).optional() });
-/** A ChatGPT sign-in: its key, and the note of a new one (`house key codex <name> --note`). */
+/** A ChatGPT sign-in: its key, and the note of a new one (`house key signin codex-chatgpt <name> --note`). */
 const deviceLoginBody = z.strictObject({ name: z.string(), note: z.string().max(500).optional() });
 const codeBody = z.strictObject({ code: z.string().min(1).max(1100) });
 const hostBody = z.strictObject({ host: z.string() });

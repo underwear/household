@@ -78,7 +78,7 @@ export const codexAppServer: AgentAdapter = {
     env: (account) => ({ HOUSEHOLD_CODEX_ACCOUNT: account, HOUSEHOLD_CODEX_TOKEN: createPlaceholderJwt(account) }),
     wire: [{ target: CHATGPT, header: "authorization", prefix: "Bearer " }],
   }],
-  keyProblem: "not an OpenAI key: an OpenAI API key (sk-…), or a ChatGPT subscription signed in through Household (`house key codex <name>`, or Sign in on the admin's Keys page)",
+  keyProblem: "not an OpenAI key: an OpenAI API key (sk-…), or a ChatGPT subscription signed in through Household (`house key signin codex-chatgpt <name>`, or Sign in on the admin's Keys page)",
   reservedEnv: ["OPENAI_", "CODEX_"],
   // A subscription's placeholder names its account, so it is no value its key kinds take: told apart by its signature.
   isPlaceholder: isPlaceholderJwt,

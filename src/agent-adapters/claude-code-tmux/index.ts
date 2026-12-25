@@ -513,7 +513,7 @@ export const claudeCodeTmux: AgentAdapter = {
   providers: ["anthropic"],
   keys: KEY_KINDS,
   accepts: [SIGNIN_USE],
-  keyProblem: "not an Anthropic key: a Household sign-in (`house key claude`), a subscription token (sk-ant-oat01-…, from `claude setup-token`) or an API key (sk-ant-api03-…)",
+  keyProblem: "not an Anthropic key: a Household sign-in (`house key signin claude-signin <name>`), a subscription token (sk-ant-oat01-…, from `claude setup-token`) or an API key (sk-ant-api03-…)",
   reservedEnv: ["ANTHROPIC_", "CLAUDE_"],
   // Both as core compares them: the envelope's content is compared the same way (trimmed: the rest is normalized).
   sameSubmission: (typed, accepted) => { const paste = PASTE_ENVELOPE.exec(accepted); return paste !== null && typed === paste[3]!.trim(); },

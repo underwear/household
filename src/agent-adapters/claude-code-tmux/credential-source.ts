@@ -351,7 +351,7 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       if (ended || state.foreign.has(name)) {
         if (!usable(name, credentials)) {
           options.ended?.(name);
-          options.log?.(`Claude sign-in '${name}' has ended: its bots get no answers from Claude until it is signed in again (house key claude ${name})`);
+          options.log?.(`Claude sign-in '${name}' has ended: its bots get no answers from Claude until it is signed in again (house key signin claude-signin ${name})`);
         }
         later(within(60 * 60_000, credentials), () => keep(name, org, false));
       } else {
@@ -367,7 +367,7 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       await publish(name, alive);
       options.log?.(alive
         ? `Claude sign-in '${name}': renewal failed; its token holds for now, retrying in 5 minutes`
-        : `Claude sign-in '${name}' has no live token: its bots get no answers from Claude; retrying in 5 minutes (or sign in again: house key claude ${name})`);
+        : `Claude sign-in '${name}' has no live token: its bots get no answers from Claude; retrying in 5 minutes (or sign in again: house key signin claude-signin ${name})`);
       later(within(RETRY_MS, alive ? stored : undefined), () => keep(name, org, false));
     }
   };
