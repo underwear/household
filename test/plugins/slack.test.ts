@@ -360,3 +360,18 @@ test("a card Slack posts in two pieces gets a reference even when short: Sol's 2
     expect(posted.at(-1)).toContain("_Card 1_");
   } finally { await chat.stop(); state.close(); }
 });
+
+test("a chat that is no DM of its bot's workspace, as Slack answers its first post: the channel's problem says which, until Slack answers otherwise", async () => {
+  const s = setup();
+  const other = new SlackChannel(s.bot, "TOTHER:DTEST");
+  other.start(async () => {});
+  stops.push(() => other.stop());
+  expect(other.readerProblem()).toBeUndefined(); // not asked yet
+  await expect(other.post(pet, "Hi")).rejects.toThrow("different workspaces");
+  expect(other.readerProblem()).toBe("its bot is of Slack workspace TTEST, not of its chat's (TOTHER): check the bot token and the chat");
+  s.fail("conversations.info", slackError(lib, "channel_not_found"));
+  await expect(s.channel.post(pet, "Hi")).rejects.toThrow("channel_not_found");
+  expect(s.channel.readerProblem()).toBeUndefined(); // a refusal of the call is no answer about the chat
+  await s.channel.post(pet, "Hi");
+  expect(s.channel.readerProblem()).toBeUndefined();
+});

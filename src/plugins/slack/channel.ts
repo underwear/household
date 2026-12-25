@@ -27,6 +27,8 @@ export class SlackChannel implements Channel {
   private readonly state: SlackState;
   private handler?: (message: InboundMessage) => Promise<string | void>;
   private checked?: Promise<void>;
+  /** Why its chat is no DM of its bot's workspace, as Slack last answered (its first post or event checks it); none: it is, or not yet asked. */
+  private misplaced?: string;
   private readonly creating = new Map<string, Promise<string>>();
   private readonly wanted = new Map<string, Place>();
   private mainPlace?: string;
@@ -49,9 +51,16 @@ export class SlackChannel implements Channel {
   private ready(): Promise<void> {
     return this.checked ??= (async () => {
       const me = await this.bot.me();
-      if (me.team_id !== this.team) throw new Error("Slack bot and channel belong to different workspaces");
+      if (me.team_id !== this.team) {
+        this.misplaced = `its bot is of Slack workspace ${me.team_id}, not of its chat's (${this.team}): check the bot token and the chat`;
+        throw new Error("Slack bot and channel belong to different workspaces");
+      }
       const { channel } = await this.bot.api.call<{ channel?: { is_im?: boolean } }>("conversations.info", { channel: this.chat });
-      if (!channel?.is_im) throw new Error("Slack private adapter requires a direct message conversation");
+      if (!channel?.is_im) {
+        this.misplaced = `its chat ${this.chat} is not a direct message with the Slack app: find your DM with the app again`;
+        throw new Error("Slack private adapter requires a direct message conversation");
+      }
+      this.misplaced = undefined;
     })().catch(error => { this.checked = undefined; throw error; });
   }
   private key(kind: string, id: string) { return `${this.prefix}.${kind}.${id}`; }
@@ -114,8 +123,8 @@ export class SlackChannel implements Channel {
     }
   }
   async ensurePlace(place: Place): Promise<void> { await this.where(place); }
-  /** Why it does not receive now: Slack refused its bot's app-level token. */
-  readerProblem(): string | undefined { return this.bot.problem(); }
+  /** Why it does not receive now: Slack refused its bot's app-level token, can't be reached, or its chat is no DM of its bot. */
+  readerProblem(): string | undefined { return this.bot.problem() ?? this.misplaced; }
   async placeLink(place: Place): Promise<string | undefined> {
     if (this.inInbox(place)) return `https://app.slack.com/client/${this.team}/${this.chat}`;
     const { thread_ts } = await this.where(place);
