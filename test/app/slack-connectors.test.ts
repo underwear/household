@@ -9,6 +9,7 @@ import { slackRead, type SlackFetch } from "../../src/infra/slack/client";
 import { mcpHandler } from "../../src/infra/mcp-server";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
+import { expectOlderReadersBindNoBot, recordedBindings, restartedBots, unmarked } from "./connector-list-fixtures";
 
 const caller = { house: "home", pet: "alice" };
 test("Slack asks once for every write operation, while read-only blocks all of them", async () => {
@@ -93,7 +94,7 @@ function setup(files?: SlackConnectorFiles, approval?: ConnectorWriteApproval) {
     calls.push({ url: String(url), init });
     if (new URL(url).pathname.endsWith("auth.test")) return Response.json(auth, { headers: { "x-oauth-scopes": scopes.join(",") } });
     return api(url, init);
-  }, files, writes, incarnation: (c) => lives.get(c.pet) });
+  }, files, writes, incarnation: (c) => lives.get(c.pet), bindings: recordedBindings(store, (_house, pet) => lives.get(pet)) });
   service.setHouses([house, { ...house, name: "other" }]);
   const connect = async (home = "home") => (await service.connect(home, { token: "xoxp-private-token", pets: ["alice"] })).id;
   return { lives, writes, house, store, calls, service, connect, api: (f: SlackFetch) => { api = f; }, scopes: (s: string[]) => { scopes = s; }, auth: (value: Record<string, unknown>) => { auth = value; } };
@@ -477,4 +478,26 @@ test("revoking access during outbox read prevents all upload network calls", asy
 test("the Slack app is Household's own unless the environment names another (a source build's)", () => {
   expect(slackClientId({})).toBe("12549799067478.12553676041489");
   expect(slackClientId({ HOUSEHOLD_SLACK_CLIENT_ID: "1.2" })).toBe("1.2");
+});
+
+test("N1, M6: every write (a new connection, an access edit, a reconnect, a token turned down) leaves Slack's list as v0.21 and v0.20 read it, bound to no bot; a restart keeps every binding; a write of real names throws, nothing written", async () => {
+  const s = setup();
+  s.scopes([...SLACK_READ_SCOPES, "chat:write"]);
+  const placed = s.house.pets;
+  const first = await s.connect();
+  expectOlderReadersBindNoBot(s.store, "slack", placed);
+  s.service.setPets("home", first, ["alice", "bob"], "approval");
+  expect(s.service.list("home").connections[0]).toMatchObject({ pets: ["alice", "bob"], writePolicy: "approval", allowWrite: true });
+  expectOlderReadersBindNoBot(s.store, "slack", placed);
+  const second = (await s.service.connect("home", { token: "xoxp-private-token", pets: ["alice", "bob"], writePolicy: "approval", connection: first })).id;
+  expect(second).not.toBe(first);
+  expectOlderReadersBindNoBot(s.store, "slack", placed);
+  s.api(async () => Response.json({ ok: false, error: "token_revoked" }));
+  await expect(s.service.request(caller, second, "search.messages", { query: "hi" })).rejects.toThrow("token_revoked");
+  expect(s.service.list("home").connections[0]!.needsReconnect).toBe(true);
+  expectOlderReadersBindNoBot(s.store, "slack", placed);
+  expect(restartedBots(s.store, [s.house], "slack", (_house, pet) => s.lives.get(pet))).toEqual({ adopted: 0, bots: { [second]: ["alice", "bob"] } });
+  const raw = unmarked(s.store, "slack", ["alice"]);
+  expect(() => s.service.setHouses([s.house])).toThrow("Household was about to store the bots or access of a slack connection in its list (an entry names bots); nothing was written");
+  expect(s.store.get("house.connectors.slack.v1")).toBe(raw);
 });

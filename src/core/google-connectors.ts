@@ -1,5 +1,7 @@
 import { z } from "zod";
-import { connectorWritePolicySchema, type ConnectorWritePolicy } from "./connector-write-policy";
+import { adoptedPolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "./connector-write-policy";
+import { textOf, writtenNames } from "./connector-entries";
+import type { AdoptedBinding, FailClosedShape } from "./connector-lists";
 
 export const GOOGLE_SERVICES = ["gmail", "drive", "calendar"] as const;
 export type GoogleService = typeof GOOGLE_SERVICES[number];
@@ -40,3 +42,19 @@ export interface GoogleConnectionView {
   needsReconnect: boolean;
 }
 export interface GoogleConnectorsView { ready: boolean; connections: GoogleConnectionView[] }
+
+/**
+ * A Google connection's entry in Household 0.21's list (`house.connectors.google.v1`) as every writer leaves it from
+ * 0.22 on (p4-design.md §7.2): its bots and access fail-closed, every field 0.21's readers dereference of its type.
+ */
+export const GOOGLE_FAIL_CLOSED: FailClosedShape = { fields: { writePolicy: "disabled" }, maybe: { writable: "strings" }, types: {
+  id: "string", house: "string", email: "string", services: "strings", connectedAt: "string", needsReconnect: "boolean", subject: "string", accessToken: "string", refreshToken: "string", expiresAt: "number",
+} };
+
+/** What an entry an older Household wrote binds, as it resolved it (its `writePolicy`, else write when it may write). */
+export const googleAdopted = (entry: Readonly<Record<string, unknown>>): AdoptedBinding => ({
+  names: writtenNames(entry),
+  writePolicy: adoptedPolicy(entry.writePolicy, Array.isArray(entry.writable) && entry.writable.length > 0),
+  account: textOf(entry, "email", textOf(entry, "id")),
+  ...(typeof entry.subject === "string" ? { accountId: entry.subject } : {}),
+});

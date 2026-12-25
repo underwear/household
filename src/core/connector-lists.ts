@@ -65,6 +65,61 @@ export function failClosedProblem(shape: FailClosedShape, entry: unknown): strin
   return undefined;
 }
 
+/**
+ * Whether `entry`'s binding fields alone (its `pets`, and `shape`'s `fields` and `ifPresent`) are exactly the
+ * fail-closed shape with the mark: what start-time re-adoption reads as "untouched since Household 0.22 last wrote it"
+ * (§7.3). Its other fields may be anything: tokens, folders and `needsReconnect` change legitimately.
+ */
+export function bindingFieldsFailClosed(shape: FailClosedShape, entry: Readonly<Record<string, unknown>>): boolean {
+  const pets = entry.pets;
+  if (!Array.isArray(pets) || pets.length !== 1 || pets[0] !== CONNECTOR_MARK) return false;
+  for (const [field, value] of Object.entries(shape.fields)) if (entry[field] !== value) return false;
+  for (const [field, value] of Object.entries(shape.ifPresent ?? {})) if (Object.hasOwn(entry, field) && entry[field] !== value) return false;
+  return true;
+}
+
+/**
+ * `entry` with its binding fields made the fail-closed shape with the mark, every other field as it was (in place, in
+ * its order; a binding field it lacked added at the end): what re-adoption writes back once it took the owner's choice.
+ */
+export function failClosedEntry(shape: FailClosedShape, entry: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const closed: Record<string, unknown> = { ...entry, ...failClosedBinding(shape) };
+  for (const [field, value] of Object.entries(shape.ifPresent ?? {})) if (Object.hasOwn(entry, field)) closed[field] = value;
+  return closed;
+}
+
+/** A connection of a list as re-adoption reads it: an object with its id and workspace. */
+export type ListedConnection = Readonly<Record<string, unknown>> & { id: string; house: string };
+
+/**
+ * A stored list read for re-adoption: its entries, each an object with a text `id` and `house`; or why it can't be read
+ * (then nothing of its kind is concluded from it: never "every connection gone").
+ */
+export function readConnectorList(value: string): { entries: ListedConnection[] } | { unreadable: string } {
+  let list: unknown;
+  try { list = JSON.parse(value); } catch { return { unreadable: "it is not JSON" }; }
+  if (!Array.isArray(list)) return { unreadable: "it is not a list" };
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return { unreadable: "an entry is not an object" };
+    const { id, house } = entry as Record<string, unknown>;
+    if (typeof id !== "string" || typeof house !== "string") return { unreadable: "an entry has no id or workspace" };
+  }
+  return { entries: list as ListedConnection[] };
+}
+
+/**
+ * What an entry an older Household wrote says of its binding, by its kind's own rules (each kind's `adopted`): the
+ * names it binds as written, its write policy as that Household resolved it, the kind's own binding fields beyond it
+ * (Mail's `sendPolicy` and `allowManage`), and the account it is, in the owner's words and by the provider's id.
+ */
+export interface AdoptedBinding {
+  names: readonly string[];
+  writePolicy: "disabled" | "approval" | "auto";
+  fields?: Readonly<Record<string, unknown>>;
+  account: string;
+  accountId?: string;
+}
+
 /** Why `value`, to be stored as a list of `shape`'s kind, may not be (not a JSON list, or an entry not fail-closed). */
 export function connectorListProblem(shape: FailClosedShape, value: string): string | undefined {
   let list: unknown;

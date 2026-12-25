@@ -8,7 +8,7 @@ import { PLUGIN_HOST_OWNER, pluginHostMigrations, SqlitePluginRecords } from "..
 import { tempDir } from "../helpers";
 
 test("the plugin host's records: an optional owner after core; rows kept on removal, never a folder", () => {
-  expect(householdRegistry().owners()).toEqual(["core", PLUGIN_HOST_OWNER]);
+  expect(householdRegistry().owners()).toEqual(["core", PLUGIN_HOST_OWNER, "connector-host"]);
   const store = new SqliteStore(":memory:");
   expect(store.plugins.list()).toEqual([]);
   store.plugins.put({ id: "notes", version: "1.0.0", digest: "sha256:a", grants: ["bot-tools"], override: false, addedAt: 5 });
