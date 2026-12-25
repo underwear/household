@@ -4,8 +4,9 @@ import { ApprovalService } from "../../src/app/approvals";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
 import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
-import { PluginConnectors } from "../../src/app/plugin-connectors";
-import { PluginHost, PortBook } from "../../src/app/plugin-host";
+import { PINNED_WORDS, PluginConnectors } from "../../src/app/plugin-connectors";
+import { pinOf } from "../../src/core/approval-records";
+import { PluginHost, PortBook, type LegacyGrant, type PluginConnectorKind } from "../../src/app/plugin-host";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import type { BundledPlugin } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
@@ -29,7 +30,7 @@ const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }, 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
-async function harness(options: LedgerOptions & { bundled?: (service: LedgerService) => BundledPlugin[]; approval?: ConnectorWriteApproval; taken?: string[]; before?: (writes: ConnectorWrites) => void; byteCaps?: { workspaceBytes: number; totalBytes: number } } = {}) {
+async function harness(options: LedgerOptions & { bundled?: (service: LedgerService) => BundledPlugin[]; approval?: ConnectorWriteApproval; taken?: string[]; before?: (writes: ConnectorWrites) => void; byteCaps?: { workspaceBytes: number; totalBytes: number }; legacy?: Record<string, LegacyGrant>; kinds?: (kinds: PluginConnectorKind[]) => PluginConnectorKind[]; timeouts?: { inFlight?: number; executeDrain?: number; refreshWindow?: number } } = {}) {
   const service = new LedgerService();
   const stateDir = tempDir();
   const store = new SqliteStore(":memory:");
@@ -51,11 +52,11 @@ async function harness(options: LedgerOptions & { bundled?: (service: LedgerServ
     stateDir, version: "0.23.0", bundled: options.bundled?.(service) ?? [ledgerBundled(service, options)], records: store.plugins, log: { info: (line) => lines.push(line), warn: (line) => lines.push(line), error: (line) => lines.push(line) }, redact: (text) => text,
     reservedIds: () => [], houses: () => [house], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     coreNames: () => ({ kinds: [], platforms: [], connectors: ["mail", "whatsapp"], credentialSources: [] }),
-    kv: store, timeouts: { refreshWindow: 0 },
-    connectors: { register: (plugin) => frame!.register(plugin, () => options.taken ?? []), removed: (...args) => frame!.removed(...args), relabel: (...args) => frame!.relabel(...args) },
+    kv: store, timeouts: { refreshWindow: 0, ...options.timeouts }, ...(options.legacy ? { legacy: options.legacy } : {}),
+    connectors: { register: (plugin) => frame!.register(plugin, () => options.taken ?? []), removed: (...args) => frame!.removed(...args), relabel: (...args) => frame!.relabel(...args), active: (plugin) => frame!.activated(plugin), ended: (plugin, how) => frame!.ended(plugin, how) },
   });
   frame = new PluginConnectors({
-    kinds: () => host.connectorKinds(), bindings, writes, gate: { revoked: () => false, admit: () => ({}) as never, admitted: () => true, fence: (_c, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }), fenced: (_a, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }) },
+    kinds: () => (options.kinds ?? ((kinds) => kinds))(host.connectorKinds()), bindings, writes, gate: { revoked: () => false, admit: () => ({}) as never, admitted: () => true, fence: (_c, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }), fenced: (_a, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }) },
     files: () => files, incarnation, webOrigin: () => "http://127.0.0.1:7777", mark: (plugin, slot, value) => host.markFor(plugin, slot, value), unmark: (plugin, slot) => { unmarked.push(slot); host.releaseFor(plugin, slot); }, trouble: (plugin, reason) => host.troubleFor(plugin, reason),
     redact: (text) => host.redactMarked(text), log: (line) => lines.push(line), devicePollMs: 20, ...(options.byteCaps ? { byteCaps: options.byteCaps } : {}),
   });
@@ -456,6 +457,101 @@ describe("the review's rows: write policy, error paths, the executor's checks", 
     expect((await h.frame.routes(new Request(`http://household${next}`)))!.status).toBe(400);
     const opened = await h.frame.routes(new Request(`http://127.0.0.1:7777${next}`, { headers: { cookie: "household_session_7777=session-one" } }));
     expect(opened!.status).toBe(303);
+  });
+});
+
+describe("build-pinned approvals (p4-design.md §3.7)", () => {
+  async function waitingOn(h: Awaited<ReturnType<typeof harness>>, id: string, text: string) {
+    const call = h.tool("alice", "request", { connection: id, operation: "entries.add", clientRequestId: `pin-${text.replace(/\W/g, "-")}`, params: { text } });
+    call.catch(() => undefined);
+    await waitFor(() => h.store.approvals.list().some((each) => each.state === "pending" && (each.params as { text?: string }).text === text));
+    return { record: h.store.approvals.list().find((each) => (each.params as { text?: string }).text === text)!, call };
+  }
+  test("a request built differently each time is never put to the owner: refused at ask time, nothing waits, the plugin degraded", async () => {
+    const h = await harness({ nondeterministic: true });
+    const id = await h.connect(["alice"], "approval");
+    await expect(h.tool("alice", "request", { connection: id, operation: "entries.add", clientRequestId: "nd-1", params: { text: "moving" } })).rejects.toThrow("not the same twice");
+    expect(h.store.approvals.list().filter((each) => each.state === "pending")).toEqual([]);
+    expect(h.host.list().find((each) => each.id === "ledger")).toMatchObject({ state: "degraded" });
+  });
+
+  test("a change from before its kind was a plugin, under a local copy: cancelled at carry-over (no proof); under a bundled one, pinned", async () => {
+    for (const bundled of [false, true]) {
+      const h = await harness({ kinds: (kinds) => kinds.map((each) => ({ ...each, bundled })) });
+      const id = await h.connect(["alice"], "approval");
+      const { record } = await waitingOn(h, id, "legacy entry");
+      const { pin: _, ...data } = record.data;
+      h.store.approvals.update(record.id, ["pending"], { data }, Date.now());
+      // Failed (what waits, waits), then on again: carry-over runs as it is turned on.
+      await h.host.strayError("ledger", undefined);
+      expect(h.store.approvals.get(record.id)!.state).toBe("pending");
+      h.host.retry("ledger");
+      await h.host.reconcile({ ledger: { enabled: true } });
+      const after = h.store.approvals.get(record.id)!;
+      if (bundled) expect(pinOf(after.data)).toEqual(pinOf(record.data));
+      else expect(after).toMatchObject({ state: "cancelled", detail: PINNED_WORDS.unproven("Ledger") });
+    }
+  });
+
+  test("the plugin failing cancels what it was preparing; what waits, waits", async () => {
+    const h = await harness();
+    const id = await h.connect(["alice"], "approval");
+    const { record } = await waitingOn(h, id, "kept waiting");
+    h.service.prepareHold = new Promise<void>(() => {});
+    void h.tool("alice", "request", { connection: id, operation: "entries.add", clientRequestId: "prep-1", params: { text: "preparing" } }).catch(() => undefined);
+    await waitFor(() => h.store.approvals.list().some((each) => each.state === "preparing"));
+    await h.host.strayError("ledger", undefined);
+    expect(h.store.approvals.list().find((each) => each.idempotencyKey !== record.idempotencyKey && each.state !== "pending")).toMatchObject({ state: "cancelled", detail: PINNED_WORDS.notWorking("Ledger") });
+    expect(h.store.approvals.get(record.id)!.state).toBe("pending");
+  });
+
+  test("lock keys: a plugin's are prefixed with its kind; a legacy grant's prefix (gmail-draft:) stays byte-equal and still blocks a second card for the same draft, Household's own record's included", async () => {
+    for (const granted of [true, false]) {
+      const h = await harness(granted ? { legacy: { ledger: { lockPrefixes: ["gmail-draft:"] } } } : {});
+      const id = await h.connect(["alice"], "approval");
+      const { record } = await waitingOn(h, id, "draft:d1");
+      expect(record.lockKey).toBe(granted ? "gmail-draft:subject-1/d1" : "connector:ledger/gmail-draft:subject-1/d1");
+      await expect(h.tool("alice", "request", { connection: id, operation: "entries.add", clientRequestId: "draft-again", params: { text: "draft:d1" } })).rejects.toThrow("That draft is already waiting for the owner.");
+      // A draft Household's own Gmail asked about (core's record, its key as it always was).
+      h.store.approvals.insert({ ...record, id: "core-gmail-draft-0000", provider: "connector:google", idempotencyKey: "core-key", lockKey: "gmail-draft:subject-1/d2", cards: [] });
+      const second = h.tool("alice", "request", { connection: id, operation: "entries.add", clientRequestId: "draft-d2", params: { text: "draft:d2" } });
+      if (granted) await expect(second).rejects.toThrow("That draft is already waiting for the owner.");
+      else { second.catch(() => undefined); await waitFor(() => h.store.approvals.list().some((each) => each.lockKey === "connector:ledger/gmail-draft:subject-1/d2")); }
+    }
+  });
+
+  test("outcomes by the ledger: an execute still under way when its plugin is let go ends failed if it sent nothing, unknown if it sent something; never retried", async () => {
+    for (const dispatched of [0, 1]) {
+      let cut: () => void = () => {};
+      const h = await harness({ kinds: (kinds) => kinds.map((each) => ({ ...each, execute: <T>() => ({ promise: new Promise<T>(() => {}), dispatched: () => dispatched, cut: new Promise<void>((resolve) => { cut = resolve; }) }) })) });
+      const id = await h.connect(["alice"], "approval");
+      const { record } = await waitingOn(h, id, "cut off");
+      await h.approvals.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+      await waitFor(() => h.store.approvals.get(record.id)!.state === "executing");
+      cut();
+      await waitFor(() => h.store.approvals.get(record.id)!.state !== "executing");
+      expect(h.store.approvals.get(record.id)).toMatchObject(dispatched === 0 ? { state: "failed", detail: PINNED_WORDS.offBeforeSending("Ledger") } : { state: "unknown", detail: PINNED_WORDS.offWhileSending("Ledger") });
+    }
+  });
+
+  test("a claimed execute drains past the usual deadline when its plugin is turned off (its own, longer one): it ends done; past that, by its ledger", async () => {
+    for (const [executeDrain, outcome] of [[3_000, "done"], [50, "failed"]] as const) {
+      // The fixture reads its options as it runs: its execute waits on the hold set below.
+      const options: Parameters<typeof harness>[0] & LedgerOptions = { timeouts: { inFlight: 20, executeDrain, refreshWindow: 5_000 } };
+      const h = await harness(options);
+      const id = await h.connect(["alice"], "approval");
+      const { record } = await waitingOn(h, id, `drained ${outcome}`);
+      let release: () => void = () => {};
+      options.executeHold = new Promise<void>((resolve) => { release = resolve; });
+      await h.approvals.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+      await waitFor(() => h.store.approvals.get(record.id)!.state === "executing");
+      const off = h.host.disable("ledger");
+      setTimeout(release, 300);
+      await off;
+      await waitFor(() => h.store.approvals.get(record.id)!.state !== "executing", 5_000);
+      expect([executeDrain, h.store.approvals.get(record.id)!.state]).toEqual([executeDrain, outcome]);
+      if (outcome === "failed") expect(h.store.approvals.get(record.id)!.detail).toBe(PINNED_WORDS.offBeforeSending("Ledger"));
+    }
   });
 });
 

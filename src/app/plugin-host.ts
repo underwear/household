@@ -55,6 +55,8 @@ export const DESCRIBE_TIMEOUT_MS = 2_000;
 export const ACTIVATE_TIMEOUT_MS = 10_000;
 export const DEACTIVATE_TIMEOUT_MS = 5_000;
 export const IN_FLIGHT_WAIT_MS = 5_000;
+/** How long a claimed change's `execute` may still start requests after its plugin is turned off (p4-design.md §2.6). */
+export const EXECUTE_DRAIN_MS = 30_000;
 /** Timer callbacks failing this often within `TIMER_WINDOW_MS` make the plugin degraded. */
 const TIMER_FAILURES = 3;
 const TIMER_WINDOW_MS = 10 * 60_000;
@@ -86,6 +88,8 @@ export interface CallRecord {
   settled: boolean;
   drains: boolean;
   ledger: { dispatched: number };
+  /** A claimed change's `execute`: it drains this long after the end (`EXECUTE_DRAIN_MS`), not the usual deadline. */
+  drainMs?: number;
 }
 
 /**
@@ -107,6 +111,11 @@ export class Generation {
   /** Its continuations' writes of its own token stores are taken after the end (§2.6 b): an owner's turning off only. */
   exempt = false;
   private readonly enders: (() => void)[] = [];
+  private readonly letGo = Promise.withResolvers<void>();
+  /** Resolves once the host has let it go: its disable protocol over (after `deactivate`), or its failure. */
+  get released(): Promise<void> { return this.letGo.promise; }
+  /** The host let it go (`released`). */
+  release(): void { this.letGo.resolve(); }
   private readonly finishers: (() => void)[] = [];
   readonly controller = new AbortController();
   constructor(readonly id: number) {}
@@ -135,6 +144,8 @@ export class Generation {
   }
   /** Ends and finishes it at once (a failure, a timeout): nothing drains. */
   end(): void { this.endDraining(); this.finish(); }
+  /** Ends, finishes and lets it go at once (a failure outside the disable protocol). */
+  endAndRelease(): void { this.end(); this.release(); }
 }
 
 /** The start of every tool name of plugin `id`'s (`<id>_`, its dashes as underscores). */
@@ -367,6 +378,12 @@ export interface LegacyGrant {
    * (`house.connectors.google.v1`), reached by `get`, `set` and `delete` alone, and prefixes (`telegram.`), listed too.
    */
   kv?: { keys?: readonly string[]; prefixes?: readonly string[] };
+  /**
+   * The lock keys of its connectors' waiting changes it kept before it was a plugin (`gmail-draft:`): a key it names
+   * starting with one is stored as it is, byte for byte, so it still meets the old records' keys. Any other is prefixed
+   * with its kind (`connector:<kind>/`, p4-design.md §3.7).
+   */
+  lockPrefixes?: readonly string[];
 }
 
 /**
@@ -437,7 +454,7 @@ export interface PluginHostDeps {
    * The host's bounds: `inFlight` is the drain deadline (calls entered before a disable drain that long at most);
    * `refreshWindow`, how long after it a plugin's own token stores still take its writes (§2.6 b), and a re-enable waits.
    */
-  timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number; refreshWindow: number }>;
+  timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number; refreshWindow: number; executeDrain: number }>;
   /** A plugin turned on while its previous run's window was open: its window has closed now, a reload turns it on. */
   windowClosed?(): void;
   now?: () => number;
@@ -478,6 +495,13 @@ export interface PluginHostDeps {
     register(plugin: string): Promise<() => void>;
     removed(plugin: string, house: string, kind: string, connection: string, how: "disconnected" | "reconnected"): void;
     relabel(plugin: string, house: string, kind: string, connection: string, account: string): void;
+    /** It counts as on now (its connectors registered, its state active). */
+    active?(plugin: string): void;
+    /**
+     * Its run ends (before anything of it is let go): turned off or removed by the owner (`off`), failed, or Household
+     * stopping. What waits on its kinds follows the lifecycle (p4-design.md §3.7).
+     */
+    ended?(plugin: string, how: "off" | "failed" | "stop"): void;
   };
 }
 
@@ -502,6 +526,23 @@ export interface PluginConnectorKind {
   /** Its activation's number (a new one on each turning on) and signal. */
   generation?: number;
   signal?: AbortSignal;
+  /** Whether household.yaml (or the default) wants its plugin on. */
+  enabled: boolean;
+  /** Whether its plugin is Household's own (bundled), not a local one (a local override included). */
+  bundled: boolean;
+  /**
+   * The build of its plugin's code (p4-design.md §3.7): `bundled:<version>+<its files' digest>`, or `local:<digest>` of
+   * the local copy approved. What a waiting change is pinned to.
+   */
+  build: string;
+  /** The lock keys it kept from before it was a plugin (`LegacyGrant.lockPrefixes`): stored as they are. */
+  lockPrefixes: readonly string[];
+  /**
+   * Runs a claimed change's `execute` (`fn`) as its code under its activation, bounded by `ms`, draining up to
+   * `EXECUTE_DRAIN_MS` if its plugin is turned off meanwhile. `dispatched`: the requests it sent so far (the ledger, §2.2
+   * step 8); `cut`: resolves once its plugin's run was let go (its disable over, or its failure).
+   */
+  execute<T>(fn: () => Promise<T>, ms: number): { promise: Promise<T>; dispatched(): number; cut: Promise<void> };
   /**
    * Runs `fn` (a call into the plugin's connector) as its code under its activation, refused once that ends; one that
    * answers with a promise is bounded by `ms`. A failure that is not its own words makes the plugin degraded.
@@ -812,8 +853,8 @@ export class PluginHost {
     return { ...(this.ledgers.get(id) ?? { dispatched: 0, refused: 0 }) };
   }
 
-  private timeout(kind: "describe" | "activate" | "deactivate" | "inFlight" | "refreshWindow"): number {
-    return this.deps.timeouts?.[kind] ?? { describe: DESCRIBE_TIMEOUT_MS, activate: ACTIVATE_TIMEOUT_MS, deactivate: DEACTIVATE_TIMEOUT_MS, inFlight: IN_FLIGHT_WAIT_MS, refreshWindow: REFRESH_WINDOW_MS }[kind];
+  private timeout(kind: "describe" | "activate" | "deactivate" | "inFlight" | "refreshWindow" | "executeDrain"): number {
+    return this.deps.timeouts?.[kind] ?? { describe: DESCRIBE_TIMEOUT_MS, activate: ACTIVATE_TIMEOUT_MS, deactivate: DEACTIVATE_TIMEOUT_MS, inFlight: IN_FLIGHT_WAIT_MS, refreshWindow: REFRESH_WINDOW_MS, executeDrain: EXECUTE_DRAIN_MS }[kind];
   }
 
   /** The label of a plugin, for the owner's words. */
@@ -840,7 +881,9 @@ export class PluginHost {
 
   /** The plugin is failed: its generations end, its resources close, and `reason` says why. */
   private fail(entry: Entry, reason: string): void {
-    entry.activation?.gen.end();
+    // What waits on its connector kinds learns it failed (before its executors are let go).
+    if (entry.activation?.gen.alive) this.connectorsEnded(entry, "failed");
+    entry.activation?.gen.endAndRelease();
     entry.describeGen?.end();
     entry.state = "failed";
     entry.reason = reason;
@@ -872,7 +915,7 @@ export class PluginHost {
    * Runs `fn` (plugin code) under `gen`: refused once it has ended, counted while in flight, and its failure caught and
    * told as the plugin's (`PluginFailure`, with a ref), never its message as is, unless it is a `lib.userError`.
    */
-  call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T, options: { drains?: boolean } = {}): T {
+  call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T, options: { drains?: boolean; drainMs?: number; record?: (record: CallRecord) => void } = {}): T {
     const entry = this.entries.get(id);
     if (!entry || !gen?.alive) throw new HouseholdError(offWords(entry?.label ?? id));
     // In the start's parse, the plugin whose callback runs is the one in its phase: a death here is its own.
@@ -882,7 +925,8 @@ export class PluginHost {
       try { return this.call(id, gen, what, fn, options); } finally { this.parsing = true; this.deps.marker.leave(id); }
     }
     // Its record goes with everything it starts (§2.6): settled once its answer has come, whatever it left running.
-    const record: CallRecord = { plugin: id, generation: gen.id, entered: this.now(), settled: false, drains: options.drains ?? true, ledger: { dispatched: 0 } };
+    const record: CallRecord = { plugin: id, generation: gen.id, entered: this.now(), settled: false, drains: options.drains ?? true, ledger: { dispatched: 0 }, ...(options.drainMs !== undefined ? { drainMs: options.drainMs } : {}) };
+    options.record?.(record);
     const settle = () => { record.settled = true; gen.records.delete(record); gen.inFlight--; };
     gen.records.add(record);
     gen.inFlight++;
@@ -920,7 +964,7 @@ export class PluginHost {
     const pending = !!record && record.plugin === entry.id && record.generation === gen.id && !record.settled;
     if (pending) {
       if (what === "ctx") return !gen.finished;
-      if (what === "net") return !gen.finished && at < (gen.drainUntil ?? 0);
+      if (what === "net") return !gen.finished && at < (record.drainMs !== undefined && gen.endedAt !== undefined ? Math.max(gen.drainUntil ?? 0, gen.endedAt + record.drainMs) : gen.drainUntil ?? 0);
       return sinceEnd < this.timeout("refreshWindow");
     }
     return what === "kv-refresh" && gen.exempt && sinceEnd < this.timeout("refreshWindow");
@@ -1537,6 +1581,13 @@ export class PluginHost {
     delete entry.drainFailing;
     this.registered(entry.id);
     this.deps.log.info(`plugin ${entry.label} (${entry.id} ${entry.manifest!.version}) is on`);
+    if (activation.connectorsRegistered) { try { this.deps.connectors?.active?.(entry.id); } catch { /* what waits is carried over at its next activation */ } }
+  }
+
+  /** Tells core's frame its connector kinds' run ends (`connectors.ended`); never throws into the protocol. */
+  private connectorsEnded(entry: Entry, how: "off" | "failed" | "stop"): void {
+    if (!entry.manifest?.provides.connectors?.length || !entry.activation?.connectorsRegistered) return;
+    try { this.deps.connectors?.ended?.(entry.id, how); } catch (error) { this.deps.log.error(`plugin ${entry.label}: what waited on its connectors could not be told it ${how === "off" ? "was turned off" : how === "failed" ? "failed" : "stopped"} (${error instanceof Error ? error.message : "error"})`); }
   }
 
   /** Why the contributions do not match the plugin's grants and `provides`, or undefined. */
@@ -2012,14 +2063,36 @@ export class PluginHost {
           ...(described ? { described } : {}), ...(schemas ? { schemas } : {}), ...(contribution ? { contribution } : {}),
           connect: { browserHosts: manifest.connect?.browserHosts ?? [], pasteRedirects: manifest.connect?.pasteRedirects ?? [] },
           ...(activation && on ? { generation: activation.gen.id, signal: activation.gen.controller.signal } : {}),
+          enabled: entry.wanted, bundled: entry.source === "bundled", build: this.buildOf(entry), lockPrefixes: this.legacyOf(entry)?.lockPrefixes ?? [],
           run: <T>(what: string, fn: () => T, ms?: number): T => this.runConnector(entry, what, fn, ms),
+          execute: <T>(fn: () => Promise<T>, ms: number) => this.runExecute<T>(entry, fn, ms),
         };
       });
     });
   }
 
+  /**
+   * The build of a plugin's code (p4-design.md §3.7): a bundled one's version and the digest of its files (so two dev
+   * builds of one version differ), a local one's approved copy's digest.
+   */
+  private buildOf(entry: Entry): string {
+    if (entry.source === "local") return `local:${entry.record?.digest ?? "unknown"}`;
+    let files = "unknown";
+    try { files = entry.bundled?.files?.() ?? "unknown"; } catch { /* unknown: carry-over then proves by the rebuilt request alone */ }
+    return `bundled:${this.deps.version}+${files}`;
+  }
+
+  /** `PluginConnectorKind.execute`: as `runConnector`, with the call's ledger and when its run was let go. */
+  private runExecute<T>(entry: Entry, fn: () => Promise<T>, ms: number): { promise: Promise<T>; dispatched(): number; cut: Promise<void> } {
+    const activation = entry.activation;
+    if (!activation?.gen.alive) throw new HouseholdError(offWords(entry.label));
+    let record: CallRecord | undefined;
+    const promise = this.runConnector(entry, "execute", () => fn(), ms, { drainMs: this.timeout("executeDrain"), record: (each) => { record = each; } });
+    return { promise, dispatched: () => record?.ledger.dispatched ?? 0, cut: activation.gen.released };
+  }
+
   /** `PluginConnectorKind.run`: `fn` as the plugin's code under its activation now; a promise within `ms`; its failure degrading it. */
-  private runConnector<T>(entry: Entry, what: string, fn: () => T, ms = 30_000): T {
+  private runConnector<T>(entry: Entry, what: string, fn: () => T, ms = 30_000, options: { drainMs?: number; record?: (record: CallRecord) => void } = {}): T {
     const activation = entry.activation;
     if (!activation?.gen.alive) throw new HouseholdError(offWords(entry.label));
     const failed = (error: unknown) => {
@@ -2031,7 +2104,7 @@ export class PluginHost {
       return error;
     };
     try {
-      const result = this.call(entry.id, activation.gen, `its connector's ${what}`, fn);
+      const result = this.call(entry.id, activation.gen, `its connector's ${what}`, fn, options);
       if (result && typeof (result as { then?: unknown }).then === "function") return timed(result as unknown as Promise<unknown>, ms, what).catch((error: unknown) => { throw failed(error); }) as T;
       return result;
     } catch (error) { throw failed(error); }
@@ -2725,6 +2798,9 @@ export class PluginHost {
   async disable(entry: Entry | string, how: "off" | "failed" | "stop" = "off"): Promise<void> {
     const own = typeof entry === "string" ? this.entries.get(entry) : entry;
     if (!own) return;
+    // What waits on its connector kinds follows the lifecycle (p4-design.md §3.7), before anything of it is let go: the
+    // owner's turning off cancels it (one being decided by its decision's own check), a failure leaves it waiting.
+    if (own.activation?.gen.alive) this.connectorsEnded(own, how);
     // A failure (an error nothing handled) ends it at once: nothing drains, nothing is exempt, no window (§2.6 is for
     // the owner's turning off). A daemon stop drains within its bound, but exempts nothing and leaves no window.
     if (how === "failed") { own.activation?.gen.end(); own.describeGen?.end(); }
@@ -2742,7 +2818,10 @@ export class PluginHost {
     if (hadActivation && how !== "failed") {
       // Draining: until every call that holds it open has settled (a request to its own server does not), or the deadline.
       const draining = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drains && !record.settled);
-      while ((draining(activation?.gen) || draining(own.describeGen)) && this.now() < until) await Bun.sleep(20);
+      // A claimed change's execute drains longer (EXECUTE_DRAIN_MS): until it settles, or its own deadline.
+      const executing = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drainMs !== undefined && !record.settled);
+      const deadline = () => (executing(activation?.gen) ? Math.max(until, endedAt + this.timeout("executeDrain")) : until);
+      while ((draining(activation?.gen) || draining(own.describeGen)) && this.now() < deadline()) await Bun.sleep(20);
     }
     // Step 6: its signal fires (and each pending call's), everything still open closes (requests, sockets, sleeps).
     own.describeGen?.finish();
@@ -2759,6 +2838,8 @@ export class PluginHost {
       if (activation?.leaving.length) await settledWithin(activation.leaving, until - this.now());
     }
     if (activation) this.disabling.delete(activation);
+    // Let go: a claimed change's execute still unsettled now ends by its ledger (p4-design.md §3.7).
+    activation?.gen.release();
     own.activation = undefined;
     own.described = undefined;
     if (own.state !== "failed") { own.state = "disabled"; delete own.reason; }

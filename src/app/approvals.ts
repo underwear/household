@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { HouseholdError, isBranded, ownValue } from "../core/errors";
-import { NotDone, OPEN_STATES, isCard, RESTART_DETAIL, type DoneThen, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
+import { NotDone, OPEN_STATES, isCard, pinOf, RESTART_DETAIL, type ApprovalPin, type DoneThen, type RestartReason, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
 import { basisBlobs, type ApprovalChange, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import type { Admission, CallerGate } from "./revocations";
 
@@ -71,6 +71,8 @@ interface Live {
   error?: unknown;
   /** Withdrawn because Household stops (`withdraw` with `stopping`): it ends as a restart ends it, saying so. */
   stopping?: boolean;
+  /** Withdrawn for a cause of its own (its plugin turned off): what it is cancelled with, by its decision's check too. */
+  withdrawnWith?: string;
   release(): void;
 }
 
@@ -128,6 +130,9 @@ const ENDED: readonly ApprovalState[] = ["done", "failed", "unknown", "denied", 
 /** Whether `error` says the store's database is closed (bun:sqlite's words): what a timer outliving its store meets. */
 const storeGone = (error: unknown): boolean => error instanceof RangeError && /closed database/i.test(error.message);
 
+/** A blob a record carries is not stored as its basis says (gone, or not what it was). */
+class MissingBlob extends Error {}
+
 /** What a withdrawal says (its call ended, its bot's access was revoked, it expired while prepared); a stop says Household restarted. */
 export const WITHDRAWN = "Approval expired, access was revoked or the call was cancelled.";
 
@@ -146,6 +151,12 @@ export class ApprovalService {
    * at the end of the first reload): none of them can be decided meanwhile.
    */
   private readonly checking = new Set<string>();
+  /**
+   * Records an earlier run left waiting that the first reload did not adopt, because what would carry them out has not
+   * been checked against the code running now (a plugin's carry-over, p4-design.md §3.7): by id, why they can't be
+   * decided meanwhile, and how to cancel their expiry. They expire as any waiting record; `adoptDeferred` adopts them.
+   */
+  private readonly deferred = new Map<string, { words: string; cancelExpiry: () => void }>();
   /** The cards being closed (`closeOldCards`): one pass after another. */
   private closing: Promise<number> = Promise.resolve(0);
 
@@ -211,11 +222,64 @@ export class ApprovalService {
    * carried out by name, each on a fresh admission of its bot (a revocation from now on cancels it) and its expiry.
    * Returns the ids kept waiting.
    */
-  adopt(check: (record: StoredApproval) => string | undefined): string[] {
+  adopt(check: (record: StoredApproval) => string | undefined, defer?: (record: StoredApproval) => string | undefined): string[] {
     const adopted: string[] = [];
     for (const id of [...this.checking]) {
       this.checking.delete(id);
       const record = this.store.get(id);
+      if (!record || record.state !== "pending") continue;
+      // What would carry it out is not checked yet against the code running now (a plugin's carry-over): it waits,
+      // undecidable, until it is (`adoptDeferred`), or until it expires. No fresh card is posted for it meanwhile.
+      let held: string | undefined;
+      try { held = defer?.(record); } catch { held = NOT_WORKING; }
+      if (held !== undefined && !this.stopped) { this.defer(record, held); continue; }
+      let why: string | undefined;
+      try { why = check(record); } catch { why = "Household could not check who asked for it after the restart; nothing was done."; }
+      if (why !== undefined || this.stopped) { this.end(id, ["pending"], "cancelled", why ?? WITHDRAWN); continue; }
+      const admission = this.options.gate?.admit({ house: record.house, pet: record.agent });
+      this.track(record, this.byName(id, admission), admission ? [admission.signal] : []);
+      adopted.push(id);
+    }
+    return adopted;
+  }
+
+  /**
+   * A record the start kept (`keep`), not checked yet, ended now for a reason of the start's (`reason`: a plugin's kind
+   * whose plugin is off): cancelled with `detail`, its old card saying so. Whether it was.
+   */
+  cancelKept(id: string, detail: string, reason: RestartReason): boolean {
+    if (!this.checking.has(id)) return false;
+    return this.end(id, ["pending"], "cancelled", detail, { endReason: reason }) !== undefined;
+  }
+
+  /** A record kept waiting, undecidable (`deferred`), with `words` saying why, until it is adopted or expires. */
+  private defer(record: StoredApproval, words: string): void {
+    const id = record.id;
+    const expire = (): void => {
+      if (this.stopped || !this.deferred.has(id)) return;
+      if (this.now() < record.expiresAt) { this.deferred.get(id)!.cancelExpiry = this.after(Math.min(record.expiresAt - this.now(), TIMER_MAX), expire); return; }
+      this.deferred.delete(id);
+      try { this.end(id, ["pending"], "expired", "Nobody decided in time; nothing was done."); } catch (error) { if (storeGone(error)) this.storeClosed(); }
+    };
+    this.deferred.set(id, { words, cancelExpiry: this.after(Math.min(Math.max(0, record.expiresAt - this.now()), TIMER_MAX), expire) });
+  }
+
+  /** Whether the record waits undecidable for a check of what would carry it out (`adopt`'s `defer`). */
+  isDeferred(id: string): boolean {
+    return this.deferred.has(id);
+  }
+
+  /**
+   * The deferred records `match` takes, now that what would carry them out was checked (a plugin's carry-over ran):
+   * checked against who runs now as `adopt` checks them, then waiting again as this run's. Returns the ids adopted.
+   */
+  adoptDeferred(match: (record: StoredApproval) => boolean, check: (record: StoredApproval) => string | undefined): string[] {
+    const adopted: string[] = [];
+    for (const [id, held] of [...this.deferred]) {
+      const record = this.store.get(id);
+      if (record && !match(record)) continue;
+      held.cancelExpiry();
+      this.deferred.delete(id);
       if (!record || record.state !== "pending") continue;
       let why: string | undefined;
       try { why = check(record); } catch { why = "Household could not check who asked for it after the restart; nothing was done."; }
@@ -225,6 +289,27 @@ export class ApprovalService {
       adopted.push(id);
     }
     return adopted;
+  }
+
+  /**
+   * A waiting record's pin rewritten (`data.pin`, p4-design.md §3.7): its plugin's new build carries it over, by proof.
+   * Its other `data` kept as it is. Whether it still waited.
+   */
+  repin(id: string, pin: ApprovalPin): boolean {
+    const record = this.store.get(id);
+    if (!record || record.state !== "pending") return false;
+    return this.store.update(id, ["pending"], { data: { ...record.data, pin: { ...pin } } }, this.now()) !== undefined;
+  }
+
+  /**
+   * What a waiting record would be carried out from, as it is stored: its content (parsed with `descriptor`'s strict
+   * schema, from its fingerprinted basis) and its blobs, each checked against the basis. `missing`: its basis or content
+   * can't be read as what the owner was shown, or a blob is gone.
+   */
+  stored(id: string, descriptor: ApprovalOperationDescriptor): { content: unknown; blobs: ApprovalBlob[] } | { missing: "content" | "blob" } {
+    const record = this.store.get(id);
+    if (!record) return { missing: "content" };
+    try { return this.load(record, descriptor); } catch (error) { return { missing: error instanceof MissingBlob ? "blob" : "content" }; }
   }
 
   /** What this run keeps of a record (`Live`): its executor, its withdrawal by `signals`, its expiry. */
@@ -354,7 +439,7 @@ export class ApprovalService {
       try { await live.executor.recheck?.(live.controller.signal); }
       catch (error) {
         if (this.stopped) return this.stoppedRefusal(id, live);
-        const detail = error instanceof HouseholdError ? error.message : live.controller.signal.aborted ? `access was revoked or the call was cancelled. Nothing changed.` : "Approval could not be completed. Nothing changed.";
+        const detail = live.withdrawnWith ?? (error instanceof HouseholdError ? error.message : live.controller.signal.aborted ? `access was revoked or the call was cancelled. Nothing changed.` : "Approval could not be completed. Nothing changed.");
         this.end(id, ["pending"], "cancelled", detail, { decidedBy, decidedAt: this.now() }, error);
         return { ended: "cancelled", detail };
       }
@@ -363,8 +448,8 @@ export class ApprovalService {
       const record = this.store.get(id);
       if (!record || record.state !== "pending") return this.refusal(id, undefined) ?? { refused: "not-waiting", words: "No longer waiting", closed: true };
       if (live.controller.signal.aborted) {
-        const detail = "access was revoked or the call was cancelled. Nothing changed.";
-        this.end(id, ["pending"], "cancelled", detail, { decidedBy, decidedAt: this.now() });
+        const detail = live.withdrawnWith ?? "access was revoked or the call was cancelled. Nothing changed.";
+        this.end(id, ["pending"], "cancelled", detail, { decidedBy, decidedAt: this.now(), ...(live.withdrawnWith !== undefined ? { data: { ...record.data, cause: true } } : {}) });
         return { ended: "cancelled", detail };
       }
       const unavailable = live.executor.unavailable?.();
@@ -423,11 +508,25 @@ export class ApprovalService {
    * Withdraws it as its call ending would: cancelled now, or by its decision's own check when it is being decided.
    * `stopping`: because Household stops: it ends as a restart ends it (`stop`), its record and card saying so.
    */
-  withdraw(id: string, stopping = false): void {
+  withdraw(id: string, stopping = false, words?: string): void {
     const live = this.live.get(id);
     if (!live) return;
     if (stopping) live.stopping = true;
+    if (words !== undefined) live.withdrawnWith = words;
     live.controller.abort();
+  }
+
+  /**
+   * Cancelled because what would carry it out is gone for good (its plugin turned off or removed by the owner), with
+   * `detail` on its record and card: at once while it is prepared, waits (in this run, kept from the run before, or
+   * deferred), and by its decision's own check when it is being decided (`withdraw`'s semantics, with these words, so
+   * never «isn't working»). Whether it was cancelled now.
+   */
+  cancelGone(id: string, detail: string): boolean {
+    const live = this.live.get(id);
+    if (live?.lockedAt !== undefined) { this.withdraw(id, false, detail); return false; }
+    if (live) live.withdrawnWith = detail;
+    return this.cancelFor(id, detail);
   }
 
   /** Its end, once it ends (at once for one ended already); undefined for a record this run does not carry. */
@@ -498,6 +597,7 @@ export class ApprovalService {
     // Every expiry still scheduled goes too (one being decided or carried out as it stopped kept its timer): none fires
     // into a stopped service, whose store may be closed by then.
     for (const live of this.live.values()) live.cancelExpiry?.();
+    for (const held of this.deferred.values()) held.cancelExpiry();
   }
 
   /**
@@ -542,29 +642,16 @@ export class ApprovalService {
    */
   private byName(id: string, admission?: Admission): InRunExecutor {
     let prepared: { content: unknown; blobs: ApprovalBlob[] } | undefined;
+    /** What its executor's `build` gave right before the claim (a plugin's operation): what is carried out. */
+    let built: { value: unknown } | undefined;
     const record = () => this.store.get(id);
     const context = (r: StoredApproval): ApprovalContext => ({
       id: r.id, house: r.house, agent: r.agent, accountId: r.accountId, account: r.account,
       ...(r.incarnation !== undefined ? { incarnation: r.incarnation } : {}), ...(r.connection !== undefined ? { connection: r.connection } : {}),
     });
     const resolve = (r: StoredApproval) => this.bound.get(`${r.provider}/${r.operation}@${r.operationVersion}`);
-    /** Its content and blobs, from what is stored, checked: anything not what the owner was shown cancels it. */
     const load = (r: StoredApproval, descriptor: ApprovalOperationDescriptor) => {
-      let content: unknown, infos: ApprovalBlobInfo[];
-      try {
-        if (r.basis === undefined || sha256(r.basis) !== r.fingerprint) throw new Error("basis");
-        const parsed = descriptor.content.safeParse((JSON.parse(r.basis) as { content?: unknown }).content);
-        if (!parsed.success) throw new Error("content");
-        content = parsed.data;
-        infos = basisBlobs(r);
-      } catch { throw new HouseholdError(NOT_WHAT_WAS_SHOWN); }
-      const blobs = infos.length ? this.options.blobs?.()?.get(r.id) ?? [] : [];
-      const same = blobs.length === infos.length && blobs.every((blob, at) => {
-        const info = infos[at]!;
-        return blob.size === info.size && blob.bytes.length === info.size && blob.sha256 === info.sha256 && chunkedSha256(blob.bytes) === info.sha256 && blob.type === info.type && blob.name === info.name;
-      });
-      if (!same) throw new HouseholdError(NOT_WHAT_WAS_SHOWN);
-      return { content, blobs };
+      try { return this.load(r, descriptor); } catch { throw new HouseholdError(NOT_WHAT_WAS_SHOWN); }
     };
     return {
       unavailable: () => {
@@ -578,6 +665,8 @@ export class ApprovalService {
         const found = r && resolve(r);
         if (!r || !found) throw new HouseholdError(NOT_WORKING);
         prepared = load(r, found.descriptor);
+        // A plugin's operation: the request its code makes now is what the owner approved, or nothing is asked of it.
+        found.executor.build?.(context(r), prepared.content, prepared.blobs, pinOf(r.data));
         await found.executor.recheck?.(context(r), prepared.content, signal);
       },
       authorize: () => {
@@ -586,15 +675,37 @@ export class ApprovalService {
         if (!r || !found) throw new HouseholdError(NOT_WORKING);
         if (admission && this.options.gate && !this.options.gate.admitted(admission)) throw new HouseholdError("Its bot lost its access meanwhile. Nothing changed.");
         found.executor.authorize(context(r));
+        // Built again right before the claim, with no wait in between: what is carried out is exactly this.
+        built = undefined;
+        if (found.executor.build) {
+          prepared ??= load(r, found.descriptor);
+          built = { value: found.executor.build(context(r), prepared.content, prepared.blobs, pinOf(r.data)) };
+        }
       },
       execute: async (signal) => {
         const r = record();
         const found = r && resolve(r);
         if (!r || !found) throw new NotDone(NOT_WORKING);
         const { content, blobs } = prepared ?? load(r, found.descriptor);
-        return found.executor.execute(context(r), content, blobs, signal);
+        if (found.executor.build && built === undefined) throw new NotDone(NOT_WHAT_WAS_SHOWN);
+        return found.executor.execute(context(r), content, blobs, signal, ...(built ? [built.value] : []));
       },
     };
+  }
+
+  /** Its content and blobs, from what is stored, checked: anything not what the owner was shown throws (`MissingBlob` for a blob). */
+  private load(r: StoredApproval, descriptor: ApprovalOperationDescriptor): { content: unknown; blobs: ApprovalBlob[] } {
+    if (r.basis === undefined || sha256(r.basis) !== r.fingerprint) throw new Error("basis");
+    const parsed = descriptor.content.safeParse((JSON.parse(r.basis) as { content?: unknown }).content);
+    if (!parsed.success) throw new Error("content");
+    const infos: ApprovalBlobInfo[] = basisBlobs(r);
+    const blobs = infos.length ? this.options.blobs?.()?.get(r.id) ?? [] : [];
+    const same = blobs.length === infos.length && blobs.every((blob, at) => {
+      const info = infos[at]!;
+      return blob.size === info.size && blob.bytes.length === info.size && blob.sha256 === info.sha256 && chunkedSha256(blob.bytes) === info.sha256 && blob.type === info.type && blob.name === info.name;
+    });
+    if (!same) throw new MissingBlob();
+    return { content: parsed.data, blobs };
   }
 
   /** Why a decision cannot be taken now, or nothing. Never changes anything. */
@@ -607,6 +718,8 @@ export class ApprovalService {
     if (record.durable && fingerprint === undefined) return { refused: "changed", words: "Decide on what you were shown: look at it again", closed: false };
     if (fingerprint !== undefined && fingerprint !== record.fingerprint) return { refused: "changed", words: "It changed since you saw it: look at it again", closed: false };
     if (this.checking.has(id)) return { refused: "starting", words: "Household is still starting: decide in a moment", closed: false };
+    const deferred = this.deferred.get(id);
+    if (deferred) return { refused: "unavailable", words: deferred.words, closed: false };
     const live = this.live.get(id);
     if (!live) return { refused: "unavailable", words: "Nothing here can carry it out now", closed: false };
     if (live.lockedAt !== undefined) return { refused: "deciding", words: "It is being decided already", closed: false };
@@ -674,6 +787,7 @@ export class ApprovalService {
     // A stop leaves a durable one waiting (the next start keeps it), whichever stops first; anything else withdrawn is cancelled.
     if ((this.stopped || live.stopping) && this.store.get(id)?.durable === true && this.store.get(id)?.state === "pending") return;
     if (this.stopped || live.stopping) return void this.endStopped(id);
+    if (live.withdrawnWith !== undefined) { const record = this.store.get(id); this.end(id, ["preparing", "pending"], "cancelled", live.withdrawnWith, record ? { data: { ...record.data, cause: true } } : {}); return; }
     this.end(id, ["preparing", "pending"], "cancelled", WITHDRAWN);
   }
 
@@ -711,6 +825,7 @@ export class ApprovalService {
     this.stopped = true;
     this.stopSweep?.();
     for (const live of this.live.values()) live.cancelExpiry?.();
+    for (const held of this.deferred.values()) held.cancelExpiry();
   }
 
   private expire(id: string): void {
@@ -731,6 +846,7 @@ export class ApprovalService {
     const before = this.store.get(id)?.state;
     const record = this.store.update(id, from, { ...change, state: to, ...(detail !== undefined ? { detail } : {}) }, this.now());
     if (!record) return undefined;
+    if (ENDED.includes(to)) { this.checking.delete(id); this.deferred.get(id)?.cancelExpiry(); this.deferred.delete(id); }
     this.logMove(record, before, to, change.decidedBy?.via);
     this.closeOut(id, to, record, error);
     return record;

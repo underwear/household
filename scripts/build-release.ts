@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { buildWebBundle, writeWebBundle } from "../src/infra/web-bundle";
 import pkg from "../package.json" with { type: "json" };
 import { MICROSANDBOX_VERSION } from "../src/infra/microsandbox-runtime";
+import { digestPluginFolder } from "../src/infra/plugin-sources";
 import { RELEASE_BUILD_ENV, releaseBuildArgv } from "./release-build-flags";
 
 const TARGETS: Record<string, { bun: string; codex: string; msb: string; msbSha256: string }> = {
@@ -38,7 +39,9 @@ const run = (command: string[], cwd = root, env: Record<string, string | undefin
 };
 
 console.log(`house for ${platform}`);
-run(releaseBuildArgv({ target: target.bun, googleSecret: process.env.HOUSEHOLD_GOOGLE_CLIENT_SECRET ?? "", outfile: join(out, "bin", "house") }), root, { ...process.env, ...RELEASE_BUILD_ENV });
+// Each bundled plugin's files' digest, as the daemon digests a folder: its build, with the version.
+const pluginFiles = Object.fromEntries(readdirSync(join(root, "src", "plugins"), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => [entry.name, digestPluginFolder(join(root, "src", "plugins", entry.name))]));
+run(releaseBuildArgv({ target: target.bun, googleSecret: process.env.HOUSEHOLD_GOOGLE_CLIENT_SECRET ?? "", outfile: join(out, "bin", "house"), pluginFiles }), root, { ...process.env, ...RELEASE_BUILD_ENV });
 rmSync(join(out, "bin", "house.map"), { force: true }); // embedded in the binary already (--sourcemap)
 
 console.log("codex");

@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
-  APPROVAL_STATES, APPROVAL_TRANSITIONS, NotDone, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, basisOf, canMove, canonical, isTerminal, move, restartFate,
+  APPROVAL_STATES, APPROVAL_TRANSITIONS, NotDone, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, basisOf, canMove, canonical, isTerminal, move, pinOf, requestCanonical, requestDigest, restartFate,
   type ApprovalBasis, type ApprovalOperationDescriptor, type ApprovalRecord, type ApprovalState, type RestartContext,
 } from "../../src/core/approval-records";
 import { HouseholdError } from "../../src/core/errors";
@@ -255,4 +256,24 @@ test("an operation is declared as data: its content parsed strictly, its request
   expect(descriptor.request(content, "seed-1", [])).toEqual(descriptor.request(descriptor.content.parse(JSON.parse(canonical(content))), "seed-1", []));
   expect(descriptor.request(content, "seed-1", [])).not.toEqual(descriptor.request(content, "seed-2", []));
   expect(descriptor.content.safeParse({ title: "x", token: "secret" }).success).toBe(false);
+});
+
+test("requestDigest: canonical JSON with bytes as their hash; key order is no difference; a $sha256 key of its own and anything not plain data refused", () => {
+  const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
+  const bytes = new TextEncoder().encode("a body");
+  expect(requestCanonical({ b: 1, a: { body: bytes } }, sha)).toBe(`{"a":{"body":{"$sha256":"${sha(bytes)}"}},"b":1}`);
+  expect(requestDigest({ a: 1, b: [bytes] }, sha)).toBe(requestDigest({ b: [new Uint8Array(bytes)], a: 1 }, sha));
+  expect(requestDigest({ a: 1 }, sha)).not.toBe(requestDigest({ a: 2 }, sha));
+  expect(() => requestDigest({ body: { $sha256: sha(bytes) } }, sha)).toThrow("$sha256");
+  expect(() => requestDigest({ at: new Date() }, sha)).toThrow("not plain data");
+  expect(() => requestDigest({ headers: new Headers() }, sha)).toThrow("not plain data");
+});
+
+test("pinOf: a record's data.pin read strictly; anything else is no pin", () => {
+  const pin = { plugin: "ledger", build: "bundled:1.0.0+x", builtHash: "a".repeat(64) };
+  expect(pinOf({ label: "Ledger", pin })).toEqual(pin);
+  expect(pinOf({ pin: { ...pin, builtHash: "short" } })).toBeUndefined();
+  expect(pinOf({ pin: { ...pin, extra: 1 } })).toBeUndefined();
+  expect(pinOf({})).toBeUndefined();
+  expect(pinOf(undefined)).toBeUndefined();
 });

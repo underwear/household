@@ -1,23 +1,24 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
+import { MayHaveHappened, NotDone, pinOf, requestDigest, RESTART_DETAIL, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalPin } from "../core/approval-records";
 import { connectorOwner, profileOf } from "../core/agent-profile";
 import { chosenIncarnations, connectionCallers, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { callbackParams, callbackPath, checkedAuthorizeUrl, checkedDeviceStart, checkedNewConnection, checkedPaste, CONNECTION_ID, CONNECTOR_KIND_SEGMENT, FLOW_CAP, FLOW_TTL_MS, flowFieldsSchema, oauthCookie, pasteRedirectOf, oauthCookieName, secretFieldKeys, type ConnectFlowView, type FlowView, type PluginConnectionView } from "../core/connect-flows";
 import { CONNECTOR_DEADLINES_MS, DEFAULT_CALLS_PER_MINUTE, DEFAULT_MAX_RESULT_BYTES } from "../core/connector-contract";
 import { connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { ConnectorAccount, ConnectorSummary } from "../core/connectors";
-import { HouseholdError } from "../core/errors";
+import { HouseholdError, isBranded } from "../core/errors";
 import type { House } from "../core/household";
 import type { ConnectFlowKind, ConnectionView, ConnectorContribution, ConnectorOperationSpec, DescribedConnector, OperationCall } from "../core/plugin";
 import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
 import { storableName } from "../infra/pet-inbox";
 import type { ToolProvider } from "./agent-routes";
-import { APPROVAL_CAPS } from "./approvals";
+import { APPROVAL_CAPS, NOT_WHAT_WAS_SHOWN } from "./approvals";
 import type { ConnectorBindings } from "./connector-host";
 import type { ConnectorWrites, DurableWrite } from "./connector-writes";
 import type { Connector, ConnectorFiles, ConnectorRoutes } from "./connectors";
 import type { PluginConnectorKind } from "./plugin-host";
+import type { StoredApproval } from "../infra/approval-store";
 import type { CallerGate } from "./revocations";
 import { tabled, type RouteEntry } from "./route-table";
 import { TokenBucket } from "./token-bucket";
@@ -66,6 +67,11 @@ export interface PluginConnectorsDeps {
   byteCaps?: { workspaceBytes: number; totalBytes: number };
   /** How long between a device flow's polls, when not the provider's interval (tests). */
   devicePollMs?: number;
+  /**
+   * A kind's waiting changes were carried over to the code running now and it is on (p4-design.md §3.7): those the first
+   * reload left undecidable for it can be adopted now (checked against who runs, given fresh cards).
+   */
+  carried?(kind: string): void;
 }
 
 /** A flow under way (§3.3): a core record, used once, for ten minutes, bound to the session that may finish it. */
@@ -108,6 +114,25 @@ export const FLOW_RECORDS_MAX = 100;
 export const FLOW_SWEEP_MS = 60_000;
 
 const nonce = () => randomBytes(32).toString("base64url");
+/** A built request's digest (`requestDigest`, core's canonical form, hashed here). */
+export const builtDigest = (built: unknown): string => requestDigest(built, (data) => createHash("sha256").update(data).digest("hex"));
+
+/** What waiting changes of a kind are told around its plugin's lifecycle (p4-design.md §3.7), in the owner's words. */
+export const PINNED_WORDS = {
+  /** The owner turned its plugin off, or removed it. Lower-case: a card puts it after «Not sent: ». */
+  off: (label: string) => `the ${label} plugin was turned off, so this change was cancelled; nothing was done`,
+  /** Its plugin failed: it waits, undecidable, and expires as usual. */
+  notWorking: (label: string) => `${label} isn't working now: this change can't be decided until it is`,
+  /** A new build of its plugin would not send exactly what the owner approved (carry-over). */
+  updated: (label: string) => `Household updated the ${label} plugin since you were asked, and it would no longer send exactly what you approved. Nothing was done; ask again.`,
+  /** A change from before its kind was a plugin, under a local copy of it: nothing proves what it would send. */
+  unproven: (label: string) => `The ${label} plugin here is a local copy, and Household can't prove it would send exactly what you approved. Nothing was done; ask again.`,
+  /** At the claim: the build or the rebuilt request is not what it was pinned to. */
+  changed: (label: string) => `The ${label} plugin changed since you were asked; nothing was done; ask again.`,
+  /** Turned off while a claimed change was carried out: by its ledger. */
+  offBeforeSending: (label: string) => `The ${label} plugin was turned off before it sent anything; nothing was done.`,
+  offWhileSending: (label: string) => `The ${label} plugin was turned off while carrying it out; check before asking again.`,
+} as const;
 const json = (value: unknown, init: ResponseInit = {}) => Response.json(value, { ...init, headers: { "cache-control": "no-store", ...(init.headers ?? {}) } });
 const refuse = (status: number, error: string) => json({ error }, { status });
 /** The bytes of a value as JSON (what a cap counts). */
@@ -157,6 +182,8 @@ export class PluginConnectors {
   private readonly now: () => number;
   private files?: ConnectorFiles;
   private stopped = false;
+  /** The kinds whose waiting changes were carried over to the code running now, in this run (`carryOver`). */
+  private readonly carried = new Set<string>();
 
   constructor(private readonly deps: PluginConnectorsDeps) {
     this.now = deps.now ?? Date.now;
@@ -339,6 +366,13 @@ export class PluginConnectors {
         throw new HouseholdError(`could not forget a removed workspace's accounts (${error instanceof Error ? error.message : String(error)}); turn it on again to retry (house doctor lists what waits)`);
       }
     }
+    // What waits on its kinds, carried over to the code running now, before anything of it is bound (§3.7).
+    for (const found of kinds) {
+      try { this.carryOver(found as PluginConnectorKind & { described: DescribedConnector }); } catch (error) {
+        throw new HouseholdError(`its waiting changes could not be carried over (${error instanceof Error ? error.message : String(error)})`);
+      }
+      this.carried.add(found.kind);
+    }
     const names = new Set(taken());
     const undo: (() => void)[] = [];
     try {
@@ -351,6 +385,79 @@ export class PluginConnectors {
       throw error;
     }
     return () => { for (const each of undo) each(); for (const found of kinds) this.endFlows(found.kind, `plugin ${found.pluginLabel} was turned off`); };
+  }
+
+  /**
+   * Carry-over (p4-design.md §3.7): each change waiting on the kind (from the run before, or this run's) checked against
+   * the code running now. The same build keeps it. A new build keeps it only by proof: its operation at its version
+   * declared, its blobs there, and the request rebuilt now with the digest it was pinned to (its pin moved to this
+   * build, said in the log). One from before its kind was a plugin is pinned now under a bundled plugin (the CI request
+   * pins are its proof), and cancelled under a local copy. Anything else is cancelled, saying why on its card.
+   */
+  private carryOver(found: PluginConnectorKind & { described: DescribedConnector }): void {
+    const { kind } = found;
+    const label = found.described.label;
+    const service = this.deps.writes.service;
+    const cancel = (record: StoredApproval, why: string, words: string) => {
+      if (service.cancelGone(record.id, words)) this.deps.log(`approval ${record.id.slice(0, 8)}: cancelled as plugin ${found.pluginLabel} was turned on (${why})`);
+    };
+    for (const record of this.deps.writes.store.list()) {
+      if (record.provider !== `connector:${kind}` || record.state !== "pending" || record.keyNamespace !== "writes") continue;
+      const descriptor = found.described.approvals.find((each) => each.id === record.operation && each.version === record.operationVersion);
+      if (!descriptor) { cancel(record, "no-operation", RESTART_DETAIL["no-operation"]); continue; }
+      const stored = service.stored(record.id, descriptor);
+      if ("missing" in stored) { cancel(record, stored.missing === "blob" ? "no-blob" : "not what was shown", stored.missing === "blob" ? RESTART_DETAIL["no-blob"] : NOT_WHAT_WAS_SHOWN); continue; }
+      const pin = pinOf(record.data);
+      if (pin && pin.plugin === found.plugin && pin.build === found.build) continue;
+      if (!pin && !found.bundled) { cancel(record, "from before the plugin, under a local copy", PINNED_WORDS.unproven(label)); continue; }
+      let digest: string;
+      try { digest = this.digestOf(found, descriptor, record.id, stored.content, stored.blobs); } catch { cancel(record, "its request can't be built", PINNED_WORDS.updated(label)); continue; }
+      if (pin && digest !== pin.builtHash) { cancel(record, "its request differs", PINNED_WORDS.updated(label)); continue; }
+      if (service.repin(record.id, { plugin: found.plugin, build: found.build, builtHash: digest })) {
+        this.deps.log(pin ? `approval ${record.id.slice(0, 8)}: carried over to plugin ${found.pluginLabel}'s new build (${found.build}): its request is the same` : `approval ${record.id.slice(0, 8)}: pinned to plugin ${found.pluginLabel} (${found.build}), from before it was a plugin`);
+      }
+    }
+  }
+
+  /** The digest of the request `descriptor` builds from a record's id, content and blobs, as the plugin's code (synchronous). */
+  private digestOf(found: PluginConnectorKind, descriptor: ApprovalOperationDescriptor, id: string, content: unknown, blobs: readonly ApprovalBlob[]): string {
+    return builtDigest(found.run("approval's request", () => descriptor.request(content, id, blobs)));
+  }
+
+  /**
+   * Why a waiting change from the run before can't be decided yet, when it waits on a plugin's kind whose carry-over has
+   * not run in this run (its plugin failed, or is not on yet): the first reload leaves it so (`ApprovalService.adopt`'s
+   * `defer`), posting no fresh card. Undefined for any other change.
+   */
+  undecided(record: Pick<StoredApproval, "provider" | "data">): string | undefined {
+    if (!record.provider.startsWith("connector:")) return undefined;
+    const kind = record.provider.slice("connector:".length);
+    const found = this.kind(kind);
+    if (!found || this.carried.has(kind)) return undefined;
+    // Named as its card named it (the kind's label kept with it), else as the kind is known now.
+    const kept = record.data.label;
+    return PINNED_WORDS.notWorking(typeof kept === "string" && kept.length > 0 && kept.length <= 80 ? kept : this.label(kind, found));
+  }
+
+  /** A plugin with connectors counts as on: what the first reload left undecidable for its kinds can be adopted now. */
+  activated(plugin: string): void {
+    for (const found of this.deps.kinds()) if (found.plugin === plugin && this.carried.has(found.kind)) this.deps.carried?.(found.kind);
+  }
+
+  /**
+   * A plugin's run ends (p4-design.md §3.7): turned off or removed by the owner, every change waiting on its kinds is
+   * cancelled with the off words (one being decided by its decision's own check); failed, what it was preparing is
+   * cancelled and what waits, waits (undecidable until it runs again); Household stopping, nothing changes.
+   */
+  ended(plugin: string, how: "off" | "failed" | "stop"): void {
+    for (const found of this.deps.kinds()) {
+      if (found.plugin !== plugin) continue;
+      const label = this.label(found.kind, found);
+      if (how === "off") {
+        const count = this.deps.writes.providerGone(found.kind, PINNED_WORDS.off(label));
+        if (count) this.deps.log(`connector ${label}: ${count} waiting change(s) cancelled: plugin ${found.pluginLabel} was turned off`);
+      } else if (how === "failed") this.deps.writes.providerFailed(found.kind, PINNED_WORDS.notWorking(label));
+    }
   }
 
   /** The tool providers of the kinds on now, each the same object for its activation (the agent API keys them by identity). */
@@ -466,7 +573,10 @@ export class PluginConnectors {
         return { trust: "external", data };
       }
       // 7. A write: through the connection's access, the plugin's own check, then the owner's card or straight away.
-      return this.write(found, spec, call, caller, view, parsed.data, callSignal, clientRequestId);
+      // A change waiting for the owner is withdrawn by its call's end and by narrowing, never by its plugin's run ending:
+      // turned off, it is cancelled with the off words; failed, it waits (p4-design.md §3.7).
+      const waitSignal = AbortSignal.any([held, ...(signal ? [signal] : [])]);
+      return this.write(found, spec, call, caller, view, parsed.data, callSignal, clientRequestId, waitSignal);
     });
   }
 
@@ -492,7 +602,7 @@ export class PluginConnectors {
     return undefined;
   }
 
-  private async write(found: PluginConnectorKind & { described: DescribedConnector; contribution: ConnectorContribution }, spec: ConnectorOperationSpec, call: OperationCall, caller: PetIdentity, view: ConnectionView, params: unknown, signal: AbortSignal, clientRequestId?: string): Promise<unknown> {
+  private async write(found: PluginConnectorKind & { described: DescribedConnector; contribution: ConnectorContribution }, spec: ConnectorOperationSpec, call: OperationCall, caller: PetIdentity, view: ConnectionView, params: unknown, signal: AbortSignal, clientRequestId?: string, waitSignal: AbortSignal = signal): Promise<unknown> {
     const { kind } = found;
     const label = found.described.label;
     const policy = this.deps.bindings.policy(kind, caller.house, view.id);
@@ -520,8 +630,20 @@ export class PluginConnectors {
     };
     const base = { caller, gate: this.deps.gate, provider: kind, connection: view.id, account: view.account, operation: spec.id, params, label, clientRequestId, signal, validate: still };
     if (policy === "approval") {
-      const durable: DurableWrite = { descriptor, accountId: view.accountId, ...(lock ? { lock } : {}), prepare };
-      return this.deps.writes.run({ ...base, requireApproval: true, durable, execute: () => Promise.reject(new HouseholdError("carried out by its record")) });
+      // Pinned to this build and the request it makes, built twice with the same digest (a cheap check; the real one is
+      // the rebuild at the claim).
+      const pin = (id: string, content: unknown, blobs: readonly ApprovalBlob[]): ApprovalPin => {
+        let first: string, second: string;
+        try { first = this.digestOf(found, descriptor, id, content, blobs); second = this.digestOf(found, descriptor, id, content, blobs); }
+        catch { throw new HouseholdError(`plugin ${found.pluginLabel}: its request for this change can't be built as plain data, so it can't be put to the owner. Nothing was done.`); }
+        if (first !== second) {
+          this.deps.trouble(found.plugin, "the request it builds for a change is not the same twice");
+          throw new HouseholdError(`plugin ${found.pluginLabel}: the request it builds for this change is not the same twice, so it can't be put to the owner. Nothing was done.`);
+        }
+        return { plugin: found.plugin, build: found.build, builtHash: first };
+      };
+      const durable: DurableWrite = { descriptor, accountId: view.accountId, ...(lock ? { lock } : {}), prepare, pin };
+      return this.deps.writes.run({ ...base, signal: waitSignal, requireApproval: true, durable, execute: () => Promise.reject(new HouseholdError("carried out by its record")) });
     }
     // Full access: carried out now, from what it prepares, its request built by the descriptor as an approved one is.
     const prepared = await prepare(signal);
@@ -564,22 +686,44 @@ export class PluginConnectors {
     if (given === undefined) return undefined;
     const { key, words } = given && typeof given === "object" ? (given as Record<string, unknown>) : {};
     if (typeof key !== "string" || key.length === 0 || key.length > 200 || typeof words !== "string" || !shown(words, 300)) throw new HouseholdError(`plugin ${found.pluginLabel}: its write's lock is not a key and words`);
-    return { key: `connector:${found.kind}/${key}`, words: shown(words, 300) };
+    // A key it kept from before it was a plugin (a legacy grant's prefix) stays byte for byte; any other is its kind's.
+    return { key: found.lockPrefixes.some((prefix) => prefix.length > 0 && key.startsWith(prefix)) ? key : `connector:${found.kind}/${key}`, words: shown(words, 300) };
   }
 
   /**
    * A change carried out: its request built from its content (`descriptor.request`, deterministic), then the plugin's
    * `execute` given it, through the caller's controller (narrowing aborts it). A request that can't be built did nothing.
    */
-  private async executeWith(kind: string, descriptor: ApprovalOperationDescriptor, context: ApprovalContext, content: unknown, blobs: readonly ApprovalBlob[], signal: AbortSignal): Promise<unknown> {
+  private async executeWith(kind: string, descriptor: ApprovalOperationDescriptor, context: ApprovalContext, content: unknown, blobs: readonly ApprovalBlob[], signal: AbortSignal, pinned?: { built: unknown }): Promise<unknown> {
     const found = this.running(kind);
+    const label = found.described.label;
+    // An approved change sends what was checked against its pin right before its claim; one made at once is built now.
     let built: unknown;
-    try { built = descriptor.request(content, context.id, blobs); } catch { throw new NotDone(`${found.described.label} could not build this change's request. Nothing was done.`); }
+    if (pinned) built = pinned.built;
+    else {
+      try { built = found.run("approval's request", () => descriptor.request(content, context.id, blobs)); } catch { throw new NotDone(`${label} could not build this change's request. Nothing was done.`); }
+    }
     return this.holding(kind, context.house, context.connection ?? "", context.agent, async (held) => {
       // Stopped before it started (narrowed, withdrawn): nothing was sent.
       const executing = AbortSignal.any([signal, held]);
-      if (executing.aborted) throw new NotDone(`The ${found.described.label} change was stopped before anything was sent (its bot's access changed). Nothing was done.`);
-      const data: unknown = await found.run("execute", () => found.contribution.write.execute(context, content, blobs, built, executing), CONNECTOR_DEADLINES_MS.execute);
+      if (executing.aborted) throw new NotDone(`The ${label} change was stopped before anything was sent (its bot's access changed). Nothing was done.`);
+      const run = found.execute(() => found.contribution.write.execute(context, content, blobs, built, executing), CONNECTOR_DEADLINES_MS.execute);
+      // Cut off (its plugin turned off or failed, and let go) while it ran: its ledger says whether anything went out.
+      const byLedger = (): never => {
+        if (run.dispatched() === 0) throw new NotDone(PINNED_WORDS.offBeforeSending(label));
+        throw new MayHaveHappened(PINNED_WORDS.offWhileSending(label));
+      };
+      const settled = await Promise.race([
+        run.promise.then((value) => ({ value }), (error: unknown) => ({ error })),
+        run.cut.then(() => ({ cut: true as const })),
+      ]);
+      if ("cut" in settled) return byLedger();
+      if ("error" in settled) {
+        // Failed as its run was ended under it (not in its own words): as cut off.
+        if (!isBranded(settled.error, "NotDone") && !isBranded(settled.error, "MayHaveHappened") && found.signal?.aborted) return byLedger();
+        throw settled.error;
+      }
+      const data: unknown = settled.value;
       // Done: what it says of it is kept within the kind's bound, else said to be done alone.
       const max = found.described.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES;
       return { trust: "external", data: jsonBytes(data) > max ? { done: true, note: "its answer was too large to keep" } : data };
@@ -610,7 +754,18 @@ export class PluginConnectors {
         const recheck = found.contribution.write.recheck;
         if (recheck) await found.run("recheck", () => recheck(context, content, signal), CONNECTOR_DEADLINES_MS.recheck);
       },
-      execute: (context, content, blobs, signal) => this.executeWith(kind, descriptor, context, content, blobs, signal),
+      // The pin (§3.7): carried out only under the build it was pinned to, and only if the request rebuilt now is the
+      // one the owner approved, byte for byte (by its digest).
+      build: (context, content, blobs, pin) => {
+        const found = this.running(kind);
+        const changed = PINNED_WORDS.changed(found.described.label);
+        if (!pin || pin.plugin !== found.plugin || pin.build !== found.build) throw new HouseholdError(changed);
+        let built: unknown, digest: string;
+        try { built = found.run("approval's request", () => descriptor.request(content, context.id, blobs)); digest = builtDigest(built); } catch { throw new HouseholdError(changed); }
+        if (digest !== pin.builtHash) throw new HouseholdError(changed);
+        return built;
+      },
+      execute: (context, content, blobs, signal, built) => this.executeWith(kind, descriptor, context, content, blobs, signal, { built }),
     };
   }
 

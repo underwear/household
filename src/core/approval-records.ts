@@ -1,4 +1,4 @@
-import type { ZodType } from "zod";
+import { z, type ZodType } from "zod";
 import type { ApprovalPreview } from "./approvals";
 import { parsePlaceKey } from "./channels";
 import { HOUSEHOLD_BRAND, HouseholdError, type Brand } from "./errors";
@@ -244,6 +244,51 @@ export const basisOf = (basis: ApprovalBasis): string => canonical({
   blobs: basis.blobs,
 });
 
+/**
+ * A built request as the text its digest is the hash of (p4-design.md §3.7): canonical JSON, with every byte array
+ * (`Uint8Array`) written as `{"$sha256": <its hash>}`. `sha256` is the app's (core does no hashing itself). Only plain
+ * data (`canonical`'s rule), and no object of its own with a `$sha256` key (it would read as bytes): anything else throws.
+ */
+export function requestCanonical(value: unknown, sha256: (data: Uint8Array | string) => string): string {
+  const plain = (item: unknown, depth: number): unknown => {
+    if (depth > 64) throw new Error("canonical: the request is nested too deeply");
+    if (item instanceof Uint8Array) return { $sha256: sha256(item) };
+    if (Array.isArray(item)) return item.map((each) => (each === undefined ? undefined : plain(each, depth + 1)));
+    if (item !== null && typeof item === "object") {
+      const prototype = Object.getPrototypeOf(item);
+      if (prototype !== Object.prototype && prototype !== null) return item; // refused by canonical, as not plain data
+      if (Object.hasOwn(item, "$sha256")) throw new Error("canonical: the request has a $sha256 key of its own");
+      return Object.fromEntries(Object.entries(item).map(([key, each]) => [key, each === undefined ? undefined : plain(each, depth + 1)]));
+    }
+    return item;
+  };
+  return canonical(plain(value, 0));
+}
+
+/** A built request's digest (`builtHash`): the hash of its canonical text (`requestCanonical`). Throws as it does. */
+export const requestDigest = (value: unknown, sha256: (data: Uint8Array | string) => string): string => sha256(requestCanonical(value, sha256));
+
+/**
+ * What a waiting change of a plugin's connector is pinned to (p4-design.md §3.7), kept in its record's `data.pin`: the
+ * plugin, the build of its code the owner was asked under (`bundled:<version>+<files' digest>`, `local:<digest>`), and
+ * the digest of the request that build made of it. It is carried out only under that build, and only if the request
+ * rebuilt then has that digest.
+ */
+export interface ApprovalPin {
+  plugin: string;
+  build: string;
+  builtHash: string;
+}
+
+const pinSchema = z.strictObject({ plugin: z.string().min(1).max(200), build: z.string().min(1).max(300), builtHash: z.string().regex(/^[0-9a-f]{64}$/) });
+
+/** A record's pin, read from its `data` (`data.pin`); none when it has none, or one that is not a pin. */
+export function pinOf(data: unknown): ApprovalPin | undefined {
+  const raw = typeof data === "object" && data !== null ? (data as { pin?: unknown }).pin : undefined;
+  const parsed = pinSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
+}
+
 /** What a restart does with a record, decided from it alone (`restartFate`). */
 export type RestartFate =
   | { fate: "unchanged" }
@@ -403,7 +448,15 @@ export interface ApprovalExecutor<P = unknown, C = unknown> {
   unavailable?(context: ApprovalContext): string | undefined;
   authorize(context: ApprovalContext): void;
   recheck?(context: ApprovalContext, content: C, signal: AbortSignal): Promise<void>;
-  execute(context: ApprovalContext, content: C, blobs: readonly ApprovalBlob[], signal: AbortSignal): Promise<unknown>;
+  /**
+   * A plugin's operation (p4-design.md §3.7): synchronous, with no IO, after `recheck` and again right before the claim:
+   * the request built now from the record's content and blobs, checked against its `pin` (the record's `data.pin`, none
+   * when it has none): throws a `HouseholdError` when it may not be carried out under the code running now, or would
+   * not send exactly what the owner approved. What it returns is what `execute` is given as `built`.
+   */
+  build?(context: ApprovalContext, content: C, blobs: readonly ApprovalBlob[], pin: ApprovalPin | undefined): unknown;
+  /** `built`: what `build` returned right before the claim (an executor with `build` only). */
+  execute(context: ApprovalContext, content: C, blobs: readonly ApprovalBlob[], signal: AbortSignal, built?: unknown): Promise<unknown>;
 }
 
 /** An approval as the admin and `house approvals` show it (`/api/approvals`): no bytes, no keys. */
