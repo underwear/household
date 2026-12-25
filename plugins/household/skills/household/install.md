@@ -43,7 +43,9 @@ doing them (it needs a real terminal, it asks questions).
    `telegram-dm` (one plain chat; the chat is the user's id) or a Slack DM (see https://agents-household.dev/docs/channels/#slack).
 9. **Running for good**: `house start` as a launchd / systemd user service that restarts it whenever it exits,
    a clean exit too (an update's restart, a stop that is not the service's own): launchd `KeepAlive` `true`
-   (not `SuccessfulExit` false), systemd `Restart=always` with `RestartSec=5`. Its `PATH` finds `openssl` and
+   (not `SuccessfulExit` false), systemd `Restart=always` with `RestartSec=5`. It gives a stop time (systemd
+   `TimeoutStopSec=150` with `KillMode=mixed`; launchd `ExitTimeOut` `150`, which launchd may cap lower): a stop
+   waits up to two minutes for a sign-in renewal to save its new tokens. Its `PATH` finds `openssl` and
    `python3`. On macOS the service starts Household through `/bin/sh` (ProgramArguments `/bin/sh`, `-c`,
    `exec "<path>/house" start`), not `house` itself: macOS ties the service to the program it starts, and
    `/bin/sh` stays the same across `house update`, so the service restarts on the first try after one (example
