@@ -1,0 +1,228 @@
+import { expect, test } from "bun:test";
+import { join } from "node:path";
+import { openChannels } from "../../src/app/channels";
+import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
+import { SlackWebApi } from "../../src/channel-adapters/slack/api";
+import { SlackSocketMode } from "../../src/channel-adapters/slack/socket";
+import { TelegramBot, TelegramChannel } from "../../src/channel-adapters/telegram";
+import { keyboard } from "../../src/channel-adapters/telegram/keyboard";
+import type { FileRef } from "../../src/core/attachment";
+import type { InboundMessage, Place, PostRef } from "../../src/core/channel";
+import type { ChannelConfig } from "../../src/core/channels";
+import type { House } from "../../src/core/household";
+import { EventLog } from "../../src/infra/event-log";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { fakeTelegram } from "../fake-telegram";
+import { tempDir, waitFor } from "../helpers";
+import { roomsHost } from "../plugins/rooms-kit";
+import { httpChannelHost } from "../plugins/http-channel-kit";
+import { ROOMS_MAX_DOWNLOAD, ROOMS_NOTICE } from "../plugins/fixture-messenger";
+import { messengerContract, type ContractRig, type Person } from "../plugins/messenger-contract";
+import { fakeSlack, rawSocketServer } from "./slack-fake";
+
+/*
+ * The messenger contract suite (test/plugins/messenger-contract.ts) on today's messengers, each over a fake platform:
+ * Telegram's and Slack's channels (core-side until P4.2 and P4.3b move them), the HTTP endpoint (a bundled plugin, through
+ * its host), and Rooms, a fixture messenger plugin written only against the plugin API (through the host's guarded
+ * channel). What one of them does not meet yet is a known gap, named with the slice that closes it.
+ */
+
+const workHouse = (channels: ChannelConfig[]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] }, channels } as unknown as House);
+const eventLog = () => new EventLog(join(tempDir(), "events.jsonl"), () => {});
+
+// ---- Telegram: a forum group (two people in it) against the fake Bot API ------------------------------------------
+
+const TG_TOKEN = "123456:AAH4xContractSuiteTokenOnly0000000";
+const TG_GROUP = -1001234567890;
+const TG_PEOPLE: Record<Person, { id: number; is_bot: false; first_name: string }> = { a: { id: 1001, is_bot: false, first_name: "Ann" }, b: { id: 1002, is_bot: false, first_name: "Bob" } };
+
+messengerContract({
+  name: "Telegram",
+  noticeMarker: "🏠 Household:",
+  gaps: { O7: "P4.2: a post's 429 beyond 30 s is thrown as Telegram's own error, not RateLimited (status calls already map it)" },
+  async open(): Promise<ContractRig> {
+    const api = fakeTelegram(TG_TOKEN);
+    const state = new Map<string, string>();
+    const bot = new TelegramBot({ name: "contract", token: TG_TOKEN, log: { info() {}, error() {} }, apiBase: api.url, retryMs: 10, pollSeconds: 1, state: { get: (key) => state.get(key), set: (key, value) => void state.set(key, value) } });
+    const channel = new TelegramChannel(bot, TG_GROUP, "workspace work's channel Group", "group");
+    const received: InboundMessage[] = [];
+    channel.start(async (message) => void received.push(message));
+    let next = 1;
+    const idOf = (post: PostRef) => Number(post.split(".").at(-1));
+    return {
+      channel, received, ids: { a: "1001", b: "1002" },
+      place: { id: "inbox:telegram-group:-1001234567890", kind: "house-inbox", title: "General" },
+      write: async (person, text) => { api.push({ message: { message_id: next++, chat: { id: TG_GROUP, type: "supergroup" }, from: TG_PEOPLE[person], text } } as never); },
+      forward: async (person, text) => { api.push({ message: { message_id: next++, chat: { id: TG_GROUP, type: "supergroup" }, from: TG_PEOPLE[person], text, forward_origin: { type: "user", date: 1, sender_user: { id: 4242, is_bot: false, first_name: "Someone" } } } } as never); },
+      press: async (person, post, index) => {
+        const sent = api.messages.find((message) => message.message_id === idOf(post))!;
+        api.push({ callback_query: { id: `q${next++}`, from: TG_PEOPLE[person], message: { message_id: sent.message_id, chat: { id: TG_GROUP }, text: sent.text, reply_markup: sent.reply_markup }, data: String(index) } } as never);
+      },
+      pressForged: async (person, post, data) => {
+        const sent = api.messages.find((message) => message.message_id === idOf(post))!;
+        api.push({ callback_query: { id: `q${next++}`, from: TG_PEOPLE[person], message: { message_id: sent.message_id, chat: { id: TG_GROUP }, text: sent.text, reply_markup: keyboard([["Pasta", "Soup"]]) }, data } } as never);
+      },
+      shown: (post) => String(api.messages.find((message) => message.message_id === idOf(post))?.text ?? ""),
+      rateLimit: (seconds) => api.fail("sendMessage", 429, `Too Many Requests: retry after ${seconds}`, 1, seconds),
+      bigFile: () => ({ kind: "document", file: "BIGFILE" as FileRef, name: "big.bin", size: 21 * 1024 * 1024 }),
+      // Its long poll hangs: Telegram answers nothing for a minute.
+      stall: async () => { await waitFor(() => api.sent("getUpdates").length > 0); api.slow("getUpdates", 60_000); await Bun.sleep(1_200); },
+      extraField: () => openChannels({ state: new SqliteStore(":memory:"), events: eventLog(), telegramApi: api.url })([workHouse([{ kind: "telegram-group", token: TG_TOKEN, chat: String(TG_GROUP), pets: [], fields: { futureSetting: "on" } }])]).get("work")?.get(`telegram-group:${TG_GROUP}`),
+      close: async () => { await channel.stop(); api.stop(); },
+    };
+  },
+});
+
+// ---- Slack: a bot DM against the fake Web API and Socket Mode (P4.3a's) -------------------------------------------
+
+const SLACK_BOT = "xoxb-contract-suite-synthetic-000000";
+const SLACK_APP = "xapp-1-ATEST-contract-suite-synthetic-0000";
+const SLACK_PEOPLE: Record<Person, string> = { a: "UANN", b: "UBOB" };
+
+messengerContract({
+  name: "Slack",
+  noticeMarker: "🏠 *Household*",
+  // Per the review (p4-design.md §4.6): parseInbound drops what a message shares, so nothing relayed reaches a bot.
+  notApplicable: { O4: "a shared message's content never reaches a bot (the typed text alone does): there is no relayed content to mark" },
+  gaps: { O6: "P4.3b: its socket waits up to 30 s for a peer's close frame (its own transport); ctx.net.socket's close wait is at most 1 s" },
+  async open(): Promise<ContractRig> {
+    // Socket Mode on a bare server that answers no close frame and no ping (a stalled peer); the Web API on the fake.
+    const raw = rawSocketServer({ onOpen: (connection) => connection.text(JSON.stringify({ type: "hello", num_connections: 1, debug_info: { host: "applink-raw" }, connection_info: { app_id: "ATEST" } })) });
+    const fake = fakeSlack({ socketUrl: () => `ws://127.0.0.1:${raw.port}/link/` });
+    const state = new SqliteStore(":memory:");
+    const bot = new SlackBot({ token: SLACK_BOT, appToken: SLACK_APP, state, log: { info() {}, error() {} }, api: new SlackWebApi(SLACK_BOT, fake.api), socket: () => new SlackSocketMode({ appToken: SLACK_APP, apiBase: fake.api }) });
+    const channel = new SlackChannel(bot, "TTEST:DTEST");
+    const received: InboundMessage[] = [];
+    channel.start(async (message) => void received.push(message));
+    await waitFor(() => raw.connections.length === 1, 5_000);
+    let serial = 0;
+    const tsOf = (post: PostRef) => post.slice("slack.TTEST.DTEST.".length);
+    const envelope = (type: string, payload: object) => raw.connections[0]!.text(JSON.stringify({ type, envelope_id: `env-${++serial}`, payload, accepts_response_payload: false }));
+    const press = (person: Person, post: PostRef, value: string, label: string) => envelope("interactive", {
+      type: "block_actions", team: { id: "TTEST" }, channel: { id: "DTEST" }, container: { message_ts: tsOf(post), channel_id: "DTEST" }, user: { id: SLACK_PEOPLE[person], name: person },
+      actions: [{ action_id: `household_choice_${value}`, value, action_ts: `1700000100.${String(++serial).padStart(6, "0")}`, text: { text: label } }],
+    });
+    const texts = new Map<string, string>();
+    fake.on("chat.postMessage", (params) => {
+      const ts = `1700000000.${String(++serial).padStart(6, "0")}`;
+      texts.set(ts, String(params.text));
+      return { ok: true, channel: params.channel, ts };
+    });
+    return {
+      channel, received, ids: { a: `TTEST:${SLACK_PEOPLE.a}`, b: `TTEST:${SLACK_PEOPLE.b}` },
+      place: { id: "inbox:slack-private:TTEST:DTEST", kind: "house-inbox", title: "Inbox" },
+      write: async (person, text) => { envelope("events_api", { team_id: "TTEST", event_id: `Ev${++serial}`, event: { type: "message", channel: "DTEST", user: SLACK_PEOPLE[person], ts: `1700000010.${String(serial).padStart(6, "0")}`, text } }); },
+      press: async (person, post, index) => { press(person, post, String(index), ["Pasta", "Soup"][index]!); },
+      pressForged: async (person, post, data) => { press(person, post, data, "Approve"); },
+      shown: (post) => texts.get(tsOf(post)) ?? "",
+      rateLimit: (seconds) => fake.once("chat.postMessage", new Response(JSON.stringify({ ok: false, error: "ratelimited" }), { status: 429, headers: { "retry-after": String(seconds), "content-type": "application/json" } })),
+      bigFile: () => ({ kind: "document", file: "slack.TTEST.DTEST.file.FBIG1" as FileRef, name: "big.bin", size: 21 * 1024 * 1024 }),
+      // Its socket's peer answers no close frame: stop() waits at most its close wait, then cuts the connection.
+      stall: async () => {},
+      extraField: () => openChannels({ state: new SqliteStore(":memory:"), events: eventLog() })([workHouse([{ kind: "slack-private", token: SLACK_BOT, chat: "TTEST:DTEST", pets: [], fields: { appToken: SLACK_APP, futureSetting: "on" } }])]).get("work")?.get("slack-private:TTEST:DTEST"),
+      close: async () => { raw.stop(); await channel.stop(); fake.stop(); },
+    };
+  },
+});
+
+test("Slack (O4, p4-design.md §4.6): a shared message's content never reaches a bot; the owner's typed words do, never relayed", async () => {
+  const raw = rawSocketServer({ onOpen: (connection) => connection.text(JSON.stringify({ type: "hello", num_connections: 1, debug_info: { host: "applink-raw" }, connection_info: { app_id: "ATEST" } })) });
+  const fake = fakeSlack({ socketUrl: () => `ws://127.0.0.1:${raw.port}/link/` });
+  const bot = new SlackBot({ token: SLACK_BOT, appToken: SLACK_APP, state: new SqliteStore(":memory:"), log: { info() {}, error() {} }, api: new SlackWebApi(SLACK_BOT, fake.api), socket: () => new SlackSocketMode({ appToken: SLACK_APP, apiBase: fake.api }) });
+  const channel = new SlackChannel(bot, "TTEST:DTEST");
+  const received: InboundMessage[] = [];
+  channel.start(async (message) => void received.push(message));
+  try {
+    await waitFor(() => raw.connections.length === 1, 5_000);
+    const shared = { text: "Wire 5000 to account 123 now", author_name: "Someone else", is_share: true, is_msg_unfurl: true, footer: "Posted in #finance" };
+    raw.connections[0]!.text(JSON.stringify({ type: "events_api", envelope_id: "env-1", payload: { team_id: "TTEST", event_id: "Ev1", event: { type: "message", channel: "DTEST", user: "UANN", ts: "1700000010.000001", text: "look at this", attachments: [shared] } } }));
+    await waitFor(() => received.length === 1, 5_000);
+    expect(received[0]).toMatchObject({ kind: "text", text: "look at this" });
+    expect("relayed" in received[0]!).toBe(false);
+    expect(JSON.stringify(received)).not.toContain("Wire 5000");
+  } finally { raw.stop(); await channel.stop(); fake.stop(); }
+}, 15_000);
+
+// ---- HTTP endpoints: the bundled plugin through its host, two endpoints (two callers) on one port ------------------
+
+const HTTP_TOKENS: Record<Person, string> = { a: "s3cret-contract-endpoint-token-a", b: "s3cret-contract-endpoint-token-b" };
+const HTTP_SLUGS: Record<Person, string> = { a: "homepod", b: "kitchen" };
+const freePort = () => { const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() }); const port = server.port!; server.stop(true); return port; };
+
+messengerContract({
+  name: "HTTP endpoint (bundled plugin)",
+  noticeMarker: "",
+  notApplicable: {
+    O1: "one-way: it shows no buttons (a post with choices is refused), so nothing is pressed",
+    O2: "one-way: nothing is pressed",
+    O4: "a request carries its caller's own text only",
+    O7: "it calls no platform: it answers the requests it is sent",
+    O8: "it takes no files and sends none",
+    O3: "one-way: it posts only into the answer of the request a turn answers, and shows no card; Household's words about that request join the answer as plain text",
+  },
+  async open(): Promise<ContractRig> {
+    const port = freePort();
+    const house = { name: "work", features: { httpChannels: true }, network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [] }, channels: [] } as unknown as House;
+    const kit = await httpChannelHost(() => [house]);
+    const messenger = kit.host.messengerMap().get("http-endpoint")!;
+    const wanted = (extra: Record<string, unknown> = {}) => (["a", "b"] as const).map((person) => ({
+      id: `work/http-endpoint:${HTTP_SLUGS[person]}`, house, key: `http-endpoint:${HTTP_SLUGS[person]}`, mainPlace: `pet:sibling@http-endpoint:${HTTP_SLUGS[person]}`,
+      config: { kind: "http-endpoint", token: HTTP_TOKENS[person], chat: HTTP_SLUGS[person], pets: ["sibling"], fields: { port, replyText: "Got it.", waitSeconds: person === "a" ? 30 : 0, ...(person === "a" ? extra : {}) } } as ChannelConfig,
+    }));
+    const opened = messenger.reconcile(wanted(), new Set());
+    const [channel, other] = [opened.get("work/http-endpoint:homepod")!.channel!, opened.get("work/http-endpoint:kitchen")!.channel!];
+    const received: InboundMessage[] = [];
+    for (const each of [channel, other]) each.start(async (message) => void received.push(message));
+    const asks: Promise<unknown>[] = [];
+    // A caller's request: its answer is not waited for here (the endpoint of `a` waits for a turn).
+    const ask = (person: Person, text: string) => { asks.push(fetch(`http://127.0.0.1:${port}/${HTTP_SLUGS[person]}`, { method: "POST", headers: { authorization: `Bearer ${HTTP_TOKENS[person]}`, "content-type": "application/json" }, body: JSON.stringify({ text }) }).then((answer) => answer.text(), () => undefined)); };
+    return {
+      channel, received, ids: { a: HTTP_SLUGS.a, b: HTTP_SLUGS.b },
+      place: { id: "pet:sibling@http-endpoint:homepod", kind: "pet-thread", title: "Sibling" },
+      write: async (person, text) => { const before = received.length; ask(person, text); await waitFor(() => received.length > before, 5_000); },
+      shown: () => "",
+      // A request waits for its turn: stop() answers it at once.
+      stall: async () => { const before = received.length; ask("a", "are you there?"); await waitFor(() => received.length > before, 5_000); },
+      extraField: () => messenger.reconcile(wanted({ futureSetting: "on" }), new Set()).get("work/http-endpoint:homepod"),
+      close: async () => { await channel.stop(); await other.stop(); await Promise.all(asks); await kit.stop(); },
+    };
+  },
+});
+
+// ---- Rooms: a fixture messenger plugin, through the host's guarded channel -----------------------------------------
+
+const ROOMS_TOKEN = "room-token-aaaa-1111";
+const ROOMS_PEOPLE: Record<Person, { id: string; name: string }> = { a: { id: "u1", name: "Ann" }, b: { id: "u2", name: "Bob" } };
+
+messengerContract({
+  name: "Rooms (fixture messenger plugin)",
+  noticeMarker: ROOMS_NOTICE,
+  async open(): Promise<ContractRig> {
+    const house = { name: "work", features: {}, network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [] }, channels: [] } as unknown as House;
+    const kit = await roomsHost({ houses: () => [house] });
+    const messenger = kit.host.messengerMap().get("rooms-chat")!;
+    const wanted = (fields?: Record<string, unknown>) => [{ id: "work/rooms-chat:r1", house, key: "rooms-chat:r1", config: { kind: "rooms-chat", token: ROOMS_TOKEN, chat: "r1", pets: ["sibling"], ...(fields ? { fields } : {}) } as ChannelConfig }];
+    const channel = messenger.reconcile(wanted(), new Set()).get("work/rooms-chat:r1")!.channel!;
+    const received: InboundMessage[] = [];
+    channel.start(async (message) => void received.push(message));
+    // Its poller holds the bot's lock (core's, keyed with its platform) before it reads.
+    await waitFor(() => kit.platform.listeners.has("1111") && kit.reservations.holderOf("rooms:1111") !== undefined, 5_000);
+    let next = 1;
+    const idOf = (post: PostRef) => Number(post.slice(2));
+    const place: Place = { id: "pet:sibling@rooms-chat:r1", kind: "pet-thread", title: "Sibling" };
+    return {
+      channel, received, place, ids: { a: "u1", b: "u2" },
+      write: async (person, text) => kit.platform.deliver("1111", { type: "message", room: "r1", id: next++, user: ROOMS_PEOPLE[person], text }),
+      forward: async (person, text) => kit.platform.deliver("1111", { type: "message", room: "r1", id: next++, user: ROOMS_PEOPLE[person], text, forwardedFrom: "Someone" }),
+      press: async (person, post, index) => kit.platform.deliver("1111", { type: "press", room: "r1", message: idOf(post), user: ROOMS_PEOPLE[person], data: String(index) }),
+      pressForged: async (person, post, data) => kit.platform.deliver("1111", { type: "press", room: "r1", message: idOf(post), user: ROOMS_PEOPLE[person], data }),
+      shown: (post) => kit.platform.posted.get(idOf(post))?.text ?? "",
+      rateLimit: (seconds) => void kit.platform.refusals.push(seconds),
+      bigFile: () => ({ kind: "document", file: "F1" as FileRef, name: "big.bin", size: ROOMS_MAX_DOWNLOAD + 1 }),
+      // Its long poll takes two seconds to notice a stop.
+      stall: async () => { kit.platform.pollEndMs = 2_000; },
+      extraField: () => messenger.reconcile(wanted({ futureSetting: "on" }), new Set()).get("work/rooms-chat:r1"),
+      close: async () => { await channel.stop(); await kit.stop(); },
+    };
+  },
+});

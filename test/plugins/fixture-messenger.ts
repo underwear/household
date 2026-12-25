@@ -110,7 +110,7 @@ export function roomsPlugin(platform: RoomsPlatform): HouseholdPlugin {
           const from = { ref: `rooms:${update.user.id}` as SenderRef, name: update.user.name };
           if (update.type === "press") {
             // The press names its message by the platform's envelope; the button's data is only its index (O1, O2).
-            const index = Number.parseInt(update.data, 10);
+            const index = /^\d{1,3}$/.test(update.data) ? Number(update.data) : Number.NaN;
             const shown = platform.posted.get(update.message)?.buttons?.flat();
             if (!Number.isSafeInteger(index) || !shown || index < 0 || index >= shown.length) return;
             await this.onMessage({ kind: "choice", ref: `m:${update.message}:press` as MessageRef, from, external: {}, answersTo: `p:${update.message}` as PostRef, index, label: shown[index]! });
