@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RELEASE_BUILD_ENV, releaseBuildArgv } from "../../scripts/release-build-flags";
+import { missingFromBinary } from "../../scripts/image-lock";
+import { formatImageLock, parseImageLock } from "../../src/core/image-lock";
 import { tempDir } from "../helpers";
 import { statSync, symlinkSync } from "node:fs";
 import { packRelease } from "../../scripts/release-build-flags";
@@ -37,6 +39,19 @@ test("with the release's flags and environment a package resolves to its product
   };
   expect(compile({ ...process.env, ...RELEASE_BUILD_ENV }, "release")).toEqual(["node_modules/fixture/production.js"]);
   expect(compile({ ...process.env, NODE_ENV: "development" }, "other")).toEqual(["node_modules/fixture/development.js"]);
+}, 60_000);
+
+test("a lock imported as JSON is in the compiled binary, every digest of it, and reads back whole", () => {
+  const out = tempDir();
+  const binary = join(out, "lock-probe");
+  const argv = releaseBuildArgv({ target: "bun", googleSecret: "", outfile: binary, entry: "test/fixtures/image-lock/entry.ts" });
+  expect(Bun.spawnSync(argv, { cwd: REPO, env: { ...process.env, ...RELEASE_BUILD_ENV }, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
+  const lock = parseImageLock(JSON.parse(readFileSync(join(REPO, "test/fixtures/image-lock/release-images.json"), "utf8")));
+  expect(missingFromBinary(readFileSync(binary), lock)).toEqual([]);
+  // The check build-release makes would catch a binary built with another lock (the placeholder, say).
+  expect(missingFromBinary(readFileSync(binary), { ...lock, images: { "household-agent-b": { ...lock.images["household-agent-a"]!, index: `sha256:${"9".repeat(64)}` } } })).toEqual([`sha256:${"9".repeat(64)}`]);
+  const run = Bun.spawnSync([binary], { cwd: out, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+  expect({ code: run.exitCode, stdout: run.stdout.toString() }).toEqual({ code: 0, stdout: formatImageLock(lock) });
 }, 60_000);
 
 /** A plugin folder made for the release-build test: its manifest and `files`. */

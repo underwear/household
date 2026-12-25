@@ -6,7 +6,6 @@ import { dirname, join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { messengerSetup } from "../../src/app/channel-fields";
 import { doctor, heldFindings, placementFindings, type DoctorDeps } from "../../src/app/doctor";
-import { VERSION } from "../../src/app/version";
 import { pluginDoctorFindings } from "../../src/app/bundled-kinds";
 import type { House } from "../../src/core/household";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -18,10 +17,10 @@ const GOOD = "4242:good-token-of-the-house-bot-0001";
 const telegram = fakeTelegram(GOOD);
 afterAll(() => telegram.stop());
 
-async function setup(run: DoctorDeps["run"], released?: DoctorDeps["released"]) {
+async function setup(run: DoctorDeps["run"], images?: DoctorDeps["images"]) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   const config = new ConfigStore(paths.configFile, withBundledKinds, []);
-  const check = () => doctor({ paths, config, agents: knownAgents(), run, messengers: messengerSetup(), msb: (args) => run([MSB, ...args]), ...(released ? { released } : {}) });
+  const check = () => doctor({ paths, config, agents: knownAgents(), run, messengers: messengerSetup(), msb: (args) => run([MSB, ...args]), ...(images ? { images } : {}) });
   return { paths, config, check };
 }
 
@@ -48,6 +47,7 @@ test("all good: every check passes (the daemon may be down); each key with its p
   const { paths, config, check } = await setup(healthy);
   await house(config);
   expect(await check()).toEqual([
+    { ok: true, text: "images built here: this is a development checkout (claude-code-tmux, codex-app-server)" },
     { ok: true, text: "docker: OrbStack, Docker 29.4.0" },
     { ok: true, text: "microsandbox: 0.7.13, virtualization ready" },
     { ok: true, text: "python3: ready (skills, instructions and inbox files)" },
@@ -72,7 +72,9 @@ test("a service of this Household that would kill a stop short is a warning afte
   writeFileSync(join(agents, "machine.plist"), plist("")); // the machine's own Household, on the default state folder
   const base = { paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb };
   const found = await doctor({ ...base, services: { home, platform: "darwin" } });
-  expect(found.slice(3, 5)).toEqual([
+  // Right after the machine's own checks (whatever the image lines before them).
+  const openssl = found.findIndex((finding) => finding.text.startsWith("openssl:"));
+  expect(found.slice(openssl, openssl + 2)).toEqual([
     { ok: true, text: "openssl: OpenSSL 4.0.3 29 Sep 2026" },
     { ok: true, warning: true, text: `service ${join(agents, "household.plist")}: gives Household launchd's own short default to stop, and a stop waits up to 2 minutes for a sign-in renewal to save its new tokens: add <key>ExitTimeOut</key><integer>150</integer>, then stop and start the service` },
   ]);
@@ -210,6 +212,7 @@ test("each Slack app in plain words; Telegram's bots, a plugin's, are the daemon
     const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(slack.url), msb });
     // The whole report, so the bots' lines keep their place in it: after the keys, before the daemon.
     expect(findings).toEqual([
+      { ok: true, text: "images built here: this is a development checkout (claude-code-tmux, codex-app-server)" },
       { ok: true, text: "docker: OrbStack, Docker 29.4.0" },
       { ok: true, text: "microsandbox: 0.7.13, virtualization ready" },
       { ok: true, text: "python3: ready (skills, instructions and inbox files)" },
@@ -230,14 +233,38 @@ test("each Slack app in plain words; Telegram's bots, a plugin's, are the daemon
   }
 }, 20_000);
 
-test("with every image released, Docker is not asked for; one built here needs it", async () => {
+const digest = (n: number) => `sha256:${String(n).repeat(64).slice(0, 64)}`;
+const pinOf = (tag: string, n: number) => ({ ref: `ghcr.io/underwear/${tag}@${digest(n)}`, manifest: digest(n), config: digest(n + 1), index: digest(n + 2) });
+
+test("with every image pinned, Docker is not asked for and each says whether microsandbox holds it, verified", async () => {
   const commands: string[] = [];
-  const recording: DoctorDeps["run"] = async (command) => { commands.push(command[0]!); return healthy(command); };
-  const { check } = await setup(recording, async (tag) => `ghcr.io/underwear/${tag}:v${VERSION}`);
-  expect((await check())[0]).toEqual({ ok: true, text: `images: release v${VERSION} from ghcr.io/underwear, no Docker needed` });
+  // claude's image held and verified, codex's not downloaded yet.
+  const recording: DoctorDeps["run"] = async (command) => {
+    commands.push(command[0]!);
+    if (command[1] === "image" && command[3]!.includes("claude-code-tmux")) return { ok: true, stdout: JSON.stringify({ digest: digest(1), config: { digest: digest(2) } }), stderr: "" };
+    if (command[1] === "image") return { ok: false, stdout: "", stderr: "image not found" };
+    return healthy(command);
+  };
+  const { check } = await setup(recording, async (tag) => ({ kind: "pinned", pin: pinOf(tag, tag.includes("claude") ? 1 : 4) }));
+  const images = (await check()).filter(({ text }) => text.startsWith("image of"));
+  expect(images).toEqual([
+    { ok: true, text: `image of claude-code-tmux: pinned ${digest(1).slice(0, 19)}…, downloaded and verified` },
+    { ok: true, text: `image of codex-app-server: pinned ${digest(4).slice(0, 19)}…, not downloaded yet: downloaded and verified when a bot first starts on it (or now: \`house images pull\`)` },
+  ]);
   expect(commands).not.toContain("docker");
-  const partly = await setup(async () => ({ ok: false, stdout: "", stderr: "no docker" }), async (tag) => tag.endsWith("codex-app-server") ? undefined : `ghcr.io/underwear/${tag}:v${VERSION}`);
-  expect((await partly.check())[0]).toEqual({ ok: false, text: "docker: not reachable (no docker); start OrbStack (or Docker)" });
+});
+
+test("a held image that is not the pinned one, or one a release cannot have, fails; one built here needs Docker", async () => {
+  const other: DoctorDeps["run"] = async (command) => command[1] === "image" ? { ok: true, stdout: JSON.stringify({ digest: digest(1), config: { digest: digest(9) } }), stderr: "" } : healthy(command);
+  const swapped = await setup(other, async (tag) => tag.includes("claude") ? { kind: "pinned", pin: pinOf(tag, 1) } : { kind: "unavailable", reason: "this Household was compiled without its image lock" });
+  expect((await swapped.check()).filter(({ text }) => text.startsWith("image of"))).toEqual([
+    { ok: false, text: `image of claude-code-tmux: pinned ${digest(1).slice(0, 19)}…: what microsandbox holds is not the image this release was built with; it is refused (\`house images pull\` downloads the right one)` },
+    { ok: false, text: "image of codex-app-server: this Household was compiled without its image lock" },
+  ]);
+  const partly = await setup(async () => ({ ok: false, stdout: "", stderr: "no docker" }), async (tag) => tag.endsWith("codex-app-server") ? { kind: "build" } : { kind: "pinned", pin: pinOf(tag, 1) });
+  const said = await partly.check();
+  expect(said).toContainEqual({ ok: true, text: "images built here: this is a development checkout (codex-app-server)" });
+  expect(said).toContainEqual({ ok: false, text: "docker: not reachable (no docker); start OrbStack (or Docker)" });
 });
 
 test("a shared folder that msb's config moved its storage into is a failure that names both, and its bots", async () => {
