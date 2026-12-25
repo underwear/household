@@ -459,7 +459,7 @@ async function main(argv: string[]): Promise<void> {
   // A sign-in, by its source's id (`house key signin`), or by its old word (`house key claude|codex <name>`): the
   // daemon makes it and reloads by itself; one made here with no daemon is applied at its next start.
   if (command === "key" && (args[0] === "signin" ? args.length === 3 : LEGACY_SIGNIN_WORDS.has(args[0] ?? "") && args.length === 2)) {
-    if (values.local) throw new UsageError("Household no longer copies this machine's login: `house key signin <source> <name>` signs it in on its own");
+    if (values.local) throw new UsageError("Household no longer copies this machine's login: `house key signin <sign-in> <name>` signs it in on its own");
     const [source, name] = args[0] === "signin" ? [args[1]!, args[2]!] : [LEGACY_SIGNIN_WORDS.get(args[0]!)!, args[1]!];
     const where = await keySignin(keys, source, name, { ...(values.link ? { link: true } : {}), ...(values.code === undefined ? {} : { code: values.code }), ...(values.note === undefined ? {} : { note: values.note }) });
     return where === "here" ? notifyDaemon(paths) : undefined;
