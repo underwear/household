@@ -149,12 +149,17 @@ export type FormField = { key: string; label: string; hint?: string } & (
   | { type: "enums"; options: { value: string; label: string }[] }
   | { type: "boolean" });
 
-/** One way a kind connects an account. `reconnect`: offered on a connection's row, to sign in to it again. */
+/**
+ * One way a kind connects an account. `reconnect`: offered on a connection's row, to sign in to it again. `redirect`
+ * (a `paste` flow's only): the page its sign-in ends on, one of the manifest's `household.connect.pasteRedirects`;
+ * required when the manifest names more than one, else that one.
+ */
 export interface ConnectFlowSpec {
   kind: ConnectFlowKind;
   label: string;
   fields?: FormField[];
   reconnect?: boolean;
+  redirect?: string;
 }
 
 /**

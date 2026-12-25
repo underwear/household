@@ -141,6 +141,7 @@ export function flowSpecProblem(spec: unknown): string | undefined {
   if (!flow || !["oauth", "paste", "device", "form"].includes(flow.kind as string)) return "a connect flow is oauth, paste, device or form";
   if (typeof flow.label !== "string" || !/^[^\p{Cc}\p{Cf}]{1,80}$/u.test(flow.label)) return `its ${flow.kind} flow needs a label of one short line`;
   if (flow.reconnect !== undefined && typeof flow.reconnect !== "boolean") return `its ${flow.kind} flow's reconnect is true or false`;
+  if (flow.redirect !== undefined && (flow.kind !== "paste" || typeof flow.redirect !== "string")) return `only a paste flow names its redirect, as one of its manifest's pasteRedirects`;
   if (flow.fields === undefined) return undefined;
   if (!Array.isArray(flow.fields) || flow.fields.length > 20) return `its ${flow.kind} flow has at most 20 fields, in a list`;
   const keys = new Set<string>();
@@ -190,6 +191,13 @@ export function flowFieldsSchema(fields: readonly FormField[] = []): z.ZodType<R
 
 /** A flow's fields that are secret (write-only): what core marks for redaction and never echoes. */
 export const secretFieldKeys = (fields: readonly FormField[] = []): string[] => fields.filter((field) => field.type === "string" && field.secret === true).map((field) => field.key);
+
+/**
+ * The page a `paste` flow's sign-in ends on: the one its spec names (`redirect`, one of the manifest's
+ * `pasteRedirects`), else the manifest's only entry; undefined when that can't be told (none, or several unnamed).
+ */
+export const pasteRedirectOf = (spec: Pick<ConnectFlowSpec, "redirect">, pasteRedirects: readonly string[]): string | undefined =>
+  spec.redirect !== undefined ? (pasteRedirects.includes(spec.redirect) ? spec.redirect : undefined) : pasteRedirects.length === 1 ? pasteRedirects[0] : undefined;
 
 /** What the admin and the CLI are shown of a kind's flows (`ConnectorSummary.flows`): their specs, nothing of the plugin's code. */
 export interface ConnectFlowView {

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { flowSpecProblem } from "./connect-flows";
+import { flowSpecProblem, pasteRedirectOf } from "./connect-flows";
 import type { ConnectorContribution, DescribedConnector } from "./plugin";
 
 /*
@@ -67,6 +67,8 @@ export function describedConnectorProblem(raw: unknown, connect: ConnectHosts, s
     if (flows.has(flow.kind)) return `${of} has two ${flow.kind} flows`;
     flows.add(flow.kind);
     if (flow.kind === "paste" && connect.pasteRedirects.length === 0) return `${of} connects by a pasted address without naming the page it comes from (household.connect.pasteRedirects)`;
+    if (flow.kind === "paste" && flow.redirect !== undefined && !connect.pasteRedirects.includes(flow.redirect)) return `${of}'s paste flow ends on a page its manifest does not name (household.connect.pasteRedirects)`;
+    if (flow.kind === "paste" && pasteRedirectOf(flow, connect.pasteRedirects) === undefined) return `${of}'s paste flow must say which of its manifest's pasteRedirects it ends on (redirect)`;
     if ((flow.kind === "oauth" || flow.kind === "paste" || flow.kind === "device") && connect.browserHosts.length === 0) return `${of} sends the owner's browser to a sign-in page without naming its hosts (household.connect.browserHosts)`;
   }
   // Its operations: unique ids, strict schemas with no identity at any depth, a write's descriptor each.

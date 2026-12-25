@@ -744,7 +744,8 @@ call into the plugin through its `run`, async ones under a deadline):
   `plugin:<id>` (`ApprovalService.bind` refuses another owner's key, which fails the plugin), and the generated tools'
   names checked against core's. What it bound goes at the generation's end.
 - **Flows** (`core/connect-flows.ts` for the pure checks): core makes `state` and the PKCE verifier, fixes the redirect
-  (the admin's loopback callback, or the manifest's `pasteRedirects` page), tells `authorize` and a device `start` the access chosen (never the bots) so write scopes are
+  (the admin's loopback callback, or the `pasteRedirects` page the paste flow names, `redirect`, required when the
+  manifest has several), tells `authorize` and a device `start` the access chosen (never the bots) so write scopes are
   asked only when needed, checks the URL `authorize` gives against
   `browserHosts`, the state, the challenge and `redirect_uri` (else the flow is refused and the plugin degraded), and
   keeps the flow as a record in memory: ten minutes, at most twenty per kind, used once, bound to the session that may

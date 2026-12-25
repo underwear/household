@@ -148,6 +148,19 @@ describe("connect flows' provider steps (§3.3)", () => {
     expect(h.service.deviceAccess).toEqual(["approval"]);
   });
 
+  test("a paste flow ends on the page its spec names; with several in the manifest and none named, the plugin fails", async () => {
+    const pages = ["https://pages.ledger-fixture.com/callback/", "https://pages.ledger-fixture.com/eu/callback/"];
+    const several = (service: LedgerService) => ({ manifest: ledgerBundled(service, {}, { connect: { browserHosts: ["login.ledger-fixture.com"], pasteRedirects: pages } }).manifest, load: async () => ledgerPlugin(service) });
+    const unnamed = await harness({ bundled: (service) => [several(service)] });
+    expect(unnamed.host.list().find((each) => each.id === "ledger")).toMatchObject({ state: "failed", reason: expect.stringContaining("must say which of its manifest's pasteRedirects it ends on") });
+    const named = await harness({ bundled: (service) => [{ ...several(service), load: async () => { const plugin = ledgerPlugin(service); return { ...plugin, describe: (lib: PluginLib) => { const described = plugin.describe!(lib); described.connectors![0]!.connect.find((flow) => flow.kind === "paste")!.redirect = pages[1]; return described; } }; } }] });
+    const begun = await named.frame.begin("ledger", "home", { flow: "paste", pets: [] }, "control-socket", "http://household");
+    expect(new URL(begun.view.url!).searchParams.get("redirect_uri")).toBe(pages[1]!);
+    const signedIn = named.service.signIn(begun.view.url!, "acct-2");
+    // The page named is the one a pasted address must come from: the other is refused.
+    await expect(named.frame.routes(new Request(`http://household/api/houses/home/connectors/ledger/flows/${begun.view.id}/paste`, { method: "POST", body: JSON.stringify({ url: `${pages[0]}?state=${signedIn.state}&code=${signedIn.code}` }) }))).rejects.toThrow("not the address the sign-in ended on");
+    expect(named.service.exchanges).toEqual([]);
+  });
 });
 
 describe("the request pipeline (§3.5)", () => {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { z } from "zod";
-import { callbackParams, checkedAuthorizeUrl, checkedDeviceStart, checkedNewConnection, checkedPaste, flowFieldsSchema, flowSpecProblem, oauthCookie, signedInPath } from "../../src/core/connect-flows";
+import { callbackParams, checkedAuthorizeUrl, checkedDeviceStart, checkedNewConnection, checkedPaste, flowFieldsSchema, flowSpecProblem, oauthCookie, pasteRedirectOf, signedInPath } from "../../src/core/connect-flows";
 import { connectorContributionsProblem, describedConnectorProblem } from "../../src/core/connector-contract";
 
 /*
@@ -153,6 +153,17 @@ describe("the contract's static rules (describe, activate)", () => {
     ["two form flows", described({ connect: [{ kind: "form", label: "A" }, { kind: "form", label: "B" }] }), "two form flows"],
   ])("refused: %s", (_name, connector, words) => {
     expect(describedConnectorProblem(connector, hosts, schemaOf)).toContain(words);
+  });
+  test("a paste flow names its page when the manifest has several; it must be one of them; no other flow names one", () => {
+    const two = { browserHosts: hosts.browserHosts, pasteRedirects: ["https://pages.ledger-fixture.com/callback/", "https://pages.ledger-fixture.com/eu/callback/"] };
+    expect(describedConnectorProblem(described({ connect: [{ kind: "paste", label: "Paste" }] }), hosts, schemaOf)).toBeUndefined();
+    expect(describedConnectorProblem(described({ connect: [{ kind: "paste", label: "Paste" }] }), two, schemaOf)).toContain("must say which of its manifest's pasteRedirects it ends on (redirect)");
+    expect(describedConnectorProblem(described({ connect: [{ kind: "paste", label: "Paste", redirect: two.pasteRedirects[1] }] }), two, schemaOf)).toBeUndefined();
+    expect(describedConnectorProblem(described({ connect: [{ kind: "paste", label: "Paste", redirect: "https://attacker.example/callback/" }] }), two, schemaOf)).toContain("ends on a page its manifest does not name");
+    expect(describedConnectorProblem(described({ connect: [{ kind: "form", label: "Key", redirect: two.pasteRedirects[0] }] }), two, schemaOf)).toContain("only a paste flow names its redirect");
+    expect(pasteRedirectOf({}, two.pasteRedirects)).toBeUndefined();
+    expect(pasteRedirectOf({}, hosts.pasteRedirects)).toBe(hosts.pasteRedirects[0]);
+    expect(pasteRedirectOf({ redirect: two.pasteRedirects[1] }, two.pasteRedirects)).toBe(two.pasteRedirects[1]);
   });
   test("oauth, paste and device need the hosts the browser is sent to", () => {
     for (const kind of ["oauth", "device"]) expect(describedConnectorProblem(described({ connect: [{ kind, label: "Sign in" }] }), { browserHosts: [], pasteRedirects: [] }, schemaOf)).toContain("browserHosts");

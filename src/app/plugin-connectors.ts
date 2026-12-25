@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { connectorOwner, profileOf } from "../core/agent-profile";
 import { chosenIncarnations, connectionCallers, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
-import { callbackParams, callbackPath, checkedAuthorizeUrl, checkedDeviceStart, checkedNewConnection, checkedPaste, CONNECTION_ID, CONNECTOR_KIND_SEGMENT, FLOW_CAP, FLOW_TTL_MS, flowFieldsSchema, oauthCookie, oauthCookieName, secretFieldKeys, type ConnectFlowView, type FlowView, type PluginConnectionView } from "../core/connect-flows";
+import { callbackParams, callbackPath, checkedAuthorizeUrl, checkedDeviceStart, checkedNewConnection, checkedPaste, CONNECTION_ID, CONNECTOR_KIND_SEGMENT, FLOW_CAP, FLOW_TTL_MS, flowFieldsSchema, oauthCookie, pasteRedirectOf, oauthCookieName, secretFieldKeys, type ConnectFlowView, type FlowView, type PluginConnectionView } from "../core/connect-flows";
 import { CONNECTOR_DEADLINES_MS, DEFAULT_CALLS_PER_MINUTE, DEFAULT_MAX_RESULT_BYTES } from "../core/connector-contract";
 import { connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { ConnectorAccount, ConnectorSummary } from "../core/connectors";
@@ -744,8 +744,12 @@ export class PluginConnectors {
     const label = found.described.label;
     const cli = session === "control-socket";
     let redirectUri: string;
-    if (flow.flow === "paste") redirectUri = found.connect.pasteRedirects[0]!;
-    else {
+    if (flow.flow === "paste") {
+      // The page its spec names, checked at describe (one of the manifest's pasteRedirects).
+      const page = pasteRedirectOf(found.described.connect.find((each) => each.kind === "paste") ?? {}, found.connect.pasteRedirects);
+      if (!page) throw new HouseholdError(`${label}'s paste sign-in names no page of its manifest`);
+      redirectUri = page;
+    } else {
       const base = cli ? this.deps.webOrigin() : origin;
       if (!base) throw new HouseholdError(`The web admin is off, and ${label}'s sign-in page returns to it: turn it on, or connect from the admin`);
       const url = new URL(base);
