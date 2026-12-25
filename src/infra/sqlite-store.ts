@@ -216,8 +216,11 @@ export interface SuppressedRows { events: number; records: number; messages: num
 /** The keys a key-value store holds under a prefix: for a migration that removes a family of them. */
 export interface KeyListing {
   keysWithPrefix(prefix: string): string[];
-  /** The rows under a prefix (matched as text), in key order, at most `limit`: a plugin's `ctx.kv.list`. */
-  entriesWithPrefix(prefix: string, limit: number): { key: string; value: string }[];
+  /**
+   * The rows under a prefix (matched as text), in key order, at most `limit` and `maxChars` of keys and values in all,
+   * read one at a time: `tooLarge` when there was more than that much (a plugin's `ctx.kv.list`).
+   */
+  entriesWithPrefix(prefix: string, limit: number, maxChars: number): { rows: { key: string; value: string }[]; tooLarge: boolean };
 }
 
 interface Row {
@@ -774,9 +777,16 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     return this.db.transaction(work)();
   }
 
-  /** The rows whose key starts with `prefix` (matched as text, never as a pattern), in key order, at most `limit`. */
-  entriesWithPrefix(prefix: string, limit: number): { key: string; value: string }[] {
-    return this.db.query<{ key: string; value: string }, [number, string, number]>("SELECT key, value FROM state WHERE substr(key, 1, ?) = ? ORDER BY key LIMIT ?").all(prefix.length, prefix, limit);
+  /** The rows whose key starts with `prefix` (matched as text, never as a pattern), in key order, bounded (`KeyListing`). */
+  entriesWithPrefix(prefix: string, limit: number, maxChars: number): { rows: { key: string; value: string }[]; tooLarge: boolean } {
+    const rows: { key: string; value: string }[] = [];
+    let chars = 0;
+    for (const row of this.db.query<{ key: string; value: string }, [number, string, number]>("SELECT key, value FROM state WHERE substr(key, 1, ?) = ? ORDER BY key LIMIT ?").iterate(prefix.length, prefix, limit)) {
+      chars += row.key.length + row.value.length;
+      if (chars > maxChars) return { rows, tooLarge: true };
+      rows.push({ key: row.key, value: row.value });
+    }
+    return { rows, tooLarge: false };
   }
 
   keysWithPrefix(prefix: string): string[] {

@@ -13,7 +13,7 @@ import { timerMs } from "../core/clock";
 import { redactValues, sanitizeDescription, valuesRedactor } from "../core/redact";
 import { SecretSlots } from "../core/secret-slots";
 import { connectorListProblem, type FailClosedShape } from "../core/connector-lists";
-import type { KeyValueStore } from "../infra/sqlite-store";
+import type { KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
 import type { RegisteredFeature } from "../core/house-features";
@@ -21,7 +21,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginLib, type PluginNet, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginLib, type PluginNet, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -435,7 +435,7 @@ export interface PluginHostDeps {
    * Household's key-value records, for plugins' `ctx.kv` (grant `storage`): its own keys (`p.<id>.`) and those a legacy
    * grant gives it. None: no plugin has `ctx.kv`.
    */
-  kv?: KeyValueStore & { entriesWithPrefix(prefix: string, limit: number): { key: string; value: string }[] };
+  kv?: KeyValueStore & Pick<KeyListing, "entriesWithPrefix">;
   /**
    * The connector lists an older Household keeps (`house.connectors.<kind>.v1`), by key, with each one's fail-closed
    * binding fields (`LEGACY_CONNECTOR_LISTS`): a plugin's `ctx.kv.set` of one is refused unless every entry is in that
@@ -1621,7 +1621,9 @@ export class PluginHost {
         if (typeof prefix !== "string" || prefix.length > KV_KEY_MAX || !(prefix.startsWith(own) || prefixes.some((granted) => prefix.startsWith(granted)))) {
           throw refused(`may list keys under ${own} only${prefixes.length ? `, or under ${prefixes.join(", ")}` : ""}`);
         }
-        return kv.entriesWithPrefix(prefix, KV_LIST_MAX).map(({ key, value }) => ({ key, value }));
+        const { rows, tooLarge } = kv.entriesWithPrefix(prefix, KV_LIST_MAX, KV_LIST_MAX_CHARS);
+        if (tooLarge) throw refused(`can't list the keys under ${shown(prefix)} at once: they hold more than ${KV_LIST_MAX_CHARS / 1024 / 1024} MiB; list a narrower prefix`);
+        return rows;
       },
     });
   }

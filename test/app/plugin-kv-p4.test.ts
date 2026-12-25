@@ -76,6 +76,10 @@ test("bounds: a value of at most 1 MiB, text only; a list gives at most 10 000 r
   kv!.set("p.cal.big", "é".repeat(KV_VALUE_MAX_BYTES / 2));
   for (let index = 0; index < KV_LIST_MAX + 5; index++) kv!.set(`p.cal.row.${String(index).padStart(5, "0")}`, "r");
   expect(kv!.list("p.cal.row.")).toHaveLength(KV_LIST_MAX);
+  // More than 16 MiB under one prefix: refused (read a row at a time, never all held first); a narrower prefix works.
+  for (let index = 0; index < 17; index++) kv!.set(`p.cal.huge.${index}`, "h".repeat(KV_VALUE_MAX_BYTES));
+  expect(() => kv!.list("p.cal.huge.")).toThrow("plugin Cal can't list the keys under \"p.cal.huge.\" at once: they hold more than 16 MiB; list a narrower prefix");
+  expect(kv!.list("p.cal.huge.1")).toHaveLength(8);
 });
 
 test("without the grant storage there is no ctx.kv", async () => {

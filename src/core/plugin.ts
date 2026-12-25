@@ -281,6 +281,8 @@ export interface PluginSql {
 export const KV_KEY_MAX = 256;
 export const KV_VALUE_MAX_BYTES = 1024 * 1024;
 export const KV_LIST_MAX = 10_000;
+/** The most characters (keys and values) one `list` gives in all: past it, a narrower prefix is asked for. */
+export const KV_LIST_MAX_CHARS = 16 * 1024 * 1024;
 
 /**
  * Household's key-value records (grant `storage`, p4-design.md §2.3), synchronous: keys under `p.<id>.` (its own), and
@@ -294,7 +296,7 @@ export interface PluginKv {
   /** A key of at most `KV_KEY_MAX` printable characters, a value of at most `KV_VALUE_MAX_BYTES`. */
   set(key: string, value: string): void;
   delete(key: string): void;
-  /** The rows under `prefix`, in key order, at most `KV_LIST_MAX`. */
+  /** The rows under `prefix`, in key order, at most `KV_LIST_MAX`, and at most `KV_LIST_MAX_CHARS` in all (else refused). */
   list(prefix: string): { key: string; value: string }[];
 }
 
