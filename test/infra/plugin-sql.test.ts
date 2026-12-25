@@ -323,11 +323,39 @@ describe("the second layer: what SQLite compiled of a statement", () => {
       return (text.startsWith("EXPLAIN") ? rows.slice(0, rows.findIndex((op, index) => index > 0 && op.opcode === "Init")) : rows) as never;
     };
     expect(() => inspectCompiled(mainOnly, "INSERT INTO p_notes__items (text) VALUES ('x')", notes, false)).toThrow("this Household's SQLite does not show the triggers it fires");
+    // One that lists more subprograms than the statement calls (or any with no call) is not taken on trust either.
+    const extra: SqlReader = (text, ...params) => {
+      const rows = read<{ opcode: string }>(text, ...params);
+      return (text.startsWith("EXPLAIN") ? [...rows, ...rows.slice(rows.findIndex((op, index) => index > 0 && op.opcode === "Init"))] : rows) as never;
+    };
+    expect(() => inspectCompiled(extra, "INSERT INTO p_notes__items (text) VALUES ('x')", notes, false)).toThrow("this Household's SQLite does not show the triggers it fires");
+    const unasked: SqlReader = (text, ...params) => {
+      const rows = read<{ opcode: string }>(text, ...params);
+      return (text.startsWith("EXPLAIN") ? [...rows, { opcode: "Init", p1: 0, p2: 1, p3: 0, p4: "-- TRIGGER x", p5: 0 }, { opcode: "Halt", p1: 0, p2: 0, p3: 0, p4: null, p5: 0 }] : rows) as never;
+    };
+    expect(() => inspectCompiled(unasked, "SELECT * FROM p_notes__items", notes, false)).toThrow("this Household's SQLite does not show the triggers it fires");
     // A build with no EXPLAIN: no plugin SQL runs.
     const noExplain: SqlReader = (text, ...params) => { if (text.startsWith("EXPLAIN")) throw new Error("near \"EXPLAIN\": syntax error"); return read(text, ...params); };
     expect(() => inspectCompiled(noExplain, "SELECT * FROM p_notes__items", notes, false)).toThrow("this Household's SQLite can't check plugin storage (it has no EXPLAIN)");
     // A statement that does not compile: SQLite's own error, as it is.
     expect(() => inspectCompiled(read, "SELECT * FROM p_notes__nothing", notes, false)).toThrow("no such table");
+  });
+
+  test("a trigger called from two others is listed once: fewer subprograms than calls, judged and let through", () => {
+    const db = database();
+    db.run("CREATE TABLE p_notes__log (text TEXT)");
+    db.run("CREATE TRIGGER p_notes__a AFTER INSERT ON p_notes__items BEGIN INSERT INTO p_notes__more (item) VALUES (new.id); END");
+    db.run("CREATE TRIGGER p_notes__b AFTER INSERT ON p_notes__items BEGIN INSERT INTO p_notes__more (item) VALUES (new.id); END");
+    db.run("CREATE TRIGGER p_notes__c AFTER INSERT ON p_notes__more BEGIN INSERT INTO p_notes__log VALUES ('x'); END");
+    const ops = db.query<{ opcode: string }, []>("EXPLAIN INSERT INTO p_notes__items (text) VALUES ('x')").all();
+    expect(ops.filter((op) => op.opcode === "Program").length).toBeGreaterThan(ops.filter((op) => op.opcode === "Init").length - 1);
+    expect(compiledRefusal("INSERT INTO p_notes__items (text) VALUES ('x')", notes, db)).toBeUndefined();
+  });
+
+  test("a string that reads like a virtual table's pointer is a string: only a virtual-table opcode names one", () => {
+    expect(compiledRefusal("SELECT 'vtab:7f00ff' FROM p_notes__items")).toBeUndefined();
+    expect(compiledRefusal("INSERT INTO p_notes__items (text) VALUES ('vtab:x')")).toBeUndefined();
+    expect(compiledRefusal("SELECT 'vtab:x' FROM pragma_table_list")).toContain("it reaches a virtual table that is not its own");
   });
 
   test("a view and a trigger are judged by what they reach: the view's query, the trigger's program with the statement that fires it", () => {
