@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { ConnectorBindings, UNREADABLE_CONNECTORS_KEY, type ConfiguredHouse } from "../../src/app/connector-host";
+import { ConnectorBindings, connectorRecordLines, UNREADABLE_CONNECTORS_KEY, type ConfiguredHouse } from "../../src/app/connector-host";
+import { connectorRecordFindings } from "../../src/app/doctor";
 import { LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS } from "../../src/app/connectors";
 import { CONNECTOR_MARK, failClosedBinding, legacyConnectorKey } from "../../src/core/connector-lists";
 import type { ConnectorBindingStore } from "../../src/infra/connector-binding-store";
@@ -229,4 +230,27 @@ test("an owner's choice stamps each bot now; a bot kept keeps its incarnation; a
   s.bindings.forgotten("plugin-kind", "work", "p1");
   expect(s.bindings.pendingForgets()).toEqual([]);
   expect(s.store.connectorBindings.list().map((row) => row.connection)).toEqual(["g9"]);
+});
+
+test("status and doctor: why no bot can use any connector, a list that can't be read, connections waiting to be forgotten, and the bindings taken from an older Household", () => {
+  const s = setup();
+  const label = (provider: string) => ({ google: "Google", slack: "Slack" })[provider] ?? provider;
+  expect(connectorRecordLines(s.bindings, label)).toEqual({ problem: "Household has not read the connectors' bots yet: no bot can use any connector until it has", warnings: [], notes: [] });
+  s.put("google", [v021("google", { pets: ["sibling"] })]);
+  s.store.set(legacyConnectorKey("slack"), "{broken");
+  s.bindings.adopt(s.store, LISTS, HOUSES);
+  s.bindings.choose("plugin-kind", "work", "p1", { account: "x", names: [], writePolicy: "disabled" });
+  s.bindings.follow([], (provider) => provider !== "plugin-kind");
+  const lines = connectorRecordLines(s.bindings, label);
+  expect(lines).toEqual({
+    warnings: ["the Slack connections' list can't be read (it is not JSON): Household left it and its bots as they were, and kept a copy; no bot can use it until it is fixed or connected again", "1 connection(s) of removed workspaces wait for their plugin to be turned on, to be forgotten (house plugin pending)"],
+    notes: ["the bots of Google account me@example.org were taken from your choice in an older Household"],
+  });
+  expect(connectorRecordFindings({ connectorRecords: { problem: "none can", warnings: ["w"], notes: ["n"] } })).toEqual([{ ok: false, text: "none can" }, { ok: true, warning: true, text: "w" }, { ok: true, text: "n" }]);
+});
+
+test("a name no bot can have (the mark of a fail-closed entry) is never bound, even where every name has an incarnation", () => {
+  const bindings = ConnectorBindings.alone();
+  bindings.choose("google", "work", "g1", { account: "me", names: [CONNECTOR_MARK, "sibling"], writePolicy: "auto" });
+  expect(bindings.binding("google", "work", "g1")!.pets.map((pet) => pet.name)).toEqual(["sibling"]);
 });

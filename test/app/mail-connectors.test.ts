@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { HomeLocks } from "../../src/app/home-locks";
 import { HomeAccess } from "../../src/app/homes";
 import { PetInboxFiles } from "../../src/infra/pet-inbox";
-import { ConnectorBindings } from "../../src/app/connector-host";
+import { expectOlderReadersBindNoBot, recordedBindings, restartedBots, unmarked } from "./connector-list-fixtures";
 
 const caller = { house: "home", pet: "alice" };
 test("the mail approval mode covers IMAP changes as well as SMTP sends", async () => {
@@ -60,7 +60,7 @@ function setup(store = new SqliteStore(":memory:"), now?: () => number, approval
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
   // Who uses each connection: one record for every service over these accounts (a restarted one's too).
-  const bindings = ConnectorBindings.alone((_house, pet) => lives.get(pet));
+  const bindings = recordedBindings(store, (_house, pet) => lives.get(pet));
   const service = new MailConnectors(store, { files, approval, driver, now, writes, incarnation: (c) => lives.get(c.pet), bindings });
   service.setHouses([house, { ...house, name: "other" }]);
   const connect = async (policy = "approval", changes: object = {}) => (await service.save("home", { ...config(policy), ...changes })).id;
@@ -484,4 +484,26 @@ test("a mailbox change asked for approval is durable: carried out by name from i
     expect({ scene, state: s.store.approvals.list()[0]!.state }).toEqual({ scene, state: scene === "changed" ? "cancelled" : scene === "unreached" || scene === "before-login" ? "failed" : "unknown" });
     if (scene === "changed") expect(s.calls.slice(before).some((each) => each.op === "mailboxes.create")).toBe(false);
   }
+});
+
+test("N1, M6: every write (a new connection, an access edit, its settings saved again, a bot's deletion) leaves Email's list as v0.21 and v0.20 read it, bound to no bot; a restart keeps every binding; a write of real names throws, nothing written", async () => {
+  const s = setup();
+  const placed = s.house.pets;
+  const id = await s.connect("auto", { allowManage: true });
+  expectOlderReadersBindNoBot(s.store, "mail", placed);
+  expect(s.service.list("home").connections[0]).toMatchObject({ pets: ["alice"], sendPolicy: "auto", allowManage: true, writePolicy: "auto" });
+  s.service.setAccess("home", id, ["alice", "bob"], "approval");
+  expect(s.service.list("home").connections[0]).toMatchObject({ pets: ["alice", "bob"], sendPolicy: "approval", allowManage: true, writePolicy: "approval" });
+  expectOlderReadersBindNoBot(s.store, "mail", placed);
+  await s.service.save("home", { ...config("approval"), pets: ["alice", "bob"], draftsFolder: "Entwürfe" }, id);
+  expectOlderReadersBindNoBot(s.store, "mail", placed);
+  s.service.forgetBot("home", "bob");
+  expectOlderReadersBindNoBot(s.store, "mail", placed);
+  expect(restartedBots(s.store, [s.house], "mail", (_house, pet) => s.lives.get(pet))).toEqual({ adopted: 0, bots: { [id]: ["alice"] } });
+  // Read only takes sending and mailbox changes off with it.
+  s.service.setAccess("home", id, ["alice"], "disabled");
+  expect(s.service.list("home").connections[0]).toMatchObject({ sendPolicy: "disabled", allowManage: false, writePolicy: "disabled" });
+  const raw = unmarked(s.store, "mail", ["alice"]);
+  expect(() => s.service.setHouses([s.house])).toThrow("Household was about to store the bots or access of a mail connection in its list (an entry names bots); nothing was written");
+  expect(s.store.get("house.connectors.mail.v1")).toBe(raw);
 });
