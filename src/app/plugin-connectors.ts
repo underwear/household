@@ -426,17 +426,16 @@ export class PluginConnectors {
 
   /**
    * Why a waiting change from the run before can't be decided yet, when it waits on a plugin's kind whose carry-over has
-   * not run in this run (its plugin failed, or is not on yet): the first reload leaves it so (`ApprovalService.adopt`'s
-   * `defer`), posting no fresh card. Undefined for any other change.
+   * not run in this run (its plugin failed, is not on yet, or its code can't be read): the first reload leaves it so
+   * (`ApprovalService.adopt`'s `defer`), posting no fresh card. Undefined once carried over. The caller asks only of
+   * kinds core does not run.
    */
   undecided(record: Pick<StoredApproval, "provider" | "data">): string | undefined {
     if (!record.provider.startsWith("connector:")) return undefined;
     const kind = record.provider.slice("connector:".length);
+    if (this.carried.has(kind)) return undefined;
     const found = this.kind(kind);
-    if (!found || this.carried.has(kind)) return undefined;
-    // Named as its card named it (the kind's label kept with it), else as the kind is known now.
-    const kept = record.data.label;
-    return PINNED_WORDS.notWorking(typeof kept === "string" && kept.length > 0 && kept.length <= 80 ? kept : this.label(kind, found));
+    return PINNED_WORDS.notWorking(keptLabel(record) ?? (found ? this.label(kind, found) : kind));
   }
 
   /** A plugin with connectors counts as on: what the first reload left undecidable for its kinds can be adopted now. */
@@ -454,7 +453,8 @@ export class PluginConnectors {
       if (found.plugin !== plugin) continue;
       const label = this.label(found.kind, found);
       if (how === "off") {
-        const count = this.deps.writes.providerGone(found.kind, PINNED_WORDS.off(label));
+        // Named as its card named it (the kind's label kept with it), else as the kind is known now.
+        const count = this.deps.writes.providerGone(found.kind, (record) => PINNED_WORDS.off(keptLabel(record) ?? label));
         if (count) this.deps.log(`connector ${label}: ${count} waiting change(s) cancelled: plugin ${found.pluginLabel} was turned off`);
       } else if (how === "failed") this.deps.writes.providerFailed(found.kind, PINNED_WORDS.notWorking(label));
     }
@@ -707,7 +707,10 @@ export class PluginConnectors {
       // Stopped before it started (narrowed, withdrawn): nothing was sent.
       const executing = AbortSignal.any([signal, held]);
       if (executing.aborted) throw new NotDone(`The ${label} change was stopped before anything was sent (its bot's access changed). Nothing was done.`);
-      const run = found.execute(() => found.contribution.write.execute(context, content, blobs, built, executing), CONNECTOR_DEADLINES_MS.execute);
+      let run: ReturnType<PluginConnectorKind["execute"]>;
+      // Its plugin's run already over as it was to start: nothing was sent.
+      try { run = found.execute(() => found.contribution.write.execute(context, content, blobs, built, executing), CONNECTOR_DEADLINES_MS.execute); }
+      catch { throw new NotDone(PINNED_WORDS.offBeforeSending(label)); }
       // Cut off (its plugin turned off or failed, and let go) while it ran: its ledger says whether anything went out.
       const byLedger = (): never => {
         if (run.dispatched() === 0) throw new NotDone(PINNED_WORDS.offBeforeSending(label));
@@ -1240,6 +1243,12 @@ export class PluginConnectors {
     return refuse(405, "method not allowed");
   });
 }
+
+/** The kind's label a record keeps (`data.label`, as its card named it), if it is one short line. */
+const keptLabel = (record: Pick<StoredApproval, "data">): string | undefined => {
+  const kept = record.data.label;
+  return typeof kept === "string" && kept.length > 0 && kept.length <= 80 && !/[\p{Cc}\p{Cf}]/u.test(kept) ? kept : undefined;
+};
 
 /** What a plugin's `prepare` gave, checked: content, blobs (each with its bytes and their SHA-256), and a review. */
 function preparedOf(given: unknown, plugin: string): { content: unknown; blobs: ApprovalBlob[]; review: Record<string, unknown> } {

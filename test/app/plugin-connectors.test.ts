@@ -503,6 +503,26 @@ describe("build-pinned approvals (p4-design.md §3.7)", () => {
     await h.host.strayError("ledger", undefined);
     expect(h.store.approvals.list().find((each) => each.idempotencyKey !== record.idempotencyKey && each.state !== "pending")).toMatchObject({ state: "cancelled", detail: PINNED_WORDS.notWorking("Ledger") });
     expect(h.store.approvals.get(record.id)!.state).toBe("pending");
+    // The owner then turns the failed plugin off: what waited on it is cancelled with the off words.
+    await h.host.reconcile({ ledger: { enabled: false } });
+    expect(h.store.approvals.get(record.id)).toMatchObject({ state: "cancelled", detail: PINNED_WORDS.off("Ledger") });
+  });
+
+  test("the plugin failing while a change is being decided: the decision is refused as not working, and the change waits", async () => {
+    const options: Parameters<typeof harness>[0] & LedgerOptions = {};
+    const h = await harness(options);
+    const id = await h.connect(["alice"], "approval");
+    const { record } = await waitingOn(h, id, "held in its check");
+    let release: () => void = () => {};
+    options.recheckHold = new Promise<void>((resolve) => { release = resolve; });
+    const deciding = h.approvals.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+    await Bun.sleep(20);
+    await h.host.strayError("ledger", undefined);
+    release();
+    // (Its executor is let go with its run, so the words are the general ones for a connector not working.)
+    expect(await deciding).toMatchObject({ refused: "unavailable", closed: false });
+    expect(h.store.approvals.get(record.id)!.state).toBe("pending");
+    expect(h.service.sent).toEqual([]);
   });
 
   test("lock keys: a plugin's are prefixed with its kind; a legacy grant's prefix (gmail-draft:) stays byte-equal and still blocks a second card for the same draft, Household's own record's included", async () => {

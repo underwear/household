@@ -2553,7 +2553,7 @@ export async function startDaemon(deps: DaemonDeps) {
         approvalsAdopted = true;
         // A plugin's kind not carried over yet (its plugin failed, or is not on yet) waits, undecidable, with no fresh
         // card, until it is (p4-design.md §3.7: `carried`), or until it expires.
-        const adopted = approvalService.adopt(restoredChecker(), (record) => pluginConnectors?.undecided(record));
+        const adopted = approvalService.adopt(restoredChecker(), (record) => (declared.providers.includes(record.provider) ? undefined : pluginConnectors?.undecided(record)));
         // Each gets a fresh card where its last one was, when it still can (its old card then points to it): a
         // connector's change through the writes, a connector's own (an email) through it.
         reposting = Promise.all([connectorWrites.repost(adopted), ...connectors.map((connector) => connector.repost?.(adopted))]).then(() => undefined);
@@ -2964,12 +2964,14 @@ export async function startDaemon(deps: DaemonDeps) {
    * off is cancelled (`no-provider`, saying so), and so is one no installed plugin provides.
    */
   const settlePluginApprovals = () => {
-    const pluginKinds = plugins.connectorKinds();
     for (const record of records.approvals.list()) {
       if (record.state !== "pending" || !approvalService.isChecking(record.id) || declared.providers.includes(record.provider) || !record.provider.startsWith("connector:")) continue;
-      const found = pluginKinds.find((each) => `connector:${each.kind}` === record.provider);
+      const kind = record.provider.slice("connector:".length);
+      // Installed and wanted on, its code readable or not (a local copy missing after a restore: it fails, and its
+      // changes wait undecidable until it runs).
+      const found = plugins.connectorProvider(kind);
       if (found?.enabled) continue;
-      const detail = found ? `${typeof record.data.label === "string" ? record.data.label : found.kind} needs plugin ${found.pluginLabel}, which is off, so this change was cancelled; nothing was done.` : noProviderDetail(record.data);
+      const detail = found ? `${typeof record.data.label === "string" ? record.data.label : kind} needs plugin ${found.label}, which is off, so this change was cancelled; nothing was done.` : noProviderDetail(record.data);
       if (approvalService.cancelKept(record.id, detail, "no-provider")) events.info(`approval ${record.id.slice(0, 8)}: cancelled as Household started (no-provider)`);
     }
   };

@@ -2091,6 +2091,18 @@ export class PluginHost {
     return { promise, dispatched: () => record?.ledger.dispatched ?? 0, cut: activation.gen.released };
   }
 
+  /**
+   * The installed plugin providing connector kind `kind` (by its manifest, or by its record when its code can't be read:
+   * a local copy missing after a restore), and whether household.yaml wants it on; none when no installed plugin does.
+   */
+  connectorProvider(kind: string): { id: string; label: string; enabled: boolean } | undefined {
+    for (const entry of this.sorted()) {
+      const kinds = entry.manifest?.provides.connectors ?? entry.record?.connectors ?? [];
+      if (!entry.clashed && kinds.includes(kind)) return { id: entry.id, label: entry.label, enabled: entry.wanted };
+    }
+    return undefined;
+  }
+
   /** `PluginConnectorKind.run`: `fn` as the plugin's code under its activation now; a promise within `ms`; its failure degrading it. */
   private runConnector<T>(entry: Entry, what: string, fn: () => T, ms = 30_000, options: { drainMs?: number; record?: (record: CallRecord) => void } = {}): T {
     const activation = entry.activation;
@@ -2651,6 +2663,8 @@ export class PluginHost {
       // One that failed, turned off by its owner: off now, its failure no longer said (turned on again, it is tried
       // again and says its own). Household's own that cannot be read at all stays failed: there is nothing to turn on.
       if (!running && !wanted.on && was && entry.state === "failed" && entry.manifest) {
+        // What waited on its connector kinds, undecidable while it failed, is cancelled now: the owner turned it off.
+        if (entry.manifest.provides.connectors?.length) { try { this.deps.connectors?.ended?.(entry.id, "off"); } catch { /* cancelled at the next start instead (no-provider) */ } }
         entry.state = "disabled";
         delete entry.reason;
         delete entry.breaker;

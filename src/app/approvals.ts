@@ -439,6 +439,9 @@ export class ApprovalService {
       try { await live.executor.recheck?.(live.controller.signal); }
       catch (error) {
         if (this.stopped) return this.stoppedRefusal(id, live);
+        // What would carry it out stopped working meanwhile (a plugin failed): refused, it waits as it did.
+        const stopped = live.withdrawnWith === undefined && !live.controller.signal.aborted ? live.executor.unavailable?.() : undefined;
+        if (stopped !== undefined) return { refused: "unavailable", words: stopped, closed: false };
         const detail = live.withdrawnWith ?? (error instanceof HouseholdError ? error.message : live.controller.signal.aborted ? `access was revoked or the call was cancelled. Nothing changed.` : "Approval could not be completed. Nothing changed.");
         this.end(id, ["pending"], "cancelled", detail, { decidedBy, decidedAt: this.now() }, error);
         return { ended: "cancelled", detail };

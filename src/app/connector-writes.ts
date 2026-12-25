@@ -685,11 +685,11 @@ export class ConnectorWrites {
    * or waiting (in this run, kept from the run before, or undecidable for now) is cancelled with `detail` on its record,
    * its card and to its bot; one being decided by its decision's own check, with the same words. Returns how many.
    */
-  providerGone(provider: ConnectorProvider, detail: string): number {
+  providerGone(provider: ConnectorProvider, detail: (record: StoredApproval) => string): number {
     let count = 0;
     for (const record of this.store.list()) {
       if (record.provider !== providerOf(provider) || !isWaiting(record)) continue;
-      if (this.service.cancelGone(record.id, detail)) count++;
+      if (this.service.cancelGone(record.id, detail(record))) count++;
     }
     return count;
   }
