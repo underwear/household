@@ -68,12 +68,18 @@ export interface TelegramSpied { ctx: PluginContext; onMessage: ((message: Inbou
 
 /**
  * The bundled plugins, Telegram's activations spied on (`spied`): each one's ctx, and what core handed its channels to
- * pass messages on (the host's wrapper, bound to that activation). `more`: bundled plugins added (fixtures).
+ * pass messages on (the host's wrapper, bound to that activation); Slack's ctx of each activation (`slack`). `more`:
+ * bundled plugins added (fixtures).
  */
-export function spiedBundled(more: BundledPlugin[] = []): { bundled: BundledPlugin[]; spied: TelegramSpied[] } {
+export function spiedBundled(more: BundledPlugin[] = []): { bundled: BundledPlugin[]; spied: TelegramSpied[]; slack: PluginContext[] } {
   const spied: TelegramSpied[] = [];
+  const slack: PluginContext[] = [];
   const bundled = bundledPlugins().map((plugin): BundledPlugin => {
-    if ((plugin.manifest as { household: { id: string } }).household.id !== "telegram") return plugin;
+    const id = (plugin.manifest as { household: { id: string } }).household.id;
+    if (id === "slack") {
+      return { manifest: plugin.manifest, load: async () => { const module = await plugin.load() as HouseholdPlugin; return { ...module, activate: (ctx: PluginContext) => { slack.push(ctx); return module.activate!(ctx); } }; } };
+    }
+    if (id !== "telegram") return plugin;
     return {
       manifest: plugin.manifest,
       load: async () => {
@@ -109,7 +115,7 @@ export function spiedBundled(more: BundledPlugin[] = []): { bundled: BundledPlug
       },
     };
   });
-  return { bundled: [...bundled, ...more], spied };
+  return { bundled: [...bundled, ...more], spied, slack };
 }
 
 /** Rooms (the fixture messenger, test/plugins/fixture-messenger.ts) as a bundled plugin over `platform`. */
