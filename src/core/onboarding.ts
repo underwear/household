@@ -45,6 +45,11 @@ export interface SigninSetup {
   recommended?: true;
   /** Where its provider says what to allow when it refuses the sign-in (an https address). */
   help?: string;
+  /**
+   * What bots get of the account with it besides its model, in the product's own words («claude.ai connectors»):
+   * another kind of key has none, and the admin says so in these words. Absent: nothing more.
+   */
+  connectors?: string;
 }
 
 /** A provider setup offers: by its id, as people know it, and the harness its keys run. */
@@ -63,7 +68,7 @@ export interface ProviderOption {
  */
 export type KeyInput =
   | { kind: "paste"; label: string; placeholder: string; prefix: string; wrong: string }
-  | { kind: "signin"; source: string; service: string; flow: "code" | "device" };
+  | { kind: "signin"; source: string; service: string; flow: "code" | "device"; connectors?: string };
 
 export interface KeyMethod {
   id: string;
@@ -137,7 +142,7 @@ export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonl
           id: source.id, provider: source.provider, name: source.setup.keyName,
           label: `Sign in to ${source.service}`, description: source.setup.description,
           steps: signinSteps(source.connect, source.service, harness.label, source.setup.help),
-          input: { kind: "signin", source: source.id, service: source.service, flow: source.connect },
+          input: { kind: "signin", source: source.id, service: source.service, flow: source.connect, ...(source.setup.connectors ? { connectors: source.setup.connectors } : {}) },
           ...(source.setup.recommended ? { recommended: true as const } : {}),
         });
       }

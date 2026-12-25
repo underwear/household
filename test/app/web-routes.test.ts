@@ -1493,10 +1493,13 @@ test("/api/me carries setup's catalog as the registry declares it, and each harn
   const me = await (await call("GET", "/api/me")).json() as MeView;
   expect(me.setup).toEqual(setupCatalogOf());
   expect(me.setup.methods.filter((method) => method.input.kind === "signin").map((method) => method.input)).toEqual([
-    { kind: "signin", source: "claude-signin", service: "Claude", flow: "code" },
-    { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device" },
+    { kind: "signin", source: "claude-signin", service: "Claude", flow: "code", connectors: "claude.ai connectors" },
+    { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device", connectors: "ChatGPT apps" },
   ]);
-  expect(me.agents.map(({ name, label, accountSignin }) => [name, label, accountSignin])).toEqual([["claude-code-tmux", "Claude Code", "Claude"], ["codex-app-server", "Codex", "ChatGPT"]]);
+  expect(me.agents.map(({ name, label, accountSignin }) => [name, label, accountSignin])).toEqual([
+    ["claude-code-tmux", "Claude Code", { service: "Claude", connectors: "claude.ai connectors" }],
+    ["codex-app-server", "Codex", { service: "ChatGPT", connectors: "ChatGPT apps" }],
+  ]);
 });
 
 test("sign-ins by source id: the generic routes, and the old ones as aliases of them, for a code and a device sign-in", async () => {

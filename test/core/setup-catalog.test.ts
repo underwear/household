@@ -30,7 +30,7 @@ test("the catalog from the built-in harnesses and sources: main's providers and 
       "Open the link on any device, your phone too, and sign in to the account your bots should use.",
       "Paste the code Claude shows. Household keeps the sign-in fresh, and asks you to sign in again when Claude ends it.",
     ],
-    input: { kind: "signin", source: "claude-signin", service: "Claude", flow: "code" },
+    input: { kind: "signin", source: "claude-signin", service: "Claude", flow: "code", connectors: "claude.ai connectors" },
   });
   expect(chatgpt).toEqual({
     id: "codex-chatgpt", provider: "openai", name: "chatgpt", recommended: true,
@@ -40,7 +40,7 @@ test("the catalog from the built-in harnesses and sources: main's providers and 
       "Open the link, sign in to ChatGPT and enter the code. If ChatGPT refuses device codes, allow them in its security settings ([help](https://learn.chatgpt.com/docs/auth?surface=cli#login-on-headless-devices)).",
       "Setup goes on by itself once you are signed in.",
     ],
-    input: { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device" },
+    input: { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device", connectors: "ChatGPT apps" },
   });
   expect(subscription!.input).toEqual({ kind: "paste", label: "Token", placeholder: "sk-ant-oat01-…", prefix: "sk-ant-", wrong: "That does not look like a Claude token (sk-ant-oat01-…)." });
   expect(subscription!.steps).toEqual([

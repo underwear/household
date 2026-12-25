@@ -392,7 +392,7 @@ export const claudeSignin: CredentialSource = {
     "Household keeps it fresh; about once a month Claude ends it and Household asks you to sign in again.",
     "It's Household's own sign-in: your Claude on this computer stays as it is.",
   ],
-  setup: { keyName: "claude", recommended: true, description: "Pro, Max or Team. Your bots also get this account's claude.ai connectors. Sign in again about once a month." },
+  setup: { keyName: "claude", recommended: true, connectors: "claude.ai connectors", description: "Pro, Max or Team. Your bots also get this account's claude.ai connectors. Sign in again about once a month." },
   // Claude ends a sign-in about a month after it was made: its bots' chats hear of it in its last days.
   remindDays: 5,
   backup: { kind: "excluded", label: "Claude sign-in", why: "each renewal (every few hours) kills the tokens before it, so a copy is dead within hours" },

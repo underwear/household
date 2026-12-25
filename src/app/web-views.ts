@@ -58,8 +58,11 @@ export interface AgentView {
   label: string;
   /** What it is in a line, where a harness is chosen; null: it says none. */
   description: string | null;
-  /** The service a key signs in to for its account's connectors (a sign-in source it accepts with them); null: none. */
-  accountSignin: string | null;
+  /**
+   * The sign-in its account's connectors come with (a source it accepts with them): its service, and what the source
+   * calls those connectors («claude.ai connectors»; null when it names none); null: no such sign-in.
+   */
+  accountSignin: { service: string; connectors: string | null } | null;
   /** Whether its running pet offers a read-only terminal snapshot. */
   terminal?: boolean;
   models: readonly string[];

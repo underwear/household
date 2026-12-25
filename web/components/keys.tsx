@@ -15,10 +15,10 @@ import { CredentialLine, credentialDates } from "./credential";
 /** A key Household signed in itself (through a credential source): signed in again (it holds no token to paste). */
 const signedIn = (key: KeyView) => key.signin !== null || key.source !== null;
 
-/** The service a key's sign-in is of, or its provider's sign-in would be (as setup offers it). */
-const serviceOf = (setup: SetupCatalog, key: KeyView) => {
+/** The sign-in a key is, or its provider's would be (as setup offers it): its service and its account's connectors. */
+const signinOf = (setup: SetupCatalog, key: KeyView) => {
   const input = signinMethod(setup, key)?.input;
-  return input?.kind === "signin" ? input.service : undefined;
+  return input?.kind === "signin" ? input : undefined;
 };
 
 export interface KeysSectionProps {
@@ -99,7 +99,7 @@ export function KeysSection({ keys, houses, providers, setup, noteMax, refresh, 
             <Cell lines>
               {key.signin ? (
                 <>
-                  <span>Signed in · {signinAccount(key.signin, serviceOf(setup, key) ?? "its")}</span>
+                  <span>Signed in · {signinAccount(key.signin, signinOf(setup, key)?.service ?? "its")}</span>
                   <SigninLine signin={key.signin} />
                 </>
               ) : signedIn(key) ? (
@@ -110,7 +110,7 @@ export function KeysSection({ keys, houses, providers, setup, noteMax, refresh, 
                   {credentialDates(key.createdAt, key.updatedAt) && <span className="hint">{credentialDates(key.createdAt, key.updatedAt)}</span>}
                 </>
               )}
-              {!key.accountConnectors && key.kind !== null && !signedIn(key) && serviceOf(setup, key) && <span className="hint">No {serviceOf(setup, key)} account connectors on this kind of key.</span>}
+              {!key.accountConnectors && key.kind !== null && !signedIn(key) && signinOf(setup, key)?.connectors && <span className="hint">No {signinOf(setup, key)!.connectors} on this kind of key.</span>}
               <UsedIn pets={key.pets} />
               <AllowanceLine allowance={key.allowance} allowOverage={key.allowOverage} />
             </Cell>

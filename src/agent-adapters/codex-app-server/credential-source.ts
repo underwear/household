@@ -171,7 +171,7 @@ export const codexSubscription: CredentialSource = {
   connect: "device",
   about: ["It's Household's own ChatGPT sign-in: the Codex on this computer stays as it is. It is stored with Household and included in its backups."],
   setup: {
-    keyName: "chatgpt", recommended: true,
+    keyName: "chatgpt", recommended: true, connectors: "ChatGPT apps",
     description: "Plus or Pro, with a code on any device. Your bots can also get this account's ChatGPT apps.",
     help: "https://learn.chatgpt.com/docs/auth?surface=cli#login-on-headless-devices",
   },

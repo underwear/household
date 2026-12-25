@@ -382,16 +382,16 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
 
   const setup = deps.setup ?? setupCatalog(deps.agents.values(), []);
-  /** The service a source's sign-ins are of, as setup offers them. */
-  const serviceOf = (source: string) => {
+  /** A source's sign-in as setup offers it: its service, and its name for the account's connectors. */
+  const signinOf = (source: string) => {
     const input = setup.methods.find((method) => method.input.kind === "signin" && method.input.source === source)?.input;
-    return input?.kind === "signin" ? input.service : undefined;
+    return input?.kind === "signin" ? { service: input.service, connectors: input.connectors ?? null } : undefined;
   };
   const agents: AgentView[] = [...deps.agents.values()].map(({ name, label, description, accepts, models, defaultModel, modes, settings, providers, listModels, modelOptions, terminalSnapshot }) => ({
     name,
     label,
     description: description ?? null,
-    accountSignin: accepts?.flatMap((use) => (use.accountConnectors ? serviceOf(use.source) ?? [] : []))[0] ?? null,
+    accountSignin: accepts?.flatMap((use) => (use.accountConnectors ? signinOf(use.source) ?? [] : []))[0] ?? null,
     terminal: !!terminalSnapshot,
     models,
     defaultModel,

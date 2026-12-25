@@ -49,7 +49,7 @@ const work: WorkspaceView = {
   ],
 };
 const agents: HarnessView[] = [
-  { name: "claude-code-tmux", label: "Claude Code", description: "Anthropic's agent.", accountSignin: "Claude", models: ["opus", "haiku"], defaultModel: "opus", modes: [{ id: "bypassPermissions", label: "Bypass permissions" }, { id: "manual", label: "Manual" }], defaultMode: "bypassPermissions", settings: [], providers: ["anthropic"] },
+  { name: "claude-code-tmux", label: "Claude Code", description: "Anthropic's agent.", accountSignin: { service: "Claude", connectors: "claude.ai connectors" }, models: ["opus", "haiku"], defaultModel: "opus", modes: [{ id: "bypassPermissions", label: "Bypass permissions" }, { id: "manual", label: "Manual" }], defaultMode: "bypassPermissions", settings: [], providers: ["anthropic"] },
   { name: "plain", label: "plain", description: null, accountSignin: null, models: ["m"], defaultModel: "m", modes: [], defaultMode: null, settings: [], providers: ["anthropic"] },
   // A harness with a setting of its own (claude's subagent model): a field drawn from the description.
   { name: "tuned", label: "tuned", description: null, accountSignin: null, models: ["opus", "haiku"], defaultModel: "opus", modes: [], defaultMode: null, providers: ["anthropic"],
@@ -74,7 +74,7 @@ function HarnessFields({ agents, keys = [], pet }: { agents: HarnessView[]; keys
 
 test("dynamic model picker preserves configured IDs and explains the selected native permission mode", () => {
   const codex: HarnessView = {
-    name: "codex-app-server", label: "Codex", description: null, accountSignin: "ChatGPT", models: ["gpt-6.1-terra"], defaultModel: "gpt-6.1-terra", dynamicModels: true,
+    name: "codex-app-server", label: "Codex", description: null, accountSignin: { service: "ChatGPT", connectors: "ChatGPT apps" }, models: ["gpt-6.1-terra"], defaultModel: "gpt-6.1-terra", dynamicModels: true,
     providers: ["openai"], defaultMode: "auto", settings: [],
     modes: [{ id: "auto", label: "Auto" }, { id: "autoReview", label: "Approve for me", description: "A separate reviewer checks boundary requests." }],
   };
@@ -261,6 +261,10 @@ test("the Keys section: each key's name, provider, kind, what tells its value ap
   expect(page).toContain('<span class="label">Used in</span><span><span class="strong">work</span> · sibling</span>');
   expect(page).toContain("Not used by any bot.");
   expect(page).toContain('<span class="hint">Max</span>');
+  // What a key of another kind lacks, in the sign-in source's own words: one hint per such key (none for a kind unknown).
+  expect(page.match(/No claude\.ai connectors on this kind of key\./g)).toHaveLength(1);
+  const apiKey = renderToStaticMarkup(<KeysSection keys={[{ ...keys[1]!, kind: "API key" }]} houses={["work"]} providers={["anthropic", "openai"]} setup={SETUP} refresh={async () => {}} notify={() => {}} />);
+  expect(apiKey).toContain("No ChatGPT apps on this kind of key.");
   const form = renderToStaticMarkup(<KeyDialog providers={["anthropic", "openai"]} noteMax={200} keyView={keys[0]} onClose={() => {}} save={async () => {}} />);
   expect(form).toContain("Edit key claude");
   expect(form).not.toContain(">Name<"); // a key's name stays
@@ -649,7 +653,7 @@ test("Claude connectors need a signed-in key: on a pasted token the switch is of
   }
   const pasted = renderToStaticMarkup(<Form chosen="claude" />);
   expect(pasted).toMatch(/role="switch"[^>]* disabled=""/);
-  expect(pasted).toContain("Needs a key signed in to Claude (Settings → Keys → Add key → Sign in to Claude); another kind of key has no account connectors.");
+  expect(pasted).toContain("Needs a key signed in to Claude (Settings → Keys → Add key → Sign in to Claude). No claude.ai connectors on this kind of key.");
   const signed = renderToStaticMarkup(<Form chosen="signed" />);
   expect(signed).not.toMatch(/role="switch"[^>]* disabled=""/);
   expect(signed).toContain("The bot and its sideworkers use the connectors of the Claude account");
