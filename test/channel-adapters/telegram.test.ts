@@ -257,6 +257,26 @@ test("one place's posts go one after another, in the order asked: a split reply'
   expect([failed.status, after.status]).toEqual(["rejected", "fulfilled"]);
 }, 10_000);
 
+test("a widget and an answer to a message in the place wait their turn there too; an answer to a message in no place doesn't wait", async () => {
+  const { api, open } = setup();
+  const channel = open();
+  await channel.ensurePlace(sibling);
+  const [sendWidget] = channel.tools();
+  api.slow("sendMessage", 150);
+  const reply = channel.post(sibling, "the reply");
+  const widget = sendWidget!.call({ place: sibling }, { html: "<p>hi</p>", caption: "Steps", chat_data: "{}" });
+  const answered = channel.answer({ kind: "text", ref: ref(7), place: sibling.id, ...owner, ...facts(7), kept: { message: 7, thread: 100 } as External, text: "x" }, "queued");
+  const elsewhere = channel.answer({ kind: "text", ref: ref(8), ...owner, ...facts(8), text: "y" }, "in General");
+  await waitFor(() => api.calls.length > 0 && api.sent("sendMessage").length >= 2, 2000);
+  await Bun.sleep(60);
+  // The reply is on its way and General's answer went at once; the widget and the place's answer wait.
+  expect(api.sent("sendWidget")).toEqual([]);
+  expect(api.sent("sendMessage").map((params) => String(params.text).replace(/^.* Household: /, "")).sort()).toEqual(["in General", "the reply"]);
+  await Promise.all([reply, widget, answered, elsewhere]);
+  const order = api.calls.filter((call) => call.method === "sendWidget" || (call.method === "sendMessage" && call.params.message_thread_id === 100)).map((call) => call.method === "sendWidget" ? "widget" : String(call.params.text).includes("queued") ? "answer" : call.params.text);
+  expect(order).toEqual(["the reply", "widget", "answer"]);
+}, 10_000);
+
 test("a new title renames the place's thread (once); nothing is renamed before there is a thread; a new thread gets the new title", async () => {
   const { api, state, lines, open } = setup();
   const channel = open();

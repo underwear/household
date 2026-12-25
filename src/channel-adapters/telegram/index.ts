@@ -138,8 +138,7 @@ export class TelegramChannel implements Channel, BotChat {
     if (this.mode === "group" || this.chat <= 0) return [];
     return widgetTools({
       send: async (place, params, signal) => {
-        const where = await this.where(place);
-        const sent = await this.bot.api.call<{ message_id: number }>("sendWidget", { ...params, chat_id: this.chat, ...where, allow_queries: true }, { signal });
+        const sent = await this.inOrder(place, async () => this.bot.api.call<{ message_id: number }>("sendWidget", { ...params, chat_id: this.chat, ...await this.where(place), allow_queries: true }, { signal }));
         if (!Number.isSafeInteger(sent.message_id) || sent.message_id <= 0) throw new Error("sendWidget returned no message id");
         this.bot.options.state.set(`${this.prefix}.widget.${sent.message_id}`, place.id);
         return postRef(this.prefix, sent.message_id);
@@ -350,7 +349,7 @@ export class TelegramChannel implements Channel, BotChat {
     const id = messageIdOf(this.prefix, message.ref);
     if (id === undefined) return [];
     const thread = this.flat ? undefined : message.kept?.thread;
-    const sent = await this.sendPiece({
+    const send = () => this.sendPiece({
       chat_id: this.chat,
       ...(typeof thread === "number" ? { message_thread_id: thread } : {}),
       text: `${NOTICE} ${text}`,
@@ -358,6 +357,9 @@ export class TelegramChannel implements Channel, BotChat {
       reply_parameters: { message_id: id, allow_sending_without_reply: true },
       ...NO_PREVIEW,
     });
+    // In its place's turn when the message is in one of this channel's places; one in no place (General when it goes to
+    // no bot, a thread Household did not make) has none: nothing else of Household's is posted there.
+    const sent = await (message.place === undefined ? send() : this.inOrder({ id: message.place }, send));
     return [postRef(this.prefix, sent.message_id)];
   }
 
@@ -607,12 +609,13 @@ export class TelegramChannel implements Channel, BotChat {
   }
 
   /** Runs a post of `place` once the ones asked before it are in (failed or not): see `lanes`. */
-  private inOrder<T>(place: Place, post: () => Promise<T>): Promise<T> {
-    const before = this.lanes.get(place.id) ?? Promise.resolve();
+  private inOrder<T>(place: Pick<Place, "id">, post: () => Promise<T>): Promise<T> {
+    const { id } = place;
+    const before = this.lanes.get(id) ?? Promise.resolve();
     const mine = before.then(post);
     const done = mine.then(() => undefined, () => undefined);
-    this.lanes.set(place.id, done);
-    void done.then(() => { if (this.lanes.get(place.id) === done) this.lanes.delete(place.id); });
+    this.lanes.set(id, done);
+    void done.then(() => { if (this.lanes.get(id) === done) this.lanes.delete(id); });
     return mine;
   }
 
