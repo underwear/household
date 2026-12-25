@@ -17,9 +17,12 @@ import type { House } from "./household";
  * 3. a messenger tolerates an unknown `PlaceKind` (as `topic`, or refusing that place alone), unknown `InboundMessage`
  *    fields and unknown fields of its channels' `fields`;
  * 4. core tolerates an unknown kind of `InboundMessage` (dropped, said once per channel) and extra fields;
- * 5. a breaking change is `messenger@2`, said in a plugin's `engines` and in the release notes;
+ * 5. a breaking change is `messenger@2`, said in a plugin's `engines` and in the release notes; a messenger that declares
+ *    no contract is `messenger@1`, so a Household of `messenger@2` can refuse a plugin that declares none;
  * 6. the contract suite travels with it: a new obligation is a new test, never a silent rule.
  * `Channel.tools()` stays @unstable (channel tools, step 5): a local plugin offering it keeps a one-minor range.
+ * Known to come, additively (P4.2): a plugin's counterpart of core's `chatWatchers` (`WatchChats`, how a kind with
+ * `pickChat` lists the chats a bot no channel runs sees), an optional member of the setup.
  */
 
 /** The version of the messenger contract this Household implements (p4-design.md §4.2, rule 5). */

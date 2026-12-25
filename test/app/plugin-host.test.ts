@@ -1232,6 +1232,22 @@ describe("ctx.messenger: the bot lock with the plugin's registered platform (p4-
     await expect(ctx.messenger!.takeBot("42", { kind: "watch", stop: () => {} }, aborted.signal)).rejects.toThrow("stopped before");
   });
 
+  test("a lock granted as the plugin ended is let go at once: holdBot gives nothing, takeBot refuses", async () => {
+    // Core's lock grants each only after the plugin is off (a grant racing its end), whatever its signal said.
+    const grants: (() => void)[] = [];
+    const released: string[] = [];
+    const late = (name: string) => new Promise<() => void>((resolve) => grants.push(() => resolve(() => void released.push(name))));
+    const reservations = { hold: () => late("held"), take: () => late("taken") } as unknown as BotReservations;
+    const { host, ctx } = await locks(["room"], reservations);
+    const held = ctx.messenger!.holdBot("1", { words: () => "poller" }, forever);
+    const taken = ctx.messenger!.takeBot("2", { kind: "watch", stop: () => {} }, forever).then(() => "granted", (error: Error) => error.message);
+    await host.disable("rooms");
+    for (const grant of grants) grant();
+    expect(await held).toBeUndefined();
+    expect(await taken).toBe("plugin Rooms is turned off");
+    expect(released.sort()).toEqual(["held", "taken"]);
+  });
+
   test("every lock it holds is let go at its drain's end, and a wait for one stops", async () => {
     const { host, ctx, reservations } = await locks(["room"]);
     await ctx.messenger!.holdBot("1", { words: () => "poller one" }, forever);

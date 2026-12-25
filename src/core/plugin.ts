@@ -305,7 +305,9 @@ export interface PluginMessenger {
   holdBot(bot: PluginBot, reader: PluginBotReader, signal: AbortSignal, waiting?: (holder: string) => void): Promise<(() => void) | undefined>;
   /**
    * A reader for a while takes `bot`'s lock: refused (a `lib.userError`, in the owner's words) while a reader for good
-   * holds or wants it, or the config gives the bot to a channel or an inbox. Resolves to the letting go.
+   * holds or wants it; another reader for a while holding it is stopped first. Resolves to the letting go. (Whether the
+   * config gives the bot to a channel is weighed only for core's own kinds today: a plugin's bots are keyed from the live
+   * registry's platforms from P4.2.)
    */
   takeBot(bot: PluginBot, reader: PluginShortReader, signal: AbortSignal): Promise<() => void>;
 }

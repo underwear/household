@@ -1606,18 +1606,18 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   private async receive(house: string, key: string, channel: Channel, message: InboundMessage, rawApproved?: string): Promise<string | void> {
     const configured = this.channels.house(house);
     const config = configured?.channels.find((candidate) => channelKey(candidate) === key);
-    // A channel that is closing (a reload took it away or replaced it) hears no more.
-    if (!configured || !config || !this.channels.accepts(house, key, channel)) return this.events.info(`workspace ${house}: a ${message.kind} through channel ${key}, which is closing, was dropped`);
     // A kind of message this Household does not know (a newer messenger's): dropped before anything reads it, said once
     // per channel, never its content (`messenger@1`, rule 4).
     if (!INBOUND_KINDS.has((message as { kind?: unknown }).kind as string)) {
       const said = `${house}/${key}`;
       if (!this.unknownKinds.has(said)) {
         keep(this.unknownKinds, said, () => this.unknownKinds.add(said));
-        this.events.info(`workspace ${house}: channel ${channelName(this.known.kinds(), config)} gave a kind of message this Household does not know: dropped, and any more like it`);
+        this.events.info(`workspace ${house}: channel ${config ? channelName(this.known.kinds(), config) : key} gave a kind of message this Household does not know: dropped, and any more like it`);
       }
       return;
     }
+    // A channel that is closing (a reload took it away or replaced it) hears no more.
+    if (!configured || !config || !this.channels.accepts(house, key, channel)) return this.events.info(`workspace ${house}: a ${message.kind} through channel ${key}, which is closing, was dropped`);
     // A ref with a control character is no channel's (`refShaped`): dropped before anything looks it up, said once.
     if (!refsOf(message).every(refShaped)) {
       const said = `${house}/${key}`;

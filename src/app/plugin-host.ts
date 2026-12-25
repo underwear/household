@@ -1556,6 +1556,10 @@ export class PluginHost {
    * otherwise, so no plugin reaches another messenger's bots (H1). What the plugin gives (its reader's words and `stop`,
    * `waiting`) runs as its code, checked; every lock it holds is let go at its drain's end.
    */
+  // P4.2 must key bots from the live registry's platforms (`PlatformSpec.botOf`, wrapped), not core's: `WrittenBots`,
+  // Onboarding's `reserve`, the one-bot-one-workspace rule (`channelBotKey`, `botKeyProblems`, `checkFields`) and the
+  // chat watches. Until then the config's assignment of a plugin's bot is not weighed by `takeBot`, and `holdBot` takes
+  // the id the plugin names: P4.2 checks it equals `botOf` of the channel's credential.
   private messengerLocks(entry: Entry, gen: Generation, strict: () => void): PluginMessenger {
     const held = new Set<() => void>();
     gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); });

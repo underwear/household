@@ -609,6 +609,10 @@ test("a kind of message this Household does not know (a newer messenger's, messe
   // A known kind with a field this Household does not read goes on as it is.
   await dm.say({ ...text("still here", { place: SIBLING, ref: ref("t.1") }), mood: "sunny" } as unknown as InboundMessage);
   expect(calls.filter((call) => call.startsWith("send work/sibling")).map((call) => call.endsWith("still here"))).toEqual([true]);
+  // Through a channel that is closing, too: its kind, the plugin's text, is never written into a log line.
+  await chat.setHouses([work([])]);
+  await dm.say({ ...unknown("poll.4"), kind: "evil\n[household] injected" } as unknown as InboundMessage);
+  expect(lines.some((line) => line.includes("injected"))).toBe(false);
   await chat.stop();
 });
 
