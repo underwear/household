@@ -3,6 +3,7 @@
 // THROW_AT_START=1: an exception nothing catches while it starts (as its first image build begins).
 // STRAYS: on SIGUSR2, errors nothing handles, each quoting STRAY_SECRET: "some" (7 rejections and one exception),
 // "loop" (six exceptions).
+import { appendFileSync } from "node:fs";
 import { runDaemon } from "../../src/app/daemon";
 import { resolvePaths } from "../../src/infra/paths";
 import { FakeRuntime } from "./fake-runtime";
@@ -17,6 +18,12 @@ if (process.env.THROW_AT_START) {
   // Once the start is well under way (its control socket bound, a bot's image being built).
   const prepare = runtime.prepareImage.bind(runtime);
   runtime.prepareImage = (tag) => { setTimeout(() => { throw new Error("thrown while starting"); }, 0); return prepare(tag); };
+}
+// CANCEL_LOG: each cancel of the runtime appended to that file, a line each: `all` (lasting commands too) or `plain`.
+if (process.env.CANCEL_LOG) {
+  const log = process.env.CANCEL_LOG;
+  const cancel = runtime.cancel.bind(runtime);
+  runtime.cancel = (everything?: boolean) => { appendFileSync(log, `${everything ? "all" : "plain"}\n`); cancel(); };
 }
 const strays = process.env.STRAYS;
 const secret = process.env.STRAY_SECRET ?? "";

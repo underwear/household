@@ -1438,10 +1438,15 @@ const onboardingOf = (deviceLogin?: ConstructorParameters<typeof Onboarding>[0][
 test("setup: a ChatGPT sign-in gives the page its link and code, and the key once it is done; without the means, a 400", async () => {
   let finish!: () => void;
   const login = { url: "https://auth.example/codex/device", code: "ABCD-12345", done: new Promise<void>((resolve) => { finish = resolve; }), cancel: () => {} };
-  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(async () => login));
+  const asked: [string, string | undefined][] = [];
+  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(async (name, note) => { asked.push([name, note]); return login; }));
   await signIn();
+  // The CLI's `house key codex <name> --note …` goes through this route too: its note with it.
+  expect((await call("POST", "/api/onboarding/codex/login", { name: "chatgpt", note: "family plan" })).status).toBe(201);
+  expect((await call("POST", "/api/onboarding/codex/login", { name: "chatgpt", note: 7 })).status).toBe(400);
   const started = await call("POST", "/api/onboarding/codex/login", { name: "chatgpt" });
   expect(started.status).toBe(201);
+  expect(asked).toEqual([["chatgpt", "family plan"], ["chatgpt", undefined]]);
   const { id, url, code } = await started.json() as { id: string; url: string; code: string };
   expect({ url, code }).toEqual({ url: login.url, code: login.code });
   expect(await (await call("GET", `/api/onboarding/codex/login/${id}`)).json()).toEqual({ status: "waiting" });

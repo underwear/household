@@ -4,6 +4,7 @@ import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { holdInstanceLock } from "../infra/instance-lock";
+import { STOP_RENEWAL_WAIT_MS } from "../core/stop-bounds";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
 import { buildConnectors, ConnectorNotWorking, connectionGone, connectorAccessRoutes, connectorKinds, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
@@ -967,7 +968,9 @@ export async function startDaemon(deps: DaemonDeps) {
     const release = async () => { utilities.delete(pet); await network().catch(() => {}); };
     try {
       await network();
-      const vm = await pets.runUtility(adapter, { house: UTILITY_SUBJECT, pet }, { HOUSEHOLD_UTILITY: mode }, progress);
+      // A renewal's commands outlast a stop's cancel: once it has handed the refresh token in, its new tokens are the
+      // only live ones until saved, and the stop waits for it (`stop`, below), whichever harness's source it is.
+      const vm = await pets.runUtility(adapter, { house: UTILITY_SUBJECT, pet }, { HOUSEHOLD_UTILITY: mode }, { ...(progress ? { progress } : {}), lasting: mode === "renew" });
       return { exec: vm.exec, close: async () => { await vm.close().catch(() => {}); await release(); } };
     } catch (error) {
       await pets.removeUtility(pet).catch(() => {}); // this one only: another key's may be mid-renewal
@@ -2589,7 +2592,7 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   const messengers = messengerSetup();
   const onboarding = new Onboarding({
-    ...(deviceLogin ? { deviceLogin: (name: string) => deviceLogin.flow.start(name) } : {}),
+    ...(deviceLogin ? { deviceLogin: (name: string, note?: string) => deviceLogin.flow.start(name, note) } : {}),
     // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), any other refused: a plugin's
     // credential never reaches anything but its own plugin.
     ...onboardingSetups({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),
@@ -3150,6 +3153,9 @@ export async function startDaemon(deps: DaemonDeps) {
       strayError: (id: string, ref: string | undefined) => { void enqueue(() => plugins.strayError(id, ref)).catch(() => {}); },
     },
     async stop() {
+      // No sign-in renewal starts from here: the wait below is for those already under way, and nothing would wait for
+      // one that started during it.
+      subscriptionKeys.closeRenewals();
       harnessWatch?.stop();
       sideworkers.stop();
       await scouts.stop();
@@ -3171,8 +3177,10 @@ export async function startDaemon(deps: DaemonDeps) {
       sweepStop.abort(); // a removal of a set-aside home under way stops here; the next start resumes it
       const closed = control.stop();
       pets.stopWaiting();
-      // A renewal under way saves the only live tokens: waited for (up to two minutes) before anything stops.
-      await Promise.race([Promise.all(sources.map(({ live }) => live.idle?.())), Bun.sleep(120_000)]);
+      // A renewal under way saves the only live tokens: waited for (up to two minutes) before anything stops, any
+      // keeper's (each says when a renewal starts and ends) and any source's own jobs. The two minutes count from here,
+      // not from the signal (what stops before takes a moment): deadlines from the signal are P6.3's (p6-design §4.7).
+      await Promise.race([Promise.all([subscriptionKeys.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(STOP_RENEWAL_WAIT_MS)]);
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
       // A list of a bot's chats and a setup's wait read through a messenger plugin's code: ended before the plugins are.
       await chatWatches.stopAll();
@@ -3217,8 +3225,11 @@ export function notReady(start: Pick<PetStart, "house" | "pet" | "output" | "exi
  */
 /** What `house start` runs on: the VM runtime (cancelled on a signal), the egress gateway and the pets' plane. */
 export interface DaemonServices {
-  /** The VM runtime: cancelled on a signal; with what a start resumes a backup's leftover pauses with, and holds use. */
-  runtime: { cancel(): void } & Partial<Pick<ContainerRuntime, "container" | "pause" | "unpause">> & {
+  /**
+   * The VM runtime: cancelled on a signal (a renewal's lasting commands spared), everything at the end of the stop;
+   * with what a start resumes a backup's leftover pauses with, and holds use.
+   */
+  runtime: { cancel(everything?: boolean): void } & Partial<Pick<ContainerRuntime, "container" | "pause" | "unpause">> & {
     machine?(name: string): Promise<import("../infra/runtime").ContainerInfo | undefined>;
     mountedShares?(): { shares: MountedShare[]; unknown?: string };
   };
@@ -3312,7 +3323,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     log: (line) => events.error(line),
     redact: (text) => (running ? running.redact(text) : startRedact(text)),
     stop: () => { exitCode = 1; onSignal("unexpected errors"); return stopped.promise; },
-    exit: (code) => process.exit(code),
+    // The crash stop's exit too (its stop done or out of time): no lasting msb command outlives the process.
+    exit: (code) => { runtime.cancel(true); process.exit(code); },
     started: () => started,
     attribute: (error) => pluginOfStack(error instanceof Error ? error.stack : undefined, { stateDir: paths.stateDir, known: (id) => running?.plugins.knows(id) ?? (bundledIds.has(id) || existsSync(join(pluginsDir(paths.stateDir), id))) }),
     died: (id) => marker.died(id),
@@ -3382,6 +3394,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     instance.release();
     if (!stopping) throw error;
     events.info(`stopped while starting (${(error as Error).message})`);
+    runtime.cancel(true); // a renewal of a start cut short: no msb command outlives the process
     process.exit(0);
   }
   running = daemon;
@@ -3398,6 +3411,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     // a row soon after starting keep the plugins they point at off (p3-design.md §3.6).
     if (exitCode === 0) try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }
   } finally {
+    runtime.cancel(true); // a renewal still running past the stop's wait (or a stop that failed): nothing saves its tokens now
     strays.remove();
     history.stop();
     store.close();

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { cliArgs, normalizeCommand, operands } from "./terminology";
 import { OPTIONS } from "./options";
@@ -35,6 +35,7 @@ import type { WriteView } from "../app/web-views";
 import { approvalLines, pluginLines, channelLines, channelProblemLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { configKeys, deviceSignin, forgetSignin, startCredentialSources, type StartedSource } from "../app/credential-sources";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
+import { signInChatGpt } from "./codex";
 import { onboard } from "./onboard";
 import { update } from "./update";
 import { consoleTerminal, hiddenLine } from "./terminal";
@@ -170,11 +171,19 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
   if (open && !(await openInBrowser(link.url))) say("could not open a browser: open the link yourself");
 }
 
-/** Key `name` signed in by a device code at this terminal, by the source that signs in so. */
-async function signInByDevice(sources: readonly StartedSource[], name: string, note?: string): Promise<void> {
-  const device = deviceSignin(sources);
-  if (!device) throw new HouseholdError("this Household cannot sign in to ChatGPT");
-  await device.flow.inTerminal(name, say, note);
+/**
+ * Key `name` signed in by a device code at this terminal: through the running daemon's routes, or with none, by the
+ * source that signs in so, here (`signInChatGpt`).
+ */
+async function signInByDevice(paths: Paths, sources: readonly StartedSource[], name: string, note?: string): Promise<void> {
+  await signInChatGpt(paths, name, {
+    ...(note === undefined ? {} : { note }), say,
+    offline: async () => {
+      const device = deviceSignin(sources);
+      if (!device) throw new HouseholdError("this Household cannot sign in to ChatGPT");
+      await device.flow.inTerminal(name, say, note);
+    },
+  });
 }
 
 async function startOnboarding(paths: Paths, config: ConfigStore, sources: readonly StartedSource[], registry: ChannelRegistry, withPlugins: () => Promise<BundledRead[]>): Promise<void> {
@@ -212,7 +221,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, sources: reado
     // The daemon's own setup wait watches the bot (one reader per bot), under its plugin's setup.
     watch: async (token, options) => daemonWatch(paths, { path: (kind) => setupPath(kind, "watch") })(token, options),
     checkGroup: async (token, chat, house, kind) => api(paths, "POST", await setupPath(kind, "check-chat"), { house, kind, token, chat }),
-    codexLogin: (name) => signInByDevice(sources, name),
+    codexLogin: (name) => signInByDevice(paths, sources, name),
     claudeSignin: (name, terminal) => signInClaude(terminal, paths, name),
     claudeHere: async () => Bun.which("claude") !== null,
     async claudeSetupToken() {
@@ -239,7 +248,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, sources: reado
 async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
     paths, config, agents: knownAgents(), run: runCommand, messengers: messengerSetup(),
-    released: (tag, contextDir) => releasedImageFor(tag, contextDir), systemTmp: tmpdir(),
+    released: (tag, contextDir) => releasedImageFor(tag, contextDir), systemTmp: tmpdir(), services: { home: homedir(), platform: process.platform },
   });
   for (const { ok, text, warning } of findings) say(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);
   process.exitCode = findings.every((finding) => finding.ok) ? 0 : 1;
@@ -462,7 +471,7 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "key" && args[0] === "codex" && args.length === 2) {
     if (values.local) throw new UsageError("Household no longer copies this machine's Codex login: `house key codex <name>` signs it in on its own");
-    await signInByDevice(sources, args[1]!, values.note);
+    await signInByDevice(paths, sources, args[1]!, values.note);
     return notifyDaemon(paths);
   }
   // The daemon boots the sign-in VM and saves the key; it reloads by itself.

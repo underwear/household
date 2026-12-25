@@ -473,3 +473,23 @@ test("a reload that would read the store while another keeper checks it waits fo
   (await reload).stop();
   expect(refreshes).toBe(1);
 });
+
+test("once Household is stopping (mayRenew false) a due store starts no refresh, schedules nothing and says no failure; before, it refreshes", async () => {
+  const clock = fakeClock(Date.now());
+  let open = true, refreshes = 0;
+  const logs: string[] = [];
+  const renewing: string[] = [];
+  const broker = await startCodexRefresh({ keys: [key], onToken() {}, log(text) { logs.push(text); }, renewing(name, underway) { renewing.push(`${name} ${underway}`); }, mayRenew: () => open }, {
+    refresh: async () => { refreshes++; },
+    read: async (accountId) => ({ accountId, accessToken: "first", expiresAt: clock.now() + 3_600_000 }), // due, every time
+    now: clock.now, after: clock.after,
+  });
+  expect(refreshes).toBe(1); // due at the first look: refreshed while it may
+  open = false;
+  await clock.advance(10 * 60_000);
+  expect([refreshes, logs.filter((line) => !line.includes("next try")), renewing]).toEqual([1, [], ["codex true", "codex false"]]);
+  open = true;
+  await clock.advance(60 * 60_000);
+  expect(refreshes).toBe(1); // it scheduled nothing more: the stop that closed it stops it
+  broker.stop();
+});
