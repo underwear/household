@@ -11,7 +11,7 @@ import { networkCard } from "../../src/app/network-requests";
 import { describe } from "../../src/app/live";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
-import { DownloadRefused, type Choices, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
+import { DownloadRefused, type Choices, type InboundMessage, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
 import { channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { httpRegistry } from "../plugins/http-channel-kit";
@@ -571,6 +571,24 @@ test("a ref with a control character is no channel's: a message, press or reply 
   // The DM's own post as it was: its press goes to the bot.
   await dm.press("post-1", 0, "Pasta", { place: SIBLING });
   expect(calls.filter((call) => call.startsWith("send work/sibling")).map((call) => call.includes('"label":"Pasta"'))).toEqual([true]);
+  await chat.stop();
+});
+
+test("a kind of message this Household does not know (a newer messenger's, messenger@1 rule 4) is dropped and said once per channel; extra fields are fine", async () => {
+  const { chat, opened, calls, lines } = setup();
+  await chat.setHouses([twoMessengers()]);
+  const [dm, other] = [opened[0]!, opened[1]!];
+  const unknown = (id: string) => ({ ref: ref(id), place: SIBLING, from: { ref: "u1" as SenderRef, name: "Ann" }, external: {}, kind: "poll", question: "Lunch?" }) as unknown as InboundMessage;
+  await dm.say(unknown("poll.1"));
+  await dm.say(unknown("poll.2"));
+  await other.say({ ...unknown("poll.3"), place: OTHER_SIBLING } as InboundMessage);
+  expect(calls.filter((call) => call.startsWith("send"))).toEqual([]);
+  const said = lines.filter((line) => line.includes("a kind of message this Household does not know"));
+  expect(said).toHaveLength(2);
+  expect(said.join("\n")).not.toContain("Lunch?");
+  // A known kind with a field this Household does not read goes on as it is.
+  await dm.say({ ...text("still here", { place: SIBLING, ref: ref("t.1") }), mood: "sunny" } as unknown as InboundMessage);
+  expect(calls.filter((call) => call.startsWith("send work/sibling")).map((call) => call.endsWith("still here"))).toEqual([true]);
   await chat.stop();
 });
 

@@ -48,7 +48,7 @@ export function pluginLines(view: PluginView): string[] {
     ...(view.grants.length ? [`  may: ${view.grants.map((grant) => grant.words).join("; ")}`] : []),
     ...(view.ports.length ? [`  listens on: ${view.ports.join(", ")}`] : []),
     ...(view.outbound ? [`  connects outward ${outboundWords(view.outbound)}`] : []),
-    ...(view.unstable ? ["  its contract is not frozen yet (a messenger): it works with this minor version of Household only"] : []),
+    ...(view.unstable ? ["  a messenger made for this minor version of Household only: its channels may offer bots tools, a part of the contract not frozen yet"] : []),
     ...(view.pending?.length ? [`  still keeps data of ${view.pending.length === 1 ? "a deleted bot" : `${view.pending.length} deleted bots`}: \`house plugin pending ${view.id}\``] : []),
   ];
 }

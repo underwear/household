@@ -91,7 +91,7 @@ export function satisfies(version: string, range: string): boolean {
   });
 }
 
-/** Whether every version `range` allows has one major and minor version (what an unstable contribution needs, D6). */
+/** Whether every version `range` allows has one major and minor version (what an unstable member needs: channel tools). */
 export function withinOneMinor(range: string): boolean {
   const list = comparators(range);
   if (!list) return false;
@@ -230,7 +230,10 @@ export interface PluginManifest {
   connect?: { browserHosts: string[]; pasteRedirects: string[] };
   /** The daemon's environment variables it may read (`household.hostEnv`). */
   hostEnv?: string[];
-  /** It contributes what is not frozen yet (a messenger, D6): a local one's `engines` range stays within one minor version. */
+  /**
+   * It may use what is not frozen yet: a messenger whose channels offer tools for bots (`Channel.tools`, @unstable), which
+   * are taken only from a plugin made for one minor version (its `engines` range within it; a bundled one always).
+   */
   unstable: boolean;
 }
 
@@ -420,8 +423,9 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
       throw new ManifestError(`household.hostEnv: ${JSON.stringify(name.slice(0, 80))} is not one of its own: its variables are named ${ownEnvPrefix(id)}… (upper-case letters, digits and _)`);
     }
   }
-  const unstable = grants.includes("messenger");
-  if (unstable && range !== undefined && !withinOneMinor(range)) throw new ManifestError("a messenger plugin's engines.household must stay within one minor version of Household (like >=0.21.0 <0.22.0): its contract is not frozen yet");
+  // The messenger contract is frozen (`messenger@1`): any range. Only its channels' tools are not (`Channel.tools`,
+  // @unstable): taken from a plugin made for one minor version (a bundled one ships with Household, so always).
+  const unstable = grants.includes("messenger") && (range === undefined || withinOneMinor(range));
   return {
     name, version, ...(range === undefined ? {} : { engines: { household: range } }), id, label: own.label, description: own.description,
     defaultEnabled: context.bundled ? own.defaultEnabled ?? false : false,

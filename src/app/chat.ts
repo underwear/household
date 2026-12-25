@@ -226,6 +226,9 @@ function textOf(message: InboundMessage): string {
 const postKey = (house: string, channel: string, ref: string) => JSON.stringify([house, channel, ref]);
 
 /** The refs a message names: its own, and the message or post it edits, replies to, presses or reacts on. */
+/** The kinds of `InboundMessage` this Household reads: any other a channel gives is dropped (`messenger@1`, rule 4). */
+const INBOUND_KINDS: ReadonlySet<string> = new Set(["text", "unsupported", "choice", "reaction"] satisfies InboundMessage["kind"][]);
+
 function refsOf(message: InboundMessage): unknown[] {
   switch (message.kind) {
     case "text": return [message.ref, message.edits, message.replyTo].filter((ref) => ref !== undefined);
@@ -348,6 +351,8 @@ export class Chat {
   private readonly strayPresses = new Set<string>();
   /** Channels (`house/key`) that gave a message with a ref Household refuses, logged this run: each once. */
   private readonly badRefs = new Set<string>();
+  /** The channels (`house/key`) that gave a kind of message this Household does not know: said once each (`messenger@1`, rule 4). */
+  private readonly unknownKinds = new Set<string>();
   /**
    * Where each pet's open dialogs are asked (by `house/pet`, then by board): each one's channel key and the place its
    * cards show in (`physicalPlace`). The owner's words in a place answer only the dialog asked there; each goes when
@@ -1594,6 +1599,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const config = configured?.channels.find((candidate) => channelKey(candidate) === key);
     // A channel that is closing (a reload took it away or replaced it) hears no more.
     if (!configured || !config || !this.channels.accepts(house, key, channel)) return this.events.info(`workspace ${house}: a ${message.kind} through channel ${key}, which is closing, was dropped`);
+    // A kind of message this Household does not know (a newer messenger's): dropped before anything reads it, said once
+    // per channel, never its content (`messenger@1`, rule 4).
+    if (!INBOUND_KINDS.has((message as { kind?: unknown }).kind as string)) {
+      const said = `${house}/${key}`;
+      if (!this.unknownKinds.has(said)) {
+        keep(this.unknownKinds, said, () => this.unknownKinds.add(said));
+        this.events.info(`workspace ${house}: channel ${channelName(this.known.kinds(), config)} gave a kind of message this Household does not know: dropped, and any more like it`);
+      }
+      return;
+    }
     // A ref with a control character is no channel's (`refShaped`): dropped before anything looks it up, said once.
     if (!refsOf(message).every(refShaped)) {
       const said = `${house}/${key}`;

@@ -453,15 +453,18 @@ read-only in the admin); one whose fields its kind refuses pauses its workspace.
 
 Kinds and platforms are names, not closed lists in core: what core asks of a kind is the spec's to say (`callerOwner`,
 `maxBots`, `builtin`), and the platforms are its kinds'. Kept in a read config, a channel's fields beyond those core
-names are its `fields`. The messenger seam (`core/messenger.ts`, unstable until Telegram moves) is a
+names are its `fields`. The messenger seam (`core/messenger.ts`, frozen as `messenger@1` with its six evolution rules
+written there: additive optional members only, nothing retyped or removed within the major, tolerant input both ways,
+`messenger@2` for a break, and the contract suite travelling with it; `Channel.tools()` alone stays unstable, taken only
+from a plugin made for one minor version; `host` is never a plugin channel's) is a
 `MessengerDescription` (its platforms, and its kinds with their schemas and field checks: a plugin's `describe`) and a
 `MessengerContribution` (`reconcile`: every reload, it opens all the channels of its kinds the config wants, each the
 same instance while its connection is). The HTTP endpoints' messenger is the bundled plugin `src/plugins/http-channel/`
 (its `describe` gives the kind, platform and token check, and the `httpChannels` switch it keeps, legacy-granted and a
 bot's only as Household's own; its `activate` the messenger, listening through `ctx.net.listen`); Telegram's, Slack's
 and the web chat's are core's, in `app/channels.ts`. A plugin's messenger is told less than core's: each
-channel's own config (a copy) and of its workspace only its name, switches, bots and owners on the plugin's platforms
-(`PluginWantedChannel`, made by the host), never the workspace's secrets or other channels' tokens. A kind says what core asks of it (`feature`: the switch its
+channel's own config (a copy) and name, and of its workspace only its name, switches, bots (each with whether people see
+it as the channel's own, `listedInChannel`) and owners on the plugin's platforms (`PluginWantedChannel`, made by the host), never the workspace's secrets or other channels' tokens. A kind says what core asks of it (`feature`: the switch its
 channels need; `beta`; a field's `generated`), so core and the admin never name the plugin's kind. With the plugin off
 its channels read as of a kind no one knows, said to need it (`ChannelRegistry.needs`, `unavailableWords`). What reads
 household.yaml with no daemon to ask (the CLI's own reads, `house doctor`) describes the bundled plugins the config

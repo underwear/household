@@ -7,7 +7,8 @@ import { z } from "zod";
 import { brandOf, HouseholdError } from "../core/errors";
 import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel } from "../core/channel";
 import { DoneThen, MayHaveHappened, NotDone } from "../core/approval-records";
-import { inboxKey, parsePlaceKey, petPlaceKey, topicPlaceKey } from "../core/channels";
+import { channelName, inboxKey, parsePlaceKey, petPlaceKey, topicPlaceKey, type ChannelKindSpec } from "../core/channels";
+import { profileOf } from "../core/agent-profile";
 import { credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { timerMs } from "../core/clock";
 import { redactValues, sanitizeDescription, valuesRedactor } from "../core/redact";
@@ -194,7 +195,10 @@ export interface PluginView {
   state: PluginState;
   reason?: string;
   grants: { grant: string; words: string }[];
-  /** A local plugin whose contract is not frozen yet (a messenger, D6): made for this minor version only. Never a bundled one. */
+  /**
+   * A local plugin using a part of a contract not frozen yet (a messenger's channel tools, `Channel.tools`): made for this
+   * minor version only. Never a bundled one.
+   */
   unstable: boolean;
   /** The ports its servers listen on now. */
   ports: number[];
@@ -577,15 +581,17 @@ function identityProperty(schema: unknown, depth = 0): string | undefined {
  * its workspace only its name, switches, bots and its owners on the platforms the plugin provides: never the workspace's
  * keys, secrets, volumes or other channels (their tokens among them).
  */
-function narrowed(entry: { manifest?: PluginManifest }, wanted: readonly WantedChannel[]): PluginWantedChannel[] {
+function narrowed(entry: { manifest?: PluginManifest; described?: Described }, wanted: readonly WantedChannel[]): PluginWantedChannel[] {
   const platforms = new Set(entry.manifest?.provides.platforms ?? []);
+  // Its own kinds, by name: what its channels are called when the config names them not (`channelName`).
+  const kinds = new Map<string, ChannelKindSpec>((entry.described?.messenger?.kinds ?? []).map((kind) => [kind.spec.kind, kind.spec]));
   return wanted.map(({ id, house, key, config, mainPlace }) => ({
-    id, key, ...(mainPlace === undefined ? {} : { mainPlace }),
+    id, key, name: channelName(kinds, config), ...(mainPlace === undefined ? {} : { mainPlace }),
     config: structuredClone(config),
     house: {
       name: house.name,
       features: { ...house.features },
-      bots: (house.pets ?? []).map((pet) => ({ name: pet.name, title: pet.title ?? pet.name })),
+      bots: (house.pets ?? []).map((pet) => ({ name: pet.name, title: pet.title ?? pet.name, listedInChannel: profileOf(pet).listedInChannel })),
       owners: (house.people?.owners ?? []).filter((owner) => platforms.has(owner.platform)).map((owner) => ({ platform: owner.platform, id: owner.id })),
     },
   }));
@@ -1843,6 +1849,8 @@ export class PluginHost {
           const instance = opened && typeof opened === "object" ? (opened as { channel?: unknown }).channel : undefined;
           if (instance === undefined) { out.set(channel.id, { problem: said(typeof problem === "string" ? problem : "it gave nothing for this channel") }); continue; }
           if (!isChannelShaped(instance)) { out.set(channel.id, { problem: said("it gave something that is not a channel") }); continue; }
+          // The host's own way in (the admin's writes and presses as the owner's) is Household's channels' alone (§4.2).
+          if (Reflect.has(instance, "host")) { out.set(channel.id, { problem: said("it gave a channel with a host input (`host`), which only Household's own channels have") }); continue; }
           // The plugin's own object is one workspace's for good (its wrappers change with each activation).
           const owner = this.channelOwners.get(instance);
           if (owner && (owner.plugin !== entry.id || owner.house !== channel.house.name)) { out.set(channel.id, { problem: said("it gave a channel it opened for another workspace") }); continue; }
@@ -2082,6 +2090,9 @@ export class PluginHost {
     if (known) return known;
     const methods = new Map<PropertyKey, unknown>();
     let said = false;
+    // Channel tools are not frozen (`Channel.tools`, @unstable): a local plugin offers them only with a one-minor range.
+    const toolsTaken = entry.manifest?.unstable === true;
+    let toolsSaid = false;
     const guardedOnMessage = (onMessage: unknown) => (...args: unknown[]) => {
       if (!gen.alive) {
         if (!said) { said = true; this.deps.log.warn(`plugin ${entry.id}: a call after it was turned off (a message from its old channel), dropped`); }
@@ -2093,6 +2104,12 @@ export class PluginHost {
     const target = instance;
     const wrapper = new Proxy({}, {
       get: (_own, property) => {
+        // Never a plugin's: the host's own input (refused at reconcile, and hidden here whatever the object does later).
+        if (property === "host") return undefined;
+        if (property === "tools" && !toolsTaken) {
+          if (!toolsSaid && Reflect.has(target, property)) { toolsSaid = true; this.deps.log.warn(`plugin ${entry.id}: its channel offers tools for bots, a part of the messenger contract not frozen yet: they are taken only from a plugin whose engines.household stays within one minor version`); }
+          return undefined;
+        }
         const value: unknown = Reflect.get(target, property, target);
         if (typeof value !== "function") return value;
         if (!methods.has(property)) {
@@ -2112,7 +2129,7 @@ export class PluginHost {
         }
         return methods.get(property);
       },
-      has: (_own, property) => Reflect.has(target, property),
+      has: (_own, property) => (property === "host" || (property === "tools" && !toolsTaken) ? false : Reflect.has(target, property)),
       set: () => false,
       defineProperty: () => false,
       deleteProperty: () => false,

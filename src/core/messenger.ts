@@ -6,9 +6,25 @@ import type { House } from "./household";
 /*
  * The messenger seam: what a messenger is (its platforms and kinds, described once and statically) and what it does on
  * every reload (it opens the channels of its kinds the config wants). Core's messengers are wired so in the app's
- * registries (`app/kinds.ts`, `app/channels.ts`); a plugin's will be the same shapes (`describe(lib)` and `activate`).
- * Unstable: it changes with any minor version until it is frozen with Telegram's move.
+ * registries (`app/kinds.ts`, `app/channels.ts`); a plugin's are the same shapes (`describe(lib)` and `activate`).
+ *
+ * Frozen as `messenger@1` (p4-design.md §4.2): this seam, `Channel` (core/channel.ts) with its types, and the obligations
+ * O1–O8 its contract suite checks (test/plugins/messenger-contract.ts). It changes only under the evolution rules:
+ * 1. additive only: a new member is optional, core probes for it (`typeof channel.x === "function"`) and has a defined
+ *    behaviour without it;
+ * 2. never retyped or removed within the major version: a replacement is a new optional member, the old one deprecated
+ *    for at least a minor version and removed only in `messenger@2`;
+ * 3. a messenger tolerates an unknown `PlaceKind` (as `topic`, or refusing that place alone), unknown `InboundMessage`
+ *    fields and unknown fields of its channels' `fields`;
+ * 4. core tolerates an unknown kind of `InboundMessage` (dropped, said once per channel) and extra fields;
+ * 5. a breaking change is `messenger@2`, said in a plugin's `engines` and in the release notes;
+ * 6. the contract suite travels with it: a new obligation is a new test, never a silent rule.
+ * `Channel.tools()` stays @unstable (channel tools, step 5): a local plugin offering it keeps a one-minor range.
  */
+
+/** The version of the messenger contract this Household implements (p4-design.md §4.2, rule 5). */
+export const MESSENGER_CONTRACT = "messenger@1";
+export type MessengerContract = typeof MESSENGER_CONTRACT;
 
 /** A channel of a house's config as opened: the channel, or why it cannot be (logged). */
 export type Opened = { channel: Channel; problem?: undefined } | { channel?: undefined; problem: string };
@@ -25,7 +41,7 @@ export interface MessengerKind {
 
 /**
  * What a messenger is, without running anything (a plugin's `Described.messenger`): the platforms its people are on,
- * and its kinds of channel, each on one of those platforms. @unstable
+ * and its kinds of channel, each on one of those platforms.
  */
 export interface MessengerDescription {
   platforms: PlatformSpec[];
@@ -51,7 +67,11 @@ export interface WantedChannel {
 export interface MessengerHouse {
   name: string;
   features: Readonly<Record<string, boolean>>;
-  bots: readonly { name: string; title: string }[];
+  /**
+   * Its agents placed in channels, each with whether people see it as one of the channel's own bots
+   * (`listedInChannel`: a bot) or as a helper speaking in its parent's place (a sideworker, a scout run).
+   */
+  bots: readonly { name: string; title: string; listedInChannel: boolean }[];
   owners: readonly { platform: string; id: string }[];
 }
 
@@ -60,6 +80,8 @@ export interface PluginWantedChannel {
   id: string;
   house: MessengerHouse;
   key: string;
+  /** The channel's name as people are told it (its own `name`, else its kind's label): for the plugin's log lines and words. */
+  name: string;
   /** The channel's own config (a copy): its kind, chat, bots, own fields and its own token, and no other channel's. */
   config: ChannelConfig;
   mainPlace?: string;
@@ -67,7 +89,7 @@ export interface PluginWantedChannel {
 
 /**
  * What a messenger does on every reload, for every channel of its kinds that the config wants and core can read (one
- * whose kind refuses its fields never reaches it). @unstable
+ * whose kind refuses its fields never reaches it).
  */
 export interface MessengerContribution {
   /**

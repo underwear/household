@@ -102,7 +102,7 @@ export interface DescribedKind {
 
 /** What `describe(lib)` gives: static (no `ctx`, no IO), validated against the manifest's `provides` before the config is parsed. */
 export interface Described {
-  /** @unstable (D6): the messenger contribution is frozen at step 4. */
+  /** Its messenger (`messenger@1`, frozen: core/messenger.ts). */
   messenger?: { platforms: PlatformSpec[]; kinds: DescribedKind[] };
   features?: FeatureSpec[];
 }
@@ -376,7 +376,7 @@ export interface Contributions {
   prompt?: { title: string; for: "bot" | "bot-and-helpers"; text: string };
   botData?: { archive?(bot: BotRef): { file: string; text: string } | undefined; purge(bot: BotRef): void; holds(house: string): string[] };
   routes?: PluginRoute[];
-  /** @unstable (D6): one call per messenger over all of its kinds' channels (P3.1's `MessengerContribution`). */
+  /** One call per messenger over all of its kinds' channels (`MessengerContribution`; `messenger@1`, frozen). */
   messenger?: { reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, unknown> };
 }
 

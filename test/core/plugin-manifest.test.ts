@@ -56,7 +56,6 @@ describe("a plugin's manifest", () => {
     ["bots' data without storage", manifest({ provides: { botData: true } }), "without the grant storage"],
     ["a table not its own", manifest({ grants: ["storage"], data: { tables: ["pet_memory"] } }), "is not its own"],
     ["a legacy feature not granted", manifest({ provides: { features: ["httpChannels"] } }), "not one this plugin may bring"],
-    ["a messenger allowed on any minor", manifest({ grants: ["messenger"], provides: { channelKinds: ["x-chat"], platforms: ["x"] } }, { engines: { household: ">=0.21.0 <1.0.0" } }), "within one minor version"],
     ["a label with a line break", manifest({ label: "No\ntes" }), "printable text on one line"],
     ["a secret setting", manifest({ settings: { type: "object", properties: { token: { type: "string", secret: true } } } }), "household.settings.properties.token: a plugin's settings can't be secret in this Household"],
     ["a write-only setting", manifest({ settings: { type: "object", properties: { token: { type: "string", writeOnly: true } } } }), "can't be secret in this Household"],
