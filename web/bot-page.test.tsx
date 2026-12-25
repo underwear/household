@@ -6,7 +6,7 @@ import { BotsPage } from "./components/bots";
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { web, webChat } from "../src/channel-adapters/web/kind";
-import { telegram, telegramPrivate } from "../src/channel-adapters/telegram";
+import { telegram, telegramPrivate } from "../src/plugins/telegram/kind.ts";
 import type { WorkspaceView, BotView, ChannelKindView, ChannelView } from "./api";
 import { ChannelsPage } from "./components/channels";
 import { OwnerDialog } from "./components/owners";

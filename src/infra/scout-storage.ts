@@ -6,7 +6,7 @@ import { assertName, assertPetName } from "../core/names";
 import { scoutKeys, type CapabilityDefinition, type ScoutDefinition } from "../core/scouts";
 import { scoutSecrets, scoutVmSecret, type Secret } from "../core/secrets";
 import { HouseSkills } from "./house-skills";
-import { runCommand } from "./process";
+import { runPython } from "./host-python";
 
 /**
  * Host-private material for scouts: each capability's skills, and each run's home, skills and task secrets. A run's
@@ -29,7 +29,7 @@ export class ScoutStorage {
   /** A later grant changes a root-owned host file, never follows guest-created links. */
   async giveSecret(house: string, id: string, key: string, value: string) {
     if (!/^[a-z][a-z0-9_]{0,31}$/.test(key) || value.length > 4096) throw new Error("Invalid task secret");
-    const result = await runCommand(["python3", "-c", String.raw`import os,sys,json,secrets
+    const result = await runPython(["-c", String.raw`import os,sys,json,secrets
 q=json.load(sys.stdin)
 D=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
 fd=os.open('/',D)
@@ -95,7 +95,7 @@ export function scoutSetup(capabilities: readonly Pick<CapabilityDefinition, "na
 
 /** Copy only regular files through descriptor-relative traversal; shared skills may be guest-controlled. */
 async function copySkills(source: string, target: string) {
-  const result = await runCommand(["python3","-c",String.raw`
+  const result = await runPython(["-c",String.raw`
 import os,sys,stat
 D=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
 count=0; total=0

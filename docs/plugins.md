@@ -24,6 +24,16 @@ their settings.
 
 ## Built-in plugins
 
+- **Telegram** brings [Telegram channels](../channels/#telegram): a private chat with a bot of yours (plain, or a thread
+  per bot) or a group (with a topic per bot, or one shared conversation). It is on by default, so a household that
+  talked through Telegram before keeps doing so with nothing to change: the same bot tokens, the same chats, its bots'
+  threads and topics, and its place in each bot's messages, so nothing is read twice or lost. It connects only to
+  Telegram's own servers (`api.telegram.org`), and each bot keeps one reader: a Telegram channel and an inbox never read
+  the same bot at once. Turned off, its channels stay in your configuration and show that they need the plugin, its
+  bots stop reading (Telegram keeps their messages until it is on again), owners on Telegram are nobody's owner
+  meanwhile, and cards waiting for you are decided in **Approvals** in the admin or with `house approvals`. Turned on
+  again, each bot reads on from where it stopped. No other plugin may take its names (the `telegram` owners, its kinds
+  of channel) while it is installed, on or off.
 - **HTTP channel** brings [HTTP endpoints](../http-endpoints/): a voice shortcut or a script sends a bot text with a
   token and gets its answer back. It is on by default, so a household that had endpoints before keeps them, with the
   same tokens; it listens on a port only for an endpoint of a workspace whose **HTTP channels** feature is on, and

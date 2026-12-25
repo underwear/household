@@ -22,6 +22,10 @@ export class SubscriptionKeys {
   private readonly renewals = new Map<string, { count: number; waiting: Set<() => void> }>();
   /** The keys whose sign-in ended (`KeeperOptions.ended`): no token comes until one is published again. */
   private readonly ended = new Set<string>();
+  /** Who waits for no renewal of any key to be under way (`settled`). */
+  private readonly quiet = new Set<() => void>();
+  /** Whether a keeper may start a renewal (`KeeperOptions.mayRenew`): no longer once a stop has begun. */
+  private renewalsOpen = true;
 
   constructor(
     private readonly directory: string,
@@ -80,6 +84,7 @@ export class SubscriptionKeys {
       renewal.count = Math.max(0, renewal.count + (underway ? 1 : -1));
       this.renewals.set(name, renewal);
       if (renewal.count === 0) this.settle(name);
+      if (!this.underway()) this.hushed();
     };
     const started: { stop(): void }[] = [];
     const next = { stop() { for (const keeper of started) keeper.stop(); } };
@@ -87,7 +92,7 @@ export class SubscriptionKeys {
       const own = byHarness.get(harness);
       if (!own?.length) continue;
       const ended = (name: string) => { if (!(active && this.live !== tokens) && !tokens.has(name)) this.ended.add(name); };
-      try { started.push(await keeper({ keys: own, log: this.log, onToken, renewing, ended })); }
+      try { started.push(await keeper({ keys: own, log: this.log, onToken, renewing, ended, mayRenew: () => this.renewalsOpen })); }
       catch {
         // Fixed words: what a keeper says may quote a store.
         this.log(`the sign-ins of harness ${harness} could not be checked; their bots wait for the next reload`);
@@ -122,6 +127,31 @@ export class SubscriptionKeys {
     this.current?.stop();
     for (const name of [...this.renewals.keys()]) this.settle(name);
     this.renewals.clear();
+    this.hushed();
+  }
+
+  /**
+   * No keeper starts a renewal from now on (`KeeperOptions.mayRenew`): a stop closes it first, then waits for the
+   * renewals under way (`settled`), so none starts during that wait that nothing would wait for.
+   */
+  closeRenewals(): void { this.renewalsOpen = false; }
+
+  /**
+   * Resolves once no renewal of any key is under way (each one a keeper said started has its outcome), at once when
+   * none is: a stop waits for it, as a renewal's new tokens are the only live ones until they are saved. Whatever
+   * harness's keeper renews, it says so (`KeeperOptions.renewing`).
+   */
+  settled(): Promise<void> {
+    if (!this.underway()) return Promise.resolve();
+    return new Promise<void>((done) => { this.quiet.add(done); });
+  }
+
+  private underway(): boolean { return [...this.renewals.values()].some((renewal) => renewal.count > 0); }
+
+  /** Whoever waits for no renewal to be under way hears it. */
+  private hushed(): void {
+    for (const done of [...this.quiet]) done();
+    this.quiet.clear();
   }
 
   /**

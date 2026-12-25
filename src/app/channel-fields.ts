@@ -1,34 +1,31 @@
 import { checkSlackTokens, resolveSlackDm, slackTokenCheck, slackAppTokenCheck, SlackWebApi } from "../channel-adapters/slack";
-import { checkBotToken, checkGroup, getMe, telegramBotToken, watchChats, watchSetup } from "../channel-adapters/telegram";
-import { channelField, channelName, issueField, type ChannelConfig, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type WatchChats } from "../core/channels";
+import { channelField, issueField, type ChannelConfig, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type WatchChats } from "../core/channels";
 import { HouseholdError } from "../core/errors";
+import { secretWords } from "../core/redact";
 import type { House, Household } from "../core/household";
-import type { FoundGroup, WatchBot } from "../core/onboarding";
 import { fieldIssueMessage, UNKNOWN_FIELD, type ConfigIssue } from "../core/workspace-problems";
 import { ConfigInvalid } from "../infra/config-schema";
 import type { AlsoChannel } from "../infra/config-store";
-import { channelBotKey, inboxBotKey, knownChannelKinds } from "./kinds";
+import { channelBotKey, inboxBotKey, knownChannelKinds, knownPlatforms, type KnownBots, type Platforms } from "./kinds";
 
 /** What checks each kind's fields that have a check: by kind, then by field key. */
 export type ChannelChecks = ReadonlyMap<string, ReadonlyMap<string, FieldCheck>>;
 
 /**
- * The FieldChecks of the kinds' fields, from their adapter packages: one bot token check for every Telegram kind
- * (it asks the Bot API at `telegramApi`, the real one when absent; Slack's Web API at `slackApi`, likewise). Make
- * one per process: it remembers what it learnt of the tokens it saw (a bot's @username).
+ * The FieldChecks of core's kinds' fields, from their adapter packages: Slack's tokens (its Web API at `slackApi`, the
+ * real one when absent). A plugin's kinds' checks come with what it describes and gives (`ChannelRegistry`). Make one
+ * per process: a check remembers what it learnt of the tokens it saw.
  */
-export function channelChecks(telegramApi?: string, slackApi?: string): ChannelChecks {
-  const botToken = telegramBotToken(telegramApi);
-  return new Map([["telegram-dm", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-private", new Map([["token", botToken]])], ["telegram-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-plain-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["slack-private", new Map([["token", slackTokenCheck(slackApi)], ["appToken", slackAppTokenCheck]])]]);
+export function channelChecks(slackApi?: string): ChannelChecks {
+  return new Map([["slack-private", new Map([["token", slackTokenCheck(slackApi)], ["appToken", slackAppTokenCheck]])]]);
 }
 
 /**
- * How each kind whose chat can be picked (`ChannelKindSpec.pickChat`) watches the chats a bot not yet run by any
- * channel sees, by kind: Telegram's groups from getUpdates at `telegramApi` (the real Bot API when absent).
+ * How core's kinds whose chat can be picked (`ChannelKindSpec.pickChat`) watch the chats a bot not yet run by any channel
+ * sees, by kind: none of core's now (a plugin's kinds list theirs through their setup's `watchChats`).
  */
-export function chatWatchers(telegramApi?: string): ReadonlyMap<string, WatchChats> {
-  const telegram = watchChats(telegramApi);
-  return new Map([["telegram-group", telegram], ["telegram-plain-group", telegram]]);
+export function chatWatchers(): ReadonlyMap<string, WatchChats> {
+  return new Map();
 }
 
 /** One line of what the messengers say of the configured bots: whether the bot works, where it is, never a token. */
@@ -38,51 +35,25 @@ export interface BotFinding {
 }
 
 /**
- * What setting up and checking a messenger's bot asks of the messenger, beyond the fields' checks: a new bot's
- * first contact (owner and group), its name, a member's DM with it, and the configured bots' health.
+ * What setting up and checking a core messenger's bot asks of it, beyond the fields' checks: a member's DM with a Slack
+ * app, and the configured bots' health. A plugin's messenger has its setup (`Contributions.messenger.setup`).
  */
 export interface MessengerSetup {
-  watch: WatchBot;
-  /** What a group the bot is in still needs. */
-  checkGroup: (token: string, chat: string) => Promise<FoundGroup>;
-  /** The bot's @username, as its messenger tells it (within `timeoutMs`, ten seconds when absent). */
-  botName: (token: string, timeoutMs?: number) => Promise<string>;
   /** The DM of workspace member `member` with the bot: the channel's chat, its owner's id and a link to it. */
   memberDm: (token: string, member: string) => Promise<{ chat: string; owner: string; url: string }>;
   /** `house doctor`'s look at the bots of `houses`, each asked of its messenger: one line per bot, in order. */
   checkBots: (houses: House[]) => Promise<BotFinding[]>;
-  /** How the kinds whose chat is picked watch a bot no channel runs, by kind (`chatWatchers`). */
+  /** How core's kinds whose chat is picked watch a bot no channel runs, by kind (`chatWatchers`). */
   chatWatchers: ReadonlyMap<string, WatchChats>;
 }
 
-/** The messengers' setup, from their adapter packages: the Bot API at `telegramApi` and Slack's Web API at `slackApi` (the real ones when absent). */
-export function messengerSetup(telegramApi?: string, slackApi?: string): MessengerSetup {
+/** Core's messengers' setup, from their adapter packages: Slack's Web API at `slackApi` (the real one when absent). */
+export function messengerSetup(slackApi?: string): MessengerSetup {
   return {
-    watch: (token, options) => watchSetup(token, { ...options, apiBase: telegramApi }),
-    checkGroup: (token, chat) => checkGroup(token, chat, telegramApi),
-    botName: async (token, timeoutMs) => `@${(await getMe(token, telegramApi, timeoutMs)).username}`,
     memberDm: (token, member) => resolveSlackDm(token, member, new SlackWebApi(token, slackApi)),
-    checkBots: async (houses) => [...await telegramBots(houses, telegramApi), ...await slackApps(houses, slackApi)],
-    chatWatchers: chatWatchers(telegramApi),
+    checkBots: (houses) => slackApps(houses, slackApi),
+    chatWatchers: chatWatchers(),
   };
-}
-
-/**
- * Each Telegram bot once, where it is first configured (a bot may run several channels): its token with Telegram.
- * It needs threads when it runs a threaded private chat.
- */
-async function telegramBots(houses: House[], telegramApi: string | undefined): Promise<BotFinding[]> {
-  const bots = new Map<string, string>();
-  for (const house of houses) {
-    for (const channel of house.channels) if (!channel.unavailable && (channel.kind === "telegram-private" || channel.kind === "telegram-dm" || channel.kind === "telegram-group" || channel.kind === "telegram-plain-group") && !bots.has(channel.token)) bots.set(channel.token, `workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}`);
-  }
-  const findings: BotFinding[] = [];
-  for (const [token, where] of bots) {
-    const threads = houses.some(house => house.channels.some(channel => channel.kind === "telegram-private" && channel.token === token));
-    const { ok, text } = await checkBotToken(token, telegramApi, threads);
-    findings.push({ ok, text: `bot of ${where}: ${text}` });
-  }
-  return findings;
 }
 
 /** Each Slack DM channel: its app's two tokens, and the DM, with Slack. */
@@ -110,15 +81,18 @@ export const builtinRefusal = (label: string) => `${label} is built in: every wo
  * token. The config's own check (`botKeyProblems`, under its write lock) holds the same rule for what is written.
  * Each of those is named by its id as `household` has it (`ref`: the store's `channelRef`), taken before any check
  * waits on a service: one changed meanwhile (its token replaced) is stale under the write lock, and the edit refused.
+ * Bots are told apart by `kinds` and `platforms` (core's unless given): a running Household's, the plugins' on with them.
  */
 export async function checkFields(
   kinds: ChannelKinds,
   checks: ChannelChecks,
   kind: string,
   given: Record<string, string>,
-  { household, house, chat, ref }: { household: Household; house: string; chat?: string; ref: (household: Household, house: string, index: number) => string },
+  { household, house, chat, ref, platforms = knownPlatforms() }: { household: Household; house: string; chat?: string; ref: (household: Household, house: string, index: number) => string; platforms?: Platforms },
 ): Promise<{ own: Record<string, string>; also: AlsoChannel[] }> {
   const own: Record<string, string> = { ...given };
+  // Bots told apart by the kinds and platforms known now (a plugin's, while it is on: its `botOf`, wrapped).
+  const known: KnownBots = { kinds: () => kinds, platforms: () => platforms };
   const also: AlsoChannel[] = [];
   const spec = kinds.get(kind);
   if (spec?.builtin) throw new HouseholdError(builtinRefusal(spec.label));
@@ -136,11 +110,13 @@ export async function checkFields(
     }
     const accepted = await check.accept(value);
     own[key] = accepted.value;
+    // What its check calls the value (a bot's name), as Household may say it: never the value itself.
+    const shown = secretWords(() => accepted.shown, accepted.value) ?? "this bot";
     // The bot it names, as every kind of its messenger and the inboxes tell it: one bot, one reader, one workspace.
-    const bot = key === "token" ? channelBotKey(kind, accepted.value) : undefined;
+    const bot = key === "token" ? channelBotKey(known, kind, accepted.value) : undefined;
     for (const other of household.houses) {
       for (const inbox of other.inboxes ?? []) {
-        if (bot !== undefined && inboxBotKey(inbox.source) === bot) throw new HouseholdError(`${accepted.shown} is the bot workspace ${other.name}'s inbox ${inbox.name} reads, and an inbox's bot serves only it: use another bot`);
+        if (bot !== undefined && inboxBotKey(inbox.source) === bot) throw new HouseholdError(`${shown} is the bot workspace ${other.name}'s inbox ${inbox.name} reads, and an inbox's bot serves only it: use another bot`);
       }
       for (const [index, channel] of other.channels.entries()) {
         // One this build cannot read runs no bot: what its fields hold is not weighed.
@@ -148,9 +124,9 @@ export async function checkFields(
         const theirs = channelField(channel, key);
         if (typeof theirs !== "string") continue;
         // Of its own kind by the kind's check; of another kind of the same messenger by the bot both name (a DM's bot in a group).
-        const same = channel.kind === kind ? (check.identityOf(theirs) ?? await check.identify?.(theirs)) === accepted.identity : bot !== undefined && channelBotKey(channel.kind, theirs) === bot;
+        const same = channel.kind === kind ? (check.identityOf(theirs) ?? await check.identify?.(theirs)) === accepted.identity : bot !== undefined && channelBotKey(known, channel.kind, theirs) === bot;
         if (!same) continue;
-        if (other.name !== house) throw new HouseholdError(`${accepted.shown} is workspace ${other.name}'s bot, and a bot serves one workspace`);
+        if (other.name !== house) throw new HouseholdError(`${shown} is workspace ${other.name}'s bot, and a bot serves one workspace`);
         if (channel.chat !== chat && theirs !== accepted.value) also.push({ id: ids.get(other.name)![index]!, chat: channel.chat, fields: { [key]: accepted.value } });
       }
     }
@@ -180,8 +156,9 @@ export function fieldRefusal(spec: Pick<ChannelKindSpec, "chat" | "fields"> | un
 /**
  * How the channel's fields that have a check are shown (its bot's @username), by key, from memory; null for a value that
  * is not such. A check that throws shows null (a plugin's: the host has made it degraded already): one field never takes
- * the workspace's view down. A plugin kind's secret field shows nothing of its check (`kinds`: what it is, core's or a
- * plugin's): what the plugin would say of it could repeat the secret; core's say their bot's name.
+ * the workspace's view down. A plugin kind's secret field (`kinds`: what it is, core's or a plugin's) shows nothing of its
+ * check, but one its service issues (`issued`: a bot's token, whose check says its bot's name): what the plugin says of
+ * that is shown redacted of the value, one plain short line; core's say their bot's name.
  */
 export function fieldsShown(checks: ChannelChecks, channel: ChannelConfig, kinds: ChannelKinds = knownChannelKinds()): Record<string, string | null> {
   const core = knownChannelKinds().has(channel.kind);
@@ -189,9 +166,14 @@ export function fieldsShown(checks: ChannelChecks, channel: ChannelConfig, kinds
   return Object.fromEntries(
     [...(checks.get(channel.kind) ?? new Map<string, FieldCheck>())].map(([key, check]) => {
       const value = channelField(channel, key);
-      const secret = (spec?.fields ?? []).some((field) => field.key === key && field.secret) || spec?.chat.key === key && spec.chat.secret === true;
-      if (typeof value !== "string" || (secret && !core)) return [key, null];
-      try { return [key, check.describe(value)]; } catch { return [key, null]; }
+      const field = (spec?.fields ?? []).find((each) => each.key === key);
+      const secret = field?.secret === true || spec?.chat.key === key && spec.chat.secret === true;
+      if (typeof value !== "string" || (secret && !core && field?.issued !== true)) return [key, null];
+      // Words of a secret: never the secret, whatever its check says (`secretWords`).
+      if (secret) return [key, secretWords(() => check.describe(value), value) ?? null];
+      let shown: string | null;
+      try { shown = check.describe(value); } catch { return [key, null]; }
+      return [key, typeof shown === "string" || shown === null ? shown : null];
     }),
   );
 }

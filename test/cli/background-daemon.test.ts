@@ -1,0 +1,116 @@
+import { expect, test } from "bun:test";
+import { readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { ensureDaemon, onboardingDaemon, pluginSetupPath, startDetached, type Spawner } from "../../src/cli/background-daemon";
+import { tempDir } from "../helpers";
+
+/*
+ * `house onboard` with no Household running (M1): what it asks of one (a plugin's setup, a Claude sign-in's VM) brings
+ * one up in the background, never in its own process, waits for it (bounded), and says in plain words when it does not
+ * come. The daemon's answer and the starter are injected.
+ */
+
+const TELEGRAM = { id: "telegram", label: "Telegram", on: true, kinds: ["telegram-dm", "telegram-group"] };
+
+/** A Household that answers once it was started and asked `after` times since; how often it was started and asked. */
+function household(after: number) {
+  const state = { started: 0, asked: 0 };
+  return {
+    state,
+    up: async () => { state.asked++; return state.started > 0 && state.asked > after; },
+    start: () => { state.started++; },
+  };
+}
+
+test("no Household running: a plugin's setup path starts one in the background, waits until it answers, then goes on", async () => {
+  const daemon = household(3);
+  const said: string[] = [];
+  const ensure = () => ensureDaemon({ up: daemon.up, start: daemon.start, log: "/state/daemon.log", say: (text) => void said.push(text), wait: async () => {} });
+  const path = pluginSetupPath([TELEGRAM], ensure);
+  expect(await path("telegram-dm", "bot-name")).toBe("/api/plugins/telegram/setup/bot-name");
+  expect(daemon.state.started).toBe(1);
+  expect(said).toEqual(["Starting Household in the background (its log: /state/daemon.log)…"]);
+  // Running now: asked, never started again.
+  expect(await path("telegram-group", "watch")).toBe("/api/plugins/telegram/setup/watch");
+  expect(daemon.state.started).toBe(1);
+});
+
+test("a Household started in the background that never answers: a bounded wait, then plain words saying what to do", async () => {
+  const daemon = household(Number.POSITIVE_INFINITY);
+  let clock = 0;
+  const realNow = Date.now;
+  Date.now = () => clock;
+  try {
+    const ensure = ensureDaemon({ up: daemon.up, start: daemon.start, log: "/state/daemon.log", say: () => {}, timeoutMs: 10_000, wait: async (ms) => { clock += ms; } });
+    // Never told to start another (it would meet the first one's lock): it may still be starting.
+    const said = await ensure.then(() => "", (error: Error) => error.message);
+    expect(said).toBe("Household did not answer within 10 s of starting in the background: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard` again (what is set up so far is kept)");
+    expect(said).not.toContain("house start");
+  } finally { Date.now = realNow; }
+  expect(daemon.state.started).toBe(1);
+});
+
+test("a plugin off, failed or unknown is said before anything is started", async () => {
+  const daemon = household(0);
+  const ensure = () => ensureDaemon({ up: daemon.up, start: daemon.start, log: "l", say: () => {}, wait: async () => {} });
+  await expect(pluginSetupPath([{ ...TELEGRAM, on: false }], ensure)("telegram-dm", "watch")).rejects.toThrow("plugin Telegram is off: turn it on first (`house plugin enable telegram`)");
+  await expect(pluginSetupPath([{ ...TELEGRAM, on: false, failed: true }], ensure)("telegram-dm", "watch")).rejects.toThrow("plugin Telegram is not working");
+  await expect(pluginSetupPath([TELEGRAM], ensure)("matrix-room", "watch")).rejects.toThrow("no messenger sets up channels of kind matrix-room");
+  expect(daemon.state.started).toBe(0);
+});
+
+/** A spawner that records what it would start, and with what. */
+function recording() {
+  const spawned: { command: string[]; options: Parameters<Spawner>[1]; unref: boolean }[] = [];
+  const spawn: Spawner = (command, options) => { const one = { command, options, unref: false }; spawned.push(one); return { unref: () => { one.unref = true; } }; };
+  return { spawned, spawn };
+}
+
+test("startDetached on a first run: the state folder made (0700) before its log is opened (0600), and Household started detached from the terminal", () => {
+  const stateDir = join(tempDir(), "fresh", "state"); // not there yet, nor its parent
+  const { spawned, spawn } = recording();
+  startDetached({ execPath: "/usr/local/bin/house", argv: ["/usr/local/bin/house", "onboard"], env: { HOUSEHOLD_STATE_DIR: stateDir }, stateDir, spawn });
+  expect(statSync(stateDir).mode & 0o777).toBe(0o700);
+  expect(statSync(join(stateDir, "daemon.log")).mode & 0o777).toBe(0o600);
+  expect(spawned).toHaveLength(1);
+  expect(spawned[0]!.options).toMatchObject({ stdin: "ignore", detached: true, env: { HOUSEHOLD_STATE_DIR: stateDir } });
+  expect(typeof spawned[0]!.options.stdout).toBe("number");
+  expect(spawned[0]!.unref).toBe(true);
+  // A second start appends to the same log.
+  startDetached({ execPath: "/usr/local/bin/house", argv: ["/usr/local/bin/house"], env: {}, stateDir, spawn });
+  expect(readFileSync(join(stateDir, "daemon.log"), "utf8")).toBe("");
+});
+
+test("startDetached runs `house start` as this command was run: the compiled binary itself, or bun with the checkout's main.ts made absolute", () => {
+  const stateDir = tempDir();
+  const { spawned, spawn } = recording();
+  startDetached({ execPath: "/usr/local/bin/house", argv: ["/usr/local/bin/house", "onboard"], env: {}, stateDir, spawn });
+  // A compiled Bun executable's argv[1] is its own path inside its bundle: no script.
+  startDetached({ execPath: "/usr/local/bin/house", argv: ["bun", "/$bunfs/root/house", "onboard"], env: {}, stateDir, spawn });
+  startDetached({ execPath: "/opt/bun/bin/bun", argv: ["/opt/bun/bin/bun", "src/cli/main.ts", "onboard"], env: {}, stateDir, spawn });
+  expect(spawned.map((each) => each.command)).toEqual([
+    ["/usr/local/bin/house", "start"],
+    ["/usr/local/bin/house", "start"],
+    ["/opt/bun/bin/bun", resolve("src/cli/main.ts"), "start"],
+  ]);
+});
+
+test("onboarding's setup path brings Household up through the background starter, never in its own process", async () => {
+  let started = 0, up = false;
+  const daemon = onboardingDaemon({ plugins: [TELEGRAM], up: async () => up, start: () => { started++; up = true; }, log: "/state/daemon.log", say: () => {} });
+  expect(await daemon.setupPath("telegram-dm", "bot-name")).toBe("/api/plugins/telegram/setup/bot-name");
+  expect(started).toBe(1);
+  await daemon.ensure();
+  expect(started).toBe(1);
+});
+
+test("main.ts wires house onboard's daemon through onboardingDaemon: runDaemon (Household in this process) only for `house start` and onboarding's last step", () => {
+  const main = readFileSync(join(import.meta.dir, "..", "..", "src", "cli", "main.ts"), "utf8");
+  const onboarding = main.slice(main.indexOf("async function startOnboarding("), main.indexOf("async function checkUp("));
+  expect(onboarding).toContain("onboardingDaemon({");
+  expect(onboarding).toContain("startDetached({");
+  // In onboarding, Household runs in this process only as its last step ("Start Household now, in this terminal").
+  expect([...onboarding.matchAll(/runDaemon\(/g)].length).toBe(1);
+  expect(onboarding).toContain("startDaemon: () => runDaemon(paths),");
+  expect([...main.matchAll(/runDaemon\(/g)].length).toBe(2);
+});

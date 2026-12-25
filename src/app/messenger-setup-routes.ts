@@ -1,10 +1,13 @@
 import { z } from "zod";
 import type { ChannelKinds } from "../core/channels";
 import { HouseholdError } from "../core/errors";
+import { assertName } from "../core/names";
+import { secretWords } from "../core/redact";
 import type { Household } from "../core/household";
 import { channelName } from "../core/channels";
 import { NotFoundError, type ConfigStore } from "../infra/config-store";
 import { checkFields, type ChannelChecks } from "./channel-fields";
+import type { Platforms } from "./kinds";
 import type { FoundGroup, WatchBot } from "../core/onboarding";
 import type { Onboarding } from "./onboarding";
 import { PluginFailure, type PluginHost, type WrappedSetup } from "./plugin-host";
@@ -28,6 +31,8 @@ export interface MessengerSetupDeps {
   host: Pick<PluginHost, "messengerSetup" | "label">;
   config: Pick<ConfigStore, "load" | "channelRef">;
   kinds: ChannelKinds;
+  /** The platforms known now (the live registry's): what tells bots apart with `kinds`. */
+  platforms?: Platforms;
   checks: ChannelChecks;
   onboarding: () => Pick<Onboarding, "listen" | "status" | "finish" | "relisten" | "recheck" | "bot">;
 }
@@ -46,14 +51,12 @@ async function bodyOf<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
 
 /**
  * How core's onboarding watches a new bot and checks its group, by the kind of its channel: a plugin's kind by its
- * plugin's setup; one of core's own kinds (`coreKinds`) by core's messengers; any other is refused, the plugin it needs
- * named (off, or not working), so a credential of a plugin's kind never reaches a core messenger's service.
+ * plugin's setup; any other is refused, the plugin it needs named (off, or not working), so a credential of a plugin's
+ * kind never reaches anything but its own plugin (none of core's kinds is watched now).
  */
 export function onboardingSetups(deps: {
   setupFor(kind: string): WrappedSetup | undefined;
   offOwner(kind: string): { id: string; label: string; failed?: boolean } | undefined;
-  coreKinds(): { has(kind: string): boolean };
-  core: { watch: WatchBot; checkGroup(token: string, chat: string): Promise<FoundGroup> };
 }): { watch: WatchBot; checkGroup(token: string, chat: string, kind: string): Promise<FoundGroup> } {
   const refusal = (kind: string) => {
     const plugin = deps.offOwner(kind);
@@ -63,27 +66,48 @@ export function onboardingSetups(deps: {
     watch: async (token, options) => {
       const kind = options.kind;
       const setup = kind === undefined ? undefined : deps.setupFor(kind);
-      if (!setup) {
-        if (kind !== undefined && !deps.coreKinds().has(kind)) throw refusal(kind);
-        return deps.core.watch(token, options);
-      }
+      if (!setup) throw refusal(kind ?? "");
       if (!setup.watch) throw new HouseholdError("this messenger's setup does not watch a new bot");
       return setup.watch(token, { kind: kind!, group: options.group, signal: options.signal, timeoutMs: options.timeoutMs ?? 10 * 60_000, onContact: options.onContact, onGroup: options.onGroup });
     },
     checkGroup: async (token, chat, kind) => {
       const setup = deps.setupFor(kind);
-      if (!setup) {
-        if (!deps.coreKinds().has(kind)) throw refusal(kind);
-        return deps.core.checkGroup(token, chat);
-      }
+      if (!setup) throw refusal(kind);
       if (!setup.checkChat) throw new HouseholdError("this messenger's setup does not check a chat");
       return setup.checkChat(token, chat, kind);
     },
   };
 }
 
-/** The setup routes of the messenger plugins (`MESSENGER_SETUP_ROUTES`): a plugin with no setup, or none of that id, is not theirs. */
-export function messengerSetupRoutes(deps: MessengerSetupDeps) {
+/**
+ * The path `pathname` stands for when it is one a plugin answered before it was one (`LegacyGrant.ownRoutes`: `from` and
+ * `to` under `/api/`, the rest of the path kept); undefined for any other.
+ */
+export function aliasedPath(pathname: string, aliases: readonly { from: string; to: string }[]): string | undefined {
+  for (const { from, to } of aliases) {
+    const prefix = `/api/${from}`;
+    if (pathname === prefix || pathname.startsWith(`${prefix}/`)) return `/api/${to}${pathname.slice(prefix.length)}`;
+  }
+  return undefined;
+}
+
+/**
+ * The setup routes of the messenger plugins (`MESSENGER_SETUP_ROUTES`): a plugin with no setup, or none of that id, is
+ * not theirs. A path a plugin answered before it was one (`aliases`, its legacy `ownRoutes`) is answered as the plugin's.
+ */
+export function messengerSetupRoutes(deps: MessengerSetupDeps & { aliases?: readonly { from: string; to: string }[] }) {
+  const table = routes(deps);
+  const router = async (request: Request) => {
+    const url = new URL(request.url);
+    const to = aliasedPath(url.pathname, deps.aliases ?? []);
+    if (to === undefined) return table(request);
+    url.pathname = to;
+    return table(new Request(url, request));
+  };
+  return Object.assign(router, { routes: table.routes });
+}
+
+function routes(deps: MessengerSetupDeps) {
   const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
   return tabled(MESSENGER_SETUP_ROUTES, async (request) => {
     const url = new URL(request.url);
@@ -115,10 +139,13 @@ export function messengerSetupRoutes(deps: MessengerSetupDeps) {
     return found as NonNullable<WrappedSetup[K]>;
   }
 
-  /** A credential as a form gives it, checked as the channel's field `key` is: its value as kept. */
+  /**
+   * A credential as a form gives it, checked as the channel's field `key` is: its value as kept. `house` is the workspace
+   * the bot is for: one there is, or a new one's name (the setup makes it at its end), never another workspace's bot.
+   */
   async function checked(household: Household, house: string, kind: string, given: Record<string, string>): Promise<Record<string, string>> {
-    if (!household.houses.some((each) => each.name === house)) throw Object.assign(new HouseholdError(`unknown workspace '${house}'`), { status: 404 });
-    const { own } = await checkFields(deps.kinds, deps.checks, kind, given, { household, house, ref: (read, name, index) => deps.config.channelRef(read, name, index) });
+    assertName("house", house);
+    const { own } = await checkFields(deps.kinds, deps.checks, kind, given, { household, house, ref: (read, name, index) => deps.config.channelRef(read, name, index), ...(deps.platforms ? { platforms: deps.platforms } : {}) });
     return own;
   }
 
@@ -171,7 +198,8 @@ export function messengerSetupRoutes(deps: MessengerSetupDeps) {
       const household = await deps.config.load();
       const own = await checked(household, house, kind, { token });
       const value = own.token!;
-      const shown = deps.checks.get(kind)?.get("token")?.describe(value) ?? "your bot";
+      const check = deps.checks.get(kind)?.get("token");
+      const shown = secretWords(() => check?.describe(value), value) ?? "your bot";
       // A bot the config gives a channel or an inbox already: its messages are the daemon's, so nobody is watched for here.
       const running = usedBy(setup, household, kind, value) !== undefined;
       const at = onboarding.listen(value, house, kind, shown, !running);

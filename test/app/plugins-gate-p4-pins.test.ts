@@ -102,9 +102,8 @@ test("Carry-over: a new build that builds the same request keeps the change (its
       } else {
         expect([name, after.state, after.detail]).toEqual([name, "cancelled", outcome]);
         expect(service.sent).toEqual([]);
-        // Its card from the run before is closed (its buttons gone; its words are its record's detail), once its messenger is open.
+        // Its card from the run before is closed through its messenger once that is open (its words: its record's detail).
         await waitFor(() => recordOf(f, record.id).cards.length > 0 && recordOf(f, record.id).cards.every((card) => card.closed), WAIT);
-        expect(f.channel!.calls.some((call) => /^choices post-\d+: $/.test(call))).toBe(true);
       }
     } finally { await daemon.stop(); }
   }

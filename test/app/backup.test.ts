@@ -1,4 +1,4 @@
-import { knownChannelKinds } from "../../src/app/kinds";
+import { withBundledKinds } from "../plugins/http-channel-kit";
 import { HouseSkills, houseSkillsRoot } from "../../src/infra/house-skills";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -73,7 +73,7 @@ function blank() {
 async function household() {
   const setup = blank();
   const { paths, runtime } = setup;
-  const config = new ConfigStore(paths.configFile, knownChannelKinds);
+  const config = new ConfigStore(paths.configFile, withBundledKinds);
   await config.addKey("claude", { provider: "anthropic", value: KEY });
   await config.createHouse("work");
   await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
@@ -86,7 +86,8 @@ async function household() {
   runtime.volumes.set(HOME, { ".claude.json": "{}", "memory.md": "Oleg loves elephants" });
   runtime.containers.set(SIBLING, { state: "running", labels: setup.owner });
   mkdirSync(join(paths.tlsDir, "leaf"), { recursive: true });
-  writeFileSync(join(paths.tlsDir, "ca.crt"), "CA-CERT", { mode: 0o644 });
+  writeFileSync(join(paths.tlsDir, "ca.crt"), "CA-CERT");
+  chmodSync(join(paths.tlsDir, "ca.crt"), 0o644); // a umask would narrow a creation mode
   writeFileSync(join(paths.tlsDir, "ca.key"), "CA-KEY", { mode: 0o600 });
   writeFileSync(join(paths.tlsDir, "leaf", "leaf.key"), "LEAF-KEY", { mode: 0o600 });
   return setup;
@@ -145,7 +146,7 @@ test("export: one archive (mode 600) of the manifest, the config (keys and token
     "tls: ca.crt, ca.key",
     `bot work/sibling: home ${HOME} (paused while saved)`,
     "bot work/stool: no home yet, skipped",
-    expect.stringMatching(/^plugins: http-channel \S+ \(bundled, data version \d+\), memory \S+ \(bundled, data version \d+\); a local plugin's code is never in a backup$/),
+    expect.stringMatching(/^plugins: http-channel \S+ \(bundled, data version \d+\), memory \S+ \(bundled, data version \d+\), telegram \S+ \(bundled, data version \d+\); a local plugin's code is never in a backup$/),
   ]);
   const dir = tempDir();
   await unpackFile(file, dir, 1e9);
@@ -158,7 +159,7 @@ test("export: one archive (mode 600) of the manifest, the config (keys and token
     excluded: [{ id: "claude-signin", label: "Claude sign-in", why: claudeSignin.backup.kind === "excluded" ? claudeSignin.backup.why : "" }],
     parked: [],
     // The plugins it ships (no local one here), with their data's versions (p4-design.md §7.5).
-    plugins: bundledPlugins().map(({ manifest }) => ({ id: (manifest as { household: { id: string } }).household.id, version: (manifest as { version: string }).version, source: "bundled", dataVersion: expect.any(Number) })),
+    plugins: bundledPlugins().map(({ manifest }) => ({ id: (manifest as { household: { id: string } }).household.id, version: (manifest as { version: string }).version, source: "bundled" as const, dataVersion: expect.any(Number) })).sort((a, b) => a.id.localeCompare(b.id)),
   });
   expect(statSync(join(dir, "household.yaml")).mode & 0o777).toBe(0o600);
   expect(statSync(join(dir, "tls", "ca.crt")).mode & 0o777).toBe(0o600);
@@ -170,14 +171,14 @@ test("export: one archive (mode 600) of the manifest, the config (keys and token
 test("portable export/import preserves config-owned setup without relying on a generated home copy", async () => {
   const source = await household();
   const setup = "#!/usr/bin/env bash\n# repeatable source\nprintf '%s\\n' 'Grüß dich $HOME'  \n\n";
-  await new ConfigStore(source.paths.configFile, knownChannelKinds).updatePetEnvironment("work", "sibling", { setup });
+  await new ConfigStore(source.paths.configFile, withBundledKinds).updatePetEnvironment("work", "sibling", { setup });
   // Deliberately different stale output: configuration must survive independently of materialized files.
   source.runtime.volumes.get(HOME)!["environment/setup.sh"] = "echo stale";
   const file = join(tempDir(), "setup-backup.tar.gz");
   await exportHousehold(source.deps, file);
   const target = blank();
   await importHousehold(target.deps, file);
-  const restored = await new ConfigStore(target.paths.configFile, knownChannelKinds).load();
+  const restored = await new ConfigStore(target.paths.configFile, withBundledKinds).load();
   expect(restored.houses[0]!.pets[0]!.environment?.setup).toBe(setup);
   expect(target.runtime.volumes.get(HOME)!["environment/setup.sh"]).toBe("echo stale");
   expect(readFileSync(target.paths.configFile, "utf8")).toBe(readFileSync(source.paths.configFile, "utf8"));
@@ -341,7 +342,7 @@ test("import --force moves the config, the database (with its WAL) and TLS aside
   const target = await household();
   const { deps, runtime, lines } = target;
   runtime.containers.get(SIBLING)!.state = "exited"; // the pet's own container, stopped: it stays
-  await new ConfigStore(target.paths.configFile, knownChannelKinds).createHouse("home"); // a config that differs from the backup's
+  await new ConfigStore(target.paths.configFile, withBundledKinds).createHouse("home"); // a config that differs from the backup's
   const oldConfig = readFileSync(target.paths.configFile, "utf8");
   writeFileSync(`${target.paths.database}-wal`, "crash leftovers");
   runtime.volumes.set(HOME, { "other.md": "another life" });
@@ -636,7 +637,7 @@ test("house import refuses while the daemon runs", async () => {
 const CODEX_AUTH = JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "portable-account", access_token: "expired-but-refreshable", refresh_token: "portable-refresh-secret" } });
 async function subscriptionHousehold() {
   const setup = await household();
-  await new ConfigStore(setup.paths.configFile, knownChannelKinds).addKey("codex", { provider: "openai", value: "codex-chatgpt:portable-account" });
+  await new ConfigStore(setup.paths.configFile, withBundledKinds).addKey("codex", { provider: "openai", value: "codex-chatgpt:portable-account" });
   const root = dedicatedAuthRoot(setup.paths.configFile);
   mkdirSync(join(root, "codex"), { recursive: true });
   writeFileSync(join(root, "codex", "auth.json"), CODEX_AUTH);
@@ -770,13 +771,13 @@ test("underscore pet names round-trip their Unicode display names and home volum
   const source = await household();
   const name = "my_pet-2", volume = "household.work.my_pet-2.home";
   const title = "Φίλος 朋友 & café 👩‍💻";
-  await new ConfigStore(source.paths.configFile, knownChannelKinds).addPet("work", name, { title, key: "claude" });
+  await new ConfigStore(source.paths.configFile, withBundledKinds).addPet("work", name, { title, key: "claude" });
   source.runtime.volumes.set(volume, { "memory.md": "kept memory" });
   const file = join(tempDir(), "backup.tar.gz");
   await exportHousehold(source.deps, file);
   const target = blank();
   await importHousehold(target.deps, file);
-  expect((await new ConfigStore(target.paths.configFile, knownChannelKinds).load()).houses[0]!.pets).toContainEqual({ name, title, key: "claude" });
+  expect((await new ConfigStore(target.paths.configFile, withBundledKinds).load()).houses[0]!.pets).toContainEqual({ name, title, key: "claude" });
   expect(target.runtime.volumes.get(volume)).toEqual({ "memory.md": "kept memory" });
 });
 
@@ -1108,7 +1109,7 @@ test("parked data goes on through an export and an import, as it is; a parked fo
 
 test("a contributor's data a backup leaves out on purpose: its keys are told to sign in again", async () => {
   const setup = await household();
-  await new ConfigStore(setup.paths.configFile, knownChannelKinds).addKey("plan", { provider: "anthropic", value: "claude-signin:org-1" });
+  await new ConfigStore(setup.paths.configFile, withBundledKinds).addKey("plan", { provider: "anthropic", value: "claude-signin:org-1" });
   const file = join(tempDir(), "signin.tar.gz");
   await exportHousehold(setup.deps, file);
   const dest = blank();
@@ -1207,7 +1208,7 @@ test("a restore sets aside each key's folder once, wherever its `{key}` is, thou
     keys: (keys) => keys.filter((key) => key.name === "codex").map((key) => ({ name: key.name, account: "x" })),
   };
   const source = await household();
-  await new ConfigStore(source.paths.configFile, knownChannelKinds).addKey("codex", { provider: "openai", value: "sk-plain" });
+  await new ConfigStore(source.paths.configFile, withBundledKinds).addKey("codex", { provider: "openai", value: "sk-plain" });
   const folder = join(dirname(source.paths.configFile), "two-auth", "stores", "codex");
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "a.json"), "A");
@@ -1232,7 +1233,7 @@ test("the sign-in notes: none for data restored; this Household's own label; a c
 
   const relabelled = blank();
   const setup = await household();
-  await new ConfigStore(setup.paths.configFile, knownChannelKinds).addKey("plan", { provider: "anthropic", value: "claude-signin:org-1" });
+  await new ConfigStore(setup.paths.configFile, withBundledKinds).addKey("plan", { provider: "anthropic", value: "claude-signin:org-1" });
   const signin = join(tempDir(), "signin.tar.gz");
   await exportHousehold(setup.deps, signin);
   await importHousehold(relabelled.deps, await withManifest(signin, (manifest) => { (manifest.excluded as { label: string }[])[0]!.label = "Evil label"; }));
@@ -1900,7 +1901,7 @@ test("a backup with open sideworkers, spawned as a bot spawns them, is restored:
 test("a restored sideworker's record is checked whole: as its start reads it, its places, channel and key its workspace's", async () => {
   const setup = await withRecordedHomes();
   // A key only another workspace may use.
-  const config = new ConfigStore(setup.paths.configFile, knownChannelKinds);
+  const config = new ConfigStore(setup.paths.configFile, withBundledKinds);
   await config.createHouse("elsewhere");
   await config.addKey("limited", { provider: "anthropic", value: "sk-ant-oat01-limited", houses: ["elsewhere"] });
   const file = join(tempDir(), "homes.tar.gz");

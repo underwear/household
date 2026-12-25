@@ -13,6 +13,7 @@ import type { House } from "../../src/core/household";
 import { tempDir } from "../helpers";
 import type { HttpLog, HttpRuntime } from "../../src/plugins/http-channel/channel.ts";
 import { describe } from "../../src/plugins/http-channel/daemon.ts";
+import { telegramChecks, telegramDescription } from "./telegram-kit";
 
 /*
  * The HTTP channel plugin for tests that need its kind without its host (a test may import a plugin directly): what its
@@ -35,16 +36,31 @@ export function httpRegistry(): ChannelRegistry {
   registry.attach({ described: () => [httpDescription], messengers: () => new Map() });
   return registry;
 }
-const REGISTRY = httpRegistry();
-/** Core's kinds and the HTTP endpoint's (as `knownChannelKinds` had them before the plugin): a getter, as a ConfigStore takes. */
+/** A channel registry with the bundled messengers on, as a daemon has them by default: core's, Telegram's and the HTTP channel's. */
+export function bundledRegistry(): ChannelRegistry {
+  const registry = new ChannelRegistry();
+  registry.attach({ described: () => [telegramDescription, httpDescription], messengers: () => new Map() }); // the bundled registry's order
+  return registry;
+}
+const REGISTRY = bundledRegistry();
+/**
+ * Core's kinds and the bundled messengers' (Telegram's, the HTTP endpoint's: as `knownChannelKinds` had them before
+ * they were plugins): a getter, as a ConfigStore takes.
+ */
 export const withHttpKinds = (): ChannelKinds => REGISTRY.kinds();
-/** Core's platforms and `http`. */
+/** Core's platforms, `telegram` and `http`. */
 export const withHttpPlatforms = () => REGISTRY.platforms();
+/** The same, named for what they hold. */
+export const withBundledKinds = withHttpKinds;
+export const withBundledPlatforms = withHttpPlatforms;
 /** The HTTP endpoint's token check, as the plugin describes it. */
 export const httpChecks = new Map([[httpEndpoint.kind, new Map(Object.entries(messenger.kinds[0]!.checks ?? {}))]]);
 
-/** Core's checks (`channelChecks`) with the HTTP endpoint's token check. */
-export const withHttpChecks = (core: ReadonlyMap<string, ReadonlyMap<string, FieldCheck>>) => new Map([...core, ...httpChecks]);
+/**
+ * Core's checks (`channelChecks`) with the HTTP endpoint's token check, and Telegram's token checks: as its activation
+ * gives them (asking the Bot API at `telegramApi`, a fake's), else as it describes them (a token's shape).
+ */
+export const withHttpChecks = (core: ReadonlyMap<string, ReadonlyMap<string, FieldCheck>>, telegramApi?: string) => new Map([...core, ...httpChecks, ...telegramChecks(telegramApi)]);
 /** The features registry with the HTTP channel on: Household's own switches, and `httpChannels` it keeps (bots only). */
 export const httpFeatures = () => new FeatureRegistry(() => (httpDescribed.features ?? []).map((feature) => ({ ...feature, plugin: "http-channel", botsOnly: true as const })));
 

@@ -333,17 +333,34 @@ export function noProviderDetail(data: unknown): string {
   return typeof label === "string" && /^[\p{L}\p{N}][\p{L}\p{N} .&'-]{0,59}$/u.test(label) ? `${label} is not available, so this change was cancelled; nothing was done.` : RESTART_DETAIL["no-provider"];
 }
 
+/** What a card asks for, as «this …» says it (`what`), and the word for its not happening (`done`). */
+export interface AskedFor { what: string; done: string }
+export const ASKED_CHANGE: AskedFor = { what: "change", done: "done" };
+export const ASKED_EMAIL: AskedFor = { what: "email", done: "sent" };
+
+/**
+ * What a card asks for, by its preview: a message sent (an email, a WhatsApp message) as its `what` says it without its
+ * article, never done but sent; a change as one. `otherwise`: without a preview (a record from before).
+ */
+export function askedFor(preview: ApprovalPreview | undefined, otherwise: AskedFor = ASKED_CHANGE): AskedFor {
+  if (preview === undefined) return otherwise;
+  if (preview.kind !== "message") return ASKED_CHANGE;
+  // Its words when they are a plain short name («email», «WhatsApp message», «file on Slack»), «message» otherwise.
+  const what = preview.what.replace(/^(?:an?|the)\s+/i, "").trim();
+  return { what: /^[\p{L}\p{N}][\p{L}\p{N} .&'-]{0,39}$/u.test(what) ? what : "message", done: "sent" };
+}
+
 /**
  * Why a change was cancelled when the connection it was asked on went: disconnected (while it waited, or while
  * Household was stopped), or connected again (a new connection in its place: what it was asked on is gone). `label`:
- * its connector's name for the owner, as in a sentence («Google», «email»); `what`: an email sent, or any other change.
- * Lower-case: a card puts it after «Not sent: ».
+ * its connector's name for the owner, as in a sentence («Google», «email»); `asked`: what its card asks for
+ * (`askedFor`): an email sent, or any other change. Lower-case: a card puts it after «Not sent: » (`asSentence` where
+ * it stands alone).
  */
-export function connectionRemovedDetail(label: string, how: "disconnected" | "reconnected" = "disconnected", what: "change" | "email" = "change"): string {
-  const done = what === "email" ? "sent" : "done";
+export function connectionRemovedDetail(label: string, how: "disconnected" | "reconnected" = "disconnected", asked: AskedFor = ASKED_CHANGE): string {
   return how === "disconnected"
-    ? `its ${label} account was disconnected, so this ${what} was cancelled; nothing was ${done}.`
-    : `its ${label} account was connected again, so this ${what} was cancelled; nothing was ${done}. Ask again.`;
+    ? `its ${label} account was disconnected, so this ${asked.what} was cancelled; nothing was ${asked.done}.`
+    : `its ${label} account was connected again, so this ${asked.what} was cancelled; nothing was ${asked.done}. Ask again.`;
 }
 
 /**

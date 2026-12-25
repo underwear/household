@@ -31,6 +31,12 @@ export interface KeeperOptions {
    */
   renewing?(name: string, underway: boolean): void;
   /**
+   * Whether a renewal may start now: asked synchronously right before the step that rotates a key's tokens (a VM booted
+   * for it, a refresh started). False once Household is stopping: the keeper starts none, and schedules none (it is
+   * about to be stopped); the stop waits only for the renewals already under way. Absent: always.
+   */
+  mayRenew?(): boolean;
+  /**
    * Key `name` has no token and none comes until it is signed in again (its sign-in ended): a request on it is refused
    * at once, not told to try again. Lifted by the next renewal or token.
    */

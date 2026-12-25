@@ -26,6 +26,7 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
+import { secretWords } from "../core/redact";
 import { callerOwner, channelField, channelKey, channelName, defaultPet, homeChannel, homeKind, issueField, shownKind, type WatchChats } from "../core/channels";
 import { fieldIssueMessage } from "../core/workspace-problems";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
@@ -46,16 +47,16 @@ import { channelScope, describeCredential, type CredentialTimes, type GeneratedT
 import { failureAnswer } from "../infra/failures";
 import type { RouteEntry } from "./route-table";
 export type { RouteEntry } from "./route-table";
-import { botUsedBy, channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds, type Platforms } from "./kinds";
+import { channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds, type Platforms } from "./kinds";
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
-import type { AgentView, BotListenView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
+import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
 import type { CodeSignin } from "../core/credential-source";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
-import { DEFAULT_BOT, SETUP_FEATURES, PROVIDERS as SETUP_PROVIDERS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize } from "../core/onboarding";
+import { DEFAULT_BOT, SETUP_FEATURES, PROVIDERS as SETUP_PROVIDERS, defaultBotSize } from "../core/onboarding";
 import { assertName } from "../core/names";
 import type { AlsoChannel } from "../infra/config-store";
 import type { Allowance } from "../core/allowance";
@@ -157,7 +158,7 @@ export interface WebRoutesDeps {
    */
   removal: Omit<RemovalDeps, "config">;
   /** The plugins that keep bots' data and are not on now, by label: what they keep of a deleted bot is cleared when each is next on. */
-  laterKeepers?: () => { id: string; label: string }[];
+  laterKeepers?: () => { id: string; label: string; removed?: true }[];
   /** Update gateway secret rules without restarting pet sessions. */
   applySecrets?: () => Promise<unknown>;
   petStates: () => Promise<PetStatus[]>;
@@ -229,12 +230,11 @@ interface Call {
 type Route = [method: string, pattern: RegExp, handle: (call: Call) => Promise<Response>];
 
 const nameBody = z.strictObject({ name: z.string() });
+/** A ChatGPT sign-in: its key, and the note of a new one (`house key codex <name> --note`). */
+const deviceLoginBody = z.strictObject({ name: z.string(), note: z.string().max(500).optional() });
 const codeBody = z.strictObject({ code: z.string().min(1).max(1100) });
 const hostBody = z.strictObject({ host: z.string() });
 const hostsBody = z.strictObject({ hosts: z.array(z.string()).min(1).max(50) });
-const ONBOARDING_KINDS = ["telegram-private", "telegram-dm", "telegram-group"];
-// `house`: the workspace the bot is for: a new one's name, not made yet (a bot serves one workspace).
-const botBody = z.strictObject({ house: z.string(), kind: z.string(), token: z.string() });
 const slackBody = z.strictObject({ house: z.string(), token: z.string(), appToken: z.string(), member: z.string() });
 // What the setup page gathered, made at once: a key (one there is, or a pasted one), a new workspace and its budget,
 // and its channel (a Telegram bot watched, with its owner and, for a group, the group found; or a Slack app and its
@@ -357,6 +357,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const { auth, config, events } = deps;
   const featureRegistry = deps.features ?? new FeatureRegistry();
   const host = deps.host ?? hostCapacity();
+  /** Bots as the live registry tells them apart (`deps.channelKinds`, `deps.platforms`: a plugin's while it is on). */
+  const liveBots = { kinds: () => deps.channelKinds, platforms: () => deps.platforms };
   const bootNow = async (house: string, pet: string) => await deps.currentBoot?.(house, pet).catch(() => null) ?? null;
   const loadEffective = async () => {
     const household = await config.load();
@@ -576,7 +578,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ...unconfirmed.map((pet): DeletionOutcome => ({ pet, vm: "needs-owner", disk: "kept" })),
     ];
     const pending = state.applying ? deleting : outcomes.filter((outcome) => outcome.vm === "pending" || outcome.vm === "failed").map((outcome) => outcome.pet);
-    let later: { id: string; label: string }[] = [];
+    let later: { id: string; label: string; removed?: true }[] = [];
     try { later = intents.length ? deps.laterKeepers?.() ?? [] : []; } catch { /* unknown now: the deletion says so itself */ }
     return json({ house: await viewOf(household, name), ...state, ...pausedAfter(household, name), ...(pending.length ? { deleting: pending } : {}), ...(outcomes.length ? { outcomes } : {}), ...(unconfirmed.length ? { unconfirmed } : {}), ...(later.length ? { later: later.map(({ label }) => label), laterPlugins: later } : {}) } satisfies WriteView);
   };
@@ -666,17 +668,24 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (body.channel && "telegram" in body.channel) {
       const { listen, owner, chat } = body.channel.telegram;
       const { token, kind, group: found } = onboarding().bot(listen);
-      if (!TELEGRAM_USER_ID.test(owner.trim())) throw new HouseholdError("a Telegram id is a number, like 123456789 (@userinfobot tells it)");
-      const group = kind === "telegram-group";
+      // Its kind's plugin (off meanwhile: said so), and the owner as an id of its platform (its own words for one).
+      const refused = deps.kindRefusal?.(kind);
+      if (refused) throw new HouseholdError(refused);
+      const spec = deps.channelKinds.get(kind);
+      const platform = spec && deps.platforms.get(spec.platform);
+      if (!spec || !platform) throw new HouseholdError(`no messenger sets up channels of kind ${shownKind(kind)} now`);
+      const problem = ownerProblem(deps.platforms, { platform: platform.platform, id: owner.trim() });
+      if (problem) throw new HouseholdError(problem);
+      const group = spec.audience === "group";
       // A group's id is the one found for the bot, checked; typed only for a bot Household runs already (not watched).
       const groupId = found?.id ?? chat?.trim() ?? "";
       if (group && found?.problems.length) throw new HouseholdError(`the group ${found.title} is not ready: ${found.problems.join("; ")}`);
-      if (group && !TELEGRAM_GROUP_ID.test(groupId)) throw new HouseholdError("the bot's group was not found yet: add the bot to it, or write anything there");
-      const { own, also } = await checkFields(deps.channelKinds, deps.checks, kind, { token }, { household, house, ref });
-      channel = { fields: { kind, ...own, chat: group ? groupId : owner.trim() }, also, owner: { platform: "telegram", id: owner.trim() }, listen };
+      if (group && !groupId) throw new HouseholdError("the bot's group was not found yet: add the bot to it, or write anything there");
+      const { own, also } = await checkFields(deps.channelKinds, deps.checks, kind, { token }, { household, house, ref, platforms: deps.platforms });
+      channel = { fields: { kind, ...own, chat: group ? groupId : owner.trim() }, also, owner: { platform: platform.platform, id: owner.trim() }, listen };
     } else if (body.channel && "slack" in body.channel) {
       const { token, appToken, member } = body.channel.slack;
-      const { own, also } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house, ref });
+      const { own, also } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house, ref, platforms: deps.platforms });
       const found = await deps.messengers.memberDm(own.token!, member);
       channel = { fields: { kind: "slack-private", ...own, chat: found.chat }, also, owner: { platform: "slack", id: found.owner } };
     }
@@ -707,17 +716,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const state = await applied();
     return [{ house: await viewOf(after, house), ...state }, 201];
   };
-  /** A setup's wait for a bot's first message, by its id. */
-  const listenPath = /^\/api\/onboarding\/telegram\/([^/]+)$/;
-  /** A wait of core's own onboarding kinds, by its id: a plugin's wait (its own setup routes') is none of these routes'. */
-  const coreWait = (id: string) => {
-    if (!ONBOARDING_KINDS.includes(onboarding().bot(id).kind)) throw new NotFoundError("no such wait for a bot (it ended, or Household restarted): enter the token again");
-    return id;
-  };
   const routes: Route[] = [
+    // The web's setup and Keys page, and `house key codex` / `house onboard` with a daemon running: the daemon's one
+    // refresher of the stores is the only process that touches them (a refresh rotates the refresh token).
     ["POST", /^\/api\/onboarding\/codex\/login$/, async ({ request }) => {
-      const { name } = await bodyOf(request, nameBody);
-      return json(await onboarding().startLogin(name) satisfies DeviceLoginView, 201);
+      const { name, note } = await bodyOf(request, deviceLoginBody);
+      return json(await onboarding().startLogin(name, note) satisfies DeviceLoginView, 201);
     }],
     ["GET", /^\/api\/onboarding\/codex\/login\/([^/]+)$/, async ({ params: [id] }) => json(onboarding().login(id!))],
     // A Claude sign-in (key `name`, new or signed in again): a throwaway VM runs Claude Code's login and gives its link.
@@ -763,50 +767,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       onboarding().cancelLogin(id!);
       return json({});
     }],
-    // A bot token for a new channel: checked as a channel's (its Threaded Mode too, for threads), then its first message is waited for.
-    ["POST", /^\/api\/onboarding\/telegram$/, async ({ request }) => {
-      const { house, kind, token } = await bodyOf(request, botBody);
-      if (!ONBOARDING_KINDS.includes(kind)) throw new HouseholdError(`setup connects ${ONBOARDING_KINDS.join(" or ")}, not ${kind}`);
-      const household = await config.load();
-      const { own } = await checkFields(deps.channelKinds, deps.checks, kind, { token }, { household, house, ref });
-      const check = deps.checks.get(kind)?.get("token");
-      const value = own.token!;
-      const bot = check?.describe(value) ?? "your bot";
-      // A bot Household runs already: its updates are the daemon's, so nobody is listened for here.
-      const identity = check?.identityOf(value);
-      const running = identity !== undefined && household.houses.some((each) => each.channels.some((channel) => {
-        // One this build cannot read runs no bot: what its fields hold is not weighed.
-        const theirs = channel.unavailable ? undefined : (channel as unknown as Record<string, unknown>).token;
-        return typeof theirs === "string" && check?.identityOf(theirs) === identity;
-      }));
-      const id = onboarding().listen(value, house, kind, bot, !running);
-      return json({ id, bot, link: `https://t.me/${bot.replace(/^@/, "")}` } satisfies BotListenView, 201);
-    }],
-    ["GET", listenPath, async ({ params: [id] }) => json(onboarding().status(coreWait(id!)))],
-    // The wait is no longer looked at (`house onboard` left, or went on without it): it stops reading the bot.
-    ["DELETE", listenPath, async ({ params: [id] }) => {
-      onboarding().finish(coreWait(id!));
-      return json({});
-    }],
-    ["POST", /^\/api\/onboarding\/telegram\/([^/]+)\/again$/, async ({ params: [id] }) => {
-      // Watched again only while the config as written gives the bot nothing (a channel saved meanwhile, its reload
-      // failed or under way, reads it, or is about to).
-      const { token, kind } = onboarding().bot(coreWait(id!));
-      const bot = channelBotKey(kind, token);
-      const used = bot === undefined ? undefined : botUsedBy((await config.load()).houses, bot);
-      if (used) throw new HouseholdError(`${used} uses this bot now: the setup cannot watch it`);
-      onboarding().relisten(id!);
-      return json(onboarding().status(id!));
-    }],
-    // The bot's group asked about again, after its settings changed.
-    ["POST", /^\/api\/onboarding\/telegram\/([^/]+)\/check$/, async ({ params: [id] }) => {
-      await onboarding().recheck(coreWait(id!));
-      return json(onboarding().status(id!));
-    }],
     // A Slack app's tokens checked, and its owner's DM with it found: nothing is written yet.
     ["POST", /^\/api\/onboarding\/slack$/, async ({ request }) => {
       const { house, token, appToken, member } = await bodyOf(request, slackBody);
-      const { own } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household: await config.load(), house, ref });
+      const { own } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household: await config.load(), house, ref, platforms: deps.platforms });
       return json(await deps.messengers.memberDm(own.token!, member));
     }],
     ["POST", /^\/api\/onboarding\/setup$/, async ({ request }) => json(...await setUp(await bodyOf(request, setupBody)))],
@@ -1060,7 +1024,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { token, appToken, member } = await bodyOf(request, z.strictObject({ token: z.string(), appToken: z.string(), member: z.string() }));
       const household = await config.load();
       if (!findHouse(household, name!)) throw new NotFoundError(`unknown workspace '${name}'`);
-      await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house: name!, ref });
+      await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house: name!, ref, platforms: deps.platforms });
       return json(await deps.messengers.memberDm(token.trim(), member));
     }],
     // The chats a bot sees, to pick a new channel's chat from. A typed token is checked as a channel's (another
@@ -1080,17 +1044,17 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const watcher = lister && deps.chatWatchers?.get(lister.kind);
       if (!deps.chatWatches || !spec || !watcher) throw new HouseholdError(`${spec?.label ?? `'${shownKind(kind)}'`} has no list of the chats its bot sees: type the chat's id`);
       // A typed token is checked as a new channel's: another workspace's bot, of any kind, and an inbox's are refused.
-      const token = known?.token ?? (await checkFields(deps.channelKinds, deps.checks, kind, { token: "token" in body ? body.token : "" }, { household, house: name!, ref })).own.token!;
+      const token = known?.token ?? (await checkFields(deps.channelKinds, deps.checks, kind, { token: "token" in body ? body.token : "" }, { household, house: name!, ref, platforms: deps.platforms })).own.token!;
       const check = deps.checks.get(kind)?.get("token");
-      const bot = channelBotKey(kind, token);
+      const bot = channelBotKey(liveBots, kind, token);
       if (bot === undefined) throw new HouseholdError(`${spec.label} has no list of the chats its bot sees: type the chat's id`);
       const inbox = household.houses.flatMap((each) => (each.inboxes ?? []).filter((one) => inboxBotKey(one.source) === bot).map((one) => `workspace ${each.name}'s inbox ${one.name}`))[0];
       if (inbox) throw new HouseholdError(`${inbox} reads this bot, and a bot has one reader: its groups are not listed here`);
       // The config as written may be ahead of what runs (a reload failed, or is under way): a channel of this workspace
       // on the bot is listed once it runs, never by a watch that would take its messages meanwhile.
-      const ours = house.channels.some((channel) => !channel.unavailable && channelBotKey(channel.kind, channel.token) === bot);
+      const ours = house.channels.some((channel) => !channel.unavailable && channelBotKey(liveBots, channel.kind, channel.token) === bot);
       const id = await deps.chatWatches.start(name!, { token, bot, platform: spec.platform, watcher }, ours);
-      return json({ id, bot: check?.describe(token) ?? spec.label } satisfies ChatWatchStartView, 201);
+      return json({ id, bot: secretWords(() => check?.describe(token), token) ?? spec.label } satisfies ChatWatchStartView, 201);
     }],
     ["GET", at("/chat-watches/([^/]+)"), async ({ params: [name, id] }) => {
       if (!deps.chatWatches) throw new NotFoundError("no such list of chats");
@@ -1120,7 +1084,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const endpoint = spec?.callerOwner !== undefined;
       if (endpoint && callerOwns === undefined) throw new HouseholdError("Say whether whoever holds the endpoint's token speaks as an owner (owner: true) or as a guest (owner: false); from the CLI, house endpoint add asks it with --owner or --guest.");
       if (!endpoint && callerOwns !== undefined) throw new HouseholdError("owner is only for an HTTP endpoint: add owners under Owners.");
-      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name!, ref });
+      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name!, ref, platforms: deps.platforms });
       const destination = slackMember === undefined ? undefined : await deps.messengers.memberDm(kept.token!, slackMember);
       if (destination && destination.chat !== chat) throw new HouseholdError("Slack destination changed. Go back and find your DM again.");
       const channel = { kind, chat, ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
@@ -1148,7 +1112,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ownFields(known.kind, own);
       generalForwarding(deps.channelKinds, known.kind, forwardGeneral);
       // A new token of its bot goes to the house's other channels on that bot too (`also`): one token per bot.
-      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.unavailable ? undefined : known.chat, ref });
+      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.unavailable ? undefined : known.chat, ref, platforms: deps.platforms });
       const fields = { ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       // What its kind refuses of them is said by the form's labels, never as the schema's own report.
       const after = await config.updateChannel(name!, id, fields, also).catch((error: unknown) => { throw fieldRefusal(deps.channelKinds.get(known.kind), name!, error); });
@@ -1170,6 +1134,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["POST", at("/owners"), async ({ request, params: [name] }) => {
       const { platform, id, note } = await bodyOf(request, ownerBody);
+      // A platform of a plugin installed but not on: refused naming it, as `house owner add` does with Household stopped.
+      const off = deps.platformPlugin?.(platform.trim());
+      if (off) return json({ error: `platform '${shownName(platform.trim(), "platform")}' is plugin ${off.label}'s, which is ${off.failed ? "not working (`house plugin ls` says why)" : `off: turn it on first (Settings → Plugins, or \`house plugin enable ${off.id}\`)`}, then add the owner` }, 409);
       return written(await config.addOwner(name!, platform, id, note), name!, `has owner ${platform} ${id.trim()}`, 201);
     }],
     ["PATCH", at("/owners/([^/]+)/([^/]+)"), async ({ request, params: [name, platform, id] }) => {

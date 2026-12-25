@@ -1,11 +1,14 @@
 import { HouseholdError } from "../../src/core/errors";
 import { afterEach, expect, test, spyOn } from "bun:test";
-import { TelegramBot, TelegramChannel, type TelegramBotOptions } from "../../src/channel-adapters/telegram";
-import { BotApi, TelegramError } from "../../src/channel-adapters/telegram/bot-api";
-import { splitText } from "../../src/channel-adapters/telegram/split";
-import { renderStatus } from "../../src/channel-adapters/telegram/status";
-import { pause } from "../../src/channel-adapters/telegram/pause";
-import type { Update } from "../../src/channel-adapters/telegram/updates";
+import { TelegramBot, type TelegramBotOptions } from "../../src/plugins/telegram/bot.ts";
+import { TelegramChannel } from "../../src/plugins/telegram/channel.ts";
+import { BotApi, telegramError, type TelegramError } from "../../src/plugins/telegram/bot-api.ts";
+import type { TelegramRuntime, TelegramState } from "../../src/plugins/telegram/runtime.ts";
+import { pluginLib } from "../../src/app/plugin-host";
+import { testRuntime } from "./telegram-kit";
+import { splitText } from "../../src/plugins/telegram/split.ts";
+import { renderStatus } from "../../src/plugins/telegram/status.ts";
+import type { Update } from "../../src/plugins/telegram/updates.ts";
 import type { FileRef } from "../../src/core/attachment";
 import { DownloadRefused, RateLimited, StatusGone, type External, type InboundMessage, type MessageRef, type PostRef, type SenderRef } from "../../src/core/channel";
 import { fakeTelegram } from "../fake-telegram";
@@ -34,19 +37,19 @@ afterEach(async () => {
   for (const stop of stops.splice(0).reverse()) await stop();
 });
 
-function setup(options: Partial<TelegramBotOptions> = {}) {
+/** What a test may set of a bot: its options, its records and log, and where its Bot API is (the fake's unless said). */
+type SetupOptions = Partial<Omit<TelegramBotOptions, "runtime">> & { apiBase?: string; state?: TelegramState; log?: TelegramRuntime["log"] };
+
+function setup(options: SetupOptions = {}) {
   const api = fakeTelegram(TOKEN);
   const state = new Map<string, string>();
   const lines: string[] = [];
-  const log = { info: (line: string) => lines.push(line), error: (line: string) => lines.push(`ERROR ${line}`) };
+  const { apiBase, state: givenState, log: givenLog, ...rest } = options;
+  const log = givenLog ?? { info: (line: string) => lines.push(line), error: (line: string) => lines.push(`ERROR ${line}`) };
   const received: InboundMessage[] = [];
-  /** A bot as the daemon makes one (one poller), for the chats given (the owner's private chat unless said). */
-  const bot = () =>
-    new TelegramBot({
-      name: "house work", token: TOKEN, log, apiBase: api.url, retryMs: 10, pollSeconds: 1,
-      state: { get: (key) => state.get(key), set: (key, value) => void state.set(key, value) },
-      ...options,
-    });
+  const runtime = testRuntime(apiBase ?? api.url, { log, state: givenState ?? { get: (key) => state.get(key), set: (key, value) => void state.set(key, value) } });
+  /** A bot as the plugin makes one (one poller), for the chats given (the owner's private chat unless said). */
+  const bot = () => new TelegramBot({ name: "house work", token: TOKEN, runtime, retryMs: 10, pollSeconds: 1, ...rest });
   /** The owner's private chat with a bot of its own. */
   const open = (chat = OWNER, on = bot()) => {
     const channel = new TelegramChannel(on, chat, "house work");
@@ -219,9 +222,8 @@ test("a place's thread is made once, on first need, named with its title; a mess
   const channel = listen(open());
   await Promise.all([channel.post(sibling, "one"), channel.post(sibling, "two")]);
   expect(api.sent("createForumTopic")).toEqual([{ chat_id: OWNER, name: "🐾 Sibling" }]);
-  // Both in that one thread. Asked at once, the two go as two requests at once: which reaches Telegram first is its
-  // network's (on Linux either does), no part of this.
-  expect(api.sent("sendMessage").map((params) => [params.message_thread_id, params.text]).sort()).toEqual([[100, "one"], [100, "two"]]);
+  // Both in that one thread, in the order asked (one place's posts go one after another).
+  expect(api.sent("sendMessage").map((params) => [params.message_thread_id, params.text])).toEqual([[100, "one"], [100, "two"]]);
 
   api.push({ message: fromOwner({ text: "in the thread", message_thread_id: 100, is_topic_message: true }) });
   api.push({ message: fromOwner({ text: "in someone else's thread", message_thread_id: 55, is_topic_message: true }, 2) });
@@ -234,6 +236,49 @@ test("a place's thread is made once, on first need, named with its title; a mess
   expect([...state.keys()].some((key) => key.includes(TOKEN.split(":")[1]!))).toBe(false); // keys use the bot id only
   expect(state.get(`telegram.123456.${OWNER}.thread.c1`)).toBe("100"); // kept by the place's id
 });
+
+test("one place's posts go one after another, in the order asked: a split reply's pieces stay together, a notice or card asked meanwhile goes after; another place's don't wait", async () => {
+  const { api, open } = setup();
+  const channel = open();
+  await channel.ensurePlace(sibling);
+  api.slow("sendMessage", 150);
+  const long = `${"a".repeat(4000)} ${"b".repeat(100)}`;
+  const reply = channel.post(sibling, long);
+  const notice = channel.notice(sibling, "Household restarted");
+  const card = channel.notice(sibling, "<b>Send this?</b>", [["Send"]], "html");
+  const elsewhere = channel.post(inbox, "in General");
+  // The reply's first piece is on its way; General's post went at once, the rest wait their turn.
+  await waitFor(() => api.sent("sendMessage").length >= 2, 2000);
+  await Bun.sleep(60);
+  expect(api.sent("sendMessage").map((params) => params.text.slice(0, 10)).sort()).toEqual(["aaaaaaaaaa", "in General"]);
+  await Promise.all([reply, notice, card, elsewhere]);
+  const inThread = api.sent("sendMessage").filter((params) => params.message_thread_id === 100).map((params) => params.text);
+  expect(inThread.map((text) => text.trim().at(-1))).toEqual(["a", "b", "d", "?"]);
+  // A failed post does not stop the ones after it.
+  api.fail("sendMessage", 400, "Bad Request: chat not found");
+  const [failed, after] = await Promise.allSettled([channel.post(sibling, "lost"), channel.post(sibling, "next")]);
+  expect([failed.status, after.status]).toEqual(["rejected", "fulfilled"]);
+}, 10_000);
+
+test("a widget and an answer to a message in the place wait their turn there too; an answer to a message in no place doesn't wait", async () => {
+  const { api, open } = setup();
+  const channel = open();
+  await channel.ensurePlace(sibling);
+  const [sendWidget] = channel.tools();
+  api.slow("sendMessage", 150);
+  const reply = channel.post(sibling, "the reply");
+  const widget = sendWidget!.call({ place: sibling }, { html: "<p>hi</p>", caption: "Steps", chat_data: "{}" });
+  const answered = channel.answer({ kind: "text", ref: ref(7), place: sibling.id, ...owner, ...facts(7), kept: { message: 7, thread: 100 } as External, text: "x" }, "queued");
+  const elsewhere = channel.answer({ kind: "text", ref: ref(8), ...owner, ...facts(8), text: "y" }, "in General");
+  await waitFor(() => api.calls.length > 0 && api.sent("sendMessage").length >= 2, 2000);
+  await Bun.sleep(60);
+  // The reply is on its way and General's answer went at once; the widget and the place's answer wait.
+  expect(api.sent("sendWidget")).toEqual([]);
+  expect(api.sent("sendMessage").map((params) => String(params.text).replace(/^.* Household: /, "")).sort()).toEqual(["in General", "the reply"]);
+  await Promise.all([reply, widget, answered, elsewhere]);
+  const order = api.calls.filter((call) => call.method === "sendWidget" || (call.method === "sendMessage" && call.params.message_thread_id === 100)).map((call) => call.method === "sendWidget" ? "widget" : String(call.params.text).includes("queued") ? "answer" : call.params.text);
+  expect(order).toEqual(["the reply", "widget", "answer"]);
+}, 10_000);
 
 test("a new title renames the place's thread (once); nothing is renamed before there is a thread; a new thread gets the new title", async () => {
   const { api, state, lines, open } = setup();
@@ -597,7 +642,7 @@ test("a failure's envelope is checked field by field, and its description loses 
   let body: unknown = {};
   const server = Bun.serve({ port: 0, fetch: () => Response.json(body, { status: 400 }) });
   try {
-    const api = new BotApi(token, `http://127.0.0.1:${server.port}`);
+    const api = new BotApi(testRuntime(`http://127.0.0.1:${server.port}`), token);
     const fail = (answer: unknown): Promise<TelegramError> => { body = answer; return api.call("sendMessage", {}).then(() => { throw new Error("it did not fail"); }, (error: unknown) => error as TelegramError); };
     // A code that is no integer is not Telegram's: the HTTP status stands for it. A retry_after that is no number is none.
     const odd = await fail({ ok: false, error_code: "429; drop table", description: "Too Many Requests", parameters: { retry_after: "soon" } });
@@ -860,6 +905,7 @@ test("a wait Telegram asks for (retry_after) never overflows a timer into an at-
   // Past what a timer takes (2^31 - 1 ms): it waits that long at most, so it is still waiting here, until stopped.
   const stop = new AbortController();
   let done = false;
+  const pause = testRuntime("http://127.0.0.1:1").pause;
   const long = pause(1e10 * 1000, stop.signal).then(() => { done = true; });
   await Bun.sleep(50);
   expect(done).toBe(false);
@@ -1265,7 +1311,7 @@ test("a lost create response leaves one topic and a durable stop instead of crea
   const call = owner.api.call.bind(owner.api);
   const stub = spyOn(owner.api, "call").mockImplementation(async (method, params, options) => {
     const result = await call(method, params, options);
-    if (method === "createForumTopic") throw new TelegramError(method, 0, "no answer in time");
+    if (method === "createForumTopic") throw telegramError(pluginLib(), method, 0, "no answer in time");
     return result as any;
   });
   try {

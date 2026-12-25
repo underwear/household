@@ -1,5 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { isBotToken, telegramBotToken } from "../../src/channel-adapters/telegram";
+import { isBotToken, telegramBotToken as tokenCheck } from "../../src/plugins/telegram/token.ts";
+import { testRuntime } from "./telegram-kit";
+
+/** A bot token's check, as the plugin's activation gives it, over the Bot API at `api` (a fake's). */
+const telegramBotToken = (api: string, now?: () => number, requireTopics?: boolean) => tokenCheck(testRuntime(api), now, requireTopics);
 import { fakeTelegram } from "../fake-telegram";
 import { waitFor } from "../helpers";
 

@@ -537,6 +537,13 @@ interface CompiledOp { opcode: string; p1: number; p2: number; p3: number; p4: s
 const ROOT_OPENS = new Set(["OpenRead", "OpenWrite", "ReopenIdx"]);
 /** The opcodes that call a function named in P4 (`name(args)`). */
 const FUNCTION_OPS = new Set(["Function", "PureFunc", "AggStep", "AggStep1", "AggFinal", "AggValue", "AggInverse"]);
+/**
+ * The opcodes that name a virtual table by its pointer in P4 (`vtab:…`): only theirs is one, never another opcode's
+ * P4 (a string literal `'vtab:x'` is a `String8`'s).
+ */
+const VTAB_OPS = new Set(["VBegin", "VCreate", "VDestroy", "VOpen", "VCheck", "VInitIn", "VFilter", "VColumn", "VNext", "VRename", "VUpdate"]);
+/** The virtual table an op names by its pointer, when it is one of `VTAB_OPS`. */
+const vtabOf = (op: { opcode: string; p4: unknown }): string | undefined => (VTAB_OPS.has(op.opcode) && typeof op.p4 === "string" && op.p4.startsWith("vtab:") ? op.p4 : undefined);
 /** OPFLAG_P2ISREG: the root page is in a register (a b-tree made by the same statement, a schema change only). */
 const P2_IS_REGISTER = 0x10;
 
@@ -557,7 +564,7 @@ function ownVirtualTables(read: SqlReader, scope: SqlScope): Set<string> {
   const own = read<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table' AND rootpage = 0 AND sql LIKE 'CREATE VIRTUAL TABLE%'").map((row) => row.name).filter((name) => scope.own(name));
   const pointers = new Set<string>();
   for (const sql of [...own.map((name) => `SELECT * FROM main."${name.replaceAll('"', '""')}"`), "SELECT * FROM json_each(NULL)", "SELECT * FROM json_tree(NULL)"]) {
-    try { for (const row of read<{ p4: unknown }>(`EXPLAIN ${sql}`)) if (typeof row.p4 === "string" && row.p4.startsWith("vtab:")) pointers.add(row.p4); } catch { /* one that does not compile reaches nothing */ }
+    try { for (const row of read<{ opcode: string; p4: unknown }>(`EXPLAIN ${sql}`)) { const pointer = vtabOf(row); if (pointer) pointers.add(pointer); } } catch { /* one that does not compile reaches nothing */ }
   }
   return pointers;
 }
@@ -585,9 +592,12 @@ export function inspectCompiled(read: SqlReader, sql: string, scope: SqlScope, d
   const verb = sqlTokens(sql)[0]?.text.toUpperCase();
   const readsSchema = ddl && (verb === "ALTER" || verb === "DROP");
   const ops = compiled(read, sql, refuse);
-  // A trigger it fires is a subprogram (`Program`), listed after the main program, each from an `Init`: one this
-  // SQLite would not list is never taken on trust.
-  if (ops.some((op) => op.opcode === "Program") && ops.filter((op) => op.opcode === "Init").length < 2) refuse("this Household's SQLite does not show the triggers it fires, so its storage can't be checked");
+  // A trigger it fires is a subprogram (`Program`), listed once after the main program however often it is called,
+  // each from an `Init`: as many listed as there are subprograms called, or it is never taken on trust. EXPLAIN shows
+  // every Program's subprogram as «program», so which one each calls can't be read: the subprograms listed must be at
+  // least one and at most the calls (each listed one is called), and none without a call.
+  const listed = ops.filter((op) => op.opcode === "Init").length - 1, calls = ops.filter((op) => op.opcode === "Program").length;
+  if (calls === 0 ? listed > 0 : listed < 1 || listed > calls) refuse("this Household's SQLite does not show the triggers it fires, so its storage can't be checked");
   let roots: Set<string> | undefined;
   let virtual: Set<string> | undefined;
   const root = (db: number, page: number, writes: boolean) => {
@@ -607,9 +617,10 @@ export function inspectCompiled(read: SqlReader, sql: string, scope: SqlScope, d
       if (DENIED_FUNCTIONS.has(name) || (!ddl && name.startsWith("sqlite_"))) refuse(`the function ${shown(name)} is not one a plugin may call`);
     }
     // A schema change too: the only virtual tables one of the plugin's own reaches are its own.
-    if (typeof op.p4 === "string" && op.p4.startsWith("vtab:")) {
+    const pointer = vtabOf(op);
+    if (pointer) {
       virtual ??= ownVirtualTables(read, scope);
-      if (!virtual.has(op.p4)) refuse("it reaches a virtual table that is not its own (only its own FTS and R*Tree tables, json_each and json_tree)");
+      if (!virtual.has(pointer)) refuse("it reaches a virtual table that is not its own (only its own FTS and R*Tree tables, json_each and json_tree)");
     }
   }
 }

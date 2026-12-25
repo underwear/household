@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
-import { approvalCard, clockTime, oneLine, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
+import { approvalCard, asSentence, clockTime, oneLine, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
 import { html } from "../core/card";
 import type { ApprovalBlob, ApprovalExecutor, ApprovalOperationDescriptor, ApprovalPin, StoredCard } from "../core/approval-records";
 import { ApprovalService, decidedWhere, NOT_WORKING, waitingLine, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
-import { APPROVAL_STATES, basisOf, connectionRemovedDetail, type ApprovalState } from "../core/approval-records";
+import { APPROVAL_STATES, ASKED_CHANGE, ASKED_EMAIL, askedFor, basisOf, connectionRemovedDetail, type ApprovalState } from "../core/approval-records";
 import { ApprovalLocked, basisPreview, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore } from "../infra/approval-blob-store";
 import type { Admission, OwnerCard, PostedCard } from "./chat";
@@ -416,7 +416,7 @@ export class ConnectorWrites {
   }
   private prior(w: Write): unknown {
     if (w.state === "succeeded") return structuredClone(w.result);
-    throw new HouseholdError(`Connector change ${w.state} (${w.id}). ${w.detail ?? "Nothing was changed."} Do not retry with a new clientRequestId without reviewing the outcome.`);
+    throw new HouseholdError(`Connector change ${w.state} (${w.id}). ${w.detail !== undefined ? asSentence(w.detail) : "Nothing was changed."} Do not retry with a new clientRequestId without reviewing the outcome.`);
   }
   /** Whether the change is the caller's: its name's, and its incarnation's (one from before incarnations: its name's while it lives). */
   private mine(w: Write, caller: PetIdentity): boolean {
@@ -677,7 +677,7 @@ export class ConnectorWrites {
   connectionRemoved(provider: ConnectorProvider, house: string, connection: string, label: string, how: "disconnected" | "reconnected" = "disconnected"): void {
     for (const record of this.store.list({ house })) {
       if (record.provider !== providerOf(provider) || record.connection !== connection || !isWaiting(record)) continue;
-      this.service.cancelFor(record.id, connectionRemovedDetail(label, how, record.keyNamespace === "smtp" ? "email" : "change"));
+      this.service.cancelFor(record.id, connectionRemovedDetail(label, how, askedFor(this.previewOf(record) ?? basisPreview(record), record.keyNamespace === "smtp" ? ASKED_EMAIL : ASKED_CHANGE)));
     }
   }
   /**

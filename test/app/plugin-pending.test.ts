@@ -332,6 +332,10 @@ describe("plugins that keep bots' data but can't run now still get their pending
     host.discover();
     for (const id of ["gone", "changed", "refused", "badman", "clasher"]) expect([id, view(host, id).state]).toEqual([id, "failed"]);
     expect(host.botDataKeepersOff()).toEqual(["badman", "changed", "chatty", "clasher", "gone", "refused", "removed"]);
+    // As a removal says them: the one whose code was removed is said to be removed; one whose copy is missing is off.
+    const later = host.laterKeepers();
+    expect(later.filter((each) => each.removed).map((each) => each.id)).toEqual(["removed"]);
+    expect(later.find((each) => each.id === "gone")).toEqual({ id: "gone", label: "gone" });
   });
 
   test("a record from before what it keeps was recorded: a keeper when it has data in the database", async () => {
