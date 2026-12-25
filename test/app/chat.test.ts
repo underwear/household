@@ -35,6 +35,7 @@ import { Database } from "bun:sqlite";
 import { z } from "zod";
 import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
 import { ChatCommands, coreChatCommands, STOP_COMMAND, type ChatCommandCall } from "../../src/core/chat-command";
+import { recordedBindings } from "./connector-list-fixtures";
 
 /** work's private chat with its bot: both pets in it, sibling gets General. */
 const DM: ChannelConfig = { kind: "telegram-private", token: "telegram-work", chat: "1", pets: ["sibling", "chair"], default: "sibling" };
@@ -4569,7 +4570,7 @@ async function mailRun(dir: string, lineage: RunLineage) {
   const writes = new ConnectorWrites(records, undefined, Date.now, 600_000, () => life, undefined, service);
   const calls: { op: string; params: Record<string, unknown> }[] = [];
   const driver: MailDriver = async (_config, op, params) => { calls.push({ op, params }); return op === "compose" ? { raw: Buffer.from(String(params.seed ?? "")).toString("base64") } : op === "send" ? { delivery: "sent" } : { ok: true }; };
-  const mail = new MailConnectors(records, { files: { read: async () => new Uint8Array(), save: async () => "" }, driver, writes, approval: approvalCards(run.chat, () => "UTC").mail, incarnation: () => life });
+  const mail = new MailConnectors(records, { files: { read: async () => new Uint8Array(), save: async () => "" }, driver, writes, approval: approvalCards(run.chat, () => "UTC").mail, incarnation: () => life, bindings: recordedBindings(records, (house, name) => records.incarnations.current(house, name)?.id) });
   mail.setHouses([work()]);
   const endpoint = { host: "127.0.0.1", port: 1143, security: "starttls", username: "me@example.org", password: "mail-password" };
   const connection = () => mail.list("work").connections[0]?.id;

@@ -701,6 +701,31 @@ providers again (`AgentRoutes.retry`).
 Status (`degraded`), `house doctor`, `house connector ls` and the admin's Connectors page (`ConnectorSummary.trouble`)
 show the marks.
 
+A connection's bots and write policy (its binding) live in Household's own records, `ConnectorBindings`
+(`app/connector-host.ts`, table `connector_bindings` of the optional owner `connector-host`, which Household 0.21 and
+0.20 leave alone): each bot as `{name, incarnation}`, stamped when chosen, and only that incarnation is bound
+(`liveBots`), at every call and every claim, so a bot deleted and made again never inherits. The records answer
+fail-closed (no bot, read only) while they can't be read, or until the first reload of a start took in what older
+Households chose: every kind still keeps its connections in its legacy list (`house.connectors.<kind>.v1`), each entry's
+binding fields fail-closed with the mark (`core/connector-lists.ts`); each kind's list write goes through
+`guardedConnectorList`, which throws before writing an entry naming bots. So an entry whose binding fields are anything
+else was written by an older Household after a downgrade: re-adoption (`ConnectorBindings.adopt`, one transaction, before
+any connector hears of the workspaces) takes it in, stamped now, and closes it again; a connection gone from its list
+loses its binding; an unreadable list changes nothing (kept verbatim in `connectors.unreadable.v1` until it reads again
+or is gone). Until a start took the lists in, a bot's deletion also takes its name off every entry that is still an older
+Household's choice (`ConnectorBindings.forget`, as that Household's `forgetBot` did), so re-adoption never binds a bot made
+again under the name. A kind whose every save renews a field (Mail's `revision`, `LEGACY_CONNECTOR_REVISIONS`) keeps it in
+the binding's `fields`: an older Household's save that left the fail-closed values as they showed reads as a choice too
+(no bots, read only). The other kinds have no such field: a save there that leaves exactly the mark and read only can't be
+told from no save, and the records hold the choice made in this Household. A list that can't be read while a bot is
+deleted before re-adoption isn't cleaned of its name (nothing of it can be told); re-adoption then changes nothing for
+that kind either, and the kind isn't working until its list reads again. While a downgrade to
+a pre-0.22 Household is supported, connections stay in their legacy list (a kind may not move them elsewhere, or "gone
+from the list" would drop every binding); re-adoption, the guard and the mark retire together, by an appended
+`connector-host` step. Any connection's bots and access change through one route
+(`PATCH …/connectors/<kind>/<id>/access`, `connectorAccessRoutes`): the kind's own edit when it works, a narrowing
+through the records alone when it doesn't.
+
 A connection's bots (its bindings) are the owner's: they change on the owner's edit and on a bot's deletion (each
 service's `forgetBot`, which also drops the bot from sign-ins and pairings under way), never on a reload. One rule
 (`connectionCallers` in `core/connector-bindings.ts`, asked through `mayUse` by every service's tools) says who can use
@@ -711,7 +736,8 @@ nothing of it); a new binding needs a bot that can be bound now. A pairing that 
 why. A sign-in under way binds each bot as it was when
 chosen (`chosenIncarnations`): one deleted or made again under its name meanwhile is not bound (`stillChosen`). A
 reload cancels work under way through a connection only when it lost a caller, and drops a removed workspace's
-connections. A binding is something a bot leaves behind: a bot taken out of the config by hand with only bindings left
+connections and their bindings (`ConnectorBindings.follow`; a kind not running keeps them in `connector_pending`, to
+forget once it does). A binding is something a bot leaves behind: a bot taken out of the config by hand with only bindings left
 can still be deleted, which removes them.
 
 Each connection has an owner-chosen write policy (`core/connector-write-policy.ts`): read only, ask first, or full

@@ -252,8 +252,15 @@ test("a disabled bot keeps its connector bindings of every connector across relo
     store.set("house.connectors.whatsapp.v1", JSON.stringify([{ id: "whatsapp-fixture", house: FIXTURE.house, phone: "34600000000", jid: "34600000000@s.whatsapp.net", auth: "fixture-auth", writePolicy: "disabled", pets, connectedAt, needsReconnect: true }]));
   });
   const kinds = ["google", "microsoft", "mail", "slack", "whatsapp"];
-  /** Each connector's connections, by the bots bound to each, as the database holds them. */
-  const bindings = () => f.read((store) => Object.fromEntries(kinds.map((kind) => [kind, (JSON.parse(store.get(`house.connectors.${kind}.v1`) ?? "[]") as { pets: string[] }[]).map((c) => c.pets)])));
+  /**
+   * Each connector's connections (its list's), by the bots bound to each in Household's records; and no binding left
+   * of a connection gone from its list.
+   */
+  const bindings = () => f.read((store) => Object.fromEntries(kinds.map((kind) => {
+    const listed = JSON.parse(store.get(`house.connectors.${kind}.v1`) ?? "[]") as { id: string }[];
+    expect(store.connectorBindings.list(kind).map((row) => row.connection).sort()).toEqual(listed.map((c) => c.id).sort());
+    return [kind, listed.map((c) => store.connectorBindings.get(kind, FIXTURE.house, c.id)?.pets.map((pet) => pet.name))];
+  })));
   const every = (connections: string[][]) => Object.fromEntries(kinds.map((kind) => [kind, connections]));
   const accounts = async () => JSON.parse((await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "household_connectors_google_accounts", arguments: {} } })).result.content[0].text);
   const config = new ConfigStore(f.paths.configFile, knownChannelKinds);

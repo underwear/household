@@ -1,10 +1,12 @@
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
+import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
+import type { ConnectorBindings } from "./connector-host";
 import type { ConnectorWrites, DurableWrite } from "./connector-writes";
 import { NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { basename } from "node:path";
-import { googleConnectSchema, GOOGLE_SCOPES, GOOGLE_WRITE_SCOPES, type GoogleConnectionView, type GoogleService } from "../core/google-connectors";
+import { googleConnectSchema, GOOGLE_FAIL_CLOSED, GOOGLE_SCOPES, GOOGLE_WRITE_SCOPES, type GoogleConnectionView, type GoogleService } from "../core/google-connectors";
 import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
@@ -67,6 +69,8 @@ export interface GoogleConnectorsOptions {
   /** The caller's live incarnation: what a sign-in under way binds, and a write is stamped with. */
   incarnation?: (caller: PetIdentity) => string | undefined;
   gate?: CallerGate;
+  /** Who uses each connection, and how: Household's records (required: no connector binds anyone on its own). */
+  bindings: ConnectorBindings;
 }
 
 /** Owner-only OAuth enrollment; pets act only through the closed operation registry, and change only what a
@@ -85,7 +89,8 @@ export class GoogleConnectors {
   private readonly files?: GoogleFiles;
   private readonly incarnation: (caller: PetIdentity) => string | undefined;
   private readonly gate?: CallerGate;
-  constructor(private store: KeyValueStore, options: GoogleConnectorsOptions = {}) {
+  private readonly bindings: ConnectorBindings;
+  constructor(private store: KeyValueStore, options: GoogleConnectorsOptions) {
     this.client = options.client ?? googleClient();
     this.fetcher = options.fetcher ?? fetch;
     this.now = options.now ?? Date.now;
@@ -93,13 +98,22 @@ export class GoogleConnectors {
     this.files = options.files;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
+    this.bindings = options.bindings;
     // Its changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
     if (this.writes) for (const descriptor of GOOGLE_APPROVAL_OPERATIONS) this.writes.bind(descriptor, this.executorOf(descriptor), this.gate, "core");
   }
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
-  private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
+  /**
+   * Its list written: every entry fail-closed with the mark (its bots and access are Household's records'), or nothing
+   * written at all (`guardedConnectorList`, p4-design.md N1): an entry naming bots can only be an older Household's.
+   */
+  private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(guardedConnectorList("google", GOOGLE_FAIL_CLOSED, items))); }
+  /** The bots bound to `c` now, each still the bot chosen (its live incarnation): what every call and claim is checked against. */
+  private bots(c: Connection) { return this.bindings.bots("google", c.house, c.id); }
+  /** `c`'s access, as its owner chose it (read only with no binding). */
+  private policy(c: Connection) { return this.bindings.policy("google", c.house, c.id); }
   private view(c: Connection): GoogleConnectionView {
-    return { writePolicy: connectorWritePolicy(c.writePolicy, !!c.writable?.length), id: c.id, email: c.email, services: [...c.services], writable: [...(c.writable ?? [])], pets: [...c.pets], connectedAt: c.connectedAt, needsReconnect: c.needsReconnect };
+    return { writePolicy: this.policy(c), id: c.id, email: c.email, services: [...c.services], writable: [...(c.writable ?? [])], pets: this.bots(c), connectedAt: c.connectedAt, needsReconnect: c.needsReconnect };
   }
   /**
    * A reload: a removed workspace's connections go; the bindings of the rest stay as the owner left them
@@ -110,7 +124,7 @@ export class GoogleConnectors {
     // the work of callers lost cancelled, measured against the workspaces it had.
     const saved = this.read();
     const kept = saved.filter(c => houses.some(h => h.name === c.house));
-    const lost = saved.filter(c => !kept.includes(c) || callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), c.pets));
+    const lost = saved.filter(c => !kept.includes(c) || callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), this.bots(c)));
     this.houses = structuredClone(houses);
     for (const c of lost) this.abort(c.id);
     this.write(kept);
@@ -123,14 +137,10 @@ export class GoogleConnectors {
   forgetBot(house: string, pet: string) {
     // A sign-in under way binds it no more either.
     for (const p of this.pending.values()) if (p.house === house) p.pets = p.pets.filter(name => name !== pet);
-    const items = this.read();
-    const bound = items.filter(c => c.house === house && c.pets.includes(pet));
-    if (!bound.length) return;
-    for (const c of bound) { c.pets = c.pets.filter(name => name !== pet); this.abort(c.id); }
-    this.write(items);
+    for (const id of this.bindings.forget("google", house, pet)) this.abort(id);
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
-  boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
+  boundBots(house: string) { return this.bindings.names("google", house); }
   /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
   secretValues(): string[] { return this.read().flatMap(c => [c.accessToken, c.refreshToken]); }
   /** The connection a sign-in reconnects, of this workspace. */
@@ -149,7 +159,7 @@ export class GoogleConnectors {
    */
   private granted(p: Pending, sameAccount?: (c: Connection) => boolean) {
     const target = p.connection === undefined ? undefined : this.read().find(c => c.house === p.house && c.id === p.connection);
-    const bound = target && (!sameAccount || sameAccount(target)) ? target.pets : undefined;
+    const bound = target && (!sameAccount || sameAccount(target)) ? this.bots(target) : undefined;
     return this.pets(p.house, stillChosen(p.pets, p.chosen, pet => this.incarnation({ house: p.house, pet })), bound);
   }
   private house(name: string) {
@@ -171,7 +181,7 @@ export class GoogleConnectors {
     const parsed = googleConnectSchema.safeParse(input);
     if (!parsed.success) throw new HouseholdError("Select services and bots for this connection");
     const target = this.target(house, parsed.data.connection);
-    const pets = this.pets(house, parsed.data.pets, target?.pets);
+    const pets = this.pets(house, parsed.data.pets, target && this.bots(target));
     const writePolicy = connectorWritePolicy(parsed.data.writePolicy, parsed.data.write);
     if (!this.client.id || !this.client.secret) throw new HouseholdError("Google OAuth is not configured in this build");
     const base = new URL(origin);
@@ -210,11 +220,15 @@ export class GoogleConnectors {
       const pets = this.granted(p, c => c.subject === identity.sub); // house/pets can have been removed during OAuth
       const items = this.read();
       const old = items.find(c => c.house === p.house && c.subject === identity.sub);
+      // Its entry fail-closed with the mark; the bots and access chosen go to Household's records alone (N1), first:
+      // records that can't take them now refuse the sign-in before anything else changes.
+      const c: Connection = { id: randomUUID(), house: p.house, subject: identity.sub, email: identity.email, services, writable, pets: [CONNECTOR_MARK], writePolicy: "disabled", connectedAt: new Date(this.now()).toISOString(), accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt: this.expiry(tokens.expires_in), needsReconnect: false };
+      this.bindings.choose("google", p.house, c.id, { account: identity.email, accountId: identity.sub, names: pets, writePolicy: p.writePolicy, ...(old ? { from: old.id } : {}) });
       // Reconnecting replaces this account's grants and services; no accumulated hidden permissions.
       // A new connection in its place: what waits for approval on the old one is cancelled, saying so (its card, its bot).
       if (old) { this.writes?.connectionRemoved("google", p.house, old.id, "Google", "reconnected"); this.abort(old.id); }
-      const c: Connection = { id: randomUUID(), house: p.house, subject: identity.sub, email: identity.email, services, writable, pets, writePolicy: p.writePolicy, connectedAt: new Date(this.now()).toISOString(), accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt: this.expiry(tokens.expires_in), needsReconnect: false };
       this.write([...items.filter(i => i !== old), c]);
+      if (old) this.bindings.remove("google", p.house, old.id);
       return p.house;
     } catch (error) {
       if (error instanceof HouseholdError) throw error;
@@ -230,9 +244,10 @@ export class GoogleConnectors {
     const items = this.read();
     const c = items.find(c => c.house === house && c.id === id);
     if (!c) throw new HouseholdError("Connection not found");
-    const allowed = this.pets(house, pets, c.pets);
-    if (policy !== undefined) c.writePolicy = connectorWritePolicySchema.parse(policy);
-    c.pets = allowed; this.write(items); this.abort(id);
+    const allowed = this.pets(house, pets, this.bots(c));
+    const writePolicy = policy !== undefined ? connectorWritePolicySchema.parse(policy) : this.policy(c);
+    this.bindings.choose("google", house, id, { account: c.email, accountId: c.subject, names: allowed, writePolicy });
+    this.abort(id);
     return this.view(c);
   }
   private abort(id: string) { this.active.get(id)?.abort(); this.active.delete(id); }
@@ -243,6 +258,7 @@ export class GoogleConnectors {
     // What waits for approval on it is cancelled first, saying why (its card, its record, its bot).
     this.writes?.connectionRemoved("google", house, id, "Google");
     this.abort(id); this.write(items.filter(c => c.house !== house || c.id !== id));
+    this.bindings.remove("google", house, id);
     // Google revocation affects the entire shared client grant, including other houses/installations.
     // Disconnect deletes this local connection only; the UI links to Google's account-wide revocation.
   }
@@ -250,7 +266,7 @@ export class GoogleConnectors {
   connected(house: string, id: string) { return this.read().some(c => c.house === house && c.id === id); }
   available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
-  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
+  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), this.bots(c), caller.pet); }
   accounts(caller: PetIdentity) {
     return this.read().filter(c => this.usable(caller, c)).map(c => this.view(c));
   }
@@ -261,7 +277,7 @@ export class GoogleConnectors {
   private allowed(caller: PetIdentity, id: string, service: GoogleService, write = false) {
     const c = this.read().find(c => c.id === id && this.usable(caller, c) && c.services.includes(service));
     if (!c) throw new HouseholdError("Google connection or service unavailable to this bot");
-    if (write && (!c.writable?.includes(service) || connectorWritePolicy(c.writePolicy, !!c.writable?.length) === "disabled")) throw new HouseholdError(`This account's ${service} is read only; the owner can reconnect it with Ask me first or Full access on the workspace's Connectors page`);
+    if (write && (!c.writable?.includes(service) || this.policy(c) === "disabled")) throw new HouseholdError(`This account's ${service} is read only; the owner can reconnect it with Ask me first or Full access on the workspace's Connectors page`);
     if (c.needsReconnect) throw new HouseholdError("Reconnect this Google account in the workspace's Connectors page");
     return c;
   }
@@ -359,9 +375,9 @@ export class GoogleConnectors {
         throw new HouseholdError(write ? "Google write outcome is unknown; inspect the account before trying again" : "Google request failed or was cancelled; retry with a narrower request");
       }
     };
-    if (write && (connectorWritePolicy(c.writePolicy, !!c.writable?.length) === "approval" || (clientRequestId !== undefined && this.writes))) {
+    if (write && (this.policy(c) === "approval" || (clientRequestId !== undefined && this.writes))) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
-      const requireApproval = connectorWritePolicy(c.writePolicy, !!c.writable?.length) === "approval";
+      const requireApproval = this.policy(c) === "approval";
       // The owner approves where an email goes: recipients its card cannot read as addresses are refused, not guessed.
       if (requireApproval && operation === "gmail.messages.send") {
         const mail = review as { to: string[]; cc?: string[]; bcc?: string[] };

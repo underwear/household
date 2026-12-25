@@ -236,7 +236,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
       }
       findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...channelProblemFindings(status), ...signedOutFindings(status), ...pluginFindings(status), ...paused);
       if (status.strayErrors) findings.push({ ok: true, warning: true, text: strayErrorsLine(status.strayErrors) });
-      findings.push(...outboundFindings(status));
+      findings.push(...outboundFindings(status), ...connectorRecordFindings(status));
     }
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
@@ -286,6 +286,21 @@ export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords"
  * What the running daemon says of the connectors and sources of bots' tools not working now: each failed on its own,
  * the others carry on; a reload that finds it working again clears it.
  */
+/**
+ * What Household's records of who uses each connection say (`StatusReport.connectorRecords`): a problem when no bot can
+ * use any connector; a warning for a list it could not read, or connections waiting to be forgotten; a note for each
+ * binding this start took in from an older Household.
+ */
+export const connectorRecordFindings = (status: Pick<StatusReport, "connectorRecords">): Finding[] => {
+  const records = status.connectorRecords;
+  if (!records) return [];
+  return [
+    ...(records.problem ? [{ ok: false, text: records.problem }] : []),
+    ...records.warnings.map((text): Finding => ({ ok: true, warning: true, text })),
+    ...records.notes.map((text): Finding => ({ ok: true, text })),
+  ];
+};
+
 /** A warning while `HOUSEHOLD_OUTBOUND_ORIGINS` sends plugins' named hosts to local test servers (`StatusReport.outboundOverrides`). */
 export const outboundFindings = (status: Pick<StatusReport, "outboundOverrides">): Finding[] =>
   status.outboundOverrides?.length ? [{ ok: true, warning: true, text: outboundOverridesLine(status.outboundOverrides) }] : [];

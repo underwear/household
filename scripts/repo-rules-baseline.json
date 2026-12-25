@@ -27,7 +27,7 @@
       "src/infra/inbox-pollers.ts": 6,
       "src/infra/sqlite-store.ts": 5,
       "src/infra/volume-folders.ts": 2,
-      "web/api.ts": 73,
+      "web/api.ts": 72,
       "web/components/add-key.tsx": 3,
       "web/components/bots.tsx": 4,
       "web/components/channels.tsx": 8,
