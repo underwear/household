@@ -2016,6 +2016,14 @@ export class PluginHost {
     return [...ids].sort();
   }
 
+  /**
+   * The keepers `botDataKeepersOff` names, as a bot's removal says them: each with its label, and `removed` for a local
+   * one whose code was removed (no longer installed: its record and data kept), never said to be off.
+   */
+  laterKeepers(): { id: string; label: string; removed?: true }[] {
+    return this.botDataKeepersOff().map((id) => ({ id, label: this.label(id), ...(this.entries.has(id) ? {} : { removed: true as const }) }));
+  }
+
   /** Whether `id`'s rows say its code gave no way to clear them when it last tried (kept across restarts). */
   private unclearableRows(id: string): boolean {
     try { return (this.deps.records.pendingOf?.(id) ?? []).some((row) => row.noHook); } catch { return false; }

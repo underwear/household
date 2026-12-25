@@ -143,21 +143,31 @@ export async function filesChoice(flags: Pick<MoreValues, "keep-files" | "delete
  */
 export function removalLines(done: string, house: string, answer: Pick<WriteView, "queued" | "applying" | "outcomes" | "deleting" | "later" | "laterPlugins">): string[] {
   if (answer.queued) return ["waiting for the reload under way: the removal runs right after it (`house kept` and `house logs` say how it went)"];
-  const later = answer.laterPlugins?.length ? [laterLine(answer.laterPlugins)] : answer.later?.length ? [laterLine(answer.later.map((label) => ({ label })))] : [];
+  const later = answer.laterPlugins?.length ? laterLines(answer.laterPlugins) : answer.later?.length ? [laterLine(answer.later.map((label) => ({ label })))] : [];
   if (answer.outcomes?.length) return [done, ...answer.outcomes.map((outcome) => outcomeLine(house, outcome)), ...later];
   if (answer.applying) return [done, "its VM and Docker disk are being deleted (`house kept` says how it goes)", ...later];
   if (answer.deleting?.length) return [done, `${answer.deleting.join(", ")}: VM not deleted yet; each reload tries again (\`house kept\` says how it goes)`, ...later];
   return [done, ...later];
 }
 
-/** The plugins that are off and keep bots' data: what they keep of a deleted bot is finished when each is next on. */
-export function laterLine(plugins: readonly { id?: string; label: string }[]): string {
+/** The plugins that keep bots' data and can't run now: those off, then those whose code was removed, a line each. */
+export function laterLines(plugins: readonly { id?: string; label: string; removed?: boolean }[]): string[] {
+  const off = plugins.filter((plugin) => !plugin.removed), removed = plugins.filter((plugin) => plugin.removed);
+  return [...(off.length ? [laterLine(off)] : []), ...(removed.length ? [laterLine(removed, true)] : [])];
+}
+
+/**
+ * The plugins that are off (or whose code was `removed`) and keep bots' data: what they keep of a deleted bot is finished
+ * when each is next on (added back, for a removed one).
+ */
+export function laterLine(plugins: readonly { id?: string; label: string }[], removed = false): string {
   const named = plugins.map(({ label }) => `plugin ${label}`).join(", ");
   const one = plugins.length === 1;
   // What it waits for, by each plugin's id (an older Household gave only labels: then the command as a pattern).
   const ids = plugins.map(({ id }) => id).filter((id): id is string => id !== undefined);
   const pending = ids.length === plugins.length ? ids.map((id) => `\`house plugin pending ${id}\``).join(", ") : "`house plugin pending <id>`";
-  return `${named} ${one ? "is" : "are"} off: what ${one ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${one ? "it is" : "each is"} next on (${pending})`;
+  const now = removed ? `${one ? "was" : "were"} removed` : `${one ? "is" : "are"} off`;
+  return `${named} ${now}: what ${one ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${one ? "it is" : "each is"} ${removed ? "added back" : "next on"} (${pending})`;
 }
 
 /** A date as the CLI writes it: the day, in this machine's time zone (2026-12-03). */

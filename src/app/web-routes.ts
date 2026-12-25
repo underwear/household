@@ -151,7 +151,7 @@ export interface WebRoutesDeps {
    */
   removal: Omit<RemovalDeps, "config">;
   /** The plugins that keep bots' data and are not on now, by label: what they keep of a deleted bot is cleared when each is next on. */
-  laterKeepers?: () => { id: string; label: string }[];
+  laterKeepers?: () => { id: string; label: string; removed?: true }[];
   /** Update gateway secret rules without restarting pet sessions. */
   applySecrets?: () => Promise<unknown>;
   petStates: () => Promise<PetStatus[]>;
@@ -570,7 +570,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ...unconfirmed.map((pet): DeletionOutcome => ({ pet, vm: "needs-owner", disk: "kept" })),
     ];
     const pending = state.applying ? deleting : outcomes.filter((outcome) => outcome.vm === "pending" || outcome.vm === "failed").map((outcome) => outcome.pet);
-    let later: { id: string; label: string }[] = [];
+    let later: { id: string; label: string; removed?: true }[] = [];
     try { later = intents.length ? deps.laterKeepers?.() ?? [] : []; } catch { /* unknown now: the deletion says so itself */ }
     return json({ house: await viewOf(household, name), ...state, ...pausedAfter(household, name), ...(pending.length ? { deleting: pending } : {}), ...(outcomes.length ? { outcomes } : {}), ...(unconfirmed.length ? { unconfirmed } : {}), ...(later.length ? { later: later.map(({ label }) => label), laterPlugins: later } : {}) } satisfies WriteView);
   };

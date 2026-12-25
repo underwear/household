@@ -2672,7 +2672,7 @@ export async function startDaemon(deps: DaemonDeps) {
         platforms: channelRegistry.livePlatforms,
         apply: applyConfig,
         removal,
-        laterKeepers: () => plugins.botDataKeepersOff().map((id) => ({ id, label: plugins.label(id) })),
+        laterKeepers: () => plugins.laterKeepers(),
         applySecrets,
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates()],
         allowances: (key) => allowances.of(key),
