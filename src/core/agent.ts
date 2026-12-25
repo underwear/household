@@ -7,9 +7,45 @@ import type { Endpoint } from "./network-policy";
 /** Runs a command inside the pet's container. A command that hangs counts as failed (`ok: false`). */
 /**
  * Runs a command in the agent's VM. `still`: its commit guard (`CommitGuard`), asked by the runtime synchronously right
- * before the command is spawned, after every wait of its own: refused, nothing runs and it resolves `fenced`.
+ * before the command is spawned, after every wait of its own: refused, nothing runs and it resolves `fenced`. `frozen`:
+ * a backup froze the VM, before it (then `unrun` too: nothing was spawned) or while it ran (its outcome not known).
+ * `mark`: what the driver says the command does (`ExecMark`).
  */
-export type Exec = (command: string[], stdin?: string, still?: CommitGuard) => Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true }>;
+export type Exec = (command: string[], stdin?: string, still?: CommitGuard, mark?: ExecMark) => Promise<ExecResult>;
+export type ExecResult = { ok: boolean; output: string; fenced?: true; frozen?: true; unrun?: true };
+/**
+ * What a command does, as its driver marks it: `writes`, it writes to the agent's input (a paste, any key, a control call
+ * that types or stops). A read, or filling a buffer the input does not show, is unmarked.
+ */
+export interface ExecMark { writes?: true }
+
+/**
+ * The commands of one `send`, as they went (`exec`, what the driver is given): whether a retry is safe though the
+ * driver said `stuck`. It is only when a command was refused before it ran (`fenced`, or `unrun`: its VM frozen for a
+ * backup) and no command its driver marks as writing input (`ExecMark.writes`) was spawned at all, one still in
+ * flight or that threw counting as spawned: nothing was typed. Then why: `frozen` or `fenced`. Otherwise what was typed
+ * may sit in the input, and `stuck` stands (a retry would type it twice).
+ */
+export function sendRecord(exec: Exec): { exec: Exec; retrySafe(): "frozen" | "fenced" | undefined } {
+  let refused: "frozen" | "fenced" | undefined;
+  let typed = false;
+  let writing = 0;
+  const recorded: Exec = async (command, stdin, still, mark) => {
+    const writes = mark?.writes === true;
+    if (writes) writing++;
+    let result: ExecResult;
+    try { result = await exec(command, stdin, still, mark); }
+    catch (error) {
+      if (writes) { writing--; typed = true; }
+      throw error;
+    }
+    const unrun = result.fenced === true || result.unrun === true;
+    if (writes) { writing--; if (!unrun) typed = true; }
+    if (unrun) refused ??= result.unrun ? "frozen" : "fenced";
+    return result;
+  };
+  return { exec: recorded, retrySafe: () => (typed || writing > 0 ? undefined : refused) };
+}
 
 /** A public model picker entry, with the exact id passed back to the agent. */
 export interface AgentModel {

@@ -21,11 +21,12 @@ export interface ContainerRuntime {
    * fails. `still`: its commit guard, asked right before the command is spawned: refused, nothing runs (`fenced`).
    */
   /**
-   * `frozen`: a backup froze the VM (before, or while it ran): nothing failed, it is not now (infra/freezes.ts).
+   * `frozen`: a backup froze the VM (before, or while it ran): nothing failed, it is not now (infra/freezes.ts); before
+   * it ran, `unrun` too: nothing was spawned.
    * `lasting`: its outcome is the only copy of something (a sign-in renewal's new tokens): a `cancel()` spares it, its
    * own timeout bounds it.
    */
-  exec(container: string, command: string[], stdin?: string, timeoutMs?: number, still?: CommitGuard, options?: { lasting?: boolean }): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true }>;
+  exec(container: string, command: string[], stdin?: string, timeoutMs?: number, still?: CommitGuard, options?: { lasting?: boolean }): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true; unrun?: true }>;
   /** Runs an interactive command in a container on the caller's terminal; resolves to its exit code. */
   attach(container: string, command: string[]): Promise<number>;
   /** A container by name (running or not, Household's or not), or undefined when there is none. */

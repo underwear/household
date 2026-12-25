@@ -3,7 +3,7 @@ import { parsePlaceKey } from "../core/channels";
 import { effectivePetHome } from "../core/household";
 import { fetched } from "../core/attachment";
 import { block, CLOCK_TAG, tagFreeJson } from "../core/tags";
-import type { Exec, ScreenDialog, SendResult } from "../core/agent";
+import { sendRecord, type Exec, type ScreenDialog, type SendResult } from "../core/agent";
 import type { AgentEvent, DialogKind, TurnProgress } from "../core/agent-events";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -1364,6 +1364,7 @@ export class Delivery {
         for (const message of scheduled) this.mark(message, "dispatching");
         box.awaiting.push(...scheduled);
         let result: SendResult;
+        let record: ReturnType<typeof sendRecord> | undefined;
         try {
           const agent = box.agent;
           const sessionEpoch = box.sessionEpoch;
@@ -1371,7 +1372,8 @@ export class Delivery {
           const active = () => this.boxes.get(key(house, pet)) === box && box.agent === agent && box.sessionEpoch === sessionEpoch &&
             !this.paused(key(house, pet)) && !this.restarting.has(key(house, pet)) && !this.heldForRelaunch(key(house, pet)) && !this.deliveryPolicy?.(house, pet).blocked;
           const canWait = () => active() && box.inbox.activity !== "dialog";
-          result = await agent.send(this.execIn(house, pet), typed.text, () => canWait() && (!needsIdle || box.inbox.activity === "idle"), needsIdle ? {
+          record = sendRecord(this.execIn(house, pet));
+          result = await agent.send(record.exec, typed.text, () => canWait() && (!needsIdle || box.inbox.activity === "idle"), needsIdle ? {
             canWait,
             accepted: () => typed.accepted === true,
             recoverIdle: async probe => {
@@ -1387,6 +1389,10 @@ export class Delivery {
             result = { status: "stuck", reason: "scheduled submission failed; outcome uncertain" };
           }
         }
+        // Stuck only because a command was refused before it ran (a backup froze the VM, a fence), with nothing typed yet
+        // (`sendRecord`): kept for a retry after it, never failed. Once anything was typed, stuck stands.
+        const unrun = result.status === "stuck" ? record?.retrySafe() : undefined;
+        if (unrun) result = { status: "refused", reason: unrun === "frozen" ? "its VM is paused for a backup; nothing was typed" : "sending was stopped before anything was typed" };
         if (typed.accepted) result = { status: "sent" };
         box.sending = [];
         if (result.status !== "sent") box.awaiting = box.awaiting.filter(message => !scheduled.includes(message));

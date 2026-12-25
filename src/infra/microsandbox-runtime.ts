@@ -846,10 +846,10 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     return PASSING_STATUS[status] ?? status.toLowerCase();
   }
 
-  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000, still?: CommitGuard, { lasting = false }: { lasting?: boolean } = {}): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true }> {
+  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000, still?: CommitGuard, { lasting = false }: { lasting?: boolean } = {}): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true; unrun?: true }> {
     const freezes = this.options.freezes;
-    // Frozen for a backup: nothing runs in it now, and that is no failure of the VM's (`frozen`).
-    if (freezes?.frozen(name)) return { ok: false, output: "", frozen: true };
+    // Frozen for a backup: nothing runs in it now (`unrun`), and that is no failure of the VM's (`frozen`).
+    if (freezes?.frozen(name)) return { ok: false, output: "", frozen: true, unrun: true };
     const epoch = freezes?.epoch(name);
     freezes?.enter(name);
     let result: RunResult;

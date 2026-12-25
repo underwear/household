@@ -724,8 +724,8 @@ test("a command into a VM a backup froze is not run, and one that ran across a f
   } });
   freezes.freeze("pet");
   const before = env.calls.length;
-  expect(await runtime.exec("pet", ["true"])).toEqual({ ok: false, output: "", frozen: true });
-  expect(env.calls.length).toBe(before); // nothing spawned
+  expect(await runtime.exec("pet", ["true"])).toEqual({ ok: false, output: "", frozen: true, unrun: true });
+  expect(env.calls.length).toBe(before); // nothing spawned, and it says so (`unrun`): a send may be retried
   expect(() => runtime.spawnStream(["exec", "pet"], "pet")).toThrow(FrozenError);
   freezes.thaw("pet");
   // In flight as the freeze came: as hung as the VM, said `frozen`, whatever msb said.
@@ -734,6 +734,6 @@ test("a command into a VM a backup froze is not run, and one that ran across a f
   expect(freezes.inFlight("pet")).toBe(1);
   freezes.freeze("pet");
   release();
-  expect(await running).toEqual({ ok: false, output: "", frozen: true });
+  expect(await running).toEqual({ ok: false, output: "", frozen: true }); // spawned: no `unrun`, its input may have landed
   expect(freezes.inFlight("pet")).toBe(0);
 });
