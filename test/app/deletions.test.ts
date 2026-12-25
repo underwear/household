@@ -739,7 +739,7 @@ test("what each removal says, resource by resource: never both gone unless both 
   // A local plugin whose code was removed is said to be removed (never off): its rows wait for it to be added back.
   expect(removalLines("bot 'a' removed", "work", { later: ["Memory", "demo"], laterPlugins: [{ id: "memory", label: "Memory" }, { id: "demo", label: "demo", removed: true }] }).slice(-2)).toEqual([
     "plugin Memory is off: what it keeps of the deleted bot is archived and cleared when it is next on (`house plugin pending memory`)",
-    "plugin demo was removed: what it keeps of the deleted bot is archived and cleared when it is added back (`house plugin pending demo`)",
+    "plugin demo was removed: what it keeps of the deleted bot is archived and cleared when it is added back (`house plugin add <folder>`)",
   ]);
 });
 

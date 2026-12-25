@@ -36,13 +36,13 @@ export async function written(write: Promise<unknown>): Promise<string | undefin
  */
 function laterText(view: WriteView): string {
   const plugins: { id?: string; label: string; removed?: true }[] = view.laterPlugins ?? (view.later ?? []).map((label) => ({ label }));
-  const said = (group: { id?: string; label: string }[], removed: boolean) => {
+  const said = (group: { label: string }[], removed: boolean) => {
     if (group.length === 0) return "";
     const one = group.length === 1;
     const now = removed ? `${one ? "was" : "were"} removed` : `${one ? "is" : "are"} off`;
-    // A removed one is added back on this computer only (`house plugin add`): what waits for it, by the command.
-    const where = removed ? group.map(({ id }) => `\`house plugin pending ${id ?? "<id>"}\``).join(", ") : "Settings → Plugins";
-    return ` ${group.map(({ label }) => `Plugin ${label}`).join(", ")} ${now}: what ${one ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${one ? "it is" : "each is"} ${removed ? "added back" : "next on"} (${where}).`;
+    // A removed one is added back on this computer only, with the CLI (the admin doesn't list it any more).
+    const when = removed ? "added back on this computer (house plugin add)" : "next on (Settings → Plugins)";
+    return ` ${group.map(({ label }) => `Plugin ${label}`).join(", ")} ${now}: what ${one ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${one ? "it is" : "each is"} ${when}.`;
   };
   return said(plugins.filter((plugin) => !plugin.removed), false) + said(plugins.filter((plugin) => plugin.removed), true);
 }

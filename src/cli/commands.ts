@@ -158,7 +158,8 @@ export function laterLines(plugins: readonly { id?: string; label: string; remov
 
 /**
  * The plugins that are off (or whose code was `removed`) and keep bots' data: what they keep of a deleted bot is finished
- * when each is next on (added back, for a removed one).
+ * when each is next on (added back, for a removed one: `house plugin pending` knows only installed plugins, so the way is
+ * `house plugin add`).
  */
 export function laterLine(plugins: readonly { id?: string; label: string }[], removed = false): string {
   const named = plugins.map(({ label }) => `plugin ${label}`).join(", ");
@@ -166,8 +167,8 @@ export function laterLine(plugins: readonly { id?: string; label: string }[], re
   // What it waits for, by each plugin's id (an older Household gave only labels: then the command as a pattern).
   const ids = plugins.map(({ id }) => id).filter((id): id is string => id !== undefined);
   const pending = ids.length === plugins.length ? ids.map((id) => `\`house plugin pending ${id}\``).join(", ") : "`house plugin pending <id>`";
-  const now = removed ? `${one ? "was" : "were"} removed` : `${one ? "is" : "are"} off`;
-  return `${named} ${now}: what ${one ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${one ? "it is" : "each is"} ${removed ? "added back" : "next on"} (${pending})`;
+  if (removed) return `${named} ${one ? "was" : "were"} removed: what ${one ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${one ? "it is" : "each is"} added back (\`house plugin add <folder>\`)`;
+  return `${named} ${one ? "is" : "are"} off: what ${one ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${one ? "it is" : "each is"} next on (${pending})`;
 }
 
 /** A date as the CLI writes it: the day, in this machine's time zone (2026-12-03). */
