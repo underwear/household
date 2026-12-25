@@ -13,6 +13,12 @@ export const MAX_CALLS_PER_MINUTE = 600;
 /** The most a read's answer may be unless the kind says less, and at most (as JSON, UTF-8). */
 export const DEFAULT_MAX_RESULT_BYTES = 256 * 1024;
 export const MAX_RESULT_BYTES = 1024 * 1024;
+/**
+ * How long each async call into a connector may take (§3.1: deadlines on async calls only; synchronous ones are timed
+ * for the log, never cut off). Flows' provider steps (authorize is synchronous) share `flow`.
+ */
+export const CONNECTOR_DEADLINES_MS = { read: 120_000, prepare: 120_000, recheck: 30_000, execute: 300_000, flow: 30_000, disconnect: 30_000, forget: 30_000 } as const;
+
 /** The longest `notes` a kind may add to its tools' descriptions. */
 export const NOTES_MAX = 1000;
 /** The most operations one kind may declare. */

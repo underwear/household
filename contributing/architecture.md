@@ -758,7 +758,8 @@ call into the plugin through its `run`, async ones under a deadline):
   `accountId`; a fresh flow onto an account already connected drops the old connection's binding and cancels what waited
   on it once the plugin no longer lists it. `ctx.connectors` only narrows (`removed`) or renames (`relabel`).
 - **Tools and the pipeline**: `household_connectors_<kind>_{accounts,operations,request}`, core's descriptions with
-  the kind's `notes`, a tool provider per kind and activation. A request: the caller from the relay's identity
+  the kind's `notes`, a tool provider per kind and activation. The deadlines of async calls are
+  `CONNECTOR_DEADLINES_MS` (`core/connector-contract.ts`). A request: the caller from the relay's identity
   (`connectorOwner`), its binding at the live incarnation, the operation and a strict parse, the connection as the
   plugin lists it (`needsReconnect`, the service), the budget (`callsPerMinute`, bursts of 10); a read's answer capped at
   `maxResultBytes` and fenced; a write through the access and the writable service, the plugin's synchronous `validate`

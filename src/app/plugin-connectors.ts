@@ -3,7 +3,7 @@ import { NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor
 import { connectorOwner, profileOf } from "../core/agent-profile";
 import { chosenIncarnations, connectionCallers, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { callbackParams, callbackPath, checkedAuthorizeUrl, checkedDeviceStart, checkedNewConnection, checkedPaste, CONNECTION_ID, CONNECTOR_KIND_SEGMENT, FLOW_CAP, FLOW_TTL_MS, flowFieldsSchema, oauthCookie, oauthCookieName, secretFieldKeys, type ConnectFlowView, type FlowView, type PluginConnectionView } from "../core/connect-flows";
-import { DEFAULT_CALLS_PER_MINUTE, DEFAULT_MAX_RESULT_BYTES } from "../core/connector-contract";
+import { CONNECTOR_DEADLINES_MS, DEFAULT_CALLS_PER_MINUTE, DEFAULT_MAX_RESULT_BYTES } from "../core/connector-contract";
 import { connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { ConnectorAccount, ConnectorSummary } from "../core/connectors";
 import { HouseholdError } from "../core/errors";
@@ -37,8 +37,6 @@ import { cookieValue, sessionCookieName } from "./web-auth";
  *   forgotten through the plugin (`connector_pending` while it is off).
  */
 
-/** How long each of a connector's calls may take (§3.1: deadlines on async calls only). */
-export const CONNECTOR_DEADLINES_MS = { read: 120_000, prepare: 120_000, recheck: 30_000, execute: 300_000, flow: 30_000, disconnect: 30_000, forget: 30_000 } as const;
 /** The most a file a connector reads from a bot's outbox may be (as Household's own connectors read). */
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
