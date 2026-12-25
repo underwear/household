@@ -159,7 +159,7 @@ export function useHarnessForm(agents: HarnessView[], keys: KeyView[], pet?: Pic
     : !currentCatalog?.data ? "Loading models…"
     : currentCatalog.data.source === "live" ? undefined
     : currentCatalog.data.source === "cache" ? "Cached list."
-    : "No list yet: start a Codex bot with this key, or enter an ID.";
+    : `No list yet: start a ${agent.label} bot with this key, or enter an ID.`;
   const modelDescription = currentCatalog?.data?.models.find(({ id }) => id === model)?.description;
   const fitting = fittingFor(agent?.providers);
   const none = fitting.length === 0 ? `No ${agent?.providers.join(" or ") ?? ""} key yet (add one under Keys)` : "Choose a key…";
