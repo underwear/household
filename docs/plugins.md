@@ -63,6 +63,25 @@ does enforce, whatever a plugin does with what it is given, is the protection ag
 pretend to be someone else, reach hosts you haven't allowed, approve its own changes, or forge Household's notes
 through a plugin.
 
+### A plugin that connects outward
+
+A plugin that talks to a service on the internet (a messenger's or a provider's API) names the hosts it connects to,
+and you see them before you add it ("connects from this computer to: api.example.org"). Household then carries its
+requests only to those hosts, only over https (or wss, for a live connection), and only to addresses on the public
+internet: never to this computer, your local network, a cloud's metadata address or anything that resolves to one, and
+never by way of a redirect that leads there or to a host it didn't name. When a request is redirected to another host,
+its credentials (`Authorization`, cookies) are not sent along. A plugin's error names only the host it tried, never the
+rest of the address, where some services carry a token.
+
+This matters because bots hand plugins addresses and identifiers: whatever a bot says, a plugin's requests can't be
+turned against Household itself or the machines around it. A plugin may name a host with a wildcard
+(`*.example.org`), but never one under which anyone can register a name (`*.co.uk`, a hosting service's shared domain):
+your tokens would go to whoever registered it. The plugins that ship with Household name each host exactly.
+
+Household's own connections for plugins ignore the `HTTP_PROXY` and `HTTPS_PROXY` environment variables: they go
+straight to the host they were checked for. As above, this guards what plugins are *given*; a local plugin's own code
+could still reach the network by itself, which is why you add only code you trust.
+
 Household never adds a plugin from a folder a bot can write to (a shared folder a bot has write access to), from bots'
 own homes, or from Household's own folders.
 

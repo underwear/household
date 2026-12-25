@@ -11,7 +11,8 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { GRANT_WORDS, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { grantWords, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginNet, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { formatOutboundEntry } from "../core/outbound";
 import { ManifestError, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -25,6 +26,9 @@ import type { LocalLoad } from "./plugin-loader";
 import type { StartMarker } from "./plugin-breaker";
 import { pluginSwitch, type ToolProvider } from "./agent-routes";
 import type { BotDataHook } from "./bot-data";
+import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
+import { pinnedDialer } from "../infra/outbound";
+import { ownAddresses, systemResolve } from "../infra/public-resolve";
 
 /*
  * The plugin host (p3-design.md §3): which plugins there are (bundled ones from the registry, local ones from their
@@ -324,6 +328,12 @@ export interface PluginHostDeps {
   callerOf?: CallerOf;
   timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number }>;
   now?: () => number;
+  /**
+   * What plugins' `ctx.net.fetch` and `ctx.net.socket` connect with (grant `outbound`): the system's resolver, this
+   * machine's addresses and the pinned dialer unless given. Tests replace the resolver and the dialer only, below the
+   * rules; `origins` are `HOUSEHOLD_OUTBOUND_ORIGINS`'.
+   */
+  outbound?: Partial<OutboundIO>;
 }
 
 /**
@@ -483,11 +493,26 @@ export class PluginHost {
   /** The plugins whose pending rows are being drained now (`drainOnce`). */
   private readonly draining = new Set<string>();
   private readonly lib = pluginLib();
+  /** What each plugin's `ctx.net` dispatched and refused since the start, across its activations. */
+  private readonly ledgers = new Map<string, OutboundLedger>();
+  private readonly outbound: OutboundIO;
   private recordsProblem: string | undefined;
   private readonly now: () => number;
 
   constructor(private readonly deps: PluginHostDeps) {
     this.now = deps.now ?? Date.now;
+    this.outbound = {
+      resolve: deps.outbound?.resolve ?? systemResolve,
+      ownAddresses: deps.outbound?.ownAddresses ?? ownAddresses,
+      dialer: deps.outbound?.dialer ?? pinnedDialer(),
+      origins: deps.outbound?.origins ?? new Map(),
+      ...(deps.outbound?.resolveTimeoutMs === undefined ? {} : { resolveTimeoutMs: deps.outbound.resolveTimeoutMs }),
+    };
+  }
+
+  /** What `id`'s `ctx.net` dispatched and refused since the start (none when it never connected). */
+  outboundLedger(id: string): OutboundLedger {
+    return { ...(this.ledgers.get(id) ?? { dispatched: 0, refused: 0 }) };
   }
 
   private timeout(kind: "describe" | "activate" | "deactivate" | "inFlight"): number {
@@ -1187,9 +1212,39 @@ export class PluginHost {
         },
       },
       ...(manifest.grants.includes("storage") && this.deps.storage ? { storage: this.storageOf(entry, activation) } : {}),
-      ...(manifest.grants.includes("listen") ? { net: { listen: (bind: string, port: number, fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options?: ListenOptions) => { live(); return this.listen(entry, activation, bind, port, fetch, options); } } } : {}),
+      ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, live) } : {}),
     };
     return ctx;
+  }
+
+  /** `ctx.net`: `listen` with the grant `listen`, `fetch` and `socket` with the grant `outbound` (app/plugin-net.ts). */
+  private netOf(entry: Entry, activation: Activation, live: () => void): PluginNet {
+    const { gen } = activation;
+    const manifest = entry.manifest!;
+    const net: PluginNet = {};
+    if (manifest.grants.includes("listen")) {
+      net.listen = (bind: string, port: number, fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options?: ListenOptions) => { live(); return this.listen(entry, activation, bind, port, fetch, options); };
+    }
+    if (manifest.grants.includes("outbound")) {
+      let ledger = this.ledgers.get(entry.id);
+      if (!ledger) this.ledgers.set(entry.id, ledger = { dispatched: 0, refused: 0 });
+      const outbound = pluginNet({
+        label: entry.label,
+        entries: manifest.outbound ?? [],
+        alive: () => gen.alive,
+        onEnd: (fn) => gen.onEnd(fn),
+        offWords: () => offWords(entry.label),
+        redact: (text) => this.deps.redact(text),
+        enter: (what, fn) => {
+          if (!gen.alive) return;
+          try { this.call(entry.id, gen, what, fn); } catch { /* its failure is logged with a ref by `call`; the socket goes on */ }
+        },
+        ledger,
+      }, this.outbound);
+      net.fetch = outbound.fetch;
+      net.socket = outbound.socket;
+    }
+    return Object.freeze(net);
   }
 
   /**
@@ -1912,7 +1967,7 @@ export class PluginHost {
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
         source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : {}),
-        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: GRANT_WORDS[grant] })),
+        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, (manifest?.outbound ?? []).map(formatOutboundEntry)) })),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
         ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
