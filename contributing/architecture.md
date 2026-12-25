@@ -852,8 +852,9 @@ change them in the repository. Calling details of a tool belong in its MCP descr
   (`.github/workflows/release.yml`).
 - **A release whose images job refuses an existing tag.** Rerunning a release (failed jobs or all of them), or
   running `images.yml` again for the same tag at the same commit, keeps what is there: those images are attested at
-  that commit. It refuses a `household-agent-*:<tag>` (or `<tag>-<arch>`) tag that is not: one pushed from another
-  commit (the tag moved, a dry run at another commit), by an older workflow without attestations, or by hand. Then
+  that commit. It refuses a `household-agent-*:<tag>` tag that is not: one pushed from another commit (the tag moved, a
+  dry run at another commit), by an older workflow without attestations, or by hand; and a `<tag>-<arch>` tag attested
+  at another commit (one with no valid attestation at all is simply built over). Then
   either bump the patch version and tag again (the safe way: nothing published is touched), or, only when no release
   of that tag was ever published and nothing installed can have pulled it, delete those tags (and their per-arch
   tags) from the GHCR packages by hand and run again. Never delete a tag or an untagged manifest of a published

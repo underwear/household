@@ -5,14 +5,17 @@ name: Images
 # (scripts/image-lock.ts, scripts/build-release.ts) so that Household pulls them by digest only and checks what it got
 # (src/app/agent-images.ts). Run by the release, or by hand (from a branch whose head the tag names) for a tag with none.
 #
-# A tag that exists already is never pushed over. It is taken as this release's, on any run (a rerun of all jobs,
+# A tag that exists already is never pushed over (save a per-arch tag with no valid attestation, below). It is taken
+# as this release's, on any run (a rerun of all jobs,
 # which drops the earlier attempt's artifacts, or a new run of the same tag at the same commit), only when every arch
 # of it has provenance attested by images.yml of this repository at the tag's commit on GitHub's runners, and is
 # labelled with that commit: write access to the registry alone cannot make that. A tag of another commit is refused,
 # since its attestations name that commit. Where more is known it must agree too: this run's own digests (artifacts an
 # earlier attempt left) and, for a dispatch on a released tag, that release's release-images.json. A leg whose
-# per-arch tag is attested at this commit is kept, not built again; a merge whose tag is exactly the legs' digests is
-# kept, the index it made or kept recorded for the lock. These rules hold for this workflow file only: an older
+# per-arch tag is attested at this commit is kept, not built again; one with no valid attestation at all (its
+# attestation failed, or it was pushed by hand) is built over, since nothing adopts an unattested digest; one attested
+# at another commit is refused. A merge whose tag is exactly the legs' digests is kept, the index it made or kept
+# recorded for the lock. These rules hold for this workflow file only: an older
 # images.yml dispatched at an older ref follows its own.
 #
 # Every action is pinned by commit (its version in the comment), buildx and BuildKit by version and digest. Nothing

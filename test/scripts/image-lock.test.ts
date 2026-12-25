@@ -11,7 +11,7 @@ const REGISTRY = "ghcr.io/underwear";
 const IMAGE = "household-agent-a";
 
 /** An arch slot: its manifest and config digests, the commit it is labelled with, and what its config says it is. */
-type Arch = { manifest: string; config: string; revision?: string; architecture?: string };
+type Arch = { manifest: string; config: string; revision?: string; architecture?: string; os?: string };
 type Image = { index?: string; arches: Record<string, Arch>; extra?: { architecture: string; os: string }[]; legs?: Record<string, string> };
 
 /**
@@ -41,7 +41,7 @@ function registry(images: Record<string, Image>, failing?: string): ImageTools &
     if (!slot) return missing;
     const [name, arch] = slot;
     if (flag === "--raw") return { ok: true, stdout: JSON.stringify({ schemaVersion: 2, config: { mediaType: "application/vnd.oci.image.config.v1+json", digest: arch.config, size: 1 }, layers: [] }), stderr: "" };
-    return { ok: true, stdout: JSON.stringify({ architecture: arch.architecture ?? name, os: "linux", config: { Labels: arch.revision ? { [REVISION_LABEL]: arch.revision } : null } }), stderr: "" };
+    return { ok: true, stdout: JSON.stringify({ architecture: arch.architecture ?? name, os: arch.os ?? "linux", config: { Labels: arch.revision ? { [REVISION_LABEL]: arch.revision } : null } }), stderr: "" };
   }) as ImageTools & { asked: string[][] };
   tools.asked = asked;
   return tools;
@@ -53,12 +53,13 @@ function registry(images: Record<string, Image>, failing?: string): ImageTools &
  */
 function attestations(provenance: Record<string, { commit: string; signer?: string; subject?: string; runner?: string; name?: string }>): Attest & { asked: string[] } {
   const asked: string[] = [];
-  const attest = (async (ref: string, commit: string) => {
+  const attest = (async (ref: string, commit?: string) => {
     asked.push(ref);
     const digest = ref.slice(ref.indexOf("@") + 1);
     const found = Object.hasOwn(provenance, digest) ? provenance[digest] : undefined;
-    // gh itself refuses a source digest other than the one asked for (`--source-digest`); a lying answer is tested apart.
-    if (!found || found.commit !== commit) return { ok: false, stdout: "", stderr: "Error: verifying with issuer \"sigstore.dev\": no matching attestations\n" };
+    // gh itself refuses a source digest other than the one asked for (`--source-digest`, when asked); a lying answer is
+    // tested apart.
+    if (!found || (commit !== undefined && found.commit !== commit)) return { ok: false, stdout: "", stderr: "Error: verifying with issuer \"sigstore.dev\": no matching attestations\n" };
     const certificate = { sourceRepositoryDigest: found.commit, buildSignerURI: `https://github.com/${found.signer ?? SIGNER_WORKFLOW}@refs/tags/v1.2.3`, sourceRepositoryURI: "https://github.com/underwear/household", runnerEnvironment: found.runner ?? "github-hosted" };
     const name = found.name ?? ref.slice(0, ref.indexOf("@"));
     return { ok: true, stdout: JSON.stringify([{ attestation: {}, verificationResult: { signature: { certificate }, statement: { subject: [{ name, digest: { sha256: (found.subject ?? digest).slice(7) } }] } } }]), stderr: "" };
@@ -111,6 +112,10 @@ test("check: refused when the index has an extra or a missing platform, or a slo
   // The index's platform fields are not attested: the arm64 manifest listed as amd64 (and so as both) is caught by its config.
   const swapped: Image = { index: D("0"), arches: { amd64: { manifest: D("3"), config: D("4"), revision: COMMIT, architecture: "arm64" }, arm64: { manifest: D("1"), config: D("2"), revision: COMMIT, architecture: "amd64" } } };
   await expect(of(swapped)).rejects.toThrow(`${REGISTRY}/${IMAGE}@${D("3")} is listed as linux/amd64, but its config says linux/arm64`);
+  // The right arch for another system is no linux image.
+  const windows = built(COMMIT);
+  windows.arches.amd64 = { ...windows.arches.amd64!, os: "windows" };
+  await expect(of(windows)).rejects.toThrow(`${REGISTRY}/${IMAGE}@${D("1")} is listed as linux/amd64, but its config says windows/amd64`);
 });
 
 test("check: refused when this run's digests or the release's lock are another image, or its label is not the commit's", async () => {
@@ -141,14 +146,23 @@ test("attested: every verified attestation must name the commit, images.yml of t
   await expect(attested(async () => ({ ok: true, stdout: "[]", stderr: "" }), `${REGISTRY}/${IMAGE}`, D("1"), COMMIT)).rejects.toThrow("provenance: not understood");
 });
 
-test("leg: an arch's tag that does not exist is built; one attested at the commit is kept, on any run; anyone else's is refused", async () => {
+test("leg: an arch's tag that does not exist, or has no valid attestation, is built (over it); one attested at the commit is kept; another commit's or a digest other than this run's is refused", async () => {
   const of = (legs: Record<string, string> | undefined, { dir = digests(), attest = ATTESTED as Attest, revision = COMMIT } = {}) =>
     legDone(registry({ [IMAGE]: { ...built(revision), ...(legs ? { legs } : { legs: {} }) } }), attest, { registry: REGISTRY, tag: "v1.2.3", commit: COMMIT, image: IMAGE, arch: "arm64", digests: dir });
   expect(await of(undefined)).toBeUndefined();
   expect(await of({ arm64: D("3") }, { dir: digests(OURS) })).toBe(D("3"));
   expect(await of({ arm64: D("3") })).toBe(D("3"));
   await expect(of({ arm64: D("8") }, { dir: digests(OURS) })).rejects.toThrow(`${D("8")}, not the ${D("3")} this run pushed`);
-  await expect(of({ arm64: D("3") }, { attest: attestations({ [D("3")]: { commit: OTHER } }) })).rejects.toThrow(`${REGISTRY}/${IMAGE}:v1.2.3-arm64 exists already and is not this release's: ${REGISTRY}/${IMAGE}@${D("3")}: no provenance attested`);
+  // Attested at another commit: another release's, never pushed over.
+  await expect(of({ arm64: D("3") }, { attest: attestations({ [D("3")]: { commit: OTHER } }) })).rejects.toThrow(`${REGISTRY}/${IMAGE}:v1.2.3-arm64 exists already, attested at commit ${OTHER}, not ${COMMIT}: another release's images are never pushed over`);
+  // No valid attestation at all (an attestation that failed, a tag pushed by hand, one by another workflow or runner,
+  // or under another image's name): built and pushed over, since nothing adopts an unattested digest.
+  expect(await of({ arm64: D("3") }, { attest: attestations({}) })).toBeUndefined();
+  expect(await of({ arm64: D("3") }, { attest: attestations({ [D("3")]: { commit: OTHER, signer: "someone/household/.github/workflows/images.yml" } }) })).toBeUndefined();
+  expect(await of({ arm64: D("3") }, { attest: attestations({ [D("3")]: { commit: OTHER, runner: "self-hosted" } }) })).toBeUndefined();
+  expect(await of({ arm64: D("3") }, { attest: attestations({ [D("3")]: { commit: OTHER, name: `${REGISTRY}/household-agent-b` } }) })).toBeUndefined();
+  // Still refused when this run pushed another digest under it, attested or not.
+  await expect(of({ arm64: D("8") }, { dir: digests(OURS), attest: attestations({}) })).rejects.toThrow(`${D("8")}, not the ${D("3")} this run pushed`);
   await expect(of({ arm64: D("3") }, { revision: OTHER })).rejects.toThrow(`exists already, labelled with ${OTHER}, not ${COMMIT}`);
   // The amd64 manifest under the arm64 tag: its config says amd64.
   await expect(of({ arm64: D("1") })).rejects.toThrow(`is listed as linux/arm64, but its config says linux/amd64`);
@@ -226,6 +240,12 @@ test("gh attestation verify is asked for this repository's images.yml, the commi
     "gh", "attestation", "verify", `oci://${REGISTRY}/${IMAGE}@${D("1")}`,
     "--repo", "underwear/household", "--signer-workflow", "underwear/household/.github/workflows/images.yml",
     "--source-digest", COMMIT, "--deny-self-hosted-runners", "--format", "json",
+  ]);
+  // Asked without a commit (which commit is a leftover tag of?), the rest stays.
+  expect(ghAttestArgv(`${REGISTRY}/${IMAGE}@${D("1")}`)).toEqual([
+    "gh", "attestation", "verify", `oci://${REGISTRY}/${IMAGE}@${D("1")}`,
+    "--repo", "underwear/household", "--signer-workflow", "underwear/household/.github/workflows/images.yml",
+    "--deny-self-hosted-runners", "--format", "json",
   ]);
 });
 

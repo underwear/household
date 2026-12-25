@@ -12,7 +12,8 @@
 //     not exist yet; refuses (exit 1) a tag that exists and is not adopted.
 //   leg <registry> <tag> <commit> <image> <arch> --digests <dir>
 //     `skip=true` and `digest=` when the arch's tag exists and is attested at <commit> (and is this run's digest, when it
-//     has one), `skip=false` when it does not exist; refuses any other.
+//     has one), `skip=false` when it does not exist or has no valid attestation (built and pushed over); refuses one
+//     that is not this run's digest, or is attested at another commit.
 //   merged <registry> <tag> <image> --digests <dir>
 //     `exists=true` and `index=` when the image's tag exists and its index names exactly this run's two leg digests (each
 //     built or kept attested by its leg), `exists=false` when it does not exist (the legs' digests checked to be
@@ -27,8 +28,8 @@ import { DIGEST, formatImageLock, IMAGE_ARCHES, parseImageLock, type ImageArch, 
 
 type Answer = { ok: boolean; stdout: string; stderr: string };
 export type ImageTools = (args: string[]) => Promise<Answer>;
-/** `gh attestation verify` of `ref` (`<repository>@<digest>`), requiring the source commit `commit`. */
-export type Attest = (ref: string, commit: string) => Promise<Answer>;
+/** `gh attestation verify` of `ref` (`<repository>@<digest>`), requiring the source commit `commit` when given. */
+export type Attest = (ref: string, commit?: string) => Promise<Answer>;
 
 /** The repository and workflow whose attestations alone count. */
 export const SOURCE_REPO = "underwear/household";
@@ -42,8 +43,8 @@ const spawned = async (command: string[]): Promise<Answer> => {
 };
 /** `docker buildx imagetools inspect …`, as CI runs it. */
 export const dockerImageTools: ImageTools = (args) => spawned(["docker", "buildx", "imagetools", "inspect", ...args]);
-/** `gh attestation verify`, as CI runs it: images.yml of this repository, at `commit`, on GitHub's runners. */
-export const ghAttestArgv = (ref: string, commit: string): string[] => ["gh", "attestation", "verify", `oci://${ref}`, "--repo", SOURCE_REPO, "--signer-workflow", SIGNER_WORKFLOW, "--source-digest", commit, "--deny-self-hosted-runners", "--format", "json"];
+/** `gh attestation verify`, as CI runs it: images.yml of this repository, at `commit` (any, when none), on GitHub's runners. */
+export const ghAttestArgv = (ref: string, commit?: string): string[] => ["gh", "attestation", "verify", `oci://${ref}`, "--repo", SOURCE_REPO, "--signer-workflow", SIGNER_WORKFLOW, ...(commit ? ["--source-digest", commit] : []), "--deny-self-hosted-runners", "--format", "json"];
 export const ghAttest: Attest = (ref, commit) => spawned(ghAttestArgv(ref, commit));
 
 const digest = z.string().regex(DIGEST);
@@ -135,6 +136,21 @@ export async function attested(attest: Attest, repository: string, manifestDiges
 }
 
 /**
+ * The commits at which `<repository>@<digest>` has provenance verified as images.yml of this repository on GitHub's
+ * runners, under this image's name and digest, whatever the commit; none when it has none (or it cannot be told).
+ */
+export async function attestedAt(attest: Attest, repository: string, manifestDigest: string): Promise<string[]> {
+  const answer = await attest(`${repository}@${manifestDigest}`);
+  if (!answer.ok) return [];
+  let entries: z.infer<typeof verified>;
+  try { entries = parse(verified, answer.stdout, repository); } catch { return []; }
+  const hex = manifestDigest.slice("sha256:".length);
+  return entries.map(({ verificationResult: result }) => result).filter((result) =>
+    result.signature.certificate.buildSignerURI.startsWith(`https://github.com/${SIGNER_WORKFLOW}@`) && result.signature.certificate.runnerEnvironment === "github-hosted"
+    && result.statement.subject.some((subject) => subject.name === repository && subject.digest.sha256 === hex)).map((result) => result.signature.certificate.sourceRepositoryDigest);
+}
+
+/**
  * This run's digest of an image's arch (`<dir>/<image>-<arch>`, what its leg pushed) or of its index (`<dir>/<image>-index`,
  * what its merge made or kept), when there is one; a file that holds anything else throws.
  */
@@ -187,8 +203,10 @@ export async function published(tools: ImageTools, attest: Attest, { images, ...
 
 /**
  * `leg`: the digest of this arch's tag when it exists already and is attested by images.yml at `commit` and labelled
- * with it (and is this run's digest, when it has one): kept, not built again; undefined when it does not exist. Throws
- * for any other.
+ * with it (and is this run's digest, when it has one): kept, not built again. Undefined when it does not exist, or
+ * exists with no valid attestation at all (a push whose attestation failed, a per-arch tag pushed by hand): built and
+ * pushed over, which is safe since nothing ever adopts an unattested digest. Throws for a tag other than this run's own
+ * digest, and for one attested by images.yml at another commit (another release's).
  */
 export async function legDone(tools: ImageTools, attest: Attest, { registry, tag, commit, image, arch, digests }: { registry: string; tag: string; commit: string; image: string; arch: ImageArch; digests: string }): Promise<string | undefined> {
   const ref = `${registry}/${image}:${tag}-${arch}`;
@@ -198,7 +216,12 @@ export async function legDone(tools: ImageTools, attest: Attest, { registry, tag
   const ours = legDigest(digests, image, arch);
   if (ours && ours !== pushed) throw new Error(`${ref} exists already, ${pushed}, not the ${ours} this run pushed: a release's images are never pushed again`);
   const repository = `${registry}/${image}`;
-  await attested(attest, repository, pushed, commit).catch((error: Error) => { throw new Error(`${ref} exists already and is not this release's: ${error.message}`); });
+  const ok = await attested(attest, repository, pushed, commit).then(() => true, () => false);
+  if (!ok) {
+    const other = (await attestedAt(attest, repository, pushed)).find((each) => each !== commit);
+    if (other) throw new Error(`${ref} exists already, attested at commit ${other}, not ${commit}: another release's images are never pushed over`);
+    return undefined;
+  }
   const { revision } = await readArch(tools, repository, pushed, arch);
   if (revision !== commit) throw new Error(`${ref} exists already, labelled with ${revision ?? "no commit"}, not ${commit}`);
   return pushed;
