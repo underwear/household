@@ -37,7 +37,10 @@ export interface OnboardDeps {
   /** What this machine still lacks to run pets (said up front, not a stop). */
   missing(): Promise<string[]>;
   daemonUp(): Promise<boolean>;
+  /** A Household that answers: the running one, else one started in the background and waited for (bounded); throws, in plain words, when it does not come. */
+  ensureDaemon(): Promise<void>;
   notifyDaemon(): Promise<void>;
+  /** Runs Household in this terminal: the last step only (it runs until stopped). */
   startDaemon(): Promise<void>;
 }
 
@@ -201,8 +204,8 @@ async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): P
   const { terminal: t, config } = deps;
   t.say(bold(method.label));
   if (method.input.kind === "claude-signin") {
-    // The sign-in VM is the daemon's: it runs first.
-    if (!(await deps.daemonUp())) await deps.startDaemon();
+    // The sign-in VM is the daemon's: it runs first, started in the background when it does not run yet.
+    await deps.ensureDaemon();
     for (;;) {
       try {
         await deps.claudeSignin(name, t);

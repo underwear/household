@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { cliArgs, normalizeCommand, operands } from "./terminology";
 import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
@@ -38,6 +39,7 @@ import { onboard } from "./onboard";
 import { update } from "./update";
 import { consoleTerminal, hiddenLine } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
+import { ensureDaemon, pluginSetupPath, startDetached } from "./background-daemon";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
@@ -180,16 +182,11 @@ async function startOnboarding(paths: Paths, config: ConfigStore, sources: reado
   const messengers = messengerSetup();
   const read = await withPlugins();
   const daemonUp = async () => (await callControl(paths.socket, "/status")) !== undefined;
-  /**
-   * Where the setup of the plugin whose kind `kind` is answers `what` (`/api/plugins/<id>/setup/…`): a messenger plugin's
-   * setup runs in the daemon (its token asked of its service there), which is started first when it does not run yet.
-   */
-  const setupPath = async (kind: string, what: string) => {
-    const plugin = read.find((each) => each.kinds.includes(kind));
-    if (!plugin?.on) throw new HouseholdError(plugin ? `plugin ${plugin.label} is ${plugin.failed ? "not working (`house plugin ls` says why)" : `off: turn it on first (\`house plugin enable ${plugin.id}\`)`}` : `no messenger sets up channels of kind ${kind}`);
-    if (!(await daemonUp())) await runDaemon(paths);
-    return `/api/plugins/${encodeURIComponent(plugin.id)}/setup/${what}`;
-  };
+  // What onboarding asks of a running Household (a plugin's setup, a Claude sign-in's VM): one started in the background
+  // when none answers, never in this process, which onboarding still needs.
+  const log = join(paths.stateDir, "daemon.log");
+  const ensure = () => ensureDaemon({ up: daemonUp, start: () => startDetached(process.execPath, process.argv, process.env, log), log, say });
+  const setupPath = pluginSetupPath(read, ensure);
   // Core's kinds' checks and the plugins' as they describe them (a token's shape): the daemon asks the service.
   const checks = () => new Map([...channelChecks(), ...registry.checks()]);
   const ref = (household: Household, house: string, index: number) => config.channelRef(household, house, index);
@@ -233,6 +230,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, sources: reado
       return problems;
     },
     daemonUp: async () => (await callControl(paths.socket, "/status")) !== undefined,
+    ensureDaemon: ensure,
     notifyDaemon: () => notifyDaemon(paths),
     startDaemon: () => runDaemon(paths),
   });

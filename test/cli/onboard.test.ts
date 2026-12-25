@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { HouseholdError } from "../../src/core/errors";
 import { knownAgents } from "../../src/app/agents";
 import { configCheck } from "../../src/app/kinds";
 import { withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-kit";
@@ -68,6 +69,7 @@ function setup(overrides: Partial<OnboardDeps> = {}) {
     claudeSetupToken: async () => { calls.push("setup-token"); return true; },
     missing: async () => [],
     daemonUp: async () => false,
+    ensureDaemon: async () => { calls.push("ensure"); },
     notifyDaemon: async () => { calls.push("notify"); },
     startDaemon: async () => { calls.push("start"); },
     ...overrides,
@@ -240,11 +242,18 @@ test("the channel can wait: the bot joins none, and the summary says so", async 
   expect(io.said()).toContain("bot assistant, no channel yet");
 });
 
-test("Enter at the sign-in question: the Claude sign-in, through the daemon (started first), saved as key claude", async () => {
+test("Enter at the sign-in question: the Claude sign-in, through the daemon (brought up in the background first, never in this process), saved as key claude", async () => {
   const { calls, config, run } = setup();
   await run(["", "", ...FIRST.slice(3)]);
-  expect(calls.slice(0, 2)).toEqual(["start", "claude-signin claude"]);
+  expect(calls.slice(0, 2)).toEqual(["ensure", "claude-signin claude"]);
+  expect(calls).not.toContain("start");
   expect((await config.load()).keys).toMatchObject([{ name: "claude", value: "claude-signin:org-1" }]);
+});
+
+test("a Household that does not come up for the Claude sign-in: said in plain words, onboarding stops there, nothing half made", async () => {
+  const { config, run } = setup({ ensureDaemon: async () => { throw new HouseholdError("Household did not answer within 60 s of starting in the background (its log: daemon.log): run `house start` in another terminal, then run `house onboard` again; what is set up so far is kept"); } });
+  await expect(run(["", "", ...FIRST.slice(3)])).rejects.toThrow("run `house start` in another terminal, then run `house onboard` again");
+  expect((await config.load()).keys).toEqual([]);
 });
 
 test("Claude Code here: the wizard offers claude setup-token, then takes the token it printed", async () => {
