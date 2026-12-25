@@ -10,7 +10,7 @@ import { HouseholdError } from "../../core/errors";
 export { SlackBot } from "./bot";
 export { slack, slackPrivate, slackTokenCheck, slackAppTokenCheck, isSlackBotToken, isSlackAppToken } from "./kind";
 export { SlackWebApi } from "./api";
-export { SlackSocketMode } from "./socket";
+export { SlackAppTokenRefused, SlackSocketMode, SlackSocketUnavailable } from "./socket";
 export { checkSlackTokens, resolveSlackDm } from "./setup";
 
 interface Shown { text: string; notice?: boolean; }
@@ -118,6 +118,8 @@ export class SlackChannel implements Channel {
     }
   }
   async ensurePlace(place: Place): Promise<void> { await this.where(place); }
+  /** Why it does not receive now: Slack refused its bot's app-level token. */
+  readerProblem(): string | undefined { return this.bot.problem(); }
   async placeLink(place: Place): Promise<string | undefined> {
     if (this.inInbox(place)) return `https://app.slack.com/client/${this.team}/${this.chat}`;
     const { thread_ts } = await this.where(place);
@@ -297,6 +299,8 @@ export class SlackChannel implements Channel {
     const upload = await this.bot.api.call<{ upload_url: string; file_id: string }>("files.getUploadURLExternal", { filename: attachment.name, length: attachment.bytes.length });
     const url = new URL(upload.upload_url);
     if (url.protocol !== "https:" || !(url.hostname === "files.slack.com" || url.hostname.endsWith(".slack.com")) || url.username || url.password || url.port) throw new Error("Slack upload URL is not trusted");
+    // Slack documents files.slack.com; any host under slack.com is taken, and said once, so QA can confirm the list.
+    this.bot.uploadingTo(url.hostname);
     // The upload URL is authorized by itself: no token goes with it, and a redirect is not followed (it fails).
     const response = await this.bot.transport.fetch(url, { method: "POST", body: new Blob([attachment.bytes as BlobPart]), ...(signal ? { signal } : {}), timeoutMs: 60_000 }).catch(() => { throw new Error("Slack file upload failed"); });
     if (!response.ok) { await response.body?.cancel().catch(() => {}); throw new Error("Slack file upload failed"); }

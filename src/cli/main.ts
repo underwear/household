@@ -31,7 +31,7 @@ import { resolvePaths, type Paths } from "../infra/paths";
 import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalLines, removeChannelLine, runMore } from "./commands";
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
-import { approvalLines, pluginLines, channelLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
+import { approvalLines, pluginLines, channelLines, channelProblemLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { configKeys, deviceSignin, forgetSignin, startCredentialSources, type StartedSource } from "../app/credential-sources";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
@@ -377,6 +377,7 @@ async function status(paths: Paths): Promise<void> {
   for (const pet of report.pets) say(`bot ${pet.house}/${pet.pet}  ${pet.agent}  ${pet.container}  ${pet.state}`);
   for (const line of placementLines(report)) say(line);
   for (const line of channelLines(report)) say(line);
+  for (const line of channelProblemLines(report)) say(line);
   for (const line of keptLines(report)) say(line);
 }
 

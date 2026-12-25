@@ -2,7 +2,7 @@ import type { SlackApi } from "./api";
 import { SlackWebApi } from "./api";
 import type { SlackIdentity } from "./kind";
 import type { SlackPayload } from "./events";
-import { SlackSocketMode, type SocketClient } from "./socket";
+import { SlackAppTokenRefused, SlackSocketMode, type SocketClient } from "./socket";
 import { bunTransport, type SlackTransport } from "./transport";
 export type { SocketClient } from "./socket";
 
@@ -40,6 +40,11 @@ export class SlackBot {
   private identity?: Promise<SlackIdentity>;
   private queue = Promise.resolve();
   private readonly inFlight = new Set<string>();
+  /** The Socket Mode hosts and upload hosts said in the log: each once (QA's list of the hosts Slack hands out). */
+  private readonly socketHosts = new Set<string>();
+  private readonly uploadHosts = new Set<string>();
+  /** Why the socket cannot connect for good now (Slack refused the app-level token), in the owner's words. */
+  private refused?: string;
   constructor(readonly options: SlackBotOptions) {
     this.transport = options.transport ?? bunTransport();
     this.api = options.api ?? new SlackWebApi(options.token, undefined, this.transport);
@@ -50,6 +55,30 @@ export class SlackBot {
       if (this.chats.size) this.options.claimIdentity?.(`${me.team_id}:${me.bot_id}`, this);
       return me;
     }).catch(error => { this.identity = undefined; throw error; });
+  }
+  /** Why this bot's channels do not receive now: Slack refused its app-level token. Undefined: they receive. */
+  problem(): string | undefined { return this.refused; }
+  /** An upload's host, said in the log the first time it is seen. */
+  uploadingTo(host: string): void {
+    if (this.uploadHosts.has(host)) return;
+    this.uploadHosts.add(host);
+    this.options.log.info(`Slack file uploads go to ${host}`);
+  }
+  /** Slack refused the app-level token: said once for as long as it refuses with the same code. */
+  private refusedBy(error: SlackAppTokenRefused): void {
+    const problem = `Slack refused the app-level token (${error.code}): check it`;
+    if (this.refused === problem) return;
+    this.refused = problem;
+    this.options.log.error(problem);
+  }
+  /** A socket is up (on `host`, when the client says): a refusal is over, and a host not seen before is said. */
+  private connected(host: string | undefined): void {
+    if (this.refused) { this.refused = undefined; this.options.log.info("Slack accepts the app-level token again"); }
+    if (host === undefined) return;
+    if (this.socketHosts.has(host)) return;
+    this.socketHosts.add(host);
+    // The host alone (Slack hands out several), never the URL: its ticket opens a socket.
+    this.options.log.info(`Slack Socket Mode connected to ${host}`);
   }
   add(chat: string, handler: SlackChat): void {
     this.chats.set(chat, handler);
@@ -64,6 +93,7 @@ export class SlackBot {
     await socket?.disconnect();
     await this.queue;
     this.identity = undefined;
+    this.refused = undefined;
     this.options.releaseIdentity?.(this);
   }
   private async connect(): Promise<void> {
@@ -77,19 +107,26 @@ export class SlackBot {
       void ack().catch(() => this.options.log.error("Slack acknowledgement failed"));
       void this.take(body).catch(() => this.options.log.error("Slack event delivery failed; no message content logged"));
     });
-    socket.on("error", () => this.options.log.error("Slack connection error; reconnecting"));
+    socket.on("error", (error: unknown) => {
+      if (this.generation !== generation) return;
+      if (error instanceof SlackAppTokenRefused) this.refusedBy(error);
+      else this.options.log.error("Slack connection error; reconnecting");
+    });
+    socket.on("connected", (host: unknown) => { if (this.generation === generation) this.connected(typeof host === "string" ? host : undefined); });
     try {
       await this.me();
       if (this.generation !== generation || !this.chats.size) return;
       await socket.start();
       if (this.generation !== generation) { await socket.disconnect(); return; }
-      // The host alone (Slack hands out several), never the URL: its ticket opens a socket.
-      this.options.log.info(`Slack Socket Mode connected${socket.host ? ` to ${socket.host}` : ""}`);
-    } catch {
+      // A client that says no `connected` (a test's) is said connected here, once.
+      if (socket.host === undefined) { if (this.refused) this.connected(undefined); this.options.log.info("Slack Socket Mode connected"); }
+      else this.connected(socket.host);
+    } catch (error) {
       await socket.disconnect().catch(() => {});
       if (this.generation !== generation) return;
       this.socket = undefined;
-      this.options.log.error("Slack connection failed; check bot/app tokens and Socket Mode. Retrying in 30s");
+      if (error instanceof SlackAppTokenRefused) this.refusedBy(error);
+      else this.options.log.error("Slack connection failed; check bot/app tokens and Socket Mode. Retrying in 30s");
       if (this.chats.size) this.retry = setTimeout(() => { this.retry = undefined; void this.connect(); }, 30_000);
     }
   }

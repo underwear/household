@@ -99,9 +99,10 @@ test("the messenger's requests and frames are the recorded ones, byte for byte",
   stopped = true;
   await waitFor(() => fake.sockets[2]!.closedBy !== undefined);
 
-  // The log names the socket's host now (Slack hands out several), never its URL.
-  expect(infos).toEqual(["Slack Socket Mode connected to 127.0.0.1"]);
-  const run = { ...wire(fake), received, state: Object.fromEntries([...state].sort(([a], [b]) => a.localeCompare(b))), errors, infos: infos.map(info => info.replace(/ to 127\.0\.0\.1$/, "")) };
+  // The log names each socket host once now (three sockets, one host), and the upload host once, never a URL.
+  expect(infos).toEqual(["Slack Socket Mode connected to 127.0.0.1", "Slack file uploads go to files.slack.com"]);
+  const recorded = ["Slack Socket Mode connected"];
+  const run = { ...wire(fake), received, state: Object.fromEntries([...state].sort(([a], [b]) => a.localeCompare(b))), errors, infos: recorded };
   for (const token of [BOT, APP]) {
     expect(JSON.stringify({ errors, infos, received, state: run.state, frames: run.sockets })).not.toContain(token.slice(5));
     expect(run.http.filter(request => request.body.includes(token.slice(5)))).toEqual([]);
@@ -189,7 +190,8 @@ test("Socket Mode: a refusal for good fails the start; a passing one is retried 
   stops.push(() => fake.stop());
   fake.once("apps.connections.open", { ok: false, error: "invalid_auth" });
   const refused = client.socket(APP, fake.api, { client: 300 });
-  await expect(refused.start()).rejects.toBeDefined();
+  // Bounded: a client that retried a refusal for good would wait forever, and this would hang instead of failing.
+  await expect(Promise.race([refused.start(), Bun.sleep(2000).then(() => "still waiting")])).rejects.toThrow("Slack refused the app-level token (invalid_auth)");
   await refused.disconnect();
   expect(fake.sockets).toHaveLength(0);
 

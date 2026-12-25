@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
 import { SlackError, SlackWebApi } from "../../src/channel-adapters/slack/api";
-import { SlackSocketMode } from "../../src/channel-adapters/slack/socket";
+import { SlackAppTokenRefused, SlackSocketMode, SlackSocketUnavailable } from "../../src/channel-adapters/slack/socket";
 import { bunTransport, type SlackSocket, type SlackTransport } from "../../src/channel-adapters/slack/transport";
 import { DownloadRefused } from "../../src/core/channel";
 import { waitFor } from "../helpers";
@@ -36,9 +36,10 @@ test("only transport.ts reaches the network: the Web API, Socket Mode and files 
   const seen: string[] = [];
   const real = bunTransport();
   const files = (url: string | URL) => String(url).replace("https://files.slack.com", `http://127.0.0.1:${fake.port}`);
+  fake.on("apps.connections.open", () => ({ ok: true, url: "wss://wss-primary.slack.com/link/?ticket=t1&app_id=ATEST" }));
   const transport: SlackTransport = {
     fetch(url, init) { seen.push(`fetch ${new URL(String(url)).pathname}`); return real.fetch(files(url).replace("https://slack.com/api/", fake.api), init); },
-    socket(url) { seen.push(`socket ${new URL(url).pathname}`); return real.socket(url); },
+    socket(url) { seen.push(`socket ${new URL(url).host}${new URL(url).pathname}`); return real.socket(url.replace("wss://wss-primary.slack.com", `ws://127.0.0.1:${fake.port}`)); },
   };
   const infos: string[] = [];
   const bot = new SlackBot({ token: BOT, appToken: APP, state: new Map(), log: { info: message => infos.push(message), error() {} }, transport });
@@ -48,8 +49,8 @@ test("only transport.ts reaches the network: the Web API, Socket Mode and files 
   await waitFor(() => infos.length === 1);
   await channel.sendAttachment({ id: "inbox", kind: "house-inbox", title: "Inbox" }, { kind: "document", name: "a.txt", bytes: new Uint8Array([1]) });
   await channel.download({ kind: "document", file: "slack.TTEST.DTEST.file.F0FILE1" as never, size: 1 }, new AbortController().signal);
-  expect(seen).toEqual(["fetch /api/auth.test", "fetch /api/apps.connections.open", "socket /link/", "fetch /api/conversations.info", "fetch /api/files.getUploadURLExternal", "fetch /upload/v1/CwABAAAAXgo", "fetch /api/files.completeUploadExternal", "fetch /api/files.info", "fetch /files-pri/TTEST-F0FILE1/download/a.txt"]);
-  expect(infos).toEqual(["Slack Socket Mode connected to 127.0.0.1"]);
+  expect(seen).toEqual(["fetch /api/auth.test", "fetch /api/apps.connections.open", "socket wss-primary.slack.com/link/", "fetch /api/conversations.info", "fetch /api/files.getUploadURLExternal", "fetch /upload/v1/CwABAAAAXgo", "fetch /api/files.completeUploadExternal", "fetch /api/files.info", "fetch /files-pri/TTEST-F0FILE1/download/a.txt"]);
+  expect(infos).toEqual(["Slack Socket Mode connected to wss-primary.slack.com", "Slack file uploads go to files.slack.com"]);
 }, 10_000);
 
 test("a socket as ctx.net offers it (no ping frames) still starts, acks, reconnects and stops", async () => {
@@ -88,7 +89,10 @@ test("a refusal for good while running is an error event, and the client keeps t
   fake.once("apps.connections.open", { ok: false, error: "invalid_auth" }, new Response("down", { status: 503 }));
   fake.sockets[0]!.ws.close(1001);
   await waitFor(() => fake.sockets.length === 2, 3000);
-  expect(errors.map(String)).toEqual(["Error: Slack refused Socket Mode: invalid_auth", "Error: Slack could not be asked for a Socket Mode connection"]);
+  expect(errors.map(String)).toEqual(["Error: Slack refused the app-level token (invalid_auth)", "Error: Slack could not be asked for a Socket Mode connection"]);
+  expect(errors[0]).toBeInstanceOf(SlackAppTokenRefused);
+  expect((errors[0] as SlackAppTokenRefused).code).toBe("invalid_auth");
+  expect(errors[1]).toBeInstanceOf(SlackSocketUnavailable);
   for (const error of errors) expect(JSON.stringify([String(error), (error as Error).stack])).not.toContain(APP.slice(5));
 }, 10_000);
 
@@ -248,3 +252,269 @@ test("a Slack download over 20 MB is refused by the channel's own cap, as before
   await expect(download).rejects.toBeInstanceOf(DownloadRefused);
   await expect(download).rejects.toThrow("Slack file exceeds 20 MB");
 }, 20_000);
+
+/** Slack's real hosts sent to the fake: the Web API's, and the WebSocket hosts it hands out (Bun's transport below). */
+function toFake(fake: ReturnType<typeof fakeSlack>, opened: string[] = []): SlackTransport {
+  const real = bunTransport();
+  return {
+    fetch: (url, init) => real.fetch(String(url).replace("https://slack.com/api/", fake.api).replace("https://files.slack.com", `http://127.0.0.1:${fake.port}`), init),
+    socket: (url, options) => { opened.push(new URL(url).host); return real.socket(url.replace(/^wss:\/\/[^/]+/, `ws://127.0.0.1:${fake.port}`), options); },
+  };
+}
+
+test("against Slack's own Web API, only wss URLs on a host under slack.com are opened; the others are an error, never quoted", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  const handed = ["ws://wss-primary.slack.com/link/?ticket=t0", "wss://evil.example/link/?ticket=t1", "wss://slack.com.evil.example/link/?ticket=t2", "wss://u:p@wss-primary.slack.com/link/?ticket=t3", "wss://slack.com/link/?ticket=t4", "wss://wss-backup.slack.com/link/?ticket=t5"];
+  let asked = 0;
+  fake.on("apps.connections.open", () => ({ ok: true, url: handed[asked++] }));
+  const opened: string[] = [];
+  const socket = new SlackSocketMode({ appToken: APP, transport: toFake(fake, opened), clientPingTimeoutMs: 20, maxReconnectMs: 20 });
+  const errors: unknown[] = [];
+  socket.on("error", error => errors.push(error));
+  stops.push(() => socket.disconnect());
+  await socket.start();
+  expect(opened).toEqual(["wss-backup.slack.com"]);
+  expect(socket.host).toBe("wss-backup.slack.com");
+  expect(errors.map(String)).toEqual(Array(5).fill("Error: Slack answered with a socket URL that is not Slack's"));
+});
+
+test("every hello says its host; the bot logs each new Socket Mode host once, for QA's list of hosts", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  const hosts = ["wss-primary.slack.com", "wss-backup.slack.com", "wss-primary.slack.com"];
+  let asked = 0;
+  fake.on("apps.connections.open", () => ({ ok: true, url: `wss://${hosts[asked++] ?? "wss-primary.slack.com"}/link/?ticket=t${asked}` }));
+  const infos: string[] = [];
+  const bot = new SlackBot({ token: BOT, appToken: APP, state: new Map(), log: { info: message => infos.push(message), error() {} }, api: new SlackWebApi(BOT, fake.api), socket: () => new SlackSocketMode({ appToken: APP, transport: toFake(fake), clientPingTimeoutMs: 50 }) });
+  const connected: unknown[] = [];
+  const channel = new SlackChannel(bot, "TTEST:DTEST");
+  channel.start(async () => {});
+  stops.push(() => channel.stop());
+  await waitFor(() => fake.sockets.length === 1 && infos.length === 1);
+  for (const at of [1, 2]) { fake.send({ type: "disconnect", reason: "refresh_requested" }); await waitFor(() => fake.sockets.length === at + 1, 3000); }
+  await waitFor(() => fake.sockets[2]!.frames !== undefined);
+  await Bun.sleep(100);
+  expect(infos).toEqual(["Slack Socket Mode connected to wss-primary.slack.com", "Slack Socket Mode connected to wss-backup.slack.com"]);
+  // The fake's own socket URLs again (never Slack's real hosts, which only the transport above maps to the fake).
+  fake.on("apps.connections.open", () => undefined);
+  const client = new SlackSocketMode({ appToken: APP, apiBase: fake.api });
+  client.on("connected", host => connected.push(host));
+  stops.push(() => client.disconnect());
+  await client.start();
+  expect(connected).toEqual(["127.0.0.1"]);
+}, 10_000);
+
+test("a revoked app-level token while running: said once per change, the channel's problem in the owner's words, gone once accepted", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  let refusing: string | undefined;
+  fake.on("apps.connections.open", () => (refusing ? { ok: false, error: refusing } : undefined));
+  const errors: string[] = [], infos: string[] = [];
+  const bot = new SlackBot({ token: BOT, appToken: APP, state: new Map(), log: { info: message => infos.push(message), error: message => errors.push(message) }, api: new SlackWebApi(BOT, fake.api), socket: () => new SlackSocketMode({ appToken: APP, apiBase: fake.api, clientPingTimeoutMs: 30, maxReconnectMs: 30 }) });
+  const channel = new SlackChannel(bot, "TTEST:DTEST");
+  channel.start(async () => {});
+  stops.push(() => channel.stop());
+  await waitFor(() => infos.length === 1);
+  expect(channel.readerProblem()).toBeUndefined();
+  const asked = () => fake.http.filter(request => request.path === "/api/apps.connections.open").length;
+  refusing = "invalid_auth";
+  let before = asked();
+  fake.sockets[0]!.ws.close(1001);
+  await waitFor(() => asked() > before + 3, 3000);
+  expect(errors).toEqual(["Slack refused the app-level token (invalid_auth): check it"]);
+  expect(channel.readerProblem()).toBe("Slack refused the app-level token (invalid_auth): check it");
+  refusing = "account_inactive";
+  before = asked();
+  await waitFor(() => asked() > before + 3, 3000);
+  expect(errors).toEqual(["Slack refused the app-level token (invalid_auth): check it", "Slack refused the app-level token (account_inactive): check it"]);
+  refusing = undefined;
+  await waitFor(() => fake.sockets.length === 2, 3000);
+  await waitFor(() => channel.readerProblem() === undefined);
+  expect(infos).toEqual(["Slack Socket Mode connected to 127.0.0.1", "Slack accepts the app-level token again"]);
+  for (const line of [...errors, ...infos]) expect(line).not.toContain(APP.slice(5));
+}, 10_000);
+
+test("a token refused from the first start: said once, the channel's problem, and the bot's 30 s retry as before", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  fake.on("apps.connections.open", () => ({ ok: false, error: "invalid_auth" }));
+  const errors: string[] = [];
+  const bot = new SlackBot({ token: BOT, appToken: APP, state: new Map(), log: { info() {}, error: message => errors.push(message) }, api: new SlackWebApi(BOT, fake.api), socket: () => new SlackSocketMode({ appToken: APP, apiBase: fake.api }) });
+  const channel = new SlackChannel(bot, "TTEST:DTEST");
+  channel.start(async () => {});
+  stops.push(() => channel.stop());
+  await waitFor(() => errors.length === 1);
+  expect(errors).toEqual(["Slack refused the app-level token (invalid_auth): check it"]);
+  expect(channel.readerProblem()).toBe("Slack refused the app-level token (invalid_auth): check it");
+  await channel.stop();
+  expect(channel.readerProblem()).toBeUndefined();
+});
+
+test("a socket that opens only after the stop is closed (1000) at once, and hands nothing over", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let asked = false;
+  const real = bunTransport();
+  const late: SlackTransport = { fetch: real.fetch, socket: async (url, options) => { asked = true; await gate; return real.socket(url, options); } };
+  const socket = new SlackSocketMode({ appToken: APP, apiBase: fake.api, transport: late });
+  const events: unknown[] = [];
+  socket.on("slack_event", event => events.push(event));
+  socket.on("connected", host => events.push(host));
+  const started = socket.start().catch((error: unknown) => error);
+  await waitFor(() => asked);
+  await socket.disconnect();
+  release();
+  await waitFor(() => fake.sockets.length === 1 && fake.sockets[0]!.ws !== undefined);
+  fake.send({ type: "events_api", envelope_id: "late", payload: { x: 1 } });
+  await waitFor(() => fake.sockets[0]!.closedBy !== undefined);
+  expect(fake.sockets[0]!.closedBy).toBe(1000);
+  await Bun.sleep(100);
+  expect(events).toEqual([]);
+  expect(fake.sockets[0]!.frames).toEqual([]);
+  expect(String(await started)).toBe("Error: Slack Socket Mode stopped");
+});
+
+test("disconnect envelopes in a row: each reconnect waits one ping timeout, the failures counted afresh after each good open", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  const socket = new SlackSocketMode({ appToken: APP, apiBase: fake.api, clientPingTimeoutMs: 300 });
+  stops.push(() => socket.disconnect());
+  await socket.start();
+  const gaps: number[] = [];
+  for (let at = 1; at <= 4; at++) {
+    const sent = Date.now();
+    fake.send({ type: "disconnect", reason: "refresh_requested" });
+    await waitFor(() => fake.sockets.length === at + 1, 3000);
+    gaps.push(Date.now() - sent);
+  }
+  for (const gap of gaps) { expect(gap).toBeGreaterThanOrEqual(250); expect(gap).toBeLessThan(550); }
+}, 10_000);
+
+test("no acknowledgement goes out while the socket closes", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  const deaf = rawSocketServer({ pong: true, onOpen: connection => { connection.text(JSON.stringify({ type: "hello" })); connection.text(JSON.stringify({ type: "events_api", envelope_id: "e1", payload: { x: 1 } })); } });
+  stops.push(() => deaf.stop());
+  fake.on("apps.connections.open", () => ({ ok: true, url: `ws://127.0.0.1:${deaf.port}/link/` }));
+  const socket = new SlackSocketMode({ appToken: APP, apiBase: fake.api, closeTimeoutMs: 3000 });
+  const events: { ack(): Promise<void> }[] = [];
+  socket.on("slack_event", event => events.push(event as never));
+  stops.push(() => socket.disconnect());
+  await socket.start();
+  await waitFor(() => events.length === 1);
+  deaf.connections[0]!.text(JSON.stringify({ type: "disconnect", reason: "warning" }));
+  await waitFor(() => deaf.connections[0]!.closedBy === 1000);
+  await expect(events[0]!.ack()).rejects.toThrow("Slack's socket is not open");
+  await Bun.sleep(50);
+  expect(deaf.connections[0]!.received.filter(frame => frame.op === 1)).toEqual([]);
+}, 10_000);
+
+test("a stopped client hears nothing more from the socket it is still closing", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  // A socket that still delivers after its close frame went (Bun's stops; another transport may not).
+  let deliver!: (data: string) => void;
+  const closes: number[] = [];
+  const scripted: SlackTransport = {
+    fetch: bunTransport().fetch,
+    async socket() {
+      return { protocol: "", send() {}, close(code) { closes.push(code ?? 0); }, onMessage(listener) { deliver = listener; }, onClose() {} } satisfies SlackSocket;
+    },
+  };
+  const socket = new SlackSocketMode({ appToken: APP, apiBase: fake.api, transport: scripted, closeTimeoutMs: 200 });
+  const heard: unknown[] = [];
+  socket.on("slack_event", event => heard.push(event));
+  socket.on("connected", host => heard.push(host));
+  const started = socket.start();
+  await waitFor(() => !!deliver);
+  deliver(JSON.stringify({ type: "hello" }));
+  await started;
+  heard.length = 0;
+  const stopped = socket.disconnect();
+  expect(closes).toEqual([1000]);
+  deliver(JSON.stringify({ type: "events_api", envelope_id: "after", payload: { x: 1 } }));
+  deliver(JSON.stringify({ type: "hello" }));
+  await stopped;
+  expect(heard).toEqual([]);
+}, 10_000);
+
+test("a server that never answers the upgrade: the socket's open times out (30 s unless told), an error, then a reconnect", async () => {
+  const silent = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  stops.push(() => silent.stop(true));
+  const at = Date.now();
+  // Bounded: a socket with no open timeout would wait forever, and this would hang instead of failing.
+  await expect(Promise.race([bunTransport().socket(`ws://127.0.0.1:${silent.port}/link/?ticket=x`, { timeoutMs: 300 }), Bun.sleep(2000).then(() => "still waiting")])).rejects.toThrow("Slack's socket did not open");
+  expect(Date.now() - at).toBeGreaterThanOrEqual(280);
+  expect(Date.now() - at).toBeLessThan(2000);
+
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  fake.on("apps.connections.open", () => ({ ok: true, url: `ws://127.0.0.1:${silent.port}/link/` }));
+  const socket = new SlackSocketMode({ appToken: APP, apiBase: fake.api, openTimeoutMs: 200, clientPingTimeoutMs: 100 });
+  const errors: unknown[] = [];
+  socket.on("error", error => errors.push(error));
+  void socket.start().catch(() => {});
+  stops.push(() => socket.disconnect());
+  await waitFor(() => errors.length >= 2, 3000);
+  expect(String(errors[0])).toBe("Error: Slack's socket could not be opened");
+}, 10_000);
+
+test("a stop and a start at once: the new start opens its own socket, the old one is closed, nothing of it lingers", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  const socket = new SlackSocketMode({ appToken: APP, apiBase: fake.api });
+  const events: { ack(): Promise<void> }[] = [];
+  socket.on("slack_event", event => events.push(event as never));
+  stops.push(() => socket.disconnect());
+  await socket.start();
+  const stopped = socket.disconnect();
+  await socket.start();
+  await stopped;
+  expect(fake.sockets).toHaveLength(2);
+  expect(fake.sockets[0]!.closedBy).toBe(1000);
+  fake.send({ type: "events_api", envelope_id: "e1", payload: { x: 1 } });
+  await waitFor(() => events.length === 1);
+  await events[0]!.ack();
+  await waitFor(() => fake.sockets[1]!.frames.length === 1);
+
+  // Stopped while apps.connections.open is under way, started again: only the new start's socket opens.
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let calls = 0;
+  const real = bunTransport();
+  const slow: SlackTransport = { fetch: async (url, init) => { if (calls++ === 0) await gate; return real.fetch(url, init); }, socket: real.socket };
+  const again = new SlackSocketMode({ appToken: APP, apiBase: fake.api, transport: slow });
+  stops.push(() => again.disconnect());
+  const first = again.start().catch((error: unknown) => error);
+  await waitFor(() => calls === 1);
+  void again.disconnect();
+  const second = again.start();
+  await second;
+  release();
+  expect(String(await first)).toBe("Error: Slack Socket Mode stopped");
+  await Bun.sleep(150);
+  expect(fake.sockets).toHaveLength(3);
+}, 10_000);
+
+test("an upload URL that is not Slack's is refused before any byte or token goes out; Slack's upload host is said once", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  const infos: string[] = [];
+  const bot = new SlackBot({ token: BOT, appToken: APP, state: new Map(), log: { info: message => infos.push(message), error() {} }, api: new SlackWebApi(BOT, fake.api), socket: () => ({ on() {}, start: async () => {}, disconnect: async () => {} }), transport: toFake(fake) });
+  const channel = new SlackChannel(bot, "TTEST:DTEST");
+  channel.start(async () => {});
+  stops.push(() => channel.stop());
+  const inbox = { id: "inbox", kind: "house-inbox" as const, title: "Inbox" };
+  const file = { kind: "document" as const, name: "a.txt", bytes: new Uint8Array([1]) };
+  for (const upload_url of ["http://files.slack.com/upload/v1/x", "https://evil.example/upload/v1/x", "https://files.slack.com.evil.example/upload/v1/x", "https://files.slack.com:8443/upload/v1/x", "https://u:p@files.slack.com/upload/v1/x", "not a url"]) {
+    fake.once("files.getUploadURLExternal", { ok: true, upload_url, file_id: "F0UPLOAD1" });
+    await expect(channel.sendAttachment(inbox, file)).rejects.toThrow();
+  }
+  expect(fake.http.filter(request => !request.path.startsWith("/api/files.getUploadURLExternal") && !request.path.startsWith("/api/auth.test") && !request.path.startsWith("/api/conversations.info"))).toEqual([]);
+  await channel.sendAttachment(inbox, file);
+  await channel.sendAttachment(inbox, file);
+  expect(infos.filter(info => info.startsWith("Slack file uploads"))).toEqual(["Slack file uploads go to files.slack.com"]);
+});
