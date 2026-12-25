@@ -48,6 +48,7 @@ import type { HomeVolume } from "../../src/core/names";
 import { setWorkers } from "../agent-records-helpers";
 import { ApprovalService } from "../../src/app/approvals";
 import { approvalRoutes, type ApprovalsView } from "../../src/app/approval-routes";
+import { ConnectorBindings } from "../../src/app/connector-host";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const ASSETS: WebAssets = new Map([
@@ -111,7 +112,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
   const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
-  const connectors = new GoogleConnectors(new SqliteStore(":memory:"), { client: { id: "test", secret: "test" } });
+  const connectors = new GoogleConnectors(new SqliteStore(":memory:"), { bindings: ConnectorBindings.alone((house, name) => `${house}/${name}`), client: { id: "test", secret: "test" } });
   const problems = new Map<string, string>();
   /** The VMs kept since their bots left the config by hand, as the daemon would list them; the intents recorded. */
   const kept: KeptVm[] = [];
@@ -1433,10 +1434,15 @@ const onboardingOf = (deviceLogin?: ConstructorParameters<typeof Onboarding>[0][
 test("setup: a ChatGPT sign-in gives the page its link and code, and the key once it is done; without the means, a 400", async () => {
   let finish!: () => void;
   const login = { url: "https://auth.example/codex/device", code: "ABCD-12345", done: new Promise<void>((resolve) => { finish = resolve; }), cancel: () => {} };
-  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(async () => login));
+  const asked: [string, string | undefined][] = [];
+  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(async (name, note) => { asked.push([name, note]); return login; }));
   await signIn();
+  // The CLI's `house key codex <name> --note …` goes through this route too: its note with it.
+  expect((await call("POST", "/api/onboarding/codex/login", { name: "chatgpt", note: "family plan" })).status).toBe(201);
+  expect((await call("POST", "/api/onboarding/codex/login", { name: "chatgpt", note: 7 })).status).toBe(400);
   const started = await call("POST", "/api/onboarding/codex/login", { name: "chatgpt" });
   expect(started.status).toBe(201);
+  expect(asked).toEqual([["chatgpt", "family plan"], ["chatgpt", undefined]]);
   const { id, url, code } = await started.json() as { id: string; url: string; code: string };
   expect({ url, code }).toEqual({ url: login.url, code: login.code });
   expect(await (await call("GET", `/api/onboarding/codex/login/${id}`)).json()).toEqual({ status: "waiting" });

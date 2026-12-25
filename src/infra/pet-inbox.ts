@@ -1,6 +1,6 @@
 import { readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { runCommand } from "./process";
+import { runPython } from "./host-python";
 import helper from "./pet-inbox-files.py" with { type: "text" };
 import { HouseholdError } from "../core/errors";
 import type { HomeVolume } from "../core/names";
@@ -55,7 +55,7 @@ export class PetInboxFiles {
   }
 
   private async call(operation: object, stdin?: Uint8Array): Promise<Record<string, unknown>> {
-    const result = await runCommand(["python3", "-c", helper, JSON.stringify(operation)], { ...(stdin ? { stdin } : {}), timeoutMs: 60_000 });
+    const result = await runPython(["-c", helper, JSON.stringify(operation)], { ...(stdin ? { stdin } : {}), timeoutMs: 60_000 });
     if (!result.ok) throw new Error("inbox storage unavailable");
     const value = JSON.parse(result.stdout) as Record<string, unknown>;
     // Only the helper's own refusals may reach a bot; any other words (Python's, from a stray ValueError) only the log.

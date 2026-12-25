@@ -3178,6 +3178,31 @@ test("as a process: once started, an error nothing handles is logged under a ref
   }
 }, 20_000);
 
+test("as a process: every exit cancels the runtime's lasting commands too (a renewal's), after the stop or with no stop to wait for", async () => {
+  const withPet = "daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: sk-ant-oat01-process}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude}\n";
+  const logs = { clean: join(tempDir(), "cancels"), starting: join(tempDir(), "cancels"), crash: join(tempDir(), "cancels") };
+  const clean = await daemonProcess(undefined, false, { CANCEL_LOG: logs.clean });
+  const starting = await daemonProcess(withPet, true, { CANCEL_LOG: logs.starting });
+  const crash = await daemonProcess(withPet, true, { CANCEL_LOG: logs.crash, THROW_AT_START: "1" });
+  const cancels = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").trim().split("\n") : []);
+  try {
+    await reaches(clean.paths.socket, clean.proc, "running");
+    clean.proc.kill("SIGTERM");
+    expect(await clean.proc.exited).toBe(0);
+    expect(cancels(logs.clean)).toEqual(["plain", "all"]); // at the signal (a renewal spared), then at the end of the stop
+    await reaches(starting.paths.socket, starting.proc, "starting");
+    starting.proc.kill("SIGINT");
+    expect(await starting.proc.exited).toBe(0);
+    expect(cancels(logs.starting)).toEqual(["plain", "all"]); // stopped while starting
+    expect(await crash.proc.exited).toBe(1);
+    expect(cancels(logs.crash).at(-1)).toBe("all"); // the crash guard's exit
+  } finally {
+    clean.proc.kill(); // exact PIDs: only these test daemons, if a check above failed
+    starting.proc.kill();
+    crash.proc.kill();
+  }
+}, 20_000);
+
 test("as a process: a second start against a running daemon fails at the state dir's lock, before its database opens: no file, approval, mail send or scout run of the first changes", async () => {
   const first = await daemonProcess();
   try {
@@ -4796,3 +4821,56 @@ test("one that may no longer be started by the time its start's turn comes on th
     expect(vm.state).toBe("running"); // its owner's restart
   } finally { await daemon.stop(); }
 });
+
+test("a stop waits for a sign-in renewal under way, whichever harness's keeper runs it (one with no jobs of its own to wait on), and lets none start meanwhile", async () => {
+  const { config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  const agents = new Map(knownAgents()).set("tester", tester("refuse"));
+  let keeper: KeeperOptions | undefined;
+  const keepers = new Map([["tester", async (options: KeeperOptions) => { keeper = options; for (const { name } of options.keys) await options.onToken(name, "token-of-the-sign-in"); return { stop() {} }; }]]);
+  await config.createHouse("work");
+  await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
+  await connect(config, "work");
+  const daemon = await startDaemon({ ...deps, agents, keepers });
+  expect(keeper!.mayRenew!()).toBe(true);
+  keeper!.renewing!("sub", true); // it has handed the refresh token in: its new tokens are the only live ones until saved
+  let stopped = false;
+  const stopping = daemon.stop().then(() => { stopped = true; });
+  try {
+    // From the stop's first step no renewal starts (none would be waited for); the one under way is.
+    expect(keeper!.mayRenew!()).toBe(false);
+    await Bun.sleep(500);
+    expect(stopped).toBe(false);
+  } finally { keeper!.renewing!("sub", false); }
+  await stopping;
+  expect(stopped).toBe(true);
+}, 15_000);
+
+test("a sign-in renewal's commands are lasting (a stop's cancel spares them), whatever harness's source boots its VM; a new sign-in's are not", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = (container) => container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : READY;
+  const { SigninStore, claudeSignin } = await import("../../src/agent-adapters/claude-code-tmux/credential-source");
+  const { credentialRoot } = await import("../../src/app/credential-sources");
+  // A sign-in due for renewal: the keeper's first look publishes it, its timer renews it a second later.
+  await new SigninStore(credentialRoot(paths.configFile, claudeSignin)).save("sub", { accessToken: "sk-ant-oat01-due", refreshToken: "sk-ant-ort01-due", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
+  await config.createHouse("work");
+  await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await config.addPet("work", "chair", { title: "Chair", key: "sub" });
+  await connect(config, "work");
+  const daemon = await startDaemon(deps);
+  const utility = (exec: string) => exec.slice(0, exec.indexOf(":"));
+  try {
+    await waitFor(() => runtime.execs.some((exec) => exec.startsWith("household-utility-") && exec.includes(".household-renew")), 5000);
+    const renewing = utility(runtime.execs.find((exec) => exec.includes(".household-renew"))!);
+    await waitFor(() => runtime.execs.some((exec) => utility(exec) === renewing && exec.includes("credentials.json")));
+    expect(runtime.lastingExecs.length).toBeGreaterThan(0);
+    expect(runtime.execs.filter((exec) => utility(exec) === renewing)).toEqual(runtime.lastingExecs);
+    // A new sign-in rotates nothing: its VM's commands are cancelled at a stop as any other.
+    const answer = await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/keys/claude/signin", body: { name: "other" } });
+    expect(answer!.status).toBe(201);
+    const signin = runtime.execs.map(utility).filter((name) => name.startsWith("household-utility-") && name !== renewing);
+    expect(signin.length).toBeGreaterThan(0);
+    expect(runtime.lastingExecs.some((exec) => signin.includes(utility(exec)))).toBe(false);
+  } finally { await daemon.stop(); }
+}, 20_000);

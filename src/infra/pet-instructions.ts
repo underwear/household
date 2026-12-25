@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { mkdirSync, lstatSync, realpathSync } from "node:fs";
 import { HOME_VOLUME, type HomeVolume } from "../core/names";
-import { runCommand } from "./process";
+import { runPython } from "./host-python";
 import helper from "./pet-instructions-files.py" with { type: "text" };
 
 export const DEFAULT_AGENT_INSTRUCTIONS = `# Agent instructions
@@ -44,7 +44,7 @@ export class PetInstructions {
     mkdirSync(this.homes, { recursive: true, mode: 0o700 });
     if (!lstatSync(this.homes).isDirectory()) throw new InstructionFileError("Unsafe homes root", 400);
     const home = join(realpathSync(this.homes), volume);
-    const result = await runCommand(["python3", "-c", helper], {
+    const result = await runPython(["-c", helper], {
       stdin: JSON.stringify({ ...operation, home, target, overrides, default: DEFAULT_AGENT_INSTRUCTIONS }), timeoutMs: 10_000,
     });
     if (!result.ok) throw new InstructionFileError("Instruction storage unavailable", 503);

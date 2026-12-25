@@ -17,6 +17,7 @@ import { MAIL_APPROVAL_OPERATIONS, mailSendPreview, type MailSendWire } from "..
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { APPROVAL_SAMPLES } from "../infra/connector-operation-samples";
 import { tempDir, waitFor } from "../helpers";
+import { recordedBindings } from "./connector-list-fixtures";
 
 const caller = { house: "home", pet: "alice" };
 const SEND = MAIL_APPROVAL_OPERATIONS.find((each) => each.id === "messages.send")!;
@@ -38,7 +39,7 @@ function run(dir: string, options: { approval?: MailApproval; driver?: MailDrive
   const driver: MailDriver = async (c, op, params, signal) => { calls.push({ op, params: structuredClone(params) }); return behavior(c, op, params, signal); };
   const outbox = new Map([["out/invoice.txt", "invoice bytes"]]);
   const files = { read: async (_c: unknown, path: string) => Buffer.from(outbox.get(path) ?? ""), save: async () => "" };
-  const mail = new MailConnectors(store, { files, driver, writes, incarnation: () => "life-1", ...(options.approval ? { approval: options.approval } : {}) });
+  const mail = new MailConnectors(store, { files, driver, writes, incarnation: () => "life-1", bindings: recordedBindings(store, () => "life-1"), ...(options.approval ? { approval: options.approval } : {}) });
   mail.setHouses([house]);
   const lineage: RunLineage = runLineageFile(join(dir, "approvals.run"));
   /** The start's claim, as the daemon makes it, with Email's operations declared. */

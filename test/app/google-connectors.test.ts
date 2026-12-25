@@ -17,6 +17,7 @@ import { boundedText, googleClient, type GoogleFetch } from "../../src/infra/goo
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
+import { expectOlderReadersBindNoBot, recordedBindings, restartedBots, unmarked } from "./connector-list-fixtures";
 
 const origin = "http://127.0.0.1:7777";
 const caller = { house: "home", pet: "alice" };
@@ -288,14 +289,16 @@ function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   };
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new GoogleConnectors(store, { client: { id: "client-id", secret: "client-secret" }, fetcher, now: () => now, writes, files, incarnation: (c) => lives.get(c.pet), gate });
+  // Who uses each connection: one record for every service over these accounts (a twin's too).
+  const bindings = recordedBindings(store, (_house, pet) => lives.get(pet));
+  const service = new GoogleConnectors(store, { client: { id: "client-id", secret: "client-secret" }, fetcher, now: () => now, writes, files, incarnation: (c) => lives.get(c.pet), gate, bindings });
   service.setHouses([house, { ...house, name: "other" }]);
   const begin = (write = false) => new URL(service.begin("home", { services: ["gmail", "drive", "calendar"], pets: ["alice"], write }, origin, "session").url);
   const callback = (start: URL) => new URL(`${start.searchParams.get("redirect_uri")}?code=code&state=${start.searchParams.get("state")}`);
   const connect = async (write = false) => { await service.finish(callback(begin(write)), "session"); return service.list("home").connections.at(-1)!.id; };
   /** A second service over the same accounts and approvals: another way in, past what one service keeps in memory. */
-  const twin = () => { const other = new GoogleConnectors(store, { client: { id: "client-id", secret: "client-secret" }, fetcher, now: () => now, writes, files }); other.setHouses([house, { ...house, name: "other" }]); return other; };
-  return { hooks, lives, outbox, inbox, writes, service, twin, house, calls, begin, callback, connect, store, database, blobsFile, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
+  const twin = () => { const other = new GoogleConnectors(store, { client: { id: "client-id", secret: "client-secret" }, fetcher, now: () => now, writes, files, bindings }); other.setHouses([house, { ...house, name: "other" }]); return other; };
+  return { hooks, lives, bindings, outbox, inbox, writes, service, twin, house, calls, begin, callback, connect, store, database, blobsFile, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
 }
 
 test("OAuth uses PKCE, state, exact loopback callback and selected scopes; rejects wrong session and replay", async () => {
@@ -926,4 +929,49 @@ test("approved Google changes end as they did: a refusal Google guarantees had n
       expect(s.calls.some((each) => each.url.endsWith("/messages/send"))).toBe(false);
     }
   }
+});
+
+test("N1, M6: every write (a new connection, an access edit, a reconnect, a refresh) leaves Google's list as v0.21 and v0.20 read it, bound to no bot; a restart keeps every binding; a write of real names throws, nothing written", async () => {
+  const s = setup();
+  const placed = s.house.pets;
+  const first = await s.connect(true);
+  expectOlderReadersBindNoBot(s.store, "google", placed);
+  s.service.setPets("home", first, ["alice", "bob"], "approval");
+  expectOlderReadersBindNoBot(s.store, "google", placed);
+  // Signed in again to the same account, as a reconnect of it: a new connection in its place.
+  const again = new URL(s.service.begin("home", { services: ["gmail"], pets: ["alice", "bob"], write: true, connection: first }, origin, "session").url);
+  await s.service.finish(s.callback(again), "session");
+  const second = s.service.list("home").connections.at(-1)!.id;
+  expect(second).not.toBe(first);
+  expectOlderReadersBindNoBot(s.store, "google", placed);
+  s.advance();
+  await s.service.request(caller, second, "gmail.messages.list", {});
+  expect(s.refreshes()).toBe(1);
+  expectOlderReadersBindNoBot(s.store, "google", placed);
+  // Restarted: nothing taken from the list (every entry is the mark's), the binding as chosen.
+  expect(restartedBots(s.store, [s.house], "google", (_house, pet) => s.lives.get(pet))).toEqual({ adopted: 0, bots: { [second]: ["alice", "bob"] } });
+  expect(s.bindings.policy("google", "home", second)).toBe("auto"); // the reconnect's own choice
+  // A writer made to put real names back (an entry as an older Household left it): refused, nothing written.
+  const raw = unmarked(s.store, "google", ["alice"]);
+  expect(() => s.service.setHouses([s.house])).toThrow("Household was about to store the bots or access of a google connection in its list (an entry names bots); nothing was written");
+  expect(s.store.get("house.connectors.google.v1")).toBe(raw);
+});
+
+test("a bot made again under a bound bot's name inherits nothing: refused at every call, and a change approved for the old one is refused at its claim, nothing sent", async () => {
+  let answer!: (v: "approved") => void;
+  const s = setup({ ask: async () => new Promise(r => { answer = r; }) });
+  s.lives.set("alice", "alice-1");
+  const id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  expect(s.service.accounts(caller).map((each) => each.id)).toEqual([id]);
+  const pending = s.service.request(caller, id, "gmail.messages.send", { to: ["a@example.com"], text: "from the old alice" }, undefined, "old-1");
+  await waitFor(() => answer !== undefined);
+  const sent = s.calls.length;
+  // alice deleted and made again behind the binding's back (an older Household's doing): the binding names alice-1.
+  s.lives.set("alice", "alice-2");
+  expect(s.service.accounts(caller)).toEqual([]);
+  await expect(s.service.request(caller, id, "gmail.messages.list", {})).rejects.toThrow("unavailable to this bot");
+  answer("approved");
+  await expect(pending).rejects.toThrow();
+  expect(s.calls).toHaveLength(sent);
 });
