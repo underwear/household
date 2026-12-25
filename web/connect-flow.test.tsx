@@ -101,3 +101,9 @@ test("its calls are core's frame's routes: begin, follow, paste, cancel, list, a
     globalThis.fetch = original;
   }
 });
+
+test("a reconnect's form starts from what its connection has; a new one from each field's default", () => {
+  const fields = [{ key: "services", label: "Services", type: "enums" as const, options: [{ value: "gmail", label: "Gmail" }, { value: "drive", label: "Drive" }], default: ["gmail", "drive"] }, { key: "token", label: "Token", type: "string" as const, secret: true as const }];
+  expect(initialFields(fields)).toEqual({ services: ["gmail", "drive"], token: "" });
+  expect(initialFields(fields, { services: ["gmail"], token: "never-shown" })).toEqual({ services: ["gmail"], token: "" });
+});

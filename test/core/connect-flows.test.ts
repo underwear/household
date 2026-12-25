@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { z } from "zod";
-import { callbackParams, checkedAuthorizeUrl, checkedDeviceStart, checkedNewConnection, checkedPaste, flowFieldsSchema, flowSpecProblem, oauthCookie, pasteRedirectOf, signedInPath } from "../../src/core/connect-flows";
+import { callbackParams, checkedAuthorizeUrl, checkedDeviceStart, checkedNewConnection, checkedPaste, flowFieldsSchema, flowFieldsWithDefaults, flowSpecProblem, oauthCookie, pasteRedirectOf, signedInPath } from "../../src/core/connect-flows";
 import { connectorContributionsProblem, describedConnectorProblem } from "../../src/core/connector-contract";
 
 /*
@@ -198,4 +198,16 @@ describe("the contract's static rules (describe, activate)", () => {
     expect(connectorContributionsProblem([given({ flows: {} })], kinds)).toContain("form flow needs submit()");
     expect(connectorContributionsProblem([given({ write: {} })], kinds)).toContain("write.execute()");
   });
+});
+
+test("a field's default is a value it takes, never a secret's; a flow's fields given are over a reconnected connection's, over the defaults", () => {
+  const services = { key: "services", label: "Services", type: "enums" as const, options: [{ value: "a", label: "A" }, { value: "b", label: "B" }] };
+  expect(flowSpecProblem({ kind: "oauth", label: "Sign in", fields: [{ ...services, default: ["a", "b"] }] })).toBeUndefined();
+  expect(flowSpecProblem({ kind: "oauth", label: "Sign in", fields: [{ ...services, default: ["c"] }] })).toContain("default is not a value it takes");
+  expect(flowSpecProblem({ kind: "form", label: "Key", fields: [{ key: "apiKey", label: "Key", type: "string", secret: true, default: "sk-1" }] })).toContain("is secret, so it has no default");
+  const fields = [{ ...services, default: ["a", "b"] }, { key: "apiKey", label: "Key", type: "string" as const, secret: true as const }];
+  expect(flowFieldsWithDefaults(fields, {})).toEqual({ services: ["a", "b"] });
+  expect(flowFieldsWithDefaults(fields, {}, { services: ["a"], apiKey: "from-the-connection", other: 1 })).toEqual({ services: ["a"] });
+  expect(flowFieldsWithDefaults(fields, { services: ["b"] }, { services: ["a"] })).toEqual({ services: ["b"] });
+  expect(flowFieldsWithDefaults(fields, {}, { services: ["zzz"] })).toEqual({ services: ["a", "b"] });
 });

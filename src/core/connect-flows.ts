@@ -171,7 +171,24 @@ export function flowSpecProblem(spec: unknown): string | undefined {
       values.add(value);
     }
   }
+  // Each default is a value its field takes (a secret has none: it is never shown, so never filled in).
+  for (const field of flow.fields as FormField[]) {
+    const given = (field as { default?: unknown }).default;
+    if (given === undefined) continue;
+    if (field.type === "string" && field.secret) return `its field ${field.key} is secret, so it has no default`;
+    if (!flowFieldsSchema([field]).safeParse({ [field.key]: given }).success) return `its field ${field.key}'s default is not a value it takes`;
+  }
   return undefined;
+}
+
+/**
+ * What a flow begun without some of its fields is given for them: its fields' defaults, then (a reconnect) what its
+ * connection says it has (`ConnectionView.fields`, only keys and values the flow's fields take), then what was given.
+ */
+export function flowFieldsWithDefaults(fields: readonly FormField[] = [], given: Record<string, unknown>, connection?: Record<string, unknown>): Record<string, unknown> {
+  const defaults = Object.fromEntries(fields.flatMap((field) => ((field as { default?: unknown }).default === undefined ? [] : [[field.key, (field as { default?: unknown }).default]])));
+  const kept = connection ? Object.fromEntries(Object.entries(connection).filter(([key, value]) => fields.some((field) => field.key === key && !(field.type === "string" && field.secret)) && flowFieldsSchema(fields).safeParse({ [key]: value }).success)) : {};
+  return { ...defaults, ...kept, ...given };
 }
 
 /**
@@ -234,4 +251,6 @@ export interface PluginConnectionView {
   access: ConnectorWritePolicy;
   needsReconnect: boolean;
   trouble?: string;
+  /** What a reconnect of it starts from (`ConnectionView.fields`, checked). */
+  fields?: Record<string, unknown>;
 }

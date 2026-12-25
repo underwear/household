@@ -829,7 +829,11 @@ call into the plugin through its `run`, async ones under a deadline):
   on it once the plugin no longer lists it. `ctx.connectors` only narrows (`removed`) or renames (`relabel`).
 - **Tools and the pipeline**: `household_connectors_<kind>_{accounts,operations,request}`, core's descriptions with
   the kind's `notes`, a tool provider per kind and activation. The deadlines of async calls are
-  `CONNECTOR_DEADLINES_MS` (`core/connector-contract.ts`). A request: the caller from the relay's identity
+  `CONNECTOR_DEADLINES_MS` (`core/connector-contract.ts`); each also aborts the call's signal, and a `files: "download"`
+  read has the longer `transfer` one, whose passing is no degradation (`PluginConnectorKind.run`'s `transfer`). A flow's
+  fields begin from their `default`s and, for a reconnect, from the connection's own `ConnectionView.fields`
+  (`flowFieldsWithDefaults`), what was given winning: a reconnect asks for what its connection has, never more unless
+  chosen; the admin's dialog starts from the same. A request: the caller from the relay's identity
   (`connectorOwner`), its binding at the live incarnation, the operation and a strict parse, the connection as the
   plugin lists it (`needsReconnect`, the service), the budget (`callsPerMinute`, bursts of 10); a read's answer capped at
   `maxResultBytes` and fenced; a write through the access and the writable service, the plugin's synchronous `validate`

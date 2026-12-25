@@ -591,9 +591,10 @@ export interface PluginConnectorKind {
   execute<T>(fn: () => T | Promise<T>, ms: number): { promise: Promise<T>; dispatched(): number; cut: Promise<RunEnd>; ended(): RunEnd | undefined } | { off: RunEnd };
   /**
    * Runs `fn` (a call into the plugin's connector) as its code under its activation, refused once that ends; one that
-   * answers with a promise is bounded by `ms`. A failure that is not its own words makes the plugin degraded.
+   * answers with a promise is bounded by `ms`. A failure that is not its own words makes the plugin degraded, and so
+   * does its deadline passing, unless `transfer` (a whole file moving: its time is its size's, not the plugin's fault).
    */
-  run<T>(what: string, fn: () => T, ms?: number): T;
+  run<T>(what: string, fn: () => T, ms?: number, options?: { transfer?: boolean }): T;
 }
 
 /**
@@ -1815,7 +1816,10 @@ export class PluginHost {
         sleep: (ms, signal) => this.sleep(entry, gen, ms, signal),
       },
       // Redaction (§2.4): never refused, never failing; a value marked after the end is redacted all the same.
-      secrets: Object.freeze({ mark: (slot: string, value: string, expiresAt?: number) => { try { this.slotsOf(entry.id).mark(slot, value, expiresAt); } catch { /* a mark never fails */ } } }),
+      secrets: Object.freeze({
+        mark: (slot: string, value: string, expiresAt?: number) => { try { this.slotsOf(entry.id).mark(slot, value, expiresAt); } catch { /* a mark never fails */ } },
+        release: (slot: string) => { try { this.slotsOf(entry.id).release(slot); } catch { /* never fails */ } },
+      }),
       ...(manifest.hostEnv?.length ? { hostEnv: this.hostEnvOf(entry, manifest.hostEnv) } : {}),
       ...(manifest.grants.includes("storage") && this.deps.storage ? { storage: this.storageOf(entry, activation) } : {}),
       ...(manifest.grants.includes("storage") && this.deps.kv ? { kv: this.kvOf(entry, gen) } : {}),
@@ -2168,7 +2172,7 @@ export class PluginHost {
           connect: { browserHosts: manifest.connect?.browserHosts ?? [], pasteRedirects: manifest.connect?.pasteRedirects ?? [] },
           ...(activation && on ? { generation: activation.gen.id, signal: activation.gen.controller.signal } : {}),
           enabled: entry.wanted, bundled: entry.source === "bundled", build: entry.build ?? "unknown", lockPrefixes: this.legacyOf(entry)?.lockPrefixes ?? [],
-          run: <T>(what: string, fn: () => T, ms?: number): T => this.runConnector(entry, what, fn, ms),
+          run: <T>(what: string, fn: () => T, ms?: number, options?: { transfer?: boolean }): T => this.runConnector(entry, what, fn, ms, options?.transfer ? { transfer: true } : {}),
           execute: <T>(fn: () => Promise<T>, ms: number) => this.runExecute<T>(entry, fn, ms),
         };
       });
@@ -2212,12 +2216,13 @@ export class PluginHost {
   }
 
   /** `PluginConnectorKind.run`: `fn` as the plugin's code under its activation now; a promise within `ms`; its failure degrading it. */
-  private runConnector<T>(entry: Entry, what: string, fn: () => T, ms = 30_000, options: { drainMs?: number; record?: (record: CallRecord) => void } = {}): T {
+  private runConnector<T>(entry: Entry, what: string, fn: () => T, ms = 30_000, options: { drainMs?: number; record?: (record: CallRecord) => void; transfer?: boolean } = {}): T {
     const activation = entry.activation;
     if (!activation?.gen.alive) throw new HouseholdError(offWords(entry.label));
     const failed = (error: unknown) => {
       if (error instanceof PluginFailure) this.degrade(entry, error.reason);
       if (error instanceof TimedOut) {
+        if (options.transfer) return new HouseholdError(`The file took longer than ${Math.round(ms / 1000)} s to move, so it was stopped; try again, or a smaller file`);
         this.degrade(entry, `its connector's ${what} did not finish within ${Math.round(ms / 1000)} s`);
         return new HouseholdError(`plugin ${entry.label}: its ${what} did not finish within ${Math.round(ms / 1000)} s`);
       }
