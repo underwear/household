@@ -2,7 +2,7 @@ import { knownChannelKinds } from "../../src/app/kinds";
 import { HouseSkills, houseSkillsRoot } from "../../src/infra/house-skills";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
@@ -1605,14 +1605,15 @@ test("a restore no longer refuses because the current Household has sideworkers:
 });
 
 test("an export bigger than a restore takes is refused before anything is written", async () => {
-  const setup = await renamedParked("20261103T221507Z-huge");
-  const tar = join(setup.paths.stateDir, "parked", "20261103T221507Z-huge", "volumes", "household.work.ghost.home.tar");
-  expect((await runCommand(["truncate", "-s", "201G", tar])).ok).toBe(true);
+  const setup = await household();
+  // A home saved past what a restore takes, as a sparse file the (fake) runtime makes in the staging folder: nothing of
+  // it is ever read or written. Parked data that big would be copied in first, 201 GiB read (two minutes on a CI runner).
+  setup.runtime.saveVolume = async (_volume, into) => { writeFileSync(into, ""); truncateSync(into, 201 * 1024 ** 3); };
   const file = join(tempDir(), "huge.tar.gz");
   // 200 GiB at most, whole; with its tar headers counted; the largest homes named.
-  expect(await fails(exportHousehold(setup.deps, file))).toMatch(/^this backup would be 20[12] GiB, more than a restore takes \(200 GiB\); the largest homes: household\.work\.sibling\.home 1 GiB: nothing was written$/);
+  expect(await fails(exportHousehold(setup.deps, file))).toMatch(/^this backup would be 20[12] GiB, more than a restore takes \(200 GiB\); the largest homes: household\.work\.sibling\.home 201 GiB: nothing was written$/);
   expect(existsSync(file)).toBe(false);
-}, 120_000);
+});
 
 // F5.5: parked data taken back, or removed, by the owner.
 
