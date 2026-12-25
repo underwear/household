@@ -23,7 +23,7 @@ import { knownAgents } from "../../src/app/agents";
 import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
 import { channelChecks, fieldRefusal } from "../../src/app/channel-fields";
 import { ConfigInvalid } from "../../src/infra/config-schema";
-import { configCheck } from "../../src/app/kinds";
+import { configCheck, ownerProblem } from "../../src/app/kinds";
 import { http, httpEndpoint, httpFeatures, withHttpChecks, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
 import { slack, slackActive, slackPrivate } from "../plugins/slack-kit";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup, telegramSetupDeps } from "../plugins/telegram-kit";
@@ -1366,11 +1366,15 @@ test("a member's chat a plugin's setup finds is taken only with an owner of its 
   const { call, signIn, store, text } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ resolveChat: async () => ({ chat: "TTEST:DONE", owner: "100200300", url: "https://app.slack.com/client/TTEST/DONE" }) }));
   await signIn();
   const before = await text();
+  // What the owner check says (an id of another platform, a Telegram user's, as no Slack member): the refusal's own words.
+  const words = ownerProblem(withHttpPlatforms(), { platform: "slack", id: "100200300" })!;
+  expect(words).toContain("100200300");
   const found = await call("POST", "/api/houses/work/slack/resolve", { token: SLACK_BOT, appToken: SLACK_APP, member: "U123" });
   expect(found.status).toBe(400);
-  expect(await found.text()).toContain("100200300");
+  expect(((await found.json()) as { error: string }).error).toBe(words);
   const added = await call("POST", "/api/houses/work/channels", { kind: "slack-private", chat: "TTEST:DONE", token: SLACK_BOT, appToken: SLACK_APP, slackMember: "U123" });
   expect(added.status).toBe(400);
+  expect(((await added.json()) as { error: string }).error).toBe(words);
   expect(await text()).toBe(before);
   expect((await store.load()).houses[0]!.people.owners).not.toContainEqual({ platform: "slack", id: "100200300" });
 });

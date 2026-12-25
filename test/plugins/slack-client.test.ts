@@ -564,3 +564,23 @@ test("an upload URL that is not Slack's upload host (files.slack.com, the one fi
   await channel.sendAttachment(inbox, file);
   expect(infos.filter(info => info.startsWith("Slack file uploads"))).toEqual(["Slack file uploads go to files.slack.com"]);
 });
+
+test("a download URL Slack gives that is not on files.slack.com (even another of the plugin's own hosts) is refused before any byte or token goes out", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  const asked: string[] = [];
+  const inner = toFake(fake);
+  const transport: SlackTransport = { fetch: (url, init) => { asked.push(String(url)); return inner.fetch(url, init); }, socket: inner.socket };
+  const bot = new SlackBot(botOptions({ token: BOT, appToken: APP, state: new Map(), log: { info() {}, error() {} }, api: new SlackWebApi(BOT, testRuntime(), fake.api), socket: () => ({ on() {}, start: async () => {}, disconnect: async () => {} }), transport }));
+  const channel = new SlackChannel(bot, "TTEST:DTEST");
+  channel.start(async () => {});
+  stops.push(() => channel.stop());
+  const file = { kind: "document" as const, file: "slack.TTEST.DTEST.file.F0FILE1" as never, size: 1 };
+  for (const url of ["https://slack.com/files-pri/TTEST-F0FILE1/download/a.txt", "https://wss-primary.slack.com/files-pri/TTEST-F0FILE1/download/a.txt", "http://files.slack.com/files-pri/TTEST-F0FILE1/download/a.txt", "https://files.slack.com:8443/files-pri/TTEST-F0FILE1/download/a.txt", "https://u:p@files.slack.com/files-pri/TTEST-F0FILE1/download/a.txt"]) {
+    fake.once("files.info", { ok: true, file: { id: "F0FILE1", size: 10, url_private_download: url } });
+    await expect(channel.download(file, new AbortController().signal)).rejects.toBeInstanceOf(DownloadRefused);
+  }
+  expect(asked.filter((url) => !url.includes("/api/"))).toEqual([]);
+  // Slack's own file host is taken.
+  expect(new TextDecoder().decode(await channel.download(file, new AbortController().signal))).toBe("file bytes");
+});
