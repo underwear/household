@@ -25,6 +25,7 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
+import { secretWords } from "../core/redact";
 import { callerOwner, channelField, channelKey, channelName, defaultPet, homeChannel, homeKind, issueField, shownKind, type WatchChats } from "../core/channels";
 import { fieldIssueMessage } from "../core/workspace-problems";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
@@ -1045,7 +1046,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // on the bot is listed once it runs, never by a watch that would take its messages meanwhile.
       const ours = house.channels.some((channel) => !channel.unavailable && channelBotKey(liveBots, channel.kind, channel.token) === bot);
       const id = await deps.chatWatches.start(name!, { token, bot, platform: spec.platform, watcher }, ours);
-      return json({ id, bot: check?.describe(token) ?? spec.label } satisfies ChatWatchStartView, 201);
+      return json({ id, bot: secretWords(() => check?.describe(token), token) ?? spec.label } satisfies ChatWatchStartView, 201);
     }],
     ["GET", at("/chat-watches/([^/]+)"), async ({ params: [name, id] }) => {
       if (!deps.chatWatches) throw new NotFoundError("no such list of chats");

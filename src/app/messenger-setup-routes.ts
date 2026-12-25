@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { ChannelKinds } from "../core/channels";
 import { HouseholdError } from "../core/errors";
 import { assertName } from "../core/names";
+import { secretWords } from "../core/redact";
 import type { Household } from "../core/household";
 import { channelName } from "../core/channels";
 import { NotFoundError, type ConfigStore } from "../infra/config-store";
@@ -197,7 +198,8 @@ function routes(deps: MessengerSetupDeps) {
       const household = await deps.config.load();
       const own = await checked(household, house, kind, { token });
       const value = own.token!;
-      const shown = deps.checks.get(kind)?.get("token")?.describe(value) ?? "your bot";
+      const check = deps.checks.get(kind)?.get("token");
+      const shown = secretWords(() => check?.describe(value), value) ?? "your bot";
       // A bot the config gives a channel or an inbox already: its messages are the daemon's, so nobody is watched for here.
       const running = usedBy(setup, household, kind, value) !== undefined;
       const at = onboarding.listen(value, house, kind, shown, !running);

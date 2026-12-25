@@ -1575,6 +1575,19 @@ function chatWatchesOf(running: string, seen: SeenChat[] = []) {
   return { more, reservations, applied };
 }
 
+test("an echoing plugin's token never comes back from a list of its bot's chats (review m2): its words of the token dropped, the kind's label instead", async () => {
+  const { more } = chatWatchesOf("telegram:4242");
+  const echoing = { accept: async (value: string) => ({ value: value.trim(), identity: value.split(":")[0]!, shown: value }), identityOf: (value: string) => value.split(":")[0], describe: (value: string) => `bot ${value}` };
+  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, (api, store) => ({ ...more(api, store), checks: new Map([["telegram-plain-group", new Map([["token", echoing]])]]) }));
+  await signIn();
+  const started = await call("POST", "/api/houses/work/chat-watches", { kind: "telegram-plain-group", token: OTHER_BOT });
+  const body = await started.text();
+  expect(started.status).toBe(201);
+  expect(body).not.toContain(OTHER_BOT.split(":")[1]!);
+  expect((JSON.parse(body) as { bot: string }).bot).toBe("Telegram Bot Group");
+  await call("DELETE", `/api/houses/work/chat-watches/${(JSON.parse(body) as { id: string }).id}`);
+});
+
 test("the groups a new bot sees: its token checked as a channel's and kept in the daemon, a short watch of its updates, ended by the form, or right at the write when a channel on its bot is saved, none of the group's messages after the save taken", async () => {
   const { more, reservations } = chatWatchesOf("telegram:4242");
   const { call, signIn, telegram, logged, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, more);

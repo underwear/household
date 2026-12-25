@@ -1,7 +1,7 @@
 import { checkSlackTokens, resolveSlackDm, slackTokenCheck, slackAppTokenCheck, SlackWebApi } from "../channel-adapters/slack";
 import { channelField, issueField, type ChannelConfig, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type WatchChats } from "../core/channels";
 import { HouseholdError } from "../core/errors";
-import { redactValues, sanitizeDescription } from "../core/redact";
+import { secretWords } from "../core/redact";
 import type { House, Household } from "../core/household";
 import { fieldIssueMessage, UNKNOWN_FIELD, type ConfigIssue } from "../core/workspace-problems";
 import { ConfigInvalid } from "../infra/config-schema";
@@ -110,11 +110,13 @@ export async function checkFields(
     }
     const accepted = await check.accept(value);
     own[key] = accepted.value;
+    // What its check calls the value (a bot's name), as Household may say it: never the value itself.
+    const shown = secretWords(() => accepted.shown, accepted.value) ?? "this bot";
     // The bot it names, as every kind of its messenger and the inboxes tell it: one bot, one reader, one workspace.
     const bot = key === "token" ? channelBotKey(known, kind, accepted.value) : undefined;
     for (const other of household.houses) {
       for (const inbox of other.inboxes ?? []) {
-        if (bot !== undefined && inboxBotKey(inbox.source) === bot) throw new HouseholdError(`${accepted.shown} is the bot workspace ${other.name}'s inbox ${inbox.name} reads, and an inbox's bot serves only it: use another bot`);
+        if (bot !== undefined && inboxBotKey(inbox.source) === bot) throw new HouseholdError(`${shown} is the bot workspace ${other.name}'s inbox ${inbox.name} reads, and an inbox's bot serves only it: use another bot`);
       }
       for (const [index, channel] of other.channels.entries()) {
         // One this build cannot read runs no bot: what its fields hold is not weighed.
@@ -124,7 +126,7 @@ export async function checkFields(
         // Of its own kind by the kind's check; of another kind of the same messenger by the bot both name (a DM's bot in a group).
         const same = channel.kind === kind ? (check.identityOf(theirs) ?? await check.identify?.(theirs)) === accepted.identity : bot !== undefined && channelBotKey(known, channel.kind, theirs) === bot;
         if (!same) continue;
-        if (other.name !== house) throw new HouseholdError(`${accepted.shown} is workspace ${other.name}'s bot, and a bot serves one workspace`);
+        if (other.name !== house) throw new HouseholdError(`${shown} is workspace ${other.name}'s bot, and a bot serves one workspace`);
         if (channel.chat !== chat && theirs !== accepted.value) also.push({ id: ids.get(other.name)![index]!, chat: channel.chat, fields: { [key]: accepted.value } });
       }
     }
@@ -151,9 +153,6 @@ export function fieldRefusal(spec: Pick<ChannelKindSpec, "chat" | "fields"> | un
   return new HouseholdError([...new Set(said)].join("\n"));
 }
 
-/** The most a plugin's words for one of its kinds' secret fields may be, as they are shown. */
-const SHOWN_MAX = 100;
-
 /**
  * How the channel's fields that have a check are shown (its bot's @username), by key, from memory; null for a value that
  * is not such. A check that throws shows null (a plugin's: the host has made it degraded already): one field never takes
@@ -170,12 +169,11 @@ export function fieldsShown(checks: ChannelChecks, channel: ChannelConfig, kinds
       const field = (spec?.fields ?? []).find((each) => each.key === key);
       const secret = field?.secret === true || spec?.chat.key === key && spec.chat.secret === true;
       if (typeof value !== "string" || (secret && !core && field?.issued !== true)) return [key, null];
+      // Words of a secret: never the secret, whatever its check says (`secretWords`).
+      if (secret) return [key, secretWords(() => check.describe(value), value) ?? null];
       let shown: string | null;
       try { shown = check.describe(value); } catch { return [key, null]; }
-      if (core || !secret || typeof shown !== "string") return [key, typeof shown === "string" || shown === null ? shown : null];
-      // A plugin's words of a secret it holds: never the secret, whatever they say.
-      const line = sanitizeDescription(redactValues(shown, [value]), SHOWN_MAX);
-      return [key, line && !line.includes("[redacted]") ? line : null];
+      return [key, typeof shown === "string" || shown === null ? shown : null];
     }),
   );
 }
