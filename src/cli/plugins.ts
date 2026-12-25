@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import type { PendingView, PluginView } from "../app/plugin-host";
+import { outboundWords } from "../core/plugin";
 import type { PluginAddView, PluginFinishView, PluginPendingView, PluginSettingsView, PluginsView, PluginToggleView } from "../app/plugin-routes";
 import { fieldZod, settingFromText, type SettingField } from "../core/plugin-settings";
 import type { ConfigStore } from "../infra/config-store";
@@ -46,6 +47,7 @@ export function pluginLines(view: PluginView): string[] {
     `${view.id}  ${inline(view.label)} ${view.version} (${where})  ${state}${view.breaker ? ` — \`house plugin enable ${view.id}\` tries it again` : ""}`,
     ...(view.grants.length ? [`  may: ${view.grants.map((grant) => grant.words).join("; ")}`] : []),
     ...(view.ports.length ? [`  listens on: ${view.ports.join(", ")}`] : []),
+    ...(view.outbound ? [`  connects outward ${outboundWords(view.outbound)}`] : []),
     ...(view.unstable ? ["  its contract is not frozen yet (a messenger): it works with this minor version of Household only"] : []),
     ...(view.pending?.length ? [`  still keeps data of ${view.pending.length === 1 ? "a deleted bot" : `${view.pending.length} deleted bots`}: \`house plugin pending ${view.id}\``] : []),
   ];
@@ -185,7 +187,7 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
   }
   if (verb === "add" && id && rest.length === 0) {
     const folder = resolve(id);
-    const added = await api<PluginAddView>(paths, "POST", "/api/plugins", { folder, ...(values.override ? { override: true } : {}) });
+    const added = await request<PluginAddView>("POST", "/api/plugins", { folder, ...(values.override ? { override: true } : {}) });
     if (!("preview" in added)) throw new HouseholdError("the daemon did not show the plugin");
     const { preview } = added;
     say(`${inline(preview.manifest.label)} (${preview.manifest.id} ${preview.manifest.version}): ${inline(preview.manifest.description)}`);
@@ -196,11 +198,12 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
       say(`it replaces the local plugin of its id: ${preview.replaces.version} → ${preview.manifest.version}; ${preview.replaces.digest === preview.digest ? "the same code" : "new code"}`);
       const added = preview.grants.map((grant) => grant.grant).filter((grant) => !preview.replaces!.grants.includes(grant));
       if (added.length) say(`  new grants: ${added.join(", ")}`);
+      if (preview.replaces.newHosts.length) say(`  new hosts: ${preview.replaces.newHosts.join(", ")}`);
     }
     for (const warning of preview.warnings) say(`warning: ${warning}`);
     say(`digest: ${preview.digest}`);
     if (!values.yes && !(await confirm("Add it (it starts off)? [y/N] "))) throw new HouseholdError("not added (add --yes to add without being asked)");
-    const installed = await api<PluginAddView>(paths, "POST", "/api/plugins", { nonce: preview.nonce, confirm: preview.digest });
+    const installed = await request<PluginAddView>("POST", "/api/plugins", { nonce: preview.nonce, confirm: preview.digest });
     if (!("installed" in installed)) throw new HouseholdError("the daemon did not install the plugin");
     say(`plugin ${installed.installed.id} ${installed.installed.version} added, off: \`house plugin enable ${installed.installed.id}\` turns it on`);
     return true;

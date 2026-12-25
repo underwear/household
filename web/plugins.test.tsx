@@ -25,6 +25,8 @@ test("a plugin's row: where it comes from, its state in words, what it may do, i
   expect(off).toContain('aria-checked="false"');
   expect(off).not.toContain("Try again");
   expect(renderToStaticMarkup(<PluginRow plugin={plugin({ ports: [8123], unstable: true })} onToggle={() => {}} />)).toContain("Listens on port 8123.");
+  expect(renderToStaticMarkup(<PluginRow plugin={plugin({ outbound: { dispatched: 12, refused: 1 } })} onToggle={() => {}} />)).toContain("Connects outward since Household started: 12 requests sent, 1 refused.");
+  expect(renderToStaticMarkup(<PluginRow plugin={plugin()} onToggle={() => {}} />)).not.toContain("Connects outward");
 });
 
 test("the section says a plugin runs as Household, and how to add one", () => {

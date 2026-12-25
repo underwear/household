@@ -54,7 +54,7 @@ import { HIDDEN } from "../../src/app/inbox-masking";
 import { spyOn } from "bun:test";
 import { createServer } from "node:net";
 import { removeChannelLine, runMore } from "../../src/cli/commands";
-import { doctor } from "../../src/app/doctor";
+import { doctor, outboundFindings } from "../../src/app/doctor";
 import { messengerSetup } from "../../src/app/channel-fields";
 import { runEndpoints } from "../../src/cli/endpoints";
 import { runInboxes } from "../../src/cli/inboxes";
@@ -164,6 +164,27 @@ test("status over the socket; config edits apply on reload; stop cleans up", asy
   }
   expect(existsSync(paths.socket)).toBe(false);
   expect(await status(paths.socket)).toBeUndefined();
+});
+
+test("while HOUSEHOLD_OUTBOUND_ORIGINS sends plugins' hosts to local test servers, status says so and doctor warns", async () => {
+  const { paths, deps } = setup();
+  const daemon = await startDaemon({ ...deps, outbound: { origins: new Map([["api.example.org:443", { scheme: "http", address: "127.0.0.1", port: 9911 }], ["files.example.org:8443", { scheme: "http", address: "127.0.0.1", port: 9912 }]]) } });
+  try {
+    const report = (await status(paths.socket))!;
+    expect(report.outboundOverrides).toEqual(["api.example.org", "files.example.org:8443"]);
+    expect(outboundFindings(report)).toEqual([{ ok: true, warning: true, text: "outbound overrides are on: api.example.org, files.example.org:8443 go to local test servers (HOUSEHOLD_OUTBOUND_ORIGINS)" }]);
+  } finally {
+    await daemon.stop();
+  }
+  const plain = setup();
+  const off = await startDaemon(plain.deps);
+  try {
+    const report = (await status(plain.paths.socket))!;
+    expect(report.outboundOverrides).toBeUndefined();
+    expect(outboundFindings(report)).toEqual([]);
+  } finally {
+    await off.stop();
+  }
 });
 
 test("a second start against a running daemon fails at its control socket having rewritten nothing: no approval, no mail send, no lineage", async () => {

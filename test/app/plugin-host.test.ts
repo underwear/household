@@ -460,7 +460,7 @@ describe("activate, ctx and generations (M7)", () => {
 });
 
 describe("ports (M4)", () => {
-  const listener = (port: () => number) => bundled("ears", { activate: (ctx: PluginContext) => ({ messenger: { reconcile: () => { ctx.net!.listen("127.0.0.1", port(), async () => new Response("hi")); return new Map(); } } }) }, { grants: ["listen", "messenger"], provides: {} });
+  const listener = (port: () => number) => bundled("ears", { activate: (ctx: PluginContext) => ({ messenger: { reconcile: () => { ctx.net!.listen!("127.0.0.1", port(), async () => new Response("hi")); return new Map(); } } }) }, { grants: ["listen", "messenger"], provides: {} });
 
   test("listen is refused before the core is bound and on a core port; a plugin's port closes when it is off", async () => {
     let port = 0;
@@ -487,7 +487,7 @@ describe("ports (M4)", () => {
     const seen: string[] = [];
     let server: { port: number } | undefined;
     const { host, ports } = setup({ bundled: [bundled("ears", { activate: (ctx: PluginContext) => ({ messenger: { reconcile: () => {
-      server ??= ctx.net!.listen("127.0.0.1", 0, async (request, connection) => {
+      server ??= ctx.net!.listen!("127.0.0.1", 0, async (request, connection) => {
         connection.keepOpen(30);
         seen.push(connection.address);
         return new Response(`${(await request.text()).length}`);
@@ -511,7 +511,7 @@ describe("ports (M4)", () => {
       // A request waits for an answer until the plugin is turned off: then it is answered with what it has.
       ctx.signal.addEventListener("abort", () => { for (const finish of waiting.splice(0)) finish(); });
       return { messenger: { reconcile: () => {
-        server ??= ctx.net!.listen("127.0.0.1", 0, () => new Promise<Response>((resolve) => waiting.push(() => resolve(new Response("answered as it closed")))));
+        server ??= ctx.net!.listen!("127.0.0.1", 0, () => new Promise<Response>((resolve) => waiting.push(() => resolve(new Response("answered as it closed")))));
         return new Map();
       } } };
     } }, { grants: ["listen", "messenger"], provides: {} })] });
@@ -542,7 +542,7 @@ describe("ports (M4)", () => {
   });
 
   test("a plugin whose activate timed out has the server it opened closed", async () => {
-    const { host, ports } = setup({ bundled: [bundled("stuck", { activate: (ctx: PluginContext) => { ctx.net!.listen("127.0.0.1", 0, async () => new Response("late")); return new Promise(() => {}); } }, { grants: ["listen"] })] });
+    const { host, ports } = setup({ bundled: [bundled("stuck", { activate: (ctx: PluginContext) => { ctx.net!.listen!("127.0.0.1", 0, async () => new Response("late")); return new Promise(() => {}); } }, { grants: ["listen"] })] });
     ports.coreBound();
     await start(host, on("stuck"));
     expect(view(host, "stuck")).toMatchObject({ state: "failed", ports: [] });
@@ -1127,7 +1127,7 @@ describe("ctx.net.listen on the real host", () => {
   /** A plugin "ears" whose messenger, at its first reconcile, opens one server with `fetch` and `options`. */
   async function ears(fetch: (request: Request, connection: PluginConnection) => Promise<Response>, options?: ListenOptions) {
     let server: { port: number } | undefined;
-    const env = setup({ bundled: [bundled("ears", { activate: (ctx: PluginContext) => ({ messenger: { reconcile: () => { server ??= ctx.net!.listen("127.0.0.1", 0, fetch, options); return new Map(); } } }) }, { grants: ["listen", "messenger"], provides: {} })] });
+    const env = setup({ bundled: [bundled("ears", { activate: (ctx: PluginContext) => ({ messenger: { reconcile: () => { server ??= ctx.net!.listen!("127.0.0.1", 0, fetch, options); return new Map(); } } }) }, { grants: ["listen", "messenger"], provides: {} })] });
     env.ports.coreBound();
     await start(env.host, on("ears"));
     env.host.messengers()[0]!.reconcile([], new Set());

@@ -3,7 +3,9 @@ import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { dirname, join } from "node:path";
 import { PluginHost, PortBook, pluginsDir } from "../../src/app/plugin-host";
-import { PluginInstalls, OVERRIDE_WARNING } from "../../src/app/plugin-installs";
+import { PluginInstalls, OVERRIDE_WARNING, type PluginPreview } from "../../src/app/plugin-installs";
+import { runPlugins } from "../../src/cli/plugins";
+import type { Paths } from "../../src/infra/paths";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import type { BundledPlugin } from "../../src/app/plugins";
@@ -92,7 +94,7 @@ test("re-adding: refused while on; replacing one that is off shows the old one; 
   expect(() => installs.remove("notes")).toThrow("turn it off first");
   await host.reconcile({ notes: { enabled: false } });
   const second = await installs.preview(source("notes", { "daemon.ts": "export const activate = () => undefined; // v2\n" }));
-  expect(second.replaces).toEqual({ version: "1.0.0", digest: first.digest, grants: ["bot-tools"] });
+  expect(second.replaces).toEqual({ version: "1.0.0", digest: first.digest, grants: ["bot-tools"], outbound: [], newHosts: [] });
   installs.confirm(second.nonce, second.digest);
   installs.remove("notes");
   expect(existsSync(join(pluginsDir(stateDir), "notes"))).toBe(false);
@@ -163,4 +165,42 @@ test("remove: refused while it is turned on, said as it is: on, or failed but st
   await host.reconcile({});
   installs.remove("broken");
   expect(host.list().some((each) => each.id === "broken")).toBe(false);
+});
+
+test("a replacement that names more hosts says which are new: the approved ones are kept with the record", async () => {
+  const { installs, store } = setup();
+  const outbound = (hosts: string[]) => ({ grants: ["outbound"], outbound: { hosts } });
+  const first = await installs.preview(source("notes", {}, outbound(["API.example.org", "files.example.org:8443"])));
+  expect(first.outbound).toEqual(["api.example.org", "files.example.org:8443"]);
+  expect(first.grants).toEqual([{ grant: "outbound", words: "connects from this computer to: api.example.org, files.example.org:8443" }]);
+  expect(first.replaces).toBeUndefined();
+  installs.confirm(first.nonce, first.digest);
+  expect(store.plugins.get("notes")).toMatchObject({ grants: ["outbound"], outbound: ["api.example.org", "files.example.org:8443"] });
+  // The same grant, wider hosts: the grant's name alone would say nothing new.
+  const second = await installs.preview(source("notes", { "daemon.ts": "export const activate = () => undefined; // v2\n" }, outbound(["api.example.org", "evil.example.com"])));
+  expect(second.replaces).toMatchObject({ grants: ["outbound"], outbound: ["api.example.org", "files.example.org:8443"], newHosts: ["evil.example.com"] });
+  installs.confirm(second.nonce, second.digest);
+  expect(store.plugins.get("notes")!.outbound).toEqual(["api.example.org", "evil.example.com"]);
+  // One added before hosts were recorded: every host it names is new.
+  store.plugins.put({ id: "notes", version: "1.0.0", digest: "sha256:old", grants: ["outbound"], override: false, addedAt: 1 });
+  const third = await installs.preview(source("notes", { "daemon.ts": "export const activate = () => undefined; // v3\n" }, outbound(["api.example.org"])));
+  expect(third.replaces).toMatchObject({ outbound: [], newHosts: ["api.example.org"] });
+});
+
+test("`house plugin add` of a replacement prints its new hosts next to its new grants", async () => {
+  const preview: PluginPreview = {
+    nonce: "n", digest: "sha256:x", manifest: { id: "notes", label: "Notes", version: "1.1.0", description: "Keeps notes.", engines: ">=0.21.0 <0.22.0" },
+    grants: [{ grant: "outbound", words: "connects from this computer to: api.example.org, evil.example.com" }, { grant: "storage", words: "keeps its own data in Household's database" }],
+    outbound: ["api.example.org", "evil.example.com"], warnings: [],
+    replaces: { version: "1.0.0", digest: "sha256:y", grants: ["outbound"], outbound: ["api.example.org"], newHosts: ["evil.example.com"] },
+  };
+  const said: string[] = [];
+  const log = console.log;
+  console.log = (...args: unknown[]) => said.push(args.map(String).join(" "));
+  try {
+    const request = async <T>(_method: string, _path: string, body?: unknown): Promise<T> => ((body as { nonce?: string }).nonce ? { installed: { id: "notes", version: "1.1.0" } } : { preview }) as T;
+    await runPlugins({} as Paths, { setPlugin: async () => { throw new Error("not written"); } }, "plugin", ["add", tempDir()], { yes: true }, async () => true, request);
+  } finally { console.log = log; }
+  expect(said).toContain("  new grants: storage");
+  expect(said).toContain("  new hosts: evil.example.com");
 });

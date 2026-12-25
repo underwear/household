@@ -20,6 +20,23 @@ test("the plugin host's records: an optional owner after core; rows kept on remo
   store.close();
 });
 
+test("approved outbound hosts are kept inside the grants' JSON, which an older Household reads as its grants alone", () => {
+  const path = join(tempDir(), "household.db");
+  const store = new SqliteStore(path);
+  store.plugins.put({ id: "notes", version: "1.0.0", digest: "sha256:a", grants: ["outbound", "storage"], override: false, addedAt: 5, outbound: ["api.example.org", "files.example.org:8443"] });
+  expect(store.plugins.get("notes")).toMatchObject({ grants: ["outbound", "storage"], outbound: ["api.example.org", "files.example.org:8443"] });
+  const file = new Database(path, { readonly: true });
+  const raw = file.query<{ grants: string }, []>("SELECT grants FROM plugins WHERE id = 'notes'").get()!.grants;
+  // v0.21's and v0.20's reader (`recordOf`): the array's strings, nothing else.
+  const parsed: unknown = JSON.parse(raw);
+  expect(Array.isArray(parsed) && parsed.filter((each) => typeof each === "string")).toEqual(["outbound", "storage"]);
+  store.plugins.put({ id: "plain", version: "1.0.0", digest: "sha256:b", grants: ["bot-tools"], override: false, addedAt: 5 });
+  expect(file.query<{ grants: string }, [string]>("SELECT grants FROM plugins WHERE id = ?").get("plain")!.grants).toBe('["bot-tools"]');
+  expect(store.plugins.get("plain")!.outbound).toBeUndefined();
+  file.close();
+  store.close();
+});
+
 test("when the plugin host's tables cannot be made, core still opens and the records say so", () => {
   const path = join(tempDir(), "household.db");
   const failing = new MigrationRegistry([coreMigrations(), { owner: PLUGIN_HOST_OWNER, migrations: [() => { throw new Error("disk full"); }] }]);
