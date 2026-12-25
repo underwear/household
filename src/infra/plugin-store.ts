@@ -48,6 +48,12 @@ export interface PluginRecord {
    * v0.20 skip as they read only its strings: no schema step, so a downgrade still reads the records.
    */
   outbound?: string[];
+  /**
+   * The connector kinds it provides (`provides.connectors` as added); undefined for a row from before this was recorded.
+   * Kept in the same object of `grants`' JSON (`{"connectors": [...]}`), so the row of a plugin removed keeps owning
+   * its kinds (a reinstall of the same id may claim them again), with no schema step: v0.21 and v0.20 skip the object.
+   */
+  connectors?: string[];
 }
 
 /** What the host reads and writes of the records. */
@@ -57,6 +63,11 @@ export interface PluginRecords {
   get(id: string): PluginRecord | undefined;
   put(record: Omit<PluginRecord, "removedAt">): void;
   markRemoved(id: string, at: number): void;
+  /**
+   * `id` claimed connector kinds `kinds` (added with them): every other row, removed ones included, names them no more,
+   * so a kind is one plugin's alone (D15: an old row never takes back a kind another plugin's accounts now use).
+   */
+  claimConnectors?(id: string, kinds: readonly string[]): void;
   /** The plugins whose code was removed (their rows and data kept). */
   removedRecords?(): PluginRecord[];
   /**
@@ -117,19 +128,28 @@ interface Row { id: string; version: string; digest: string; grants: string; ove
 const recordOf = (row: Row): PluginRecord => {
   let grants: string[] = [];
   let outbound: string[] | undefined;
+  let connectors: string[] | undefined;
+  const strings = (list: unknown) => (Array.isArray(list) ? list.filter((each): each is string => typeof each === "string") : undefined);
   try {
     const parsed: unknown = JSON.parse(row.grants);
     if (Array.isArray(parsed)) {
       grants = parsed.filter((each): each is string => typeof each === "string");
-      const hosts = parsed.find((each): each is { outbound: unknown } => !!each && typeof each === "object" && !Array.isArray(each) && "outbound" in each)?.outbound;
-      if (Array.isArray(hosts)) outbound = hosts.filter((each): each is string => typeof each === "string");
+      const objects = parsed.filter((each): each is Record<string, unknown> => !!each && typeof each === "object" && !Array.isArray(each));
+      outbound = strings(objects.find((each) => "outbound" in each)?.outbound);
+      connectors = strings(objects.find((each) => "connectors" in each)?.connectors);
     }
   } catch { /* a row written by hand: no grants */ }
-  return { id: row.id, version: row.version, digest: row.digest, grants, override: row.override === 1, addedAt: row.added_at, ...(row.removed_at === null ? {} : { removedAt: row.removed_at }), ...(row.bot_data === null || row.bot_data === undefined ? {} : { botData: row.bot_data === 1 }), ...(outbound ? { outbound } : {}) };
+  return { id: row.id, version: row.version, digest: row.digest, grants, override: row.override === 1, addedAt: row.added_at, ...(row.removed_at === null ? {} : { removedAt: row.removed_at }), ...(row.bot_data === null || row.bot_data === undefined ? {} : { botData: row.bot_data === 1 }), ...(outbound ? { outbound } : {}), ...(connectors ? { connectors } : {}) };
 };
 
-/** `grants`' JSON: the grants' names, then the approved outbound hosts as one object when there are any. */
-const grantsJson = (record: Pick<PluginRecord, "grants" | "outbound">) => JSON.stringify([...record.grants, ...(record.outbound?.length ? [{ outbound: record.outbound }] : [])]);
+/**
+ * `grants`' JSON: the grants' names, then one object with what else was approved, when there is any: the outbound hosts
+ * and the connector kinds.
+ */
+const grantsJson = (record: Pick<PluginRecord, "grants" | "outbound" | "connectors">) => {
+  const more = { ...(record.outbound?.length ? { outbound: record.outbound } : {}), ...(record.connectors?.length ? { connectors: record.connectors } : {}) };
+  return JSON.stringify([...record.grants, ...(Object.keys(more).length ? [more] : [])]);
+};
 
 /** The records in `household.db`; refuses with the owner's words when the `plugin-host` tables could not be made. */
 export class SqlitePluginRecords implements PluginRecords {
@@ -157,6 +177,19 @@ export class SqlitePluginRecords implements PluginRecords {
       "INSERT INTO plugins (id, source, version, digest, grants, override, added_at, removed_at, bot_data) VALUES (?, 'local', ?, ?, ?, ?, ?, NULL, ?) ON CONFLICT (id) DO UPDATE SET version = excluded.version, digest = excluded.digest, grants = excluded.grants, override = excluded.override, added_at = excluded.added_at, removed_at = NULL, bot_data = excluded.bot_data",
       [record.id, record.version, record.digest, grantsJson(record), record.override ? 1 : 0, record.addedAt, record.botData === undefined ? null : record.botData ? 1 : 0],
     );
+  }
+
+  claimConnectors(id: string, kinds: readonly string[]): void {
+    this.ready();
+    if (kinds.length === 0) return;
+    this.db.transaction(() => {
+      for (const row of this.db.query<Row, [string]>("SELECT * FROM plugins WHERE id != ?").all(id)) {
+        const record = recordOf(row);
+        if (!record.connectors?.some((kind) => kinds.includes(kind))) continue;
+        const connectors = record.connectors.filter((kind) => !kinds.includes(kind));
+        this.db.run("UPDATE plugins SET grants = ? WHERE id = ?", [grantsJson({ ...record, connectors }), record.id]);
+      }
+    }).immediate();
   }
 
   markRemoved(id: string, at: number): void {

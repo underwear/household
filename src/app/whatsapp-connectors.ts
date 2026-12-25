@@ -93,7 +93,7 @@ export class WhatsAppConnectors {
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
     // Its changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
-    if (this.writes) for (const descriptor of WHATSAPP_APPROVAL_OPERATIONS) this.writes.bind(descriptor, this.executorOf(descriptor), this.gate);
+    if (this.writes) for (const descriptor of WHATSAPP_APPROVAL_OPERATIONS) this.writes.bind(descriptor, this.executorOf(descriptor), this.gate, "core");
   }
 
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }

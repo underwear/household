@@ -38,7 +38,7 @@ export function durable(dir = tempDir(), approval?: ConstructorParameters<typeof
     authorize: (context: ApprovalContext) => { contexts.push(context); if (refuse) throw new Error(refuse); },
     execute: async (context: ApprovalContext, content: unknown, files: readonly ApprovalBlob[]) => { sent.push(SEND.request(content as { text: string }, context.id, files)); return options.execute ? options.execute() : { ok: true }; },
   };
-  const bind = () => writes.bind(SEND as ApprovalOperationDescriptor, executor);
+  const bind = () => writes.bind(SEND as ApprovalOperationDescriptor, executor, undefined, "core");
   // What a connector that is made binds (one that failed to be made binds nothing).
   if (options.bind !== false) bind();
   const ask = (text: string, request: string, files: ApprovalBlob[] = [blobOf("a.txt", `file of ${text}`)], over: Partial<DurableWrite> = {}) => writes.run({
@@ -127,11 +127,11 @@ test("no executor bound (its connector not made): a decision is refused and the 
   const record = await pendingOne(s);
   const executor = { authorize: () => {}, execute: async () => ({ again: true }) };
   // Unbound: what a connector that failed to be made leaves (its records wait).
-  const unbind = s.writes.bind(SEND as ApprovalOperationDescriptor, executor);
+  const unbind = s.writes.bind(SEND as ApprovalOperationDescriptor, executor, undefined, "core");
   unbind();
   expect(await s.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint })).toMatchObject({ refused: "unavailable" });
   expect(s.store.approvals.get(record.id)!.state).toBe("pending");
-  s.writes.bind(SEND as ApprovalOperationDescriptor, executor);
+  s.writes.bind(SEND as ApprovalOperationDescriptor, executor, undefined, "core");
   expect(await s.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint })).toEqual({ taken: "approved" });
   expect(await call).toEqual({ again: true });
 });
@@ -341,7 +341,7 @@ test("a durable change being decided as Household stops: nothing is claimed, it 
   const record = await pendingOne(s);
   // Its decision held in its re-check (a slow draft check, say) while Household stops.
   const { promise: rechecked, resolve: recheck } = Promise.withResolvers<void>();
-  s.writes.bind(SEND as ApprovalOperationDescriptor, { authorize: () => {}, recheck: () => rechecked, execute: async () => ({ ran: true }) });
+  s.writes.bind(SEND as ApprovalOperationDescriptor, { authorize: () => {}, recheck: () => rechecked, execute: async () => ({ ran: true }) }, undefined, "core");
   const decision = s.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
   s.service.stop();
   recheck();

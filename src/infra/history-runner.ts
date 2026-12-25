@@ -18,7 +18,8 @@ interface Search {
   /** The pet asking: `house/pet`. */
   asker: string;
   filter: HistoryFilter;
-  timer: ReturnType<typeof setTimeout>;
+  /** Cancels its deadline. */
+  timer: () => void;
   settle: (answer: Answer) => void;
   /** Sent to a process that ran searches before: if it turns out dead, the search goes again to a fresh one. */
   reused?: boolean;
@@ -42,6 +43,8 @@ export class HistoryRunner implements HistorySearch {
     private readonly timeoutMs: number,
     /** What runs the process; the database's path is its last argument. */
     private readonly command = PROCESS,
+    /** Arms a deadline (a timer unless given: tests fire them themselves); returns how to cancel it. */
+    private readonly after: (ms: number, fn: () => void) => () => void = (ms, fn) => { const timer = setTimeout(fn, ms); return () => clearTimeout(timer); },
   ) {}
 
   search(filter: HistoryFilter): Promise<HistoryPage> {
@@ -53,7 +56,7 @@ export class HistoryRunner implements HistorySearch {
       const search: Search = {
         asker,
         filter,
-        timer: setTimeout(() => this.expire(search), this.timeoutMs),
+        timer: this.after(this.timeoutMs, () => this.expire(search)),
         settle: (answer) => ("error" in answer ? reject(new HouseholdError(answer.error)) : resolve(answer.page)),
       };
       this.waiting.push(search);
@@ -85,7 +88,7 @@ export class HistoryRunner implements HistorySearch {
   }
 
   private finish(search: Search, answer: Answer): void {
-    clearTimeout(search.timer);
+    search.timer();
     const index = this.waiting.indexOf(search);
     if (index >= 0) this.waiting.splice(index, 1);
     else if (this.running === search) this.running = undefined;

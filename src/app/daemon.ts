@@ -6,7 +6,7 @@ import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-sto
 import { holdInstanceLock } from "../infra/instance-lock";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
-import { buildConnectors, ConnectorNotWorking, connectionGone, connectorKinds, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
+import { buildConnectors, ConnectorNotWorking, connectionGone, connectorKinds, LEGACY_CONNECTOR_LISTS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
 import { ProviderHealth, toolsKey, type ProviderTrouble } from "./provider-health";
 import { petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
@@ -28,6 +28,7 @@ import { joinContext } from "../core/context";
 import { CORE_TAGS } from "../core/tags";
 import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
+import { keptConnectorKinds, legacyConnectorKey } from "../core/connector-lists";
 import { FeatureRegistry } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
 import { previewTools } from "./previews";
@@ -147,7 +148,7 @@ import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
-import { pluginOfFailure, pluginsDir } from "./plugin-host";
+import { pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
@@ -256,7 +257,11 @@ export interface DaemonDeps {
    * to (parsed where the daemon starts). The system's resolver and the pinned dialer, and no override, unless given.
    */
   outbound?: { resolve?: Resolve; dialer?: OutboundDialer; ownAddresses?: () => string[]; origins?: ReadonlyMap<string, OutboundOrigin> };
-  plugins?: { bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number } };
+  plugins?: {
+    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number };
+    /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
+    hostEnv?: Readonly<Record<string, string>>;
+  };
 }
 
 /** No local plugin records (a daemon given none: tests): nothing installed, and nothing can be. */
@@ -624,6 +629,12 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The connectors' own (`Connector.secretValues`), once they exist below. */
   let connectorSecrets: () => string[] = () => [];
   /**
+   * What the plugins marked for redaction (`ctx.secrets.mark`, their host environment values) taken out of a text, once
+   * their host exists below: one cached redactor of theirs (`PluginHost.redactMarked`), applied by the event log to every
+   * line it writes, never rebuilt per line, and kept apart from the log's own memory, which they never crowd out.
+   */
+  let pluginRedact: (text: string) => string = (text) => text;
+  /**
    * What the owner's log redacts a failure with: every secret Household holds now (the config's, the live sign-in tokens,
    * the connectors', every scout run's, the bots' relay tokens) and every one it has seen since the start. Throws when one
    * of them cannot be read.
@@ -638,7 +649,8 @@ export async function startDaemon(deps: DaemonDeps) {
    * withheld, and the line says the error's kind and, when what failed says it (a `HouseholdError`), why.
    */
   const loggable = (error: unknown, more: () => readonly string[] = () => []) => {
-    try { return redactSecrets(error instanceof Error ? error.message : describeError(error), [...loggedSecrets(), ...more()]); }
+    // The plugins' marks too (their cached redactor): this text reaches the owner without the event log's own pass.
+    try { return pluginRedact(redactSecrets(error instanceof Error ? error.message : describeError(error), [...loggedSecrets(), ...more()])); }
     catch (why) { return withheldDetails(error, why); }
   };
   /** Logs a failure on its way up: whatever happens to the log line, the failure itself goes on unchanged. */
@@ -1193,7 +1205,14 @@ export async function startDaemon(deps: DaemonDeps) {
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
     reservedIds: () => [...Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()), ...coreToolPrefixes],
-    coreNames: () => ({ kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys() }),
+    coreNames: () => ({
+      kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys(),
+      // The connector kinds core runs, and its sign-ins (their ids and their markers' names): no plugin may provide one.
+      connectors: kinds.map((kind) => kind.provider),
+      credentialSources: knownCredentialSources().flatMap((source) => [source.id, source.marker.prefix.replace(/:+$/, "")]),
+    }),
+    // What Household keeps of a connector kind, as the plugins start: its waiting changes and its accounts' list (D15).
+    keptConnectorKinds: () => keptConnectorKinds(records.approvals.providers?.() ?? [], records.keysWithPrefix("house.connectors.")),
     houses: () => (appliedHousehold ?? lastRead ?? startRead)?.houses ?? [],
     ports, marker: pluginMarker, loader: deps.plugins?.loader ?? loadLocalPlugin,
     ...(deps.plugins?.storage ? { storage: deps.plugins.storage } : {}),
@@ -1218,8 +1237,17 @@ export async function startDaemon(deps: DaemonDeps) {
       return agent ? { bot: memoryOwnerIn(placed, caller.house, caller.pet), role: roleOf(agent) } : undefined;
     },
     ...(deps.plugins?.timeouts ? { timeouts: deps.plugins.timeouts } : {}),
+    // A plugin turned on while its previous run was still finishing (p4-design.md §2.6 c): a reload turns it on.
+    windowClosed: () => { void reload().catch((error: unknown) => logFailure(() => `plugins: the reload that turns a plugin on failed: ${loggable(error)}`)); },
     ...(deps.outbound ? { outbound: deps.outbound } : {}),
+    ...(deps.plugins?.hostEnv ? { hostEnv: deps.plugins.hostEnv } : {}),
+    // Household's key-value records for plugins' ctx.kv (grant storage), and the connector lists an older Household
+    // reads, each stored by a plugin only fail-closed (N1).
+    kv: records,
+    connectorLists: new Map([...LEGACY_CONNECTOR_LISTS].map(([kind, shape]) => [legacyConnectorKey(kind), shape])),
   });
+  pluginRedact = (text) => plugins.redactMarked(text);
+  events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
   const features = new FeatureRegistry(() => plugins.switches());
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
@@ -2781,7 +2809,7 @@ export async function startDaemon(deps: DaemonDeps) {
       if (webOff !== undefined) return { off: webOff };
       throw new HouseholdError("the web UI is not up yet: try again in a moment");
     },
-  }, { log: (line) => events.error(line), secrets: () => loggedSecrets() });
+  }, { log: (line) => events.error(line), secrets: () => loggedSecrets(), redact: (text) => pluginRedact(text) });
   /** Whether the first reload checked the approvals the start kept (`ApprovalService.adopt`): once. */
   let approvalsAdopted = false;
   /** What waiting approvals carry (bytes), kept apart from the database; opened with the start's claim (none if it fails). */
@@ -3045,7 +3073,7 @@ export async function startDaemon(deps: DaemonDeps) {
      * `text` as the owner's log may keep it: every secret Household holds now or has seen since the start taken out
      * (`loggedSecrets`), with every credential shape. Throws when one of them cannot be read.
      */
-    redact: (text: string) => redactSecrets(text, loggedSecrets()),
+    redact: (text: string) => pluginRedact(redactSecrets(text, loggedSecrets())),
     /** Stops the daemon and the gateway. Pets keep running, without network until the next start. */
     /** The plugin host: what the start's error guard attributes to and fails (runDaemon). */
     plugins: {
@@ -3262,7 +3290,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       webAssets: () => (COMPILED ? readWebBundle(join(releaseShare(), "web")) : buildWebBundle(WEB_ENTRY)),
       reservedPorts,
       // Plugins' data in the database: the database copied aside before a plugin's data is upgraded.
-      plugins: { bundled, records: store.plugins, storage: store.pluginStorage((owner) => backUpDatabase(paths, `plugin-${owner}`)), marker, ports },
+      plugins: { bundled, records: store.plugins, storage: store.pluginStorage((owner) => backUpDatabase(paths, `plugin-${owner}`)), marker, ports, hostEnv: pluginHostEnv(process.env, LEGACY_GRANTS) },
       dataProblems: store.dataProblems.map((problem) => problem.error.message),
       parked: parkedLines(paths.stateDir),
       strayErrors: () => strays?.handled() ?? 0,

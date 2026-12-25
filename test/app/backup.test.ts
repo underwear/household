@@ -44,6 +44,7 @@ import { holdInstanceLock, instanceLockFile } from "../../src/infra/instance-loc
 import { BackupLock, readBackupLock, readFrozen, stagingLeft } from "../../src/infra/backup-lock";
 import { dataLines } from "../../src/cli/status";
 import { protectedFolderList } from "../../src/infra/volume-folders";
+import { bundledPlugins } from "../../src/app/plugins";
 
 const dedicatedAuthRoot = (configFile: string) => credentialRoot(configFile, codexSubscription);
 
@@ -144,6 +145,7 @@ test("export: one archive (mode 600) of the manifest, the config (keys and token
     "tls: ca.crt, ca.key",
     `bot work/sibling: home ${HOME} (paused while saved)`,
     "bot work/stool: no home yet, skipped",
+    expect.stringMatching(/^plugins: http-channel \S+ \(bundled, data version \d+\), memory \S+ \(bundled, data version \d+\); a local plugin's code is never in a backup$/),
   ]);
   const dir = tempDir();
   await unpackFile(file, dir, 1e9);
@@ -155,6 +157,8 @@ test("export: one archive (mode 600) of the manifest, the config (keys and token
     data: [{ id: "codex-chatgpt", version: 1, label: "Codex subscription", files: [] }],
     excluded: [{ id: "claude-signin", label: "Claude sign-in", why: claudeSignin.backup.kind === "excluded" ? claudeSignin.backup.why : "" }],
     parked: [],
+    // The plugins it ships (no local one here), with their data's versions (p4-design.md §7.5).
+    plugins: bundledPlugins().map(({ manifest }) => ({ id: (manifest as { household: { id: string } }).household.id, version: (manifest as { version: string }).version, source: "bundled", dataVersion: expect.any(Number) })),
   });
   expect(statSync(join(dir, "household.yaml")).mode & 0o777).toBe(0o600);
   expect(statSync(join(dir, "tls", "ca.crt")).mode & 0o777).toBe(0o600);

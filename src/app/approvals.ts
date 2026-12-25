@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { HouseholdError } from "../core/errors";
-import { DoneThen, MayHaveHappened, NotDone, OPEN_STATES, isCard, RESTART_DETAIL, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
+import { HouseholdError, isBranded, ownValue } from "../core/errors";
+import { NotDone, OPEN_STATES, isCard, RESTART_DETAIL, type DoneThen, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
 import { basisBlobs, type ApprovalChange, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import type { Admission, CallerGate } from "./revocations";
 
@@ -138,7 +138,7 @@ export class ApprovalService {
   private readonly log: (line: string) => void;
   private readonly live = new Map<string, Live>();
   /** The executors of durable records and their operations, by `provider/operation@version`: bound while their provider is made. */
-  private readonly bound = new Map<string, { descriptor: ApprovalOperationDescriptor; executor: ApprovalExecutor }>();
+  private readonly bound = new Map<string, { descriptor: ApprovalOperationDescriptor; executor: ApprovalExecutor; owner: string }>();
   private stopped = false;
   private stopSweep?: () => void;
   /**
@@ -162,11 +162,16 @@ export class ApprovalService {
 
   /**
    * The executor of a provider's operation at a version, bound as its provider is made (again as it is made again):
-   * what its durable records are carried out by. Returns how to unbind it (only itself).
+   * what its durable records are carried out by. `owner` is whose code it is (`core`, or `plugin:<id>`): the same owner
+   * binding the key again replaces its own executor (its next generation), and any other owner is refused, with a throw,
+   * so no plugin ever carries out what another owner's records were approved for (D15). Returns how to unbind it (only
+   * itself).
    */
-  bind(descriptor: ApprovalOperationDescriptor, executor: ApprovalExecutor): () => void {
+  bind(descriptor: ApprovalOperationDescriptor, executor: ApprovalExecutor, owner: string): () => void {
     const key = `${descriptor.provider}/${descriptor.id}@${descriptor.version}`;
-    const entry = { descriptor, executor };
+    const held = this.bound.get(key);
+    if (held && held.owner !== owner) throw new HouseholdError(`${key} is carried out by ${held.owner === "core" ? "Household itself" : held.owner}: ${owner} may not carry it out too`);
+    const entry = { descriptor, executor, owner };
     this.bound.set(key, entry);
     return () => { if (this.bound.get(key) === entry) this.bound.delete(key); };
   }
@@ -629,12 +634,15 @@ export class ApprovalService {
     const live = this.live.get(id)!;
     try {
       const outcome = await live.executor.execute(live.controller.signal);
-      if (outcome instanceof DoneThen) return await this.doneThen(id, live, outcome);
+      // Read by their brands (`lib`'s classes, a plugin's executor's as core's own).
+      const afterwards = ownValue(outcome, "afterwards");
+      if (isBranded(outcome, "DoneThen") && typeof afterwards === "function") return await this.doneThen(id, live, { result: ownValue(outcome, "result"), afterwards: afterwards as DoneThen["afterwards"] } as DoneThen);
       live.result = outcome;
       this.end(id, ["executing"], "done", undefined, { result: outcome });
     } catch (error) {
-      if (error instanceof NotDone) this.end(id, ["executing"], "failed", error.message, undefined, error);
-      else this.end(id, ["executing"], "unknown", error instanceof MayHaveHappened ? error.message : "The change may have happened. Inspect the account; this request will never execute again.", undefined, error);
+      const words = ownValue(error, "message");
+      if (isBranded(error, "NotDone") && typeof words === "string") this.end(id, ["executing"], "failed", words, undefined, error);
+      else this.end(id, ["executing"], "unknown", isBranded(error, "MayHaveHappened") && typeof words === "string" ? words : "The change may have happened. Inspect the account; this request will never execute again.", undefined, error);
     }
   }
 

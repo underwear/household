@@ -38,6 +38,8 @@ export function errorKind(error: unknown): string | undefined {
 export interface FailureSink {
   log(line: string): void;
   secrets(): Iterable<string>;
+  /** What else takes a line's text out once its secrets have been (a cached redactor of values kept apart: the plugins' marks). */
+  redact?(text: string): string;
 }
 
 /**
@@ -53,7 +55,8 @@ export function failureAnswer(error: unknown, what: string, sink?: FailureSink):
   // The ref goes in after, never through the redactor, so it always matches what the caller was told.
   let line: string;
   try {
-    const redact = secretsRedactor(sink?.secrets() ?? []);
+    const known = secretsRedactor(sink?.secrets() ?? []);
+    const redact = sink?.redact ? (text: string) => sink.redact!(known(text)) : known;
     const [head, details] = [redact(what), redact(describeError(error))];
     line = `${head} failed (ref ${ref}): ${details}`;
   }

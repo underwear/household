@@ -1,5 +1,6 @@
 import type { DialogKind, ToolAction, TurnProgress } from "../core/agent-events";
-import { RateLimited, refShaped, StatusGone, type Channel, type MessageRef, type Place, type PostRef, type StatusView } from "../core/channel";
+import { rateLimitedMs, refShaped, StatusGone, type Channel, type MessageRef, type Place, type PostRef, type StatusView } from "../core/channel";
+import { isBranded } from "../core/errors";
 import { parsePlaceKey } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
 import { oneLine } from "../core/excerpt";
@@ -396,8 +397,8 @@ export class Live {
       } catch (error) {
         if (typing.controller.signal.aborted) return;
         this.log.error(`bot ${live.house}/${live.pet}: typing not sent: ${(error as Error).message}`);
-        if (error instanceof StatusGone) return;
-        if (error instanceof RateLimited) delay = Math.max(delay, error.retryAfterMs);
+        if (isBranded(error, "StatusGone")) return;
+        delay = Math.max(delay, rateLimitedMs(error) ?? 0);
       }
       if (!typing.controller.signal.aborted) typing.cancel = this.clock.after(delay, () => void pulse());
     };
@@ -553,8 +554,8 @@ export class Live {
       live.shown = text;
       if (live.state !== "working" && !live.retiring) live.settled = true;
     } catch (error) {
-      if (error instanceof StatusGone) live.gone = true;
-      lane.blockedUntil = this.clock.now() + (error instanceof RateLimited ? error.retryAfterMs : BACKOFF_MS);
+      if (isBranded(error, "StatusGone")) live.gone = true;
+      lane.blockedUntil = this.clock.now() + (rateLimitedMs(error) ?? BACKOFF_MS);
       this.log.error(`${name}: live message not ${live.ref ? "updated" : "posted"}: ${(error as Error).message}${live.gone ? "; given up" : ""}`);
     } finally {
       live.busy = false;
@@ -573,7 +574,7 @@ export class Live {
       await channel.dropStatus(live.ref!);
       return true;
     } catch (error) {
-      lane.blockedUntil = this.clock.now() + (error instanceof RateLimited ? error.retryAfterMs : BACKOFF_MS);
+      lane.blockedUntil = this.clock.now() + (rateLimitedMs(error) ?? BACKOFF_MS);
       const last = ++live.drops >= 2;
       this.log.error(`bot ${live.house}/${live.pet}: live message not removed: ${(error as Error).message}${last ? "; left without its button" : ""}`);
       if (last) await channel.editStatus(live.ref!, { state: "over", title: "Done" }).catch(() => {});

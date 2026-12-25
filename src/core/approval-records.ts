@@ -1,7 +1,7 @@
 import type { ZodType } from "zod";
 import type { ApprovalPreview } from "./approvals";
 import { parsePlaceKey } from "./channels";
-import { HouseholdError } from "./errors";
+import { HOUSEHOLD_BRAND, HouseholdError, type Brand } from "./errors";
 
 /*
  * Stored approvals (contract §4.5): what a bot asked to do outside on the owner's behalf, as Household keeps it from
@@ -333,14 +333,18 @@ export function restartFate(record: ApprovalRecord & { data?: unknown }, context
  * the provider guarantees had no effect. The record ends `failed`, with this message. Anything else an executor throws
  * once the record is claimed ends it `unknown`.
  */
-export class NotDone extends HouseholdError {}
+export class NotDone extends HouseholdError {
+  readonly [HOUSEHOLD_BRAND]: Brand = "NotDone";
+}
 
 /**
  * Raised by an executor when it may have happened, with its provider's own words for what to check (an email SMTP may
  * have accepted): the record ends `unknown` with this message instead of the general one. Its words are Household's
  * own fixed text, never anything a server, a provider or a bot said.
  */
-export class MayHaveHappened extends HouseholdError {}
+export class MayHaveHappened extends HouseholdError {
+  readonly [HOUSEHOLD_BRAND]: Brand = "MayHaveHappened";
+}
 
 /**
  * Returned by an executor once its change happened, when something follows that is not the change itself (an email
@@ -350,6 +354,7 @@ export class MayHaveHappened extends HouseholdError {}
  * anything a server, a provider or a bot said. Its caller's call ends once `afterwards` is over.
  */
 export class DoneThen {
+  readonly [HOUSEHOLD_BRAND]: Brand = "DoneThen";
   constructor(readonly result: unknown, readonly afterwards: () => Promise<{ result?: unknown; detail?: string } | undefined>) {}
 }
 

@@ -3,6 +3,7 @@
  * and seen by the daemon only as a `Connector`. A kind's name belongs here and in its own modules
  * (`app/<kind>-connector…`), not in the daemon.
  */
+import type { FailClosedShape } from "../core/connector-lists";
 import { connectionRemovedDetail, type ApprovalOperationDescriptor } from "../core/approval-records";
 import type { ConnectorSummary } from "../core/connectors";
 import { HouseholdError } from "../core/errors";
@@ -180,6 +181,29 @@ export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
     ...(whatsapp ? [{ provider: "whatsapp", label: "WhatsApp", approvals: WHATSAPP_APPROVAL_OPERATIONS, build: (gate) => connector(new WhatsAppConnectors(store, { data: whatsapp, files: options.files(), writes, log: options.log, incarnation, gate }), whatsappConnectorRoutes, whatsappConnectorTools) } satisfies ConnectorKind] : []),
   ];
 }
+
+/**
+ * The kinds whose connections Household 0.21 and older keep in a list of their own (`house.connectors.<kind>.v1`), with
+ * each one's binding fields as a fail-closed entry holds them (p4-design.md §7.2, D16): what every writer of the list
+ * puts there while a downgrade to 0.21 is supported (a plugin's `ctx.kv.set` is refused anything else). Mail's
+ * `writePolicy` is read before its `sendPolicy` and `allowManage` (`mailWritePolicy`), so it is absent or read only.
+ */
+export const LEGACY_CONNECTOR_LISTS: ReadonlyMap<string, FailClosedShape> = new Map<string, FailClosedShape>([
+  // The types: what 0.21's readers dereference (their `view`, `setHouses`, `boundBots`, `secretValues`), as 0.21 wrote it.
+  ["google", { fields: { writePolicy: "disabled" }, maybe: { writable: "strings" }, types: {
+    id: "string", house: "string", email: "string", services: "strings", connectedAt: "string", needsReconnect: "boolean", subject: "string", accessToken: "string", refreshToken: "string", expiresAt: "number",
+  } }],
+  ["microsoft", { fields: { writePolicy: "disabled" }, types: {
+    id: "string", house: "string", account: "string", displayName: "string", writable: "boolean", connectedAt: "string", needsReconnect: "boolean", subject: "string", clientId: "string", accessToken: "string", refreshToken: "string", expiresAt: "number",
+  } }],
+  ["whatsapp", { fields: { writePolicy: "disabled" }, types: { id: "string", house: "string", phone: "string", jid: "string", auth: "string", connectedAt: "string", needsReconnect: "boolean" } }],
+  ["slack", { fields: { writePolicy: "disabled", allowWrite: false }, types: {
+    id: "string", house: "string", teamId: "string", team: "string", userId: "string", user: "string", scopes: "strings", connectedAt: "string", needsReconnect: "boolean", token: "string",
+  } }],
+  ["mail", { fields: { sendPolicy: "disabled", allowManage: false }, ifPresent: { writePolicy: "disabled" }, maybe: { smtp: "object" }, types: {
+    id: "string", house: "string", revision: "string", connectedAt: "string", title: "string", email: "string", displayName: "string", draftsFolder: "string", trashFolder: "string", imap: "object",
+  } }],
+]);
 
 /** The approvals' providers declared (each kind's, `connector:<kind>`) and the operations they carry out by name. */
 export function declaredApprovals(kinds: readonly ConnectorKind[]): { providers: string[]; operations: ApprovalOperationDescriptor[] } {

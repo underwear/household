@@ -101,6 +101,8 @@ export interface ApprovalStore {
   openIds(): string[];
   /** The ids of rows that do not parse: never handed out. */
   unreadable(): string[];
+  /** Every provider any record names, ended ones included (what a plugin may not take: D15). */
+  providers?(): string[];
   transaction<T>(work: () => T): T;
 }
 
@@ -309,6 +311,10 @@ export class SqliteApprovalStore implements ApprovalStore {
 
   unreadable(): string[] {
     return this.db.query<Row, []>("SELECT * FROM approvals ORDER BY rowid").all().filter((row) => !toApproval(row)).map((row) => row.id);
+  }
+
+  providers(): string[] {
+    return this.db.query<{ provider: string }, []>("SELECT DISTINCT provider FROM approvals ORDER BY provider").all().map(({ provider }) => provider);
   }
 
   transaction<T>(work: () => T): T {

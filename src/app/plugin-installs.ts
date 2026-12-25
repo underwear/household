@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { grantWords, type PluginGrant } from "../core/plugin";
 import { formatOutboundEntry } from "../core/outbound";
-import { parseManifestText, type PluginManifest } from "../core/plugin-manifest";
+import { grantNamesOf, parseManifestText, type PluginManifest } from "../core/plugin-manifest";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder, sourceOverlap, stagePluginCopy, sweepStaging, type GuardedFolder } from "../infra/plugin-sources";
 import type { PluginRecord, PluginRecords } from "../infra/plugin-store";
 import { pluginsDir, stagingDir, type PluginHost } from "./plugin-host";
@@ -56,7 +56,7 @@ export class PluginInstalls {
     const problems = scanPluginFolder(dir);
     if (problems.length) throw new HouseholdError(`refused: ${scanLine(problems[0]!)}${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ""}`);
     const { host } = this.deps;
-    const manifest = host.validate(parseManifestText(readPluginManifest(dir)), false);
+    const manifest = host.validate(parseManifestText(readPluginManifest(dir)), false, override);
     const entry = join(dir, manifest.entry.daemon);
     const found = lstatSync(entry, { throwIfNoEntry: false });
     if (!found?.isFile()) throw new HouseholdError(`its entry ${manifest.entry.daemon} is not a file in its folder`);
@@ -97,7 +97,7 @@ export class PluginInstalls {
       return {
         nonce, digest,
         manifest: { id: manifest.id, label: manifest.label, version: manifest.version, description: manifest.description, engines: manifest.engines?.household ?? "" },
-        grants: manifest.grants.map((grant) => ({ grant, words: grantWords(grant, outbound) })),
+        grants: manifest.grants.map((grant) => ({ grant, words: grantWords(grant, grantNamesOf(manifest)) })),
         outbound,
         warnings,
         ...(old ? { replaces: { version: old.version, digest: old.digest, grants: old.grants, outbound: old.outbound ?? [], newHosts: outbound.filter((host) => !(old.outbound ?? []).includes(host)) } } : {}),
@@ -130,8 +130,10 @@ export class PluginInstalls {
         rmSync(aside, { recursive: true, force: true });
       }
       renameSync(dir, target);
-      const record = { id: manifest.id, version: manifest.version, digest, grants: manifest.grants, override: staged.override, addedAt: this.now(), botData: manifest.provides.botData === true, ...(manifest.outbound?.length ? { outbound: manifest.outbound.map(formatOutboundEntry) } : {}) };
+      const record = { id: manifest.id, version: manifest.version, digest, grants: manifest.grants, override: staged.override, addedAt: this.now(), botData: manifest.provides.botData === true, ...(manifest.outbound?.length ? { outbound: manifest.outbound.map(formatOutboundEntry) } : {}), ...(manifest.provides.connectors?.length ? { connectors: [...manifest.provides.connectors] } : {}) };
       this.deps.records.put(record);
+      // Its kinds are its alone from now on: no other row (a removed plugin's) names them any more (D15).
+      if (record.connectors?.length) this.deps.records.claimConnectors?.(record.id, record.connectors);
       this.deps.host.installedLocal(record);
       return record;
     } finally {

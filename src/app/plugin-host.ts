@@ -1,9 +1,19 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Server } from "bun";
 import { join } from "node:path";
 import { z } from "zod";
-import { HouseholdError } from "../core/errors";
-import { QUEUED_UNAVAILABLE, type Channel } from "../core/channel";
+import { brandOf, HouseholdError } from "../core/errors";
+import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel } from "../core/channel";
+import { DoneThen, MayHaveHappened, NotDone } from "../core/approval-records";
+import { inboxKey, parsePlaceKey, petPlaceKey, topicPlaceKey } from "../core/channels";
+import { credentialSchema, TOO_LARGE } from "../core/config-fields";
+import { timerMs } from "../core/clock";
+import { redactValues, sanitizeDescription, valuesRedactor } from "../core/redact";
+import { SecretSlots } from "../core/secret-slots";
+import { connectorListProblem, type FailClosedShape } from "../core/connector-lists";
+import type { KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
 import type { RegisteredFeature } from "../core/house-features";
@@ -11,9 +21,8 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginNet, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
-import { formatOutboundEntry } from "../core/outbound";
-import { ManifestError, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
+import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginLib, type PluginNet, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
@@ -53,27 +62,85 @@ export const PROMPT_MAX_CHARS = 4000;
 /** Names a tool's input may not have at any depth: who calls comes from core, never from arguments. */
 const IDENTITY_PROPERTIES = new Set(["house", "workspace", "pet", "bot", "agent"]);
 
+/** A key `ctx.kv` takes: printable ASCII (the store matches prefixes by length, as text), at most `KV_KEY_MAX`. */
+const KV_KEY = new RegExp(`^[\\x20-\\x7e]{1,${KV_KEY_MAX}}$`);
+
 /** The plugins' folder in the state dir: local copies at `<id>/`, staging copies under `.staging/`. */
 export const pluginsDir = (stateDir: string) => join(stateDir, "plugins");
 export const stagingDir = (stateDir: string) => join(pluginsDir(stateDir), ".staging");
 
-/** A generation of a plugin's code: live until it ends, then everything bound to it refuses. */
+/**
+ * One call into a plugin's code (`PluginHost.call`), carried by the `AsyncLocalStorage` store of everything it starts
+ * (p4-design.md §2.6, N2): its plugin and generation, when it entered, whether it has settled (resolved, rejected, or
+ * given up at its deadline: a continuation it left running after that counts as outside), and what its `ctx.net`
+ * dispatched (§2.2 step 8, the outcome rules' ledger). `drains`: it holds the drain open (a request to the plugin's own
+ * server does not: the server's close answers it, P3 §3.4).
+ */
+export interface CallRecord {
+  plugin: string;
+  generation: number;
+  entered: number;
+  settled: boolean;
+  drains: boolean;
+  ledger: { dispatched: number };
+}
+
+/**
+ * A generation of a plugin's code. It ends in two steps (§2.6): at its end (disable step 1) nothing new enters the
+ * plugin's code (its servers and timers close, every ctx call refuses but a pending call's), and the calls that entered
+ * before keep a live ctx while they drain; at its finish (step 6, after the drain deadline) its signal fires and
+ * everything still open (requests, sockets, sleeps) is closed. A failure ends and finishes it at once (`end`).
+ */
 export class Generation {
   private live = true;
+  private done = false;
   /** Calls into the plugin's code under this generation, still running. */
   inFlight = 0;
+  /** Those calls' records, while they run. */
+  readonly records = new Set<CallRecord>();
+  /** When it ended (step 1), and until when a pending call may start a new request (the drain deadline). */
+  endedAt?: number;
+  drainUntil?: number;
+  /** Its continuations' writes of its own token stores are taken after the end (§2.6 b): an owner's turning off only. */
+  exempt = false;
   private readonly enders: (() => void)[] = [];
+  private readonly finishers: (() => void)[] = [];
   readonly controller = new AbortController();
   constructor(readonly id: number) {}
+  /** Not ended: its code may be entered. */
   get alive(): boolean { return this.live; }
+  /** Finished: its signal has fired, everything of it is closed. */
+  get finished(): boolean { return this.done; }
+  /** Runs `fn` at its end (step 1), or now when it has ended. */
   onEnd(fn: () => void): void { if (this.live) this.enders.push(fn); else fn(); }
-  end(): void {
+  /** Runs `fn` at its finish (step 6), or now when it has finished. */
+  onFinish(fn: () => void): void { if (!this.done) this.finishers.push(fn); else fn(); }
+  /** Step 1: nothing new enters; what entered before drains. `at`: the time it ended. */
+  endDraining(at?: number): void {
     if (!this.live) return;
     this.live = false;
-    this.controller.abort();
+    this.endedAt = at;
     for (const fn of this.enders.splice(0)) { try { fn(); } catch { /* a resource that will not close: nothing more to do */ } }
   }
+  /** Step 6: its signal fires, everything still open closes. */
+  finish(): void {
+    this.endDraining();
+    if (this.done) return;
+    this.done = true;
+    this.controller.abort();
+    for (const fn of this.finishers.splice(0)) { try { fn(); } catch { /* a resource that will not close: nothing more to do */ } }
+  }
+  /** Ends and finishes it at once (a failure, a timeout): nothing drains. */
+  end(): void { this.endDraining(); this.finish(); }
 }
+
+/** The start of every tool name of plugin `id`'s (`<id>_`, its dashes as underscores). */
+const toolPrefix = (id: string) => `${id.replaceAll("-", "_")}_`;
+
+/** How long after a plugin's end a write of its own token stores is still taken from any of its continuations (§2.6 b). */
+export const REFRESH_WINDOW_MS = 60_000;
+/** How long a refused ctx call that answers with a promise waits before it rejects (parking, §2.6): a stale loop turns once a second. */
+export const PARK_MS = 1_000;
 
 /** Why a local plugin whose code changed in this run is not loaded again: Bun keeps the first code by its path. */
 /**
@@ -150,6 +217,8 @@ export interface PluginView {
   pendingUnclearable?: true;
   /** With the grant `outbound`: what its `ctx.net` sent (requests dispatched) and refused since Household started. */
   outbound?: OutboundLedger;
+  /** Wanted on, and turned on in this many seconds: its previous run is still finishing (§2.6 c). */
+  startsIn?: number;
 }
 
 /** An installed plugin that is not on now, as the owner is told a name of it needs it: its id, its label, whether it failed. */
@@ -281,6 +350,23 @@ export interface LegacyGrant {
   features?: readonly string[];
   tag?: string;
   botRoutes?: readonly { from: string; to: string }[];
+  /** The daemon's environment variables it read before it was a plugin (`HOUSEHOLD_GOOGLE_CLIENT_ID`): its `hostEnv` may name them. */
+  env?: readonly string[];
+  /**
+   * The keys of Household's key-value records it kept before it was a plugin (`ctx.kv`): exact keys
+   * (`house.connectors.google.v1`), reached by `get`, `set` and `delete` alone, and prefixes (`telegram.`), listed too.
+   */
+  kv?: { keys?: readonly string[]; prefixes?: readonly string[] };
+}
+
+/**
+ * The daemon's environment variables plugins may read (`ctx.hostEnv`), taken once from `env` where the daemon starts:
+ * every `HOUSEHOLD_P_…` (each plugin's own, `ownEnvPrefix`) and those a legacy grant names. Nothing else of the
+ * environment reaches a plugin.
+ */
+export function pluginHostEnv(env: Readonly<Record<string, string | undefined>>, legacy: Readonly<Record<string, LegacyGrant>>): Record<string, string> {
+  const granted = new Set(Object.values(legacy).flatMap((grant) => grant.env ?? []));
+  return Object.fromEntries(Object.entries(env).filter((pair): pair is [string, string] => typeof pair[1] === "string" && (pair[0].startsWith("HOUSEHOLD_P_") || granted.has(pair[0]))));
 }
 
 /** Why a plugin is failed when its data is newer than its code knows (B14 `newer`): left as it is. */
@@ -305,8 +391,17 @@ export interface PluginHostDeps {
   redact(text: string): string;
   /** Ids reserved at run time: the features registry's names, core tools' prefixes. */
   reservedIds(): Iterable<string>;
-  /** The channel kinds and platforms core has (no plugin may describe one). */
-  coreNames(): { kinds: Iterable<string>; platforms: Iterable<string> };
+  /**
+   * The names core has: channel kinds and platforms (no plugin may describe one), connector kinds it implements, and
+   * credential sources (its sign-ins' ids and their markers' names), none of which a plugin may provide (D15).
+   */
+  coreNames(): { kinds: Iterable<string>; platforms: Iterable<string>; connectors?: Iterable<string>; credentialSources?: Iterable<string> };
+  /**
+   * The connector kinds Household keeps something of, read once at the host's start: a `connector:<kind>` approval, or
+   * a `house.connectors.<kind>.v1` list (D15). Each stays reserved for the plugin that provides it (a bundled one, else
+   * the local plugin whose record names it, removed or not), and for no one when none does.
+   */
+  keptConnectorKinds?(): Iterable<string>;
   /** The workspaces as last applied (or read). */
   houses(): readonly House[];
   ports: PortBook;
@@ -328,8 +423,30 @@ export interface PluginHostDeps {
   coreToolNames?(): Iterable<string>;
   /** Who calls a tool: whose bot-scoped data, and the role. */
   callerOf?: CallerOf;
-  timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number }>;
+  /**
+   * The host's bounds: `inFlight` is the drain deadline (calls entered before a disable drain that long at most);
+   * `refreshWindow`, how long after it a plugin's own token stores still take its writes (§2.6 b), and a re-enable waits.
+   */
+  timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number; refreshWindow: number }>;
+  /** A plugin turned on while its previous run's window was open: its window has closed now, a reload turns it on. */
+  windowClosed?(): void;
   now?: () => number;
+  /**
+   * Household's key-value records, for plugins' `ctx.kv` (grant `storage`): its own keys (`p.<id>.`) and those a legacy
+   * grant gives it. None: no plugin has `ctx.kv`.
+   */
+  kv?: KeyValueStore & Pick<KeyListing, "entriesWithPrefix">;
+  /**
+   * The connector lists an older Household keeps (`house.connectors.<kind>.v1`), by key, with each one's fail-closed
+   * binding fields (`LEGACY_CONNECTOR_LISTS`): a plugin's `ctx.kv.set` of one is refused unless every entry is in that
+   * shape with the mark (N1, D16).
+   */
+  connectorLists?: ReadonlyMap<string, FailClosedShape>;
+  /**
+   * The daemon's environment variables plugins may read (`ctx.hostEnv`), read once where the daemon starts: those named
+   * `HOUSEHOLD_P_…` and the legacy-granted ones. A plugin sees only those its manifest names (`household.hostEnv`).
+   */
+  hostEnv?: Readonly<Record<string, string>>;
   /**
    * What plugins' `ctx.net.fetch` and `ctx.net.socket` connect with (grant `outbound`): the system's resolver, this
    * machine's addresses and the pinned dialer unless given. Tests replace the resolver and the dialer only, below the
@@ -342,11 +459,22 @@ export interface PluginHostDeps {
  * What every plugin is given as `lib`, frozen: no plugin can change it under another. (`z` is zod's module namespace,
  * which no one can assign to; zod's own classes are not frozen, as zod changes them itself as it works.)
  */
-export const pluginLib = (): PluginLib => Object.freeze({
+export const pluginLib = (): PluginLib => {
+  // Core's own classes, handed out as they are: frozen with their prototypes, so no plugin changes them under core.
+  for (const shared of [RateLimited, StatusGone, DownloadRefused, NotDone, MayHaveHappened, DoneThen]) { Object.freeze(shared.prototype); Object.freeze(shared); }
+  return Object.freeze({
   z,
   userError: Object.freeze((message: string, status?: number) => Object.assign(new HouseholdError(message), status === undefined ? {} : { status })),
   QUEUED_UNAVAILABLE,
-});
+  places: Object.freeze({ petPlaceKey, topicPlaceKey, inboxKey, parsePlaceKey }),
+  inboxPostText,
+  fields: Object.freeze({ credential: credentialSchema, TOO_LARGE }),
+  timerMs,
+  sanitizeDescription,
+  redact: (text: string, values: Iterable<string>) => redactValues(String(text), [...values].filter((value) => typeof value === "string")),
+  RateLimited, StatusGone, DownloadRefused, NotDone, MayHaveHappened, DoneThen,
+  });
+};
 
 /** `promise`, or a rejection with `words` after `ms` (the call goes on; its generation is ended by the caller). */
 function timed<T>(promise: Promise<T>, ms: number, words: string): Promise<T> {
@@ -500,6 +628,23 @@ export class PluginHost {
   private readonly outbound: OutboundIO;
   private recordsProblem: string | undefined;
   private readonly now: () => number;
+  /** The record of the plugin call each piece of plugin code runs under (§2.6): what ctx is let through for. */
+  private readonly calls = new AsyncLocalStorage<CallRecord>();
+  /** Refused ctx promises waiting to reject (`park`), and timers waiting for a window to close: cleared at the host's stop. */
+  private readonly parked = new Set<ReturnType<typeof setTimeout>>();
+  private readonly windowTimers = new Set<ReturnType<typeof setTimeout>>();
+  /**
+   * Until when each plugin's previous run may still write its own token stores (§2.6 b), by id: the host's, not its
+   * entry's, so a removal and a new add of the id (or an `--override` over it) never forgets it (the new code would
+   * write the same keys).
+   */
+  private readonly windows = new Map<string, number>();
+  /** The wait for a window to close, by id, when the plugin was wanted on meanwhile. */
+  private readonly windowWaits = new Map<string, ReturnType<typeof setTimeout>>();
+  /** What each plugin marked for redaction, by id (`ctx.secrets.mark`). */
+  private readonly slots = new Map<string, SecretSlots>();
+  /** The redactor of what they marked, as of a version of it (`redact`). */
+  private marked: { version: string; redact: (text: string) => string } | undefined;
 
   constructor(private readonly deps: PluginHostDeps) {
     this.now = deps.now ?? Date.now;
@@ -512,13 +657,46 @@ export class PluginHost {
     };
   }
 
+  /** What plugin `id` marked for redaction (`ctx.secrets.mark`), kept across its activations. */
+  private slotsOf(id: string): SecretSlots {
+    let slots = this.slots.get(id);
+    if (!slots) this.slots.set(id, slots = new SecretSlots(this.now, {}, (name) => createHash("sha256").update(name).digest("base64")));
+    return slots;
+  }
+
+  /**
+   * Every value the plugins marked for redaction and still keep redacted (`ctx.secrets.mark`, their host environment
+   * values among them): what every line the event log writes is redacted of, besides Household's own secrets.
+   */
+  secretValues(): string[] {
+    return [...this.slots.values()].flatMap((slots) => slots.values());
+  }
+
+  /**
+   * Text as the log and the owner may see it: every secret Household knows taken out (`deps.redact`), then every value
+   * the plugins marked, through a redactor made again only when what they mark changes.
+   */
+  private redact(text: string): string {
+    return this.redactMarked(this.deps.redact(text));
+  }
+
+  /**
+   * `text` with every value the plugins marked taken out, through one redactor of all of them made again only when what
+   * they mark changes (a line costs a search, never a rebuild): what the daemon's log applies to every line it writes.
+   */
+  redactMarked(text: string): string {
+    const version = [...this.slots].map(([id, slots]) => `${id}:${slots.version()}`).join(",");
+    if (this.marked?.version !== version) this.marked = { version, redact: valuesRedactor(this.secretValues()) };
+    return this.marked.redact(text);
+  }
+
   /** What `id`'s `ctx.net` dispatched and refused since the start (none when it never connected). */
   outboundLedger(id: string): OutboundLedger {
     return { ...(this.ledgers.get(id) ?? { dispatched: 0, refused: 0 }) };
   }
 
-  private timeout(kind: "describe" | "activate" | "deactivate" | "inFlight"): number {
-    return this.deps.timeouts?.[kind] ?? { describe: DESCRIBE_TIMEOUT_MS, activate: ACTIVATE_TIMEOUT_MS, deactivate: DEACTIVATE_TIMEOUT_MS, inFlight: IN_FLIGHT_WAIT_MS }[kind];
+  private timeout(kind: "describe" | "activate" | "deactivate" | "inFlight" | "refreshWindow"): number {
+    return this.deps.timeouts?.[kind] ?? { describe: DESCRIBE_TIMEOUT_MS, activate: ACTIVATE_TIMEOUT_MS, deactivate: DEACTIVATE_TIMEOUT_MS, inFlight: IN_FLIGHT_WAIT_MS, refreshWindow: REFRESH_WINDOW_MS }[kind];
   }
 
   /** The label of a plugin, for the owner's words. */
@@ -538,7 +716,7 @@ export class PluginHost {
   private failureWords(entry: Entry, what: string, error: unknown): string {
     const ref = errorRef();
     let words: string;
-    try { words = this.deps.redact(String(error instanceof Error ? error.message : error)).slice(0, 500); } catch { words = "(its message withheld)"; }
+    try { words = this.redact(String(error instanceof Error ? error.message : error)).slice(0, 500); } catch { words = "(its message withheld)"; }
     this.deps.log.error(`plugin ${entry.id}: ${what} failed (ref ${ref}): ${words}`);
     return `${shownCallback(what)} failed (ref ${ref})`;
   }
@@ -577,45 +755,88 @@ export class PluginHost {
    * Runs `fn` (plugin code) under `gen`: refused once it has ended, counted while in flight, and its failure caught and
    * told as the plugin's (`PluginFailure`, with a ref), never its message as is, unless it is a `lib.userError`.
    */
-  call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T): T {
+  call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T, options: { drains?: boolean } = {}): T {
     const entry = this.entries.get(id);
     if (!entry || !gen?.alive) throw new HouseholdError(offWords(entry?.label ?? id));
     // In the start's parse, the plugin whose callback runs is the one in its phase: a death here is its own.
     if (this.parsing) {
       this.parsing = false;
       this.deps.marker.enter(id, "parse");
-      try { return this.call(id, gen, what, fn); } finally { this.parsing = true; this.deps.marker.leave(id); }
+      try { return this.call(id, gen, what, fn, options); } finally { this.parsing = true; this.deps.marker.leave(id); }
     }
+    // Its record goes with everything it starts (§2.6): settled once its answer has come, whatever it left running.
+    const record: CallRecord = { plugin: id, generation: gen.id, entered: this.now(), settled: false, drains: options.drains ?? true, ledger: { dispatched: 0 } };
+    const settle = () => { record.settled = true; gen.records.delete(record); gen.inFlight--; };
+    gen.records.add(record);
     gen.inFlight++;
     let async = false;
     try {
-      const result = fn();
+      const result = this.calls.run(record, fn);
       if (result && typeof (result as { then?: unknown }).then === "function") {
         async = true;
         return (result as unknown as Promise<unknown>).then(
           (value) => value,
           (error) => { throw this.callFailure(entry, what, error); },
-        ).finally(() => { gen.inFlight--; }) as T;
+        ).finally(settle) as T;
       }
       return result;
     } catch (error) {
       throw this.callFailure(entry, what, error);
     } finally {
-      if (!async) gen.inFlight--;
+      if (!async) settle();
     }
+  }
+
+  /**
+   * Whether plugin `entry`'s generation `gen` lets a ctx call of kind `what` through now (§2.6). Before its end, every
+   * one. After it, only from a call of that generation still pending (its record not settled): a new request or sleep
+   * until the drain deadline, a `kv` read or write until 60 s after the end; and, the refresh exemption (§2.6 b), a
+   * `kv-refresh` (its own token stores: a legacy connector list, a `p.<id>.` key) from any of its continuations, settled
+   * or not, for those 60 s. Nothing else.
+   */
+  private admits(entry: Entry, gen: Generation, what: "ctx" | "net" | "kv" | "kv-refresh"): boolean {
+    if (gen.alive) return true;
+    const at = this.now();
+    // Ended with no time (a failure, a timeout: ended and finished at once): nothing drains, nothing is exempt.
+    const sinceEnd = gen.endedAt === undefined ? Number.POSITIVE_INFINITY : at - gen.endedAt;
+    const record = this.calls.getStore();
+    const pending = !!record && record.plugin === entry.id && record.generation === gen.id && !record.settled;
+    if (pending) {
+      if (what === "ctx") return !gen.finished;
+      if (what === "net") return !gen.finished && at < (gen.drainUntil ?? 0);
+      return sinceEnd < this.timeout("refreshWindow");
+    }
+    return what === "kv-refresh" && gen.exempt && sinceEnd < this.timeout("refreshWindow");
+  }
+
+  /**
+   * A refused ctx call that answers with a promise (`net.fetch`, `net.socket`, `timers.sleep`): it rejects only after
+   * `PARK_MS`, on a timer that holds nothing up, so a stale loop that catches and retries turns once a second instead of
+   * spinning. At the host's stop these timers are cleared and their promises left as they are (`stopAll`).
+   */
+  private park<T>(error: Error): Promise<T> {
+    return new Promise<T>((_, reject) => {
+      const timer = setTimeout(() => { this.parked.delete(timer); reject(error); }, PARK_MS);
+      timer.unref?.();
+      this.parked.add(timer);
+    });
   }
 
   private callFailure(entry: Entry, what: string, error: unknown): Error {
     if (error instanceof HouseholdError) return error;
+    // What core reads by its brand (a channel's StatusGone, an executor's outcome) goes on as it is, never as a failure.
+    if (brandOf(error) !== undefined) return error as Error;
     return new PluginFailure(entry.label, this.failureWords(entry, what, error), entry.id);
   }
 
   // ---- discovery ---------------------------------------------------------------------------------------------------
 
   /** The manifest context for `id`: this Household, the names reserved now, what its id keeps from before. */
-  private manifestContext(bundled: boolean, id?: string) {
-    const legacy = id ? this.deps.legacy?.[id] : undefined;
-    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}) };
+  private manifestContext(bundled: boolean, id?: string, override = false) {
+    // What an id kept from before it was a plugin is the bundled plugin's, or a local one's added explicitly over it
+    // (`--override`): never a local plugin's that merely took the id.
+    const legacy = id && (bundled || override) ? this.deps.legacy?.[id] : undefined;
+    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) };
   }
 
   /** A manifest's `household.id` before it is validated (for the legacy grants of its id). */
@@ -625,14 +846,40 @@ export class PluginHost {
     return typeof id === "string" && PLUGIN_ID.test(id) ? id : undefined;
   }
 
-  /** Validates a manifest for this host (bundled or local), with its id's legacy grants. */
-  validate(raw: unknown, bundled: boolean): PluginManifest {
-    return validateManifest(raw, this.manifestContext(bundled, PluginHost.idOf(raw)));
+  /**
+   * What `entry`'s id kept from before it was a plugin (`LEGACY_GRANTS`): the bundled plugin's, or a local one's added
+   * over it with `--override`; a local plugin that merely has the id gets none of it (its tables, keys, variables).
+   */
+  private legacyOf(entry: Entry): LegacyGrant | undefined {
+    return entry.source === "bundled" || entry.record?.override === true ? this.deps.legacy?.[entry.id] : undefined;
   }
 
-  /** The names a manifest provides, each reserved for its id while it is installed (H1). */
-  static names(manifest: PluginManifest): { kinds: string[]; platforms: string[] } {
-    return { kinds: manifest.provides.channelKinds ?? [], platforms: manifest.provides.platforms ?? [] };
+  /** Validates a manifest for this host (bundled or local), with its id's legacy grants. */
+  validate(raw: unknown, bundled: boolean, override = false): PluginManifest {
+    return validateManifest(raw, this.manifestContext(bundled, PluginHost.idOf(raw), override));
+  }
+
+  /** The names a manifest provides, each reserved for its id while it is installed (H1, D15). */
+  static names(manifest: PluginManifest): { kinds: string[]; platforms: string[]; connectors: string[]; sources: string[] } {
+    return { kinds: manifest.provides.channelKinds ?? [], platforms: manifest.provides.platforms ?? [], connectors: manifest.provides.connectors ?? [], sources: (manifest.provides.credentialSources ?? []).map((source) => source.id) };
+  }
+
+  /**
+   * Who may provide connector kind `kind`, which Household keeps something of (`keptConnectorKinds`): the bundled plugin
+   * whose manifest provides it, else the local plugin whose record names it (installed or removed: its row is kept);
+   * undefined when none does (the kind is then no one's).
+   */
+  private keptKindOwner(kind: string): string | undefined {
+    for (const bundled of this.deps.bundled) {
+      const id = PluginHost.idOf(bundled.manifest);
+      const provides = (bundled.manifest as { household?: { provides?: { connectors?: unknown } } } | undefined)?.household?.provides?.connectors;
+      if (id && Array.isArray(provides) && provides.includes(kind)) return id;
+    }
+    let records: PluginRecord[] = [];
+    try { records = [...this.deps.records.list(), ...(this.deps.records.removedRecords?.() ?? [])]; } catch { /* unknown: no local owner */ }
+    // One owner: more than one row naming it (rows from before a claim dropped the others) is no one's, so taken.
+    const owners = new Set(records.filter((record) => record.connectors?.includes(kind)).map((record) => record.id));
+    return owners.size === 1 ? [...owners][0] : undefined;
   }
 
   /**
@@ -642,9 +889,20 @@ export class PluginHost {
   nameClash(manifest: PluginManifest, others: Iterable<PluginManifest>): string | undefined {
     const core = this.deps.coreNames();
     const coreKinds = new Set(core.kinds), corePlatforms = new Set(core.platforms);
+    const coreConnectors = new Set(core.connectors ?? []), coreSources = new Set(core.credentialSources ?? []);
     const own = PluginHost.names(manifest);
     for (const kind of own.kinds) if (coreKinds.has(kind)) return `the channel kind ${kind} is Household's own`;
     for (const platform of own.platforms) if (corePlatforms.has(platform)) return `the platform ${platform} is Household's own`;
+    for (const kind of own.connectors) {
+      if (NEVER_CONNECTOR_KINDS.includes(kind)) return `the connector kind ${kind} is reserved: Household's own tools are named after it`;
+      if (coreConnectors.has(kind)) return `the connector kind ${kind} is Household's own`;
+      const kept = this.keptKinds();
+      if (kept === undefined) return `the connector kind ${kind} can't be checked: Household's records of the connectors it keeps can't be read`;
+      if (!kept.has(kind)) continue;
+      const owner = this.keptKindOwner(kind);
+      if (owner !== manifest.id) return `the connector kind ${kind} is ${owner ? `plugin ${this.label(owner)}'s` : "taken"}: Household keeps its accounts or waiting changes${owner ? "" : ", and no one plugin (installed or removed) is theirs"}`;
+    }
+    for (const source of own.sources) if (coreSources.has(source)) return `the credential source ${source} is Household's own`;
     for (const other of others) {
       if (other.id === manifest.id) continue;
       const theirs = PluginHost.names(other);
@@ -652,8 +910,25 @@ export class PluginHost {
       if (kind) return `the channel kind ${kind} is plugin ${other.label}'s (installed, on or off)`;
       const platform = own.platforms.find((name) => theirs.platforms.includes(name));
       if (platform) return `the platform ${platform} is plugin ${other.label}'s (installed, on or off)`;
+      const connector = own.connectors.find((name) => theirs.connectors.includes(name));
+      if (connector) return `the connector kind ${connector} is plugin ${other.label}'s (installed, on or off)`;
+      const source = own.sources.find((name) => theirs.sources.includes(name));
+      if (source) return `the credential source ${source} is plugin ${other.label}'s (installed, on or off)`;
+      // Tools are named `<id>_…` (dashes as underscores): one id's start may not be another's (`a_` and `a_b_`), or a
+      // tool of one could take a name the other's would have.
+      if (manifest.grants.includes("bot-tools") && other.grants.includes("bot-tools")) {
+        const mine = toolPrefix(manifest.id), their = toolPrefix(other.id);
+        if (mine.startsWith(their) || their.startsWith(mine)) return `its tools would be named as plugin ${other.label}'s are (${mine}… and ${their}…): one id may not start another's that way`;
+      }
     }
     return undefined;
+  }
+
+  /** The connector kinds Household keeps something of (`keptConnectorKinds`), as they are now. */
+  private keptKinds(): ReadonlySet<string> | undefined {
+    // Read at each check, never cached: a kind whose accounts were made since the start is kept from then on.
+    try { return new Set(this.deps.keptConnectorKinds?.() ?? []); }
+    catch (error) { this.deps.log.error(`plugins: the connector kinds Household keeps could not be read (${this.redact((error as Error).message)}): every connector plugin is refused until they can be`); return undefined; }
   }
 
   /**
@@ -707,7 +982,7 @@ export class PluginHost {
       if (digestPluginFolder(folder) !== record.digest) throw new HouseholdError("changed since added: run `house plugin add` again");
       const problems = scanPluginFolder(folder);
       if (problems.length) throw new HouseholdError(`${scanLine(problems[0]!)}${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ""}`);
-      entry.manifest = this.validate(parseManifestText(readPluginManifest(folder)), false);
+      entry.manifest = this.validate(parseManifestText(readPluginManifest(folder)), false, record.override);
       if (entry.manifest.id !== entry.id) throw new ManifestError(`its manifest says it is ${entry.manifest.id}`);
       entry.label = entry.manifest.label;
       if (entry.state === "failed") { entry.state = "disabled"; delete entry.reason; delete entry.clashed; }
@@ -1001,7 +1276,7 @@ export class PluginHost {
    */
   private scopeOf(entry: Entry): SqlScope {
     const prefix = ownTablePrefix(entry.id);
-    const grant = this.deps.legacy?.[entry.id];
+    const grant = this.legacyOf(entry);
     const tables = (entry.manifest?.data?.tables ?? []).filter((table) => !table.startsWith(prefix) && grant?.tables?.includes(table));
     const legacy = tables.length ? [...tables, ...(grant?.objects ?? [])] : [];
     return { label: entry.label, prefix, own: ownership(prefix, legacy) };
@@ -1066,7 +1341,9 @@ export class PluginHost {
       return;
     }
     const gen = new Generation(++this.generations);
-    entry.describeGen!.onEnd(() => gen.end());
+    // Its describe-generation's end and finish are this one's too (a failure ends both at once; a disable drains).
+    entry.describeGen!.onEnd(() => gen.endDraining(entry.describeGen?.endedAt));
+    entry.describeGen!.onFinish(() => gen.finish());
     const activation: Activation = { gen, contributions: {}, servers: new Set(), listeners: [], wrappers: new WeakMap(), leaving: [] };
     entry.activation = activation;
     gen.onEnd(() => { for (const server of activation.servers) void server.stop(); });
@@ -1146,13 +1423,18 @@ export class PluginHost {
   /** Its `ctx`, bound to the activation's generation: every call refused once it has ended. */
   private context(entry: Entry, activation: Activation): PluginContext {
     const { gen } = activation;
-    const live = () => { if (!gen.alive) throw new HouseholdError(offWords(entry.label)); };
+    const off = () => new HouseholdError(offWords(entry.label));
+    // Live, or a call that entered before the end and is still pending (draining, §2.6): refused otherwise.
+    const live = () => { if (!this.admits(entry, gen, "ctx")) throw off(); };
+    // What would start something new of the plugin's own (a timer, a listener): refused from its end on, drained or not.
+    const strict = () => { if (!gen.alive) throw off(); };
     const manifest = entry.manifest!;
-    // The log alone stays open past the generation's end, while the disable protocol is under way (`disabling`).
+    // The log stays open past the generation's end for the calls that drain, and while the disable protocol is under
+    // way (`disabling`), so a plugin may say what it has to say as it lets go.
     const lineOf = (message: string) => {
-      if (!gen.alive && !this.disabling.has(activation)) throw new HouseholdError(offWords(entry.label));
+      if (!this.admits(entry, gen, "ctx") && !this.disabling.has(activation)) throw off();
       let line: string;
-      try { line = this.deps.redact(String(message)).slice(0, 2000); } catch { line = "(a line withheld: it could not be redacted)"; }
+      try { line = this.redact(String(message)).slice(0, 2000); } catch { line = "(a line withheld: it could not be redacted)"; }
       return `plugin ${entry.id}: ${line}`;
     };
     const say = (level: "info" | "warn" | "error") => (message: string) => { this.deps.log[level](lineOf(message)); };
@@ -1184,7 +1466,7 @@ export class PluginHost {
       lib: this.lib,
       settings: {
         get: () => { live(); return { ...entry.settings }; },
-        onChange: (listener) => { live(); activation.listeners.push(listener); },
+        onChange: (listener) => { strict(); activation.listeners.push(listener); },
       },
       houses: {
         list: () => { live(); return this.deps.houses().map((house) => ({ name: house.name, bots: house.pets.map((pet) => pet.name) })); },
@@ -1197,7 +1479,7 @@ export class PluginHost {
       },
       timers: {
         timeout: (fn, ms) => {
-          live();
+          strict();
           const timer = setTimeout(timerCallback(() => { timers.delete(cancel); fn(); }), ms);
           timer.unref?.();
           const cancel = () => { clearTimeout(timer); timers.delete(cancel); };
@@ -1205,18 +1487,57 @@ export class PluginHost {
           return cancel;
         },
         interval: (fn, ms) => {
-          live();
+          strict();
           const timer = setInterval(timerCallback(fn), Math.max(ms, 10));
           timer.unref?.();
           const cancel = () => { clearInterval(timer); timers.delete(cancel); };
           timers.add(cancel);
           return cancel;
         },
+        sleep: (ms, signal) => this.sleep(entry, gen, ms, signal),
       },
+      // Redaction (§2.4): never refused, never failing; a value marked after the end is redacted all the same.
+      secrets: Object.freeze({ mark: (slot: string, value: string, expiresAt?: number) => { try { this.slotsOf(entry.id).mark(slot, value, expiresAt); } catch { /* a mark never fails */ } } }),
+      ...(manifest.hostEnv?.length ? { hostEnv: this.hostEnvOf(entry, manifest.hostEnv) } : {}),
       ...(manifest.grants.includes("storage") && this.deps.storage ? { storage: this.storageOf(entry, activation) } : {}),
-      ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, live) } : {}),
+      ...(manifest.grants.includes("storage") && this.deps.kv ? { kv: this.kvOf(entry, gen) } : {}),
+      ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, strict) } : {}),
     };
     return ctx;
+  }
+
+  /**
+   * `ctx.hostEnv`: the values of the daemon's environment variables the manifest names (`household.hostEnv`) that are
+   * set, as the composition root read them once; each one marked for redaction.
+   */
+  private hostEnvOf(entry: Entry, names: readonly string[]): Readonly<Record<string, string>> {
+    const values: Record<string, string> = {};
+    for (const name of names) {
+      const value = this.deps.hostEnv?.[name];
+      if (typeof value !== "string") continue;
+      values[name] = value;
+      this.slotsOf(entry.id).pin(name, value);
+    }
+    return Object.freeze(values);
+  }
+
+  /**
+   * `ctx.timers.sleep` (§2.5, §2.6): resolves after `ms` (as a timer may wait it), rejects when `signal` aborts or the
+   * generation finishes (its signal fires at the drain's end). After its end, a call that is not draining is refused
+   * and parks (`park`).
+   */
+  private sleep(entry: Entry, gen: Generation, ms: number, signal?: AbortSignal): Promise<void> {
+    const off = new HouseholdError(offWords(entry.label));
+    if (!this.admits(entry, gen, "net")) return this.park(off);
+    return new Promise<void>((resolve, reject) => {
+      const done = () => { signal?.removeEventListener("abort", abort); gen.controller.signal.removeEventListener("abort", abort); };
+      const timer = setTimeout(() => { done(); resolve(); }, timerMs(Number(ms)));
+      timer.unref?.();
+      const abort = () => { clearTimeout(timer); done(); reject(signal?.aborted ? signal.reason : off); };
+      if (signal?.aborted || gen.finished) { abort(); return; }
+      signal?.addEventListener("abort", abort, { once: true });
+      gen.controller.signal.addEventListener("abort", abort, { once: true });
+    });
   }
 
   /** `ctx.net`: `listen` with the grant `listen`, `fetch` and `socket` with the grant `outbound` (app/plugin-net.ts). */
@@ -1234,9 +1555,15 @@ export class PluginHost {
         label: entry.label,
         entries: manifest.outbound ?? [],
         alive: () => gen.alive,
-        onEnd: (fn) => gen.onEnd(fn),
+        // A new request after the end: from a call still draining, until the drain deadline; any other parks (§2.6).
+        admit: () => this.admits(entry, gen, "net"),
+        park: (error) => this.park(error),
+        // What it dispatched, counted for the call it runs under too (the outcome rules' ledger, §2.2 step 8).
+        dispatched: () => { const record = this.calls.getStore(); if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },
+        // Everything still open closes at the drain's end (its finish, step 6), not at its end.
+        onEnd: (fn) => gen.onFinish(fn),
         offWords: () => offWords(entry.label),
-        redact: (text) => this.deps.redact(text),
+        redact: (text) => this.redact(text),
         enter: (what, fn) => {
           if (!gen.alive) return;
           try { this.call(entry.id, gen, what, fn); } catch { /* its failure is logged with a ref by `call`; the socket goes on */ }
@@ -1250,15 +1577,68 @@ export class PluginHost {
   }
 
   /**
+   * `ctx.kv` (grant `storage`, p4-design.md §2.3): Household's key-value records, synchronous. `get`, `set` and `delete`
+   * reach keys under `p.<id>.` (ids have no dots: no id's keys start another's) and the exact keys and prefixes its
+   * legacy grant names; `list` only a prefix inside its own or a granted prefix, so an exact key granted is never listed
+   * with its neighbours. Matching is literal. A connector list it was granted is stored only fail-closed (N1).
+   */
+  private kvOf(entry: Entry, gen: Generation): PluginKv {
+    const kv = this.deps.kv!;
+    const own = `p.${entry.id}.`;
+    // After the end: a call still pending writes until 60 s after it; its own token stores (a `p.<id>.` key, a legacy
+    // connector list) take a read or a write from any continuation for those 60 s (§2.6 b: a shared refresh promise's).
+    // Refused, a call throws: a loop's catch then sleeps, which parks.
+    const gate = (key: string) => {
+      const refresh = key.startsWith(own) || this.deps.connectorLists?.has(key) === true;
+      if (!this.admits(entry, gen, refresh ? "kv-refresh" : "kv")) throw new HouseholdError(offWords(entry.label));
+    };
+    const live = () => { if (!this.admits(entry, gen, "kv")) throw new HouseholdError(offWords(entry.label)); };
+    const grant = this.legacyOf(entry)?.kv;
+    const keys = new Set(grant?.keys ?? []);
+    const prefixes = grant?.prefixes ?? [];
+    const shown = (text: string) => JSON.stringify(this.redact(text.slice(0, 80)));
+    const refused = (words: string) => new HouseholdError(`plugin ${entry.label} ${words}`);
+    const keyOf = (key: unknown): string => {
+      if (typeof key !== "string" || !KV_KEY.test(key)) throw refused(`may use keys of 1 to ${KV_KEY_MAX} printable characters only`);
+      if (!key.startsWith(own) && !keys.has(key) && !prefixes.some((prefix) => key.startsWith(prefix))) throw refused(`may not use the key ${shown(key)}: its keys start with ${own}`);
+      return key;
+    };
+    return Object.freeze({
+      get: (key: string) => { const name = keyOf(key); gate(name); return kv.get(name); },
+      set: (key: string, value: string) => {
+        const name = keyOf(key);
+        gate(name);
+        if (typeof value !== "string") throw refused("may store text only");
+        if (Buffer.byteLength(value, "utf8") > KV_VALUE_MAX_BYTES) throw refused(`may store at most ${KV_VALUE_MAX_BYTES / 1024 / 1024} MiB under one key`);
+        const shape = this.deps.connectorLists?.get(name);
+        // A connector list an older Household reads: its connections' bots and access only fail-closed, with the mark.
+        if (shape && connectorListProblem(shape, value) !== undefined) throw refused("tried to store a connection's bots or access; those are Household's");
+        kv.set(name, value);
+      },
+      delete: (key: string) => { live(); kv.delete(keyOf(key)); },
+      list: (prefix: string) => {
+        live();
+        if (typeof prefix !== "string" || prefix.length > KV_KEY_MAX || !(prefix.startsWith(own) || prefixes.some((granted) => prefix.startsWith(granted)))) {
+          throw refused(`may list keys under ${own} only${prefixes.length ? `, or under ${prefixes.join(", ")}` : ""}`);
+        }
+        const { rows, tooLarge } = kv.entriesWithPrefix(prefix, KV_LIST_MAX, KV_LIST_MAX_CHARS);
+        if (tooLarge) throw refused(`can't list the keys under ${shown(prefix)} at once: they hold more than ${KV_LIST_MAX_CHARS / 1024 / 1024} MiB; list a narrower prefix`);
+        return rows;
+      },
+    });
+  }
+
+  /**
    * `ctx.storage` (grant `storage`): Household's database through the guard (its own tables only), bound to the
    * activation: every call, and every statement it made, refused once the generation ends (its statements finalized).
    */
   private storageOf(entry: Entry, activation: Activation): PluginSql {
     const { gen } = activation;
     const off = () => offWords(entry.label);
-    const live = () => { if (!gen.alive) throw new HouseholdError(off()); };
+    // A call draining still reaches its tables until the drain's end (§2.6), when the handle closes.
+    const live = () => { if (!this.admits(entry, gen, "ctx")) throw new HouseholdError(off()); };
     const handle = this.deps.storage!.open(this.scopeOf(entry), off);
-    gen.onEnd(() => handle.close());
+    gen.onFinish(() => handle.close());
     return Object.freeze({
       run: (sql: string, params?: unknown[]) => { live(); return handle.run(sql, params); },
       query: <Row = unknown>(sql: string) => {
@@ -1314,7 +1694,8 @@ export class PluginHost {
           address,
           keepOpen: (seconds: number) => { try { bun?.timeout(request, whole(seconds, 1, LISTEN_IDLE_MAX_S, idle)); } catch { /* a connection already gone */ } },
         });
-        return this.call(entry.id, gen, "a request to its server", () => fetch(request, connection));
+        // A request to its own server does not hold the drain open: the server's close answers it (P3 §3.4).
+        return this.call(entry.id, gen, "a request to its server", () => fetch(request, connection), { drains: false });
       }),
     });
     const bound = server.port ?? port;
@@ -1383,7 +1764,7 @@ export class PluginHost {
 
   private toolsProblem(entry: Entry, tools: unknown): string | undefined {
     if (!Array.isArray(tools)) return "its tools() gave no list";
-    const prefix = `${entry.id.replaceAll("-", "_")}_`;
+    const prefix = toolPrefix(entry.id);
     const names = new Set<string>();
     const core = new Set(this.deps.coreToolNames?.() ?? []);
     for (const tool of tools as PluginTool[]) {
@@ -1499,7 +1880,7 @@ export class PluginHost {
   private messengerProblem(entry: Entry, text: string, secrets: readonly string[]): string {
     let words: string;
     try {
-      words = this.deps.redact(String(text));
+      words = this.redact(String(text));
       for (const secret of secrets) if (secret.length >= 4) words = words.split(secret).join("[redacted]");
     } catch { words = "(its words withheld: they could not be redacted)"; }
     words = words.replace(/[\p{Cc}\p{Cf}]+/gu, " ");
@@ -1788,6 +2169,8 @@ export class PluginHost {
       const settingsFixed = entry.state === "failed" && entry.settingsFailed !== undefined && entry.settingsFailed !== settingsKey(wanted.settings);
       if (!running && wanted.on && (!was || entry.state !== "failed" || settingsFixed)) {
         if (entry.state === "failed" && entry.breaker) continue;
+        // Its previous run's window is still open (§2.6 c): never two generations writing the same token stores.
+        if (this.waitsForWindow(entry.id)) continue;
         if (settingsFixed) this.deps.log.info(`plugin ${entry.label}: its settings in household.yaml changed: trying it again`);
         const ok = await this.enable(entry, wanted.settings);
         if (ok) done.push(`plugin ${entry.label} turned on`);
@@ -1845,6 +2228,26 @@ export class PluginHost {
     }
   }
 
+  /**
+   * Whether `entry` must wait before it is turned on again: its previous run's continuations may still write its own
+   * token stores (§2.6 b) until its window closes. Then a reload is asked for (`windowClosed`), which turns it on.
+   */
+  private waitsForWindow(id: string): boolean {
+    const left = (this.windows.get(id) ?? 0) - this.now();
+    if (left <= 0) { this.windows.delete(id); return false; }
+    if (!this.windowWaits.has(id)) {
+      const timer = setTimeout(() => {
+        this.windowTimers.delete(timer);
+        this.windowWaits.delete(id);
+        try { this.deps.windowClosed?.(); } catch { /* the reload will come with the next change */ }
+      }, left + 10);
+      timer.unref?.();
+      this.windowWaits.set(id, timer);
+      this.windowTimers.add(timer);
+    }
+    return true;
+  }
+
   /** Its settings as the config has them now; its listeners told when they changed. */
   private settingsChanged(entry: Entry, raw: unknown): void {
     let next: Record<string, unknown>;
@@ -1869,6 +2272,8 @@ export class PluginHost {
 
   /** Turns one plugin on while Household runs: its copy checked again, loaded, described, activated. */
   private async enable(entry: Entry, rawSettings: unknown): Promise<boolean> {
+    // Whatever turns it on, never inside its previous run's window (§2.6 c), whichever code of its id ran then.
+    if (this.waitsForWindow(entry.id)) return false;
     if (entry.source === "local") {
       try { entry.record = this.deps.records.get(entry.id) ?? entry.record; } catch { /* the records cannot be read: the one discovered */ }
       const tried = this.attempted.get(entry.id);
@@ -1895,18 +2300,34 @@ export class PluginHost {
    * forgets what it registered. One with no live activation (it only described itself, or its activation failed)
    * takes the short way: no `deactivate`.
    */
-  async disable(entry: Entry | string): Promise<void> {
+  async disable(entry: Entry | string, how: "off" | "failed" | "stop" = "off"): Promise<void> {
     const own = typeof entry === "string" ? this.entries.get(entry) : entry;
     if (!own) return;
+    // A failure (an error nothing handled) ends it at once: nothing drains, nothing is exempt, no window (§2.6 is for
+    // the owner's turning off). A daemon stop drains within its bound, but exempts nothing and leaves no window.
+    if (how === "failed") { own.activation?.gen.end(); own.describeGen?.end(); }
     const activation = own.activation;
-    const hadActivation = !!activation?.gen.alive;
+    const hadActivation = !!activation && (activation.gen.alive || how === "failed");
     // Its log stays open while it lets go (its abort handlers, deactivate), closed once this protocol is over.
     if (hadActivation && activation) this.disabling.add(activation);
-    activation?.gen.end();
-    own.describeGen?.end();
+    // Step 1 (§2.6): nothing new enters its code; the calls that entered before keep a live ctx while they drain (their
+    // kv writes land; new requests until the drain deadline). Nothing plugin-visible is aborted yet.
+    const endedAt = this.now();
+    const until = endedAt + this.timeout("inFlight");
+    if (activation) { activation.gen.drainUntil = until; activation.gen.exempt = how === "off"; }
+    activation?.gen.endDraining(endedAt);
+    own.describeGen?.endDraining(endedAt);
+    if (hadActivation && how !== "failed") {
+      // Draining: until every call that holds it open has settled (a request to its own server does not), or the deadline.
+      const draining = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drains && !record.settled);
+      while ((draining(activation?.gen) || draining(own.describeGen)) && this.now() < until) await Bun.sleep(20);
+    }
+    // Step 6: its signal fires (and each pending call's), everything still open closes (requests, sockets, sleeps).
+    own.describeGen?.finish();
+    activation?.gen.finish();
+    // Its own token stores take a continuation's write for a while yet (§2.6 b): turned on again only once that is over.
+    if (how === "off" && hadActivation && own.manifest?.grants.includes("storage") && this.deps.kv) this.windows.set(own.id, endedAt + this.timeout("refreshWindow"));
     if (hadActivation) {
-      const until = this.now() + this.timeout("inFlight");
-      while (((activation?.gen.inFlight ?? 0) > 0 || (own.describeGen?.inFlight ?? 0) > 0) && this.now() < until) await Bun.sleep(20);
       const deactivate = own.module?.deactivate;
       if (deactivate) {
         try { await timed(Promise.resolve().then(() => deactivate()), this.timeout("deactivate"), "deactivate did not finish within its time"); }
@@ -1930,7 +2351,7 @@ export class PluginHost {
   async strayError(id: string, ref: string | undefined): Promise<void> {
     const entry = this.entries.get(id);
     if (!entry) return;
-    await this.disable(entry);
+    await this.disable(entry, "failed");
     entry.state = "failed";
     entry.reason = `an error nothing handled came from its code${ref ? ` (ref ${ref})` : ""}; turn it on again to try it once more`;
   }
@@ -1954,9 +2375,17 @@ export class PluginHost {
     return breaker;
   }
 
-  /** Stops every plugin (Household stops): each one's disable protocol. */
+  /**
+   * Stops every plugin (Household stops): each one's disable protocol. Then the refused promises still parked are left
+   * unsettled, their timers cleared (no rejection fires into whatever runs after), and so are the waits for a window.
+   */
   async stopAll(): Promise<void> {
-    for (const entry of this.sorted()) if (entry.describeGen?.alive) await this.disable(entry);
+    // All at once, within one bound (the drain deadline): a stop is no disable (§2.6), so nothing is exempt after it.
+    await Promise.all(this.sorted().filter((entry) => entry.describeGen?.alive).map((entry) => this.disable(entry, "stop")));
+    for (const timer of [...this.parked, ...this.windowTimers]) clearTimeout(timer);
+    this.parked.clear();
+    this.windowTimers.clear();
+    this.windowWaits.clear();
   }
 
   // ---- what is shown -------------------------------------------------------------------------------------------------
@@ -1969,13 +2398,14 @@ export class PluginHost {
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
         source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : {}),
-        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, (manifest?.outbound ?? []).map(formatOutboundEntry)) })),
+        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, manifest ? grantNamesOf(manifest) : {}) })),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
         ports: this.deps.ports.heldBy(entry.id), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(manifest?.grants.includes("outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),
+        ...(entry.wanted && !entry.describeGen?.alive && (this.windows.get(entry.id) ?? 0) > this.now() ? { startsIn: Math.ceil(((this.windows.get(entry.id) ?? 0) - this.now()) / 1000) } : {}),
         ...(entry.drainFailed || entry.drainFailing ? { pendingFailing: true as const } : {}),
         ...(((entry.drainFailed || entry.drainFailing) && entry.drainNoHook) || (!entry.activation?.gen.alive && this.unclearableRows(entry.id)) ? { pendingUnclearable: true as const } : {}),
       };

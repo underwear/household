@@ -105,8 +105,11 @@ export async function householdFixture(options: { database?: string; channels?: 
     if (!channels.has(name)) channels.set(name, new FakeChannel());
     return [channelKey(channel), { channel: channels.get(name)! }] as const;
   };
+  /** The event log of the daemon started last: what core writes its lines to. */
+  let lastEvents: EventLog | undefined;
   const deps = (store: SqliteStore) => {
     const events = new EventLog(paths.eventLog, (line) => lines.push(line));
+    lastEvents = events;
     /**
      * With a registry: the daemon's own opener for the web chat and the plugins' kinds (their messengers, as
      * `runDaemon` opens them), a fake for core's messenger kinds (`fake`). Else a fake for every channel.
@@ -134,6 +137,8 @@ export async function householdFixture(options: { database?: string; channels?: 
   let gateway: HostNetworkPlane | undefined;
   const fixture = {
     paths, config, runtime, agents, lines, channels, queued,
+    /** The event log of the daemon started last (core's own lines go there). */
+    events: () => lastEvents,
     /** The VMs' plane the daemons share (a new daemon process would have its own, with nothing listed yet). */
     pets: services.pets,
     /** The bots' admissions the daemon's gateway and agent API ask (`Revocations`). */
@@ -156,9 +161,11 @@ export async function householdFixture(options: { database?: string; channels?: 
       const store = new SqliteStore(database);
       live = store;
       // Plugins' data in the database as `runDaemon` gives it (memory's among them), unless the test gives its own.
-      const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...extra.plugins };
+      // A plugin turned off is turned on again at once here: its previous run's window (p4-design.md §2.6 c) is the
+      // drain tests' to keep (they give their own `refreshWindow`).
+      const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...extra.plugins, timeouts: { refreshWindow: 0, ...extra.plugins?.timeouts } };
       const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra, plugins }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
-      return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes(), context: (house: string, pet: string) => daemon.context(house, pet) };
+      return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes(), context: (house: string, pet: string) => daemon.context(house, pet), redact: (text: string) => daemon.redact(text) };
     },
     /** What the database holds now, read on a connection of its own. */
     read: <T>(look: (store: SqliteStore) => T): T => {

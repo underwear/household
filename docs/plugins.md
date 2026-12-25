@@ -86,7 +86,10 @@ turned against Household itself or the machines around it. A plugin may name a h
 your tokens would go to whoever registered it. The plugins that ship with Household name each host exactly.
 
 Household's own connections for plugins ignore the `HTTP_PROXY` and `HTTPS_PROXY` environment variables: they go
-straight to the host they were checked for. As above, this guards what plugins are *given*; a local plugin's own code
+straight to the host they were checked for. A plugin reads none of Household's environment either, but for the
+variables named for it, `HOUSEHOLD_P_<ID>__<NAME>` (its id in capitals, dashes as underscores), and only those its
+manifest lists: set one for a plugin that asks for, say, a client secret of your own. Household keeps those values, and
+every token a plugin tells it it holds, out of its log, a token it renewed included. As above, this guards what plugins are *given*; a local plugin's own code
 could still reach the network by itself, which is why you add only code you trust.
 
 Household never adds a plugin from a folder a bot can write to (a shared folder a bot has write access to), from bots'
@@ -129,6 +132,12 @@ and what it registered goes away. Its code stays loaded in Household until the n
 nothing Household gave it works any more. What it keeps stays: its data in Household's database, its settings, and the
 configuration that uses it (a channel of a messenger it brings shows as unavailable until it is on again). Turning it on again picks all
 of that up.
+
+Work a plugin was already doing when you turned it off gets a few seconds to finish, so that what it was in the middle
+of (renewing an account's sign-in, say) is not lost halfway; nothing new starts. Code of it still running after that
+gets nothing from Household, and waits a second each time it asks. A plugin that keeps data in Household's records may
+also need a minute to finish writing what it renewed: turning it on again right away says "turning on in N s: the
+previous run is still finishing", and it comes on by itself then.
 
 If a local plugin's code changed while Household was running, turning it on again asks you to restart Household
 first.
@@ -196,8 +205,9 @@ in the plugin's tables, and a new bot of the same name may see it once the plugi
 ## Backups
 
 A backup holds what plugins keep in Household's database, and their settings in household.yaml, but never a local
-plugin's code. After a restore, a local plugin that was on shows "code missing": add it again with
-`house plugin add <folder>`.
+plugin's code. It lists the plugins it was made with and their versions; restoring it into a Household that lacks one
+says so, and keeps that plugin's data, unread, until you add it. After a restore, a local plugin that was on shows
+"code missing": add it again with `house plugin add <folder>`.
 
 ## Commands
 

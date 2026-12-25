@@ -55,6 +55,7 @@ test("a group that became a supergroup (Topics on) is followed to its new id; it
     { update_id: 10, my_chat_member: { chat: { id: -1004391098876, type: "supergroup", title: "Ours" }, new_chat_member: { status: "administrator" } } },
   ];
   const asked: string[] = [];
+  const handled = new AbortController();
   const api = Bun.serve({
     port: 0,
     async fetch(request) {
@@ -63,11 +64,14 @@ test("a group that became a supergroup (Topics on) is followed to its new id; it
       if (method === "getChat") { asked.push(String(body.chat_id)); return Response.json({ ok: true, result: body.chat_id === -5198099867 ? { id: -5198099867, type: "group", title: "Ours" } : { id: -1004391098876, type: "supergroup", title: "Ours", is_forum: true } }); }
       if (method === "getMe") return Response.json({ ok: true, result: { id: 4242, is_bot: true } });
       if (method === "getChatMember") return Response.json({ ok: true, result: body.chat_id === -5198099867 ? { status: "member" } : { status: "administrator", can_manage_topics: true, can_delete_messages: true } });
+      // Asked again past the four: every one of them was handled. A fixed 300 ms watch could end before the last was
+      // (a loaded machine, the suite in full): the watch ends here instead, within a bound such a machine meets.
+      if ((body.offset ?? 0) > 10) handled.abort();
       return Response.json({ ok: true, result: (body.offset ?? 0) === 0 ? migration : [] });
     },
   });
   const groups: FoundGroup[] = [];
-  await watchSetup("4242:token", { apiBase: `http://127.0.0.1:${api.port}`, timeoutMs: 300, group: true, onContact: () => {}, onGroup: (found) => groups.push(found) });
+  await watchSetup("4242:token", { apiBase: `http://127.0.0.1:${api.port}`, timeoutMs: 10_000, signal: handled.signal, group: true, onContact: () => {}, onGroup: (found) => groups.push(found) });
   api.stop();
   expect(asked).not.toContain("-5198099867");
   expect(groups.at(-1)).toEqual({ id: "-1004391098876", title: "Ours", problems: [] });

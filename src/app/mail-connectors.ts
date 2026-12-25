@@ -107,7 +107,7 @@ export class MailConnectors {
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
     // Its changes and emails asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
-    if (this.writes) for (const descriptor of MAIL_APPROVAL_OPERATIONS) this.writes.bind(descriptor, descriptor.keys === "smtp" ? this.sendExecutor() : this.changeExecutor(descriptor), this.gate);
+    if (this.writes) for (const descriptor of MAIL_APPROVAL_OPERATIONS) this.writes.bind(descriptor, descriptor.keys === "smtp" ? this.sendExecutor() : this.changeExecutor(descriptor), this.gate, "core");
   }
   private connections(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   /** The approvals every email goes through: the connectors' shared records and service. */

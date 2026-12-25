@@ -1,3 +1,5 @@
+import { CHANNEL_KV_PREFIXES } from "./channels";
+
 /**
  * Every key the records' key-value store is written under, by its prefix, in one place: what it is kept for (`scope`:
  * the whole Household, a workspace, a bot by its name, or a bot's incarnation), and what a bot's deletion does with
@@ -15,6 +17,16 @@ export interface KvEntry {
 
 const kept = (why: string) => ({ kept: why });
 const forgets = (scope: string) => ({ forgets: scope });
+
+/**
+ * The keys of a plugin's own (`ctx.kv`, `p.<id>.`), and those each messenger channel keeps under its own prefix (its
+ * places and widgets in its chat, the channel's, not a bot's), each declared as the others are (p4-design.md §2.3): no
+ * catch-all prefix, so a key nothing declares fails the catalog's test, wherever in `src/` it is built.
+ */
+export const PLUGIN_AND_CHANNEL_STATE: readonly KvEntry[] = [
+  { prefix: "p.", scope: "global", forget: kept("a plugin's own data (ctx.kv): what it keeps of a bot goes through its bots' data hook (botData), which a deletion runs") },
+  ...CHANNEL_KV_PREFIXES.map((prefix): KvEntry => ({ prefix, scope: "workspace", forget: kept("a channel's own places and widgets in its chat: a bot's thread there is the channel's place for its name") })),
+];
 
 export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "agents.last-placement.", scope: "bot", forget: forgets("placement record") },
@@ -42,7 +54,5 @@ export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "scouts.drafts.v1.", scope: "workspace", forget: forgets("scout drafts") },
   { prefix: "scouts.runs.v1", scope: "workspace", forget: kept("scout runs from before the agents' records (core's first migration moves them into the table `agents`, then removes the key)") },
   { prefix: "sideworkers.v1", scope: "workspace", forget: forgets("sideworker names") },
+  ...PLUGIN_AND_CHANNEL_STATE,
 ];
-
-/** Keys a channel adapter keeps (under its own prefix): its places and widgets in its chat, which are the channel's, not a bot's. */
-export const CHANNEL_STATE: KvEntry = { prefix: "", scope: "workspace", forget: kept("a channel's own places and widgets in its chat: a bot's thread there is the channel's place for its name") };

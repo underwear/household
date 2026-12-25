@@ -1,4 +1,6 @@
 import type { z, ZodType } from "zod";
+import type { DoneThen, MayHaveHappened, NotDone } from "./approval-records";
+import type { DownloadRefused, RateLimited, StatusGone } from "./channel";
 import type { ChannelKindSpec, FieldCheck, PlatformSpec } from "./channels";
 import type { PluginWantedChannel } from "./messenger";
 
@@ -9,7 +11,7 @@ import type { PluginWantedChannel } from "./messenger";
  */
 
 /** What a plugin may ask for in its manifest (`household.grants`), each shown to the owner in their words. */
-export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound"] as const;
+export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source"] as const;
 export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
 
 /** A grant as the owner reads it (§7.2): an intent, never a boundary against the plugin itself. */
@@ -21,6 +23,8 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   messenger: "connects a messenger",
   listen: "listens on network ports of this computer",
   outbound: "connects from this computer to the hosts it names",
+  connector: "connects accounts bots can use",
+  "credential-source": "provides secret values for bots' requests",
 };
 
 /**
@@ -29,21 +33,56 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
  */
 export const outboundWords = (ledger: { dispatched: number; refused: number }) => `since Household started: ${ledger.dispatched} ${ledger.dispatched === 1 ? "request" : "requests"} sent, ${ledger.refused} refused`;
 
-/** A grant in the owner's words for one manifest: `outbound` with the hosts it names (`household.outbound.hosts`). */
-export function grantWords(grant: PluginGrant, outbound: readonly string[] = []): string {
-  return grant === "outbound" && outbound.length ? `connects from this computer to: ${outbound.join(", ")}` : GRANT_WORDS[grant];
+/** What a manifest names that its grants' words show: its outbound hosts, its connector kinds, its sources' hosts. */
+export interface GrantNames {
+  outbound?: readonly string[];
+  connectors?: readonly string[];
+  sourceHosts?: readonly string[];
+}
+
+/**
+ * A grant in the owner's words for one manifest: `outbound` with the hosts it names (`household.outbound.hosts`),
+ * `connector` with its kinds (`provides.connectors`), `credential-source` with its sources' hosts.
+ */
+export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
+  if (grant === "outbound" && names.outbound?.length) return `connects from this computer to: ${names.outbound.join(", ")}`;
+  if (grant === "connector" && names.connectors?.length) return `connects accounts bots can use (${names.connectors.join(", ")})`;
+  if (grant === "credential-source" && names.sourceHosts?.length) return `provides secret values for bots' requests to: ${names.sourceHosts.join(", ")}`;
+  return GRANT_WORDS[grant];
 }
 
 /** What a plugin is now, as status, the admin and `house plugin ls` say it. */
 export type PluginState = "active" | "degraded" | "failed" | "disabled";
 
-/** The run-time values a plugin is given rather than importing them (zod's major version is part of the plugin API). */
+/**
+ * The run-time values a plugin is given rather than importing them (zod's major version is part of the plugin API):
+ * Household's single definitions of what a diverging copy would get wrong (p4-design.md §2.5).
+ */
 export interface PluginLib {
   z: typeof z;
   /** An error whose message the owner or a bot may read as it is (Household's `HouseholdError`). */
   userError(message: string, status?: number): Error;
   /** What a channel's `post` answers for a message it keeps queued while its place is unavailable. */
   QUEUED_UNAVAILABLE: string;
+  /** Place keys, as core routes messages by them: a copy that diverged would send a message to the wrong place. */
+  places: { petPlaceKey(pet: string, channel: string): string; topicPlaceKey(topic: string, channel: string): string; inboxKey(channel: string): string; parsePlaceKey(key: string | undefined): { channel: string; pet?: string; topic?: string } | undefined };
+  /** Core's words for an inbox's post of `text` (cut short as core cuts it). */
+  inboxPostText(text: string): string;
+  /** The rules of a channel's fields: a credential's (`what` names it in a refusal), and what a number too large for YAML is told. */
+  fields: { credential(what: string): ZodType<string>; TOO_LARGE: string };
+  /** `ms` as a timer may wait it: never negative, never past the longest a timer waits. */
+  timerMs(ms: number): number;
+  /** Text as core shows it of a description: one line of printable text, at most `max` characters. */
+  sanitizeDescription(text: string, max?: number): string;
+  /** `text` with each of `values` (and their encoded forms) taken out. Household redacts what it knows anyway (`ctx.secrets.mark`). */
+  redact(text: string, values: Iterable<string>): string;
+  /** The errors core reads by their brand (never by `instanceof`): a channel's refusals, an executor's outcomes. */
+  RateLimited: typeof RateLimited;
+  StatusGone: typeof StatusGone;
+  DownloadRefused: typeof DownloadRefused;
+  NotDone: typeof NotDone;
+  MayHaveHappened: typeof MayHaveHappened;
+  DoneThen: typeof DoneThen;
 }
 
 /** A workspace switch a plugin brings through `describe` (legacy-granted names only; the id's own switch is `provides.switch`). */
@@ -127,6 +166,14 @@ export const NET_MESSAGE_MAX_BYTES = 64 * 1024 * 1024;
 /** The most messages, and bytes, a socket keeps for a message listener not set yet. */
 export const NET_QUEUE_MESSAGES = 256;
 export const NET_QUEUE_BYTES = 4 * 1024 * 1024;
+/**
+ * How long a socket the plugin closes (`PluginSocket.close`) waits for the server's answer to its close before the
+ * connection is cut (`terminate`): short, so a messenger's `stop()` that waits for its close listener returns well
+ * within its 5 s (obligation O6).
+ */
+export const NET_CLOSE_WAIT_MS = 1_000;
+/** The most a ping's or pong's data may be (a control frame's payload). */
+export const NET_PING_MAX_BYTES = 125;
 
 /**
  * A request of `ctx.net.fetch`: its method, headers and body (a `host` header is always Household's), and how the host
@@ -172,9 +219,24 @@ export interface PluginSocket {
   /** The subprotocol the server chose, or "". */
   readonly protocol: string;
   send(data: string | Uint8Array | ArrayBuffer): void;
+  /**
+   * Closes it with the closing handshake: the close listener is told once the server answers, or, when it does not
+   * within `NET_CLOSE_WAIT_MS`, once the connection is cut then (1006).
+   */
   close(code?: number, reason?: string): void;
+  /** Cuts the connection at once, with no closing handshake: the close listener is told (1006). */
+  terminate(): void;
+  /**
+   * Sends a ping (its data at most `NET_PING_MAX_BYTES`): the server's pong comes to the pong listener. A messenger
+   * that hears no pong in time takes the connection for dead, and terminates it.
+   */
+  ping(data?: string | Uint8Array): void;
   onMessage(listener: (data: string | Uint8Array) => void): void;
   onClose(listener: (code: number, reason: string) => void): void;
+  /** A ping from the server (answered with a pong by the host, as the protocol wants), told after it is answered. */
+  onPing(listener: (data: Uint8Array) => void): void;
+  /** A pong from the server (to a ping of the plugin's, or one the server sent unasked). */
+  onPong(listener: (data: Uint8Array) => void): void;
 }
 
 /** `ctx.net`: each member there with its grant only. */
@@ -215,10 +277,38 @@ export interface PluginSql {
   transaction<T>(fn: () => T): T;
 }
 
+/** The longest key `ctx.kv` takes, the most a value may be (UTF-8), and the most rows one `list` gives. */
+export const KV_KEY_MAX = 256;
+export const KV_VALUE_MAX_BYTES = 1024 * 1024;
+export const KV_LIST_MAX = 10_000;
+/** The most characters (keys and values) one `list` gives in all: past it, a narrower prefix is asked for. */
+export const KV_LIST_MAX_CHARS = 16 * 1024 * 1024;
+
+/**
+ * Household's key-value records (grant `storage`, p4-design.md §2.3), synchronous: keys under `p.<id>.` (its own), and
+ * the keys and prefixes it kept before it was a plugin (a legacy grant). `list` takes a prefix inside its own or a
+ * granted prefix only (an exact key granted is reached by `get` and `set` alone). A connector list it kept from before
+ * (`house.connectors.<kind>.v1`) is stored only with every connection's bots and access in the fail-closed shape: those
+ * are Household's.
+ */
+export interface PluginKv {
+  get(key: string): string | undefined;
+  /** A key of at most `KV_KEY_MAX` printable characters, a value of at most `KV_VALUE_MAX_BYTES`. */
+  set(key: string, value: string): void;
+  delete(key: string): void;
+  /** The rows under `prefix`, in key order, at most `KV_LIST_MAX`, and at most `KV_LIST_MAX_CHARS` in all (else refused). */
+  list(prefix: string): { key: string; value: string }[];
+}
+
 /** One step of a plugin's own schema (B14, owner `<id>`): SQL, or code given its database. Synchronous. */
 export type PluginMigration = string | ((db: PluginSql) => undefined);
 
-/** What `activate(ctx)` is given: bound to one activation generation, refused once it ends (§3.7). */
+/**
+ * What `activate(ctx)` is given: bound to one activation generation, refused once it ends (§3.7). When it is turned
+ * off, a call into its code that entered before keeps a live ctx while it drains (p4-design.md §2.6): its `kv` writes
+ * land, and it may start requests until the drain deadline; its `signal` fires at the drain's end. Code it left running
+ * after its call settled (a loop started in `activate`) is refused, and its promises from ctx reject only after a second.
+ */
 export interface PluginContext {
   readonly plugin: { id: string; version: string; generation: number };
   /** Aborted when this activation ends (turned off, failed, timed out). */
@@ -232,9 +322,24 @@ export interface PluginContext {
    */
   readonly settings: { get(): Record<string, unknown>; onChange(listener: (settings: Record<string, unknown>) => void): void };
   readonly houses: { list(): HouseRef[]; switchOn(house: string): boolean; bot(house: string, name: string): BotRef | undefined };
-  readonly timers: { timeout(fn: () => void, ms: number): Cancel; interval(fn: () => void, ms: number): Cancel };
+  /**
+   * Timers bound to this activation. `sleep` waits `ms` (abortable by `signal`), and rejects once this activation's
+   * signal fires; after it is turned off, a sleep refused rejects only after a second, so a loop that retries waits.
+   */
+  readonly timers: { timeout(fn: () => void, ms: number): Cancel; interval(fn: () => void, ms: number): Cancel; sleep(ms: number, signal?: AbortSignal): Promise<void> };
+  /**
+   * Redaction (p4-design.md §2.4): `value` is what `slot` holds now (a connection's access token, say), taken out of
+   * every line Household's log writes, of `ctx.log` and of the errors it shows. A slot holds one value: the one it
+   * replaces stays redacted until `expiresAt` (ms since the epoch) when given, else for an hour. Values shorter than 8
+   * characters are ignored; a mark never fails.
+   */
+  readonly secrets: { mark(slot: string, value: string, expiresAt?: number): void };
+  /** The daemon's environment variables its manifest names (`household.hostEnv`) that are set: each one redacted. */
+  readonly hostEnv?: Readonly<Record<string, string>>;
   /** Grant `storage`: Household's database, its own tables only; refused once this activation ends. */
   readonly storage?: PluginSql;
+  /** Grant `storage`: Household's key-value records, its own keys and those granted to it (`PluginKv`). */
+  readonly kv?: PluginKv;
   /** Grant `listen` or `outbound`: what each of them gives (`PluginNet`). */
   readonly net?: PluginNet;
 }

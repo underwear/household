@@ -14,7 +14,9 @@ import { householdRegistry, SCHEMA_VERSION } from "../infra/sqlite-store";
 import { CORE_OWNER } from "../infra/migration-registry";
 import { Database } from "bun:sqlite";
 import { unpackFile } from "../infra/tarball";
-import { BACKUP, parseManifest, sizeOf, TLS_FILES, volumeEntry, type BackupDeps } from "./backup";
+import { BACKUP, parseManifest, sizeOf, TLS_FILES, volumeEntry, type BackupDeps, type ManifestPlugin } from "./backup";
+import { bundledPlugins } from "./plugins";
+import { pluginsDir } from "./plugin-host";
 import { instanceId, ownedLabel, ownerOf } from "./pet-plane";
 import { NAME_PATTERN, PET_NAME_PATTERN, petContainer } from "../core/names";
 import { LEGACY_AGENT_KEYS } from "../infra/sqlite-schema";
@@ -236,6 +238,15 @@ const databaseFiles = (path: string) => [path, `${path}-wal`, `${path}-shm`];
  * restored where it would be used. Stops at the next step once `signal` aborts; the unpacked archive (keys and tokens in
  * plain form) is always removed.
  */
+/**
+ * The plugins an archive lists that this Household lacks: shipped with it they are not, and no local copy of theirs is in
+ * its state dir (a local plugin's code is never in a backup: `house plugin add` brings it back).
+ */
+export function lackedPlugins(listed: readonly ManifestPlugin[], bundled: readonly { manifest: unknown }[], stateDir: string): ManifestPlugin[] {
+  const shipped = new Set(bundled.map(({ manifest }) => (manifest as { household?: { id?: unknown } } | undefined)?.household?.id));
+  return listed.filter((plugin) => !(plugin.source === "bundled" && shipped.has(plugin.id)) && !existsSync(join(pluginsDir(stateDir), plugin.id)));
+}
+
 export async function importHousehold(deps: BackupDeps, file: string, options: { force?: boolean; signal?: AbortSignal } = {}): Promise<void> {
   const { paths, runtime, log } = deps;
   // One backup or restore at a time: the caller's lock (taken before it asked whether a daemon runs), or its own.
@@ -280,7 +291,7 @@ function mergeCutOff(prior: Committing, planned: Committing): Committing {
 
 /** The import itself, its lock held: `lock` records its phase (what it moves aside, writes and replaces) before it commits. */
 async function importHeld(
-  { paths, runtime, log, now = () => new Date(), contributors = backupContributors(knownCredentialSources()), freeBytes = freeOn }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), contributors = backupContributors(knownCredentialSources()), freeBytes = freeOn, bundled = bundledPlugins() }: BackupDeps,
   lock: BackupLock,
   file: string,
   { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {},
@@ -314,6 +325,9 @@ async function importHeld(
     const { household: from, schema: archived, created } = manifest;
     log(`archive from Household ${from.version}${from.commit ? ` at ${from.commit}` : ""} (schema ${archived}), made ${created}`);
     if (from.version !== VERSION) log(`warning: the archive is from Household ${from.version}, this is ${VERSION}; restoring anyway`);
+    // The plugins it lists that this Household lacks (not shipped with it, no local copy here): their data comes back
+    // with the database, unread until they are added (p4-design.md §7.5).
+    for (const plugin of lackedPlugins(manifest.plugins ?? [], bundled, paths.stateDir)) log(`plugin ${plugin.id} ${plugin.version}: this Household lacks it: its data is kept, unread, until you add it`);
     const config = entry(BACKUP.config);
     const database = entry(BACKUP.database);
     const tars = new Set(readdirSync(entry(BACKUP.volumes, "dir")));

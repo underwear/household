@@ -4370,7 +4370,7 @@ async function durableRun(dir: string, lineage: RunLineage, house = work()) {
   const life = records.incarnations.ensure("work", "sibling", "bot")?.id;
   const writes = new ConnectorWrites(records, approvalCards(run.chat, () => "UTC").connector, Date.now, 600_000, () => life, undefined, service);
   const sent: unknown[] = [];
-  writes.bind(FRESH_SEND as ApprovalOperationDescriptor, { authorize: () => {}, execute: async (context, content) => { sent.push(FRESH_SEND.request(content as { text: string }, context.id)); return { ok: true }; } });
+  writes.bind(FRESH_SEND as ApprovalOperationDescriptor, { authorize: () => {}, execute: async (context, content) => { sent.push(FRESH_SEND.request(content as { text: string }, context.id)); return { ok: true }; } }, undefined, "core");
   const ask = () => writes.run({ caller: { house: "work", pet: "sibling" }, provider: "google", connection: "c1", account: "me@example.org", operation: "test.send", params: { text: "hello" }, clientRequestId: "fresh", signal: new AbortController().signal, validate: () => {}, execute: async (): Promise<unknown> => ({}), durable: { descriptor: FRESH_SEND as ApprovalOperationDescriptor, accountId: "subject-1" } });
   const close = () => service.closeOldCards((record, card) => {
     const closing = writes.closing(record, "UTC")!;

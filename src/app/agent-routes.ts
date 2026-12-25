@@ -251,7 +251,26 @@ export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabl
     }
     for (const provider of now) if (!offered.has(provider)) ask(provider);
     known = [...now];
+    refuseDuplicates();
     return true;
+  };
+  /**
+   * One name, one tool (D15): a provider whose tool has the name of one an earlier provider offers (or of another of its
+   * own) offers none, and is said to have failed. Core's providers come first, so a plugin never takes a name of theirs.
+   */
+  const refuseDuplicates = () => {
+    const names = new Set<string>();
+    for (const provider of known) {
+      const tools = offered.get(provider);
+      if (!tools) continue;
+      const clash = tools.find((tool, index) => names.has(tool.name) || tools.findIndex((other) => other.name === tool.name) !== index);
+      if (clash) {
+        offered.set(provider, undefined);
+        health?.failed(provider, new HouseholdError(`its tool ${clash.name} has the name of another tool Household serves`));
+        continue;
+      }
+      for (const tool of tools) names.add(tool.name);
+    }
   };
   sync();
   // Each request's caller, as the relay vouched for it, and the profile it was given: asked once, at the first tool
@@ -296,10 +315,13 @@ export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabl
   // The providers that failed asked again; the server's list made afresh if one offers its tools now.
   const retry = () => {
     let changed = sync();
+    const back: ToolProvider[] = [];
     for (const provider of known) {
       if (offered.get(provider) !== undefined) continue;
-      if (ask(provider)) { health?.recovered(provider); changed = true; }
+      if (ask(provider)) back.push(provider);
     }
+    if (back.length) refuseDuplicates();
+    for (const provider of back) if (offered.get(provider) !== undefined) { health?.recovered(provider); changed = true; }
     if (changed || stale) { mcp = served(); stale = false; }
   };
   return Object.assign(async (pet: RelayedPet, request: Request): Promise<Response> => {
