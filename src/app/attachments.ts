@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { fetched, inboxFileName, INBOX_DAYS, INBOX_DIR, type Attachment } from "../core/attachment";
-import { DownloadRefused } from "../core/channel";
+import { isBranded } from "../core/errors";
 import type { Message } from "../core/message";
 import type { PetInboxFiles } from "../infra/pet-inbox";
 import { botErrors as botErrorsOf, failureLog, type BotErrors } from "./bot-errors";
@@ -95,7 +95,7 @@ export class AttachmentFetcher {
         return await this.download(house, place, attachment, AbortSignal.timeout(this.timing.attemptMs));
       } catch (error) {
         const wait = this.timing.retriesMs[attempt];
-        if (error instanceof DownloadRefused || wait === undefined) throw error;
+        if (isBranded(error, "DownloadRefused") || wait === undefined) throw error;
         await Bun.sleep(wait);
       }
     }

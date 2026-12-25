@@ -1,4 +1,6 @@
 import type { z, ZodType } from "zod";
+import type { DoneThen, MayHaveHappened, NotDone } from "./approval-records";
+import type { DownloadRefused, RateLimited, StatusGone } from "./channel";
 import type { ChannelKindSpec, FieldCheck, PlatformSpec } from "./channels";
 import type { PluginWantedChannel } from "./messenger";
 
@@ -52,13 +54,35 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
 /** What a plugin is now, as status, the admin and `house plugin ls` say it. */
 export type PluginState = "active" | "degraded" | "failed" | "disabled";
 
-/** The run-time values a plugin is given rather than importing them (zod's major version is part of the plugin API). */
+/**
+ * The run-time values a plugin is given rather than importing them (zod's major version is part of the plugin API):
+ * Household's single definitions of what a diverging copy would get wrong (p4-design.md §2.5).
+ */
 export interface PluginLib {
   z: typeof z;
   /** An error whose message the owner or a bot may read as it is (Household's `HouseholdError`). */
   userError(message: string, status?: number): Error;
   /** What a channel's `post` answers for a message it keeps queued while its place is unavailable. */
   QUEUED_UNAVAILABLE: string;
+  /** Place keys, as core routes messages by them: a copy that diverged would send a message to the wrong place. */
+  places: { petPlaceKey(pet: string, channel: string): string; topicPlaceKey(topic: string, channel: string): string; inboxKey(channel: string): string; parsePlaceKey(key: string | undefined): { channel: string; pet?: string; topic?: string } | undefined };
+  /** Core's words for an inbox's post of `text` (cut short as core cuts it). */
+  inboxPostText(text: string): string;
+  /** The rules of a channel's fields: a credential's (`what` names it in a refusal), and what a number too large for YAML is told. */
+  fields: { credential(what: string): ZodType<string>; TOO_LARGE: string };
+  /** `ms` as a timer may wait it: never negative, never past the longest a timer waits. */
+  timerMs(ms: number): number;
+  /** Text as core shows it of a description: one line of printable text, at most `max` characters. */
+  sanitizeDescription(text: string, max?: number): string;
+  /** `text` with each of `values` (and their encoded forms) taken out. Household redacts what it knows anyway (`ctx.secrets.mark`). */
+  redact(text: string, values: Iterable<string>): string;
+  /** The errors core reads by their brand (never by `instanceof`): a channel's refusals, an executor's outcomes. */
+  RateLimited: typeof RateLimited;
+  StatusGone: typeof StatusGone;
+  DownloadRefused: typeof DownloadRefused;
+  NotDone: typeof NotDone;
+  MayHaveHappened: typeof MayHaveHappened;
+  DoneThen: typeof DoneThen;
 }
 
 /** A workspace switch a plugin brings through `describe` (legacy-granted names only; the id's own switch is `provides.switch`). */

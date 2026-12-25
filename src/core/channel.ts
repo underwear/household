@@ -1,6 +1,6 @@
 import type { Attachment, OutgoingAttachment } from "./attachment";
 import { timerMs } from "./clock";
-import { HouseholdError } from "./errors";
+import { HOUSEHOLD_BRAND, HouseholdError, isBranded, type Brand } from "./errors";
 
 /**
  * Handles a channel gives out and takes back: a message from the person (one version of it), something
@@ -101,6 +101,7 @@ export type StatusView = { state: "working"; line: string; stop?: string } | { s
  * cannot read (NaN) is none.
  */
 export class RateLimited extends HouseholdError {
+  readonly [HOUSEHOLD_BRAND]: Brand = "RateLimited";
   readonly retryAfterMs: number;
   constructor(retryAfterMs: number) {
     const capped = timerMs(retryAfterMs);
@@ -113,13 +114,24 @@ export class RateLimited extends HouseholdError {
  * The status post cannot be made or changed any more, whatever is tried (deleted, too old to edit, the bot
  * shut out). Any other failure of a status call is passing (network, the service's own trouble): try again.
  */
-export class StatusGone extends Error {}
+export class StatusGone extends Error {
+  readonly [HOUSEHOLD_BRAND]: Brand = "StatusGone";
+}
+
+/** How long a refusal of a channel's (`RateLimited`, by its brand) asks to wait, capped as a timer is; undefined for any other error. */
+export function rateLimitedMs(error: unknown): number | undefined {
+  if (!isBranded(error, "RateLimited")) return undefined;
+  const ms = (error as { retryAfterMs?: unknown }).retryAfterMs;
+  return typeof ms === "number" ? timerMs(ms) : 0;
+}
 
 /**
  * A file cannot be downloaded, whatever is tried (too big for the channel to give, gone): the message says why,
  * to the pet. Any other failure of a download is passing: try again.
  */
-export class DownloadRefused extends HouseholdError {}
+export class DownloadRefused extends HouseholdError {
+  readonly [HOUSEHOLD_BRAND]: Brand = "DownloadRefused";
+}
 
 /** A pet's own thread, or the house's inbox (where the person writes to the house as a whole). */
 export type PlaceKind = "pet-thread" | "house-inbox" | "topic";

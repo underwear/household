@@ -3,7 +3,12 @@ import type { Server } from "bun";
 import { join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
-import { QUEUED_UNAVAILABLE, type Channel } from "../core/channel";
+import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel } from "../core/channel";
+import { DoneThen, MayHaveHappened, NotDone } from "../core/approval-records";
+import { inboxKey, parsePlaceKey, petPlaceKey, topicPlaceKey } from "../core/channels";
+import { credentialSchema, TOO_LARGE } from "../core/config-fields";
+import { timerMs } from "../core/clock";
+import { redactValues, sanitizeDescription } from "../core/redact";
 import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
 import type { RegisteredFeature } from "../core/house-features";
@@ -350,11 +355,22 @@ export interface PluginHostDeps {
  * What every plugin is given as `lib`, frozen: no plugin can change it under another. (`z` is zod's module namespace,
  * which no one can assign to; zod's own classes are not frozen, as zod changes them itself as it works.)
  */
-export const pluginLib = (): PluginLib => Object.freeze({
+export const pluginLib = (): PluginLib => {
+  // Core's own classes, handed out as they are: frozen with their prototypes, so no plugin changes them under core.
+  for (const shared of [RateLimited, StatusGone, DownloadRefused, NotDone, MayHaveHappened, DoneThen]) { Object.freeze(shared.prototype); Object.freeze(shared); }
+  return Object.freeze({
   z,
   userError: Object.freeze((message: string, status?: number) => Object.assign(new HouseholdError(message), status === undefined ? {} : { status })),
   QUEUED_UNAVAILABLE,
-});
+  places: Object.freeze({ petPlaceKey, topicPlaceKey, inboxKey, parsePlaceKey }),
+  inboxPostText,
+  fields: Object.freeze({ credential: credentialSchema, TOO_LARGE }),
+  timerMs,
+  sanitizeDescription,
+  redact: (text: string, values: Iterable<string>) => redactValues(String(text), [...values].filter((value) => typeof value === "string")),
+  RateLimited, StatusGone, DownloadRefused, NotDone, MayHaveHappened, DoneThen,
+  });
+};
 
 /** `promise`, or a rejection with `words` after `ms` (the call goes on; its generation is ended by the caller). */
 function timed<T>(promise: Promise<T>, ms: number, words: string): Promise<T> {

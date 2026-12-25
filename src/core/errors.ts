@@ -7,3 +7,15 @@ export class HouseholdError extends Error {}
  * that something failed, with a ref to the log.
  */
 export class OwnerError extends Error {}
+
+/**
+ * The mark of the error classes Household hands plugins (`lib`, p4-design.md §2.5): core reads what a channel or an
+ * executor threw by it, never by `instanceof`, so a plugin's error means the same whichever copy of the class made it.
+ */
+export const HOUSEHOLD_BRAND: unique symbol = Symbol.for("household.brand");
+export type Brand = "RateLimited" | "StatusGone" | "DownloadRefused" | "NotDone" | "MayHaveHappened" | "DoneThen";
+
+/** Whether `value` carries `brand` (an instance of that class of `lib`'s, or of core's own). */
+export function isBranded(value: unknown, brand: Brand): boolean {
+  return !!value && typeof value === "object" && (value as { [HOUSEHOLD_BRAND]?: unknown })[HOUSEHOLD_BRAND] === brand;
+}
