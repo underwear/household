@@ -104,8 +104,10 @@ function installedLocal(stateDir: string, sections: Readonly<Record<string, unkn
       if (typeof id !== "string" || !PLUGIN_ID.test(id)) continue;
       const names = (value: unknown) => (Array.isArray(value) ? value.filter((each): each is string => typeof each === "string") : []);
       let wanted: boolean | undefined;
-      try { wanted = pluginSection(sections && Object.hasOwn(sections, id) ? sections[id] : undefined).enabled; } catch { wanted = false; }
-      out.push({ id, label: typeof label === "string" ? label : id, on: wanted === true, kinds: names(provides?.channelKinds), platforms: names(provides?.platforms), switches: [...(provides?.switch ? [id] : []), ...names(provides?.features)] });
+      let problem: string | undefined;
+      // A section that cannot be read fails the plugin, as the daemon has it: not working, never off.
+      try { wanted = pluginSection(sections && Object.hasOwn(sections, id) ? sections[id] : undefined).enabled; } catch (error) { wanted = false; problem = (error as Error).message; }
+      out.push({ id, label: typeof label === "string" ? label : id, on: wanted === true, kinds: names(provides?.channelKinds), platforms: names(provides?.platforms), switches: [...(provides?.switch ? [id] : []), ...names(provides?.features)], ...(problem === undefined ? {} : { failed: true as const, problem }) });
     } catch { /* not readable: none of its names known */ }
   }
   return out;
@@ -158,13 +160,23 @@ export async function doctor({ paths, config, agents, run, images = async () => 
   const mode = (statSync(paths.configFile, { throwIfNoEntry: false })?.mode ?? 0) & 0o777;
   if (mode & 0o077) findings.push({ ok: false, text: `config: others can read it (mode ${mode.toString(8)}), and it holds keys and bot tokens; chmod 600 ${paths.configFile}` });
   let household: Household | undefined;
+  // What the running daemon says of its plugins, if one runs (read again below for its own lines).
+  const running = await callControl<StatusReport>(paths.socket, "/status").catch(() => undefined);
   /** By workspace: why its config cannot apply, each line with the workspace a shared bot's problem would go to instead. */
   const cannot = new Map<string, { reason: string; instead?: string }[]>();
   try {
     household = await config.load();
-    // The kinds and platforms the daemon would read it with: core's, and those of the bundled plugins it wants on.
-    const bundledRead = await readBundled(household.plugins, bundled);
-    const installed = [...bundledRead, ...installedLocal(paths.stateDir, household.plugins)];
+    // The kinds and platforms the daemon would read it with: core's, and those of the bundled plugins it wants on; one
+    // the running daemon has failed is not working here too, with its problem (not off: its section wants it on).
+    const failedThere = new Map((running?.plugins ?? []).filter((plugin) => plugin.state === "failed").map((plugin) => [plugin.id, plugin.reason]));
+    const asThere = (read: BundledRead): BundledRead => {
+      if (!failedThere.has(read.id)) return read;
+      const { described: _described, ...rest } = read;
+      const problem = failedThere.get(read.id) ?? read.problem;
+      return { ...rest, on: false, failed: true, ...(problem === undefined ? {} : { problem }) };
+    };
+    const bundledRead = (await readBundled(household.plugins, bundled)).map(asThere);
+    const installed = [...bundledRead, ...installedLocal(paths.stateDir, household.plugins).map(asThere)];
     const registry = new ChannelRegistry();
     const describedHere = describedMessengers(bundledRead);
     registry.attach({ described: () => describedHere, messengers: () => new Map(), needs: (kind) => offBundled(installed, "kind", kind) });

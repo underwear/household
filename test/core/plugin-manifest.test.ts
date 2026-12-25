@@ -137,8 +137,10 @@ describe("a plugin's manifest", () => {
 });
 
 describe("a plugin's section in household.yaml", () => {
-  test("enabled and settings are read; anything else is the plugin's", () => {
-    expect(pluginSection({ enabled: true, settings: { a: 1 }, other: "x" })).toEqual({ enabled: true, settings: { a: 1 } });
+  test("enabled and settings are read; any other word is refused, said by name, never quietly left out", () => {
+    expect(pluginSection({ enabled: true, settings: { a: 1 } })).toEqual({ enabled: true, settings: { a: 1 } });
+    expect(() => pluginSection({ enabld: true })).toThrow("its section in household.yaml has 'enabld', which Household does not read: only enabled and settings");
+    expect(() => pluginSection({ enabled: true, settings: {}, other: "x", "a b\u001b[2K": 1 })).toThrow("has 'other', '(a key that is not a plain name)', which Household does not read");
     expect(pluginSection(undefined)).toEqual({});
     expect(() => pluginSection("on")).toThrow("must be a map");
     expect(() => pluginSection({ enabled: "yes" })).toThrow("true or false");

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { HouseholdError } from "./errors";
+import { shownName } from "./names";
 import { formatOutboundEntry, OUTBOUND_MAX_HOSTS, parseOutboundEntry, type OutboundEntry } from "./outbound";
 import { secretHost } from "./secrets";
 import { PLUGIN_GRANTS, type GrantNames, type PluginGrant } from "./plugin";
@@ -448,10 +449,22 @@ export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provid
  * plugin's own business and kept as written; a section that is not a map, or whose `enabled` is not a switch, is
  * refused (the plugin is failed then, the YAML left as written).
  */
+/** What a plugin's section (`plugins.<id>`) holds: nothing else. */
+const SECTION_KEYS: ReadonlySet<string> = new Set(["enabled", "settings"]);
+
+/**
+ * A plugin not working, in the owner's words: with its problem when it is known (`problem`), else where to read it.
+ * Never "off": turning it on is not what brings it back.
+ */
+export const notWorking = (problem?: string): string => (problem ? `not working (${problem})` : "not working (`house plugin ls` says why)");
+
 export function pluginSection(raw: unknown): { enabled?: boolean; settings?: unknown } {
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== "object" || Array.isArray(raw)) throw new HouseholdError("its section in household.yaml must be a map (enabled, settings)");
   const section = raw as Record<string, unknown>;
+  // A word it does not read (`enabld: true`) is a mistake said, never a setting quietly left out.
+  const unknown = Object.keys(section).filter((key) => !SECTION_KEYS.has(key));
+  if (unknown.length) throw new HouseholdError(`its section in household.yaml has ${unknown.map((key) => `'${shownName(key, "key")}'`).join(", ")}, which Household does not read: only enabled and settings`);
   if (section.enabled !== undefined && typeof section.enabled !== "boolean") throw new HouseholdError("its enabled in household.yaml must be true or false");
   return { ...(section.enabled === undefined ? {} : { enabled: section.enabled as boolean }), ...(section.settings === undefined ? {} : { settings: section.settings }) };
 }

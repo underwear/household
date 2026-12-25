@@ -8,6 +8,7 @@ import type { House, Pet } from "../core/household";
 import type { EventLog } from "../infra/event-log";
 import type { OpenChannels } from "./chat";
 import { knownChannelKinds } from "./kinds";
+import { notWorking } from "../core/plugin-manifest";
 
 export interface ChannelDeps {
   events: EventLog;
@@ -58,12 +59,12 @@ export function withBuiltinChannels(house: House): House {
  * Why a channel this build cannot read is closed, in the owner's words (its kind as the config names it; never its
  * fields): it stays in the config as it is, its places and history kept.
  */
-export function unavailableWords(config: Pick<ChannelConfig, "kind" | "unavailable">, needs?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined): string {
+export function unavailableWords(config: Pick<ChannelConfig, "kind" | "unavailable">, needs?: (kind: string) => { id: string; label: string; failed?: boolean; problem?: string } | undefined): string {
   if (config.unavailable?.cause === "fields") return `its settings are not ones its kind takes (${config.unavailable.issues.map(fieldIssueWords).join("; ")}); its workspace is paused until they are fixed`;
   if (config.unavailable?.cause === "plugin") return `unavailable: plugin ${config.unavailable.plugin} couldn't read its settings${config.unavailable.ref ? ` (ref ${config.unavailable.ref})` : ""}; it stays in the config as it is, its history kept, and opens once the plugin reads them again (\`house plugin ls\` says why)`;
   // A kind of a plugin installed but not on (off, or failed): said by the plugin, and what brings it back.
   const plugin = needs?.(config.kind);
-  if (plugin) return `unavailable: it needs plugin ${plugin.label}, which is ${plugin.failed ? "not working (`house plugin ls` says why)" : `off (Settings → Plugins, or \`house plugin enable ${plugin.id}\`)`}; it stays in the config as it is, its history kept, and opens once the plugin is on`;
+  if (plugin) return `unavailable: it needs plugin ${plugin.label}, which is ${plugin.failed ? notWorking(plugin.problem) : `off (Settings → Plugins, or \`house plugin enable ${plugin.id}\`)`}; it stays in the config as it is, its history kept, and opens once the plugin is on`;
   return `this Household has no messenger for its kind '${shownKind(config.kind)}' (one removed, or the config is from a newer Household): it is unavailable and stays in the config as it is, its history kept`;
 }
 

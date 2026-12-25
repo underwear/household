@@ -723,6 +723,10 @@ describe("turning a local plugin on again while Household runs (§3.3)", () => {
     const other = setup({ bundled: [bundled("tuned", { activate: () => undefined })] });
     await start(other.host, { tuned: "on" });
     expect(view(other.host, "tuned")).toMatchObject({ state: "failed", reason: "its section in household.yaml must be a map (enabled, settings)" });
+    // A word it does not hold (a typo of enabled): failed with that word, never on or off by a guess.
+    const typo = setup({ bundled: [bundled("tuned", { activate: () => undefined }, { defaultEnabled: true })] });
+    await start(typo.host, { tuned: { enabld: true } });
+    expect(view(typo.host, "tuned")).toMatchObject({ state: "failed", reason: "its section in household.yaml has 'enabld', which Household does not read: only enabled and settings" });
   });
 
   test("a bundled plugin's defaultEnabled is honoured; a local one starts off", async () => {
