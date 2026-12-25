@@ -3,7 +3,7 @@
  * bundled plugin nor a local copy ever loads Household's code through it. Run-time values come through `lib` and `ctx`.
  */
 export type {
-  BotRef, Cancel, Contributions, Described, DescribedKind, FeatureSpec, HouseholdPlugin, HouseRef, ListenOptions, PluginConnection, PluginContext,
+  BotRef, Cancel, Contributions, PluginBot, PluginBotReader, PluginMessenger, PluginShortReader, Described, DescribedKind, FeatureSpec, HouseholdPlugin, HouseRef, ListenOptions, PluginConnection, PluginContext,
   PluginFetchInit, PluginGrant, PluginKv, PluginLib, PluginLog, PluginMigration, PluginNet, PluginRoute, PluginServer, PluginSocket, PluginSocketOptions, PluginSql, PluginTool, ToolCaller,
 } from "../core/plugin";
 export type { ChannelConfig, ChannelKindSpec, FieldCheck, PlatformSpec } from "../core/channels";

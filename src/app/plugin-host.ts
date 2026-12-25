@@ -22,7 +22,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginLib, type PluginNet, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -36,6 +36,7 @@ import type { LocalLoad } from "./plugin-loader";
 import type { StartMarker } from "./plugin-breaker";
 import { pluginSwitch, type ToolProvider } from "./agent-routes";
 import type { BotDataHook } from "./bot-data";
+import type { BotReservations } from "./bot-reservations";
 import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
 import { ownAddresses, systemResolve } from "../infra/public-resolve";
@@ -457,6 +458,11 @@ export interface PluginHostDeps {
    * rules; `origins` are `HOUSEHOLD_OUTBOUND_ORIGINS`'.
    */
   outbound?: Partial<OutboundIO>;
+  /**
+   * The one lock per messenger bot (`BotReservations`), shared with core's readers: what plugins' `ctx.messenger` takes
+   * (grant `messenger`). None: nothing else reads bots, and a plugin's lock is granted at once.
+   */
+  reservations?: Pick<BotReservations, "hold" | "take">;
 }
 
 /**
@@ -1508,8 +1514,79 @@ export class PluginHost {
       ...(manifest.grants.includes("storage") && this.deps.storage ? { storage: this.storageOf(entry, activation) } : {}),
       ...(manifest.grants.includes("storage") && this.deps.kv ? { kv: this.kvOf(entry, gen) } : {}),
       ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, strict) } : {}),
+      ...(manifest.grants.includes("messenger") ? { messenger: this.messengerLocks(entry, gen, strict) } : {}),
     };
     return ctx;
+  }
+
+  /**
+   * `ctx.messenger` (grant `messenger`, p4-design.md §4.9): the bot lock, keyed `<platform>:<bot>` by core with the
+   * plugin's registered platform (its only one, or the platform of one of its own kinds it names), never one it says
+   * otherwise, so no plugin reaches another messenger's bots (H1). What the plugin gives (its reader's words and `stop`,
+   * `waiting`) runs as its code, checked; every lock it holds is let go at its drain's end.
+   */
+  private messengerLocks(entry: Entry, gen: Generation, strict: () => void): PluginMessenger {
+    const held = new Set<() => void>();
+    gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); });
+    const keyOf = (bot: PluginBot): string => {
+      const platforms = entry.manifest?.provides.platforms ?? [];
+      const id = typeof bot === "string" ? bot : bot && typeof bot === "object" ? (bot as { id?: unknown }).id : undefined;
+      if (typeof id !== "string" || !/^[^\s\p{Cc}\p{Cf}]{1,128}$/u.test(id)) throw new HouseholdError("a bot is named by its id: one word of at most 128 printable characters");
+      let platform: string | undefined;
+      if (typeof bot === "string") {
+        if (platforms.length !== 1) throw new HouseholdError("a plugin with several platforms names a bot with one of its own kinds ({ id, kind })");
+        platform = platforms[0];
+      } else {
+        const kind = (bot as { kind?: unknown }).kind;
+        platform = entry.described?.messenger?.kinds.find((each) => each.spec.kind === kind)?.spec.platform;
+        if (typeof kind !== "string" || platform === undefined || !platforms.includes(platform)) throw new HouseholdError("a bot is named with one of the plugin's own kinds of channel");
+      }
+      return `${platform}:${id}`;
+    };
+    // Its words as the owner reads them: one short line, else Household's own.
+    const fallback = `a channel of plugin ${entry.label}`;
+    const wordsOf = (reader: PluginBotReader) => () => {
+      if (!gen.alive) return fallback;
+      try {
+        const words: unknown = this.call(entry.id, gen, "its bot reader's words", () => reader.words());
+        const line = typeof words === "string" ? sanitizeDescription(words, 200) : "";
+        return line || fallback;
+      } catch { return fallback; }
+    };
+    const told = (fn: unknown, what: string) => (text: string) => {
+      if (typeof fn !== "function" || !gen.alive) return;
+      try { this.call(entry.id, gen, what, () => (fn as (text: string) => unknown)(text)); } catch { /* its own failure: said by the call */ }
+    };
+    const keep = (release: () => void) => {
+      let done = false;
+      const once = () => { if (done) return; done = true; held.delete(once); release(); };
+      held.add(once);
+      return once;
+    };
+    return Object.freeze({
+      holdBot: async (bot: PluginBot, reader: PluginBotReader, signal: AbortSignal, waiting?: (holder: string) => void) => {
+        strict();
+        const key = keyOf(bot);
+        if (typeof reader?.words !== "function") throw new HouseholdError("a bot's reader says who it is (words())");
+        const stopped = AbortSignal.any([signal, gen.controller.signal]);
+        if (!this.deps.reservations) return stopped.aborted ? undefined : keep(() => {});
+        const release = await this.deps.reservations.hold(key, { kind: "channel", words: wordsOf(reader) }, stopped, waiting === undefined ? undefined : told(waiting, "its wait for a bot"));
+        if (!release) return undefined;
+        // Granted as it ended: let go at once, nothing of it reads any more.
+        if (gen.finished) { release(); return undefined; }
+        return keep(release);
+      },
+      takeBot: async (bot: PluginBot, reader: PluginShortReader, signal: AbortSignal) => {
+        strict();
+        const key = keyOf(bot);
+        if ((reader?.kind !== "setup" && reader?.kind !== "watch") || typeof reader.stop !== "function") throw new HouseholdError("a reader for a while is a setup's or a watch's, with stop()");
+        if (signal.aborted) throw new HouseholdError("stopped before it took the bot");
+        if (!this.deps.reservations) return keep(() => {});
+        const release = await this.deps.reservations.take(key, { kind: reader.kind, stop: told(reader.stop.bind(reader), "its reader's stop") });
+        if (gen.finished) { release(); throw new HouseholdError(offWords(entry.label)); }
+        return keep(release);
+      },
+    });
   }
 
   /**

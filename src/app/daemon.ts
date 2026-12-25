@@ -1215,6 +1215,8 @@ export async function startDaemon(deps: DaemonDeps) {
     keptConnectorKinds: () => keptConnectorKinds(records.approvals.providers?.() ?? [], records.keysWithPrefix("house.connectors.")),
     houses: () => (appliedHousehold ?? lastRead ?? startRead)?.houses ?? [],
     ports, marker: pluginMarker, loader: deps.plugins?.loader ?? loadLocalPlugin,
+    // The one lock per messenger bot, shared with core's readers (an inbox on the same bot): plugins' `ctx.messenger`.
+    reservations,
     ...(deps.plugins?.storage ? { storage: deps.plugins.storage } : {}),
     // A plugin's deleted bots' data, drained through its hook as it is turned on and at each reload while it is on:
     // into the archive each row names (a new one of the name when that was moved or deleted since its deletion ended).

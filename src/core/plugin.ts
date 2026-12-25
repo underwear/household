@@ -253,6 +253,45 @@ export interface PluginNet {
   socket?(url: string | URL, options?: PluginSocketOptions): Promise<PluginSocket>;
 }
 
+/**
+ * A bot of the plugin's messenger as the bot lock names it: its id on the plugin's platform (what its credential names, a
+ * Telegram bot's number), or, for a plugin with several platforms, with one of its own kinds, whose platform it is on.
+ * The platform is always the plugin's registered one (p4-design.md §4.9): never taken from anything else it says.
+ */
+export type PluginBot = string | { id: string; kind: string };
+
+/** A reader of a bot for good (its channels' poller): who it is, in the owner's words, read live (one short line). */
+export interface PluginBotReader {
+  words(): string;
+}
+
+/**
+ * A reader of a bot for a while (a setup's watch for a new bot's first message, a list of the groups it is in): it gives
+ * way, `stop` ending its reads at once when something else is to read the bot (`why` said to whoever looks at it).
+ */
+export interface PluginShortReader {
+  kind: "setup" | "watch";
+  stop(why: string): void;
+}
+
+/**
+ * `ctx.messenger` (grant `messenger`): Household's one lock per messenger bot, shared with core's readers (an inbox that
+ * reads the same bot), keyed `<platform>:<bot>` by core. Every lock a plugin holds is let go at its drain's end.
+ */
+export interface PluginMessenger {
+  /**
+   * `reader`, for good, takes `bot`'s lock, waiting for whoever holds it with no end but `signal` (a reader for a while
+   * is stopped for it); `waiting` is told who holds it once it has waited a while, and whenever that changes. Resolves to
+   * the letting go (call it once the last read has settled), or undefined when `signal` stopped it first.
+   */
+  holdBot(bot: PluginBot, reader: PluginBotReader, signal: AbortSignal, waiting?: (holder: string) => void): Promise<(() => void) | undefined>;
+  /**
+   * A reader for a while takes `bot`'s lock: refused (a `lib.userError`, in the owner's words) while a reader for good
+   * holds or wants it, or the config gives the bot to a channel or an inbox. Resolves to the letting go.
+   */
+  takeBot(bot: PluginBot, reader: PluginShortReader, signal: AbortSignal): Promise<() => void>;
+}
+
 /** A workspace as a plugin sees it: its name and its bots, nothing of its secrets or other plugins' sections. */
 export interface HouseRef {
   name: string;
@@ -342,6 +381,8 @@ export interface PluginContext {
   readonly kv?: PluginKv;
   /** Grant `listen` or `outbound`: what each of them gives (`PluginNet`). */
   readonly net?: PluginNet;
+  /** Grant `messenger`: its bots' one lock (`PluginMessenger`). */
+  readonly messenger?: PluginMessenger;
 }
 
 /** Who calls a plugin's tool, as core resolved it from the relay token (never from the tool's arguments). */
