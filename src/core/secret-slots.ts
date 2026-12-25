@@ -14,7 +14,11 @@ export const SLOT_MIN_CHARS = 8;
 export const SLOT_VALUE_MAX = 16 * 1024;
 /** The most live slots one plugin keeps. */
 export const SLOT_MAX = 10_000;
-/** The most characters one plugin's live and replaced values hold in all (pinned ones aside). */
+/**
+ * The most characters one plugin's live values hold, and, apart, its replaced ones (pinned ones aside). Past the live
+ * bound the slot marked longest ago is retired (still redacted, for its retirement time); past the replaced bound the
+ * oldest replaced value goes. A live slot is never dropped outright.
+ */
 export const SLOTS_MAX_BYTES = 4 * 1024 * 1024;
 /** How long a replaced value stays redacted when its expiry was not given. */
 export const SLOT_RETIRED_MS = 60 * 60_000;
@@ -32,8 +36,9 @@ export class SecretSlots {
   private readonly retired: { value: string; until: number }[] = [];
   /** Values Household marked for the plugin: never evicted, never replaced by a slot of the plugin's. */
   private readonly pinned = new Map<string, string>();
-  /** Characters the live and replaced values hold. */
-  private bytes = 0;
+  /** Characters the live values hold, and the replaced ones. */
+  private liveBytes = 0;
+  private retiredBytes = 0;
   /** Changes with every change of what is redacted (a redactor built of `values` stays good until then). */
   private changes = 0;
 
@@ -48,9 +53,9 @@ export class SecretSlots {
     const kept = value.slice(0, SLOT_VALUE_MAX);
     const expiry = typeof expiresAt === "number" && Number.isFinite(expiresAt) ? expiresAt : undefined;
     const old = this.live.get(key);
-    if (old) { this.live.delete(key); this.bytes -= old.value.length; }
+    if (old) { this.live.delete(key); this.liveBytes -= old.value.length; }
     this.live.set(key, { value: kept, ...(expiry === undefined ? {} : { expiresAt: expiry }) });
-    this.bytes += kept.length;
+    this.liveBytes += kept.length;
     if (old?.value === kept) return;
     if (old) this.retire(old);
     this.trim();
@@ -69,24 +74,22 @@ export class SecretSlots {
     const until = marked.expiresAt ?? at + (this.limits.retiredMs ?? SLOT_RETIRED_MS);
     if (until <= at) return;
     this.retired.push({ value: marked.value, until });
-    this.bytes += marked.value.length;
+    this.retiredBytes += marked.value.length;
   }
 
-  /** Within the bounds: replaced values go first, oldest first; then the live slot marked longest ago (retired, if room). */
+  /**
+   * Within the bounds: past the live slots' count or characters, the slot marked longest ago is retired (redacted on,
+   * for its retirement time), never dropped; past the replaced values' count or characters, the oldest of those goes.
+   */
   private trim(): void {
     const slots = this.limits.slots ?? SLOT_MAX, bytes = this.limits.bytes ?? SLOTS_MAX_BYTES, retired = this.limits.retired ?? RETIRED_MAX;
     for (const [oldest, marked] of this.live) {
-      if (this.live.size <= slots) break;
+      if (this.live.size <= slots && (this.liveBytes <= bytes || this.live.size <= 1)) break;
       this.live.delete(oldest);
-      this.bytes -= marked.value.length;
+      this.liveBytes -= marked.value.length;
       this.retire(marked);
     }
-    while (this.retired.length > retired || (this.bytes > bytes && this.retired.length > 0)) this.bytes -= this.retired.shift()!.value.length;
-    for (const [oldest, marked] of this.live) {
-      if (this.bytes <= bytes || this.live.size <= 1) break;
-      this.live.delete(oldest);
-      this.bytes -= marked.value.length;
-    }
+    while (this.retired.length > retired || (this.retiredBytes > bytes && this.retired.length > 0)) this.retiredBytes -= this.retired.shift()!.value.length;
   }
 
   /** What a version of `values` is: the same until a mark changes it or a retired value lapses. */
@@ -105,7 +108,7 @@ export class SecretSlots {
     const at = this.now();
     if (!this.retired.some((each) => each.until <= at)) return;
     const kept = this.retired.filter((each) => each.until > at);
-    for (const lapsed of this.retired) if (lapsed.until <= at) this.bytes -= lapsed.value.length;
+    for (const lapsed of this.retired) if (lapsed.until <= at) this.retiredBytes -= lapsed.value.length;
     this.retired.splice(0, this.retired.length, ...kept);
     this.changes++;
   }

@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import type { BundledPlugin } from "../../src/app/plugins";
 import type { PluginContext } from "../../src/core/plugin";
 import { waitFor } from "../helpers";
-import { householdFixture } from "./household-fixture";
+import { FIXTURE, householdFixture } from "./household-fixture";
 
 /*
  * P4.0b's host additions as the daemon wires them: `ctx.kv` over Household's records, what a plugin marks (and its
@@ -43,4 +43,28 @@ test("the daemon: ctx.kv in its records, marks and host environment values redac
     // A rotated token, still redacted.
     expect(daemon.redact("old cal-access-token-1")).toBe("old [redacted]");
   } finally { await daemon.stop(); }
+}, 30_000);
+
+test("the daemon: a line core writes to its event log, and a failure's words it keeps for the owner (loggable), are redacted of a plugin's marks", async () => {
+  let ctx: PluginContext | undefined;
+  const cal: BundledPlugin = {
+    manifest: { name: "household-plugin-cal", version: "1.0.0", type: "module", household: { id: "cal", label: "Cal", description: "A fixture.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: [] } },
+    load: async () => ({ activate: (given: PluginContext) => { ctx = given; return undefined; } }),
+  };
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [cal] } });
+  const removeIf = f.runtime.removeContainerIf.bind(f.runtime);
+  try {
+    await waitFor(() => ctx !== undefined && f.runtime.containers.get(`household.${FIXTURE.house}.${FIXTURE.bot}`)?.state === "running", 5_000);
+    ctx!.secrets.mark("cal/1/access", "cal-access-token-1");
+    // A line core writes, with the value in it: redacted by the event log itself.
+    f.events()!.info("core said cal-access-token-1");
+    expect(f.lines.at(-1)).toEndWith("core said [redacted]");
+    // A failure's words core keeps for the owner (a deletion's, read back from its record): redacted too.
+    f.runtime.removeContainerIf = async () => { throw new Error("the runtime refused: cal-access-token-1"); };
+    await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`);
+    const failure = f.read((store) => (JSON.parse(store.get("deletions.v1") ?? "[]") as { pet: string; failure?: string }[]).find((intent) => intent.pet === FIXTURE.bot)?.failure);
+    expect(failure).toContain("the runtime refused: [redacted]");
+    expect(JSON.stringify(f.lines)).not.toContain("cal-access-token-1");
+  } finally { f.runtime.removeContainerIf = removeIf; await daemon.stop(); }
 }, 30_000);

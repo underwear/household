@@ -371,3 +371,21 @@ test("M-1: the window is the id's, not its entry's: a remove and add again, or a
   expect([view("notes"), view("cal")]).toMatchObject([{ state: "disabled", startsIn: 60 }, { state: "disabled", startsIn: 60 }]);
   await plugins.stopAll();
 });
+
+test("a stray error's plugin: a call still pending at that moment can't write its kv afterwards (nothing drains)", async () => {
+  const answer = gate();
+  const outcome: string[] = [];
+  const f = host({ tool: async (ctx) => {
+    await answer.wait;
+    try { ctx.kv!.set("p.cal.access", "after the failure"); outcome.push("stored"); } catch (error) { outcome.push((error as Error).message); }
+    return "done";
+  } });
+  await f.start();
+  const call = f.runTool();
+  await Bun.sleep(20);
+  await f.plugins.strayError("cal", "deadbeef");
+  answer.open();
+  await call.catch(() => {});
+  expect(outcome).toEqual(["plugin Cal is turned off"]);
+  expect(f.store.get("p.cal.access")).toBeUndefined();
+});

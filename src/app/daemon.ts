@@ -644,7 +644,8 @@ export async function startDaemon(deps: DaemonDeps) {
    * withheld, and the line says the error's kind and, when what failed says it (a `HouseholdError`), why.
    */
   const loggable = (error: unknown, more: () => readonly string[] = () => []) => {
-    try { return redactSecrets(error instanceof Error ? error.message : describeError(error), [...loggedSecrets(), ...more()]); }
+    // The plugins' marks too (their cached redactor): this text reaches the owner without the event log's own pass.
+    try { return pluginRedact(redactSecrets(error instanceof Error ? error.message : describeError(error), [...loggedSecrets(), ...more()])); }
     catch (why) { return withheldDetails(error, why); }
   };
   /** Logs a failure on its way up: whatever happens to the log line, the failure itself goes on unchanged. */
@@ -2796,7 +2797,7 @@ export async function startDaemon(deps: DaemonDeps) {
       if (webOff !== undefined) return { off: webOff };
       throw new HouseholdError("the web UI is not up yet: try again in a moment");
     },
-  }, { log: (line) => events.error(line), secrets: () => [...loggedSecrets(), ...plugins.secretValues()] });
+  }, { log: (line) => events.error(line), secrets: () => loggedSecrets(), redact: (text) => pluginRedact(text) });
   /** Whether the first reload checked the approvals the start kept (`ApprovalService.adopt`): once. */
   let approvalsAdopted = false;
   /** What waiting approvals carry (bytes), kept apart from the database; opened with the start's claim (none if it fails). */

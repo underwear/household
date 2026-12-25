@@ -105,8 +105,11 @@ export async function householdFixture(options: { database?: string; channels?: 
     if (!channels.has(name)) channels.set(name, new FakeChannel());
     return [channelKey(channel), { channel: channels.get(name)! }] as const;
   };
+  /** The event log of the daemon started last: what core writes its lines to. */
+  let lastEvents: EventLog | undefined;
   const deps = (store: SqliteStore) => {
     const events = new EventLog(paths.eventLog, (line) => lines.push(line));
+    lastEvents = events;
     /**
      * With a registry: the daemon's own opener for the web chat and the plugins' kinds (their messengers, as
      * `runDaemon` opens them), a fake for core's messenger kinds (`fake`). Else a fake for every channel.
@@ -134,6 +137,8 @@ export async function householdFixture(options: { database?: string; channels?: 
   let gateway: HostNetworkPlane | undefined;
   const fixture = {
     paths, config, runtime, agents, lines, channels, queued,
+    /** The event log of the daemon started last (core's own lines go there). */
+    events: () => lastEvents,
     /** The VMs' plane the daemons share (a new daemon process would have its own, with nothing listed yet). */
     pets: services.pets,
     /** The bots' admissions the daemon's gateway and agent API ask (`Revocations`). */

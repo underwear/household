@@ -124,7 +124,8 @@ test("M-4: a value is kept at most 16 KiB; a plugin's values hold at most 4 MiB 
   // Replaced again and again (each old value kept redacted for an hour, room allowing).
   for (let index = 0; index < 1_000; index++) slots.mark("rotating", `${index}-${"v".repeat(SLOT_VALUE_MAX)}`);
   const values = slots.values();
-  expect(values.reduce((sum, value) => sum + value.length, 0)).toBeLessThanOrEqual(SLOTS_MAX_BYTES);
+  // Live values and replaced ones each hold at most SLOTS_MAX_BYTES.
+  expect(values.reduce((sum, value) => sum + value.length, 0)).toBeLessThanOrEqual(2 * SLOTS_MAX_BYTES);
   expect(values.some((value) => value.startsWith("999-"))).toBe(true);
   // 10 000 live tokens: once its redactor is made, each line is a search (well under what a rebuild per line cost).
   const { plugins, ctx } = host();
@@ -180,4 +181,26 @@ test("the event log redacts every line with what it is given (the plugins' marks
   expect(file).not.toContain("marked-token-1234");
   expect(printed.join("\n")).not.toContain("marked-token-1234");
   expect(file.match(/\[redacted\]/g)).toHaveLength(3);
+});
+
+test("control-socket failures: their logged line goes through the sink's cached redactor (the plugins' marks) after its secrets", async () => {
+  const { failureAnswer } = await import("../../src/infra/failures");
+  const logged: string[] = [];
+  const answer = failureAnswer(new Error("it held a-known-secret and plugin-mark-123456"), "control /x", { log: (line) => logged.push(line), secrets: () => ["a-known-secret"], redact: (text) => text.replaceAll("plugin-mark-123456", "[redacted]") });
+  expect(answer).toMatch(/^internal error \(ref [0-9a-f]{8}\): see Household's log$/);
+  expect(logged[0]).toMatch(/^control \/x failed \(ref [0-9a-f]{8}\): Error: it held \[redacted\] and \[redacted\]/);
+  expect(logged[0]).not.toContain("plugin-mark-123456");
+});
+
+test("past the live characters' bound the slot marked longest ago is retired, never dropped: still redacted for its retirement time", () => {
+  let now = 0;
+  const slots = new SecretSlots(() => now, { bytes: 40 });
+  slots.mark("one", "first-live-token-x"); // 18
+  slots.mark("two", "second-live-token"); // 17: 35 in all
+  slots.mark("three", "third-live-token-x"); // 18: past 40, "one" is retired, not dropped
+  expect(slots.values().sort()).toEqual(["first-live-token-x", "second-live-token", "third-live-token-x"]);
+  now += SLOT_RETIRED_MS - 1;
+  expect(slots.values()).toContain("first-live-token-x");
+  now += 2;
+  expect(slots.values()).not.toContain("first-live-token-x");
 });

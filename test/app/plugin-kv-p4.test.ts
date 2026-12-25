@@ -8,7 +8,7 @@ import { CONNECTOR_MARK, failClosedBinding, failClosedProblem, guardedConnectorL
 import { KV_LIST_MAX, KV_VALUE_MAX_BYTES, type PluginContext } from "../../src/core/plugin";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
-import { V021_ENTRIES, V021_READERS } from "./connector-list-fixtures";
+import { V021_ENTRIES, V021_READERS, v021WhatsAppStartup } from "./connector-list-fixtures";
 
 /*
  * `ctx.kv` (p4-design.md §2.3, D4, N1): a plugin reads and writes only its own keys (`p.<id>.`) and those its legacy grant
@@ -199,4 +199,24 @@ test("minor 4: what an id kept from before is its bundled plugin's, or a local o
   expect(over.view).toMatchObject({ state: "active", source: "local", override: true });
   expect(over.ctx!.kv!.get("calendar.x")).toBe("kept from before");
   expect(over.ctx!.hostEnv).toEqual({ HOUSEHOLD_CAL_CLIENT_ID: "a-client-id-value" });
+});
+
+test("the maybe types: a Google writable or a Mail smtp of the wrong type is refused; absent, or of their type, they pass", () => {
+  for (const [kind, field, bad, good] of [["google", "writable", "gmail", ["gmail"]], ["mail", "smtp", "smtp.example.org", { host: "smtp.example.org", port: 465, username: "me", password: "pw" }]] as const) {
+    expect([kind, field, failClosedProblemOf(kind, { ...V021_ENTRIES[kind], [field]: bad })]).toEqual([kind, field, `an entry's ${field} is not ${field === "writable" ? "a list of texts" : "an object"}`]);
+    expect(failClosedProblemOf(kind, { ...V021_ENTRIES[kind], [field]: good })).toBeUndefined();
+    const { [field]: _gone, ...without } = V021_ENTRIES[kind]!;
+    expect(failClosedProblemOf(kind, without)).toBeUndefined();
+  }
+});
+
+test("v0.21's WhatsApp start-up over a fail-closed entry: its pairing is kept (not an orphan) and its link starts on it; one without its auth, which would orphan the pairing, is refused", () => {
+  const entry = { ...V021_ENTRIES.whatsapp! };
+  expect(v021WhatsAppStartup([entry], ["a-1", "a-stale"])).toEqual({ cleared: ["a-stale"], links: [{ auth: "a-1", connection: "w1" }] });
+  // Without its auth (or with another type), v0.21 would clear its pairing as an orphan and link on nothing.
+  const { auth: _auth, ...noAuth } = entry;
+  expect(v021WhatsAppStartup([noAuth], ["a-1"]).cleared).toEqual(["a-1"]);
+  expect(failClosedProblemOf("whatsapp", noAuth)).toBe("an entry's auth is not a string");
+  // Needing a reconnect: no link started, its pairing still kept.
+  expect(v021WhatsAppStartup([{ ...entry, needsReconnect: true }], ["a-1"])).toEqual({ cleared: [], links: [] });
 });

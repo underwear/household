@@ -38,6 +38,8 @@ export interface FailClosedShape {
 /** A field's JSON type, as an older reader takes it. */
 export type FieldType = "string" | "number" | "boolean" | "object" | "strings";
 
+const typeWords = (type: FieldType) => (type === "strings" ? "a list of texts" : type === "object" ? "an object" : `a ${type}`);
+
 const typed = (value: unknown, type: FieldType): boolean => {
   if (type === "strings") return Array.isArray(value) && value.every((each) => typeof each === "string");
   if (type === "object") return !!value && typeof value === "object" && !Array.isArray(value);
@@ -58,8 +60,8 @@ export function failClosedProblem(shape: FailClosedShape, entry: unknown): strin
   if (!Array.isArray(pets) || pets.length !== 1 || pets[0] !== CONNECTOR_MARK) return "an entry names bots";
   for (const [field, value] of Object.entries(shape.fields)) if (fields[field] !== value) return `an entry's ${field} is not ${JSON.stringify(value)}`;
   for (const [field, value] of Object.entries(shape.ifPresent ?? {})) if (Object.hasOwn(fields, field) && fields[field] !== value) return `an entry's ${field} is not ${JSON.stringify(value)}`;
-  for (const [field, type] of Object.entries(shape.types ?? {})) if (!typed(fields[field], type)) return `an entry's ${field} is not ${type === "strings" ? "a list of texts" : `a ${type}`}`;
-  for (const [field, type] of Object.entries(shape.maybe ?? {})) if (Object.hasOwn(fields, field) && !typed(fields[field], type)) return `an entry's ${field} is not ${type === "strings" ? "a list of texts" : `a ${type}`}`;
+  for (const [field, type] of Object.entries(shape.types ?? {})) if (!typed(fields[field], type)) return `an entry's ${field} is not ${typeWords(type)}`;
+  for (const [field, type] of Object.entries(shape.maybe ?? {})) if (Object.hasOwn(fields, field) && !typed(fields[field], type)) return `an entry's ${field} is not ${typeWords(type)}`;
   return undefined;
 }
 

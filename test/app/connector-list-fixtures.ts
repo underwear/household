@@ -51,3 +51,15 @@ export const V021_READERS: Record<string, (list: Entry[]) => { views: unknown[];
     secrets: [],
   }),
 };
+
+/**
+ * v0.21's WhatsApp start-up (its first `setHouses`): every stored pairing no kept connection names (`authOrphans`) is
+ * cleared, then a link is started (`startLink`) for each connection not needing a reconnect, on its `auth` and `id`.
+ * Over `stored` pairings: which were cleared, and the links started.
+ */
+export function v021WhatsAppStartup(list: Entry[], stored: readonly string[]): { cleared: string[]; links: { auth: unknown; connection: unknown }[] } {
+  const named = new Set(list.map((c) => c.auth));
+  const cleared = stored.filter((auth) => !named.has(auth));
+  const links = list.filter((c) => !c.needsReconnect).map((c) => ({ auth: c.auth, connection: c.id }));
+  return { cleared, links };
+}
