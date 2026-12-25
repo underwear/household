@@ -249,7 +249,7 @@ test("a channel whose bot's old reader is slow to stop waits for it in the backg
   // `house status` and `house doctor` say it too, in the same words.
   const problems = await statusProblems();
   expect(problems).toMatchObject([{ house: "work", problem: waiting }]);
-  expect(channelProblemFindings({ channelProblems: problems })).toEqual([{ ok: false, text: `channel ${problems![0]!.channel} of workspace work (${problems![0]!.kind}): not receiving: ${waiting}` }]);
+  expect(channelProblemFindings({ channelProblems: problems })).toEqual([{ ok: true, warning: true, text: `channel ${problems![0]!.channel} of workspace work (${problems![0]!.kind}): not receiving: ${waiting}` }]);
   expect(channelProblemLines({ channelProblems: problems })).toEqual([channelProblemFindings({ channelProblems: problems })[0]!.text]);
   expect(channelReads("222")).toEqual([]); // the group's channel does not read the bot
   expect(channelReads("111").length).toBeGreaterThan(0); // the rest of the reload went on

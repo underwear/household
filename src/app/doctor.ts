@@ -294,9 +294,12 @@ export function degradedFindings(status: Pick<StatusReport, "degraded">): Findin
   return (status.degraded ?? []).map((trouble): Finding => ({ ok: false, text: `${troubleLine(trouble)} (the daemon's log says what failed; house reload tries again)` }));
 }
 
-/** What the running daemon says of the open channels that do not receive now: a failure each, in `house status`'s words. */
+/**
+ * What the running daemon says of the open channels that do not receive now: a warning each, in `house status`'s words.
+ * Not a failure: some pass on their own (a reader waiting for another to let its bot go).
+ */
 export const channelProblemFindings = (status: Pick<StatusReport, "channelProblems">): Finding[] =>
-  (status.channelProblems ?? []).map((problem): Finding => ({ ok: false, text: channelProblemLine(problem) }));
+  (status.channelProblems ?? []).map((problem): Finding => ({ ok: true, warning: true, text: channelProblemLine(problem) }));
 
 /** What the running daemon says of the sign-in keys its bots run on with no token: a failure each. */
 export const signedOutFindings = (status: Pick<StatusReport, "signedOut">): Finding[] =>
