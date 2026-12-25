@@ -16,6 +16,9 @@ import { FakeChannel, ref } from "../app/fake-channel";
 import { fakeTelegram } from "../fake-telegram";
 import { tempDir, waitFor } from "../helpers";
 import { telegramDescription, telegramHost } from "./telegram-kit";
+import { outboundOriginsText } from "../../src/app/plugin-host";
+import { LEGACY_GRANTS } from "../../src/app/plugins";
+import { parseOutboundOrigins } from "../../src/core/outbound";
 
 /*
  * Telegram as a bundled plugin (p4-design.md §4.10, P4.2): turned off and on again, its bots' lock beside an inbox's,
@@ -200,4 +203,13 @@ test("an upgrade from main's data: the same bot polls from the same offset, its 
   expect(api.sent("answerCallbackQuery")).toEqual([{ callback_query_id: "press-1", text: "Cancelled: Household restarted before you answered" }]);
   expect(drafts).toHaveLength(1);
   expect(records.get("telegram.4242.offset")).toBe("5");
+});
+
+test("HOUSEHOLD_TELEGRAM_API, for one more release, stands for Telegram's outbound override unless the overrides name its host already", () => {
+  const api = "http://127.0.0.1:9911";
+  expect(outboundOriginsText({ HOUSEHOLD_TELEGRAM_API: api }, LEGACY_GRANTS)).toBe(`api.telegram.org=${api}`);
+  expect(parseOutboundOrigins(outboundOriginsText({ HOUSEHOLD_TELEGRAM_API: api }, LEGACY_GRANTS)).origins.get("api.telegram.org:443")).toEqual({ scheme: "http", address: "127.0.0.1", port: 9911 });
+  expect(outboundOriginsText({ HOUSEHOLD_TELEGRAM_API: api, HOUSEHOLD_OUTBOUND_ORIGINS: "api.example.org=http://127.0.0.1:1" }, LEGACY_GRANTS)).toBe(`api.example.org=http://127.0.0.1:1,api.telegram.org=${api}`);
+  expect(outboundOriginsText({ HOUSEHOLD_TELEGRAM_API: api, HOUSEHOLD_OUTBOUND_ORIGINS: "api.telegram.org=http://127.0.0.1:2" }, LEGACY_GRANTS)).toBe("api.telegram.org=http://127.0.0.1:2");
+  expect(outboundOriginsText({}, LEGACY_GRANTS)).toBeUndefined();
 });
