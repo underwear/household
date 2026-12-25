@@ -95,6 +95,17 @@ could still reach the network by itself, which is why you add only code you trus
 Household never adds a plugin from a folder a bot can write to (a shared folder a bot has write access to), from bots'
 own homes, or from Household's own folders.
 
+### A plugin that connects accounts
+
+A plugin may bring a kind of [connector](../connectors/): it says which kinds, and you see them before you add it,
+with the sites it sends your browser to for signing in and any page whose address you paste back ("connects accounts
+bots can use (ledger); signs in on: login.example.org"). Household keeps the frame around its accounts: the bots and
+their access, the bots' tools and their words, your approval cards, and every step of signing in that could be
+abused (where your browser goes, which sign-in a returning page belongs to, the address you paste). The plugin is
+given only what it needs to talk to its service: a sign-in's code, a form's fields, a request's parameters, and never
+which bots you picked. Its kinds, and the names of their tools, are its own: it can't take a kind Household runs
+itself, keeps accounts or waiting changes of, or that another plugin brings.
+
 ## A plugin's settings
 
 A plugin may have settings of its own: a piece of text, a choice from a list, a whole number within limits, or an

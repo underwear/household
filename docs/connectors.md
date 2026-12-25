@@ -36,6 +36,40 @@ Choose **Read only** unless changing things is the bot's job, and **Ask me first
 
 ⚠️ **A connector that can change things is a way out the network allowlist doesn't cover.** A bot reading text from strangers can be tricked into sending what it knows to someone, as you. With **Ask me first** you see each change before it happens; with **Full access** you don't.
 
+## Connectors that come from plugins
+
+A kind of connector can come from a [plugin](../plugins/) instead of from Household itself. The plugin knows how to
+talk to its service; everything around it stays Household's, the same as for its own connectors:
+
+- **Which bots use an account, and with what access**, is your choice in Household, never the plugin's. The plugin
+  never sees which bots you picked; it can't give an account to a bot, or move one account's bots to another.
+- **The bots' tools are Household's.** A bot gets the same three tools for every kind (list its accounts, see what it
+  can do, make a request), described in Household's words: what a bot reads through them is outside content, never
+  instructions, and a change acts as you only for what the people it works for asked. A plugin may add a short note
+  about its service; it can't change the rest. A change it makes goes through the account's access and your cards as
+  any other, and an answer too large for a bot is refused, not cut short.
+- **Signing in is framed by Household.** Each kind says how an account is connected, and one dialog in the admin, and
+  `house connector add` in the terminal, do it for every kind:
+  - **a sign-in page**: you sign in on the provider's own site, and it returns to Household. Household sends your
+    browser only to the sites the plugin named when you added it, and only with a sign-in it started itself, so a link
+    someone else made can't connect an account to your Household. From the terminal you get a link to open in the
+    browser where the admin is signed in (`house dashboard` signs one in); the link itself signs nothing in, and works
+    once, for ten minutes.
+  - **a page whose address you paste back**: for a service that can't return to your computer. Household checks the
+    address you paste (that it is the page the plugin named, from this sign-in, opened once) before the plugin gets
+    the code in it.
+  - **a code** to enter on the provider's site, which Household waits for.
+  - **a form**, such as an API key. A secret you type is used once and never shown again, nor written to the log, and
+    from the terminal it comes from a file or the keyboard, never the command line.
+
+  Every way ends the same: which bots, and what access.
+- **Reconnecting** an account (from its row) keeps its bots only when you sign in to that same account again; what
+  waited for your approval on it is cancelled. Signing in to another account makes a new connection, and the old one
+  stays as it was. Connecting an account a second time replaces the first connection the same way.
+- **While its plugin is off** (or not working), its tools are gone, its accounts are listed with what they need, and
+  you can still change their bots and access; connecting and disconnecting wait until the plugin is on. A workspace
+  removed meanwhile has its accounts forgotten once the plugin runs again.
+
 ## Google
 
 Google lets an app reach your Gmail, Drive and Calendar only through a sign-in client Google has reviewed. Household's comes with its official releases; a copy built from source has none, so it can't connect Google accounts. Install a release to connect Google. One sign-in can share several services, and you can connect several accounts, each with its own access and bots.
