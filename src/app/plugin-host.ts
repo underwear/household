@@ -829,8 +829,10 @@ export class PluginHost {
   // ---- discovery ---------------------------------------------------------------------------------------------------
 
   /** The manifest context for `id`: this Household, the names reserved now, what its id keeps from before. */
-  private manifestContext(bundled: boolean, id?: string) {
-    const legacy = id ? this.deps.legacy?.[id] : undefined;
+  private manifestContext(bundled: boolean, id?: string, override = false) {
+    // What an id kept from before it was a plugin is the bundled plugin's, or a local one's added explicitly over it
+    // (`--override`): never a local plugin's that merely took the id.
+    const legacy = id && (bundled || override) ? this.deps.legacy?.[id] : undefined;
     return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) };
   }
 
@@ -841,9 +843,17 @@ export class PluginHost {
     return typeof id === "string" && PLUGIN_ID.test(id) ? id : undefined;
   }
 
+  /**
+   * What `entry`'s id kept from before it was a plugin (`LEGACY_GRANTS`): the bundled plugin's, or a local one's added
+   * over it with `--override`; a local plugin that merely has the id gets none of it (its tables, keys, variables).
+   */
+  private legacyOf(entry: Entry): LegacyGrant | undefined {
+    return entry.source === "bundled" || entry.record?.override === true ? this.deps.legacy?.[entry.id] : undefined;
+  }
+
   /** Validates a manifest for this host (bundled or local), with its id's legacy grants. */
-  validate(raw: unknown, bundled: boolean): PluginManifest {
-    return validateManifest(raw, this.manifestContext(bundled, PluginHost.idOf(raw)));
+  validate(raw: unknown, bundled: boolean, override = false): PluginManifest {
+    return validateManifest(raw, this.manifestContext(bundled, PluginHost.idOf(raw), override));
   }
 
   /** The names a manifest provides, each reserved for its id while it is installed (H1, D15). */
@@ -963,7 +973,7 @@ export class PluginHost {
       if (digestPluginFolder(folder) !== record.digest) throw new HouseholdError("changed since added: run `house plugin add` again");
       const problems = scanPluginFolder(folder);
       if (problems.length) throw new HouseholdError(`${scanLine(problems[0]!)}${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ""}`);
-      entry.manifest = this.validate(parseManifestText(readPluginManifest(folder)), false);
+      entry.manifest = this.validate(parseManifestText(readPluginManifest(folder)), false, record.override);
       if (entry.manifest.id !== entry.id) throw new ManifestError(`its manifest says it is ${entry.manifest.id}`);
       entry.label = entry.manifest.label;
       if (entry.state === "failed") { entry.state = "disabled"; delete entry.reason; delete entry.clashed; }
@@ -1257,7 +1267,7 @@ export class PluginHost {
    */
   private scopeOf(entry: Entry): SqlScope {
     const prefix = ownTablePrefix(entry.id);
-    const grant = this.deps.legacy?.[entry.id];
+    const grant = this.legacyOf(entry);
     const tables = (entry.manifest?.data?.tables ?? []).filter((table) => !table.startsWith(prefix) && grant?.tables?.includes(table));
     const legacy = tables.length ? [...tables, ...(grant?.objects ?? [])] : [];
     return { label: entry.label, prefix, own: ownership(prefix, legacy) };
@@ -1574,7 +1584,7 @@ export class PluginHost {
       if (!this.admits(entry, gen, refresh ? "kv-refresh" : "kv")) throw new HouseholdError(offWords(entry.label));
     };
     const live = () => { if (!this.admits(entry, gen, "kv")) throw new HouseholdError(offWords(entry.label)); };
-    const grant = this.deps.legacy?.[entry.id]?.kv;
+    const grant = this.legacyOf(entry)?.kv;
     const keys = new Set(grant?.keys ?? []);
     const prefixes = grant?.prefixes ?? [];
     const shown = (text: string) => JSON.stringify(this.redact(text.slice(0, 80)));

@@ -56,7 +56,7 @@ export class PluginInstalls {
     const problems = scanPluginFolder(dir);
     if (problems.length) throw new HouseholdError(`refused: ${scanLine(problems[0]!)}${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ""}`);
     const { host } = this.deps;
-    const manifest = host.validate(parseManifestText(readPluginManifest(dir)), false);
+    const manifest = host.validate(parseManifestText(readPluginManifest(dir)), false, override);
     const entry = join(dir, manifest.entry.daemon);
     const found = lstatSync(entry, { throwIfNoEntry: false });
     if (!found?.isFile()) throw new HouseholdError(`its entry ${manifest.entry.daemon} is not a file in its folder`);

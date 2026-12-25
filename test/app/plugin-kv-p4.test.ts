@@ -152,3 +152,47 @@ test("minor 2: every entry v0.21's readers dereference is present and of its typ
 });
 
 const failClosedProblemOf = (kind: string, entry: unknown) => failClosedProblem(LEGACY_CONNECTOR_LISTS.get(kind)!, entry);
+
+test("minor 4: what an id kept from before is its bundled plugin's, or a local one's added with --override over it; never a local plugin's that merely took the id", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { loadLocalPlugin } = await import("../../src/app/plugin-loader");
+  const { digestPluginFolder } = await import("../../src/infra/plugin-sources");
+  const { pluginsDir } = await import("../../src/app/plugin-host");
+  const run = async (bundledToo: boolean, override: boolean, withEnv = true) => {
+    const stateDir = tempDir();
+    const store = new SqliteStore(":memory:");
+    store.set("calendar.x", "kept from before");
+    const seen: PluginContext[] = [];
+    (globalThis as Record<string, unknown>).__legacySeen = (ctx: PluginContext) => seen.push(ctx);
+    const household = (more: Record<string, unknown> = {}) => ({ id: "cal", label: "Cal", description: "A fixture.", entry: { daemon: "./daemon.ts" }, grants: ["storage"], ...more });
+    const folder = join(pluginsDir(stateDir), "cal");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-cal", version: "1.0.0", type: "module", engines: { household: ">=0.21.0 <0.22.0" }, household: household(withEnv ? { hostEnv: ["HOUSEHOLD_CAL_CLIENT_ID"] } : {}) }));
+    writeFileSync(join(folder, "daemon.ts"), "export const activate = (ctx) => { globalThis.__legacySeen(ctx); return undefined; };\n");
+    store.plugins.put({ id: "cal", version: "1.0.0", digest: digestPluginFolder(folder), grants: ["storage"], override, addedAt: 1 });
+    const plugins = new PluginHost({
+      stateDir, version: "0.21.3", records: store.plugins, legacy: { cal: { kv: { prefixes: ["calendar."] }, env: ["HOUSEHOLD_CAL_CLIENT_ID"] } },
+      bundled: bundledToo ? [{ manifest: { name: "household-plugin-cal", version: "1.0.0", type: "module", household: household() }, load: async () => ({ activate: () => undefined }) }] : [],
+      log: { info() {}, warn() {}, error() {} }, redact: (text) => text, hostEnv: { HOUSEHOLD_CAL_CLIENT_ID: "a-client-id-value" },
+      reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }), houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
+      kv: store, timeouts: { describe: 2_000, activate: 2_000, deactivate: 200, inFlight: 200 },
+    });
+    plugins.discover();
+    await plugins.prepare({ cal: { enabled: true } });
+    await plugins.activateAll();
+    return { view: plugins.list()[0]!, ctx: seen[0] };
+  };
+  // A local plugin with no bundled one of its id: its manifest may not name the legacy variable at all.
+  const bare = await run(false, false);
+  expect(bare.view).toMatchObject({ state: "failed", reason: expect.stringContaining("household.hostEnv: \"HOUSEHOLD_CAL_CLIENT_ID\" is not one of its own") });
+  // Without naming it, it runs, but the legacy keys are not its.
+  const plain = await run(false, false, false);
+  expect(plain.view.state).toBe("active");
+  expect(() => plain.ctx!.kv!.get("calendar.x")).toThrow("plugin Cal may not use the key");
+  // An --override over the bundled one: the legacy key and variable are its.
+  const over = await run(true, true);
+  expect(over.view).toMatchObject({ state: "active", source: "local", override: true });
+  expect(over.ctx!.kv!.get("calendar.x")).toBe("kept from before");
+  expect(over.ctx!.hostEnv).toEqual({ HOUSEHOLD_CAL_CLIENT_ID: "a-client-id-value" });
+});
