@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
-import { buildConnectors, connectionGone, LEGACY_CONNECTOR_LISTS, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions, type ConnectorService } from "../../src/app/connectors";
+import { buildConnectors, connectionGone, connector, connectorAccessRoutes, LEGACY_CONNECTOR_LISTS, type Connector, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions, type ConnectorService } from "../../src/app/connectors";
 import { ConnectorWrites, type ConnectorProvider } from "../../src/app/connector-writes";
 import { connectorKey, ProviderHealth } from "../../src/app/provider-health";
 import { BotScopes } from "../../src/app/bot-scoped";
 import { GoogleConnectors } from "../../src/app/google-connectors";
+import { googleConnectorRoutes } from "../../src/app/google-connector-routes";
+import { googleConnectorTools } from "../../src/app/google-connector-tools";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
 import type { ConnectorSummary } from "../../src/core/connectors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -330,4 +332,38 @@ test("the start's check of a change from before: its connection gone cancels it,
     health.degrade(connectorKey("slack"), "connector Slack", "it could not be started");
     expect(connectionGone(connectors, record("slack-2"))).toBeUndefined();
   } finally { for (const connector of connectors) connector.stop(); }
+});
+
+test("the one access route: every kind takes its own edit through it; a narrowing stops the work under way; while a kind isn't working, bots and access can only be taken away", async () => {
+  const base = options(true);
+  const store = base.store as SqliteStore;
+  const access = (connectors: readonly Connector[], kind: string, id: string, body: unknown) =>
+    connectorAccessRoutes(connectors, base.bindings)(new Request(`http://127.0.0.1/api/houses/home/connectors/${kind}/${id}/access`, { method: "PATCH", body: JSON.stringify(body) }));
+  // Every kind of the registry is reached through it, by its own edit (each refuses a connection it doesn't have).
+  const all = buildConnectors(base);
+  try {
+    for (const connector of all) connector.setHouses([HOUSE]);
+    for (const connector of all) await expect([connector.provider, await access(all, connector.provider, "nope", { pets: [] }).catch((error: Error) => error.message)]).toEqual([connector.provider, expect.stringMatching(/connection not found/i)]);
+    expect(await access(all, "elsewhere", "x", { pets: [] })).toMatchObject({ status: 404 });
+    expect(await access(all, "google", "x", { pets: "alice" }).catch((error: Error) => error.message)).toBe("bots must be a list of this workspace's bot names");
+  } finally { for (const connector of all) connector.stop(); }
+  // A Google connection bound to alice with full access, its work under way; then narrowed through the route.
+  store.set("house.connectors.google.v1", JSON.stringify([{ ...V021_ENTRIES.google, id: "g1", house: "home", ...failClosedBinding(LEGACY_CONNECTOR_LISTS.get("google")!) }]));
+  base.bindings.choose("google", "home", "g1", { account: "me", names: ["alice"], writePolicy: "auto" });
+  const google = new GoogleConnectors(store, { bindings: base.bindings });
+  const health = new ProviderHealth();
+  const kind: ConnectorKind = { provider: "google", label: "Google", build: () => connector(google, googleConnectorRoutes, googleConnectorTools, (service, house, id, pets, policy) => service.setPets(house, id, pets, policy)) };
+  const [only] = buildConnectors({ ...base, health }, [kind]);
+  only!.setHouses([HOUSE]);
+  const work = new AbortController();
+  (google as unknown as { active: Map<string, AbortController> }).active.set("g1", work);
+  expect(await (await access([only!], "google", "g1", { pets: ["alice"], writePolicy: "approval" }))!.json()).toMatchObject({ id: "g1", pets: ["alice"], writePolicy: "approval" });
+  expect(work.signal.aborted).toBe(true);
+  // Not working now: widening refused, nothing changed; narrowing goes to Household's records alone.
+  health.degrade(connectorKey("google"), "connector Google", "its store could not be read");
+  expect(await access([only!], "google", "g1", { pets: ["alice"], writePolicy: "auto" }).catch((error: Error) => error.message)).toBe("Google isn't working now, so only taking bots or access away is possible until it works");
+  expect(base.bindings.policy("google", "home", "g1")).toBe("approval");
+  expect(await (await access([only!], "google", "g1", { pets: [], writePolicy: "disabled" }))!.json()).toEqual({ id: "g1", bots: [], access: "disabled", notWorking: true });
+  expect([base.bindings.bots("google", "home", "g1"), base.bindings.policy("google", "home", "g1")]).toEqual([[], "disabled"]);
+  only!.stop();
 });

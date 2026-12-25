@@ -6,7 +6,7 @@ import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-sto
 import { holdInstanceLock } from "../infra/instance-lock";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
-import { buildConnectors, ConnectorNotWorking, connectionGone, connectorKinds, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
+import { buildConnectors, ConnectorNotWorking, connectionGone, connectorAccessRoutes, connectorKinds, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
 import { ProviderHealth, toolsKey, type ProviderTrouble } from "./provider-health";
 import { PET_NAME_PATTERN, petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
@@ -1067,6 +1067,8 @@ export async function startDaemon(deps: DaemonDeps) {
   connectorSecrets = () => connectors.flatMap((connector) => connector.secretValues());
   /** Every kind of connector's routes, in the order they are asked; each with its summary for `/connectors`, if it has one. */
   const connectorRouters = listed(connectors).map((connector) => connector.routes);
+  /** Any connection's bots and access, whatever its kind (the admin and `house connector access` alike). */
+  const connectorAccess = connectorAccessRoutes(connectors, connectorBindings);
   /** The admin's Approvals (web and `house approvals`): every decision through the approvals' service. */
   const approvalRouter = approvalRoutes({
     store: records.approvals, service: approvalService,
@@ -2659,6 +2661,8 @@ export async function startDaemon(deps: DaemonDeps) {
         resourceAllocations: allocationsOf,
         forgetUnreadableAgents: () => forgetUnreadableAgents(records),
         connectorRoutes: async request => {
+          const access = await connectorAccess(request);
+          if (access) return access;
           for (const route of connectorRouters) {
             const answer = await route(request);
             if (answer) return answer;

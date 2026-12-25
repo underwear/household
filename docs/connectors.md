@@ -16,6 +16,12 @@ A connector gives chosen bots one of your outside accounts, as you: a mailbox, a
 
 **Access stays with the bot until you change it or delete the bot.** A bot you disable, or one Household doesn't start for now, can't use its accounts meanwhile, and uses them again once it runs: nothing to pick again, and reconnecting or pairing the same account again keeps it (signing in to a different account makes a new connection, for bots that can use it now). Only your own choice under **Bot access**, or deleting the bot, takes its access away; deleting a workspace removes its accounts. A bot you took out of `household.yaml` by hand keeps its access, shown under **Bot access** as unavailable: turn it off there, or delete the bot with `house bot remove`.
 
+**Changing bots or access takes effect at once.** Whatever a bot was doing in the account when you take it off, or lower the access, stops: a search under way is cut off, and changes waiting for your approval are cancelled. `house connector access <workspace> <kind> <id> --bots a,b --access read|ask|full` does from the terminal what **Bot access** does in the admin. While a connector isn't working you can still take bots or access away, never add them.
+
+**A bot deleted and made again is a new bot.** Access belongs to the bot you chose, not to its name: a bot made again under the same name gets none of the old one's accounts until you pick it.
+
+**Going back to an older version.** From 0.22 on, Household keeps which bots use each account in its own records. Go back to 0.21 or 0.20 and your accounts stay signed in, but no bot uses them there until you choose their bots again; the older version's admin shows a reminder in place of the bots. When you update again, Household takes what you chose in the older version, even if that was no bots at all, and never gives an account to more bots than you last chose.
+
 **Access: Read only, Ask me first or Full access.** One choice per account, made when you connect it and changed under **Bot access**:
 
 - **Read only**: bots look things up; nothing in the account changes.
