@@ -65,8 +65,11 @@ web (own package) ──► /api of the daemon; types from src/
   screened public (`screenHost`, no local-network exception), the connection made to that screened address with TLS
   checked against the name (`infra/outbound.ts`: the address in the URL, `tls.serverName`, the `host` header,
   `proxy: false`, `keepalive: false`; sockets on Bun's `WebSocket`, which takes the same and follows no redirect),
-  redirects followed only when asked and each hop checked again (credentials dropped across origins), errors naming
-  the host only, bodies and sockets closed at the generation's end. The seam is `OutboundIO`'s resolver and dialer,
+  redirects followed only when asked and each hop checked again (across origins only the CORS-safelisted headers and
+  the plugin's `keepHeaders` go, never a credential), resolving inside the request's time, response bodies (counted
+  decompressed) and socket messages capped, errors naming the host only, bodies and sockets closed at the generation's
+  end. A local plugin's approved hosts are kept in its record (inside `grants`' JSON, which v0.21 reads as its grants
+  alone), so a replacement's new hosts are shown at `house plugin add`. The seam is `OutboundIO`'s resolver and dialer,
   below every rule; `HOUSEHOLD_OUTBOUND_ORIGINS` sends a named host to a local test server.
 - **app**: services and the daemon that wires them; the web API routes (`web-routes.ts`, typed by `web-views.ts`);
   MCP tools for bots (`*-tools.ts`).

@@ -6,7 +6,8 @@ import type { Server } from "bun";
 import { parseOutboundEntry, type OutboundEntry, type OutboundOrigin } from "../../src/core/outbound";
 import type { PluginSocket } from "../../src/core/plugin";
 import { Generation } from "../../src/app/plugin-host";
-import { pluginNet, type NetScope, type OutboundLedger } from "../../src/app/plugin-net";
+import { fetchBounds, pluginNet, socketBounds, type NetScope, type OutboundLedger } from "../../src/app/plugin-net";
+import { NET_BODY_BYTES, NET_BODY_MAX_BYTES, NET_MESSAGE_BYTES, NET_MESSAGE_MAX_BYTES, NET_QUEUE_MESSAGES, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS } from "../../src/core/plugin";
 import { ensureCertificates } from "../../src/infra/certificates";
 import { pinnedDialer, type OutboundDialer, type PinnedTarget } from "../../src/infra/outbound";
 import { tempDir, waitFor } from "../helpers";
@@ -27,9 +28,12 @@ const V6 = "2606:4700:4700::1111";
 /** That address as the screening spells it (`canonicalAddress`): what is dialed. */
 const V6_DIALED = "2606:4700:4700:0:0:0:0:1111";
 const OWN = "151.101.9.9";
+/** Dialed to a server on this machine that takes the connection and never answers. */
+const HANG = "151.101.7.7";
 const PUBLIC = new Set([API, OTHER, V6_DIALED, OWN]);
 
 let server: Server<{ host: string | null }>;
+let hang: NetServer;
 let ca: string;
 const seen = { aborted: 0, wsOpen: 0, wsClosed: 0, wsHosts: [] as (string | null)[], requests: [] as string[] };
 const encoder = new TextEncoder();
@@ -49,6 +53,8 @@ beforeAll(async () => {
         request.signal.addEventListener("abort", () => { seen.aborted++; });
         return new Response(new ReadableStream({ start(controller) { controller.enqueue(encoder.encode("first")); } }));
       }
+      if (url.pathname === "/big") return new Response(new Uint8Array(64 * 1024).fill(97));
+      if (url.pathname === "/gzip") return new Response(Bun.gzipSync(new Uint8Array(200 * 1024)), { headers: { "content-encoding": "gzip" } });
       if (url.pathname.startsWith("/slow")) return new Promise<Response>(() => {});
       const header = (name: string) => request.headers.get(name);
       return Response.json({
@@ -58,12 +64,21 @@ beforeAll(async () => {
     },
     websocket: {
       open(ws) { seen.wsOpen++; seen.wsHosts.push(ws.data.host); },
-      message(ws, message) { ws.send(`echo:${String(message)}`); },
+      message(ws, message) {
+        const [command, count, size] = String(message).split(":");
+        if (command === "big") ws.send("x".repeat(Number(count)));
+        else if (command === "flood") for (let index = 0; index < Number(count); index++) ws.send("y".repeat(Number(size)));
+        else ws.send(`echo:${String(message)}`);
+      },
       close() { seen.wsClosed++; },
     },
   });
 });
-afterAll(() => { void server.stop(true); });
+beforeAll(async () => {
+  hang = createServer(() => { /* takes the connection, answers nothing */ });
+  await new Promise<void>((resolve) => hang.listen(0, "127.0.0.1", resolve));
+});
+afterAll(() => { void server.stop(true); hang.close(); });
 
 const entry = (text: string): OutboundEntry => {
   const parsed = parseOutboundEntry(text, { wildcards: true });
@@ -90,6 +105,7 @@ function net(options: NetOptions = {}) {
   const failures: string[] = [];
   const real = pinnedDialer({ ca });
   const local = (target: PinnedTarget): PinnedTarget => {
+    if (target.address === HANG) return { ...target, address: "127.0.0.1", port: (hang.address() as { port: number }).port };
     if (PUBLIC.has(target.address)) return { ...target, address: "127.0.0.1", port: server.port! };
     if (options.origins && target.address === "127.0.0.1") return target;
     throw new Error(`the test dialer reaches no other address (${target.address})`);
@@ -315,12 +331,17 @@ describe("redirects", () => {
     expect(dials).toHaveLength(1);
   });
 
-  test("to another origin: credentials dropped, the plugin's named ones too; the same origin keeps them", async () => {
+  test("to another origin: only safelisted headers and those named to keep, never a credential; the same origin keeps them all", async () => {
     const { fetch, dials } = net();
-    const headers = { authorization: "Bearer t", cookie: "c=1", "proxy-authorization": "Basic p", "x-api-key": "k", "x-keep": "kept" };
-    const crossed = await (await fetch(to("https://other.example.org/echo"), { follow: 1, headers, credentialHeaders: ["X-Api-Key"] })).json();
-    expect(crossed).toMatchObject({ host: "other.example.org", authorization: null, cookie: null, proxyAuthorization: null, apiKey: null, keep: "kept" });
-    expect(dials.map(({ address, serverName }) => [address, serverName])).toEqual([[API, "api.example.org"], [OTHER, "other.example.org"]]);
+    const headers = { authorization: "Bearer t", cookie: "c=1", "proxy-authorization": "Basic p", "x-api-key": "k", "x-keep": "kept", "content-type": "text/plain" };
+    const crossed = await (await fetch(to("https://other.example.org/echo", 307), { method: "POST", body: "b", follow: 1, headers, credentialHeaders: ["X-Api-Key"] })).json();
+    expect(crossed).toMatchObject({ host: "other.example.org", authorization: null, cookie: null, proxyAuthorization: null, apiKey: null, keep: null, contentType: "text/plain", body: "b" });
+    // An undeclared header the plugin forgot is dropped too; one it names is kept, a credential never.
+    const forgot = await (await fetch(to("https://other.example.org/echo"), { follow: 1, headers: { "x-api-key": "k", "x-keep": "kept" }, keepHeaders: ["x-keep", "authorization"] })).json();
+    expect(forgot).toMatchObject({ apiKey: null, keep: "kept" });
+    const named = await (await fetch(to("https://other.example.org/echo"), { follow: 1, headers, keepHeaders: ["authorization", "x-api-key"], credentialHeaders: ["x-api-key"] })).json();
+    expect(named).toMatchObject({ authorization: null, apiKey: null });
+    expect(dials.slice(0, 2).map(({ address, serverName }) => [address, serverName])).toEqual([[API, "api.example.org"], [OTHER, "other.example.org"]]);
     const same = await (await fetch(to("/echo"), { follow: 1, headers })).json();
     expect(same).toMatchObject({ host: "api.example.org", authorization: "Bearer t", cookie: "c=1", apiKey: "k" });
     // Another port is another origin.
@@ -413,7 +434,7 @@ describe("the generation's end", () => {
   test("closes an open socket, and tells its listeners nothing after", async () => {
     const { socket, gen, failures } = net();
     const closedBefore = seen.wsClosed;
-    const ws = await socket("wss://api.example.org/ws", ["chat"]);
+    const ws = await socket("wss://api.example.org/ws", { protocols: ["chat"] });
     const messages: (string | Uint8Array)[] = [];
     const closes: number[] = [];
     ws.onMessage((data) => messages.push(data));
@@ -456,6 +477,90 @@ describe("sockets", () => {
   test("a refused upgrade is said with the host only", async () => {
     const { socket } = net();
     expect(await rejection(socket("wss://api.example.org/echo/botSECRET"))).toBe("plugin Fixture could not reach api.example.org");
+  });
+});
+
+describe("bounds", () => {
+  test("each bound is its default unless said, and capped: time, redirects, body size, socket time and message size", () => {
+    expect(fetchBounds({})).toEqual({ timeoutMs: NET_TIMEOUT_MS, follow: 0, maxBytes: NET_BODY_BYTES });
+    expect(fetchBounds({ timeoutMs: 10_000_000, follow: 99, maxBytes: 10 * NET_BODY_MAX_BYTES })).toEqual({ timeoutMs: NET_TIMEOUT_MAX_MS, follow: 5, maxBytes: NET_BODY_MAX_BYTES });
+    expect(NET_TIMEOUT_MAX_MS).toBe(300_000);
+    expect(fetchBounds({ timeoutMs: -5, follow: -1, maxBytes: 0 })).toEqual({ timeoutMs: 1, follow: 0, maxBytes: 1 });
+    expect(socketBounds({})).toEqual({ timeoutMs: NET_TIMEOUT_MS, maxMessageBytes: NET_MESSAGE_BYTES });
+    expect(socketBounds({ timeoutMs: 10_000_000, maxMessageBytes: 10 * NET_MESSAGE_MAX_BYTES })).toEqual({ timeoutMs: NET_TIMEOUT_MAX_MS, maxMessageBytes: NET_MESSAGE_MAX_BYTES });
+  });
+
+  test("follow above 5 follows 5 hops, then gives the 3xx back", async () => {
+    const { fetch, dials } = net();
+    let url = "/echo";
+    for (let index = 0; index < 7; index++) url = `https://api.example.org/redirect?status=302&to=${encodeURIComponent(url)}`;
+    const response = await fetch(url, { follow: 99 });
+    expect(response.status).toBe(302);
+    expect(dials).toHaveLength(6);
+  });
+
+  test("CONNECT, TRACE and TRACK are never sent", async () => {
+    const { fetch, dials } = net();
+    for (const method of ["CONNECT", "trace", "TRACK"]) expect(await rejection(fetch("https://api.example.org/echo", { method }))).toBe(`plugin Fixture may not send a ${method.toUpperCase()} request`);
+    expect(dials).toEqual([]);
+  });
+
+  test("resolving counts in the request's time", async () => {
+    const { fetch, dials } = net({ dns: { "late.example.net": () => new Promise<string[]>((resolve) => setTimeout(() => resolve([API]), 1_000)) } });
+    const started = Date.now();
+    expect(await rejection(fetch("https://late.example.net/echo", { timeoutMs: 100 }))).toBe("plugin Fixture could not reach late.example.net: the request took longer than 0.1 s");
+    expect(Date.now() - started).toBeLessThan(600);
+    expect(dials).toEqual([]);
+  });
+
+  test("a body larger than maxBytes fails with the host only, counted decompressed", async () => {
+    const { fetch } = net();
+    expect((await (await fetch("https://api.example.org/big", { maxBytes: 64 * 1024 })).arrayBuffer()).byteLength).toBe(64 * 1024);
+    expect(await rejection((await fetch("https://api.example.org/big", { maxBytes: 1000 })).arrayBuffer())).toBe("plugin Fixture could not read api.example.org: its answer is larger than 1000 bytes");
+    expect(await rejection((await fetch("https://api.example.org/gzip", { maxBytes: 100_000 })).arrayBuffer())).toBe("plugin Fixture could not read api.example.org: its answer is larger than 100000 bytes");
+  });
+
+  test("a socket message larger than its cap closes it (1009), its close listener told in host-only words", async () => {
+    const { socket } = net();
+    const ws = await socket("wss://api.example.org/ws", { maxMessageBytes: 100 });
+    const closed = new Promise<[number, string]>((resolve) => ws.onClose((code, reason) => resolve([code, reason])));
+    const messages: (string | Uint8Array)[] = [];
+    ws.onMessage((data) => messages.push(data));
+    ws.send("big:50");
+    await waitFor(() => messages.length === 1);
+    ws.send("big:101");
+    expect(await closed).toEqual([1009, "plugin Fixture closed its socket to api.example.org: a message was larger than 100 bytes"]);
+    expect(messages).toEqual(["x".repeat(50)]);
+  });
+
+  test("the early queue is bounded in messages and in bytes; its close is told to a listener set later", async () => {
+    const { socket } = net();
+    const many = await socket("wss://api.example.org/ws");
+    many.send(`flood:${NET_QUEUE_MESSAGES + 1}:1`);
+    await Bun.sleep(150);
+    const told = new Promise<[number, string]>((resolve) => many.onClose((code, reason) => resolve([code, reason])));
+    expect(await told).toEqual([1009, "plugin Fixture closed its socket to api.example.org: more came than it keeps before a message listener is set"]);
+    const large = await socket("wss://api.example.org/ws");
+    const closed = new Promise<number>((resolve) => large.onClose((code) => resolve(code)));
+    large.send("flood:3:2000000");
+    expect(await closed).toBe(1009);
+  });
+
+  test("a socket that does not open within its time is said, and closed", async () => {
+    const { socket, dials } = net({ dns: { "hang.example.net": [HANG] } });
+    const started = Date.now();
+    expect(await rejection(socket("wss://hang.example.net/ws", { timeoutMs: 200 }))).toBe("plugin Fixture could not reach hang.example.net: the socket did not open within 0.2 s");
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(dials).toHaveLength(1);
+  });
+
+  test("a socket whose name is still resolving when the generation ends dials nothing", async () => {
+    const { socket, gen, dials } = net({ dns: { "late.example.net": () => new Promise<string[]>((resolve) => setTimeout(() => resolve([API]), 100)) } });
+    const opening = socket("wss://late.example.net/ws");
+    gen.end();
+    expect(await rejection(opening)).toBe("plugin Fixture is turned off");
+    await Bun.sleep(150);
+    expect(dials).toEqual([]);
   });
 });
 

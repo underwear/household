@@ -1,6 +1,9 @@
 import { HouseholdError } from "../core/errors";
-import { dropBodyHeaders, isRedirectStatus, outboundCovers, outboundTarget, redirectedMethod, stripCredentials, type OutboundEntry, type OutboundOrigin, type OutboundRefusal, type OutboundTarget } from "../core/outbound";
-import { NET_FOLLOW_MAX, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS, type PluginFetchInit, type PluginSocket } from "../core/plugin";
+import { crossOriginHeaders, dropBodyHeaders, isRedirectStatus, outboundCovers, outboundTarget, redirectedMethod, type OutboundEntry, type OutboundOrigin, type OutboundRefusal, type OutboundTarget } from "../core/outbound";
+import {
+  NET_BODY_BYTES, NET_BODY_MAX_BYTES, NET_FOLLOW_MAX, NET_MESSAGE_BYTES, NET_MESSAGE_MAX_BYTES, NET_QUEUE_BYTES, NET_QUEUE_MESSAGES, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS,
+  type PluginFetchInit, type PluginSocket, type PluginSocketOptions,
+} from "../core/plugin";
 import type { DialRequest, OutboundDialer, PinnedTarget } from "../infra/outbound";
 import { screenHost, type Resolve } from "../infra/public-resolve";
 
@@ -51,8 +54,6 @@ export interface NetScope {
   ledger: OutboundLedger;
 }
 
-/** The most messages a socket keeps for a message listener not set yet. */
-const SOCKET_QUEUE_MAX = 256;
 /** A method as a request line has it; the ones that tunnel or echo are never sent. */
 const METHOD = /^[A-Za-z]{1,20}$/;
 const NEVER_SENT = new Set(["CONNECT", "TRACE", "TRACK"]);
@@ -65,8 +66,33 @@ const NULL_BODY = new Set([101, 204, 205, 304]);
 
 const bounded = (value: unknown, min: number, max: number, missing: number) => (typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(Math.floor(value), min), max) : missing);
 
+/** The bounds of one `ctx.net.fetch`, each its default unless the plugin says less (or more, up to its cap). */
+export function fetchBounds(init: Pick<PluginFetchInit, "timeoutMs" | "follow" | "maxBytes">): { timeoutMs: number; follow: number; maxBytes: number } {
+  return { timeoutMs: bounded(init.timeoutMs, 1, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS), follow: bounded(init.follow, 0, NET_FOLLOW_MAX, 0), maxBytes: bounded(init.maxBytes, 1, NET_BODY_MAX_BYTES, NET_BODY_BYTES) };
+}
+
+/** The bounds of one `ctx.net.socket`. */
+export function socketBounds(options: Pick<PluginSocketOptions, "timeoutMs" | "maxMessageBytes">): { timeoutMs: number; maxMessageBytes: number } {
+  return { timeoutMs: bounded(options.timeoutMs, 1, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS), maxMessageBytes: bounded(options.maxMessageBytes, 1, NET_MESSAGE_MAX_BYTES, NET_MESSAGE_BYTES) };
+}
+
+/** What a wait cut short by its signal rejects with: the caller says why (the time, the plugin's signal, the end). */
+const CUT = Symbol("cut");
+
+/** `promise`, or `CUT` thrown as soon as `signal` aborts. */
+function until<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) { promise.catch(() => {}); return Promise.reject(CUT); }
+  return new Promise<T>((resolve, reject) => {
+    const cut = () => reject(CUT);
+    signal.addEventListener("abort", cut, { once: true });
+    promise.then((value) => { signal.removeEventListener("abort", cut); resolve(value); }, (error: unknown) => { signal.removeEventListener("abort", cut); reject(error); });
+  });
+}
+
+/** The bytes a socket message takes. */
+const messageBytes = (data: string | Uint8Array) => (typeof data === "string" ? Buffer.byteLength(data, "utf8") : data.byteLength);
 /** `ctx.net.fetch` and `ctx.net.socket` for one activation. */
-export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string | URL, init?: PluginFetchInit): Promise<Response>; socket(url: string | URL, protocols?: string[]): Promise<PluginSocket> } {
+export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string | URL, init?: PluginFetchInit): Promise<Response>; socket(url: string | URL, options?: PluginSocketOptions): Promise<PluginSocket> } {
   /** What closes each request and socket still open: all of them at the generation's end. */
   const open = new Set<() => void>();
   scope.onEnd(() => { for (const close of [...open]) close(); open.clear(); });
@@ -88,12 +114,15 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     throw refuse("may reach a URL only (a string or a URL)");
   };
 
-  /** The rules of one hop past the URL's own: the host declared, every address it resolves to public; where to connect. */
-  async function pin(target: OutboundTarget): Promise<PinnedTarget> {
+  /**
+   * The rules of one hop past the URL's own: the host declared, every address it resolves to public; where to connect.
+   * Resolving is cut short (`CUT`) when `signal` aborts: the exchange's time covers it.
+   */
+  async function pin(target: OutboundTarget, signal: AbortSignal): Promise<PinnedTarget> {
     if (!outboundCovers(scope.entries, target.host, target.port)) throw refuse(`may not reach ${target.authority}: it is not among the hosts its manifest declares`);
     const origin = io.origins.get(`${target.host}:${target.port}`);
     if (origin) return { address: origin.address, port: origin.port, scheme: origin.scheme, serverName: target.host, authority: target.authority };
-    const screened = await screenHost(target.host, io.resolve, io.ownAddresses, io.resolveTimeoutMs);
+    const screened = await until(screenHost(target.host, io.resolve, io.ownAddresses, io.resolveTimeoutMs), signal);
     if ("private" in screened) throw refuse(`may not reach ${target.authority}: it resolves to an address that is not public`);
     if ("failed" in screened) throw fail(`could not reach ${target.authority}: its name does not resolve`);
     return { address: screened.address, port: target.port, scheme: "https", serverName: target.host, authority: target.authority };
@@ -120,11 +149,12 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
   async function netFetch(input: string | URL, init: PluginFetchInit = {}): Promise<Response> {
     live();
     let target = checked(outboundTarget(urlText(input), "https:"));
-    const timeoutMs = bounded(init.timeoutMs, 1, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS);
-    const follow = bounded(init.follow, 0, NET_FOLLOW_MAX, 0);
+    const { timeoutMs, follow, maxBytes } = fetchBounds(init);
     let method = typeof init.method === "string" ? init.method.toUpperCase() : "GET";
     if (!METHOD.test(method) || NEVER_SENT.has(method)) throw fail(`may not send a ${method.slice(0, 20)} request`);
-    const credentialHeaders = Array.isArray(init.credentialHeaders) ? init.credentialHeaders.filter((name): name is string => typeof name === "string").map((name) => name.toLowerCase()) : [];
+    const names = (list: unknown) => (Array.isArray(list) ? list.filter((name): name is string => typeof name === "string").map((name) => name.toLowerCase()) : []);
+    const credentialHeaders = names(init.credentialHeaders);
+    const keepHeaders = names(init.keepHeaders);
     let headers: Headers;
     try { headers = new Headers(init.headers); } catch { throw fail("gave headers that are no headers"); }
     // The host header is Household's; the connection's own headers too (one connection per request, nothing upgraded).
@@ -162,7 +192,8 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
 
     try {
       for (let hop = 0; ; hop++) {
-        const pinned = await pin(target);
+        let pinned: PinnedTarget;
+        try { pinned = await pin(target, controller.signal); } catch (error) { throw error === CUT ? stopped(undefined) : error; }
         if (ended || !scope.alive()) throw off();
         if (controller.signal.aborted) throw stopped(undefined);
         const request: DialRequest = { method, path: target.path, headers, body, signal: controller.signal };
@@ -173,13 +204,13 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
         const next = redirectedMethod(response.status, method);
         // A stream is never sent twice: a redirect that would send it again is given back, as one past `follow` is.
         if (hop >= follow || !isRedirectStatus(response.status) || location === null || (next.keepBody && body instanceof ReadableStream)) {
-          return tracked(response, target, controller, release, stopped, (fn) => { closeBody = fn; });
+          return tracked(response, target, controller, release, stopped, maxBytes, (fn) => { closeBody = fn; });
         }
         await response.body?.cancel().catch(() => {});
         const to = checked(outboundTarget(location, "https:", target.url));
         method = next.method;
         if (!next.keepBody) { body = null; dropBodyHeaders(headers); }
-        if (to.origin !== target.origin) stripCredentials(headers, credentialHeaders);
+        if (to.origin !== target.origin) crossOriginHeaders(headers, { credentialHeaders, keepHeaders });
         target = to;
       }
     } catch (error) {
@@ -193,7 +224,7 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
    * The response as the plugin gets it: its body read through the host, so the generation's end closes it (a read under
    * way fails with the off words), and the request is let go once the body is read, cancelled or failed.
    */
-  function tracked(response: Response, target: OutboundTarget, controller: AbortController, release: () => void, stopped: (error: unknown) => unknown, onClose: (close: () => void) => void): Response {
+  function tracked(response: Response, target: OutboundTarget, abort: AbortController, release: () => void, stopped: (error: unknown) => unknown, maxBytes: number, onClose: (close: () => void) => void): Response {
     const init = { status: response.status, statusText: response.statusText, headers: response.headers };
     const source = response.body;
     let out: Response;
@@ -204,12 +235,23 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     } else {
       const reader = source.getReader();
       let sink: ReadableStreamDefaultController<Uint8Array> | undefined;
+      let read = 0;
       const stream = new ReadableStream<Uint8Array>({
         start(controller) { sink = controller; },
         async pull(controller) {
           try {
             const { done, value } = await reader.read();
-            if (done) { release(); controller.close(); } else controller.enqueue(value);
+            if (done) { release(); controller.close(); return; }
+            read += value.byteLength;
+            if (read > maxBytes) {
+              // Counted as the plugin reads it, decompressed: what it would hold in memory.
+              release();
+              controller.error(fail(`could not read ${target.authority}: its answer is larger than ${maxBytes} bytes`));
+              abort.abort();
+              void reader.cancel().catch(() => {});
+              return;
+            }
+            controller.enqueue(value);
           } catch (error) {
             release();
             controller.error(stopped(error));
@@ -217,7 +259,7 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
         },
         cancel(reason) {
           release();
-          controller.abort();
+          abort.abort();
           return reader.cancel(reason).catch(() => {});
         },
       });
@@ -231,22 +273,44 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     return out;
   }
 
-  async function netSocket(input: string | URL, protocols: string[] = []): Promise<PluginSocket> {
+  async function netSocket(input: string | URL, options: PluginSocketOptions = {}): Promise<PluginSocket> {
     live();
     const target = checked(outboundTarget(urlText(input), "wss:"));
+    const protocols = options.protocols ?? [];
     if (!Array.isArray(protocols) || protocols.length > 10 || !protocols.every((protocol) => typeof protocol === "string" && TOKEN.test(protocol))) throw fail("gave subprotocols that are not names");
-    const pinned = await pin(target);
-    live();
+    const { timeoutMs, maxMessageBytes } = socketBounds(options);
+    const tooSlow = () => fail(`could not reach ${target.authority}: the socket did not open within ${timeoutMs / 1000} s`);
+
+    // One deadline for resolving and opening; the generation's end cuts both short.
+    const opening = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; opening.abort(); }, timeoutMs);
+    timer.unref?.();
+    const cutWhileResolving = () => opening.abort();
+    open.add(cutWhileResolving);
+    let pinned: PinnedTarget;
+    try {
+      pinned = await pin(target, opening.signal);
+    } catch (error) {
+      clearTimeout(timer);
+      throw error !== CUT ? error : timedOut && scope.alive() ? tooSlow() : off();
+    } finally {
+      open.delete(cutWhileResolving);
+    }
+    if (!scope.alive()) { clearTimeout(timer); throw off(); }
     scope.ledger.dispatched++;
     let ws: WebSocket;
-    try { ws = io.dialer.socket(pinned, target.path, protocols); } catch (error) { throw unreachable(target, error); }
+    try { ws = io.dialer.socket(pinned, target.path, protocols); } catch (error) { clearTimeout(timer); throw unreachable(target, error); }
     ws.binaryType = "arraybuffer";
 
     let closed = false;
     let messageListener: ((data: string | Uint8Array) => void) | undefined;
     let closeListener: ((code: number, reason: string) => void) | undefined;
+    /** How it closed, once it has (before a close listener was set, it is told when one is). */
+    let closedWith: { code: number; reason: string } | undefined;
     const queue: (string | Uint8Array)[] = [];
-    /** Fails the wait for the socket to open (the generation ended meanwhile). */
+    let queued = 0;
+    /** Fails the wait for the socket to open (the generation ended meanwhile, or the time is up). */
     let failOpen: ((error: unknown) => void) | undefined;
     const terminate = () => {
       closed = true;
@@ -261,19 +325,35 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
       terminate();
     };
     open.add(closer);
+    const tellClosed = (code: number, reason: string) => {
+      if (closedWith) return;
+      closedWith = { code, reason };
+      if (closeListener && scope.alive()) { const listener = closeListener; scope.enter("its socket's close listener", () => listener(code, reason)); }
+    };
+    /** Too much at once (one message, or the early queue): closed (1009), the close listener told in host-only words. */
+    const overflow = (words: string) => {
+      if (closed) return;
+      closed = true;
+      open.delete(closer);
+      queue.length = 0;
+      try { ws.close(1009, "message too big"); } catch { terminate(); }
+      tellClosed(1009, fail(words).message);
+    };
 
     // Open, or why not: refused, gone before it opened, too slow, or the generation ended meanwhile.
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => settle(fail(`could not reach ${target.authority}: the socket did not open within ${NET_TIMEOUT_MS / 1000} s`)), NET_TIMEOUT_MS);
-      timer.unref?.();
       function settle(error?: unknown) {
         clearTimeout(timer);
+        opening.signal.removeEventListener("abort", late);
         failOpen = undefined;
         ws.onopen = null;
         ws.onerror = null;
         ws.onclose = null;
         if (error === undefined) resolve(); else reject(error);
       }
+      const late = () => settle(scope.alive() ? tooSlow() : off());
+      if (opening.signal.aborted) { late(); return; }
+      opening.signal.addEventListener("abort", late, { once: true });
       failOpen = settle;
       const gone = () => settle(closed || !scope.alive() ? off() : fail(`could not reach ${target.authority}`));
       ws.onopen = () => settle(closed || !scope.alive() ? off() : undefined);
@@ -284,15 +364,19 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     ws.onmessage = (event: MessageEvent) => {
       if (closed || !scope.alive()) return;
       const data = typeof event.data === "string" ? event.data : new Uint8Array(event.data as ArrayBuffer);
-      if (messageListener) { const listener = messageListener; scope.enter("its socket's message listener", () => listener(data)); }
-      else if (queue.length < SOCKET_QUEUE_MAX) queue.push(data);
+      const bytes = messageBytes(data);
+      if (bytes > maxMessageBytes) { overflow(`closed its socket to ${target.authority}: a message was larger than ${maxMessageBytes} bytes`); return; }
+      if (messageListener) { const listener = messageListener; scope.enter("its socket's message listener", () => listener(data)); return; }
+      if (queue.length >= NET_QUEUE_MESSAGES || queued + bytes > NET_QUEUE_BYTES) { overflow(`closed its socket to ${target.authority}: more came than it keeps before a message listener is set`); return; }
+      queue.push(data);
+      queued += bytes;
     };
     ws.onerror = () => {};
     ws.onclose = (event: CloseEvent) => {
       const wasOpen = !closed;
       closed = true;
       open.delete(closer);
-      if (wasOpen && closeListener && scope.alive()) { const listener = closeListener; scope.enter("its socket's close listener", () => listener(event.code, event.reason)); }
+      if (wasOpen) tellClosed(event.code, event.reason);
     };
     return Object.freeze({
       get protocol() { return ws.protocol; },
@@ -308,11 +392,13 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
       onMessage(listener: (data: string | Uint8Array) => void) {
         live();
         messageListener = listener;
+        queued = 0;
         for (const data of queue.splice(0)) scope.enter("its socket's message listener", () => listener(data));
       },
       onClose(listener: (code: number, reason: string) => void) {
         live();
         closeListener = listener;
+        if (closedWith) { const { code, reason } = closedWith; scope.enter("its socket's close listener", () => listener(code, reason)); }
       },
     });
   }

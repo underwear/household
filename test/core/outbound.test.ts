@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  canonicalHostName, dropBodyHeaders, formatOutboundEntry, outboundCovers, outboundTarget, parseOutboundEntry, parseOutboundOrigins, redirectedMethod, stripCredentials,
+  canonicalHostName, dropBodyHeaders, formatOutboundEntry, outboundCovers, outboundTarget, parseOutboundEntry, parseOutboundOrigins, redirectedMethod, crossOriginHeaders,
   type OutboundEntry,
 } from "../../src/core/outbound";
 
@@ -170,12 +170,13 @@ describe("a redirect's next request", () => {
     expect(redirectedMethod(status, method)).toEqual({ method: next, keepBody });
   });
 
-  test("credentials go on a hop to another origin, the plugin's own named ones too; a body's headers go with the body", () => {
-    const headers = new Headers({ authorization: "Bearer t", cookie: "c=1", "proxy-authorization": "p", "x-api-key": "k", accept: "application/json", "content-type": "text/plain" });
-    stripCredentials(headers, ["x-api-key"]);
-    expect([...headers.keys()].sort()).toEqual(["accept", "content-type"]);
+  test("a hop to another origin keeps the safelisted headers and those the plugin names, never a credential; a body's headers go with the body", () => {
+    const headers = new Headers({ authorization: "Bearer t", cookie: "c=1", "proxy-authorization": "p", "x-api-key": "k", "x-goog-api-key": "g", "user-agent": "ua", "x-trace": "1", accept: "application/json", "content-type": "text/plain" });
+    // Naming a credential to keep keeps nothing: credentials never cross.
+    crossOriginHeaders(headers, { credentialHeaders: ["X-Api-Key"], keepHeaders: ["X-Trace", "authorization", "x-api-key"] });
+    expect([...headers.keys()].sort()).toEqual(["accept", "content-type", "x-trace"]);
     dropBodyHeaders(headers);
-    expect([...headers.keys()]).toEqual(["accept"]);
+    expect([...headers.keys()]).toEqual(["accept", "x-trace"]);
   });
 });
 

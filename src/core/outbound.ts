@@ -143,8 +143,10 @@ export function outboundTarget(input: string, scheme: "https:" | "wss:", base?: 
   return { url, host, port, authority, path: `${url.pathname}${url.search}`, origin: `${url.protocol}//${authority}` };
 }
 
-/** The headers that carry credentials, dropped on a hop to another origin as the Fetch standard drops them for browsers. */
+/** The headers that carry credentials: dropped on a hop to another origin, whatever the plugin asks to keep. */
 export const CREDENTIAL_HEADERS = ["authorization", "cookie", "proxy-authorization"] as const;
+/** The CORS-safelisted request headers: what a hop to another origin keeps unless the plugin names more. */
+export const SAFELISTED_HEADERS = ["accept", "accept-language", "content-language", "content-type"] as const;
 /** The headers about a request's body, dropped when a redirect turns it into a GET without one. */
 const BODY_HEADERS = ["content-type", "content-length", "content-encoding", "content-language", "content-location"];
 
@@ -165,9 +167,15 @@ export function dropBodyHeaders(headers: Headers): void {
   for (const name of BODY_HEADERS) headers.delete(name);
 }
 
-/** Drops the credential headers (and the plugin's own, `credentialHeaders`) from `headers`, in place: a hop to another origin. */
-export function stripCredentials(headers: Headers, credentialHeaders: readonly string[]): void {
-  for (const name of [...CREDENTIAL_HEADERS, ...credentialHeaders]) headers.delete(name);
+/**
+ * What a hop to another origin sends of `headers`, in place: the CORS-safelisted ones, and those the plugin names in
+ * `keepHeaders`; never a credential (`authorization`, `cookie`, `proxy-authorization`) or one it declares as such
+ * (`credentialHeaders`), even if it names it to keep. A header the plugin forgot is dropped, not sent to another host.
+ */
+export function crossOriginHeaders(headers: Headers, options: { credentialHeaders: readonly string[]; keepHeaders: readonly string[] }): void {
+  const never = new Set<string>([...CREDENTIAL_HEADERS, ...options.credentialHeaders.map((name) => name.toLowerCase())]);
+  const kept = new Set<string>([...SAFELISTED_HEADERS, ...options.keepHeaders.map((name) => name.toLowerCase())]);
+  for (const name of [...headers.keys()]) if (never.has(name) || !kept.has(name)) headers.delete(name);
 }
 
 /** Where a named host's requests go instead (`HOUSEHOLD_OUTBOUND_ORIGINS`): a local test server. */

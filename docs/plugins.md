@@ -70,8 +70,11 @@ and you see them before you add it ("connects from this computer to: api.example
 requests only to those hosts, only over https (or wss, for a live connection), and only to addresses on the public
 internet: never to this computer, your local network, a cloud's metadata address or anything that resolves to one, and
 never by way of a redirect that leads there or to a host it didn't name. When a request is redirected to another host,
-its credentials (`Authorization`, cookies) are not sent along. A plugin's error names only the host it tried, never the
-rest of the address, where some services carry a token.
+only harmless headers go along (what it accepts and the type of what it sends, plus any the plugin names): never its
+credentials (`Authorization`, cookies, or a key header the plugin declares), and never a header the plugin forgot to
+think about. A plugin's error names only the host it tried, never the
+rest of the address, where some services carry a token. Answers are bounded too: a body larger than the plugin allows
+(16 MiB unless it says otherwise) or an oversized message on a live connection is cut off.
 
 When you replace a local plugin with a new version, `house plugin add` says which hosts are new ("new hosts: …") next
 to any new grants, so a version that starts sending your data somewhere else doesn't slip through. While a plugin runs,

@@ -118,6 +118,15 @@ export const NET_TIMEOUT_MS = 30_000;
 export const NET_TIMEOUT_MAX_MS = 300_000;
 /** The most redirects `ctx.net.fetch` follows for one request (`PluginFetchInit.follow`). */
 export const NET_FOLLOW_MAX = 5;
+/** The most a response's body may be (`PluginFetchInit.maxBytes`, decompressed) unless it says otherwise, and at most. */
+export const NET_BODY_BYTES = 16 * 1024 * 1024;
+export const NET_BODY_MAX_BYTES = 256 * 1024 * 1024;
+/** The most one socket message may be (`PluginSocketOptions.maxMessageBytes`) unless it says otherwise, and at most. */
+export const NET_MESSAGE_BYTES = 4 * 1024 * 1024;
+export const NET_MESSAGE_MAX_BYTES = 64 * 1024 * 1024;
+/** The most messages, and bytes, a socket keeps for a message listener not set yet. */
+export const NET_QUEUE_MESSAGES = 256;
+export const NET_QUEUE_BYTES = 4 * 1024 * 1024;
 
 /**
  * A request of `ctx.net.fetch`: its method, headers and body (a `host` header is always Household's), and how the host
@@ -133,16 +142,31 @@ export interface PluginFetchInit {
   timeoutMs?: number;
   /**
    * How many redirects the host follows, each checked as the first request was (0, the default, gives the 3xx back; at
-   * most `NET_FOLLOW_MAX`). On a hop to another origin, `authorization`, `cookie`, `proxy-authorization` and every header
-   * named in `credentialHeaders` are dropped; a 303 (and a 301 or 302 of a POST) becomes a GET without its body.
+   * most `NET_FOLLOW_MAX`). A hop to another origin sends only the CORS-safelisted headers (`accept`,
+   * `accept-language`, `content-language`, `content-type`) and those named in `keepHeaders`; never `authorization`,
+   * `cookie`, `proxy-authorization` or a header named in `credentialHeaders`. A 303 (and a 301 or 302 of a POST)
+   * becomes a GET without its body.
    */
   follow?: number;
   credentialHeaders?: string[];
+  keepHeaders?: string[];
+  /** The most the response's body may be, decompressed: `NET_BODY_BYTES` unless said, at most `NET_BODY_MAX_BYTES`. */
+  maxBytes?: number;
+}
+
+/** How `ctx.net.socket` opens and carries a socket. */
+export interface PluginSocketOptions {
+  protocols?: string[];
+  /** How long it may take to open: `NET_TIMEOUT_MS` unless said, at most `NET_TIMEOUT_MAX_MS`. */
+  timeoutMs?: number;
+  /** The most one message may be: `NET_MESSAGE_BYTES` unless said, at most `NET_MESSAGE_MAX_BYTES`. A larger one closes the socket (1009). */
+  maxMessageBytes?: number;
 }
 
 /**
  * A WebSocket `ctx.net.socket` opened: closed by the host when the plugin is turned off, its listeners told nothing
- * after that. Messages that come before a message listener is set are kept for it (up to 256).
+ * after that. Messages that come before a message listener is set are kept for it (up to `NET_QUEUE_MESSAGES` and
+ * `NET_QUEUE_BYTES`; beyond, the socket is closed with 1009).
  */
 export interface PluginSocket {
   /** The subprotocol the server chose, or "". */
@@ -164,7 +188,7 @@ export interface PluginNet {
    */
   fetch?(url: string | URL, init?: PluginFetchInit): Promise<Response>;
   /** Grant `outbound`: a wss WebSocket to a declared host, under the same rules; resolves once it is open. */
-  socket?(url: string | URL, protocols?: string[]): Promise<PluginSocket>;
+  socket?(url: string | URL, options?: PluginSocketOptions): Promise<PluginSocket>;
 }
 
 /** A workspace as a plugin sees it: its name and its bots, nothing of its secrets or other plugins' sections. */
