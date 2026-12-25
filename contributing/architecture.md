@@ -490,6 +490,19 @@ Every reader lets the lock go itself, once its last read has settled; stopping i
 of a bot is ever under way, whatever reloads, failures and slow reads come in whatever order, and no reload waits on a
 lock. A reader that takes a bot over says the subscription it wants (`allowed_updates`): Telegram keeps the last one a
 reader gave. `house onboard` watches a new bot through the daemon's own setup wait when a daemon runs.
+A messenger plugin takes the same lock through `ctx.messenger` (grant `messenger`): `holdBot` (a reader for good) and
+`takeBot` (a reader for a while); core keys it `<platform>:<bot>` with the plugin's registered platform (its only one,
+or the platform of one of its own kinds it names), never one it says otherwise (H1), and lets every lock it holds go at
+its drain's end. Its setup (`Contributions.messenger.setup`: `watch`, `checkChat`, `botName`, `resolveChat`) is served
+by core at `/api/plugins/<id>/setup/*` (`app/messenger-setup-routes.ts`, a path no plugin route may take): each
+credential checked first by its kind's field check, what the plugin gives checked and made plain text (`WrappedSetup`
+in `app/plugin-host.ts`), the wait for a new bot's first message core's `Onboarding` over the plugin's `watch`, which
+reads the bot under its own lock. `house doctor` runs each bundled plugin's static check of its own channels
+(`DescribedKind.doctor`, `pluginDoctorFindings` in `app/bundled-kinds.ts`), wrapped: told no secret, one plain line,
+redacted, the channel named by core. A post refused for now (`RateLimited`, read by its brand) reaches the bot in core's
+words (`Chat.publish`). The contract suite (`test/plugins/messenger-contract.ts`) checks O1–O8 and the tolerances on a
+channel over a fake platform; `test/channel-adapters/messenger-contract.test.ts` runs it on Telegram, Slack, the HTTP
+endpoint and a fixture plugin (`test/plugins/fixture-messenger.ts`), each known gap marked with the slice that closes it.
 Today: Telegram (several kinds), Slack, the built-in web chat, and the HTTP endpoint (a bundled plugin's).
 Slack's client is Household's own, with no Slack SDK: the Web API over `fetch` and Socket Mode over a WebSocket
 (`channel-adapters/slack/api.ts`, `socket.ts`), both through a transport shaped as the plugin host's `ctx.net`
