@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { HomeLocks } from "../../src/app/home-locks";
 import { HomeAccess } from "../../src/app/homes";
 import { PetInboxFiles } from "../../src/infra/pet-inbox";
+import { ConnectorBindings } from "../../src/app/connector-host";
 
 const caller = { house: "home", pet: "alice" };
 test("the mail approval mode covers IMAP changes as well as SMTP sends", async () => {
@@ -58,13 +59,15 @@ function setup(store = new SqliteStore(":memory:"), now?: () => number, approval
   const writes = new ConnectorWrites(store, writeApproval, now);
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new MailConnectors(store, { files, approval, driver, now, writes, incarnation: (c) => lives.get(c.pet) });
+  // Who uses each connection: one record for every service over these accounts (a restarted one's too).
+  const bindings = ConnectorBindings.alone((_house, pet) => lives.get(pet));
+  const service = new MailConnectors(store, { files, approval, driver, now, writes, incarnation: (c) => lives.get(c.pet), bindings });
   service.setHouses([house, { ...house, name: "other" }]);
   const connect = async (policy = "approval", changes: object = {}) => (await service.save("home", { ...config(policy), ...changes })).id;
   const pending = async () => { await waitFor(() => service.list("home").sends.some(s => s.state === "pending")); return service.list("home").sends.find(s => s.state === "pending")!; };
   /** The owner's decision in the admin, on what its record shows (its fingerprint). */
   const decide = (id: string, decision: "approve" | "deny") => writes.service.decide(id, decision, { via: "admin", fingerprint: store.approvals.get(id)!.fingerprint });
-  return { lives, writes, service, store, house, files, calls, saved, connect, pending, decide, driver, behavior: (f: MailDriver) => { behavior = f; }, attachment: (s: string) => { attachment = s; } };
+  return { lives, bindings, writes, service, store, house, files, calls, saved, connect, pending, decide, driver, behavior: (f: MailDriver) => { behavior = f; }, attachment: (s: string) => { attachment = s; } };
 }
 
 
@@ -368,7 +371,7 @@ test("send IDs survive their history: once an email's record is gone, its reques
   expect(s.service.list("home").sends.map((each) => each.id)[0]).toBe(p.id);
   await s.decide(p.id, "deny"); await call;
   // Another service over the same records (a restart): the request ids are the records', not its memory's.
-  const restarted = new MailConnectors(s.store, { files: s.files, driver: s.driver, writes: s.writes }); restarted.setHouses([s.house]);
+  const restarted = new MailConnectors(s.store, { files: s.files, driver: s.driver, writes: s.writes, bindings: s.bindings }); restarted.setHouses([s.house]);
   await expect(restarted.sendMessage(caller, id, message("many-1"))).rejects.toThrow("already used");
   expect(s.calls.filter(c => c.op === "send")).toHaveLength(4);
 });
@@ -401,7 +404,7 @@ test("an attachment download held past its bot's deletion and a new bot made und
   let current = "first";
   const access = new HomeAccess(new HomeLocks(), () => current, async (_house, _pet, admitted) => { if (admitted !== current) throw new Error("bot not found: it was deleted since this was asked"); });
   const s = setup();
-  const service = new MailConnectors(s.store, { files: { read: async () => Buffer.from(""), save: access.inboxSaver(new PetInboxFiles(homes)) }, driver: s.driver, writes: s.writes });
+  const service = new MailConnectors(s.store, { files: { read: async () => Buffer.from(""), save: access.inboxSaver(new PetInboxFiles(homes)) }, driver: s.driver, writes: s.writes, bindings: s.bindings });
   service.setHouses([s.house]);
   const id = (await service.save("home", config())).id;
   const ref = ((await service.request(caller, id, "messages.search", {})).data as MailSearchPage).items[0]!.ref;

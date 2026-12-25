@@ -17,6 +17,7 @@ import { boundedText, googleClient, type GoogleFetch } from "../../src/infra/goo
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
+import { ConnectorBindings } from "../../src/app/connector-host";
 
 const origin = "http://127.0.0.1:7777";
 const caller = { house: "home", pet: "alice" };
@@ -288,14 +289,16 @@ function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   };
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new GoogleConnectors(store, { client: { id: "client-id", secret: "client-secret" }, fetcher, now: () => now, writes, files, incarnation: (c) => lives.get(c.pet), gate });
+  // Who uses each connection: one record for every service over these accounts (a twin's too).
+  const bindings = ConnectorBindings.alone((_house, pet) => lives.get(pet));
+  const service = new GoogleConnectors(store, { client: { id: "client-id", secret: "client-secret" }, fetcher, now: () => now, writes, files, incarnation: (c) => lives.get(c.pet), gate, bindings });
   service.setHouses([house, { ...house, name: "other" }]);
   const begin = (write = false) => new URL(service.begin("home", { services: ["gmail", "drive", "calendar"], pets: ["alice"], write }, origin, "session").url);
   const callback = (start: URL) => new URL(`${start.searchParams.get("redirect_uri")}?code=code&state=${start.searchParams.get("state")}`);
   const connect = async (write = false) => { await service.finish(callback(begin(write)), "session"); return service.list("home").connections.at(-1)!.id; };
   /** A second service over the same accounts and approvals: another way in, past what one service keeps in memory. */
-  const twin = () => { const other = new GoogleConnectors(store, { client: { id: "client-id", secret: "client-secret" }, fetcher, now: () => now, writes, files }); other.setHouses([house, { ...house, name: "other" }]); return other; };
-  return { hooks, lives, outbox, inbox, writes, service, twin, house, calls, begin, callback, connect, store, database, blobsFile, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
+  const twin = () => { const other = new GoogleConnectors(store, { client: { id: "client-id", secret: "client-secret" }, fetcher, now: () => now, writes, files, bindings }); other.setHouses([house, { ...house, name: "other" }]); return other; };
+  return { hooks, lives, bindings, outbox, inbox, writes, service, twin, house, calls, begin, callback, connect, store, database, blobsFile, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
 }
 
 test("OAuth uses PKCE, state, exact loopback callback and selected scopes; rejects wrong session and replay", async () => {

@@ -19,6 +19,7 @@ import type { StoredApproval } from "../infra/approval-store";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorProvider, ConnectorWrites } from "./connector-writes";
+import type { ConnectorBindings } from "./connector-host";
 import type { CallerGate } from "./revocations";
 import type { ToolProvider } from "./agent-routes";
 import { ProviderHealth, connectorKey, toolsKey } from "./provider-health";
@@ -103,6 +104,8 @@ export interface ConnectorOptions {
   writes: ConnectorWrites;
   /** The caller's live incarnation: what a sign-in under way binds, and a write is stamped with. */
   incarnation: (caller: PetIdentity) => string | undefined;
+  /** Who uses each connection, and how: Household's records every kind reads and writes bindings through. */
+  bindings: ConnectorBindings;
   /** The admission every connector checks a caller against (`revocations`). */
   gate: CallerGate;
   /** The owner's cards for an email to send. */
@@ -173,17 +176,17 @@ export interface ConnectorKind {
 
 /** Every kind of connector, in the order they are told of a reload, forget a bot and stop. WhatsApp only with its store. */
 export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
-  const { store, writes, incarnation } = options;
+  const { store, writes, incarnation, bindings } = options;
   // Mail and Google share one pair of file stores, Slack and WhatsApp have their own each.
   let mailFiles: ConnectorFiles | undefined;
   const shared = () => (mailFiles ??= options.files());
   const whatsapp = options.whatsapp;
   return [
-    { provider: "google", label: "Google", approvals: GOOGLE_APPROVAL_OPERATIONS, build: (gate) => connector(new GoogleConnectors(store, { writes, files: shared(), incarnation, gate }), googleConnectorRoutes, googleConnectorTools) },
-    { provider: "microsoft", label: "Microsoft To Do", approvals: MICROSOFT_APPROVAL_OPERATIONS, build: (gate) => connector(new MicrosoftConnectors(store, { writes, incarnation, gate }), microsoftConnectorRoutes, microsoftConnectorTools) },
-    { provider: "mail", label: "Email", approvals: MAIL_APPROVAL_OPERATIONS, build: (gate) => connector(new MailConnectors(store, { files: shared(), approval: options.mailApproval, writes, incarnation, gate }), mailConnectorRoutes, mailConnectorTools) },
-    { provider: "slack", label: "Slack", approvals: SLACK_APPROVAL_OPERATIONS, build: (gate) => connector(new SlackConnectors(store, { files: options.files(), writes, incarnation, gate }), slackConnectorRoutes, slackConnectorTools) },
-    ...(whatsapp ? [{ provider: "whatsapp", label: "WhatsApp", approvals: WHATSAPP_APPROVAL_OPERATIONS, build: (gate) => connector(new WhatsAppConnectors(store, { data: whatsapp, files: options.files(), writes, log: options.log, incarnation, gate }), whatsappConnectorRoutes, whatsappConnectorTools) } satisfies ConnectorKind] : []),
+    { provider: "google", label: "Google", approvals: GOOGLE_APPROVAL_OPERATIONS, build: (gate) => connector(new GoogleConnectors(store, { writes, files: shared(), incarnation, gate, bindings }), googleConnectorRoutes, googleConnectorTools) },
+    { provider: "microsoft", label: "Microsoft To Do", approvals: MICROSOFT_APPROVAL_OPERATIONS, build: (gate) => connector(new MicrosoftConnectors(store, { writes, incarnation, gate, bindings }), microsoftConnectorRoutes, microsoftConnectorTools) },
+    { provider: "mail", label: "Email", approvals: MAIL_APPROVAL_OPERATIONS, build: (gate) => connector(new MailConnectors(store, { files: shared(), approval: options.mailApproval, writes, incarnation, gate, bindings }), mailConnectorRoutes, mailConnectorTools) },
+    { provider: "slack", label: "Slack", approvals: SLACK_APPROVAL_OPERATIONS, build: (gate) => connector(new SlackConnectors(store, { files: options.files(), writes, incarnation, gate, bindings }), slackConnectorRoutes, slackConnectorTools) },
+    ...(whatsapp ? [{ provider: "whatsapp", label: "WhatsApp", approvals: WHATSAPP_APPROVAL_OPERATIONS, build: (gate) => connector(new WhatsAppConnectors(store, { data: whatsapp, files: options.files(), writes, log: options.log, incarnation, gate, bindings }), whatsappConnectorRoutes, whatsappConnectorTools) } satisfies ConnectorKind] : []),
   ];
 }
 

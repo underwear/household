@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { buildConnectors, connectionGone, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions, type ConnectorService } from "../../src/app/connectors";
+import { buildConnectors, connectionGone, LEGACY_CONNECTOR_LISTS, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions, type ConnectorService } from "../../src/app/connectors";
 import { ConnectorWrites, type ConnectorProvider } from "../../src/app/connector-writes";
 import { connectorKey, ProviderHealth } from "../../src/app/provider-health";
 import { BotScopes } from "../../src/app/bot-scoped";
@@ -9,11 +9,13 @@ import type { ConnectorSummary } from "../../src/core/connectors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { spyOn } from "bun:test";
 import type { House } from "../../src/core/household";
+import { recordedBindings, V021_ENTRIES } from "./connector-list-fixtures";
+import { CONNECTOR_MARK, failClosedBinding } from "../../src/core/connector-lists";
 
 function options(withWhatsApp: boolean): ConnectorOptions {
   const store = new SqliteStore(":memory:");
   return {
-    store, writes: new ConnectorWrites(store), incarnation: () => undefined, gate: new Revocations(), mailApproval: { ask: async () => "denied" },
+    store, writes: new ConnectorWrites(store), incarnation: () => undefined, bindings: recordedBindings(store), gate: new Revocations(), mailApproval: { ask: async () => "denied" },
     files: () => ({ read: async () => new Uint8Array(), save: async () => "inbox/x" }),
     ...(withWhatsApp ? { whatsapp: store.whatsapp } : {}),
     log: () => undefined,
@@ -202,14 +204,17 @@ test("a connector's failure is logged redacted of its own secrets; while it coul
 
 test("a connector's update is all or nothing: one that fails as it reads changes nothing, and the next sees the callers lost since the last it took", () => {
   const store = new SqliteStore(":memory:");
-  store.set("house.connectors.google.v1", JSON.stringify([{ id: "g1", house: "home", subject: "s", email: "owner@example.com", services: ["calendar"], writable: [], pets: ["alice"], connectedAt: "2026-01-01T00:00:00.000Z", needsReconnect: false, accessToken: "a", refreshToken: "r", expiresAt: 0 }]));
+  // Its entry as Household 0.22 keeps it (fail-closed with the mark), alice bound in Household's records.
+  store.set("house.connectors.google.v1", JSON.stringify([{ id: "g1", house: "home", subject: "s", email: "owner@example.com", services: ["calendar"], writable: [], pets: [CONNECTOR_MARK], writePolicy: "disabled", connectedAt: "2026-01-01T00:00:00.000Z", needsReconnect: false, accessToken: "a", refreshToken: "r", expiresAt: 0 }]));
+  const bindings = recordedBindings(store);
+  bindings.choose("google", "home", "g1", { account: "owner@example.com", names: ["alice"], writePolicy: "disabled" });
   let broken = false;
   const flaky = new Proxy(store, { get(target, prop) {
     if (prop === "get" && broken) return () => { throw new Error("the store could not be read"); };
     const value: unknown = Reflect.get(target, prop, target);
     return typeof value === "function" ? value.bind(target) : value;
   } });
-  const google = new GoogleConnectors(flaky, {});
+  const google = new GoogleConnectors(flaky, { bindings });
   google.setHouses([HOUSE]);
   // Work under way for alice's connection.
   const work = new AbortController();
@@ -287,7 +292,10 @@ test("disconnecting any kind's connection cancels what waits for approval on it 
     for (const connector of connectors) {
       const kind = connector.provider;
       // Its connection, as its store keeps it (seeded after the reload: nothing is started for it).
-      store.set(`house.connectors.${kind}.v1`, JSON.stringify([{ id: `${kind}-1`, house: "home", pets: ["alice"], auth: "auth-1", token: "t" }, { id: `${kind}-2`, house: "home", pets: ["alice"], auth: "auth-2", token: "t" }]));
+      // Each as Household 0.22 keeps it (fail-closed with the mark); alice bound in Household's records.
+      const entry = (id: string, auth: string) => ({ ...V021_ENTRIES[kind], id, house: "home", auth, token: "t", ...failClosedBinding(LEGACY_CONNECTOR_LISTS.get(kind)!) });
+      store.set(`house.connectors.${kind}.v1`, JSON.stringify([entry(`${kind}-1`, "auth-1"), entry(`${kind}-2`, "auth-2")]));
+      for (const id of [`${kind}-1`, `${kind}-2`]) base.bindings.choose(kind, "home", id, { account: "me", names: ["alice"], writePolicy: "disabled" });
       const gone = [waiting(kind, `${kind}-1`), ...(kind === "mail" ? [waiting(kind, `${kind}-1`, "smtp")] : [])];
       const other = waiting(kind, `${kind}-2`);
       const response = await connector.routes(new Request(`http://127.0.0.1/api/houses/home/connectors/${kind}/${kind}-1`, { method: "DELETE" }));

@@ -24,7 +24,8 @@ import { PetInstructions } from "../../src/infra/pet-instructions";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { waitFor } from "../helpers";
 import { ref, text } from "./fake-channel";
-import { FAKE_HARNESS, fakeHarness, FIXTURE, FIXTURE_CHANNEL, fixtureDatabase, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { FAKE_HARNESS, fakeHarness, FIXTURE, FIXTURE_CHANNEL, FIXTURE_CONNECTION, fixtureDatabase, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { CONNECTOR_MARK } from "../../src/core/connector-lists";
 import { setWorkers, storedWorkers } from "../agent-records-helpers";
 
 const vmOf = (pet: string) => `household.${FIXTURE.house}.${pet}`;
@@ -350,7 +351,9 @@ test("added again before the reload that deletes it, it is placed in that same r
     expectArchive(f);
     expect(held(f)).toEqual(NOTHING);
     // No connection binds it: the deleted bot's binding went with it (an owner binds the new one anew).
-    expect(f.read((store) => (JSON.parse(store.get("house.connectors.google.v1")!) as { pets: string[] }[])[0]!.pets)).toEqual([]);
+    // Bound to its connection no more, in Household's records (its list's entry stays fail-closed with the mark).
+    expect(f.read((store) => store.connectorBindings.get("google", FIXTURE.house, FIXTURE_CONNECTION)!.pets)).toEqual([]);
+    expect(f.read((store) => (JSON.parse(store.get("house.connectors.google.v1")!) as { pets: string[] }[])[0]!.pets)).toEqual([CONNECTOR_MARK]);
     // The new bot's mailbox is its own: its first message goes alone; what waited for the deleted one never comes.
     refusing = false;
     await send("hello, new one");
@@ -647,13 +650,15 @@ test("`house bot remove` of a bot taken out by hand whose VM is gone still delet
 
 test("a bot taken out by hand with nothing left but a connector binding can be deleted: its binding goes", async () => {
   const f = await householdFixture();
-  // A bot no longer in the config (its VM, home and records gone) still bound to the fixture's connection.
+  // A bot no longer in the config (its VM, home and records gone, its incarnation live: taken out, never deleted) still
+  // bound to the fixture's connection, as an older Household kept it: the start takes it in, at that incarnation.
   f.read((store) => {
     const connections = JSON.parse(store.get("house.connectors.google.v1")!) as { pets: string[] }[];
     connections[0]!.pets.push("ghost");
     store.set("house.connectors.google.v1", JSON.stringify(connections));
+    store.incarnations.ensure(FIXTURE.house, "ghost", "bot");
   });
-  const bound = () => f.read((store) => (JSON.parse(store.get("house.connectors.google.v1")!) as { pets: string[] }[])[0]!.pets);
+  const bound = () => f.read((store) => store.connectorBindings.get("google", FIXTURE.house, FIXTURE_CONNECTION)!.pets.map((pet) => pet.name));
   const daemon = await running(f);
   try {
     // A reload leaves the binding as it is.

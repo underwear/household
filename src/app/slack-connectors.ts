@@ -1,10 +1,12 @@
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
+import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
+import { ConnectorBindings } from "./connector-host";
 import type { ConnectorWrites, DurableWrite } from "./connector-writes";
 import { MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { slackConnectSchema, SLACK_READ_SCOPES, SLACK_WRITE_SCOPES, type SlackConnectionView } from "../core/slack-connectors";
+import { slackConnectSchema, SLACK_READ_SCOPES, SLACK_WRITE_SCOPES, type SlackConnectionView, SLACK_FAIL_CLOSED, slackWritable } from "../core/slack-connectors";
 import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
@@ -70,6 +72,8 @@ export interface SlackConnectorsOptions {
   /** The caller's live incarnation: what a sign-in under way binds, and a write is stamped with. */
   incarnation?: (caller: PetIdentity) => string | undefined;
   gate?: CallerGate;
+  /** Who uses each connection, and how (Household's records); in memory, by `incarnation`, for one made alone. */
+  bindings?: ConnectorBindings;
 }
 /** Owner-enrolled user tokens; each grant belongs to one house and explicitly selected regular bots. */
 export class SlackConnectors {
@@ -86,6 +90,7 @@ export class SlackConnectors {
   private readonly writes?: ConnectorWrites;
   private readonly incarnation: (caller: PetIdentity) => string | undefined;
   private readonly gate?: CallerGate;
+  private readonly bindings: ConnectorBindings;
   constructor(private store: KeyValueStore, options: SlackConnectorsOptions = {}) {
     this.fetcher = options.fetcher ?? fetch;
     this.clientId = options.clientId ?? slackClientId();
@@ -94,13 +99,25 @@ export class SlackConnectors {
     this.writes = options.writes;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
+    const of = options.incarnation;
+    this.bindings = options.bindings ?? ConnectorBindings.alone(of && ((house, pet) => of({ house, pet })));
     // Its changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
     if (this.writes) for (const descriptor of SLACK_APPROVAL_OPERATIONS) this.writes.bind(descriptor, this.executorOf(descriptor), this.gate, "core");
   }
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
-  private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
+  /**
+   * Its list written: every entry fail-closed with the mark (its bots and access are Household's records'), or nothing
+   * written at all (`guardedConnectorList`, p4-design.md N1): an entry naming bots can only be an older Household's.
+   */
+  private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(guardedConnectorList("slack", SLACK_FAIL_CLOSED, items))); }
+  /** The bots bound to `c` now, each still the bot chosen (its live incarnation): what every call and claim is checked against. */
+  private bots(c: Connection) { return this.bindings.bots("slack", c.house, c.id); }
+  /** `c`'s access, as its owner chose it (read only with no binding). */
+  private policy(c: Connection) { return this.bindings.policy("slack", c.house, c.id); }
+  /** Whether bots may change anything through `c`: its owner allows it, and its token's scopes can. */
+  private canWrite(c: Connection) { return this.policy(c) !== "disabled" && slackWritable(c.scopes); }
   private view(c: Connection): SlackConnectionView {
-    return { writePolicy: connectorWritePolicy(c.writePolicy, c.allowWrite === true), id: c.id, teamId: c.teamId, team: c.team, userId: c.userId, user: c.user, scopes: [...c.scopes], pets: [...c.pets], allowWrite: c.allowWrite === true, connectedAt: c.connectedAt, needsReconnect: c.needsReconnect };
+    return { writePolicy: this.policy(c), id: c.id, teamId: c.teamId, team: c.team, userId: c.userId, user: c.user, scopes: [...c.scopes], pets: this.bots(c), allowWrite: this.canWrite(c), connectedAt: c.connectedAt, needsReconnect: c.needsReconnect };
   }
   /**
    * A reload (any config write, a sideworker started or closed): only what it took away stops. A removed workspace's
@@ -112,7 +129,7 @@ export class SlackConnectors {
     // the work of callers lost cancelled, measured against the workspaces it had.
     const saved = this.read();
     const kept = saved.filter(c => houses.some(h => h.name === c.house));
-    const lost = saved.filter(c => !kept.includes(c) || callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), c.pets));
+    const lost = saved.filter(c => !kept.includes(c) || callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), this.bots(c)));
     this.generation++;
     this.houses = structuredClone(houses);
     for (const c of lost) this.abort(c.id);
@@ -179,10 +196,15 @@ export class SlackConnectors {
     if (!/^T[A-Z0-9]+$/.test(teamId) || !/^[UW][A-Z0-9]+$/.test(userId) || data.bot_id) throw new HouseholdError("Use a user token, not a Slack bot token");
     if (!scopes.length || scopes.some(s => !([...SLACK_READ_SCOPES, ...SLACK_WRITE_SCOPES, "identify"] as string[]).includes(s))) throw new HouseholdError("Use a dedicated token with only the documented Slack connector scopes");
     const items = this.read(), old = items.find(c => c.house === house && c.teamId === teamId && c.userId === userId);
+    // Its entry fail-closed with the mark; the bots and access chosen go to Household's records alone (N1), first:
+    // records that can't take them now refuse the connection before anything else changes.
+    const c: Connection = { id: randomUUID(), house, token, writePolicy: "disabled", allowWrite: false, teamId, team: data.team ?? teamId, userId, user: data.user ?? userId, scopes, pets: [CONNECTOR_MARK], connectedAt: new Date(this.now()).toISOString(), needsReconnect: false, ...rotation };
+    this.bindings.choose("slack", house, c.id, { account: `${c.team} · ${c.user}`, accountId: accountOf(c), names: pets, writePolicy: allowWrite ? writePolicy : "disabled", ...(old ? { from: old.id } : {}) });
     // A new connection in its place: what waits for approval on the old one is cancelled, saying so (its card, its bot).
     if (old) { this.writes?.connectionRemoved("slack", house, old.id, "Slack", "reconnected"); this.abort(old.id); }
-    const c: Connection = { id: randomUUID(), house, token, writePolicy, allowWrite: allowWrite && SLACK_WRITE_SCOPES.some(scope => scopes.includes(scope)), teamId, team: data.team ?? teamId, userId, user: data.user ?? userId, scopes, pets, connectedAt: new Date(this.now()).toISOString(), needsReconnect: false, ...rotation };
-    this.write([...items.filter(i => i !== old), c]); return this.view(c);
+    this.write([...items.filter(i => i !== old), c]);
+    if (old) this.bindings.remove("slack", house, old.id);
+    return this.view(c);
   }
   async connect(house: string, input: unknown) {
     const parsed = slackConnectSchema.safeParse(input);
@@ -203,12 +225,13 @@ export class SlackConnectors {
     const items = this.read();
     const c = items.find(c => c.house === house && c.id === id);
     if (!c) throw new HouseholdError("Connection not found");
-    const allowed = this.pets(house, pets, c.pets);
+    const bound = this.bots(c), allowed = this.pets(house, pets, bound);
     // Reads in progress stop only when a bot lost access (they share one controller per connection).
-    const lost = c.pets.some(p => !allowed.includes(p));
-    const changed = policy !== undefined && policy !== connectorWritePolicy(c.writePolicy, c.allowWrite === true);
-    if (policy !== undefined) { c.writePolicy = connectorWritePolicySchema.parse(policy); c.allowWrite = policy !== "disabled" && SLACK_WRITE_SCOPES.some(scope => c.scopes.includes(scope)); }
-    c.pets = allowed; this.write(items); if (lost || changed) this.abort(id); return this.view(c);
+    const lost = bound.some(p => !allowed.includes(p));
+    const changed = policy !== undefined && policy !== this.policy(c);
+    const writePolicy = policy !== undefined ? connectorWritePolicySchema.parse(policy) : this.policy(c);
+    this.bindings.choose("slack", house, id, { account: `${c.team} · ${c.user}`, accountId: accountOf(c), names: allowed, writePolicy });
+    if (lost || changed) this.abort(id); return this.view(c);
   }
   /**
    * A deleted bot is no longer bound to any connection of its workspace (an owner's edit binds a bot made again under
@@ -217,14 +240,10 @@ export class SlackConnectors {
   forgetBot(house: string, pet: string) {
     // A sign-in under way binds it no more either (a token connection being checked is caught by its incarnation).
     for (const p of this.pending.values()) if (p.house === house) p.pets = p.pets.filter(name => name !== pet);
-    const items = this.read();
-    const bound = items.filter(c => c.house === house && c.pets.includes(pet));
-    if (!bound.length) return;
-    for (const c of bound) { c.pets = c.pets.filter(name => name !== pet); this.abort(c.id); }
-    this.write(items);
+    for (const id of this.bindings.forget("slack", house, pet)) this.abort(id);
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
-  boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
+  boundBots(house: string) { return this.bindings.names("slack", house); }
   /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
   secretValues(): string[] { return this.read().flatMap(c => [c.token, ...(c.refreshToken ? [c.refreshToken] : [])]); }
   /**
@@ -235,7 +254,7 @@ export class SlackConnectors {
     this.house(house);
     const target = connection === undefined ? undefined : this.read().find(c => c.house === house && c.id === connection);
     if (connection !== undefined && !target) throw new HouseholdError("Connection not found");
-    const pets = this.pets(house, names, target?.pets);
+    const pets = this.pets(house, names, target && this.bots(target));
     return { house, pets, chosen: chosenIncarnations(pets, pet => this.incarnation({ house, pet })), ...(target ? { connection: target.id } : {}) };
   }
   /**
@@ -246,7 +265,7 @@ export class SlackConnectors {
     const target = g.connection === undefined ? undefined : this.read().find(c => c.house === g.house && c.id === g.connection);
     // Those bound to it count only while it is still there and the account signed in to is its own (before Slack says
     // which, as it may be): another team or user is a new connection, given nothing of it.
-    const bound = target && (!identity || (target.teamId === identity.team_id && target.userId === identity.user_id)) ? target.pets : undefined;
+    const bound = target && (!identity || (target.teamId === identity.team_id && target.userId === identity.user_id)) ? this.bots(target) : undefined;
     return this.pets(g.house, stillChosen(g.pets, g.chosen, pet => this.incarnation({ house: g.house, pet })), bound);
   }
   private abort(id: string) { this.active.get(id)?.abort(); this.active.delete(id); }
@@ -258,6 +277,7 @@ export class SlackConnectors {
     // What waits for approval on it is cancelled first, saying why (its card, its record, its bot).
     this.writes?.connectionRemoved("slack", house, id, "Slack");
     this.abort(id); this.write(items.filter(c => c !== gone));
+    this.bindings.remove("slack", house, id);
     // Revoked at Slack too, so the token is dead everywhere; best effort: offline, it is gone from here all the same.
     void slackRead(this.fetcher, gone.token, "auth.revoke").catch(() => {});
   }
@@ -265,7 +285,7 @@ export class SlackConnectors {
   connected(house: string, id: string) { return this.read().some(c => c.house === house && c.id === id); }
   available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
-  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
+  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), this.bots(c), caller.pet); }
   accounts(caller: PetIdentity) {
     return this.read().filter(c => this.usable(caller, c)).map(c => this.view(c));
   }
@@ -297,7 +317,7 @@ export class SlackConnectors {
   }
   async request(caller: PetIdentity, id: string, operation: string, params: unknown, signal?: AbortSignal, clientRequestId?: string) {
     const c = this.allowed(caller, id), parsed = slackOperation(operation, params);
-    if (parsed.spec.write && (!c.allowWrite || c.writePolicy === "disabled")) throw new HouseholdError("Writing is disabled for this Slack connection");
+    if (parsed.spec.write && !this.canWrite(c)) throw new HouseholdError("Writing is disabled for this Slack connection");
     if (!slackHasScope(parsed.spec, c.scopes)) throw new HouseholdError("Slack token lacks the required scope; reconnect with the requested permissions");
     if (operation === "conversations.open" && !c.scopes.includes(String(parsed.params.users).includes(",") ? "mpim:write" : "im:write")) throw new HouseholdError("Slack token lacks the required scope for this DM type");
     // Per connection: its bots and their sideworkers share one Slack user's rate limits.
@@ -339,7 +359,7 @@ export class SlackConnectors {
         throw new HouseholdError(error instanceof SlackReadError ? error.message : parsed.spec.write ? "Slack write outcome is unknown; inspect the message, reactions, files or read state before retrying" : "Slack request failed or was cancelled; retry shortly");
       }
     };
-    if (parsed.spec.write && (connectorWritePolicy(c.writePolicy, c.allowWrite === true) === "approval" || (clientRequestId !== undefined && this.writes))) {
+    if (parsed.spec.write && (this.policy(c) === "approval" || (clientRequestId !== undefined && this.writes))) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
       const combined = AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]);
       const prepare = operation === "files.upload" ? async () => {
@@ -363,9 +383,9 @@ export class SlackConnectors {
           },
         } : {}),
       };
-      return this.writes.run({ caller, gate: this.gate, provider: "slack", connection: id, account: `${c.team} · ${c.user}`, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.allowWrite === true) === "approval", params: parsed.params, prepare, label: "Slack", preview: (reviewed) => slackApprovalPreview(operation, reviewed), clientRequestId, signal: combined, held: () => uploadBytes?.length ?? 0, validate: () => {
+      return this.writes.run({ caller, gate: this.gate, provider: "slack", connection: id, account: `${c.team} · ${c.user}`, operation, requireApproval: this.policy(c) === "approval", params: parsed.params, prepare, label: "Slack", preview: (reviewed) => slackApprovalPreview(operation, reviewed), clientRequestId, signal: combined, held: () => uploadBytes?.length ?? 0, validate: () => {
         const current = this.allowed(caller, id);
-        if (!current.allowWrite || current.writePolicy === "disabled") throw new HouseholdError("Writing is disabled for this Slack connection");
+        if (!this.canWrite(current)) throw new HouseholdError("Writing is disabled for this Slack connection");
       }, execute, durable });
     }
     return execute(signal);
@@ -388,7 +408,7 @@ export class SlackConnectors {
   }
   private approvedConnection(context: ApprovalContext): Connection {
     const c = this.allowed({ house: context.house, pet: context.agent }, context.connection ?? "");
-    if (!c.allowWrite || c.writePolicy === "disabled") throw new HouseholdError("Writing is disabled for this Slack connection now. Nothing was done.");
+    if (!this.canWrite(c)) throw new HouseholdError("Writing is disabled for this Slack connection now. Nothing was done.");
     if (accountOf(c) !== context.accountId) throw new HouseholdError("This Slack connection is signed in to another account now. Nothing was done.");
     return c;
   }

@@ -2,10 +2,12 @@ import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBinding
 import { createHash, randomUUID } from "node:crypto";
 import QRCode from "qrcode";
 import type { ConnectorWritePolicy } from "../core/connector-write-policy";
+import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
+import { ConnectorBindings } from "./connector-host";
 import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import { inboxFileName } from "../core/attachment";
-import { whatsappAccessSchema, whatsappConnectSchema, type WhatsAppConnectionView, type WhatsAppLink, type WhatsAppPairingView, type WhatsAppPollView } from "../core/whatsapp-connectors";
+import { WHATSAPP_FAIL_CLOSED, whatsappAccessSchema, whatsappConnectSchema, type WhatsAppConnectionView, type WhatsAppLink, type WhatsAppPairingView, type WhatsAppPollView } from "../core/whatsapp-connectors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { baileysClients, WhatsAppNotConnected, type WhatsAppClient, type WhatsAppClientFactory, type WhatsAppIdentity, type WhatsAppMessageRef } from "../infra/whatsapp/client";
@@ -61,6 +63,8 @@ export interface WhatsAppConnectorsOptions {
   /** The caller's live incarnation: what a pairing under way binds, and a write is stamped with. */
   incarnation?: (caller: PetIdentity) => string | undefined;
   gate?: CallerGate;
+  /** Who uses each connection, and how (Household's records); in memory, by `incarnation`, for one made alone. */
+  bindings?: ConnectorBindings;
 }
 
 /**
@@ -83,6 +87,7 @@ export class WhatsAppConnectors {
   private readonly log?: (text: string) => void;
   private readonly incarnation: (caller: PetIdentity) => string | undefined;
   private readonly gate?: CallerGate;
+  private readonly bindings: ConnectorBindings;
   constructor(private store: KeyValueStore, options: WhatsAppConnectorsOptions) {
     this.data = options.data;
     this.files = options.files;
@@ -92,17 +97,29 @@ export class WhatsAppConnectors {
     this.log = options.log;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
+    const of = options.incarnation;
+    this.bindings = options.bindings ?? ConnectorBindings.alone(of && ((house, pet) => of({ house, pet })));
     // Its changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
     if (this.writes) for (const descriptor of WHATSAPP_APPROVAL_OPERATIONS) this.writes.bind(descriptor, this.executorOf(descriptor), this.gate, "core");
   }
 
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
-  private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
+  /**
+   * Its list written: every entry fail-closed with the mark (its bots and access are Household's records'), or nothing
+   * written at all (`guardedConnectorList`, p4-design.md N1): an entry naming bots can only be an older Household's.
+   */
+  private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(guardedConnectorList("whatsapp", WHATSAPP_FAIL_CLOSED, items))); }
+  /** The bots bound to `c` now, each still the bot chosen (its live incarnation): what every call and claim is checked against. */
+  private bots(c: Connection) { return this.bindings.bots("whatsapp", c.house, c.id); }
+  /** `c`'s access, as its owner chose it (read only with no binding). */
+  private policy(c: Connection) { return this.bindings.policy("whatsapp", c.house, c.id); }
+  /** The account `c` is, in the owner's words. */
+  private accountName(c: Pick<Connection, "name" | "account" | "phone">) { return c.name ?? c.account ?? `+${c.phone}`; }
   private view(c: Connection): WhatsAppConnectionView {
     const link = this.links.get(c.id);
     return {
       id: c.id, name: c.name ?? c.account ?? `+${c.phone}`, phone: `+${c.phone}`, ...(c.account ? { account: c.account } : {}),
-      writePolicy: c.writePolicy, pets: [...c.pets], connectedAt: c.connectedAt, needsReconnect: c.needsReconnect,
+      writePolicy: this.policy(c), pets: this.bots(c), connectedAt: c.connectedAt, needsReconnect: c.needsReconnect,
       link: c.needsReconnect ? "offline" : link?.status ?? "offline", ...(link?.status !== "online" && link?.lastClose ? { lastClose: link.lastClose } : {}), ...this.data.counts(c.id),
     };
   }
@@ -123,7 +140,7 @@ export class WhatsAppConnectors {
     // All or nothing: what it reads first (which may fail, and then changes nothing); then the workspaces swapped and
     // the work of callers lost cancelled, measured against the workspaces it had.
     const saved = this.read(), kept = saved.filter(c => houses.some(h => h.name === c.house));
-    const lost = kept.filter(c => callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), c.pets));
+    const lost = kept.filter(c => callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), this.bots(c)));
     this.houses = structuredClone(houses);
     // A workspace removed takes its accounts along: unlinked from the phone, keys and kept chats deleted.
     for (const c of saved) if (!kept.includes(c)) { this.abort(c.id); void this.forget(c); }
@@ -181,7 +198,7 @@ export class WhatsAppConnectors {
     const target = parsed.data.connection === undefined ? undefined : this.read().find(c => c.house === house && c.id === parsed.data.connection);
     if (parsed.data.connection !== undefined && !target) throw new HouseholdError("Connection not found");
     // Pairing again keeps the bots bound to it already, though disabled or not placed now.
-    const pets = this.pets(house, parsed.data.pets, target?.pets);
+    const pets = this.pets(house, parsed.data.pets, target && this.bots(target));
     const chosen = chosenIncarnations(pets, pet => this.incarnation({ house, pet }));
     for (const [id, p] of this.pairings) if (p.binding === binding && p.house === house) this.drop(id);
     if (this.pairings.size >= 5) throw new HouseholdError("Too many WhatsApp pairings in progress; retry in a few minutes");
@@ -226,6 +243,26 @@ export class WhatsAppConnectors {
       void p.link.client.logout().catch(() => {}); this.data.authClear(p.link.auth); this.data.clear(p.link.connection);
       return;
     }
+    // The bots it binds, as they are now: still the ones chosen (one deleted or made again meanwhile is not), each one it
+    // may bind now or bound to the connection it pairs again; any other is left out, never a stale grant, and the owner
+    // is told which and why.
+    const placed = workspacePets(this.houses, p.house), of = (pet: string) => this.incarnation({ house: p.house, pet });
+    const pets: string[] = [], skipped: { bot: string; why: string }[] = [];
+    for (const name of p.chosen.keys()) {
+      const same = stillChosen(p.pets, p.chosen, of).includes(name);
+      if (!same) skipped.push({ bot: name, why: !p.pets.includes(name) || of(name) === undefined ? "deleted" : "replaced by a new bot under its name" });
+      else if (ownerBindings(placed, [name], target && this.bots(target)) === undefined) skipped.push({ bot: name, why: "unavailable: not among the workspace's bots that can be given access now" });
+      else pets.push(name);
+    }
+    // The bots and access chosen go to Household's records alone (N1), first: records that can't take them now end the
+    // pairing as one refused (its stray device unlinked), before anything else changes.
+    try {
+      this.bindings.choose("whatsapp", p.house, target?.id ?? p.link.connection, { account: p.name ?? target?.name ?? me.name ?? target?.account ?? `+${me.phone}`, accountId: me.jid, names: pets, writePolicy: p.writePolicy });
+    } catch (error) {
+      p.error = error instanceof HouseholdError ? error.message : "Household could not record this connection's bots. Start again.";
+      void p.link.client.logout().catch(() => {}); this.data.authClear(p.link.auth); this.data.clear(p.link.connection);
+      return;
+    }
     if (target) {
       // Its history stays; what this pairing already saw moves to it.
       if (p.link.connection !== target.id) { this.data.moveConnection(p.link.connection, target.id); p.link.connection = target.id; }
@@ -235,20 +272,9 @@ export class WhatsAppConnectors {
       if (old) { this.links.delete(target.id); if (old.auth !== p.link.auth) void old.client.logout().catch(() => {}).finally(() => old.client.end()); else old.client.end(); }
       if (target.auth !== p.link.auth) this.data.authClear(target.auth);
     }
-    // The bots it binds, as they are now: still the ones chosen (one deleted or made again meanwhile is not), each one it
-    // may bind now or bound to the connection it pairs again; any other is left out, never a stale grant, and the owner
-    // is told which and why.
-    const placed = workspacePets(this.houses, p.house), of = (pet: string) => this.incarnation({ house: p.house, pet });
-    const pets: string[] = [], skipped: { bot: string; why: string }[] = [];
-    for (const name of p.chosen.keys()) {
-      const same = stillChosen(p.pets, p.chosen, of).includes(name);
-      if (!same) skipped.push({ bot: name, why: !p.pets.includes(name) || of(name) === undefined ? "deleted" : "replaced by a new bot under its name" });
-      else if (ownerBindings(placed, [name], target?.pets) === undefined) skipped.push({ bot: name, why: "unavailable: not among the workspace's bots that can be given access now" });
-      else pets.push(name);
-    }
     if (skipped.length) p.skipped = skipped;
     const c: Connection = {
-      id: p.link.connection, house: p.house, phone: me.phone, jid: me.jid, auth: p.link.auth, writePolicy: p.writePolicy, pets,
+      id: p.link.connection, house: p.house, phone: me.phone, jid: me.jid, auth: p.link.auth, writePolicy: "disabled", pets: [CONNECTOR_MARK],
       connectedAt: new Date(this.now()).toISOString(), needsReconnect: false,
       ...(p.name ? { name: p.name } : target?.name ? { name: target.name } : {}), ...(me.name ? { account: me.name } : target?.account ? { account: target.account } : {}),
     };
@@ -293,11 +319,11 @@ export class WhatsAppConnectors {
     this.house(house);
     const items = this.read(), c = items.find(c => c.house === house && c.id === id);
     if (!c) throw new HouseholdError("Connection not found");
-    const pets = this.pets(house, parsed.data.pets, c.pets);
-    c.pets = pets;
-    if (parsed.data.writePolicy) c.writePolicy = parsed.data.writePolicy;
+    const pets = this.pets(house, parsed.data.pets, this.bots(c));
     if (parsed.data.name !== undefined) c.name = parsed.data.name;
-    this.write(items); this.abort(id); return this.view(c);
+    this.bindings.choose("whatsapp", house, id, { account: this.accountName(c), accountId: c.jid, names: pets, writePolicy: parsed.data.writePolicy ?? this.policy(c) });
+    if (parsed.data.name !== undefined) this.write(items);
+    this.abort(id); return this.view(c);
   }
   /** Unlinks the device at WhatsApp (best effort) and forgets its keys and history. */
   async disconnect(house: string, id: string) {
@@ -308,6 +334,7 @@ export class WhatsAppConnectors {
     this.writes?.connectionRemoved("whatsapp", house, id, "WhatsApp");
     this.abort(id);
     this.write(items.filter(i => i !== c));
+    this.bindings.remove("whatsapp", house, id);
     await this.forget(c);
   }
 
@@ -315,7 +342,7 @@ export class WhatsAppConnectors {
   connected(house: string, id: string) { return this.read().some(c => c.house === house && c.id === id); }
   available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
-  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
+  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), this.bots(c), caller.pet); }
   accounts(caller: PetIdentity) {
     return this.read().filter(c => this.usable(caller, c)).map(c => {
       const v = this.view(c);
@@ -326,7 +353,7 @@ export class WhatsAppConnectors {
   private allowed(caller: PetIdentity, id: string, write = false) {
     const c = this.read().find(c => c.id === id && this.usable(caller, c));
     if (!c) throw new HouseholdError("WhatsApp connection unavailable to this bot");
-    if (write && c.writePolicy === "disabled") throw new HouseholdError("This WhatsApp account is read only; the owner can choose Ask me first or Full access in Connectors");
+    if (write && this.policy(c) === "disabled") throw new HouseholdError("This WhatsApp account is read only; the owner can choose Ask me first or Full access in Connectors");
     return c;
   }
   private live(c: Connection) {
@@ -342,14 +369,10 @@ export class WhatsAppConnectors {
   forgetBot(house: string, pet: string) {
     // A pairing under way binds it no more either.
     for (const p of this.pairings.values()) if (p.house === house) p.pets = p.pets.filter(name => name !== pet);
-    const items = this.read();
-    const bound = items.filter(c => c.house === house && c.pets.includes(pet));
-    if (!bound.length) return;
-    for (const c of bound) { c.pets = c.pets.filter(name => name !== pet); this.abort(c.id); }
-    this.write(items);
+    for (const id of this.bindings.forget("whatsapp", house, pet)) this.abort(id);
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
-  boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
+  boundBots(house: string) { return this.bindings.names("whatsapp", house); }
   /** The secret values it keeps in its connections: none (a linked device's keys are in its store, never in a message). */
   secretValues(): string[] { return []; }
   private abort(id: string) { this.active.get(id)?.abort(); this.active.delete(id); }
@@ -443,7 +466,7 @@ export class WhatsAppConnectors {
         throw new HouseholdError("WhatsApp request failed. The message may have been sent; read the chat before trying again");
       }
     };
-    if (c.writePolicy === "approval" || (clientRequestId !== undefined && this.writes)) {
+    if (this.policy(c) === "approval" || (clientRequestId !== undefined && this.writes)) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
       // Asked for approval: carried out by name from what is approved, whatever run decides it: who it goes to as the
       // owner was shown it, the message it quotes or reacts to as it was then, a file's bytes as its blob.
@@ -473,7 +496,7 @@ export class WhatsAppConnectors {
           return { content, blobs: [], review };
         },
       };
-      return this.writes.run({ caller, gate: this.gate, provider: "whatsapp", connection: id, account: c.name ?? c.account ?? `+${c.phone}`, operation, requireApproval: c.writePolicy === "approval", params, review, label: "WhatsApp", preview: (reviewed) => whatsappApprovalPreview(operation, reviewed), ...(name === "files.send" ? { prepare: snapshot, held: () => file?.bytes.length ?? 0 } : {}), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute, durable });
+      return this.writes.run({ caller, gate: this.gate, provider: "whatsapp", connection: id, account: c.name ?? c.account ?? `+${c.phone}`, operation, requireApproval: this.policy(c) === "approval", params, review, label: "WhatsApp", preview: (reviewed) => whatsappApprovalPreview(operation, reviewed), ...(name === "files.send" ? { prepare: snapshot, held: () => file?.bytes.length ?? 0 } : {}), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute, durable });
     }
     return execute(signal);
   }

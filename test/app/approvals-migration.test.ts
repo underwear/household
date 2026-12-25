@@ -13,6 +13,7 @@ import { CORE_OWNER, MigrationRegistry } from "../../src/infra/migration-registr
 import { CORE_MIGRATIONS, LEGACY_MAIL_SENDS_KEY, LEGACY_MAIL_USED_PREFIX, LEGACY_WRITES_KEY, LEGACY_WRITES_USED_PREFIX, UNREADABLE_APPROVALS_KEY } from "../../src/infra/sqlite-schema";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
+import { adoptedBindings } from "./connector-list-fixtures";
 
 /** As the service hashed them, and hashes them still. */
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -264,6 +265,8 @@ test("an email's request id used before the upgrade refuses its replay after it,
         files: { read: async () => new Uint8Array(), save: async () => "" }, writes: new ConnectorWrites(store),
         approval: { ask: async () => { asks++; return "approved"; } },
         driver: async (_config, op) => { calls.push(op); return op === "send" ? { delivery: "sent" } : op === "compose" ? { raw: "eA==" } : { ok: true }; },
+        // Its bots as the start takes them in from the list it kept.
+        bindings: adoptedBindings(store, [house]),
       });
       service.setHouses([house]);
       return { store, service, calls, asks: () => asks };

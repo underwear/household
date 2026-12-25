@@ -6,7 +6,7 @@ import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-sto
 import { holdInstanceLock } from "../infra/instance-lock";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
-import { buildConnectors, ConnectorNotWorking, connectionGone, connectorKinds, LEGACY_CONNECTOR_LISTS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
+import { buildConnectors, ConnectorNotWorking, connectionGone, connectorKinds, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
 import { ProviderHealth, toolsKey, type ProviderTrouble } from "./provider-health";
 import { petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
@@ -93,6 +93,8 @@ import { installKey, installKeyFile } from "../infra/secrets";
 import { householdRegistry, SqliteStore, type BotRecords, type ChatIds, type ChatRecords, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
 import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
+import type { ConnectorBindingStore } from "../infra/connector-binding-store";
+import { adoptedLine, ConnectorBindings, connectorRecordLines } from "./connector-host";
 import type { AgentRecordStore } from "../infra/agent-record-store";
 import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
 import { drainPending, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
@@ -190,7 +192,7 @@ export interface DaemonDeps {
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   /** The houses' chats under Household's message ids, and where each pet was last written to. */
-  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore; readonly approvals: ApprovalStore };
+  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore; readonly approvals: ApprovalStore; readonly connectorBindings: ConnectorBindingStore };
   /** Where deleted bots' homes are archived or deleted (the homes' folder's, `HomeArchive`, unless given: tests make it fail). */
   homeArchive?: HomeArchive;
   /** Where the pets' history searches run, off the daemon's connection. */
@@ -413,6 +415,12 @@ export interface StatusReport {
   strayErrors?: number;
   /** The hosts `HOUSEHOLD_OUTBOUND_ORIGINS` sends to local test servers (plugins' `ctx.net`): doctor and status warn while there are any. */
   outboundOverrides?: string[];
+  /**
+   * What Household's records of who uses each connection say (`connectorRecordLines`): why no bot can use any
+   * connector (`problem`), a list it could not read or connections waiting to be forgotten (`warnings`), the bindings
+   * this start took in from an older Household (`notes`).
+   */
+  connectorRecords?: { problem?: string; warnings: string[]; notes: string[] };
   /** Approvals waiting for the owner's decision, and approval records that cannot be read (never carried out). */
   approvals?: { waiting: number; unreadable: number };
   /** The plugins that are not working (failed, degraded, kept off by the breaker), each with why, and those listening on ports. */
@@ -1025,10 +1033,19 @@ export async function startDaemon(deps: DaemonDeps) {
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations, approvalService);
   /** The connectors and sources of bots' tools that failed on their own, with why: status, doctor and the admin show them. */
   const providerHealth = new ProviderHealth();
+  /**
+   * Who uses each connection, and how (owner `connector-host`, p4-design.md §3.2): every connector kind reads it, each
+   * bot at the incarnation it was chosen as. Fail-closed until the first reload took in what older Households chose.
+   */
+  const connectorBindings = new ConnectorBindings(records.connectorBindings, {
+    current: (house, name) => records.incarnations.current(house, name)?.id,
+    dormant: (house, name) => records.incarnations.dormant(house, name)?.id,
+    ensure: (house, name) => records.incarnations.ensure(house, name, "bot")?.id,
+  });
   /** The agent API's handler: built at the start; what a reload asks to try again the tool providers that failed. */
   let agentHandle: AgentRoutes | undefined;
   const connectorOptions: ConnectorOptions = {
-    store: records, writes: connectorWrites, incarnation: incarnationOf, gate: revocations, mailApproval: approvals.mail,
+    store: records, writes: connectorWrites, incarnation: incarnationOf, gate: revocations, mailApproval: approvals.mail, bindings: connectorBindings,
     files: () => {
       const inbox = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
       const outbox = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
@@ -1155,6 +1172,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const backup = [...backupFindings(paths.stateDir).map(({ text }) => text), ...(holds?.status() ?? [])]; return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
+      ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => kinds.find((kind) => kind.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       ...(() => {
         const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
@@ -1534,6 +1552,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * stay); a connector whose callers were lost cancels the work under way for them (`callersLost`).
    */
   const followCallers = (houses: House[], dropped: readonly { house: string; pet: string }[] = []) => {
+    followBindings(houses);
     const live = withoutUnplaced(houses, [...unavailable, ...dropped]);
     // Each on its own (`buildConnectors`): one that fails (its store) is degraded and refuses every caller until a
     // reload updates it, and never keeps the others' callers as they were. Who has no access is refused by every
@@ -1541,6 +1560,30 @@ export async function startDaemon(deps: DaemonDeps) {
     for (const connector of connectors) connector.setHouses(live);
     // The tool providers that failed asked again: a connector made or working again since offers its tools at once.
     agentHandle?.retry();
+  };
+  /**
+   * Household's records of who uses each connection, before any connector hears of the workspaces: at the first reload
+   * (and each after, until it succeeds), what older Households chose is taken in from the lists they keep (re-adoption,
+   * p4-design.md §7.3); at every reload, a removed workspace's bindings go (a kind not running keeps its connections to
+   * forget once it does).
+   */
+  const followBindings = (houses: readonly House[]) => {
+    if (!connectorBindings.usable()) {
+      try {
+        const report = connectorBindings.adopt(records, { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION }, houses);
+        const label = (provider: string) => kinds.find((kind) => kind.provider === provider)?.label ?? provider;
+        for (const each of report.adopted) events.info(adoptedLine(label(each.provider), each.account));
+        for (const each of report.removed) events.info(`connector ${label(each.provider)}: a connection gone from its list (disconnected in an older Household) has no bots now`);
+        for (const each of report.unreadable) events.error(`connector ${label(each.provider)}: its list of connections can't be read (${each.why}): its connections and their bots are left as they were (house doctor)`);
+      } catch (error) {
+        logFailure(() => `connectors: ${loggable(error)}: no bot can use any connector until Household can read its records (it tries again at each reload)`);
+      }
+    }
+    try {
+      for (const each of connectorBindings.follow(houses, (provider) => connectors.some((connector) => connector.provider === provider))) {
+        if (each.pending) events.info(`connector ${each.provider}: a removed workspace's connection is kept to forget once its plugin is on`);
+      }
+    } catch (error) { logFailure(() => `connectors: a removed workspace's bindings could not be dropped now: ${loggable(error)}`); }
   };
   // Once, as Household moves a pet's instruction link (an update, a harness switch): its session started from the
   // old one, and its notes may still name it.
