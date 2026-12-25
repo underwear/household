@@ -11,7 +11,7 @@ import { PARK_MS } from "../../src/app/plugin-host";
 import { bundledPlugins } from "../../src/app/plugins";
 import type { PluginContext } from "../../src/core/plugin";
 import {
-  A, A_PLACE, A_THREAD, B, B_PLACE, DELIVERED_MS, QUEUED_A, QUEUED_B, ROOMS_BOT, ROOMS_OWNER, SLACK_BOT, SLACK_SEEN, TG_BOT, TG_GUEST, TG_OFFSET, TG_OWNER, TG_TOKEN, VM_A,
+  A, A_PLACE, A_THREAD, B, B_PLACE, DELIVERED_MS, QUEUED_A, QUEUED_B, ROOMS_BOT, ROOMS_GROUP_BOT, ROOMS_OWNER, SLACK_BOT, SLACK_SEEN, TG_BOT, TG_GUEST, TG_OFFSET, TG_OWNER, TG_TOKEN, VM_A,
   messengerGate, messengerSnapshot, roomsBundled, spiedBundled, type MessengerGate,
 } from "./plugins-gate-p4-messenger-fixture";
 import type { MessageRef, SenderRef } from "../../src/core/channel";
@@ -20,6 +20,7 @@ import { RoomsPlatform } from "../plugins/fixture-messenger";
 import { parse } from "../plugins/slack-fake";
 import { telegramOrigins } from "../plugins/telegram-kit";
 import { tempDir, waitFor } from "../helpers";
+import { BUNDLED_MESSENGER_SUBJECTS } from "../plugins/messenger-subjects";
 
 const REPO = join(import.meta.dir, "..", "..");
 
@@ -258,8 +259,12 @@ test("H1 trust, relayed: Telegram's owner is trusted only through Telegram's cha
     expect(g.header("look at this")).toMatchObject({ trust: "owner" });
     expect(g.header("look at this")!.relayed).toBeUndefined();
 
-    // Telegram off: its owners are nobody's now; the room's sender with the Telegram owner's id is a guest still.
+    // Telegram off: its owners are nobody's now (the admin says so of the owner on Telegram); the room's sender with the
+    // Telegram owner's id is a guest still.
+    const owners = async () => (((await g.api("GET", `/api/houses/${FIXTURE.house}`))!.body as { owners: { platform: string; id: string; problem: string | null }[] }).owners);
+    expect((await owners()).find((owner) => owner.platform === "telegram")).toMatchObject({ id: String(TG_OWNER), problem: null });
     expect((await g.api("POST", "/api/plugins/telegram/disable", {}))!.status).toBe(200);
+    expect((await owners()).find((owner) => owner.platform === "telegram")).toMatchObject({ id: String(TG_OWNER), problem: "This platform is plugin Telegram's, which is off (Settings → Plugins, or `house plugin enable telegram`): the owner is kept as written and makes nobody an owner until the plugin is on." });
     roomSays({ id: String(TG_OWNER), name: "Oleg?" }, "telegram owner, telegram off?");
     expect(await g.trustOf("telegram owner, telegram off?")).toBe("guest");
     roomSays({ id: ROOMS_OWNER, name: "Ann" }, "room owner, telegram off");
@@ -269,7 +274,7 @@ test("H1 trust, relayed: Telegram's owner is trusted only through Telegram's cha
   }
 }, 60_000);
 
-test("P4.1a scoping: another messenger's press or reaction naming a Telegram card's or live message's post, or a reaction on Telegram's message, is dropped (the card stays open, the turn goes on); its reply naming another channel's post or message is delivered without it; a reaction on its own message keeps its target", async () => {
+test("P4.1a scoping: another messenger's press or reaction naming a Telegram card's or live message's post, or a reaction on Telegram's message, is dropped (the card stays open, the turn goes on); in its group, a reply naming another channel's post or message addresses no bot, one naming the bot's own post there does; a reaction on its own message keeps its target", async () => {
   const g = await seeded({ rooms: true });
   const platform = new RoomsPlatform();
   const service = new LedgerService();
@@ -313,18 +318,6 @@ test("P4.1a scoping: another messenger's press or reaction naming a Telegram car
     expect(newToA().filter((header) => header.includes('"kind":"reaction"'))).toHaveLength(1);
     expect(newToA().find((header) => header.includes("🎉"))).toContain('"on":{"id":"m');
     expect(newToA().find((header) => header.includes("🎉"))).toContain('"excerpt":"first in the room"');
-    // Its replies naming its own message, Telegram's post (A's live message) and the owner's Telegram message: each
-    // delivered, nothing of Telegram's records with it.
-    deliver({ type: "message", id: 51, text: "reply to the room's own", replyTo: "m:50" });
-    deliver({ type: "message", id: 52, text: "reply to telegram's post", replyTo: live });
-    deliver({ type: "message", id: 53, text: "reply to telegram's message", replyTo: ownersMessage });
-    await waitFor(() => ["reply to the room's own", "reply to telegram's post", "reply to telegram's message"].every((words) => g.header(words) !== undefined), DELIVERED_MS);
-    for (const words of ["reply to telegram's post", "reply to telegram's message"]) {
-      expect(g.header(words)).toMatchObject({ trust: "owner" });
-      const header = JSON.stringify(g.header(words)!.meta);
-      for (const telegrams of ["Bash", "a long job", "telegram-private", `"c1"`]) expect(header).not.toContain(telegrams);
-    }
-
     // The card stays open, on Telegram too; the turn goes on, never stopped.
     expect(ledgerRecords(g).find((each) => each.id === record.id)!.state).toBe("pending");
     expect(g.telegram.calls.filter((call) => call.params.message_id === Number(card.ref.split(".").at(-1)))).toEqual([]);
@@ -332,6 +325,31 @@ test("P4.1a scoping: another messenger's press or reaction naming a Telegram car
     expect(g.telegram.calls.filter((call) => /stopp/i.test(JSON.stringify(call.params)))).toEqual([]);
     expect(g.lines.filter((line) => /stopped/i.test(line))).toEqual([]);
     expect(await g.call(A, "reply", { text: "done with the long job", place: turn.place })).not.toHaveProperty("error");
+    await waitFor(() => g.telegram.messages.some((message) => String(message.text).includes("done with the long job")), 5_000);
+    const aTelegramPost = `telegram.${TG_BOT}.${TG_OWNER}.${g.telegram.messages.findLast((message) => String(message.text).includes("done with the long job"))!.message_id}`;
+    await g.events(A, [{ kind: "turn-finished", text: "done with the long job", turn: "a long job" }]);
+
+    // Replies in Rooms' group (A and B in its one shared conversation, A its default bot), where what a reply names is
+    // what addresses a bot: one naming A's post there addresses A; one naming A's Telegram post, or the owner's Telegram
+    // message, names nothing of this channel's, so it addresses no one (the field dropped, the message delivered).
+    await waitFor(() => platform.listeners.has(ROOMS_GROUP_BOT), 5_000);
+    const inGroup = (update: Record<string, unknown>) => platform.deliver(ROOMS_GROUP_BOT, { room: "g1", user: { id: ROOMS_OWNER, name: "Ann" }, ...update } as never);
+    inGroup({ type: "message", id: 60, text: "anyone in the group?" });
+    const groupTurn = await g.take(A, "anyone in the group?");
+    expect(await g.call(A, "reply", { text: "here in the group", place: groupTurn.place })).not.toHaveProperty("error");
+    await g.events(A, [{ kind: "turn-finished", text: "here in the group", turn: "anyone in the group?" }]);
+    await waitFor(() => [...platform.posted.values()].some((post) => post.room === "g1" && post.text.includes("here in the group")), 5_000);
+    const groupPost = [...platform.posted].find(([, post]) => post.room === "g1" && post.text.includes("here in the group"))![0];
+    const replies = { "re: your group post": `p:${groupPost}`, "re: your telegram post": aTelegramPost, "re: the owner's telegram message": ownersMessage };
+    let id = 61;
+    for (const [text, replyTo] of Object.entries(replies)) inGroup({ type: "message", id: id++, text, replyTo });
+    await waitFor(() => Object.keys(replies).every((words) => g.header(words) !== undefined), DELIVERED_MS);
+    const groupOf = (words: string) => (g.header(words)!.meta as { group?: unknown }).group;
+    expect(Object.keys(replies).map((words) => [words, groupOf(words)])).toEqual([
+      ["re: your group post", { addressed: true }],
+      ["re: your telegram post", { addressed: false }],
+      ["re: the owner's telegram message", { addressed: false }],
+    ]);
   } finally {
     await daemon.stop();
   }
@@ -364,8 +382,11 @@ function seam(g: MessengerGate) {
     socket(target, path, protocols) { dials.push(target.address); return real.socket(local(target), path, protocols); },
   };
   const slackHosts = new Set(["slack.com", "files.slack.com", "wss-primary.slack.com", "wss-backup.slack.com"]);
+  /** Hosts that answer a public address once, then loopback. */
+  const once = new Set<string>();
   const resolve = async (host: string) => {
     resolves.push(host);
+    if (once.has(host)) return resolves.filter((each) => each === host).length === 1 ? [SLACK_IP] : ["127.0.0.1"];
     if (host === "api.telegram.org") return telegramAnswer;
     if (slackHosts.has(host)) return [SLACK_IP];
     throw new Error(`no such host ${host}`);
@@ -373,14 +394,17 @@ function seam(g: MessengerGate) {
   return {
     dials, resolves,
     rebind: (answer: string[]) => { telegramAnswer = answer; },
+    /** From now on `host` answers its public address to the first question only, loopback after (none asked yet). */
+    rebindAfterOnce: (host: string) => { if (resolves.includes(host)) throw new Error(`${host} was asked already`); once.add(host); },
     outbound: { resolve, dialer, ownAddresses: () => [OWN_IP], origins: new Map() },
   };
 }
 
-test("SSRF (override off): Telegram's ctx.net refuses before any dial a URL naming Household's web port, cloud metadata, a LAN address, localhost., a homograph of its host, an undeclared host, http, another port; a rebinding answer dials nothing but what was screened; an environment proxy is never used", async () => {
+test("SSRF (override off): Telegram's ctx.net refuses before any dial a URL naming Household's web port, cloud metadata, a LAN address, localhost., a homograph of its host, an undeclared host, http, another port; a rebinding answer dials nothing but what was screened, and one request resolves its host once; an environment proxy is never used", async () => {
   const g = await seeded();
-  const { bundled, spied } = spiedBundled();
+  const { bundled, spied, slack } = spiedBundled();
   const io = seam(g);
+  io.rebindAfterOnce("files.slack.com");
   const daemon = await g.start({ plugins: { bundled }, outbound: io.outbound });
   const proxies = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
   const saved = Object.fromEntries(proxies.map((name) => [name, process.env[name]]));
@@ -429,6 +453,14 @@ test("SSRF (override off): Telegram's ctx.net refuses before any dial a URL nami
     await waitFor(() => g.lines.slice(seen).some((line) => line.includes("plugin telegram") && line.includes("polling failed")), 10_000);
     expect((await g.plugins()).find((plugin) => plugin.id === "telegram")!.outbound!.refused).toBeGreaterThan(refusedBefore);
     expect(await rejection(net.fetch!(`https://api.telegram.org/bot${TG_TOKEN}/getMe`))).toBe("plugin Telegram may not reach api.telegram.org: it resolves to an address that is not public");
+    expect(new Set(io.dials)).toEqual(new Set([TG_IP, SLACK_IP]));
+
+    // One request resolves its host once: Slack's files host, answering public to its first question and loopback after,
+    // is reached at the public address (never asked again for that request); the next request is refused at its screening.
+    const files = await slack[0]!.net!.fetch!("https://files.slack.com/files-pri/TTEST-F0GATE/once.txt");
+    expect([files.status, await files.text()]).toEqual([200, "file bytes"]);
+    expect(io.resolves.filter((host) => host === "files.slack.com")).toHaveLength(1);
+    expect(await rejection(slack[0]!.net!.fetch!("https://files.slack.com/files-pri/TTEST-F0GATE/twice.txt"))).toBe("plugin Slack may not reach files.slack.com: it resolves to an address that is not public");
     expect(new Set(io.dials)).toEqual(new Set([TG_IP, SLACK_IP]));
   } finally {
     for (const name of proxies) { if (saved[name] === undefined) delete process.env[name]; else process.env[name] = saved[name]; }
@@ -559,27 +591,39 @@ test("Parking: a plugin's catch-all retry loop (fetch, then sleep, every error s
   }
 }, 60_000);
 
-test("Messenger contract suite: Telegram and Slack are subjects of the suite as Household ships them (through their plugins' hosts), with no known gap; Slack's O4 alone not applicable (no shared content reaches a bot); the suite holds O1–O8 and both tolerances", () => {
-  // The suite runs in test/channel-adapters/messenger-contract.test.ts (not again here); this row holds it to what it runs.
+test("Messenger contract suite: Telegram and Slack are the suite's subjects for Household's bundled messengers, opened through their plugins' hosts, with no known gap; Slack's O4 alone not applicable (no shared content reaches a bot); nothing of it skipped otherwise; the suite holds O1–O8 and both tolerances", () => {
+  // The suite runs in test/channel-adapters/messenger-contract.test.ts (not again here): on every subject this list has.
+  const names = BUNDLED_MESSENGER_SUBJECTS.map((subject) => subject.name);
+  expect(names).toEqual(["Telegram (a bundled plugin)", "Slack (a bundled plugin)"]);
+  // Every bundled plugin that is a messenger of a platform of its own (the HTTP channel's endpoint is one-way: a subject
+  // of its own there, its gaps named) has a subject here.
+  const messengers = bundledPlugins().map((plugin) => (plugin.manifest as { household: { id: string; grants: string[]; provides?: { platforms?: string[] } } }).household)
+    .filter((household) => household.grants.includes("messenger") && household.id !== "http-channel").map((household) => household.id);
+  expect(messengers.sort()).toEqual(["slack", "telegram"]);
+  expect(BUNDLED_MESSENGER_SUBJECTS.map((subject) => [subject.name, subject.gaps ?? {}, Object.keys(subject.notApplicable ?? {})])).toEqual([
+    ["Telegram (a bundled plugin)", {}, []],
+    ["Slack (a bundled plugin)", {}, ["O4"]],
+  ]);
   const root = join(import.meta.dir, "..");
-  const suite = readFileSync(join(root, "plugins", "messenger-contract.ts"), "utf8");
-  expect([...new Set([...suite.matchAll(/obligation\("([OT]\d)"/g)].map((match) => match[1]))]).toEqual(["O1", "O2", "O3", "O4", "O5", "O6", "O7", "O8", "T1", "T2"]);
   const runs = readFileSync(join(root, "channel-adapters", "messenger-contract.test.ts"), "utf8");
-  const subjects = new Map(runs.split("messengerContract({").slice(1).map((block) => {
-    const head = block.slice(0, block.indexOf("async open()"));
-    return [/name: "([^"]+)"/.exec(head)?.[1] ?? "", { head, open: block.slice(block.indexOf("async open()"), block.indexOf("\n});")) }] as const;
-  }));
-  const telegram = subjects.get("Telegram (a bundled plugin)");
-  const slack = subjects.get("Slack (a bundled plugin)");
-  expect([telegram !== undefined, slack !== undefined]).toEqual([true, true]);
-  for (const subject of [telegram!, slack!]) expect(subject.head).not.toContain("gaps:");
-  expect(telegram!.head).not.toContain("notApplicable:");
-  expect([...slack!.head.matchAll(/^\s+notApplicable: \{ (O\d|T\d):/gm)].map((match) => match[1])).toEqual(["O4"]);
-  expect(slack!.head).toMatch(/notApplicable: \{ O4: "[^"]+" \},\n/);
+  expect(runs).toContain("for (const subject of BUNDLED_MESSENGER_SUBJECTS) messengerContract(subject);");
+  // Nothing skipped, put off or run only now and then: in the runner, none; in the suite, a skip only for what a subject
+  // says cannot apply to it (`notApplicable`), and a failing test only for its known gaps.
+  const suite = readFileSync(join(root, "plugins", "messenger-contract.ts"), "utf8");
+  for (const [file, text] of [["runner", runs], ["suite", suite]] as const) {
+    for (const modifier of [".skip(", ".todo(", ".if(", ".only(", ".skipIf(", ".todoIf(", ".failing("]) {
+      const allowed = file === "suite" ? { ".skip(": 1, ".failing(": 1 }[modifier] ?? 0 : 0;
+      expect([file, modifier, text.split(modifier).length - 1]).toEqual([file, modifier, allowed]);
+    }
+  }
+  expect(suite).toContain("if (skip) test.skip(`${id} ${title} [not applicable: ${skip}]`, run);");
+  expect(suite).toContain("else if (gap) test.failing(`${id} ${title} [known gap: ${gap}]`, run, timeout);");
+  expect(suite).toContain("const t2 = subject.notApplicable?.T2 ? test.skip : test;");
+  expect([...new Set([...suite.matchAll(/obligation\("([OT]\d)"/g)].map((match) => match[1]))]).toEqual(["O1", "O2", "O3", "O4", "O5", "O6", "O7", "O8", "T1", "T2"]);
   // Each opened through its bundled plugin in a plugin host (its channel the host's guarded one), over its platform's fake.
-  expect(telegram!.open).toContain("await telegramHost(api.url)");
-  expect(slack!.open).toContain("await slackRig()");
-  expect(runs).toContain("const sk = await slackHost(fake.port, { socketPort: raw.port });");
+  const subjects = readFileSync(join(root, "plugins", "messenger-subjects.ts"), "utf8");
+  expect(subjects).toContain("const tg = await telegramHost(api.url);");
+  expect(subjects).toContain("const sk = await slackHost(fake.port, { socketPort: raw.port });");
   expect(readFileSync(join(root, "plugins", "telegram-kit.ts"), "utf8")).toContain('bundledPlugins().filter((each) => (each.manifest as { household: { id: string } }).household.id === "telegram")');
   expect(readFileSync(join(root, "plugins", "slack-kit.ts"), "utf8")).toContain('bundledPlugins().filter((each) => (each.manifest as { household: { id: string } }).household.id === "slack")');
 });

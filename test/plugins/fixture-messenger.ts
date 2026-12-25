@@ -1,5 +1,5 @@
 import type { Attachment, Channel, FileRef, Choices, InboundMessage, MessageRef, OutgoingAttachment, Place, PostRef, SenderRef, StatusView } from "../../src/plugin-api";
-import type { Contributions, HouseholdPlugin, PluginContext, PluginLib, PluginWantedChannel } from "../../src/plugin-api";
+import type { Contributions, DescribedKind, HouseholdPlugin, PluginContext, PluginLib, PluginWantedChannel } from "../../src/plugin-api";
 
 /*
  * A messenger plugin written only against the plugin API (`ctx`, `lib`), over a fake platform held in memory: "Rooms".
@@ -57,28 +57,32 @@ export const ROOMS_MAX_DOWNLOAD = 1024;
 /** How a notice starts: Household's voice, which no bot text may carry (O3). */
 export const ROOMS_NOTICE = "🏠 Household:";
 
-/** The Rooms plugin module over `platform`: its manifest's household field is `ROOMS_MANIFEST`. */
-export function roomsPlugin(platform: RoomsPlatform): HouseholdPlugin {
+/**
+ * The Rooms plugin module over `platform`: its manifest is `roomsManifest`'s. `group`: it has a second kind,
+ * `rooms-group`, a room several bots share (audience group: one shared conversation, a bot addressed by what names it).
+ */
+export function roomsPlugin(platform: RoomsPlatform, options: { group?: true } = {}): HouseholdPlugin {
   return {
     describe(lib: PluginLib) {
+      const kind = (name: string, audience: "private" | "group", label: string): DescribedKind => ({
+        spec: { kind: name, platform: "rooms", audience, label, description: "A room on Rooms.", chat: { key: "chat", label: "Room" }, fields: [{ key: "token", label: "Bot token", secret: true }] },
+        schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }),
+        checks: {
+          token: {
+            accept: async (value: string) => {
+              const bot = platform.bots.get(value.trim());
+              if (!bot) throw lib.userError("Rooms does not know this bot token");
+              return { value: value.trim(), identity: bot.id, shown: bot.name };
+            },
+            identityOf: (value: string) => platform.bots.get(value)?.id,
+            describe: (value: string) => platform.bots.get(value)?.name ?? null,
+          },
+        },
+      });
       return {
         messenger: {
           platforms: [{ platform: "rooms", label: "Rooms", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Rooms user id" }, valid: (id: string) => /^u\d+$/.test(id), botOf: (token: string) => platform.bots.get(token)?.id }],
-          kinds: [{
-            spec: { kind: "rooms-chat", platform: "rooms", audience: "private", label: "Rooms chat", description: "A room on Rooms.", chat: { key: "chat", label: "Room" }, fields: [{ key: "token", label: "Bot token", secret: true }] },
-            schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }),
-            checks: {
-              token: {
-                accept: async (value: string) => {
-                  const bot = platform.bots.get(value.trim());
-                  if (!bot) throw lib.userError("Rooms does not know this bot token");
-                  return { value: value.trim(), identity: bot.id, shown: bot.name };
-                },
-                identityOf: (value: string) => platform.bots.get(value)?.id,
-                describe: (value: string) => platform.bots.get(value)?.name ?? null,
-              },
-            },
-          }],
+          kinds: [kind("rooms-chat", "private", "Rooms chat"), ...(options.group ? [kind("rooms-group", "group", "Rooms group")] : [])],
         },
       };
     },
@@ -224,8 +228,8 @@ export function roomsPlugin(platform: RoomsPlatform): HouseholdPlugin {
   };
 }
 
-/** The Rooms plugin's manifest (package.json's value), bundled: id `rooms`. */
-export const roomsManifest = () => ({
+/** The Rooms plugin's manifest (package.json's value), bundled: id `rooms` (`group`: with its group kind, `roomsPlugin`'s). */
+export const roomsManifest = (options: { group?: true } = {}) => ({
   name: "household-plugin-rooms", version: "1.0.0", type: "module", private: true,
-  household: { id: "rooms", label: "Rooms", description: "A fake messenger.", entry: { daemon: "./daemon.ts" }, grants: ["messenger"], provides: { platforms: ["rooms"], channelKinds: ["rooms-chat"] }, defaultEnabled: true },
+  household: { id: "rooms", label: "Rooms", description: "A fake messenger.", entry: { daemon: "./daemon.ts" }, grants: ["messenger"], provides: { platforms: ["rooms"], channelKinds: ["rooms-chat", ...(options.group ? ["rooms-group"] : [])] }, defaultEnabled: true },
 });
