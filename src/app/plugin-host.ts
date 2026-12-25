@@ -10,6 +10,8 @@ import { credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { timerMs } from "../core/clock";
 import { redactValues, sanitizeDescription, valuesRedactor } from "../core/redact";
 import { SecretSlots } from "../core/secret-slots";
+import { connectorListProblem, type FailClosedShape } from "../core/connector-lists";
+import type { KeyValueStore } from "../infra/sqlite-store";
 import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
 import type { RegisteredFeature } from "../core/house-features";
@@ -17,7 +19,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginLib, type PluginNet, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginLib, type PluginNet, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -57,6 +59,9 @@ export const CONTEXT_MAX_CHARS = 64 * 1024;
 export const PROMPT_MAX_CHARS = 4000;
 /** Names a tool's input may not have at any depth: who calls comes from core, never from arguments. */
 const IDENTITY_PROPERTIES = new Set(["house", "workspace", "pet", "bot", "agent"]);
+
+/** A key `ctx.kv` takes: printable ASCII (the store matches prefixes by length, as text), at most `KV_KEY_MAX`. */
+const KV_KEY = new RegExp(`^[\\x20-\\x7e]{1,${KV_KEY_MAX}}$`);
 
 /** The plugins' folder in the state dir: local copies at `<id>/`, staging copies under `.staging/`. */
 export const pluginsDir = (stateDir: string) => join(stateDir, "plugins");
@@ -361,6 +366,17 @@ export interface PluginHostDeps {
   callerOf?: CallerOf;
   timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number }>;
   now?: () => number;
+  /**
+   * Household's key-value records, for plugins' `ctx.kv` (grant `storage`): its own keys (`p.<id>.`) and those a legacy
+   * grant gives it. None: no plugin has `ctx.kv`.
+   */
+  kv?: KeyValueStore & { entriesWithPrefix(prefix: string, limit: number): { key: string; value: string }[] };
+  /**
+   * The connector lists an older Household keeps (`house.connectors.<kind>.v1`), by key, with each one's fail-closed
+   * binding fields (`LEGACY_CONNECTOR_LISTS`): a plugin's `ctx.kv.set` of one is refused unless every entry is in that
+   * shape with the mark (N1, D16).
+   */
+  connectorLists?: ReadonlyMap<string, FailClosedShape>;
   /**
    * The daemon's environment variables plugins may read (`ctx.hostEnv`), read once where the daemon starts: those named
    * `HOUSEHOLD_P_…` and the legacy-granted ones. A plugin sees only those its manifest names (`household.hostEnv`).
@@ -1336,6 +1352,7 @@ export class PluginHost {
       secrets: Object.freeze({ mark: (slot: string, value: string, expiresAt?: number) => { try { this.slotsOf(entry.id).mark(slot, value, expiresAt); } catch { /* a mark never fails */ } } }),
       ...(manifest.hostEnv?.length ? { hostEnv: this.hostEnvOf(entry, manifest.hostEnv) } : {}),
       ...(manifest.grants.includes("storage") && this.deps.storage ? { storage: this.storageOf(entry, activation) } : {}),
+      ...(manifest.grants.includes("storage") && this.deps.kv ? { kv: this.kvOf(entry, live) } : {}),
       ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, live) } : {}),
     };
     return ctx;
@@ -1384,6 +1401,48 @@ export class PluginHost {
       net.socket = outbound.socket;
     }
     return Object.freeze(net);
+  }
+
+  /**
+   * `ctx.kv` (grant `storage`, p4-design.md §2.3): Household's key-value records, synchronous. `get`, `set` and `delete`
+   * reach keys under `p.<id>.` (ids have no dots: no id's keys start another's) and the exact keys and prefixes its
+   * legacy grant names; `list` only a prefix inside its own or a granted prefix, so an exact key granted is never listed
+   * with its neighbours. Matching is literal. A connector list it was granted is stored only fail-closed (N1).
+   */
+  private kvOf(entry: Entry, live: () => void): PluginKv {
+    const kv = this.deps.kv!;
+    const own = `p.${entry.id}.`;
+    const grant = this.deps.legacy?.[entry.id]?.kv;
+    const keys = new Set(grant?.keys ?? []);
+    const prefixes = grant?.prefixes ?? [];
+    const shown = (text: string) => JSON.stringify(this.redact(text.slice(0, 80)));
+    const refused = (words: string) => new HouseholdError(`plugin ${entry.label} ${words}`);
+    const keyOf = (key: unknown): string => {
+      if (typeof key !== "string" || !KV_KEY.test(key)) throw refused(`may use keys of 1 to ${KV_KEY_MAX} printable characters only`);
+      if (!key.startsWith(own) && !keys.has(key) && !prefixes.some((prefix) => key.startsWith(prefix))) throw refused(`may not use the key ${shown(key)}: its keys start with ${own}`);
+      return key;
+    };
+    return Object.freeze({
+      get: (key: string) => { live(); return kv.get(keyOf(key)); },
+      set: (key: string, value: string) => {
+        live();
+        const name = keyOf(key);
+        if (typeof value !== "string") throw refused("may store text only");
+        if (Buffer.byteLength(value, "utf8") > KV_VALUE_MAX_BYTES) throw refused(`may store at most ${KV_VALUE_MAX_BYTES / 1024 / 1024} MiB under one key`);
+        const shape = this.deps.connectorLists?.get(name);
+        // A connector list an older Household reads: its connections' bots and access only fail-closed, with the mark.
+        if (shape && connectorListProblem(shape, value) !== undefined) throw refused("tried to store a connection's bots or access; those are Household's");
+        kv.set(name, value);
+      },
+      delete: (key: string) => { live(); kv.delete(keyOf(key)); },
+      list: (prefix: string) => {
+        live();
+        if (typeof prefix !== "string" || prefix.length > KV_KEY_MAX || !(prefix.startsWith(own) || prefixes.some((granted) => prefix.startsWith(granted)))) {
+          throw refused(`may list keys under ${own} only${prefixes.length ? `, or under ${prefixes.join(", ")}` : ""}`);
+        }
+        return kv.entriesWithPrefix(prefix, KV_LIST_MAX).map(({ key, value }) => ({ key, value }));
+      },
+    });
   }
 
   /**

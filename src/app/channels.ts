@@ -47,6 +47,13 @@ const builtinMember = (house: House) => {
  * The house with its built-in channels (the web chat), after the ones its config lists: what Chat follows
  * (`ChatChannels.setHouses`, and only there). A built-in kind a config lists anyway (the schema refuses it) is dropped.
  */
+/**
+ * The prefixes of Household's key-value records each messenger channel keeps its own places and widgets under (its bot's
+ * offset, its chats' threads): declared in the records' catalog (app/kv-catalog.ts), legacy-granted to its plugin once
+ * the messenger is one (p4-design.md §7.1).
+ */
+export const CHANNEL_KV_PREFIXES: readonly string[] = ["telegram.", "slack."];
+
 export function withBuiltinChannels(house: House): House {
   const builtinKinds = new Set<string>(BUILTIN.map(({ kind }) => kind));
   const member = builtinMember(house);

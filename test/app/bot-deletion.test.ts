@@ -10,7 +10,7 @@ import type { DashboardLink, StatusReport } from "../../src/app/daemon";
 import { Deletions, keptVmLine, type DeletionIntent, type KeptVm } from "../../src/app/deletions";
 import { Delivery } from "../../src/app/delivery";
 import { vmFindings } from "../../src/app/doctor";
-import { CHANNEL_STATE, KV_CATALOG } from "../../src/app/kv-catalog";
+import { KV_CATALOG, PLUGIN_AND_CHANNEL_STATE } from "../../src/app/kv-catalog";
 import { HostNetworkPlane } from "../../src/app/host-network-plane";
 import { identityOf } from "../../src/app/pet-plane";
 import { Sideworkers } from "../../src/app/sideworkers";
@@ -740,13 +740,20 @@ test("every key the records are written under is declared, with what a bot's del
   const built = await keysBuilt();
   // The scan sees the stores it must (a sanity check of the scan itself).
   for (const known of ["chat.last-place.", "deletions.v1", "house.connectors.writes.v1", "house.connectors.mail.sends.v1", "network.temporary-grants.v1", "capabilities.drafts.v1.", "agents.last-placement."]) expect([known, built.has(known)]).toEqual([known, true]);
-  // Declared: the key starts with a declared prefix. One shorter than every prefix that would match it (a prefix built to
-  // list keys, say) is not declared by them, and fails too.
-  const undeclared = [...built].filter(([key, file]) => !file.startsWith("src/channel-adapters/") && !KV_CATALOG.some((entry) => key.startsWith(entry.prefix)));
+  // Declared: the key starts with a declared prefix, wherever in src/ it is built (channel adapters and bundled plugins
+  // included: no catch-all prefix). One shorter than every prefix that would match it (a prefix built to list keys,
+  // say) is not declared by them, and fails too.
+  const undeclared = [...built].filter(([key]) => !KV_CATALOG.some((entry) => key.startsWith(entry.prefix)));
   expect(undeclared).toEqual([]);
-  // A channel adapter's own keys: its places and widgets (declared once, `CHANNEL_STATE`).
+  expect(KV_CATALOG.some((entry) => entry.prefix === "")).toBe(false);
+  // A channel adapter's own keys (its places and widgets) and a plugin's (`p.<id>.`): each declared, kept.
   expect([...built].filter(([, file]) => file.startsWith("src/channel-adapters/")).length).toBeGreaterThan(0);
-  expect("kept" in CHANNEL_STATE.forget).toBe(true);
+  expect(PLUGIN_AND_CHANNEL_STATE.map((entry) => entry.prefix)).toEqual(["p.", "telegram.", "slack."]);
+  for (const entry of PLUGIN_AND_CHANNEL_STATE) expect("kept" in entry.forget).toBe(true);
+  // The scan covers the bundled plugins' code too (a `ctx.kv` key they build is declared like the rest).
+  const scanned = new Set<string>();
+  for await (const file of new Bun.Glob("src/plugins/**/*.ts").scan(join(import.meta.dir, "..", ".."))) scanned.add(file);
+  expect(scanned.size).toBeGreaterThan(0);
   // What a deletion forgets in each is a scope the daemon registers.
   const f = await householdFixture();
   const daemon = await f.start();

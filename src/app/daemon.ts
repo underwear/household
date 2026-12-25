@@ -6,7 +6,7 @@ import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-sto
 import { holdInstanceLock } from "../infra/instance-lock";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
-import { buildConnectors, ConnectorNotWorking, connectionGone, connectorKinds, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
+import { buildConnectors, ConnectorNotWorking, connectionGone, connectorKinds, LEGACY_CONNECTOR_LISTS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
 import { ProviderHealth, toolsKey, type ProviderTrouble } from "./provider-health";
 import { petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
@@ -28,7 +28,7 @@ import { joinContext } from "../core/context";
 import { CORE_TAGS } from "../core/tags";
 import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
-import { keptConnectorKinds } from "../core/connector-lists";
+import { keptConnectorKinds, legacyConnectorKey } from "../core/connector-lists";
 import { FeatureRegistry } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
 import { previewTools } from "./previews";
@@ -1226,6 +1226,10 @@ export async function startDaemon(deps: DaemonDeps) {
     ...(deps.plugins?.timeouts ? { timeouts: deps.plugins.timeouts } : {}),
     ...(deps.outbound ? { outbound: deps.outbound } : {}),
     ...(deps.plugins?.hostEnv ? { hostEnv: deps.plugins.hostEnv } : {}),
+    // Household's key-value records for plugins' ctx.kv (grant storage), and the connector lists an older Household
+    // reads, each stored by a plugin only fail-closed (N1).
+    kv: records,
+    connectorLists: new Map([...LEGACY_CONNECTOR_LISTS].map(([kind, shape]) => [legacyConnectorKey(kind), shape])),
   });
   pluginSecrets = () => plugins.secretValues();
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.

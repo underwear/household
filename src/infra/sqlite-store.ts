@@ -216,6 +216,8 @@ export interface SuppressedRows { events: number; records: number; messages: num
 /** The keys a key-value store holds under a prefix: for a migration that removes a family of them. */
 export interface KeyListing {
   keysWithPrefix(prefix: string): string[];
+  /** The rows under a prefix (matched as text), in key order, at most `limit`: a plugin's `ctx.kv.list`. */
+  entriesWithPrefix(prefix: string, limit: number): { key: string; value: string }[];
 }
 
 interface Row {
@@ -770,6 +772,11 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
 
   transaction<T>(work: () => T): T {
     return this.db.transaction(work)();
+  }
+
+  /** The rows whose key starts with `prefix` (matched as text, never as a pattern), in key order, at most `limit`. */
+  entriesWithPrefix(prefix: string, limit: number): { key: string; value: string }[] {
+    return this.db.query<{ key: string; value: string }, [number, string, number]>("SELECT key, value FROM state WHERE substr(key, 1, ?) = ? ORDER BY key LIMIT ?").all(prefix.length, prefix, limit);
   }
 
   keysWithPrefix(prefix: string): string[] {

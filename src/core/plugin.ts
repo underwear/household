@@ -277,6 +277,27 @@ export interface PluginSql {
   transaction<T>(fn: () => T): T;
 }
 
+/** The longest key `ctx.kv` takes, the most a value may be (UTF-8), and the most rows one `list` gives. */
+export const KV_KEY_MAX = 256;
+export const KV_VALUE_MAX_BYTES = 1024 * 1024;
+export const KV_LIST_MAX = 10_000;
+
+/**
+ * Household's key-value records (grant `storage`, p4-design.md §2.3), synchronous: keys under `p.<id>.` (its own), and
+ * the keys and prefixes it kept before it was a plugin (a legacy grant). `list` takes a prefix inside its own or a
+ * granted prefix only (an exact key granted is reached by `get` and `set` alone). A connector list it kept from before
+ * (`house.connectors.<kind>.v1`) is stored only with every connection's bots and access in the fail-closed shape: those
+ * are Household's.
+ */
+export interface PluginKv {
+  get(key: string): string | undefined;
+  /** A key of at most `KV_KEY_MAX` printable characters, a value of at most `KV_VALUE_MAX_BYTES`. */
+  set(key: string, value: string): void;
+  delete(key: string): void;
+  /** The rows under `prefix`, in key order, at most `KV_LIST_MAX`. */
+  list(prefix: string): { key: string; value: string }[];
+}
+
 /** One step of a plugin's own schema (B14, owner `<id>`): SQL, or code given its database. Synchronous. */
 export type PluginMigration = string | ((db: PluginSql) => undefined);
 
@@ -306,6 +327,8 @@ export interface PluginContext {
   readonly hostEnv?: Readonly<Record<string, string>>;
   /** Grant `storage`: Household's database, its own tables only; refused once this activation ends. */
   readonly storage?: PluginSql;
+  /** Grant `storage`: Household's key-value records, its own keys and those granted to it (`PluginKv`). */
+  readonly kv?: PluginKv;
   /** Grant `listen` or `outbound`: what each of them gives (`PluginNet`). */
   readonly net?: PluginNet;
 }
