@@ -351,6 +351,17 @@ test("a feature that is an installed plugin's switch: known while the config wan
   ]);
 });
 
+test("the bundled plugins' switches as v0.21.0's `house features` wrote them (memory: true): known while on, said to be the plugin's while off", async () => {
+  const { paths, config } = await setup(healthy);
+  await house(config);
+  await config.setHouseFeatures("work", { features: { memory: true, httpChannels: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }, ["memory", "httpChannels"]);
+  const featureWarnings = async () => (await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb })).filter((finding) => finding.warning && finding.text.includes("feature")).map((finding) => finding.text);
+  expect(await featureWarnings()).toEqual([]);
+  writeFileSync(paths.configFile, `plugins:\n  memory:\n    enabled: false\n${await Bun.file(paths.configFile).text()}`);
+  chmodSync(paths.configFile, 0o600);
+  expect(await featureWarnings()).toEqual(["workspace work: feature 'memory' is plugin Memory's switch; the plugin is off: it is kept as written, and applies once the plugin is on"]);
+});
+
 test("an HTTP endpoint with no daemon to ask: read as the bundled HTTP channel plugin reads it while the config wants it on; off, it and its owner are said to need it", async () => {
   const { paths, config, check } = await setup(healthy);
   await house(config);
