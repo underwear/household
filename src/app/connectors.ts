@@ -4,13 +4,13 @@
  * (`app/<kind>-connector…`), not in the daemon.
  */
 import type { FailClosedShape } from "../core/connector-lists";
-import { connectionRemovedDetail, type ApprovalOperationDescriptor } from "../core/approval-records";
+import { ASKED_CHANGE, ASKED_EMAIL, askedFor, connectionRemovedDetail, type ApprovalOperationDescriptor } from "../core/approval-records";
 import type { ConnectorSummary } from "../core/connectors";
 import { HouseholdError } from "../core/errors";
 import type { House } from "../core/household";
 import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
-import type { StoredApproval } from "../infra/approval-store";
+import { basisPreview, type StoredApproval } from "../infra/approval-store";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorProvider, ConnectorWrites } from "./connector-writes";
@@ -123,11 +123,11 @@ export type ConnectorService = Omit<Connector, "provider" | "label">;
  * Why a change waiting from the run before can't wait on (`restoredCheck`): the connection it was asked on is gone
  * (disconnected while Household was stopped), its connector working and sure of it. Undefined otherwise.
  */
-export function connectionGone(connectors: readonly Connector[], record: Pick<StoredApproval, "provider" | "house" | "connection" | "keyNamespace">): string | undefined {
+export function connectionGone(connectors: readonly Connector[], record: Pick<StoredApproval, "provider" | "house" | "connection" | "keyNamespace" | "basis">): string | undefined {
   const kind = connectors.find((each) => `connector:${each.provider}` === record.provider);
   if (!kind || record.connection === undefined) return undefined;
   if (kind.connected?.(record.house, record.connection) !== false) return undefined;
-  return connectionRemovedDetail(kind.provider === "mail" ? "email" : kind.label, "disconnected", record.keyNamespace === "smtp" ? "email" : "change");
+  return connectionRemovedDetail(kind.provider === "mail" ? "email" : kind.label, "disconnected", askedFor(basisPreview(record), record.keyNamespace === "smtp" ? ASKED_EMAIL : ASKED_CHANGE));
 }
 
 /** A service and what the daemon reaches it by (tests make a kind over fakes with it). */

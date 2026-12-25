@@ -319,6 +319,10 @@ test("the start's check of a change from before: its connection gone cancels it,
     expect(connectionGone(connectors, { provider: "connector:whatsapp", house: "home", connection: "x", keyNamespace: "writes" })).toBeUndefined();
     // An email: said as one, its connector in a sentence's words.
     expect(connectionGone(connectors, { provider: "connector:mail", house: "home", connection: "mail-9", keyNamespace: "smtp" })).toBe("its email account was disconnected, so this email was cancelled; nothing was sent.");
+    // A Gmail send (a change's record whose card asks to send an email): said as an email, as its card does.
+    const gmail = JSON.stringify({ preview: { kind: "message", what: "an email", to: "Ann", text: "Hi", shown: [] }, content: {} });
+    base.store.set("house.connectors.google.v1", JSON.stringify([{ id: "google-1", house: "home", pets: ["alice"] }]));
+    expect(connectionGone(connectors, { provider: "connector:google", house: "home", connection: "google-2", keyNamespace: "writes", basis: gmail })).toBe("its Google account was disconnected, so this email was cancelled; nothing was sent.");
     health.degrade(connectorKey("slack"), "connector Slack", "it could not be started");
     expect(connectionGone(connectors, record("slack-2"))).toBeUndefined();
   } finally { for (const connector of connectors) connector.stop(); }

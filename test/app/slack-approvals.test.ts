@@ -9,6 +9,7 @@ import { ConnectorWrites, connectorWriteResult, oldCardClosing, type ApprovalCar
 import { SlackConnectors } from "../../src/app/slack-connectors";
 import { SLACK_READ_SCOPES, SLACK_WRITE_SCOPES } from "../../src/core/slack-connectors";
 import type { House } from "../../src/core/household";
+import { asSentence } from "../../src/core/approvals";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
 import { basisBlobs, EXPORTED_DETAIL, runLineageFile, scrubExportedApprovals } from "../../src/infra/approval-store";
 import type { SlackFetch } from "../../src/infra/slack/client";
@@ -121,7 +122,8 @@ test("restart: a Slack upload waiting stays waiting, its file a blob; decided wh
 }, 15_000);
 
 test("a Slack connection disconnected while a change waits cancels it saying so: on its record, its card and to its bot, in this run and after a restart; nothing sent", async () => {
-  const GONE = "its Slack account was disconnected, so this change was cancelled; nothing was done.";
+  // A message: said as one (what its card asks to send), never «this change»; to its bot, a sentence of its own.
+  const GONE = "its Slack account was disconnected, so this Slack message was cancelled; nothing was sent.";
   const dir = tempDir();
   const lines: string[] = [];
   const settled = (_caller: unknown, write: ConnectorWriteView) => void lines.push(connectorWriteResult(write, new Date()).line);
@@ -131,7 +133,7 @@ test("a Slack connection disconnected while a change waits cancels it saying so:
   const call = first.slack.request(caller, id, "chat.postMessage", { channel: "C123", text: "Hi" }, undefined, "gone-1");
   const asked = await first.pending();
   first.slack.disconnect("home", id);
-  expect(String(await within(call))).toContain(GONE);
+  expect(String(await within(call))).toContain(`). ${asSentence(GONE)} Do not retry`);
   expect(first.store.approvals.get(asked.id)).toMatchObject({ state: "cancelled", detail: GONE });
   expect(lines).toEqual([`Not sent: ${GONE}`]);
   // Asked again on a new connection, then Household restarts: the change waits on, on a fresh card.
@@ -155,7 +157,7 @@ test("a Slack connection disconnected while a change waits cancels it saying so:
 });
 
 test("connecting the same Slack account again cancels what waits on the connection it replaces, saying so; nothing is sent", async () => {
-  const AGAIN = "its Slack account was connected again, so this change was cancelled; nothing was done. Ask again.";
+  const AGAIN = "its Slack account was connected again, so this Slack message was cancelled; nothing was sent. Ask again.";
   const lines: string[] = [];
   const s = run(tempDir(), { ask: () => new Promise(() => {}), settled: (_caller, write) => void lines.push(connectorWriteResult(write, new Date()).line) });
   s.claim();
@@ -164,7 +166,7 @@ test("connecting the same Slack account again cancels what waits on the connecti
   const asked = await s.pending();
   const again = await s.connect();
   expect(again).not.toBe(id);
-  expect(String(await within(call))).toContain(AGAIN);
+  expect(String(await within(call))).toContain(asSentence(AGAIN));
   expect(s.store.approvals.get(asked.id)).toMatchObject({ state: "cancelled", detail: AGAIN });
   expect(lines).toEqual([`Not sent: ${AGAIN}`]);
   expect(s.sends()).toEqual([]);
