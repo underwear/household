@@ -2677,6 +2677,26 @@ test("a message's ref is its channel's own (D11): another channel's message unde
   } finally { delivery.stop(); }
 });
 
+test("a refused message is a repeat only of one refused through the same channel; a message with no place (a helper's task) of one with none", async () => {
+  const { delivery, pet, store } = setup();
+  try {
+    await delivery.hold("work", "sibling");
+    delivery.setPets([], [pet]);
+    const [dm, other] = ["pet:sibling@telegram-private:1", "pet:sibling@slack-private:T1:D1"];
+    const reject = (place: string) => delivery.reject("work", "sibling", { text: "<household-header>", origin: "chat", ref: "r1" as MessageRef, place });
+    expect(reject(dm)).toBe(true);
+    expect(reject(other)).toBe(true); // another channel's under the same ref: not a repeat
+    expect(reject(dm)).toBe(false); // the same channel's: a repeat, dropped
+    expect(store.byRef("work", "r1" as MessageRef, "slack-private:T1:D1")).toMatchObject({ status: "rejected" });
+    // A helper's task (`house_send`, no place): a repeat of one with no place only, never of a chat message's ref.
+    const task = (text: string) => delivery.send("work", "sibling", { text, origin: "internal", ref: "sideworker-task:helper:1" as MessageRef });
+    delivery.send("work", "sibling", { text: "a chat message", origin: "chat", ref: "sideworker-task:helper:1" as MessageRef, place: dm });
+    task("do the task");
+    task("do the task, again");
+    expect(store.unfinished("work", "sibling").map((message) => message.text)).toEqual(["a chat message", "do the task"]);
+  } finally { delivery.stop(); }
+});
+
 test("a resume meant for a restart never lets an unavailable bot's queue out", async () => {
   const { delivery, pet, sent, send } = setup();
   try {

@@ -1,5 +1,5 @@
 import type { DialogKind, ToolAction, TurnProgress } from "../core/agent-events";
-import { RateLimited, StatusGone, type Channel, type MessageRef, type Place, type PostRef, type StatusView } from "../core/channel";
+import { RateLimited, refShaped, StatusGone, type Channel, type MessageRef, type Place, type PostRef, type StatusView } from "../core/channel";
 import { parsePlaceKey } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
 import { oneLine } from "../core/excerpt";
@@ -544,7 +544,10 @@ export class Live {
       if (live.ref) {
         await channel.editStatus(live.ref, view);
       } else {
-        live.ref = await channel.postStatus(place, view);
+        const posted = await channel.postStatus(place, view);
+        // A ref Household refuses (`refShaped`): nothing on the post could be pressed; it is given up as one that can never work.
+        if (!refShaped(posted)) throw new StatusGone("the channel gave it a reference Household refuses");
+        live.ref = posted;
         this.owned.set(postKey(live, live.ref), live);
       }
       live.shown = text;

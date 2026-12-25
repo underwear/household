@@ -79,6 +79,18 @@ test("while working: one line with the stop button, edited only when it changes;
   expect(live.owns("work", "c", "status-1" as PostRef)).toBeUndefined();
 });
 
+test("a status post its channel gives a ref Household refuses (a control character in it) is given up: nothing on it can be pressed", async () => {
+  const { live, channel, start, tool, tick, errors } = setup();
+  const bad = "\u001fc\u001fstatus-1" as PostRef;
+  const post = channel.postStatus.bind(channel);
+  channel.postStatus = async (place, view) => { await post(place, view); return bad; };
+  start();
+  tool("c1", "Working");
+  await tick(0);
+  expect(live.owns("work", "c", bad)).toBeUndefined();
+  expect(errors.filter((line) => line.includes("reference Household refuses"))).toHaveLength(1);
+});
+
 test("a turn that only answers, or finishes before its first post goes out, gets no post at all", async () => {
   const { live, channel, start, on, tick } = setup();
   start();

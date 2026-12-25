@@ -4,7 +4,7 @@ import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
 import { withFiles, type OutgoingAttachment, type Attachment } from "../core/attachment";
-import { DownloadRefused, QUEUED_UNAVAILABLE, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
+import { DownloadRefused, QUEUED_UNAVAILABLE, refShaped, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
 import { audienceOf, defaultPet, homeChannel, inboxKey, channelKey, channelName, channelsOf, parsePlaceKey, petPlaceKey, type ChannelConfig } from "../core/channels";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -225,6 +225,19 @@ function textOf(message: InboundMessage): string {
  */
 const postKey = (house: string, channel: string, ref: string) => JSON.stringify([house, channel, ref]);
 
+/** The refs a message names: its own, and the message or post it edits, replies to, presses or reacts on. */
+function refsOf(message: InboundMessage): unknown[] {
+  switch (message.kind) {
+    case "text": return [message.ref, message.edits, message.replyTo].filter((ref) => ref !== undefined);
+    case "choice": return [message.ref, message.answersTo];
+    case "reaction": return [message.ref, message.on];
+    case "unsupported": return [message.ref];
+  }
+}
+
+/** What a post whose channel gave a ref Household refuses (`refShaped`) is failed with: after it went out, never kept. */
+const REF_REFUSED = "the channel gave this post a reference Household refuses (control characters): it is not kept, and nothing on it can be answered";
+
 /** Adds to a set or map, dropping the oldest entries beyond MAX_CARDS. */
 function keep<K>(entries: Set<K> | Map<K, unknown>, key: K, add: () => void): void {
   entries.delete(key);
@@ -333,6 +346,8 @@ export class Chat {
   private readonly endedCards = new Set<string>();
   /** Presses through a channel on a post another channel made, logged this run (`postKey`): each once. */
   private readonly strayPresses = new Set<string>();
+  /** Channels (`house/key`) that gave a message with a ref Household refuses, logged this run: each once. */
+  private readonly badRefs = new Set<string>();
   /**
    * Where each pet's open dialogs are asked (by `house/pet`, then by board): each one's channel key and the place its
    * cards show in (`physicalPlace`). The owner's words in a place answer only the dialog asked there; each goes when
@@ -576,11 +591,13 @@ export class Chat {
 ${item.text}${item.url ? "\n\n" + item.url : ""}`;
     const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     // From outside: its inbox on top and its text quoted, as a channel shows such (`inboxPost`); else Household's notice.
-    const refs = inbox.delivery === "silent" ? [] : spot.channel.inboxPost
+    const posted = inbox.delivery === "silent" ? [] : spot.channel.inboxPost
       ? await spot.channel.inboxPost(place, { inbox: inbox.title, title: item.title, text: item.text, ...(item.url ? { url: item.url } : {}) })
       : await spot.channel.notice(place, `<b>${escape(inbox.title)} · ${escape(item.title)}</b>
 
 ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "html");
+    if (!posted.every(refShaped)) throw new HouseholdError(REF_REFUSED);
+    const refs: PostRef[] = posted;
     // Its inbox's facts as a delivery's header shows them (`deliverInbox`): the history a bot reads names the inbox the same way.
     const shown = { inbox: inbox.name, source: inbox.source.kind, inboxTitle: inbox.title, eventTitle: item.title, ...(item.occurredAt ? { occurredAt: item.occurredAt } : {}) };
     // Each subscriber in the life it had when the event went out: one replaced meanwhile gets none of it.
@@ -1577,6 +1594,15 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const config = configured?.channels.find((candidate) => channelKey(candidate) === key);
     // A channel that is closing (a reload took it away or replaced it) hears no more.
     if (!configured || !config || !this.channels.accepts(house, key, channel)) return this.events.info(`workspace ${house}: a ${message.kind} through channel ${key}, which is closing, was dropped`);
+    // A ref with a control character is no channel's (`refShaped`): dropped before anything looks it up, said once.
+    if (!refsOf(message).every(refShaped)) {
+      const said = `${house}/${key}`;
+      if (!this.badRefs.has(said)) {
+        keep(this.badRefs, said, () => this.badRefs.add(said));
+        this.events.error(`workspace ${house}: channel ${channelName(this.known.kinds(), config)} gave a message whose reference Household refuses (control characters): dropped, and any more like it`);
+      }
+      return;
+    }
     // Household's id of the channel: what it names (a post pressed, a message replied to, reacted on or edited) is
     // looked up among its own posts and messages only, never another channel's under the same ref (D11).
     const id = this.records.channelId(house, key);
@@ -1855,7 +1881,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   private async rejected(house: string, pet: string, spot: { channel: Channel; place: Place }, message: InboundMessage): Promise<void> {
     const rejected = postKey(house, parsePlaceKey(spot.place.id)?.channel ?? "", message.ref);
     keep(this.rejectedRefs, rejected, () => this.rejectedRefs.add(rejected));
-    if (!this.delivery.reject(house, pet, { text: textOf(message), origin: "chat", ref: message.ref })) return;
+    if (!this.delivery.reject(house, pet, { text: textOf(message), origin: "chat", ref: message.ref, place: spot.place.id })) return;
     this.events.error(`workspace ${house}: a ${message.kind} from ${message.from.ref} was rejected by the security system: it carries a Household tag`);
     await this.noticeIn(house, pet, spot, REJECTED, [message.ref]);
   }
@@ -1897,6 +1923,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   private posted(house: string, pet: Bound, place: Place, refs: PostRef[], sender: { kind: "household" }, text: string, kind: HouseholdKind, extra?: PostLook): ChatRecord;
   private posted(house: string, pet: Bound, place: Place, refs: PostRef[], sender: Extract<ChatSender, { kind: "pet" }>, text: string, outgoing?: ChatRecord["outgoing"]): ChatRecord;
   private posted(house: string, pet: Bound, place: Place, refs: PostRef[], sender: ChatSender, text: string, more?: HouseholdKind | ChatRecord["outgoing"], extra?: PostLook): ChatRecord {
+    if (!refs.every(refShaped)) throw new HouseholdError(REF_REFUSED);
     const still = this.bind(house, pet.name).life === pet.life;
     const whose = still ? pet.name : "";
     const journals = sender.kind === "pet" && still ? [pet.name] : [];

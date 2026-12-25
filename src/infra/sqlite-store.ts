@@ -39,7 +39,8 @@ export interface MessageStore {
   /**
    * The newest message of the house that is `ref` or an edit of it, with the pet it went to. `channel` (a channel's
    * key): only a message written in one of that channel's places (refs are the channel's own: another channel may
-   * mint the same); left out, any (a message with no place: a cron's, a helper's task).
+   * mint the same); left out, only a message in no channel's place (none: a cron's, a helper's task, a reaction on
+   * nothing known).
    */
   byRef(house: string, ref: MessageRef, channel?: string): (Message & { pet: string }) | undefined;
   /** A pet's messages not answered or failed yet, oldest first. */
@@ -269,7 +270,9 @@ export interface ChatRow {
  * A post's ref as `chat_refs` keeps it when another channel's record has that ref already (`indexRef`): under its own
  * channel's name (Household's id), behind a separator no channel's ref starts with. Never shown, never parsed.
  */
-const scopedRef = (channel: string, ref: string) => `\u001f${channel}\u001f${ref}`;
+const scopedRef = (channel: string, ref: string) => `${SCOPE}${channel}${SCOPE}${ref}`;
+/** The separator of `scopedRef`: a control character, which no channel's ref may carry (`refShaped`). */
+const SCOPE = "\u001f";
 
 /** A look as the column keeps it: NULL when it says nothing. */
 const lookColumn = (look: PostLook | undefined): string | null => (look && Object.keys(look).length > 0 ? JSON.stringify(look) : null);
@@ -448,7 +451,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   byRef(house: string, ref: MessageRef, channel?: string): (Message & { pet: string }) | undefined {
     // A place key names its channel after its first `@` (`parsePlaceKey`).
     const row = channel === undefined
-      ? this.db.query<Row, [string, string, string]>("SELECT * FROM messages WHERE house = ? AND (ref = ? OR edits = ?) ORDER BY id DESC LIMIT 1").get(house, ref, ref)
+      ? this.db.query<Row, [string, string, string]>("SELECT * FROM messages WHERE house = ? AND (ref = ? OR edits = ?) AND (place IS NULL OR instr(place, '@') = 0) ORDER BY id DESC LIMIT 1").get(house, ref, ref)
       : this.db.query<Row, [string, string, string, string]>(
         "SELECT * FROM messages WHERE house = ? AND (ref = ? OR edits = ?) AND instr(place, '@') > 0 AND substr(place, instr(place, '@') + 1) = ? ORDER BY id DESC LIMIT 1",
       ).get(house, ref, ref, channel);
@@ -536,6 +539,12 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
    * (`scopedRef`), so neither channel's post takes the other's place. The same channel's: the first stays, as ever.
    */
   private indexRef(house: string, channel: string | null, ref: string, key: number): void {
+    // A ref in the separator's form (no channel's: refused at the boundary) is kept only under its channel's name, never
+    // as it is, so it can never stand in for another channel's kept form.
+    if (ref.startsWith(SCOPE)) {
+      this.db.run("INSERT OR IGNORE INTO chat_refs (house, ref, record) VALUES (?, ?, ?)", [house, scopedRef(channel ?? "", ref), key]);
+      return;
+    }
     const taken = this.db.query<{ record: number; channel: string | null }, [string, string]>(
       "SELECT chat_refs.record, chat_messages.channel_id AS channel FROM chat_refs LEFT JOIN chat_messages ON chat_messages.id = chat_refs.record WHERE chat_refs.house = ? AND chat_refs.ref = ?",
     ).get(house, ref);
@@ -612,6 +621,12 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
    * (Household's id) when given, by its ref as kept or under its channel's name (`indexRef`).
    */
   private keyOf(house: string, ref: string, channel?: string): number | undefined {
+    // One in the separator's form is found only as `indexRef` kept it: under its channel's name.
+    if (ref.startsWith(SCOPE)) {
+      return channel === undefined ? undefined : this.db.query<{ record: number }, [string, string, string]>(
+        "SELECT chat_refs.record FROM chat_refs JOIN chat_messages ON chat_messages.id = chat_refs.record WHERE chat_refs.house = ? AND chat_refs.ref = ? AND chat_messages.channel_id = ?",
+      ).get(house, scopedRef(channel, ref), channel)?.record;
+    }
     if (channel === undefined) return this.db.query<{ record: number }, [string, string]>("SELECT record FROM chat_refs WHERE house = ? AND ref = ?").get(house, ref)?.record;
     return this.db.query<{ record: number }, [string, string, string, string]>(
       `SELECT chat_refs.record FROM chat_refs JOIN chat_messages ON chat_messages.id = chat_refs.record
