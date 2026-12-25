@@ -1,4 +1,5 @@
-import { openSync } from "node:fs";
+import { closeSync, mkdirSync, openSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 
 /** How long `house onboard` waits for a Household it started in the background to answer, and how often it asks. */
@@ -32,19 +33,31 @@ export async function ensureDaemon({ up, start, log, say, timeoutMs = START_WAIT
     await wait(ASK_EVERY_MS);
     if (await up()) return;
   }
-  throw new HouseholdError(`Household did not answer within ${Math.round(timeoutMs / 1000)} s of starting in the background (its log: ${log}): run \`house start\` in another terminal, then run \`house onboard\` again; what is set up so far is kept`);
+  // Not told to start another: the one started may still be coming up, and a second would meet its lock.
+  throw new HouseholdError(`Household did not answer within ${Math.round(timeoutMs / 1000)} s of starting in the background: it may still be starting: check \`house status\`, or see its log: ${log}; then run \`house onboard\` again (what is set up so far is kept)`);
 }
 
+/** Where a Household started in the background by `house onboard` writes what it says. */
+export const daemonLog = (stateDir: string) => join(stateDir, "daemon.log");
+
+/** What `startDetached` spawns with: Bun's own (`Bun.spawn`), or a test's. */
+export type Spawner = (command: string[], options: { stdin: "ignore"; stdout: number; stderr: number; env: Record<string, string | undefined>; detached: true }) => { unref(): void };
+
 /**
- * `house start` as this command was run (the compiled `house`, or `bun <main.ts>` in a checkout), detached from this
- * terminal, its output appended to `log`: Household runs on after `house onboard` ends.
+ * `house start` as this command was run (the compiled `house` as `[execPath, "start"]`, or in a checkout
+ * `[bun, <main.ts, absolute>, "start"]`), detached from this terminal, its output appended to its log in the state folder
+ * (made first, 0700, as `house start` makes it, on a first run; the log 0600): Household runs on after `house onboard` ends.
  */
-export function startDetached(execPath: string, argv: readonly string[], env: Record<string, string | undefined>, log: string): void {
+export function startDetached({ execPath, argv, env, stateDir, spawn = (command, options) => Bun.spawn(command, options) }: { execPath: string; argv: readonly string[]; env: Record<string, string | undefined>; stateDir: string; spawn?: Spawner }): void {
   const script = argv[1];
-  const command = script && /\.[cm]?[jt]s$/.test(script) ? [execPath, script, "start"] : [execPath, "start"];
-  const out = openSync(log, "a", 0o600);
-  const child = Bun.spawn(command, { stdin: "ignore", stdout: out, stderr: out, env, detached: true });
-  child.unref();
+  const command = script && /\.[cm]?[jt]s$/.test(script) ? [execPath, resolve(script), "start"] : [execPath, "start"];
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const out = openSync(daemonLog(stateDir), "a", 0o600);
+  try {
+    spawn(command, { stdin: "ignore", stdout: out, stderr: out, env, detached: true }).unref();
+  } finally {
+    closeSync(out);
+  }
 }
 
 /** A bundled plugin as the CLI reads it (`readBundled`): what `pluginSetupPath` asks of it. */
@@ -61,3 +74,13 @@ export const pluginSetupPath = (plugins: readonly SetupPlugin[], ensure: () => P
   await ensure();
   return `/api/plugins/${encodeURIComponent(plugin.id)}/setup/${what}`;
 };
+
+/**
+ * What `house onboard` asks of a running Household, wired (main.ts): `ensure`, a Household that answers, started in the
+ * background by `start` when none does (`ensureDaemon`), never in this process; and `setupPath`, a plugin's setup path,
+ * that Household brought up first (`pluginSetupPath`).
+ */
+export function onboardingDaemon({ plugins, up, start, log, say }: { plugins: readonly SetupPlugin[]; up(): Promise<boolean>; start(): void; log: string; say(text: string): void }) {
+  const ensure = () => ensureDaemon({ up, start, log, say });
+  return { ensure, setupPath: pluginSetupPath(plugins, ensure) };
+}

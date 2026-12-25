@@ -1,6 +1,5 @@
 #!/usr/bin/env bun
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
 import { cliArgs, normalizeCommand, operands } from "./terminology";
 import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
@@ -40,7 +39,7 @@ import { onboard } from "./onboard";
 import { update } from "./update";
 import { consoleTerminal, hiddenLine } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
-import { ensureDaemon, pluginSetupPath, startDetached } from "./background-daemon";
+import { daemonLog, onboardingDaemon, startDetached } from "./background-daemon";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
@@ -193,9 +192,10 @@ async function startOnboarding(paths: Paths, config: ConfigStore, sources: reado
   const daemonUp = async () => (await callControl(paths.socket, "/status")) !== undefined;
   // What onboarding asks of a running Household (a plugin's setup, a Claude sign-in's VM): one started in the background
   // when none answers, never in this process, which onboarding still needs.
-  const log = join(paths.stateDir, "daemon.log");
-  const ensure = () => ensureDaemon({ up: daemonUp, start: () => startDetached(process.execPath, process.argv, process.env, log), log, say });
-  const setupPath = pluginSetupPath(read, ensure);
+  const { ensure, setupPath } = onboardingDaemon({
+    plugins: read, up: daemonUp, log: daemonLog(paths.stateDir), say,
+    start: () => startDetached({ execPath: process.execPath, argv: process.argv, env: process.env, stateDir: paths.stateDir }),
+  });
   // Core's kinds' checks and the plugins' as they describe them (a token's shape): the daemon asks the service.
   const checks = () => new Map([...channelChecks(), ...registry.checks()]);
   const ref = (household: Household, house: string, index: number) => config.channelRef(household, house, index);
