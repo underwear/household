@@ -112,6 +112,8 @@ export interface WebRoutesDeps {
   pluginRoutes?: (request: Request, surface: "admin" | "cli") => Promise<Response | undefined>;
   /** The plugins' own owner routes (`pluginOwnerApi`), under each one's place: behind the same sign-in as every `/api/` path. */
   pluginOwnerApi?: (request: Request) => Promise<Response | undefined>;
+  /** The messenger plugins' setup, served by core at `/api/plugins/<id>/setup/*` (`messengerSetupRoutes`): before their own routes. */
+  setupRoutes?: (request: Request) => Promise<Response | undefined>;
   previews?: Pick<Previews, "list" | "close">;
   sideworkers?: Pick<Sideworkers, "list" | "closeForOwner" | "expanded">;
   auth: WebAuth;
@@ -1396,7 +1398,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /** An API request's answer: its route's, or the failure its error stands for. */
   async function answer(request: Request, path: string, surface: "admin" | "cli" = "admin"): Promise<Response> {
     try {
-      return await deps.connectorRoutes?.(request) ?? await deps.scoutRoutes?.(request) ?? await deps.chatRoutes?.(request) ?? await deps.approvalRoutes?.(request, surface) ?? await deps.pluginRoutes?.(request, surface) ?? await deps.pluginOwnerApi?.(request) ?? await api(request, path);
+      return await deps.connectorRoutes?.(request) ?? await deps.scoutRoutes?.(request) ?? await deps.chatRoutes?.(request) ?? await deps.approvalRoutes?.(request, surface) ?? await deps.pluginRoutes?.(request, surface) ?? await deps.setupRoutes?.(request) ?? await deps.pluginOwnerApi?.(request) ?? await api(request, path);
     } catch (error) {
       if (error instanceof InstructionFileError) return failure(error.status, error.message);
       if (error instanceof CronError) return failure(error.status, error.message);

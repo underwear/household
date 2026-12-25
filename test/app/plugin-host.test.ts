@@ -1124,6 +1124,18 @@ describe("the frozen messenger contract (messenger@1) on the host", () => {
   const wanted = (house: House): WantedChannel[] => [{ id: "work/room-chat:lobby", house, key: "room-chat:lobby", config: { kind: "room-chat", token: "t", chat: "lobby", pets: ["sibling"] } }];
   const work = { name: "work", pets: [{ name: "sibling" }], channels: [], features: {}, people: { owners: [] } } as unknown as House;
 
+  test("a messenger's setup has only watch, checkChat, botName and resolveChat, each a function", async () => {
+    const plugin = (id: string, setup: unknown) => bundled(id, { activate: () => ({ messenger: { reconcile: () => new Map(), setup } }) }, { grants: ["messenger"], provides: {} });
+    const { host } = setup({ bundled: [plugin("odd", { guess: async () => "x" }), plugin("half", { botName: "@bot" }), plugin("fine", { botName: async () => "@bot" })] });
+    await start(host, on("odd", "half", "fine"));
+    expect([view(host, "odd").reason, view(host, "half").reason, view(host, "fine").state]).toEqual([
+      expect.stringContaining('its messenger\'s setup has "guess", which is none of watch, checkChat, botName and resolveChat'),
+      expect.stringContaining("its messenger's setup's botName is not a function"),
+      "active",
+    ]);
+    expect([host.messengerSetup("fine") !== undefined, host.messengerSetup("odd"), host.messengerSetup("nobody")]).toEqual([true, "failed", undefined]);
+  });
+
   test("a channel with the host's own input (`host`) is refused: only Household's own channels have one", async () => {
     const stateDir = tempDir();
     const records = new MemoryRecords();

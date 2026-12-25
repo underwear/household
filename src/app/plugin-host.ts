@@ -7,7 +7,7 @@ import { z } from "zod";
 import { brandOf, HouseholdError } from "../core/errors";
 import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel } from "../core/channel";
 import { DoneThen, MayHaveHappened, NotDone } from "../core/approval-records";
-import { channelName, inboxKey, parsePlaceKey, petPlaceKey, topicPlaceKey, type ChannelKindSpec } from "../core/channels";
+import { channelName, inboxKey, parsePlaceKey, petPlaceKey, shownChatTitle, topicPlaceKey, type ChannelKindSpec } from "../core/channels";
 import { profileOf } from "../core/agent-profile";
 import { credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { timerMs } from "../core/clock";
@@ -22,7 +22,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type PluginConnection, type Contributions, type Described, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -557,7 +557,14 @@ function copyContributions(raw: unknown): Contributions {
     if (key === "tools") out.tools = { tools: bound(value, "tools") };
     else if (key === "context") out.context = { read: bound(value, "read") };
     else if (key === "botData") out.botData = { archive: bound(value, "archive"), purge: bound(value, "purge"), holds: bound(value, "holds") };
-    else if (key === "messenger") out.messenger = { reconcile: bound(value, "reconcile") };
+    else if (key === "messenger") {
+      const setup: unknown = value && typeof value === "object" ? (value as Record<string, unknown>).setup : undefined;
+      // Its setup's members read once, bound; anything else of it kept by name, for the check to refuse.
+      const setupCopy = setup === undefined ? undefined : setup && typeof setup === "object"
+        ? Object.fromEntries(propertyNames(setup).map((name) => [name, SETUP_MEMBERS.has(name) ? bound(setup, name) : (setup as Record<string, unknown>)[name]]))
+        : setup;
+      out.messenger = { reconcile: bound(value, "reconcile"), ...(setupCopy === undefined ? {} : { setup: setupCopy }) };
+    }
     else if (key === "prompt") {
       // Line ends as one: a CR (alone or before a line feed) is a line break, before its text is checked.
       const lines = (field: unknown) => (typeof field === "string" ? field.replace(/\r\n?/g, "\n") : field);
@@ -605,6 +612,22 @@ function narrowed(entry: { manifest?: PluginManifest; described?: Described }, w
 
 /** The longest problem line a plugin's messenger may have logged and shown. */
 const MESSENGER_PROBLEM_MAX = 300;
+
+/** What a messenger's setup may have (`MessengerSetup`): each optional, each a function. */
+const SETUP_MEMBERS: ReadonlySet<string> = new Set(["watch", "checkChat", "botName", "resolveChat"]);
+
+/** A messenger's setup as core serves it (`PluginHost.messengerSetup`): each member run as the plugin's code, what it gives checked. */
+export interface WrappedSetup {
+  /** The plugin's own kinds of channel: the only ones its setup is asked about. */
+  kinds: readonly string[];
+  watch?: MessengerSetup["watch"];
+  checkChat?(token: string, chat: string, kind: string): Promise<SetupChat>;
+  botName?(token: string, kind: string): Promise<string>;
+  resolveChat?(fields: Record<string, string>, member: string, kind: string): Promise<{ chat: string; owner: string; url: string }>;
+}
+
+/** One line of a plugin's setup's text as the owner may be shown it: printable, at most `max` characters; empty when it is not text. */
+const setupLine = (value: unknown, max: number) => (typeof value === "string" ? sanitizeDescription(value, max) : "");
 
 /** The members every `Channel` has (core/channel.ts): what a plugin's channel must have to be taken as one. */
 const CHANNEL_METHODS = ["isSender", "start", "stop", "post", "notice", "setChoices", "resolve", "delivered", "react"] as const;
@@ -1413,6 +1436,14 @@ export class PluginHost {
     if (given.context !== undefined && typeof given.context?.read !== "function") return "its context contribution has no read()";
     if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
     if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
+    const setup: unknown = given.messenger?.setup;
+    if (setup !== undefined) {
+      if (!setup || typeof setup !== "object") return "its messenger's setup is not an object of functions";
+      for (const [name, member] of Object.entries(setup)) {
+        if (!SETUP_MEMBERS.has(name)) return `its messenger's setup has ${JSON.stringify(name.slice(0, 40))}, which is none of watch, checkChat, botName and resolveChat`;
+        if (member !== undefined && typeof member !== "function") return `its messenger's setup's ${name} is not a function`;
+      }
+    }
     if (given.prompt !== undefined && (typeof given.prompt?.title !== "string" || typeof given.prompt?.text !== "string" || !["bot", "bot-and-helpers"].includes(given.prompt?.for))) return "its prompt needs a title, a text and whom it is for (`bot` or `bot-and-helpers`)";
     if (given.prompt !== undefined && (!/^[^\p{Cc}\p{Cf}]{1,80}$/u.test(given.prompt.title) || !given.prompt.title.trim() || !given.prompt.text.trim() || given.prompt.text.length > PROMPT_MAX_CHARS || /(?:^|\n)[^\S\n]*(?:\n|$)/.test(given.prompt.text))) return `its prompt needs a title of one short line, and a text of at most ${PROMPT_MAX_CHARS} characters with no blank line`;
     if (given.prompt !== undefined && CORE_SECTION_TITLES.some((title) => title.toLowerCase() === given.prompt!.title.trim().toLowerCase())) return `its prompt's title ${given.prompt.title.trim()} is one of Household's own sections`;
@@ -1938,6 +1969,89 @@ export class PluginHost {
       },
     };
     return entry.messenger;
+  }
+
+  /**
+   * The setup of plugin `id`'s messenger (`Contributions.messenger.setup`, p4-design.md §4.9), as core serves it at
+   * `/api/plugins/<id>/setup/*`: each member run as the plugin's code under its activation (refused once it ends), for
+   * its own kinds only, what it gives checked and made plain text. "off" or "failed": installed, not on now; undefined:
+   * no such plugin, or one with no messenger setup.
+   */
+  messengerSetup(id: string): WrappedSetup | "off" | "failed" | undefined {
+    const entry = this.entries.get(id);
+    if (!entry?.manifest?.grants.includes("messenger")) return undefined;
+    const activation = entry.activation;
+    if (!activation?.gen.alive) return entry.state === "failed" ? "failed" : "off";
+    const setup = activation.contributions.messenger?.setup;
+    if (!setup) return undefined;
+    const { gen } = activation;
+    const kinds = (entry.described?.messenger?.kinds ?? []).map((kind) => kind.spec.kind);
+    const own = (kind: string) => { if (!kinds.includes(kind)) throw new HouseholdError(`plugin ${entry.label} sets up ${kinds.join(", ") || "no kind"}, not ${kind}`); };
+    const run = <T>(what: string, fn: () => T) => this.call(entry.id, gen, `its messenger's setup's ${what}`, fn);
+    const fail = (what: string) => new PluginFailure(entry.label, `its messenger's setup's ${what}`, entry.id);
+    const chatOf = (given: unknown, what: string): SetupChat => {
+      const chat = given && typeof given === "object" ? given as Record<string, unknown> : {};
+      const problems = Array.isArray(chat.problems) ? chat.problems.slice(0, 10).map((problem) => setupLine(problem, 300)).filter(Boolean) : undefined;
+      if (typeof chat.id !== "string" || !chat.id || chat.id.length > 200 || /[\p{Cc}\s]/u.test(chat.id) || !problems) throw fail(`${what} gave no chat (id, title, problems)`);
+      return { id: chat.id, title: shownChatTitle(typeof chat.title === "string" ? chat.title : ""), problems };
+    };
+    const wrapped: WrappedSetup = { kinds };
+    if (setup.watch) {
+      const watch = setup.watch;
+      wrapped.watch = async (token, options) => {
+        own(options.kind);
+        const said = (fn: () => void) => { if (gen.alive && !options.signal.aborted) fn(); };
+        const end: unknown = await run("watch", () => watch(token, {
+          kind: options.kind, group: options.group, signal: AbortSignal.any([options.signal, gen.controller.signal]), timeoutMs: options.timeoutMs,
+          onContact: (contact: SetupContact) => said(() => {
+            const id = contact && typeof contact === "object" ? contact.id : undefined;
+            if (typeof id !== "string" || !id || id.length > 200 || /[\p{Cc}\s]/u.test(id)) return;
+            const username = setupLine(contact.username, 100);
+            options.onContact({ id, name: setupLine(contact.name, 100) || id, ...(username ? { username } : {}) });
+          }),
+          onGroup: (chat: SetupChat) => said(() => { try { options.onGroup(chatOf(chat, "watch")); } catch { /* not a chat: nothing found */ } }),
+        }));
+        if (end !== "done" && end !== "timeout") throw fail("watch ended with neither done nor timeout");
+        return end;
+      };
+    }
+    if (setup.checkChat) {
+      const checkChat = setup.checkChat;
+      wrapped.checkChat = async (token, chat, kind) => { own(kind); return chatOf(await run("checkChat", () => checkChat(token, chat, kind)), "checkChat"); };
+    }
+    if (setup.botName) {
+      const botName = setup.botName;
+      wrapped.botName = async (token, kind) => {
+        own(kind);
+        const name = setupLine(await run("botName", () => botName(token, kind)), 100);
+        if (!name) throw fail("botName gave no name");
+        return name;
+      };
+    }
+    if (setup.resolveChat) {
+      const resolveChat = setup.resolveChat;
+      wrapped.resolveChat = async (fields, member, kind) => {
+        own(kind);
+        const given: unknown = await run("resolveChat", () => resolveChat({ ...fields }, member, kind));
+        const { chat, owner, url } = given && typeof given === "object" ? given as Record<string, unknown> : {};
+        const word = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 200 && !/[\p{Cc}\s]/u.test(value);
+        let link: URL | undefined;
+        try { link = typeof url === "string" && url.length <= 2000 ? new URL(url) : undefined; } catch { link = undefined; }
+        if (!word(chat) || !word(owner) || link?.protocol !== "https:") throw fail("resolveChat gave no chat, owner and https link");
+        return { chat: chat as string, owner: owner as string, url: link.href };
+      };
+    }
+    return wrapped;
+  }
+
+  /** The messenger setup of the plugin on that describes channel kind `kind` (`messengerSetup`), if any. */
+  setupFor(kind: string): WrappedSetup | undefined {
+    for (const entry of this.sorted()) {
+      if (!entry.described?.messenger?.kinds.some((each) => each.spec.kind === kind)) continue;
+      const setup = this.messengerSetup(entry.id);
+      return typeof setup === "object" ? setup : undefined;
+    }
+    return undefined;
   }
 
   /** The messengers of the plugins on, in id order: each the same object while it is on. */

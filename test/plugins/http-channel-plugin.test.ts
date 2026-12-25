@@ -333,6 +333,8 @@ test("upgrade: a household.yaml from before the HTTP channel was a plugin (an en
   expect((await house()).owners).toContainEqual(expect.objectContaining({ platform: "http", id: "homepod", problem: null }));
   const status = await callControl<StatusReport>(paths.socket, "/status");
   expect(status!.plugins).toEqual([{ id: "http-channel", label: "HTTP channel", state: "active", ports: [port] }]);
+  // Its messenger has no setup: the daemon's setup routes (core's, before a plugin's own routes) say so.
+  expect(await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "POST", path: "/api/plugins/http-channel/setup/bot-name", body: { house: "work", kind: "http-endpoint", token: TOKEN } })).toEqual({ status: 404, body: { error: "no messenger plugin http-channel with a setup" } });
   // Turned off: the port closes, the endpoint and its owner are kept, each said to need the plugin.
   expect((await callControl<{ status: number }>(paths.socket, "/api", { method: "POST", path: "/api/plugins/http-channel/disable" }))!.status).toBe(200);
   await until(async () => (await ask(TOKEN).then(() => "open", () => "closed")) === "closed");

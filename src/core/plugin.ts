@@ -410,6 +410,43 @@ export interface PluginRoute {
   handle(request: Request, params: Record<string, string>): Promise<Response>;
 }
 
+/** A person who wrote to a new bot first, as its messenger tells them: their id there (an owner's), their name, their handle. */
+export interface SetupContact {
+  id: string;
+  name: string;
+  username?: string;
+}
+
+/** A chat a new bot is in, and what still keeps it from being a channel of the kind asked (none: it is ready). */
+export interface SetupChat {
+  id: string;
+  title: string;
+  problems: string[];
+}
+
+/**
+ * A messenger's setup (p4-design.md §4.9): what connecting a new bot asks of its messenger, served by core at
+ * `/api/plugins/<id>/setup/*` for the plugin's own kinds only, each request's credential checked first by the kind's
+ * field check. Every member is optional; each resolves within its own bound, and what it gives is checked by core.
+ */
+export interface MessengerSetup {
+  /**
+   * Watches a new bot (`token`, a credential of a channel of `kind`) for the first person to write to it in private
+   * (`onContact`) and, with `group`, the group it is added to (`onGroup`), until `timeoutMs` or `signal`. It takes the
+   * bot's lock itself, as a reader for a while (`ctx.messenger.takeBot`), and gives way when told to.
+   */
+  watch?(token: string, options: { kind: string; group: boolean; signal: AbortSignal; timeoutMs: number; onContact(contact: SetupContact): void; onGroup(chat: SetupChat): void }): Promise<"done" | "timeout">;
+  /** What the chat `chat` the bot is in still needs to be a channel of `kind`. */
+  checkChat?(token: string, chat: string, kind: string): Promise<SetupChat>;
+  /** The bot's name as people find it in the messenger (an @username). */
+  botName?(token: string, kind: string): Promise<string>;
+  /**
+   * The chat of member `member` (their id on the platform) with the bot, from the channel's own fields as a form gives
+   * them (its tokens): the channel's chat, the member's id as an owner's, and an https link that opens the chat.
+   */
+  resolveChat?(fields: Record<string, string>, member: string, kind: string): Promise<{ chat: string; owner: string; url: string }>;
+}
+
 /** What `activate` gives back, as data: registered whole or not at all. Each needs its grant. */
 export interface Contributions {
   tools?: { tools(): PluginTool[] };
@@ -417,8 +454,8 @@ export interface Contributions {
   prompt?: { title: string; for: "bot" | "bot-and-helpers"; text: string };
   botData?: { archive?(bot: BotRef): { file: string; text: string } | undefined; purge(bot: BotRef): void; holds(house: string): string[] };
   routes?: PluginRoute[];
-  /** One call per messenger over all of its kinds' channels (`MessengerContribution`; `messenger@1`, frozen). */
-  messenger?: { reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, unknown> };
+  /** One call per messenger over all of its kinds' channels (`MessengerContribution`; `messenger@1`, frozen), and its setup. */
+  messenger?: { reconcile(wanted: readonly PluginWantedChannel[], reserved: ReadonlySet<number>): Map<string, unknown>; setup?: MessengerSetup };
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */
