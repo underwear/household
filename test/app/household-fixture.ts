@@ -29,6 +29,7 @@ export const FAKE_HARNESS = "fake-harness";
 export function fakeHarness(name = FAKE_HARNESS): AgentAdapter {
   return {
     name,
+    label: name,
     imageContext: `/adapters/${name}`,
     home: "/home/agent",
     env: ({ model }) => ({ MODEL: model }),

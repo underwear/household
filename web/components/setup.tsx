@@ -5,11 +5,10 @@ import { api, type BotListenStatus, type BotListenView, type KeyView, type Setup
 import { botPath, navigate, workspacePath } from "../router";
 import { ChoiceList, StepperField, TextField } from "./fields";
 import { Cell, Cluster, FormGrid, List, ListRow, Page, Panel, Stack } from "./layout";
-import { harnessLabel } from "./bots";
 import { Link } from "./link";
 import { Guide, useKeyConnect } from "./key-connect";
 import { petState } from "./bot-state";
-import { CHANNELS, DEFAULT_BOT, KEY_METHODS, PROVIDERS, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, suggestedBudget, type ChannelOption, type KeyMethod, type Provider } from "../../src/core/onboarding";
+import { CHANNELS, DEFAULT_BOT, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, suggestedBudget, type ChannelOption, type KeyMethod, type SetupCatalog } from "../../src/core/onboarding";
 
 /** The setup's steps, each with its own screens (listed under it in the stepper while it is the current one). */
 export const SETUP_STEPS = [
@@ -27,10 +26,10 @@ const freeName = (taken: string[], base: string) => {
   for (let n = 2; ; n++) if (!taken.includes(`${base}-${n}`)) return `${base}-${n}`;
 };
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-const providerLabel = (provider: string) => PROVIDERS.find((each) => each.id === provider)?.label ?? provider;
+const providerLabel = (setup: SetupCatalog, provider: string) => setup.providers.find((each) => each.id === provider)?.label ?? provider;
 
 /** The key chosen: one there is (or one a sign-in just saved), or one pasted here, saved with the rest. */
-export interface KeyDraft { name: string; provider: Provider; label: string; pasted?: string }
+export interface KeyDraft { name: string; provider: string; label: string; pasted?: string }
 export interface WorkspaceDraft { name: string; cpus: number; memoryMiB: number }
 /** The channel chosen, checked with its service: a Telegram bot waited on and its owner, or a Slack app and its owner. */
 export interface ChannelDraft {
@@ -49,6 +48,8 @@ export interface SetupProps {
   houses: WorkspaceView[];
   keys: KeyView[];
   agents: { name: string }[];
+  /** What setup offers for a model (from the harnesses' and sources' declarations). */
+  setup: SetupCatalog;
   host: HostCapacity;
   refresh: () => Promise<void>;
   /** Where to start (tests). */
@@ -59,10 +60,10 @@ export interface SetupProps {
  * Household · Setup: from nothing to a bot answering in a messenger, as `house onboard` does, one choice at a
  * time: what to choose, then how to get what that choice needs, then the field for it. The steps only gather and
  * check (a bot's token, its owner and group, a Slack DM); Review makes it all at once, with setup's own bot and one
- * reload. A ChatGPT sign-in is the exception: it saves its key as it ends. The stepper shows what was chosen; a step
+ * reload. A sign-in is the exception: it saves its key as it ends. The stepper shows what was chosen; a step
  * done opens again until it is all made.
  */
-export function SetupPage({ houses, keys, agents, host, refresh, initial = {} }: SetupProps) {
+export function SetupPage({ houses, keys, agents, setup, host, refresh, initial = {} }: SetupProps) {
   const [draft, setDraft] = useState<SetupDraft>(initial);
   const [made, setMade] = useState<{ house: WorkspaceView; channel?: ChannelDraft; applying: boolean }>();
   const done: Record<StepId, boolean> = { model: !!draft.key, workspace: !!draft.workspace, channel: draft.channel !== undefined, review: !!made };
@@ -80,7 +81,7 @@ export function SetupPage({ houses, keys, agents, host, refresh, initial = {} }:
   };
   const go = (sub: number) => setAt({ step: at.step, sub });
   const summary: Record<StepId, string | undefined> = {
-    model: draft.key && `${providerLabel(draft.key.provider)} · ${draft.key.name}`,
+    model: draft.key && `${providerLabel(setup, draft.key.provider)} · ${draft.key.name}`,
     workspace: draft.workspace && `${draft.workspace.name} · ${draft.workspace.cpus} vCPU · ${gib(draft.workspace.memoryMiB)}`,
     channel: draft.channel === null ? "Skipped" : draft.channel ? [draft.channel.label, draft.channel.bot].filter(Boolean).join(" · ") : undefined,
     review: undefined,
@@ -122,13 +123,13 @@ export function SetupPage({ houses, keys, agents, host, refresh, initial = {} }:
           </ol>
         </nav>
         <div className="setup-body">
-          {at.step === "model" && <ModelStep sub={at.sub} go={go} keys={keys} refresh={refresh} onDone={(key) => choose("model", "key", key)} />}
+          {at.step === "model" && <ModelStep sub={at.sub} go={go} keys={keys} setup={setup} refresh={refresh} onDone={(key) => choose("model", "key", key)} />}
           {at.step === "workspace" && <WorkspaceStep houses={houses} host={host} chosen={draft.workspace} onDone={(workspace) => choose("workspace", "workspace", workspace)} />}
           {at.step === "channel" && draft.workspace && (
             <ChannelStep sub={at.sub} go={go} house={draft.workspace.name} onDone={(channel) => choose("channel", "channel", channel)} onSkip={() => choose("channel", "channel", null)} />
           )}
           {at.step === "channel" && !draft.workspace && <Missing step="Workspace" onOpen={() => setAt({ step: "workspace", sub: 0 })} />}
-          {at.step === "review" && !made && <ReviewStep draft={draft} agents={agents} open={(step) => setAt({ step, sub: 0 })} refresh={refresh}
+          {at.step === "review" && !made && <ReviewStep draft={draft} agents={agents} setup={setup} open={(step) => setAt({ step, sub: 0 })} refresh={refresh}
             onMade={(house, applying) => setMade({ house, applying, ...(draft.channel ? { channel: draft.channel } : {}) })} />}
           {at.step === "review" && made && <DoneStep house={houses.find((each) => each.name === made.house.name) ?? made.house} channel={made.channel} applying={made.applying} />}
         </div>
@@ -184,11 +185,12 @@ function useAction() {
 
 // ── Model: a provider, how to sign in, then what that needs ─────────────────────────────────────────────────
 
-function ModelStep({ sub, go, keys, refresh, onDone }: { sub: number; go: (sub: number) => void; keys: KeyView[]; refresh: () => Promise<void>; onDone: (key: KeyDraft) => void }) {
-  const fitting = keys.filter((key) => PROVIDERS.some((provider) => provider.id === key.provider));
-  const [choice, setChoice] = useState(fitting[0] ? `key:${fitting[0].name}` : PROVIDERS[0]!.id);
-  const provider = choice.startsWith("key:") ? undefined : (choice as Provider);
-  const methods = KEY_METHODS.filter((method) => method.provider === provider);
+function ModelStep({ sub, go, keys, setup, refresh, onDone }: { sub: number; go: (sub: number) => void; keys: KeyView[]; setup: SetupCatalog; refresh: () => Promise<void>; onDone: (key: KeyDraft) => void }) {
+  const fitting = keys.filter((key) => setup.providers.some((provider) => provider.id === key.provider));
+  const [choice, setChoice] = useState(fitting[0] ? `key:${fitting[0].name}` : setup.providers[0]?.id ?? "");
+  const provider = choice.startsWith("key:") ? undefined : choice;
+  const methods = setup.methods.filter((method) => method.provider === provider);
+  const harness = setup.providers.find((each) => each.id === provider)?.harnessLabel ?? "your bots";
   const [methodId, setMethodId] = useState<string>();
   const method = methods.find((each) => each.id === methodId) ?? methods[0];
 
@@ -197,7 +199,7 @@ function ModelStep({ sub, go, keys, refresh, onDone }: { sub: number; go: (sub: 
       <Screen title="Which model will your bots use?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={
         <button className="btn primary" onClick={() => {
           const known = fitting.find((key) => `key:${key.name}` === choice);
-          if (known) return onDone({ name: known.name, provider: known.provider as Provider, label: known.kind ?? "key" });
+          if (known) return onDone({ name: known.name, provider: known.provider, label: known.kind ?? "key" });
           setMethodId(undefined);
           go(1);
         }}>Next</button>
@@ -206,17 +208,17 @@ function ModelStep({ sub, go, keys, refresh, onDone }: { sub: number; go: (sub: 
           <ChoiceList label="Saved keys" value={choice} onChange={setChoice} options={fitting.map((key) => ({
             value: `key:${key.name}`,
             label: <span className="mono">{key.name}</span>,
-            description: `${providerLabel(key.provider)} · ${key.kind ?? "key"}${key.note ? ` · ${key.note}` : ""}`,
+            description: `${providerLabel(setup, key.provider)} · ${key.kind ?? "key"}${key.note ? ` · ${key.note}` : ""}`,
           }))} />
         )}
         <ChoiceList label={fitting.length ? "Add a new key" : "Provider"} value={choice} onChange={setChoice}
-          options={PROVIDERS.map((each) => ({ value: each.id, label: each.label, description: each.description }))} />
+          options={setup.providers.map((each) => ({ value: each.id, label: each.label, description: each.description }))} />
       </Screen>
     );
   }
   if (sub === 1 || !method) {
     return (
-      <Screen title={`How will ${provider === "openai" ? "Codex" : "Claude Code"} sign in?`} back={() => go(0)} primary={<button className="btn primary" disabled={!method} onClick={() => go(2)}>Next</button>}>
+      <Screen title={`How will ${harness} sign in?`} back={() => go(0)} primary={<button className="btn primary" disabled={!method} onClick={() => go(2)}>Next</button>}>
         <ChoiceList label="Sign-in" value={method?.id ?? ""} onChange={setMethodId} options={methods.map((each) => ({
           value: each.id,
           label: <span className="setup-option">{each.label}{each.recommended && <span className="soon">Recommended</span>}</span>,
@@ -468,12 +470,13 @@ export function setupFields(draft: SetupDraft): SetupFields | undefined {
   };
 }
 
-export function ReviewStep({ draft, agents, open, refresh, onMade }: { draft: SetupDraft; agents: { name: string }[]; open: (step: StepId) => void; refresh: () => Promise<void>; onMade: (house: WorkspaceView, applying: boolean) => void }) {
+export function ReviewStep({ draft, agents, setup, open, refresh, onMade }: { draft: SetupDraft; agents: { name: string }[]; setup: SetupCatalog; open: (step: StepId) => void; refresh: () => Promise<void>; onMade: (house: WorkspaceView, applying: boolean) => void }) {
   const action = useAction();
   const [slow, setSlow] = useState(false);
   const fields = setupFields(draft);
   const { key, workspace, channel } = draft;
-  const harness = PROVIDERS.find((provider) => provider.id === key?.provider)?.harness;
+  const offered = setup.providers.find((provider) => provider.id === key?.provider);
+  const harness = offered?.harness;
   const size = workspace && defaultBotSize(workspace);
   const row = (step: StepId | undefined, title: string, value: ReactNode, detail?: ReactNode) => (
     <ListRow key={title} actions={step && !action.busy ? <button type="button" className="btn small" onClick={() => open(step)}>Change</button> : undefined}>
@@ -497,10 +500,10 @@ export function ReviewStep({ draft, agents, open, refresh, onMade }: { draft: Se
       })}>{action.busy ? "Setting up…" : "Set it all up"}</button>}
     >
       <List columns="minmax(0, 0.5fr) minmax(0, 1.5fr) auto">
-        {row("model", "Model", key ? `${providerLabel(key.provider)} · key ${key.name}` : "—", key?.pasted ? "pasted here; saved with the rest" : undefined)}
+        {row("model", "Model", key ? `${providerLabel(setup, key.provider)} · key ${key.name}` : "—", key?.pasted ? "pasted here; saved with the rest" : undefined)}
         {row("workspace", "Workspace", workspace ? workspace.name : "—", workspace && `${workspace.cpus} vCPU · ${gib(workspace.memoryMiB)}`)}
         {row("channel", "Channel", channel === null ? "None yet" : channel ? [channel.label, channel.bot].filter(Boolean).join(" · ") : "—", owner)}
-        {row(undefined, "Bot", `🤖 ${DEFAULT_BOT.title}`, size && `${harnessLabel(harness ?? "claude-code-tmux")} · ${size.cpus} vCPU · ${gib(size.memoryMiB)}`)}
+        {row(undefined, "Bot", `🤖 ${DEFAULT_BOT.title}`, size && `${(offered ?? setup.providers[0])?.harnessLabel ?? "No harness"} · ${size.cpus} vCPU · ${gib(size.memoryMiB)}`)}
       </List>
       {action.busy && <p className="setup-state"><span className="dot busy" aria-hidden />Got everything. Setting it up, please wait…</p>}
       {slow && <p className="hint">Still setting up: Household applies changes one at a time, and a bot that is starting holds them for a moment.</p>}

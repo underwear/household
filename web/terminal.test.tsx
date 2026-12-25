@@ -79,7 +79,7 @@ test("terminal API encodes bot paths and forwards cancellation", async () => {
 test("Console is available only for an explicit terminal capability", () => {
   const pet = { name: "bot", title: "Bot", ownTitle: null, display: "Bot", emoji: "🤖", ownEmoji: null, aliases: [], agent: "harness", model: "model", settings: {}, mode: null, key: null, problem: null, state: "running" as const };
   const house: WorkspaceView = { name: "home", pets: [pet], owners: [], allow: [], channels: [] };
-  const agent: HarnessView = { name: "harness", models: ["model"], defaultModel: "model", providers: [], modes: [], defaultMode: null, settings: [] };
+  const agent: HarnessView = { name: "harness", label: "Harness", description: null, accountSignin: null, models: ["model"], defaultModel: "model", providers: [], modes: [], defaultMode: null, settings: [] };
   const render = (agents: HarnessView[]) => renderToStaticMarkup(<BotDetailPage house={house} pet={pet} agents={agents} keys={[]} capacity={{ host: { cpus: 4, memoryMiB: 8192 }, houses: [house] }} refresh={async () => {}} notify={() => {}} />);
   expect(render([agent])).not.toContain(">Console</button>");
   expect(render([{ ...agent, terminal: false }])).not.toContain(">Console</button>");

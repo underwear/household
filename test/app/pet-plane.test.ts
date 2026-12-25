@@ -12,6 +12,7 @@ import type { HomeVolume } from "../../src/core/names";
 
 const agent: AgentAdapter = {
   name: "fake-agent",
+  label: "Fake agent",
   imageContext: "/adapters/fake",
   home: "/home/fake",
   env: ({ caCertPath, eventsUrl, model, reasoningEffort, mode }) => ({ TRUST: caCertPath, EVENTS: eventsUrl, MODEL: model, ...(reasoningEffort === undefined ? {} : { EFFORT: reasoningEffort }), ...(mode ? { MODE: mode } : {}) }),

@@ -438,6 +438,34 @@ export function modeMismatch(screen: string, mode: string | undefined): string |
 /** Interactive Claude Code in tmux session `main`, bypass mode, no first-run dialogs. */
 export const claudeCodeTmux: AgentAdapter = {
   name: "claude-code-tmux",
+  label: "Claude Code",
+  description: "Anthropic's agent. Runs on a Claude subscription or an Anthropic API key.",
+  setup: [{
+    provider: "anthropic", label: "Claude",
+    description: "Your bots run Claude Code. A Claude Pro or Max subscription, or an Anthropic API key.",
+    keys: [
+      {
+        id: "claude-subscription", name: "claude",
+        label: "Claude subscription token", description: "One token for a year, nothing to renew. No claude.ai connectors.",
+        steps: [
+          "Install Claude Code on any computer ([how](https://code.claude.com/docs/en/setup)).",
+          "Run `claude setup-token` and sign in with your Claude account in the browser.",
+          "Copy the token it prints (`sk-ant-oat01-…`, valid for a year) and paste it here.",
+        ],
+        field: "Token", placeholder: "sk-ant-oat01-…", prefix: "sk-ant-", wrong: "That does not look like a Claude token (sk-ant-oat01-…).",
+      },
+      {
+        id: "anthropic-api", name: "anthropic",
+        label: "Anthropic API key", description: "Pay per use, billed by Anthropic.",
+        steps: [
+          "Open [API keys in the Claude Console](https://platform.claude.com/settings/keys) and sign in.",
+          "Press **Create key** and name it, for example “Household”.",
+          "Copy the key (`sk-ant-api03-…`) and paste it here. The Console shows it only once.",
+        ],
+        field: "API key", placeholder: "sk-ant-api03-…", prefix: "sk-ant-", wrong: "That does not look like an Anthropic API key (sk-ant-api03-…).",
+      },
+    ],
+  }],
   imageContext: import.meta.dir,
   // Claude Code reads AGENTS.md too (2.1.323 and later), so a project with only AGENTS.md works; the bot keeps
   // CLAUDE.md, where its link already is, rather than moving it again.

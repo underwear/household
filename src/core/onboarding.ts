@@ -1,29 +1,69 @@
+import type { Provider } from "./keys";
 import { DEFAULT_PET_CPUS, DEFAULT_PET_MEMORY_MIB } from "./resources";
 
 /**
  * What setup offers, the same in the web admin (/setup) and `house onboard`: the ways to give Household a model (a
- * provider, then how to sign in) and the channels to talk through, each with the steps to get what it needs, and
- * the bot it makes. A step is a line of words with a little markup each front end draws its own way:
+ * provider, then how to sign in: drawn from what the harnesses and credential sources declare, `setupCatalog`) and
+ * the channels to talk through, each with the steps to get what it needs, and the bot it makes. A step is a line of words with a little markup each front end draws its own way:
  * `code`, **bold** and [text](https://…).
  */
 
-export type Provider = "anthropic" | "openai";
+/** A key a harness takes pasted in, as setup offers it: what it is, its key's name, how to get one and what it looks like. */
+export interface PastedKeySetup {
+  /** Its id among setup's ways, unique in the Household. */
+  id: string;
+  label: string;
+  description: string;
+  /** A new key's name in Household. */
+  name: string;
+  /** What to do to get the credential, in order (guide lines: `code`, **bold**, [text](https://…)). */
+  steps: readonly string[];
+  /** The field it is pasted in: its label, placeholder, the prefix it must start with, and what a wrong one is told. */
+  field: string;
+  placeholder: string;
+  prefix: string;
+  wrong: string;
+}
 
+/** A provider a harness runs on, as setup offers it (`AgentAdapter.setup`): its name for people, and its pasted keys. */
+export interface ProviderSetup {
+  provider: Provider;
+  /** The provider as people know it: «Claude». */
+  label: string;
+  /** What choosing it means: the harness bots run, the plans and keys that do. */
+  description: string;
+  keys: readonly PastedKeySetup[];
+}
+
+/** How setup offers a credential source's sign-in (`CredentialSource.setup`). */
+export interface SigninSetup {
+  /** What it is in a line: the plans it takes, what bots get with it, how often to sign in again. */
+  description: string;
+  /** A new key's name in Household. */
+  keyName: string;
+  /** The way to pick when unsure. */
+  recommended?: true;
+  /** Where its provider says what to allow when it refuses the sign-in (an https address). */
+  help?: string;
+}
+
+/** A provider setup offers: by its id, as people know it, and the harness its keys run. */
 export interface ProviderOption {
   id: Provider;
   label: string;
   description: string;
-  /** The harness its keys run. */
-  harness: "claude-code-tmux" | "codex-app-server";
+  /** The harness its keys run, and its name for people. */
+  harness: string;
+  harnessLabel: string;
 }
 
-export const PROVIDERS: ProviderOption[] = [
-  { id: "anthropic", label: "Claude", description: "Your bots run Claude Code. A Claude Pro or Max subscription, or an Anthropic API key.", harness: "claude-code-tmux" },
-  { id: "openai", label: "ChatGPT / OpenAI", description: "Your bots run Codex. A ChatGPT Plus or Pro subscription, or an OpenAI API key.", harness: "codex-app-server" },
-];
-
-/** How a key gets in: pasted, a ChatGPT sign-in by device code, or a Claude sign-in (a link, then the code it shows). */
-export type KeyInput = { kind: "paste"; label: string; placeholder: string; prefix: string; wrong: string } | { kind: "device" } | { kind: "claude-signin" };
+/**
+ * How a key gets in: pasted (with what it must look like), or signed in through a credential source by its flow kind
+ * (`code`: a link, then the code its page shows; `device`: a code entered at a link), which Household runs.
+ */
+export type KeyInput =
+  | { kind: "paste"; label: string; placeholder: string; prefix: string; wrong: string }
+  | { kind: "signin"; source: string; service: string; flow: "code" | "device" };
 
 export interface KeyMethod {
   id: string;
@@ -39,58 +79,78 @@ export interface KeyMethod {
   recommended?: true;
 }
 
-export const KEY_METHODS: KeyMethod[] = [
-  {
-    id: "claude-signin", provider: "anthropic", name: "claude", recommended: true,
-    label: "Sign in to Claude", description: "Pro, Max or Team. Your bots also get this account's claude.ai connectors. Sign in again about once a month.",
-    steps: [
-      "Household starts Claude Code's own sign-in for you and shows its link.",
+/** What setup offers for a model: the providers, then the ways to give one a key, each with its provider. */
+export interface SetupCatalog {
+  providers: ProviderOption[];
+  methods: KeyMethod[];
+}
+
+/** What a harness declares for setup (`AgentAdapter`). */
+export interface SetupHarness {
+  readonly name: string;
+  readonly label: string;
+  readonly setup?: readonly ProviderSetup[];
+  readonly accepts?: readonly { readonly source: string }[];
+}
+
+/** What a credential source declares for setup (`CredentialSource`). */
+export interface SetupSource {
+  readonly id: string;
+  readonly provider: Provider;
+  readonly service: string;
+  readonly connect?: "code" | "device";
+  readonly setup?: SigninSetup;
+}
+
+/** A sign-in's steps, in core's words, by its flow kind: the same for every source of that kind. */
+function signinSteps(flow: "code" | "device", service: string, harness: string, help: string | undefined): string[] {
+  if (flow === "code") {
+    return [
+      `Household starts ${harness}'s own sign-in for you and shows its link.`,
       "Open the link on any device, your phone too, and sign in to the account your bots should use.",
-      "Paste the code Claude shows. Household keeps the sign-in fresh, and asks you to sign in again when Claude ends it (about monthly).",
-    ],
-    input: { kind: "claude-signin" },
-  },
-  {
-    id: "claude-subscription", provider: "anthropic", name: "claude",
-    label: "Claude subscription token", description: "One token for a year, nothing to renew. No claude.ai connectors.",
-    steps: [
-      "Install Claude Code on any computer ([how](https://code.claude.com/docs/en/setup)).",
-      "Run `claude setup-token` and sign in with your Claude account in the browser.",
-      "Copy the token it prints (`sk-ant-oat01-…`, valid for a year) and paste it here.",
-    ],
-    input: { kind: "paste", label: "Token", placeholder: "sk-ant-oat01-…", prefix: "sk-ant-", wrong: "That does not look like a Claude token (sk-ant-oat01-…)." },
-  },
-  {
-    id: "anthropic-api", provider: "anthropic", name: "anthropic",
-    label: "Anthropic API key", description: "Pay per use, billed by Anthropic.",
-    steps: [
-      "Open [API keys in the Claude Console](https://platform.claude.com/settings/keys) and sign in.",
-      "Press **Create key** and name it, for example “Household”.",
-      "Copy the key (`sk-ant-api03-…`) and paste it here. The Console shows it only once.",
-    ],
-    input: { kind: "paste", label: "API key", placeholder: "sk-ant-api03-…", prefix: "sk-ant-", wrong: "That does not look like an Anthropic API key (sk-ant-api03-…)." },
-  },
-  {
-    id: "chatgpt", provider: "openai", name: "chatgpt", recommended: true,
-    label: "Sign in to ChatGPT", description: "Plus or Pro, with a code on any device. Your bots can also get this account's ChatGPT apps.",
-    steps: [
-      "Start the sign-in: Household shows a link and a one-time code.",
-      "Open the link, sign in to ChatGPT and enter the code. If ChatGPT refuses device codes, allow them in its security settings ([help](https://learn.chatgpt.com/docs/auth?surface=cli#login-on-headless-devices)).",
-      "Setup goes on by itself once you are signed in.",
-    ],
-    input: { kind: "device" },
-  },
-  {
-    id: "openai-api", provider: "openai", name: "openai",
-    label: "OpenAI API key", description: "Pay per use, billed by OpenAI.",
-    steps: [
-      "Open [API keys on the OpenAI Platform](https://platform.openai.com/api-keys) and sign in.",
-      "Press **Create new secret key** and name it, for example “Household”.",
-      "Copy the key (`sk-…`) and paste it here. The Platform shows it only once.",
-    ],
-    input: { kind: "paste", label: "API key", placeholder: "sk-proj-…", prefix: "sk-", wrong: "That does not look like an OpenAI API key (sk-…)." },
-  },
-];
+      `Paste the code ${service} shows. Household keeps the sign-in fresh, and asks you to sign in again when ${service} ends it.`,
+    ];
+  }
+  const allow = help && /^https:\/\/[^\s)]+$/.test(help) ? ` If ${service} refuses device codes, allow them in its security settings ([help](${help})).` : "";
+  return [
+    "Start the sign-in: Household shows a link and a one-time code.",
+    `Open the link, sign in to ${service} and enter the code.${allow}`,
+    "Setup goes on by itself once you are signed in.",
+  ];
+}
+
+/**
+ * What setup offers, from the declarations: each harness's providers (the first harness of a provider runs its keys),
+ * and for each, the sign-ins of the sources the harness accepts (recommended first, as declared), then its pasted keys.
+ */
+export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonly SetupSource[]): SetupCatalog {
+  const providers: ProviderOption[] = [];
+  const methods: KeyMethod[] = [];
+  for (const harness of harnesses) {
+    for (const offered of harness.setup ?? []) {
+      if (providers.some((each) => each.id === offered.provider)) continue;
+      providers.push({ id: offered.provider, label: offered.label, description: offered.description, harness: harness.name, harnessLabel: harness.label });
+      for (const use of harness.accepts ?? []) {
+        const source = sources.find((each) => each.id === use.source);
+        if (!source?.setup || !source.connect || source.provider !== offered.provider) continue;
+        methods.push({
+          id: source.id, provider: source.provider, name: source.setup.keyName,
+          label: `Sign in to ${source.service}`, description: source.setup.description,
+          steps: signinSteps(source.connect, source.service, harness.label, source.setup.help),
+          input: { kind: "signin", source: source.id, service: source.service, flow: source.connect },
+          ...(source.setup.recommended ? { recommended: true as const } : {}),
+        });
+      }
+      for (const key of offered.keys) {
+        methods.push({
+          id: key.id, provider: offered.provider, name: key.name, label: key.label, description: key.description, steps: [...key.steps],
+          input: { kind: "paste", label: key.field, placeholder: key.placeholder, prefix: key.prefix, wrong: key.wrong },
+        });
+      }
+    }
+  }
+  return { providers, methods };
+}
 
 export type SetupChannelKind = "telegram-group" | "telegram-private" | "telegram-dm" | "slack-private";
 

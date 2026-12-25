@@ -1,0 +1,202 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { KeyInput } from "../../src/core/onboarding";
+import { api, type SigninView, type SourceSigninStateView } from "../api";
+import { TextField } from "./fields";
+
+/*
+ * One sign-in through a credential source, whichever it is, by its flow kind (`GET /api/sources` says each source's):
+ * `code`, a link Household gets from a VM it boots for the harness's own login, then the code its page shows typed
+ * back; `device`, a link and a one-time code entered there, finished on the provider's page. The words are core's;
+ * the source gives only its service's name and what signing in through it means (`about`, shown as plain text). The
+ * link and codes are shown to the owner here and kept nowhere else (never in the browser's storage).
+ */
+
+/** A sign-in's source, as the setup catalog names it. */
+export type SigninInput = Extract<KeyInput, { kind: "signin" }>;
+
+/** What a code sign-in's start is doing, in words: the first one downloads the VM's image, which takes minutes. */
+export function signinPhaseText(progress: NonNullable<SourceSigninStateView["progress"]>, now = Date.now()): string {
+  const elapsed = Math.max(0, Math.round((now - progress.since) / 1000));
+  const took = elapsed >= 5 ? ` (${elapsed >= 60 ? `${Math.floor(elapsed / 60)} min ${elapsed % 60} s` : `${elapsed} s`})` : "";
+  switch (progress.phase) {
+    case "image": return `Downloading the sign-in VM's image: only the first time, it can take several minutes${took}.`;
+    case "booting": return `Booting the sign-in VM${took}…`;
+    case "login": return `Starting the sign-in in the VM${took}…`;
+  }
+}
+
+/** A device sign-in under way, as the page shows it. */
+interface DeviceLogin { id: string; url: string; code: string }
+/** A code sign-in waiting for its code. */
+interface CodeLogin { id: string; url: string }
+
+/**
+ * Key `name`'s sign-in through `input`'s source (none: no sign-in, every step a no-op). `start` gets its link (and a
+ * device sign-in's code); a code sign-in then `finish`es with the code its page shows; a device sign-in ends on its own
+ * (asked about every two seconds): `onSignedIn` then, or `error` says why not. While a code sign-in's VM comes up,
+ * `status` says what it is doing. Leaving cancels a sign-in still under way, its VM too if it is still coming up.
+ */
+export function useSignin(input: SigninInput | undefined, name: string, onSignedIn: () => void) {
+  const [about, setAbout] = useState<string[]>();
+  const [error, setError] = useState<string>();
+  const [link, setLink] = useState<CodeLogin>();
+  const [device, setDevice] = useState<DeviceLogin>();
+  const [code, setCode] = useState("");
+  const [starting, setStarting] = useState(false);
+  const [progress, setProgress] = useState<SourceSigninStateView["progress"]>(null);
+  const source = input?.source;
+  const service = input?.service ?? "";
+  const open = useRef<string | undefined>(undefined);
+  const pending = useRef(false);
+  const signedIn = useRef(onSignedIn);
+  signedIn.current = onSignedIn;
+
+  // What signing in through it means, as the running Household's source says (none here: it makes no such sign-in).
+  useEffect(() => {
+    if (source === undefined) return;
+    let stopped = false;
+    void api.sources().then((sources) => {
+      if (stopped) return;
+      const found = sources.find((each) => each.id === source);
+      if (found) setAbout(found.about);
+      else setError(`This Household makes no ${service} sign-ins now.`);
+    }, () => undefined);
+    return () => { stopped = true; };
+  }, [source, service]);
+
+  // A code sign-in left half-way goes with the screen: the one waiting for its code, or the start still under way.
+  const current = useRef({ source, name, flow: input?.flow });
+  current.current = { source, name, flow: input?.flow };
+  useEffect(() => () => {
+    const { source: from, name: key, flow } = current.current;
+    if (from === undefined || flow !== "code") return;
+    if (open.current) void api.cancelSignin(from, key, open.current).catch(() => undefined);
+    else if (pending.current) void api.cancelSignin(from, key).catch(() => undefined);
+  }, []);
+
+  // While a code sign-in's start is under way: how far it has got (each answer is new: the elapsed time moves with it).
+  useEffect(() => {
+    if (!starting || source === undefined) return;
+    let stopped = false;
+    const poll = () => void api.signinState(source, name).then((state) => { if (!stopped) setProgress(state.progress); }, () => undefined);
+    poll();
+    const timer = setInterval(poll, 1500);
+    return () => { stopped = true; clearInterval(timer); setProgress(null); };
+  }, [starting, source, name]);
+
+  // A device sign-in: followed until it is done, fails, or ends some other way (replaced, or Household restarted).
+  useEffect(() => {
+    if (!device || source === undefined) return;
+    const done = signedIn.current;
+    let stopped = false;
+    let over = false;
+    const end = (why?: string) => { over = true; clearInterval(timer); setDevice(undefined); if (why) setError(why); };
+    const timer = setInterval(() => {
+      void api.signinState(source, name).then((state) => {
+        if (stopped) return;
+        if (state.id !== device.id) return end(state.id === null ? "The sign-in ended before it finished (or Household restarted): start again." : `Another sign-in of key ${name} started meanwhile; this one ended.`);
+        if (state.status === "failed") return end(state.error ?? `The ${service} sign-in did not finish; no key was saved.`);
+        if (state.status === "done") { end(); done(); }
+      }, () => undefined);
+    }, 2000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      if (!over) void api.cancelSignin(source, name, device.id).catch(() => undefined);
+    };
+  }, [device, source, name, service]);
+
+  const start = async () => {
+    if (source === undefined) return;
+    setError(undefined);
+    setStarting(input?.flow === "code");
+    pending.current = true;
+    try {
+      const started = await api.startSignin(source, name);
+      if (started.flow === "device") setDevice({ id: started.id, url: started.url, code: started.code });
+      else {
+        open.current = started.id;
+        setLink({ id: started.id, url: started.url });
+        setCode("");
+      }
+    } finally {
+      pending.current = false;
+      setStarting(false);
+    }
+  };
+  const finish = async () => {
+    if (source === undefined || !link) throw new Error("Get the sign-in link first.");
+    if (!code.trim()) throw new Error(`Paste the code ${service}'s page shows.`);
+    try {
+      return await api.finishSignin(source, link.id, code.trim());
+    } finally {
+      // A link is taken once: whatever happened, the next try starts over.
+      open.current = undefined;
+      setLink(undefined);
+    }
+  };
+
+  const steps: ReactNode = link ? (
+    <>
+      <ol className="signin-steps">
+        <li>
+          <a className="text-link" href={link.url} target="_blank" rel="noreferrer">Open {service}'s sign-in page</a> on any device, your phone too, and sign in to the account your bots should use.
+        </li>
+        <li>Paste the code it shows you.</li>
+      </ol>
+      <TextField label="Code" mono value={code} onChange={setCode} hint="The link works once, for 10 minutes." />
+    </>
+  ) : device ? (
+    <div className="setup-code">
+      <span>Open <a className="text-link" href={device.url} target="_blank" rel="noreferrer">{device.url}</a> and enter</span>
+      <code className="setup-code-value">{device.code}</code>
+      <span className="hint">Waiting for you to finish…</span>
+    </div>
+  ) : undefined;
+  const status = starting && (
+    <p className="hint busy" role="status" aria-live="polite">{progress ? signinPhaseText(progress) : `Starting ${service}'s sign-in…`}</p>
+  );
+  const aboutLines = !link && !device && about && <SigninAbout lines={about} />;
+  return {
+    steps, status, about: aboutLines, error, start, finish,
+    /** A code sign-in's link is out: the next step is its code. */
+    linked: !!link,
+    /** A device sign-in waits for the provider's page, which the primary button cannot finish: offer Cancel instead. */
+    waiting: !!device,
+    cancel: () => setDevice(undefined),
+    started: !!link || !!device,
+  };
+}
+
+/** What signing in through a source means, in its own sentences: shown as text, never as markup. */
+export function SigninAbout({ lines }: { lines: readonly string[] }) {
+  if (lines.length === 0) return null;
+  return <ul className="signin-about">{lines.map((line, index) => <li key={index} className="hint">{line}</li>)}</ul>;
+}
+
+/** Whose a sign-in is: «igor@… · Zendrop · team», or the service's account when it says nothing more. */
+export function signinAccount(signin: SigninView, service: string): string {
+  return [signin.email, signin.orgName, signin.subscriptionType].filter(Boolean).join(" · ") || `${service} account`;
+}
+
+const DAY = 86_400_000;
+
+/** A sign-in's line in the key list: renewed when, ends when (a warning in its last five days, an error once over). */
+export function SigninLine({ signin, now = Date.now() }: { signin: SigninView; now?: number }) {
+  const ends = signin.endsAt;
+  const left = ends === null ? undefined : ends - now;
+  const day = (at: number) => new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+  if (left !== undefined && left <= 0) return <span className="error">Sign-in ended {day(ends!)}: its bots get no answers. Sign in again.</span>;
+  const renewed = signin.renewedAt ? `renewed ${ago(now - signin.renewedAt)}` : "kept fresh by Household";
+  return (
+    <span className={left !== undefined && left < 5 * DAY ? "warning" : "hint"}>
+      {renewed}{ends !== null && ` · sign in again by ${day(ends)}`}
+    </span>
+  );
+}
+
+function ago(ms: number): string {
+  if (ms < 60 * 60_000) return `${Math.max(1, Math.round(ms / 60_000))} min ago`;
+  if (ms < DAY) return `${Math.round(ms / (60 * 60_000))}h ago`;
+  return `${Math.round(ms / DAY)}d ago`;
+}

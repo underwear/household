@@ -32,6 +32,22 @@ async function control<T extends z.ZodType>(exec: Exec, action: string, schema: 
 
 export const codexAppServer: AgentAdapter = {
   name: "codex-app-server",
+  label: "Codex",
+  description: "OpenAI's agent. Runs on a ChatGPT subscription or an OpenAI API key.",
+  setup: [{
+    provider: "openai", label: "ChatGPT / OpenAI",
+    description: "Your bots run Codex. A ChatGPT Plus or Pro subscription, or an OpenAI API key.",
+    keys: [{
+      id: "openai-api", name: "openai",
+      label: "OpenAI API key", description: "Pay per use, billed by OpenAI.",
+      steps: [
+        "Open [API keys on the OpenAI Platform](https://platform.openai.com/api-keys) and sign in.",
+        "Press **Create new secret key** and name it, for example “Household”.",
+        "Copy the key (`sk-…`) and paste it here. The Platform shows it only once.",
+      ],
+      field: "API key", placeholder: "sk-proj-…", prefix: "sk-", wrong: "That does not look like an OpenAI API key (sk-…).",
+    }],
+  }],
   imageContext: import.meta.dir,
   workspaceInstructionsFile: "AGENTS.md",
   instructionOverrides: ["AGENTS.override.md"],

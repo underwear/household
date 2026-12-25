@@ -6,7 +6,8 @@ import { houseFeatures, previewSettings } from "../core/house-features";
 import { findHouse, type Household, type House } from "../core/household";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { assertName } from "../core/names";
-import { CHANNELS, DEFAULT_BOT, KEY_METHODS, SETUP_FEATURES, PROVIDERS, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type Provider, type WatchBot } from "../core/onboarding";
+import type { Provider } from "../core/keys";
+import { CHANNELS, DEFAULT_BOT, SETUP_FEATURES, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type SetupCatalog, type WatchBot } from "../core/onboarding";
 import { gib, petCpuSchema, petMemorySchema, workspaceBudget, type HostCapacity } from "../core/resources";
 import { StaleChannel, type AlsoChannel, type ConfigStore } from "../infra/config-store";
 import { askOr, bold, choose, confirm, dim, green, until, yellow, type Terminal } from "./terminal";
@@ -25,14 +26,10 @@ export interface OnboardDeps {
   watch: WatchBot;
   /** What a group the bot is in still needs, as workspace `house`'s channel of `kind`. */
   checkGroup(token: string, chat: string, house: string, kind: string): Promise<FoundGroup>;
-  /** The credential source that signs keys of harness `harness` in, by its id; undefined: none here. */
-  signinSource(harness: string): string | undefined;
+  /** What setup offers for a model, from the harnesses' and credential sources' declarations (`setupCatalogOf`). */
+  setup: SetupCatalog;
   /** Key `name` signed in through source `source`, by the daemon (it makes every sign-in), at `terminal`. */
   signin(source: string, name: string, terminal: Terminal): Promise<void>;
-  /** Whether Claude Code is on this machine. */
-  claudeHere(): Promise<boolean>;
-  /** `claude setup-token` on this terminal; whether it finished. */
-  claudeSetupToken(): Promise<boolean>;
   capacity: HostCapacity;
   /** What this machine still lacks to run pets (said up front, not a stop). */
   missing(): Promise<string[]>;
@@ -46,7 +43,6 @@ export interface OnboardDeps {
 
 const STEPS = 3;
 const step = (terminal: Terminal, n: number, title: string) => terminal.say(`${bold(`${n}/${STEPS}  ${title}`)}`);
-const HARNESS = Object.fromEntries(PROVIDERS.map((provider) => [provider.id, provider.harness])) as Record<Provider, string>;
 
 /** A guide line for the terminal: `code` and **bold** in bold, a link as its words and then its address. */
 const line = (text: string) => guidePieces(text).map((piece) => piece.kind === "code" || piece.kind === "bold" ? bold(piece.text) : piece.kind === "link" ? `${piece.text} ${dim(`(${piece.href})`)}` : piece.text).join("");
@@ -173,14 +169,15 @@ async function channelName(deps: OnboardDeps, house: string, channel: House["cha
 async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: string; provider: Provider }> {
   const { terminal: t, config } = deps;
   const household = await config.load();
-  const saved = household.keys.filter((key) => Object.hasOwn(HARNESS, key.provider));
+  const { providers, methods: offered } = deps.setup;
+  const saved = household.keys.filter((key) => providers.some((each) => each.id === key.provider));
   const picked = await choose<string>(t, "Which model will your bots use?", [
     ...saved.map((key, index) => ({
       value: `key:${key.name}`,
-      label: `${key.name} ${dim(`— ${PROVIDERS.find((each) => each.id === key.provider)!.label}${key.note ? `, ${key.note}` : ""}`)}`,
+      label: `${key.name} ${dim(`— ${providers.find((each) => each.id === key.provider)!.label}${key.note ? `, ${key.note}` : ""}`)}`,
       ...(index === 0 ? { heading: "Saved keys" } : {}),
     })),
-    ...PROVIDERS.map((each, index) => ({ value: each.id, label: option(each.label, each.description), ...(index === 0 && saved.length ? { heading: "Add a new key" } : {}) })),
+    ...providers.map((each, index) => ({ value: each.id, label: option(each.label, each.description), ...(index === 0 && saved.length ? { heading: "Add a new key" } : {}) })),
   ]);
   const known = saved.find((key) => `key:${key.name}` === picked);
   if (known) {
@@ -188,8 +185,9 @@ async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: str
     return { key: known.name, provider: known.provider as Provider };
   }
   const provider = picked as Provider;
-  const methods = KEY_METHODS.filter((method) => method.provider === provider);
-  const methodId = await choose(t, `How will ${provider === "openai" ? "Codex" : "Claude Code"} sign in?`, methods.map((method) => ({
+  const methods = offered.filter((method) => method.provider === provider);
+  const harness = providers.find((each) => each.id === provider)?.harnessLabel ?? "your bots";
+  const methodId = await choose(t, `How will ${harness} sign in?`, methods.map((method) => ({
     value: method.id,
     label: option(method.label, method.description, method.recommended ? ["recommended"] : []),
   })));
@@ -200,35 +198,29 @@ async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: str
   return { key: name, provider };
 }
 
-/** Key `name` by `method`: its guide, then what it takes (a paste, a ChatGPT sign-in, a Claude sign-in). */
+/** Key `name` by `method`: its guide, then what it takes (a paste, or a sign-in through its source, by the daemon). */
 async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): Promise<void> {
   const { terminal: t, config } = deps;
   t.say(bold(method.label));
-  if (method.input.kind === "claude-signin" || method.input.kind === "device") {
-    if (method.input.kind === "device") guide(t, KEY_METHODS.find((each) => each.id === "chatgpt")!.steps);
-    const source = deps.signinSource(HARNESS[method.provider]);
-    if (source === undefined) throw new HouseholdError(`this Household has no sign-in for harness ${HARNESS[method.provider]}`);
+  const input = method.input;
+  if (input.kind === "signin") {
+    // A device sign-in's steps are said here; a code sign-in says its own as it goes (its link, then the code).
+    if (input.flow === "device") guide(t, method.steps);
     // Every sign-in is the daemon's (a code sign-in's VM, a device sign-in's store): it runs first, started in the
     // background when it does not run yet; nothing of the sign-in runs in this process.
     await deps.ensureDaemon();
     for (;;) {
       try {
-        await deps.signin(source, name, t);
+        await deps.signin(input.source, name, t);
         return t.say();
       } catch (error) {
         t.say(yellow(`  ${inline((error as Error).message)}`));
-        if (!(await confirm(t, "Try again?"))) throw new HouseholdError(method.input.kind === "device" ? "no key, so no bot: run `house onboard` again when Codex can sign in" : "no key, so no bot: run `house onboard` again, or paste a `claude setup-token` token instead");
+        if (!(await confirm(t, "Try again?"))) throw new HouseholdError(`no key, so no bot: run \`house onboard\` again when ${input.service} can sign in, or choose another way to give it a key`);
       }
     }
   }
-  const input = method.input;
-  // A Claude subscription's token can be made right here, when Claude Code is.
-  if (method.id === "claude-subscription" && await deps.claudeHere() && await confirm(t, `Run ${bold("claude setup-token")} here now? It signs you in in the browser and prints the token.`)) {
-    if (!(await deps.claudeSetupToken())) t.say(yellow("  claude setup-token did not finish; paste a token if you have one."));
-    t.say(`Copy the token it printed ${dim("(sk-ant-oat01-…)")} and paste it below.`);
-  } else {
-    guide(t, method.steps);
-  }
+  // What to run or open to get the key is the guide's to say: nothing is run here.
+  guide(t, method.steps);
   await until(t, () => t.secret(`${input.label} (hidden): `), async (value) => {
     if (!value.startsWith(input.prefix)) throw new Error(input.wrong);
     // A value only Household writes (a bot's placeholder in a key's shape): refused, asked again.
@@ -457,7 +449,9 @@ async function botOf(deps: OnboardDeps, house: string, provider: Provider, key: 
   const free = workspaceBudget(found).available;
   if (free.cpus < 1 || free.memoryMiB < 512) throw new HouseholdError(`'${house}' has no room for a bot (${free.cpus} vCPU, ${gib(free.memoryMiB)} free): raise its budget on its Resources page, then run house onboard again`);
   const pet = freeName(found.pets.map((each) => each.name), DEFAULT_BOT.name);
-  await config.addPet(house, pet, { agent: HARNESS[provider], key, title: DEFAULT_BOT.title, ...defaultBotSize(free), lifecycle: DEFAULT_LIFECYCLE }, chat ? [chat] : []);
+  const agent = deps.setup.providers.find((each) => each.id === provider)?.harness;
+  if (agent === undefined) throw new HouseholdError(`no harness of this Household runs keys of ${provider}`);
+  await config.addPet(house, pet, { agent, key, title: DEFAULT_BOT.title, ...defaultBotSize(free), lifecycle: DEFAULT_LIFECYCLE }, chat ? [chat] : []);
   outcome.added.push(`bot ${pet}`);
   return pet;
 }

@@ -170,6 +170,11 @@ export const codexSubscription: CredentialSource = {
   folder: "codex-auth",
   connect: "device",
   about: ["It's Household's own ChatGPT sign-in: the Codex on this computer stays as it is. It is stored with Household and included in its backups."],
+  setup: {
+    keyName: "chatgpt", recommended: true,
+    description: "Plus or Pro, with a code on any device. Your bots can also get this account's ChatGPT apps.",
+    help: "https://learn.chatgpt.com/docs/auth?surface=cli#login-on-headless-devices",
+  },
   backup: { kind: "files", label: "Codex subscription", version: 1, paths: ["{key}/auth.json"], legacy: true, accept: (_path, content, key) => key !== undefined && storeOfAccount(content, key.account) },
   start: (deps) => startCodexSubscriptions(deps, new CodexRefresher()),
 };

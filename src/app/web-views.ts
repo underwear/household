@@ -4,6 +4,7 @@ import type { AgentModel } from "../core/agent";
 import type { ChannelKindSpec, PlatformSpec } from "../core/channels";
 import type { Owner, SideworkerProfile } from "../core/household";
 import type { Provider } from "../core/keys";
+import type { SetupCatalog } from "../core/onboarding";
 import type { AgentSetting } from "../core/agent";
 import type { Allowance } from "../core/allowance";
 import type { HostCapacity } from "../core/resources";
@@ -41,6 +42,8 @@ export interface MeView {
   platforms: PlatformView[];
   /** The providers a key may be of. */
   providers: readonly Provider[];
+  /** What setup offers for a model: the providers and the ways to give one a key (from the harnesses' and sources' declarations). */
+  setup: SetupCatalog;
   /** Environment variable name prefixes the harnesses keep for themselves: no secret may take one (`envProblem`). */
   reservedEnv: readonly string[];
   /** How long a note (an owner's, a channel's, a key's) may be. */
@@ -51,6 +54,12 @@ export interface MeView {
 
 export interface AgentView {
   name: string;
+  /** What people call it: «Claude Code». */
+  label: string;
+  /** What it is in a line, where a harness is chosen; null: it says none. */
+  description: string | null;
+  /** The service a key signs in to for its account's connectors (a sign-in source it accepts with them); null: none. */
+  accountSignin: string | null;
   /** Whether its running pet offers a read-only terminal snapshot. */
   terminal?: boolean;
   models: readonly string[];
@@ -96,6 +105,8 @@ export interface KeyView {
   accountConnectors: boolean;
   /** A sign-in Household holds: whose, and until when (epoch ms); null for a pasted key. */
   signin: SigninView | null;
+  /** The credential source whose sign-in it is (its marker names it), signed in again through it; null for a pasted key. */
+  source: string | null;
   /**
    * Why no bot can run on it, when that is the key's own fault: its provider is one no harness of this Household takes
    * (then `provider` is its name only when that is a plain name, and nothing of its value is shown). Absent otherwise.
@@ -103,7 +114,7 @@ export interface KeyView {
   problem?: string;
 }
 
-/** A Claude sign-in as the owner sees it: the account, its current token's end (renewed before), the sign-in's end. */
+/** A sign-in as the owner sees it: the account, its current token's end (renewed before), the sign-in's end. */
 export interface SigninView {
   email: string | null;
   orgName: string | null;
@@ -113,14 +124,14 @@ export interface SigninView {
   renewedAt: number | null;
 }
 
-/** A Claude sign-in under way: the link to open; the code it shows goes back with `id`. */
-export interface ClaudeSigninView {
+/** A code sign-in under way, as the old routes answer it (TODO(v0.23): goes with them): the link to open; the code it shows goes back with `id`. */
+export interface CodeSigninView {
   id: string;
   url: string;
 }
 
-/** A Claude sign-in's start while its VM comes up: getting the image (a download the first time), booting, the login. */
-export interface ClaudeSigninProgressView {
+/** A code sign-in's start while its VM comes up, as the old routes answer it (TODO(v0.23): goes with them). */
+export interface CodeSigninProgressView {
   progress: { phase: "image" | "booting" | "login"; since: number; startedAt: number } | null;
   /** Its link is out, waiting for the code. */
   waiting: boolean;
@@ -383,7 +394,7 @@ export interface WriteView {
   paused?: string;
 }
 
-/** A ChatGPT sign-in started for the web: where to go and the code to enter there. */
+/** A device sign-in started, as the old routes answer it (TODO(v0.23): goes with them): where to go and the code to enter there. */
 export interface DeviceLoginView {
   id: string;
   url: string;

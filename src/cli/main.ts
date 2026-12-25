@@ -5,7 +5,7 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, keyKind, knownAgents, knownCredentialSources, LEGACY_SIGNIN_WORDS, typedKeyProblem } from "../app/agents";
+import { DEFAULT_AGENT, keyKind, knownAgents, knownCredentialSources, LEGACY_SIGNIN_WORDS, setupCatalogOf, typedKeyProblem } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
@@ -214,13 +214,8 @@ async function startOnboarding(paths: Paths, config: ConfigStore, registry: Chan
     watch: async (token, options) => daemonWatch(paths, { path: (kind) => setupPath(kind, "watch") })(token, options),
     checkGroup: async (token, chat, house, kind) => api(paths, "POST", await setupPath(kind, "check-chat"), { house, kind, token, chat }),
     // Every sign-in through the daemon, which onboarding brings up first: nothing of a source runs here.
-    signinSource: (harness) => knownCredentialSources().find((source) => source.harness === harness && source.connect !== undefined)?.id,
+    setup: setupCatalogOf(),
     signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name),
-    claudeHere: async () => Bun.which("claude") !== null,
-    async claudeSetupToken() {
-      try { return (await Bun.spawn(["claude", "setup-token"], { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited) === 0; }
-      catch { return false; }
-    },
     async missing() {
       const problems: string[] = [];
       // msb run as Household runs it (`MicrosandboxRuntime.invoke`): a refusal (no executable outside the shares,

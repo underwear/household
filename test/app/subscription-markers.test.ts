@@ -49,6 +49,8 @@ test("the key list shows a sign-in only for a key that names one", () => {
   const signin = { email: "owner@example.com", expiresAt: 1 };
   const views = keyViews(agents, household, undefined, () => signin);
   expect(views.map(({ name, signin }) => [name, signin?.email ?? null])).toEqual([["wait", "owner@example.com"], ["refuse", "owner@example.com"], ["third", "owner@example.com"], ["pasted", null]]);
+  // Its source, by the marker its value names: what the admin signs it in again through (never a vendor's name).
+  expect(views.map(({ name, source }) => [name, source])).toEqual([["wait", "waits"], ["refuse", "refuses"], ["third", "third"], ["pasted", null]]);
 });
 
 test("the gateway gets the token of the bot's own harness's marker, never the marker: empty while there is none, or refused", () => {

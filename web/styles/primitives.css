@@ -234,6 +234,8 @@ html:has(.scrim) { overflow: hidden; }
 .setup-steps > li::before { content: counter(setup); flex: none; display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--sel); color: var(--ink); font: 600 var(--text-xs)/1 var(--font-sans); }
 .setup-steps > li > span { flex: 1 1 auto; min-width: 0; }
 .setup-steps > li > .btn { flex: none; }
+/* What signing in through a source means: its own sentences, quiet, under the steps. */
+.signin-about { display: flex; flex-direction: column; gap: var(--space-1); margin: var(--space-3) 0 0; padding-left: var(--space-5); }
 
 /* An emoji field: the emoji, big, on a button; its picker a row of its own under the form's row. */
 .emoji-trigger { display: flex; align-items: center; gap: var(--space-3); text-align: left; cursor: pointer; }

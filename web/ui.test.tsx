@@ -16,6 +16,7 @@ import { SelectField, TextField } from "./components/fields";
 import { Cell, Cluster, FormGrid, List, ListRow, Page, Section, sidewaysOffset } from "./components/layout";
 import { WorkspacesTable } from "./components/workspaces";
 import { KeyDialog, KeysSection } from "./components/keys";
+import { setupCatalogOf } from "../src/app/agents";
 import { AllowlistSection, TemporaryNetworkSection, allowDialog, presetDialog, revokeTemporaryDialog } from "./components/workspace";
 import { OwnerDialog, OwnersSection } from "./components/owners";
 import { BotDialog, BotsPage, botNameFrom, harnessLabel, keyLabel, effortForModel, useHarnessForm } from "./components/bots";
@@ -48,17 +49,19 @@ const work: WorkspaceView = {
   ],
 };
 const agents: HarnessView[] = [
-  { name: "claude-code-tmux", models: ["opus", "haiku"], defaultModel: "opus", modes: [{ id: "bypassPermissions", label: "Bypass permissions" }, { id: "manual", label: "Manual" }], defaultMode: "bypassPermissions", settings: [], providers: ["anthropic"] },
-  { name: "plain", models: ["m"], defaultModel: "m", modes: [], defaultMode: null, settings: [], providers: ["anthropic"] },
+  { name: "claude-code-tmux", label: "Claude Code", description: "Anthropic's agent.", accountSignin: "Claude", models: ["opus", "haiku"], defaultModel: "opus", modes: [{ id: "bypassPermissions", label: "Bypass permissions" }, { id: "manual", label: "Manual" }], defaultMode: "bypassPermissions", settings: [], providers: ["anthropic"] },
+  { name: "plain", label: "plain", description: null, accountSignin: null, models: ["m"], defaultModel: "m", modes: [], defaultMode: null, settings: [], providers: ["anthropic"] },
   // A harness with a setting of its own (claude's subagent model): a field drawn from the description.
-  { name: "tuned", models: ["opus", "haiku"], defaultModel: "opus", modes: [], defaultMode: null, providers: ["anthropic"],
+  { name: "tuned", label: "tuned", description: null, accountSignin: null, models: ["opus", "haiku"], defaultModel: "opus", modes: [], defaultMode: null, providers: ["anthropic"],
     settings: [{ key: "subagentModel", label: "Subagent model", description: "What its subagents run on.", options: [{ id: "opus", label: "opus" }, { id: "haiku", label: "haiku" }], defaultLabel: "the bot's own model" }] },
 ];
 const kinds = [telegramPrivate];
+/** What /api/me gives: setup's catalog from the built-in harnesses and sources. */
+const SETUP = setupCatalogOf();
 const platforms = [{ platform: telegram.platform, label: telegram.label, icon: telegram.icon, ownerId: telegram.ownerId }];
 const keys: KeyView[] = [
-  { name: "claude", provider: "anthropic", kind: "subscription", credential: { last4: "test", length: "32–63", fingerprint: "c0ffee12" }, createdAt: Date.UTC(2026, 11, 3), updatedAt: Date.UTC(2026, 11, 10), note: "Max", pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null },
-  { name: "gpt", provider: "openai", kind: null, credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, note: null, pets: [], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null },
+  { name: "claude", provider: "anthropic", kind: "subscription", credential: { last4: "test", length: "32–63", fingerprint: "c0ffee12" }, createdAt: Date.UTC(2026, 11, 3), updatedAt: Date.UTC(2026, 11, 10), note: "Max", pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null, source: null },
+  { name: "gpt", provider: "openai", kind: null, credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, note: null, pets: [], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null, source: null },
 ];
 const lab: WorkspaceView = { name: "lab", allow: [], owners: [], channels: [], pets: [] };
 // A 10-core, 32 GiB host; work's two bots take the defaults (2 vCPU, 1 GiB each).
@@ -71,7 +74,7 @@ function HarnessFields({ agents, keys = [], pet }: { agents: HarnessView[]; keys
 
 test("dynamic model picker preserves configured IDs and explains the selected native permission mode", () => {
   const codex: HarnessView = {
-    name: "codex-app-server", models: ["gpt-6.1-terra"], defaultModel: "gpt-6.1-terra", dynamicModels: true,
+    name: "codex-app-server", label: "Codex", description: null, accountSignin: "ChatGPT", models: ["gpt-6.1-terra"], defaultModel: "gpt-6.1-terra", dynamicModels: true,
     providers: ["openai"], defaultMode: "auto", settings: [],
     modes: [{ id: "auto", label: "Auto" }, { id: "autoReview", label: "Approve for me", description: "A separate reviewer checks boundary requests." }],
   };
@@ -247,7 +250,7 @@ test("the forms render with what they edit: a channel's bots to tick and its def
 });
 
 test("the Keys section: each key's name, provider, kind, what tells its value apart (never the value, no Reveal), note and bots; its form", () => {
-  const page = renderToStaticMarkup(<KeysSection keys={keys} houses={["work"]} providers={["anthropic", "openai"]} refresh={async () => {}} notify={() => {}} />);
+  const page = renderToStaticMarkup(<KeysSection keys={keys} houses={["work"]} providers={["anthropic", "openai"]} setup={SETUP} refresh={async () => {}} notify={() => {}} />);
   expect(page).toContain("anthropic · subscription");
   expect(page).toContain("openai · unknown kind");
   expect(page).toContain(">…test · 32–63 characters · sha256 c0ffee12</span>");
@@ -540,7 +543,7 @@ test("bot environment editor separates installation from startup and offers expl
 });
 
 test("a workspace's overview: a tile per page with what is there, its bots each a link to its page", () => {
-  const html = renderToStaticMarkup(<WorkspaceOverviewPage house={work} />);
+  const html = renderToStaticMarkup(<WorkspaceOverviewPage house={work} agents={agents} />);
   expect(html).toContain('<h1 class="h1" tabindex="-1">work</h1>');
   expect(html).toContain('href="/workspaces/work/bots" class="stat"');
   expect(html).toContain("1 running");
@@ -597,7 +600,7 @@ test("a harness's own settings are fields from its description: Default named, t
 test("a key's allowance line: what is left per window and when it resets; used up refuses, or goes on when overage is allowed", () => {
   const soon = Math.floor(Date.now() / 1000) * 1000 + 3_600_000;
   const reading = { at: Date.now(), windows: [{ name: "5h", utilization: 0.01, resetsAt: soon }, { name: "7d", utilization: 0.99, resetsAt: soon + 86_400_000 }], overage: { status: "allowed", utilization: 0 } };
-  const render = (key: KeyView) => renderToStaticMarkup(<KeysSection keys={[key]} houses={["work"]} providers={["anthropic", "openai"]} refresh={async () => {}} notify={() => {}} />);
+  const render = (key: KeyView) => renderToStaticMarkup(<KeysSection keys={[key]} houses={["work"]} providers={["anthropic", "openai"]} setup={SETUP} refresh={async () => {}} notify={() => {}} />);
   expect(render(keys[0]!)).not.toContain("5h ");
   const fine = render({ ...keys[0]!, allowance: reading });
   expect(fine).toContain("5h 1% · 7d 99%");
@@ -639,14 +642,14 @@ test("Claude connectors render as a bot switch and are absent from scout setting
 
 test("Claude connectors need a signed-in key: on a pasted token the switch is off, disabled, and says where to get one", () => {
   const claude = { ...agents[0]!, settings: [...claudeCodeTmux.settings!] };
-  const signedIn: KeyView = { ...keys[0]!, name: "signed", kind: "sign-in", accountConnectors: true,
+  const signedIn: KeyView = { ...keys[0]!, name: "signed", kind: "sign-in", accountConnectors: true, source: "claude-signin",
     signin: { email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null } };
   function Form({ chosen }: { chosen: string }) {
     return <>{useHarnessForm([claude], [keys[0]!, signedIn], { ...work.pets[0]!, agent: claude.name, key: chosen, settings: {} }).fields}</>;
   }
   const pasted = renderToStaticMarkup(<Form chosen="claude" />);
   expect(pasted).toMatch(/role="switch"[^>]* disabled=""/);
-  expect(pasted).toContain("Needs a key signed in to Claude (Settings → Keys → Add key → Sign in to Claude)");
+  expect(pasted).toContain("Needs a key signed in to Claude (Settings → Keys → Add key → Sign in to Claude); another kind of key has no account connectors.");
   const signed = renderToStaticMarkup(<Form chosen="signed" />);
   expect(signed).not.toMatch(/role="switch"[^>]* disabled=""/);
   expect(signed).toContain("The bot and its sideworkers use the connectors of the Claude account");
@@ -669,9 +672,10 @@ test("a new bot's config name follows its display name; harnesses go by the name
   expect(botNameFrom("Café 2")).toBe("cafe_2");
   expect(botNameFrom("Пупс")).toBe("");
   expect(botNameFrom("42 bots")).toBe("bots");
-  expect(harnessLabel("claude-code-tmux")).toBe("Claude Code");
-  expect(harnessLabel("codex-app-server")).toBe("Codex");
-  expect(harnessLabel("other-harness")).toBe("other-harness");
+  // As each harness declares itself (`HarnessView.label`): the web knows none by name.
+  expect(harnessLabel(agents, "claude-code-tmux")).toBe("Claude Code");
+  expect(harnessLabel([{ name: "codex-app-server", label: "Codex" }], "codex-app-server")).toBe("Codex");
+  expect(harnessLabel(agents, "other-harness")).toBe("other-harness");
 });
 
 test("tabs that scroll sideways move only as far as shows the current one whole", () => {
@@ -796,7 +800,7 @@ test("an owner on a platform this Household doesn't have, and a key of a provide
   expect(owners).not.toContain(">Edit<"); // removed, never edited
   expect(owners).toContain(">Remove<");
   const gem: KeyView = { ...keys[0]!, name: "gem", provider: "gemini", kind: null, problem: "No harness of this Household takes this key's provider" };
-  const page = renderToStaticMarkup(<KeysSection keys={[gem]} houses={["work"]} providers={["anthropic", "openai"]} refresh={async () => {}} notify={() => {}} />);
+  const page = renderToStaticMarkup(<KeysSection keys={[gem]} houses={["work"]} providers={["anthropic", "openai"]} setup={SETUP} refresh={async () => {}} notify={() => {}} />);
   expect(page).toContain('<span class="error">No harness of this Household takes this key&#x27;s provider</span>');
   // Its edit shows its provider as it is, kept unless another is chosen.
   const edit = renderToStaticMarkup(<KeyDialog houses={["work"]} providers={["anthropic", "openai"]} keyView={gem} onClose={() => {}} save={async () => {}} />);
