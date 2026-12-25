@@ -12,7 +12,9 @@ import { snapshotDatabase } from "../infra/db-snapshot";
 import { scrubExportedApprovals } from "../infra/approval-store";
 import { packDir } from "../infra/tarball";
 import { installKeyFile } from "../infra/secrets";
-import { BACKUP, contributorProblem, parseManifest, sizeOf, stamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded } from "./backup";
+import { BACKUP, contributorProblem, parseManifest, sizeOf, stamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded, type ManifestPlugin } from "./backup";
+import { bundledPlugins } from "./plugins";
+import { PLUGIN_ID } from "../core/plugin-manifest";
 import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
@@ -108,7 +110,7 @@ export async function saveThroughDaemon(socket: string, request: { nonce: string
 
 /** The export itself, its lock held: each target copied by `copier`, held. */
 async function exportHeld(
-  { paths, runtime, log, now = () => new Date(), contributors = backupContributors(knownCredentialSources()) }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), contributors = backupContributors(knownCredentialSources()), bundled = bundledPlugins() }: BackupDeps,
   copier: Copier,
   file: string | undefined,
   signal: AbortSignal,
@@ -209,7 +211,9 @@ async function exportHeld(
       const largest = readdirSync(join(staging, BACKUP.volumes)).map((name) => ({ name: name.replace(/\.tar$/, ""), bytes: lstatSync(join(staging, BACKUP.volumes, name)).size })).sort((a, b) => b.bytes - a.bytes).slice(0, 3);
       throw new HouseholdError(`this backup would be ${Math.ceil(total / 1024 ** 3)} GiB, more than a restore takes (${MAX_UNPACKED_BYTES / 1024 ** 3} GiB)${largest.length ? `; the largest homes: ${largest.map(({ name, bytes }) => `${name} ${Math.ceil(bytes / 1024 ** 3)} GiB`).join(", ")}` : ""}: nothing was written`);
     }
-    const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked };
+    const plugins = archivedPlugins(join(staging, BACKUP.database), bundled);
+    if (plugins.length) log(`plugins: ${plugins.map((plugin) => `${plugin.id} ${plugin.version} (${plugin.source}, data version ${plugin.dataVersion})`).join(", ")}; a local plugin's code is never in a backup`);
+    const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked, plugins };
     // Read back as an import reads it: a backup this Household's own import would refuse is none.
     try { parseManifest(JSON.stringify(manifest)); } catch (error) {
       throw new HouseholdError(`this Household made a backup its own import would refuse (${(error as Error).message}): nothing was written`);
@@ -253,6 +257,31 @@ async function saveHome(runtime: BackupDeps["runtime"], copier: Copier, house: s
 }
 
 /** Whose each home is (`home_owners`, by `house/name`), as the database snapshot at `path` says; none for one from before. */
+/**
+ * The plugins of this Household, as an archive lists them (p4-design.md §7.5): each bundled one, and each local one the
+ * snapshot records as added (one added over a bundled one of its id, `--override`, stands for it), with its data's
+ * version as the snapshot has it (0 for none). Their data is in the database; a local plugin's code is never archived.
+ */
+export function archivedPlugins(database: string, bundled: readonly { manifest: unknown }[]): ManifestPlugin[] {
+  const db = new Database(database, { readonly: true });
+  try {
+    const has = (table: string) => !!db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+    const versions = new Map(has("owner_versions") ? db.query<{ owner: string; version: number }, []>("SELECT owner, version FROM owner_versions").all().map(({ owner, version }) => [owner, version]) : []);
+    const listed = new Map<string, ManifestPlugin>();
+    for (const { manifest } of bundled) {
+      const raw = manifest as { version?: unknown; household?: { id?: unknown } } | undefined;
+      const id = raw?.household?.id, version = raw?.version;
+      if (typeof id === "string" && PLUGIN_ID.test(id) && typeof version === "string") listed.set(id, { id, version, source: "bundled", dataVersion: versions.get(id) ?? 0 });
+    }
+    const locals = has("plugins") ? db.query<{ id: string; version: string }, []>("SELECT id, version FROM plugins WHERE removed_at IS NULL ORDER BY id").all() : [];
+    for (const { id, version } of locals) if (PLUGIN_ID.test(id)) listed.set(id, { id, version, source: "local", dataVersion: versions.get(id) ?? 0 });
+    // What a manifest takes (`parseManifest`): a version it would refuse is said as unknown, never left to fail the export.
+    return [...listed.values()].sort((a, b) => a.id.localeCompare(b.id)).map((plugin) => (/^[\w.:+-]{1,64}$/.test(plugin.version) ? plugin : { ...plugin, version: "unknown" }));
+  } finally {
+    db.close();
+  }
+}
+
 function homeOwners(path: string): Map<string, string> {
   const db = new Database(path, { readonly: true });
   try {

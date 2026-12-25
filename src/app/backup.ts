@@ -1,4 +1,5 @@
 import { lstatSync, readdirSync } from "node:fs";
+import { PLUGIN_ID } from "../core/plugin-manifest";
 import { basename, join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { tlsFiles } from "../infra/certificates";
@@ -55,6 +56,11 @@ export const TLS_FILES = [tlsFiles("").caCert, tlsFiles("").caKey].map((path) =>
 export interface ManifestData { id: string; version: number; label: string; files: string[] }
 /** A contributor whose data no backup carries, on purpose: what people call it, and why. */
 export interface ManifestExcluded { id: string; label: string; why: string }
+/**
+ * A plugin of the Household that made it (p4-design.md §7.5): its id, version, whether it shipped with Household or was
+ * added, and its data's version (its owner's, 0 for none). Its data is in the database; its code never is in a backup.
+ */
+export interface ManifestPlugin { id: string; version: string; source: "bundled" | "local"; dataVersion: number }
 
 export interface Manifest {
   format: 3 | 4 | typeof BACKUP.format;
@@ -70,6 +76,11 @@ export interface Manifest {
   excluded: ManifestExcluded[];
   /** From format 5: the parked data carried on, by restore folder (`parked/<restore>/`). */
   parked: string[];
+  /**
+   * The plugins of the Household that made it, when it says (added within format 5: its top level is no strict object,
+   * so an older Household reads past it).
+   */
+  plugins?: ManifestPlugin[];
 }
 
 /** Where a volume's tar is in the archive. */
@@ -83,6 +94,9 @@ const formatFive = z.object({
   data: z.array(z.object({ id: contributorId, version: z.number().int().positive(), label: printable(64), files: relativeFiles }).strict()).max(256).refine((entries) => distinctOnDisk(entries.map((entry) => entry.id))),
   excluded: z.array(z.object({ id: contributorId, label: printable(64), why: printable(300) }).strict()).max(256).refine((entries) => distinctOnDisk(entries.map((entry) => entry.id))),
   parked: z.array(segment).max(10_000).refine(distinctOnDisk),
+  plugins: z.array(z.object({
+    id: z.string().regex(PLUGIN_ID), version: z.string().regex(SAFE), source: z.enum(["bundled", "local"]), dataVersion: z.number().int().min(0).max(1_000_000),
+  }).strict()).max(256).optional(),
 });
 
 /** What of contributor `contributor`'s declaration a manifest would not take (its import would refuse it); none: undefined. */
@@ -145,6 +159,8 @@ export interface BackupDeps {
   heartbeatMs?: number;
   /** The data contributors (app/backup-data.ts): the registry's credential sources unless given (tests give others). */
   contributors?: readonly DataContributor[];
+  /** The plugins this Household ships (the registry's unless given): what an export lists besides the local ones. */
+  bundled?: readonly { manifest: unknown }[];
 }
 
 /** What a tar of everything under `dir` takes (what a restore counts): each entry's 512-byte header, each file rounded up to 512. */
