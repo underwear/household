@@ -1,17 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { HouseholdError } from "../core/errors";
 import type { Contact, FoundGroup, WatchBot } from "../core/onboarding";
 import { NotFoundError } from "../infra/config-store";
-import type { DeviceLogin } from "../core/credential-source";
 
-/** How long the web's setup keeps a sign-in or a wait for a first message it is no longer asked about. */
+/** How long the web's setup keeps a wait for a first message it is no longer asked about. */
 const KEPT_MS = 20 * 60_000;
 /** How long a new bot is watched for its owner and its group (the person may need to install Telegram first). */
 const LISTEN_MS = 10 * 60_000;
 
 export interface OnboardingDeps {
-  /** Household's own ChatGPT sign-in for key `name` (a new key noted `note`), by a device code. */
-  deviceLogin?: (name: string, note?: string) => Promise<DeviceLogin>;
   /** Watches a new bot for its owner and, with `group`, its group (`messengerSetup`). */
   watch: WatchBot;
   /** What a group the bot is in still needs, as a channel of `kind`. */
@@ -24,12 +20,9 @@ export interface OnboardingDeps {
    * have ended. Throws when something owns the bot. None: nothing else reads bots here.
    */
   reserve?: (kind: string, token: string, stop: (why: string) => Promise<void>) => Promise<() => void>;
-  /** The config changed (a key was saved): the daemon's reload. */
-  apply: () => Promise<unknown>;
   now?: () => number;
 }
 
-export type LoginStatus = { status: "waiting" } | { status: "done"; key: string } | { status: "failed"; error: string };
 /**
  * A new bot's watch: `waiting` while it lacks its owner (or, for a group, a group with nothing missing); `ready`
  * once it has them; `timeout`; `failed`; `manual`: the bot is one Household runs already, so its messages are the
@@ -44,16 +37,14 @@ export interface ListenStatus {
   error?: string;
 }
 
-interface Login { key: string; state: LoginStatus; cancel: () => void; at: number }
 interface Listen { token: string; house: string; kind: string; bot: string; state: ListenStatus; abort: AbortController; at: number }
 
 /**
- * What the web's setup does that is more than a write to the config, and takes a while: a ChatGPT sign-in by device
- * code, and the wait for the first person to write to a new Telegram bot (who becomes the workspace's owner). Each
- * runs in the daemon under an id the page asks about; a bot's token stays here, never sent back.
+ * What the web's setup does that is more than a write to the config, and takes a while: the wait for the first person
+ * to write to a new Telegram bot (who becomes the workspace's owner). It runs in the daemon under an id the page asks
+ * about; a bot's token stays here, never sent back. (Sign-ins are `SourceSignins`', app/source-signins.ts.)
  */
 export class Onboarding {
-  private readonly logins = new Map<string, Login>();
   private readonly listens = new Map<string, Listen>();
   private readonly now: () => number;
 
@@ -64,37 +55,6 @@ export class Onboarding {
     this.now = deps.now ?? Date.now;
     this.sweeper = setInterval(() => this.sweep(), 60_000);
     this.sweeper.unref?.();
-  }
-
-  async startLogin(key: string, note?: string): Promise<{ id: string; url: string; code: string }> {
-    if (!this.deps.deviceLogin) throw new HouseholdError("this Household cannot sign in to ChatGPT");
-    this.sweep();
-    // One sign-in per key: a new one replaces one still running (two would write the same login).
-    for (const [id, other] of this.logins) if (other.key === key && other.state.status === "waiting") this.cancelLogin(id);
-    const login = await this.deps.deviceLogin(key, note);
-    const id = randomUUID();
-    const entry: Login = { key, state: { status: "waiting" }, cancel: login.cancel, at: this.now() };
-    this.logins.set(id, entry);
-    login.done.then(
-      async () => {
-        await this.deps.apply().catch(() => undefined);
-        entry.state = { status: "done", key };
-      },
-      (error) => { entry.state = { status: "failed", error: (error as Error).message }; },
-    );
-    return { id, url: login.url, code: login.code };
-  }
-
-  login(id: string): LoginStatus {
-    const entry = this.logins.get(id);
-    if (!entry) throw new NotFoundError("no such sign-in (it ended, or Household restarted): start again");
-    entry.at = this.now();
-    return entry.state;
-  }
-
-  cancelLogin(id: string): void {
-    this.logins.get(id)?.cancel();
-    this.logins.delete(id);
   }
 
   /**
@@ -160,7 +120,6 @@ export class Onboarding {
   stopAll(): void {
     clearInterval(this.sweeper);
     for (const id of [...this.listens.keys()]) this.stop(id);
-    for (const id of [...this.logins.keys()]) this.cancelLogin(id);
   }
 
   private listening(id: string): Listen {
@@ -217,6 +176,5 @@ export class Onboarding {
   private sweep(): void {
     const old = this.now() - KEPT_MS;
     for (const [id, entry] of this.listens) if (entry.at < old) this.stop(id);
-    for (const [id, entry] of this.logins) if (entry.at < old) this.cancelLogin(id);
   }
 }

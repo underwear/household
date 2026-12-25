@@ -408,6 +408,12 @@ export const claudeSignin: CredentialSource = {
   // One folder per key (`<key>/credentials.json`, `<key>/account.json`).
   folder: "claude-auth",
   vmHosts: SIGNIN_HOSTS,
+  connect: "code",
+  about: [
+    "Your bots can use this Claude account's connectors (Drive, Jira…), as that account.",
+    "Household keeps it fresh; about once a month Claude ends it and Household asks you to sign in again.",
+    "It's Household's own sign-in: your Claude on this computer stays as it is.",
+  ],
   backup: { kind: "excluded", label: "Claude sign-in", why: "each renewal (every few hours) kills the tokens before it, so a copy is dead within hours" },
   start: startClaudeSignins,
 };

@@ -1,0 +1,233 @@
+import type { KeysView, SigninSourceView, SourceSigninStateView, SourceSigninView } from "../app/web-views";
+import { holdUnlessDaemon } from "../app/backup-guard";
+import { removeSigninFolders } from "../app/credential-sources";
+import type { CredentialSource } from "../core/credential-source";
+import { HouseholdError } from "../core/errors";
+import { assertName } from "../core/names";
+import type { ConfigStore } from "../infra/config-store";
+import { callControl } from "../infra/control-socket";
+import type { Paths } from "../infra/paths";
+import { daemonState } from "./background-daemon";
+import { api } from "./commands";
+import { inline } from "./print";
+import type { Terminal } from "./terminal";
+import { UsageError } from "./usage";
+
+/*
+ * Signing a key in at the terminal (`house key signin <source> <name>`, its old forms `house key claude|codex`, and
+ * `house onboard`), and removing a key with what its sign-in kept. Each refresh of a source's store rotates its refresh
+ * token, so one process alone may touch the stores: with a daemon running, its `/api/sources/…` routes do everything
+ * (the web's routes), and this process starts no source and runs no harness. With none, a sign-in starts Household in
+ * the background first (as `house onboard` does); a key's removal holds the daemon's lock (no daemon starts meanwhile)
+ * and deletes its folders by their declared place, starting nothing.
+ */
+
+/** Where a sign-in speaks and asks: the terminal's lines (`house onboard`'s, or print.ts's). */
+export type SigninIo = Pick<Terminal, "say" | "ask">;
+
+export interface SigninOptions {
+  /** A code sign-in: start it and print its link, without waiting. */
+  link?: boolean;
+  /** A code sign-in: the code for the key's sign-in waiting for one. */
+  code?: string;
+  /** A device sign-in's note for a new key. */
+  note?: string;
+  pollMs?: number;
+  /** How long a device sign-in is waited for before it is given up (its code lasts less). */
+  waitMs?: number;
+}
+
+/** A device code is given up on by its provider well within this; asked a little longer, then let go. */
+const DEVICE_WAIT_MS = 16 * 60_000;
+
+const enc = encodeURIComponent;
+const signinPath = (source: string) => `/api/sources/${enc(source)}/signin`;
+const keyPath = (source: string, key: string, signin?: string) => `${signinPath(source)}/${enc(key)}${signin === undefined ? "" : `?id=${enc(signin)}`}`;
+
+
+/** What `options` asks of a sign-in of kind `flow`, refused when that kind has no such thing. */
+function checkOptions(flow: SigninSourceView["flow"], service: string, options: SigninOptions): void {
+  if (options.link && options.code !== undefined) throw new UsageError("--link starts a sign-in and --code finishes one: give one of them");
+  if (flow === "device" && (options.link || options.code !== undefined)) throw new UsageError(`a ${service} sign-in is by a code you enter at its link, which this command prints: leave out --link and --code`);
+  if (flow === "code" && options.note !== undefined) throw new UsageError(`a ${service} sign-in notes its account itself: leave out --note`);
+}
+
+const unknownSource = (source: string, known: readonly string[]) =>
+  new HouseholdError(`no sign-in '${inline(source)}' in this Household${known.length ? `: ${known.join(", ")}` : ""}`);
+
+/** Key `key` signed in through source `source` by the running daemon: nothing of the source runs here. */
+export async function signInThroughDaemon(paths: Paths, io: SigninIo, source: string, key: string, options: SigninOptions = {}): Promise<void> {
+  const sources = await api<SigninSourceView[]>(paths, "GET", "/api/sources");
+  const view = sources.find((each) => each.id === source);
+  if (!view) throw unknownSource(source, sources.map(({ id }) => id));
+  checkOptions(view.flow, view.service, options);
+  if (view.flow === "device") return deviceAtTerminal(paths, io, view, key, options);
+  if (options.link) return codeLink(paths, io, view, key);
+  if (options.code !== undefined) return said(io, view, key, await api<KeysView>(paths, "POST", `/api/sources/${enc(source)}/keys/${enc(key)}/code`, { code: options.code }));
+  return codeAtTerminal(paths, io, view, key, options.pollMs ?? 2000);
+}
+
+/**
+ * Ctrl-C while `cancel` applies: it runs (the sign-in ends in the daemon too, nothing is left waiting there), then the
+ * command ends as interrupted. Undone by the function it gives.
+ */
+function onInterrupt(cancel: () => Promise<unknown>): () => void {
+  const interrupted = () => { void cancel().catch(() => undefined).finally(() => process.exit(130)); };
+  process.once("SIGINT", interrupted);
+  return () => { process.off("SIGINT", interrupted); };
+}
+
+async function deviceAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView, key: string, options: SigninOptions): Promise<void> {
+  const replaces = (await api<KeysView>(paths, "GET", "/api/keys")).keys.some((each) => each.name === key);
+  const started = await api<SourceSigninView>(paths, "POST", signinPath(view.id), { key, ...(options.note === undefined ? {} : { note: options.note }) });
+  if (started.flow !== "device") throw new HouseholdError(`the ${view.service} sign-in did not give a code to enter`);
+  const cancel = () => api(paths, "DELETE", keyPath(view.id, key, started.id));
+  const undo = onInterrupt(cancel);
+  try {
+    io.say(`Starting a new ${view.service} sign-in for key '${key}'.`);
+    if (replaces) io.say(`A new sign-in replaces the one key '${key}' has.`);
+    for (const line of view.about) io.say(line);
+    io.say(`Open ${inline(started.url)} on any device, sign in, and enter the code ${inline(started.code)}.`);
+    for (const deadline = Date.now() + (options.waitMs ?? DEVICE_WAIT_MS); ;) {
+      const state = await api<SourceSigninStateView>(paths, "GET", keyPath(view.id, key));
+      if (state.id !== started.id) throw new HouseholdError(state.id === null ? "the sign-in ended before it finished; no key was saved" : `another sign-in of key '${key}' started meanwhile; this one ended`);
+      if (state.status === "done") break;
+      if (state.status === "failed") throw new HouseholdError(state.error ?? `the ${view.service} sign-in did not finish; no key was saved`);
+      if (Date.now() > deadline) {
+        await cancel().catch(() => undefined);
+        throw new HouseholdError(`the ${view.service} sign-in did not finish in time; no key was saved`);
+      }
+      await Bun.sleep(options.pollMs ?? 2000);
+    }
+  } finally {
+    undo();
+  }
+  io.say(`key '${key}' signed in; its sign-in stays with Household`);
+}
+
+/** `--link`: starts key `key`'s sign-in and prints its link, without waiting (the daemon keeps it 10 minutes). */
+async function codeLink(paths: Paths, io: SigninIo, view: SigninSourceView, key: string): Promise<void> {
+  io.say(`Starting the ${view.service} sign-in (the first one downloads the sign-in VM's image: minutes)…`);
+  const started = await api<SourceSigninView>(paths, "POST", signinPath(view.id), { key });
+  io.say(`Open this on any device and sign in to the ${view.service} account the bots should use (it works once, for 10 minutes):`);
+  io.say(inline(started.url));
+  io.say(`Then: house key signin ${view.id} ${key} --code <the code ${view.service} shows>`);
+}
+
+/** Key `key` as a code sign-in: its link, then the code its page shows typed back; asked again on a refused code. */
+async function codeAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView, key: string, pollMs: number): Promise<void> {
+  io.say(`Sign in to ${view.service} for key '${key}'`);
+  for (const line of view.about) io.say(`  · ${line}`);
+  let current: string | undefined;
+  // Before its link: the start under way ends; after: that sign-in, if it still is the key's.
+  const undo = onInterrupt(() => api(paths, "DELETE", keyPath(view.id, key, current)));
+  try {
+    for (;;) {
+      current = undefined;
+      io.say(`  Starting the ${view.service} sign-in…`);
+      const started = await withProgress(io, paths, view.id, key, pollMs, api<SourceSigninView>(paths, "POST", signinPath(view.id), { key }));
+      current = started.id;
+      io.say("  1. Open this on any device and sign in to the account your bots should use:");
+      io.say(`     ${inline(started.url)}`);
+      const code = await io.ask(`  2. Paste the code ${view.service} shows: `);
+      if (!code) {
+        await api(paths, "DELETE", keyPath(view.id, key, started.id)).catch(() => undefined);
+        throw new HouseholdError("no code, so no sign-in: run it again when you have one");
+      }
+      try {
+        return said(io, view, key, await api<KeysView>(paths, "POST", `${signinPath(view.id)}/${enc(started.id)}/code`, { code }));
+      } catch (error) {
+        io.say(`  ${inline((error as Error).message)}`);
+        if ((await io.ask("  Try again with a new link? [Y/n] ")).toLowerCase().startsWith("n")) throw new HouseholdError("not signed in");
+      }
+    }
+  } finally {
+    undo();
+  }
+}
+
+/** Whose key `key`'s sign-in is, from the keys after it was saved, and when to sign in again. */
+function said(io: SigninIo, view: SigninSourceView, key: string, { keys }: KeysView): void {
+  const signin = keys.find((each) => each.name === key)?.signin;
+  const who = [signin?.email, signin?.orgName, signin?.subscriptionType].filter(Boolean).join(" · ");
+  io.say(`✓ key '${key}' signed in${who ? `: ${inline(who)}` : ""}.`);
+  if (signin?.endsAt) io.say(`  Household renews it by itself; sign in again by ${new Date(signin.endsAt).toLocaleDateString()} (house key signin ${view.id} ${key}).`);
+}
+
+const PHASES: Record<NonNullable<SourceSigninStateView["progress"]>["phase"], string> = {
+  image: "Downloading the sign-in VM's image (only the first time: it can take several minutes)…",
+  booting: "Booting the sign-in VM…",
+  login: "Starting the sign-in in the VM…",
+};
+
+/** `starting`, saying each phase of the sign-in's start as it begins (the first one downloads an image: minutes). */
+async function withProgress<T>(io: SigninIo, paths: Paths, source: string, key: string, pollMs: number, starting: Promise<T>): Promise<T> {
+  let said: string | undefined;
+  let done = false;
+  const look = async () => {
+    const state = await api<SourceSigninStateView>(paths, "GET", keyPath(source, key)).catch(() => undefined);
+    const phase = state?.progress?.phase;
+    if (done || !phase || phase === said || (phase === "booting" && !said)) return;
+    said = phase;
+    io.say(`  ${PHASES[phase]}`);
+  };
+  const timer = setInterval(() => void look(), pollMs);
+  try { return await starting; } finally { done = true; clearInterval(timer); }
+}
+
+/** What a key command needs of this Household. */
+export interface KeyCommandDeps {
+  paths: Paths;
+  config: ConfigStore;
+  /** The credential sources this build declares: read only, never started in this process. */
+  sources: () => readonly CredentialSource[];
+  io: SigninIo;
+  /** A Household that answers: the running one, else one started in the background and waited for (`ensureDaemon`). */
+  ensureDaemon: () => Promise<void>;
+}
+
+/**
+ * `house key signin <source> <key>`: always through the daemon, which makes every sign-in. With none running, what is
+ * asked is checked against the sources' declarations first (a typo starts nothing), then Household is started in the
+ * background, as `house onboard` does, and the sign-in goes through it.
+ */
+export async function keySignin(deps: KeyCommandDeps, source: string, key: string, options: SigninOptions = {}): Promise<void> {
+  assertName("key", key); // before anything is asked or started for it
+  // Running: its API and first reload are there. Starting, or none: nothing waits for a code there yet.
+  if (await daemonState(deps.paths.socket) !== "running") {
+    const signing = deps.sources().filter((each) => each.connect !== undefined);
+    const declared = signing.find((each) => each.id === source);
+    if (!declared?.connect) throw unknownSource(source, signing.map(({ id }) => id));
+    checkOptions(declared.connect, declared.service, options);
+    if (options.code !== undefined) throw new HouseholdError(`no sign-in waits for a code: start one with house key signin ${source} ${key} --link`);
+    await deps.ensureDaemon(); // one starting is waited for until it runs, never started again
+  }
+  await signInThroughDaemon(deps.paths, deps.io, source, key, options);
+}
+
+/**
+ * `house key rm <key>`: through the running daemon (it also knows which sideworkers still use it, and waits for a
+ * renewal of it under way); with none, here, holding the daemon's lock: the key leaves the config, then its folder in
+ * each source's folder goes (`removeSigninFolders`), no source started. Resolves to whether it ran here.
+ */
+export async function keyRemove(deps: KeyCommandDeps, key: string): Promise<"daemon" | "here"> {
+  const throughDaemon = async () => {
+    const result = await callControl<{ status: number; body: { error?: string } }>(deps.paths.socket, "/api", { method: "DELETE", path: `/api/keys/${enc(key)}` });
+    if (result && result.status >= 400) throw new HouseholdError(result.body.error ?? "key could not be removed");
+    return result !== undefined;
+  };
+  if (await throughDaemon()) return "daemon";
+  assertName("key", key); // before it can become a path
+  const held = await holdUnlessDaemon(deps.paths.stateDir, "signin");
+  if (held === "daemon") {
+    if (await throughDaemon()) return "daemon";
+    throw new HouseholdError("Household is starting: run this again once it is up");
+  }
+  try {
+    await deps.config.removeKey(key);
+    await removeSigninFolders(deps.sources(), deps.paths.configFile, key); // a sign-in's tokens go with its key
+  } finally {
+    held.release();
+  }
+  return "here";
+}

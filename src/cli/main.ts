@@ -5,7 +5,7 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, keyKind, knownAgents, knownCredentialSources, typedKeyProblem } from "../app/agents";
+import { DEFAULT_AGENT, keyKind, knownAgents, knownCredentialSources, LEGACY_SIGNIN_WORDS, typedKeyProblem } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
@@ -33,14 +33,12 @@ import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalL
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
 import { approvalLines, pluginLines, channelLines, channelProblemLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
-import { configKeys, deviceSignin, forgetSignin, startCredentialSources, type StartedSource } from "../app/credential-sources";
-import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
-import { signInChatGpt } from "./codex";
+import { keyRemove, keySignin, signInThroughDaemon, type KeyCommandDeps } from "./signin";
 import { onboard } from "./onboard";
 import { update } from "./update";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
-import { daemonLog, onboardingDaemon, startDetached } from "./background-daemon";
+import { daemonLog, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
@@ -77,12 +75,17 @@ const COMMANDS = `  house --version                Household's version (and the 
   house key add <name> --provider anthropic|openai [--value <value>] [--note <text>]
                                  a key the bots may run on (its value from stdin when --value is left out:
                                  a command line stays in the shell's history)
+  house key signin <sign-in> <name> [--link | --code <code>] [--note <text>]
+                                 sign key <name> in through one of Household's sign-ins (claude-signin, codex-chatgpt):
+                                 its own login, made by Household (started in the background if it isn't running),
+                                 as the admin's Keys page does. Again to sign in anew. A link for any browser, then
+                                 the code it shows (without a terminal to answer in: --link prints the link, --code
+                                 gives the code within 10 minutes); or a link and a code to enter there (--note: the
+                                 new key's note)
   house key claude <name> [--link | --code <code>]
-                                 sign in to Claude for Household (its own login: a link for any browser, then the
-                                 code it shows); bots on it can get the account's claude.ai connectors. Again to
-                                 sign in anew. Without a terminal to answer in: --link prints the link, --code
-                                 gives the code (within 10 minutes)
-  house key codex <name>         sign in to ChatGPT for Household (its own login: a code for any browser)
+                                 the same as house key signin claude-signin <name>: sign in to Claude; bots on it
+                                 can get the account's claude.ai connectors
+  house key codex <name>         the same as house key signin codex-chatgpt <name>: sign in to ChatGPT
   house key rm <name>            remove a key (refused while a bot runs on it)
                                  key add and key set take --workspaces a,b: only those workspaces' bots may run on it
                                  ('*': every workspace, as a key added without it is)
@@ -173,29 +176,14 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
   if (open && !(await openInBrowser(link.url))) say("could not open a browser: open the link yourself");
 }
 
-/**
- * Key `name` signed in by a device code at this terminal: through the running daemon's routes, or with none, by the
- * source that signs in so, here (`signInChatGpt`).
- */
-async function signInByDevice(paths: Paths, sources: readonly StartedSource[], name: string, note?: string): Promise<void> {
-  await signInChatGpt(paths, name, {
-    ...(note === undefined ? {} : { note }), say,
-    offline: async () => {
-      const device = deviceSignin(sources);
-      if (!device) throw new HouseholdError("this Household cannot sign in to ChatGPT");
-      await device.flow.inTerminal(name, say, note);
-    },
-  });
-}
-
-async function startOnboarding(paths: Paths, config: ConfigStore, sources: readonly StartedSource[], registry: ChannelRegistry, withPlugins: () => Promise<BundledRead[]>): Promise<void> {
+async function startOnboarding(paths: Paths, config: ConfigStore, registry: ChannelRegistry, withPlugins: () => Promise<BundledRead[]>): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
   const read = await withPlugins();
   const daemonUp = async () => (await callControl(paths.socket, "/status")) !== undefined;
   // What onboarding asks of a running Household (a plugin's setup, a Claude sign-in's VM): one started in the background
   // when none answers, never in this process, which onboarding still needs.
   const { ensure, setupPath } = onboardingDaemon({
-    plugins: read, up: daemonUp, log: daemonLog(paths.stateDir), say,
+    plugins: read, up: () => daemonState(paths.socket), log: daemonLog(paths.stateDir), say,
     start: () => startDetached({ execPath: process.execPath, argv: process.argv, env: process.env, stateDir: paths.stateDir }),
   });
   // Core's kinds' checks and the plugins' as they describe them (a token's shape): the daemon asks the service.
@@ -225,8 +213,9 @@ async function startOnboarding(paths: Paths, config: ConfigStore, sources: reado
     // The daemon's own setup wait watches the bot (one reader per bot), under its plugin's setup.
     watch: async (token, options) => daemonWatch(paths, { path: (kind) => setupPath(kind, "watch") })(token, options),
     checkGroup: async (token, chat, house, kind) => api(paths, "POST", await setupPath(kind, "check-chat"), { house, kind, token, chat }),
-    codexLogin: (name) => signInByDevice(paths, sources, name),
-    claudeSignin: (name, terminal) => signInClaude(terminal, paths, name),
+    // Every sign-in through the daemon, which onboarding brings up first: nothing of a source runs here.
+    signinSource: (harness) => knownCredentialSources().find((source) => source.harness === harness && source.connect !== undefined)?.id,
+    signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name),
     claudeHere: async () => Bun.which("claude") !== null,
     async claudeSetupToken() {
       try { return (await Bun.spawn(["claude", "setup-token"], { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited) === 0; }
@@ -435,14 +424,20 @@ async function main(argv: string[]): Promise<void> {
   // Its platforms too: an owner on a platform of a bundled plugin on is checked as the daemon checks it.
   const config = householdConfig(paths.configFile, configCheck(knownAgents(), undefined, registry.platforms, registry.kinds), undefined, registry.kinds);
   const withPlugins = () => attachBundled(registry, async () => (await householdConfig(paths.configFile).load()).plugins);
-  // The credential sources, started once for this process: its one refresher of the logins Household keeps on the host
-  // (a device sign-in renews an expired one).
-  const sources = startCredentialSources(knownCredentialSources(), paths.configFile, () => ({ keys: configKeys(config) }));
+  // The key commands: no credential source is ever started here. The daemon makes every sign-in (`signin.ts`): one not
+  // running is started in the background first, as `house onboard` starts it.
+  const keys: KeyCommandDeps = {
+    paths, config, sources: () => knownCredentialSources(), io: { say, ask: (question) => consoleTerminal().ask(question) },
+    ensureDaemon: () => ensureDaemon({
+      up: () => daemonState(paths.socket), log: daemonLog(paths.stateDir), say, again: "run this again",
+      start: () => startDetached({ execPath: process.execPath, argv: process.argv, env: process.env, stateDir: paths.stateDir }),
+    }),
+  };
   const [givenCommand, ...givenArgs] = positionals;
   const { command, args } = normalizeCommand(givenCommand, givenArgs);
 
   if (command === "start" && args.length === 0) return runDaemon(paths);
-  if (command === "onboard" && args.length === 0) return startOnboarding(paths, config, sources, registry, withPlugins);
+  if (command === "onboard" && args.length === 0) return startOnboarding(paths, config, registry, withPlugins);
   if (command === "update" && args.length <= 1) { await update({ tag: args[0] }); return; }
   if (command === "status" && args.length === 0) return status(paths);
   if (command === "dashboard" && args.length === 0) return dashboard(paths, !values["no-open"]);
@@ -463,16 +458,12 @@ async function main(argv: string[]): Promise<void> {
     say(`key '${args[1]}' added: ${houses ? `only bots in ${houses.join(", ")} may run on it` : after.houses.length > 1 ? `every workspace's bots may run on it (${after.houses.map(({ name }) => name).join(", ")}); limit it with --workspaces a,b` : "every workspace's bots may run on it"}`);
     return notifyDaemon(paths);
   }
-  if (command === "key" && args[0] === "codex" && args.length === 2) {
-    if (values.local) throw new UsageError("Household no longer copies this machine's Codex login: `house key codex <name>` signs it in on its own");
-    await signInByDevice(paths, sources, args[1]!, values.note);
-    return notifyDaemon(paths);
-  }
-  // The daemon boots the sign-in VM and saves the key; it reloads by itself.
-  if (command === "key" && args[0] === "claude" && args.length === 2) {
-    if (values.link) return claudeSigninLink(paths, args[1]!);
-    if (values.code !== undefined) return claudeSigninCode(paths, args[1]!, values.code);
-    return signInClaude(consoleTerminal(), paths, args[1]!);
+  // A sign-in, by its source's id (`house key signin`), or by its old word (`house key claude|codex <name>`): the
+  // daemon makes it and reloads by itself.
+  if (command === "key" && (args[0] === "signin" ? args.length === 3 : LEGACY_SIGNIN_WORDS.has(args[0] ?? "") && args.length === 2)) {
+    if (values.local) throw new UsageError("Household no longer copies this machine's login: `house key signin <sign-in> <name>` signs it in on its own");
+    const [source, name] = args[0] === "signin" ? [args[1]!, args[2]!] : [LEGACY_SIGNIN_WORDS.get(args[0]!)!, args[1]!];
+    return keySignin(keys, source, name, { ...(values.link ? { link: true } : {}), ...(values.code === undefined ? {} : { code: values.code }), ...(values.note === undefined ? {} : { note: values.note }) });
   }
   if (command === "key" && args[0] === "set" && args.length === 2 && values["allow-overage"] !== undefined) {
     const allowOverage = { on: true, off: false }[values["allow-overage"]];
@@ -516,17 +507,9 @@ async function main(argv: string[]): Promise<void> {
     return notifyDaemon(paths);
   }
   if (command === "key" && args[0] === "rm" && args.length === 2) {
-    // The daemon also knows which sideworker snapshots still use this credential.
-    const result = await callControl<{ status: number; body: { error?: string } }>(paths.socket, "/api", { method: "DELETE", path: `/api/keys/${encodeURIComponent(args[1]!)}` });
-    if (result) {
-      if (result.status >= 400) throw new HouseholdError(result.body.error ?? "key could not be removed");
-      say(`key '${args[1]}' removed`);
-      return;
-    }
-    await config.removeKey(args[1]!);
-    await forgetSignin(sources, args[1]!); // a sign-in's tokens go with its key, the daemon running or not
+    const where = await keyRemove(keys, args[1]!);
     say(`key '${args[1]}' removed`);
-    return notifyDaemon(paths);
+    return where === "here" ? notifyDaemon(paths) : undefined;
   }
   if (command === "ls" && args.length === 0) { await withPlugins(); return list(paths, registry); }
   if (command === "export" && args.length <= 1) return backUp(paths, args[0]);

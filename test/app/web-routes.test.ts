@@ -20,6 +20,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents, reservedEnvOf } from "../../src/app/agents";
+import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
+import type { CodeSignin, DeviceSignin } from "../../src/core/credential-source";
 import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
 import { channelChecks, fieldRefusal } from "../../src/app/channel-fields";
 import { ConfigInvalid } from "../../src/infra/config-schema";
@@ -1454,38 +1456,119 @@ test("workspace resources API reports reservations and validates edits against p
   expect((await call("GET", "/api/houses/missing/resources")).status).toBe(404);
 });
 
-/** The setup's Telegram waits, read from the fake Bot API; sign-ins as `deviceLogin` gives them. */
-const onboardingOf = (deviceLogin?: ConstructorParameters<typeof Onboarding>[0]["deviceLogin"]) => (store: ConfigStore, telegramApi: string) => new Onboarding({
+/** The setup's Telegram waits, read from the fake Bot API. */
+const onboardingOf = () => (store: ConfigStore, telegramApi: string) => new Onboarding({
   ...telegramSetupDeps(telegramApi).onboarding,
-  apply: async () => { await store.load(); },
-  ...(deviceLogin ? { deviceLogin } : {}),
 });
 
-test("setup: a ChatGPT sign-in gives the page its link and code, and the key once it is done; without the means, a 400", async () => {
-  let finish!: () => void;
-  const login = { url: "https://auth.example/codex/device", code: "ABCD-12345", done: new Promise<void>((resolve) => { finish = resolve; }), cancel: () => {} };
-  const asked: [string, string | undefined][] = [];
-  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(async (name, note) => { asked.push([name, note]); return login; }));
+/** Sign-ins of two fake sources under the built-in ids (the old routes' words name them): a code one and a device one. */
+function fakeSignins() {
+  const asked: string[] = [];
+  let finishDevice!: () => void;
+  let pending: { id: string; key: string } | undefined;
+  let links = 0;
+  const code: CodeSignin = {
+    start: async (key) => { asked.push(`code start ${key}`); pending = { id: `link-${++links}`, key }; return { ...pending, url: "https://signin.example/oauth?state=s", startedAt: 1 }; },
+    finish: async (id, given) => { asked.push(`code finish ${id} ${given}`); if (pending?.id !== id) throw new Error("That sign-in has ended"); pending = undefined; return { orgId: "org-1", email: "me@example.com", orgName: "Home" }; },
+    cancel: async (id) => { asked.push(`code cancel ${id}`); if (pending?.id === id) pending = undefined; },
+    cancelKey: async (key) => { asked.push(`code cancelKey ${key}`); pending = undefined; },
+    waitingFor: (key) => (pending?.key === key ? { ...pending, url: "https://signin.example/oauth?state=s", startedAt: 1 } : undefined),
+    progress: () => undefined,
+  };
+  const device: DeviceSignin = {
+    start: async (name, note) => { asked.push(`device start ${name} ${note ?? "-"}`); return { url: "https://auth.example/device", code: "ABCD-12345", done: new Promise<void>((resolve) => { finishDevice = resolve; }), cancel: () => asked.push(`device cancel ${name}`) }; },
+  };
+  const flows: SourceFlow[] = [
+    { source: { id: "claude-signin", service: "Fake", about: ["what it means"] }, mint: { kind: "code", flow: code } },
+    { source: { id: "codex-chatgpt", service: "Fake device" }, mint: { kind: "device", flow: device } },
+  ];
+  return { asked, flows, finish: () => finishDevice() };
+}
+
+test("sign-ins by source id: the generic routes, and the old ones as aliases of them, for a code and a device sign-in", async () => {
+  const fake = fakeSignins();
+  let signins!: SourceSignins;
+  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, (_api, store) => ({ sourceSignins: signins = new SourceSignins({ flows: fake.flows, apply: async () => { await store.load(); } }) }));
+  servers.push({ stop: async () => signins.stopAll() });
   await signIn();
-  // The CLI's `house key codex <name> --note …` goes through this route too: its note with it.
-  expect((await call("POST", "/api/onboarding/codex/login", { name: "chatgpt", note: "family plan" })).status).toBe(201);
-  expect((await call("POST", "/api/onboarding/codex/login", { name: "chatgpt", note: 7 })).status).toBe(400);
-  const started = await call("POST", "/api/onboarding/codex/login", { name: "chatgpt" });
+  const body = async (response: Response) => await response.json() as Record<string, unknown>;
+  expect(await body(await call("GET", "/api/sources")) as unknown).toEqual([
+    { id: "claude-signin", service: "Fake", flow: "code", about: ["what it means"] },
+    { id: "codex-chatgpt", service: "Fake device", flow: "device", about: [] },
+  ]);
+  // Code: started by key, its state by key, finished by the sign-in's id, or by key (a CLI's --code), cancelled by key.
+  const started = await call("POST", "/api/sources/claude-signin/signin", { key: "fresh" });
   expect(started.status).toBe(201);
-  expect(asked).toEqual([["chatgpt", "family plan"], ["chatgpt", undefined]]);
-  const { id, url, code } = await started.json() as { id: string; url: string; code: string };
-  expect({ url, code }).toEqual({ url: login.url, code: login.code });
-  expect(await (await call("GET", `/api/onboarding/codex/login/${id}`)).json()).toEqual({ status: "waiting" });
-  finish();
-  // The key is saved once the sign-in settles, after a config write: wait for it, as a slow machine takes longer.
-  const status = async () => await (await call("GET", `/api/onboarding/codex/login/${id}`)).json() as { status: string; key?: string };
-  for (const end = Date.now() + 2_000; (await status()).status === "waiting" && Date.now() < end;) await Bun.sleep(10);
-  expect(await status()).toEqual({ status: "done", key: "chatgpt" });
+  const link = await body(started);
+  expect(link).toEqual({ id: "link-1", key: "fresh", flow: "code", url: "https://signin.example/oauth?state=s" });
+  expect(await body(await call("GET", "/api/sources/claude-signin/signin/fresh"))).toEqual({ flow: "code", id: "link-1", status: "waiting", progress: null });
+  // A DELETE naming another sign-in leaves this one alone.
+  await call("DELETE", "/api/sources/claude-signin/signin/fresh?id=someone-else");
+  expect((await body(await call("GET", "/api/sources/claude-signin/signin/fresh"))).status).toBe("waiting");
+  const saved = await call("POST", "/api/sources/claude-signin/signin/link-1/code", { code: "the-code-1" });
+  expect([saved.status, Array.isArray((await body(saved)).keys)]).toEqual([201, true]);
+  await call("POST", "/api/sources/claude-signin/signin", { key: "fresh" });
+  expect((await call("POST", "/api/sources/claude-signin/keys/fresh/code", { code: "the-code-2" })).status).toBe(201);
+  expect(await body(await call("POST", "/api/sources/claude-signin/keys/fresh/code", { code: "the-code-3" }))).toEqual({ error: "no sign-in of key 'fresh' waits for a code (they last 10 minutes): start one with house key signin claude-signin fresh --link" });
+  await call("POST", "/api/sources/claude-signin/signin", { key: "fresh" });
+  expect((await call("DELETE", "/api/sources/claude-signin/signin/fresh?id=link-3")).status).toBe(200);
+  expect((await body(await call("GET", "/api/sources/claude-signin/signin/fresh"))).status).toBe("none");
+  // What a code sign-in takes no part of, and names that are no key's, are refused before its flow hears of them.
+  expect((await call("POST", "/api/sources/claude-signin/signin", { key: "fresh", note: "mine" })).status).toBe(400);
+  for (const bad of ["../x", "Upper", "a".repeat(40)]) expect((await call("POST", "/api/sources/claude-signin/signin", { key: bad })).status).toBe(400);
+  expect((await call("GET", `/api/sources/claude-signin/signin/${encodeURIComponent("../x")}`)).status).toBe(400);
+  expect((await call("POST", "/api/sources/nope/signin", { key: "fresh" })).status).toBe(404);
+  expect((await call("POST", "/api/sources/codex-chatgpt/keys/fresh/code", { code: "x" })).status).toBe(400);
+  // The old code routes, under their word: the same flow.
+  const old = await body(await call("POST", "/api/keys/claude/signin", { name: "again" }));
+  expect(old).toEqual({ id: "link-4", url: "https://signin.example/oauth?state=s" });
+  expect(await body(await call("GET", "/api/keys/again/claude-signin"))).toEqual({ progress: null, waiting: true });
+  expect((await call("POST", "/api/keys/claude/signin/link-4", { code: "the-code-4" })).status).toBe(201);
+  await call("POST", "/api/keys/claude/signin", { name: "again" });
+  expect((await call("POST", "/api/keys/again/claude-signin/code", { code: "the-code-5" })).status).toBe(201);
+  await call("POST", "/api/keys/claude/signin", { name: "again" });
+  expect((await call("DELETE", "/api/keys/claude/signin/link-6")).status).toBe(200);
+  await call("POST", "/api/keys/claude/signin", { name: "again" });
+  expect((await call("DELETE", "/api/keys/again/claude-signin")).status).toBe(200);
+  // A word no old route had is no route; an old code route's word for a device source is refused.
+  expect((await call("POST", "/api/keys/other/signin", { name: "again" })).status).toBe(404);
+  expect((await call("POST", "/api/keys/codex/signin", { name: "again" })).status).toBe(400);
+  expect(fake.asked).toEqual([
+    "code start fresh", "code finish link-1 the-code-1", "code start fresh", "code finish link-2 the-code-2", "code start fresh", "code cancel link-3",
+    "code start again", "code finish link-4 the-code-4", "code start again", "code finish link-5 the-code-5", "code start again", "code cancel link-6", "code start again", "code cancelKey again",
+  ]);
+  fake.asked.length = 0;
+
+  // Device: started with its note, followed by key; the old routes by the sign-in's id.
+  const device = await body(await call("POST", "/api/sources/codex-chatgpt/signin", { key: "chatgpt", note: "family plan" }));
+  expect(device).toMatchObject({ key: "chatgpt", flow: "device", url: "https://auth.example/device", code: "ABCD-12345" });
+  expect(await body(await call("GET", "/api/sources/codex-chatgpt/signin/chatgpt"))).toEqual({ flow: "device", id: device.id, status: "waiting", progress: null });
+  // A DELETE naming another sign-in leaves this one waiting.
+  expect((await call("DELETE", "/api/sources/codex-chatgpt/signin/chatgpt?id=someone-else")).status).toBe(200);
+  expect(await body(await call("GET", "/api/sources/codex-chatgpt/signin/chatgpt"))).toEqual({ flow: "device", id: device.id, status: "waiting", progress: null });
+  expect((await call("POST", "/api/sources/codex-chatgpt/signin", { key: "chatgpt", note: 7 })).status).toBe(400);
+  // Started again: the one waiting is replaced; the old route reads the new one by its id.
+  const again = await body(await call("POST", "/api/onboarding/codex/login", { name: "chatgpt" }));
+  expect(Object.keys(again).sort()).toEqual(["code", "id", "url"]);
+  expect(await body(await call("GET", `/api/onboarding/codex/login/${again.id}`))).toEqual({ status: "waiting" });
+  expect((await call("GET", `/api/onboarding/codex/login/${device.id}`)).status).toBe(404);
+  fake.finish();
+  const state = async () => await body(await call("GET", "/api/sources/codex-chatgpt/signin/chatgpt"));
+  for (const end = Date.now() + 2_000; (await state()).status === "waiting" && Date.now() < end;) await Bun.sleep(10);
+  expect(await state()).toEqual({ flow: "device", id: again.id, status: "done", progress: null });
+  expect(await body(await call("GET", `/api/onboarding/codex/login/${again.id}`))).toEqual({ status: "done", key: "chatgpt" });
+  const third = await body(await call("POST", "/api/onboarding/codex/login", { name: "chatgpt" }));
+  expect((await call("DELETE", `/api/onboarding/codex/login/${third.id}`)).status).toBe(200);
+  const fourth = await body(await call("POST", "/api/sources/codex-chatgpt/signin", { key: "chatgpt" }));
+  expect((await call("DELETE", `/api/sources/codex-chatgpt/signin/chatgpt?id=${fourth.id}`)).status).toBe(200);
+  expect(fake.asked).toEqual(["device start chatgpt family plan", "device cancel chatgpt", "device start chatgpt -", "device start chatgpt -", "device cancel chatgpt", "device start chatgpt -", "device cancel chatgpt"]);
   expect((await call("POST", "/api/onboarding/codex/import", { name: "codex" })).status).toBe(404); // copying this machine's Codex login is gone
 
+  // No sign-ins here at all: refused, saying so.
   const bare = setup();
   await bare.signIn();
   expect((await bare.call("POST", "/api/onboarding/codex/login", { name: "chatgpt" })).status).toBe(400);
+  expect((await bare.call("POST", "/api/sources/codex-chatgpt/signin", { key: "chatgpt" })).status).toBe(400);
 });
 
 /** What the setup page sends for a new workspace `lab`: the claude key and `channel`. */
