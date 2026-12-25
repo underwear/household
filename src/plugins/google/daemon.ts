@@ -23,7 +23,7 @@ export function describe(lib: PluginLib): Described {
     label: "Google",
     connect: [{
       kind: "oauth", label: "Sign in with Google", reconnect: true,
-      fields: [{ key: "services", label: "Services", hint: "What bots may use of the account; none chosen shares all three.", type: "enums", options: GOOGLE_SERVICES.map((service) => ({ value: service, label: SERVICE_LABELS[service] })) }],
+      fields: [{ key: "services", label: "Services", hint: "What bots may use of the account: at least one.", type: "enums", options: GOOGLE_SERVICES.map((service) => ({ value: service, label: SERVICE_LABELS[service] })), default: [...GOOGLE_SERVICES] }],
     }],
     operations: Object.entries(GOOGLE_OPERATIONS).map(([id, op]) => ({ id, access: op.write ? "write" : "read", service: op.service, description: op.description, params: op.schema, ...(op.file ? { files: op.file } : {}) })),
     approvals: [...GOOGLE_APPROVAL_OPERATIONS],

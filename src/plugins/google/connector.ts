@@ -78,8 +78,15 @@ export function googleConnector(ctx: PluginContext): ConnectorContribution {
   try { for (const c of list.read()) markTokens(c); } catch { /* its calls say so */ }
 
   const expiry = (seconds: unknown) => Date.now() + (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? seconds : 3600) * 1000;
-  const token = (params: Record<string, string>, signal?: AbortSignal) =>
-    googleJson(fetcher, "https://oauth2.googleapis.com/token", { method: "POST", body: new URLSearchParams({ client_id: client.id, client_secret: client.secret, ...params }), ...(signal ? { signal } : {}) });
+  const token = (params: Record<string, string>, signal?: AbortSignal) => {
+    // Marked again at each use: the most recent of its marks, so no number of rotated tokens ever evicts it.
+    if (client.secret) ctx.secrets.mark("google/client-secret", client.secret);
+    return googleJson(fetcher, "https://oauth2.googleapis.com/token", { method: "POST", body: new URLSearchParams({ client_id: client.id, client_secret: client.secret, ...params }), ...(signal ? { signal } : {}) });
+  };
+  /** A connection gone: its tokens' slots let go (redacted an hour more, then dropped). */
+  const releaseTokens = (id: string) => { ctx.secrets.release(`google/${id}/access`); ctx.secrets.release(`google/${id}/refresh`); };
+  /** A draft as Gmail's `full` format gives it may hold its attachments' bytes: read up to what Household sends, encoded. */
+  const DRAFT_JSON_MAX = Math.ceil(MAX_DRAFT_ATTACHMENT_BYTES * 4 / 3) + 256 * 1024;
 
   /** Connection `id` of `house`, still signed in to `accountId` (the account the call or the approval is for). */
   const connectionFor = (house: string, id: string, accountId: string): Connection => {
@@ -186,9 +193,13 @@ export function googleConnector(ctx: PluginContext): ConnectorContribution {
     const bearer = await access(connectionFor(call.caller.house, call.connection, call.accountId));
     call.signal.throwIfAborted();
     const preparing = () => AbortSignal.any([call.signal, AbortSignal.timeout(30_000)]);
-    const full = await googleJson(fetcher, `https://www.googleapis.com/gmail/v1/users/me/drafts/${encodeURIComponent(draftId)}?format=full`, { headers: { authorization: `Bearer ${bearer}` }, signal: preparing() });
-    if (typeof full.message?.id !== "string" || !full.message.payload) throw refuse("The Gmail draft changed or could not be reviewed. Read it again before requesting approval.");
     const unshowable = (why: string) => refuse(`Household can't show this draft for review (${why}), so it won't send it. Nothing was sent.`);
+    const tooLarge = "Household can't show this draft for review (it is larger than the 18 MiB Household sends), so it won't send it. Nothing was sent.";
+    let full: { message?: { id?: unknown; payload?: unknown } };
+    try { full = await googleJson(fetcher, `https://www.googleapis.com/gmail/v1/users/me/drafts/${encodeURIComponent(draftId)}?format=full`, { headers: { authorization: `Bearer ${bearer}` }, signal: preparing() }, DRAFT_JSON_MAX, tooLarge); }
+    catch (error) { throw error instanceof Error && error.message === tooLarge ? refuse(tooLarge) : error; }
+    if (typeof full.message?.id !== "string" || !full.message.payload) throw refuse("The Gmail draft changed or could not be reviewed. Read it again before requesting approval.");
+    const revision = full.message.id;
     const read = draftMessage(decodeMail(full.message, true));
     if ("why" in read) throw unshowable(read.why);
     const blobs: ApprovalBlob[] = [];
@@ -197,7 +208,8 @@ export function googleConnector(ctx: PluginContext): ConnectorContribution {
       let bytes: Uint8Array;
       if (file.data !== undefined) bytes = Buffer.from(file.data, "base64url");
       else {
-        const response = await fetcher(`https://www.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(full.message.id)}/attachments/${encodeURIComponent(file.attachmentId!)}`, { headers: { authorization: `Bearer ${bearer}` }, signal: preparing(), timeoutMs: 30_000 });
+        // Its bytes come base64url in JSON: up to 18 MiB of file is about 24 MiB of answer (past `ctx.net`'s 16 MiB default).
+        const response = await fetcher(`https://www.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(revision)}/attachments/${encodeURIComponent(file.attachmentId!)}`, { headers: { authorization: `Bearer ${bearer}` }, signal: preparing(), timeoutMs: 30_000, maxBytes: Math.ceil(MAX_DRAFT_ATTACHMENT_BYTES * 4 / 3) + 4096 });
         if (!response.ok) { await response.body?.cancel(); throw new GoogleHttpError(response.status); }
         let body: { data?: unknown };
         try { body = JSON.parse(Buffer.from(await boundedBytes(response, Math.ceil(MAX_DRAFT_ATTACHMENT_BYTES * 4 / 3) + 4096)).toString("utf8")); } catch { throw unshowable("an attachment of it is larger than the 18 MiB Household sends, or could not be read"); }
@@ -209,7 +221,7 @@ export function googleConnector(ctx: PluginContext): ConnectorContribution {
       blobs.push({ name: file.name, type: file.type, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), bytes });
     }
     const descriptor = operations.GOOGLE_APPROVAL_OPERATIONS.find((each) => each.id === "gmail.drafts.send")!;
-    const parsed = descriptor.content.safeParse({ draftId, revision: full.message.id, fields: read.fields });
+    const parsed = descriptor.content.safeParse({ draftId, revision, fields: read.fields });
     if (!parsed.success) throw unshowable("a recipient, its subject or a reference is too long or malformed for an email");
     const content = parsed.data as DraftSendContent;
     const attachments = blobs.map(({ name, type, size, sha256 }) => ({ name, type, size, sha256 }));
@@ -265,16 +277,22 @@ export function googleConnector(ctx: PluginContext): ConnectorContribution {
     return cleanup === "deleted" ? "deleted" : cleanup === "kept" ? "kept: Household could not delete it; delete it in Gmail so it is not sent again" : cleanup === "edited" ? "kept: it was edited after it was sent; the newer version stays in your drafts" : "kept: Household could not check it; delete it in Gmail if it is the version that was sent, so it is not sent again";
   };
 
-  /** The services a sign-in shares: those chosen, else all three. */
+  /**
+   * The services a sign-in shares: exactly those chosen (Household fills in the field's default for a new connection, and
+   * what a reconnected one has, when the owner gave none), never more; none chosen is refused.
+   */
   const servicesOf = (fields: Record<string, unknown>): GoogleService[] => {
     const chosen = Array.isArray(fields.services) ? GOOGLE_SERVICES.filter((service) => (fields.services as unknown[]).includes(service)) : [];
-    return chosen.length ? chosen : [...GOOGLE_SERVICES];
+    if (!chosen.length) throw refuse("Choose at least one Google service to share: Gmail, Drive or Calendar");
+    return chosen;
   };
 
   return {
     kind: "google",
     connections: (house): ConnectionView[] => list.read().filter((c) => c.house === house).map((c) => ({
       id: c.id, account: c.email, accountId: c.subject, services: [...c.services], writable: [...(c.writable ?? [])], ...(c.needsReconnect ? { needsReconnect: true } : {}),
+      // Signing in to it again asks for what it shares now, unless the owner ticks more.
+      fields: { services: [...c.services] },
     })),
     flows: {
       oauth: {
@@ -293,6 +311,7 @@ export function googleConnector(ctx: PluginContext): ConnectorContribution {
           const write = asked.get(challenge)?.write;
           asked.delete(challenge);
           const id = randomUUID();
+          let kept = false;
           try {
             const tokens = await token({ code, redirect_uri: redirectUri, code_verifier: verifier, grant_type: "authorization_code" }, signal);
             if (typeof tokens.access_token !== "string" || typeof tokens.refresh_token !== "string") throw new Error("missing tokens");
@@ -314,19 +333,21 @@ export function googleConnector(ctx: PluginContext): ConnectorContribution {
             const old = items.find((c) => c.house === house && c.subject === identity.sub);
             const c: Connection = { id, house, subject: identity.sub, email: identity.email, services, writable, pets: [MARK], writePolicy: "disabled", connectedAt: new Date().toISOString(), accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt: expiry(tokens.expires_in), needsReconnect: false };
             list.write([...items.filter((i) => i !== old), c]);
+            kept = true;
             markTokens(c);
+            if (old) releaseTokens(old.id);
             return { connection: id, account: identity.email, accountId: identity.sub };
           } catch (error) {
             if (isUserError(error)) throw error;
             throw refuse("Google connection failed; check the enabled APIs and OAuth permissions, then try again");
-          }
+          } finally { if (!kept) releaseTokens(id); }
         },
       },
     },
     // Google's revocation would take the whole shared client grant away (other workspaces, other installations): a
     // disconnect deletes this connection here only; the docs point to Google's account-wide revocation.
-    disconnect: async (house, id) => { list.write(list.read().filter((c) => c.house !== house || c.id !== id)); },
-    forget: async (house, id) => { list.write(list.read().filter((c) => c.house !== house || c.id !== id)); },
+    disconnect: async (house, id) => { list.write(list.read().filter((c) => c.house !== house || c.id !== id)); releaseTokens(id); },
+    forget: async (house, id) => { list.write(list.read().filter((c) => c.house !== house || c.id !== id)); releaseTokens(id); },
     read: async (call, operation, params) => {
       const { url, spec } = operations.googleRequest(operation, params);
       try {

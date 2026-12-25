@@ -38,10 +38,13 @@ export async function boundedBytes(response: Response, max: number, tooLarge = "
 export async function boundedText(response: Response, max = MAX_GOOGLE_BYTES): Promise<string> {
   return Buffer.from(await boundedBytes(response, max)).toString("utf8");
 }
-/** A JSON answer of Google's, within 30 s unless said (no redirect is followed: one is an error, as any other non-2xx). */
-export async function googleJson(fetcher: GoogleFetch, url: string | URL, init: PluginFetchInit = {}) {
-  const response = await fetcher(url, { timeoutMs: 30_000, ...init });
-  const text = await boundedText(response);
+/**
+ * A JSON answer of Google's, within 30 s unless said (no redirect is followed: one is an error, as any other non-2xx),
+ * of at most `max` bytes (`MAX_GOOGLE_BYTES` unless said; past it, `tooLarge`'s words).
+ */
+export async function googleJson(fetcher: GoogleFetch, url: string | URL, init: PluginFetchInit = {}, max = MAX_GOOGLE_BYTES, tooLarge?: string) {
+  const response = await fetcher(url, { timeoutMs: 30_000, ...init, ...(max > MAX_GOOGLE_BYTES ? { maxBytes: max + 1 } : {}) });
+  const text = Buffer.from(await boundedBytes(response, max, tooLarge)).toString("utf8");
   if (!response.ok) {
     let reason: string | undefined;
     try { if (JSON.parse(text).error === "invalid_grant") reason = "invalid_grant"; } catch {}

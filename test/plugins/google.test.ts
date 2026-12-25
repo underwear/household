@@ -13,6 +13,7 @@ import { parseAddressList } from "../../src/plugins/google/mime.ts";
 import { mimeMessage } from "../../src/plugins/google/operations.ts";
 import { GOOGLE_SCOPES, GOOGLE_WRITE_SCOPES } from "../../src/plugins/google/services.ts";
 import { waitFor } from "../helpers";
+import { LEGACY_GRANTS } from "../../src/app/plugins";
 import { join } from "node:path";
 import { scanLine, scanPluginFolder } from "../../src/infra/plugin-sources";
 import { expectOlderReadersBindNoBot, restartedBots, unmarked } from "../app/connector-list-fixtures";
@@ -945,4 +946,125 @@ test("write-set equality: the operations the plugin declares as changes are exac
 
 test("the plugin's folder passes the checks a local copy of it would be loaded under: its own files, types from the plugin API and node:crypto alone", () => {
   expect(scanPluginFolder(join(import.meta.dir, "../../src/plugins/google")).map(scanLine)).toEqual([]);
+});
+
+// ---- the security review's rows (P4.7) --------------------------------------------------------------------------------
+
+test("M1: a reconnect asks for exactly the services its connection shares unless the owner ticks more; a new connection starts with all three; none ticked is refused", async () => {
+  const k = await setup();
+  const id = await k.connect("disabled", "home", ["alice"], { services: ["gmail"] });
+  expect(k.frame.connectionsIn("google", "home")[0]).toMatchObject({ services: ["gmail"], fields: { services: ["gmail"] } });
+  // The admin's dialog starts from it: the connection's own fields, in its summary.
+  const summary = k.frame.summary("google", "home");
+  expect(summary.accounts[0]).toMatchObject({ id, fields: { services: ["gmail"] } });
+  expect(summary.flows![0]!.fields[0]).toMatchObject({ key: "services", default: ["gmail", "drive", "calendar"] });
+  // Reconnected with nothing given (the CLI, or the old dialog's empty fields): Gmail alone, never Drive and Calendar.
+  const again = await k.begin("home", {}, ["alice"], "disabled", id);
+  expect(again.searchParams.get("scope")).toBe(["openid", "email", ...GOOGLE_SCOPES.gmail].join(" "));
+  expect((await k.callback(again))!.status).toBe(303);
+  expect(k.frame.connectionsIn("google", "home").map((c) => c.services)).toEqual([["gmail"]]);
+  // More only when ticked.
+  const wider = await k.begin("home", { services: ["gmail", "calendar"] }, ["alice"], "disabled", k.frame.connectionsIn("google", "home")[0]!.id);
+  expect(wider.searchParams.get("scope")).toBe(["openid", "email", ...GOOGLE_SCOPES.gmail, ...GOOGLE_SCOPES.calendar].join(" "));
+  // A new connection with nothing given: the field's default, all three.
+  expect((await k.begin("home", {})).searchParams.get("scope")).toContain("drive.readonly");
+  // Nothing ticked: refused, never widened to all.
+  await expect(k.begin("home", { services: [] })).rejects.toThrow("Choose at least one Google service");
+});
+
+test("M2: a draft with a 13 MiB PDF attachment goes out (its answer, base64 JSON, is past ctx.net's 16 MiB default); a long HTML draft too", async () => {
+  const k = await setup({ ask: async () => "approved" });
+  const id = await k.connect("approval");
+  // The long HTML one under Full Access (a card shows at most 128 KiB of a change, as before), the PDF asking first.
+  k.google.subject = "456"; k.google.email = "work@example.com";
+  const auto = await k.connect("auto");
+  const pdf = Buffer.alloc(13 * 1024 * 1024, 0x25);
+  const html = `<p>${"long line of a newsletter ".repeat(12_000)}</p>`;
+  const sent: string[] = [];
+  for (const [draft, payload] of [
+    ["draft-1", { mimeType: "multipart/mixed", headers: [{ name: "To", value: "ann@example.org" }, { name: "Subject", value: "Scan" }], parts: [{ mimeType: "text/plain", body: { data: Buffer.from("Attached").toString("base64url") } }, { mimeType: "application/pdf", filename: "scan.pdf", headers: [{ name: "Content-Disposition", value: "attachment; filename=\"scan.pdf\"" }], body: { size: pdf.length, attachmentId: "att-1" } }] }],
+    ["draft-2", { mimeType: "multipart/alternative", headers: [{ name: "To", value: "ann@example.org" }, { name: "Subject", value: "News" }], parts: [{ mimeType: "text/plain", body: { data: Buffer.from("News").toString("base64url") } }, { mimeType: "text/html", body: { data: Buffer.from(html).toString("base64url") } }] }],
+  ] as const) {
+    k.google.api = (request) => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith(`/drafts/${draft}`) && request.method === "DELETE") return new Response(null, { status: 204 });
+      if (url.pathname.endsWith(`/drafts/${draft}`) && url.searchParams.get("format") === "minimal") return Response.json({ id: draft, message: { id: "message-1" } });
+      if (url.pathname.endsWith(`/drafts/${draft}`)) return Response.json({ id: draft, message: { id: "message-1", threadId: "thread-1", payload } });
+      if (url.pathname.endsWith("/attachments/att-1")) return Response.json({ size: pdf.length, data: pdf.toString("base64url") });
+      if (url.pathname.endsWith("/messages/send")) { sent.push(draft); return Response.json({ id: `sent-${draft}` }); }
+      return new Response("unexpected", { status: 500 });
+    };
+    const through = draft === "draft-1" ? id : auto;
+    expect((await k.request(caller, through, "gmail.drafts.send", { id: draft }, undefined, `big-${draft}`)).data).toMatchObject({ id: `sent-${draft}`, draft: "deleted" });
+  }
+  expect(sent).toEqual(["draft-1", "draft-2"]);
+}, 60_000);
+
+test("M3: a Drive download has the longer transfer deadline, its passing aborts the request and leaves Google working; a read's deadline aborts its request too", async () => {
+  const k = await setup(undefined, undefined, { deadlines: { read: 150, transfer: 600 } });
+  const id = await k.connect();
+  let hold = 0;
+  k.google.api = async (request) => {
+    const u = new URL(request.url);
+    if (u.pathname === "/drive/v3/files/scan1" && !u.searchParams.has("alt")) return Response.json({ id: "scan1", name: "scan.pdf", mimeType: "application/pdf", size: "3" });
+    await new Promise((resolve) => setTimeout(resolve, hold));
+    return new Response(new Uint8Array([1, 2, 3]));
+  };
+  // Longer than a read may take, within a transfer's: the file arrives.
+  hold = 300;
+  expect((await k.request(caller, id, "drive.files.download", { id: "scan1" })).data).toMatchObject({ name: "scan.pdf", size: 3 });
+  // Past the transfer's deadline: refused in words, its request aborted, and the plugin still working (not degraded).
+  hold = 1_500;
+  const before = k.google.signals.length;
+  await expect(k.request(caller, id, "drive.files.download", { id: "scan1" })).rejects.toThrow();
+  await waitFor(() => k.google.signals.slice(before).some((signal) => signal.aborted));
+  expect(k.host.list().find((each) => each.id === "google")!.state).toBe("active");
+  // A plain read past its deadline: its request is aborted as well.
+  k.google.api = () => new Promise((resolve) => setTimeout(() => resolve(Response.json({ messages: [] })), 1_000));
+  const reading = k.google.signals.length;
+  await expect(k.request(caller, id, "gmail.messages.list", {})).rejects.toThrow();
+  await waitFor(() => k.google.signals.length > reading && k.google.signals[reading]!.aborted);
+});
+
+test("an upload session on another of Google's declared hosts is refused too: the token goes only to the endpoint asked for", async () => {
+  const k = await setup();
+  const id = await k.connect("auto");
+  k.outbox.set("a.pdf", new Uint8Array([1, 2]));
+  k.google.api = () => new Response(null, { headers: { location: "https://oauth2.googleapis.com/upload/drive/v3/files?upload_id=x" } });
+  const count = k.google.calls.length;
+  await expect(k.request(caller, id, "drive.files.upload", { path: "a.pdf" })).rejects.toThrow("Google did not open a usable upload session; nothing was uploaded");
+  expect(k.google.calls.slice(count).map((c) => `${c.method} ${new URL(c.url).host}`)).toEqual(["POST www.googleapis.com"]);
+});
+
+test("m1: Google's legacy grant is exactly its list, its OAuth client's variables and its drafts' lock prefix; its ctx.kv reaches no other kind's list and lists nothing of house.connectors.", async () => {
+  expect(LEGACY_GRANTS.google).toEqual({ kv: { keys: ["house.connectors.google.v1"] }, env: ["HOUSEHOLD_GOOGLE_CLIENT_ID", "HOUSEHOLD_GOOGLE_CLIENT_SECRET"], lockPrefixes: ["gmail-draft:"] });
+  const k = await setup();
+  k.store.set("house.connectors.slack.v1", JSON.stringify([{ id: "s1", token: "xoxp-not-googles" }]));
+  const kv = k.contexts.at(-1)!.kv!;
+  expect(() => kv.get("house.connectors.slack.v1")).toThrow();
+  expect(() => kv.set("house.connectors.slack.v1", "[]")).toThrow();
+  expect(() => kv.list("house.connectors.")).toThrow();
+  expect(kv.get("house.connectors.google.v1")).toBeUndefined();
+  expect(k.store.get("house.connectors.slack.v1")).toContain("xoxp-not-googles");
+});
+
+test("m2: the release's bundled client secret (no environment) is redacted, marked again at each use; a failed sign-in's and a disconnected account's tokens are let go", async () => {
+  const global = globalThis as { HOUSEHOLD_BUNDLED_GOOGLE_SECRET?: string };
+  global.HOUSEHOLD_BUNDLED_GOOGLE_SECRET = "bundled-desktop-secret-value";
+  try {
+    const k = await setup(undefined, undefined, { hostEnv: {} });
+    expect(k.host.redactMarked("secret bundled-desktop-secret-value")).toBe("secret [redacted]");
+    const id = await k.connect();
+    const form = new URLSearchParams(k.google.calls.find((c) => c.url === "https://oauth2.googleapis.com/token")!.text);
+    expect(form.get("client_secret")).toBe("bundled-desktop-secret-value");
+    expect(k.host.redactMarked("token private-access")).toBe("token [redacted]");
+    // A sign-in that fails after its tokens came: its slots let go (and the connection's on disconnect), still redacted
+    // for an hour as any slot let go is.
+    k.google.email = "x"; k.google.subject = "999";
+    k.google.token = () => Response.json({ access_token: "failed-signin-access", refresh_token: "failed-signin-refresh", scope: "openid email" });
+    expect((await k.callback(await k.begin()))!.status).toBe(400);
+    expect(k.host.redactMarked("failed-signin-access")).toBe("[redacted]");
+    expect((await k.disconnect(id))!.status).toBe(200);
+    expect(k.host.redactMarked("private-refresh")).toBe("[redacted]");
+  } finally { delete global.HOUSEHOLD_BUNDLED_GOOGLE_SECRET; }
 });

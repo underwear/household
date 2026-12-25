@@ -3,7 +3,8 @@ import { ApprovalService } from "../../src/app/approvals";
 import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { LEGACY_CONNECTOR_LISTS } from "../../src/app/connectors";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
-import { PluginConnectors } from "../../src/app/plugin-connectors";
+import { PluginConnectors, type PluginConnectorsDeps } from "../../src/app/plugin-connectors";
+import type { PluginContext } from "../../src/core/plugin";
 import { PluginHost, PortBook, pluginLib, type PluginConnectorKind } from "../../src/app/plugin-host";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import { bundledFiles, LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
@@ -46,6 +47,8 @@ export type GoogleHandler = (request: Received) => Response | Promise<Response>;
 /** Google, faked: its token endpoint, who signs in, and its APIs, each replaceable; everything it receives, in order. */
 export class GoogleFake {
   readonly calls: Received[] = [];
+  /** Each request's signal, in order (what a deadline or a narrowing aborts). */
+  readonly signals: AbortSignal[] = [];
   subject = "123";
   email = "me@example.com";
   refreshes = 0;
@@ -71,6 +74,7 @@ export class GoogleFake {
         const body = request.body === null ? new Uint8Array() : request.body instanceof ReadableStream ? new Uint8Array(await new Response(request.body).arrayBuffer()) : request.body;
         const headers = Object.fromEntries([...request.headers].map(([name, value]) => [name.toLowerCase(), value]));
         request.signal.throwIfAborted();
+        this.signals.push(request.signal);
         // Answered whatever happens to the request meanwhile (as a server that took it does): Household's side decides what it reads.
         return this.handle({ url: `https://${target.authority}${request.path}`, method: request.method, headers, body, text: new TextDecoder().decode(body) });
       },
@@ -85,8 +89,14 @@ export class GoogleFake {
 }
 
 /** The Google plugin as Household bundles it: its manifest, its daemon entry, its files' digest (`files`, else its folder's). */
-export function googleBundled(files?: string): BundledPlugin {
-  return { manifest, load: () => import("../../src/plugins/google/daemon.ts"), files: () => files ?? bundledFiles("google") };
+export function googleBundled(files?: string, capture?: (ctx: PluginContext) => void): BundledPlugin {
+  return {
+    manifest, files: () => files ?? bundledFiles("google"),
+    load: async () => {
+      const plugin = await import("../../src/plugins/google/daemon.ts");
+      return capture ? { ...plugin, activate: (ctx: PluginContext) => { capture(ctx); return plugin.activate(ctx); } } : plugin;
+    },
+  };
 }
 
 /** A workspace with two bots, a sideworker of the first, and a scout: the old suite's. */
@@ -105,6 +115,8 @@ export interface GoogleKitOptions {
   files?: string;
   /** Files on disk (the database and its blobs): the secret scan reads them raw. */
   onDisk?: boolean;
+  /** Shorter deadlines of calls into the plugin (`PluginConnectorsDeps.deadlines`). */
+  deadlines?: PluginConnectorsDeps["deadlines"];
 }
 
 /**
@@ -134,9 +146,11 @@ export async function googleKit(options: GoogleKitOptions = {}) {
   const lines: string[] = [];
   let houses: House[] = [HOME, { ...HOME, name: "other" }];
   let frame: PluginConnectors | undefined;
+  /** What the plugin was given at each activation (`ctx`). */
+  const contexts: PluginContext[] = [];
   const stateDir = tempDir();
   const host = new PluginHost({
-    stateDir, version: "0.23.0", bundled: [googleBundled(options.files)], records: store.plugins, legacy: LEGACY_GRANTS,
+    stateDir, version: "0.23.0", bundled: [googleBundled(options.files, (ctx) => { contexts.push(ctx); })], records: store.plugins, legacy: LEGACY_GRANTS,
     log: { info: (line) => lines.push(line), warn: (line) => lines.push(line), error: (line) => lines.push(line) }, redact: (text) => text,
     reservedIds: () => [], houses: () => houses, ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     coreNames: () => ({ kinds: [], platforms: [], connectors: ["slack", "microsoft", "mail", "whatsapp"], credentialSources: [] }),
@@ -147,7 +161,7 @@ export async function googleKit(options: GoogleKitOptions = {}) {
   frame = new PluginConnectors({
     kinds: () => host.connectorKinds(), bindings, writes, gate, files: () => files, incarnation, webOrigin: () => ORIGIN,
     mark: (plugin, slot, value) => host.markFor(plugin, slot, value), unmark: (plugin, slot) => host.releaseFor(plugin, slot), trouble: (plugin, reason) => host.troubleFor(plugin, reason),
-    redact: (text) => host.redactMarked(text), log: (line) => lines.push(line),
+    redact: (text) => host.redactMarked(text), log: (line) => lines.push(line), ...(options.deadlines ? { deadlines: options.deadlines } : {}),
   });
   host.discover();
   await host.prepare(undefined);
@@ -190,6 +204,6 @@ export async function googleKit(options: GoogleKitOptions = {}) {
   /** Every stored access token made expired: the next call refreshes it. */
   const expire = () => store.set("house.connectors.google.v1", JSON.stringify(stored().map((c) => ({ ...c, expiresAt: 0 }))));
   const disconnect = (id: string, house = "home") => frame!.routes(new Request(`${ORIGIN}/api/houses/${house}/connectors/google/${id}`, { method: "DELETE" }));
-  return { google, store, host, frame, writes, approvals, bindings, lives, outbox, inbox, hooks, lines, database, blobsFile, kind, connector, begin, callback, connect, share, request, tool, place, stored, expire, disconnect, stop };
+  return { google, contexts, store, host, frame, writes, approvals, bindings, lives, outbox, inbox, hooks, lines, database, blobsFile, kind, connector, begin, callback, connect, share, request, tool, place, stored, expire, disconnect, stop };
 }
 export type GoogleKit = Awaited<ReturnType<typeof googleKit>>;

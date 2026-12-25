@@ -63,8 +63,9 @@ talk to its service; everything around it stays Household's, the same as for its
     from the terminal it comes from a file or the keyboard, never the command line.
 
   Every way ends the same: which bots, and what access.
-- **Reconnecting** an account (from its row) keeps its bots only when you sign in to that same account again; what
-  waited for your approval on it is cancelled. Signing in to another account makes a new connection, and the old one
+- **Reconnecting** an account (from its row) starts from what it shares now, and asks the provider for no more unless
+  you choose more. It keeps its bots only when you sign in to that same account again; what waited for your approval on
+  it is cancelled. Signing in to another account makes a new connection, and the old one
   stays as it was. Connecting an account a second time replaces the first connection the same way.
 - **While its plugin is off** (or not working), its tools are gone, its accounts are listed with what they need, and
   you can still change their bots and access; connecting and disconnecting wait until the plugin is on. A workspace
@@ -79,7 +80,8 @@ its own access and bots. You sign in on Google's own page, from the connect dial
 
 - **What Google lets it change** depends on the access you choose: **Read only** asks Google for reading alone; **Ask me
   first** and **Full access** ask to change things too. If you leave a permission unticked on Google's page, that service
-  stays readable but bots can't change it; reconnect the account to grant it.
+  stays readable but bots can't change it; reconnect the account to grant it. Reconnecting asks for the services the
+  account shares now unless you tick more.
 - **A draft is always sent as the email it reads as**: under every access, Household reads a draft into an email (its
   recipients, subject, text and attachments), sends that as a new message in the draft's thread and deletes the draft;
   it never sends the draft as stored. A draft it can't read faithfully is refused.
