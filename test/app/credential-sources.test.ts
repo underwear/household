@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents, knownCredentialSources, readiness, type PlacedPet } from "../../src/app/agents";
-import { codeSignin, configKeys, credentialRoot, deviceSignin, forgetSignin, keepersOf, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
+import { codeSignin, configKeys, credentialRoot, deviceSignin, forgetSignin, keepersOf, removeSigninFolders, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
 import { keySecret } from "../../src/app/gateway";
 import { SubscriptionKeys } from "../../src/app/subscription-keys";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
@@ -75,6 +75,46 @@ test("a removed key's sign-in is forgotten by every source: its folder goes with
     await expect(live.forget!(`../${other.folder}`)).rejects.toThrow();
     expect(existsSync(folder(other, "kept"))).toBe(true);
   }
+});
+
+test("with no source started, a removed key's folder goes from every source's declared folder: only that key's, and a name is never a path", async () => {
+  const dir = tempDir();
+  const config = join(dir, "config", "household.yaml");
+  const sources = knownCredentialSources();
+  const started: string[] = [];
+  // Spies: removal reads the declarations alone, it never starts a source.
+  const spies = sources.map((source) => ({ ...source, start: () => { started.push(source.id); throw new Error("started"); } }));
+  const folder = (source: CredentialSource, key: string) => join(credentialRoot(config, source), key);
+  const outside = join(dir, "outside");
+  mkdirSync(outside);
+  writeFileSync(join(outside, "keep.json"), "{}");
+  for (const source of sources) for (const key of ["gone", "kept", "gone-too"]) {
+    mkdirSync(folder(source, key), { recursive: true, mode: 0o700 });
+    writeFileSync(join(folder(source, key), "auth.json"), "{}", { mode: 0o600 });
+  }
+  // A link inside the key's folder goes as a link: what it points to stays.
+  symlinkSync(outside, join(folder(claudeSignin, "gone"), "elsewhere"));
+  await removeSigninFolders(spies, config, "gone");
+  for (const source of sources) expect([source.id, existsSync(folder(source, "gone")), existsSync(folder(source, "kept")), existsSync(folder(source, "gone-too"))]).toEqual([source.id, false, true, true]);
+  expect(existsSync(join(outside, "keep.json"))).toBe(true);
+  // A link in the key's place goes, never what it points to.
+  symlinkSync(outside, folder(codexSubscription, "linked"));
+  await removeSigninFolders(spies, config, "linked");
+  expect([lstatSync(folder(codexSubscription, "linked"), { throwIfNoEntry: false }), existsSync(join(outside, "keep.json"))]).toEqual([undefined, true]);
+  // Names that would leave the key's folder are refused before anything is deleted.
+  for (const name of ["..", "../codex-auth", "kept/../..", "/etc", "", "Kept", "a".repeat(40)]) {
+    await expect(removeSigninFolders(spies, config, name)).rejects.toThrow("invalid key name");
+  }
+  for (const source of sources) expect(existsSync(folder(source, "kept"))).toBe(true);
+  // Nothing there: nothing to do (a pasted key's removal); a source folder that is a link is refused, not followed.
+  await removeSigninFolders(spies, join(dir, "fresh", "household.yaml"), "gone");
+  const linkedRoot = join(dir, "linked-root", "household.yaml");
+  mkdirSync(join(dir, "linked-root"));
+  symlinkSync(outside, join(dir, "linked-root", claudeSignin.folder));
+  mkdirSync(join(outside, "gone"));
+  await expect(removeSigninFolders([claudeSignin], linkedRoot, "gone")).rejects.toThrow("is not a plain folder");
+  expect(existsSync(join(outside, "gone"))).toBe(true);
+  expect(started).toEqual([]);
 });
 
 test("the backup declarations: the Claude sign-ins excluded on purpose, the ChatGPT stores carried per key at the same paths", () => {

@@ -3,6 +3,7 @@ import type { CodeSignin, CredentialKeys, CredentialSource, CredentialSourceDeps
 import type { AgentSubject } from "../core/egress";
 import type { Endpoint } from "../core/network-policy";
 import type { ConfigStore } from "../infra/config-store";
+import { removeKeyFolder } from "../infra/key-folders";
 import type { SubjectSpec } from "./gateway";
 
 /*
@@ -72,4 +73,13 @@ export function codeSignin(started: readonly StartedSource[]): { source: Credent
 export function deviceSignin(started: readonly StartedSource[]): { source: CredentialSource; flow: DeviceSignin } | undefined {
   for (const { source, live } of started) if (live.mint?.kind === "device") return { source, flow: live.mint.flow };
   return undefined;
+}
+
+/**
+ * Key `key`'s folder deleted in every source's folder beside `configFile` (`<folder>/<key>/`), without starting any
+ * source: a key removed while no daemon runs, so no renewal of it can be under way (whoever calls holds the instance
+ * lock). Read from the sources' declared folders; the name checked before it becomes a path, no link followed.
+ */
+export async function removeSigninFolders(sources: Iterable<Pick<CredentialSource, "folder">>, configFile: string, key: string): Promise<void> {
+  for (const source of sources) await removeKeyFolder(credentialRoot(configFile, source), key);
 }
