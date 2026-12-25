@@ -25,6 +25,32 @@ export function signinPhaseText(progress: NonNullable<SourceSigninStateView["pro
   }
 }
 
+/** What a device sign-in's state, as asked by key, means for the one this page started (`started`, its id). */
+export type DeviceProgress = { kind: "waiting" } | { kind: "done" } | { kind: "ended"; why: string };
+
+/**
+ * A device sign-in's state, asked by key (`GET /api/sources/:id/signin/:key`), for the sign-in this page started: it
+ * is another's (one started since replaced it) or none (it ended, or Household restarted), it failed, it is done, or
+ * it still waits. Only this page's own sign-in can finish it.
+ */
+export function deviceProgress(state: SourceSigninStateView, started: string, key: string, service: string): DeviceProgress {
+  if (state.id !== started) return { kind: "ended", why: state.id === null ? "The sign-in ended before it finished (or Household restarted): start again." : `Another sign-in of key ${key} started meanwhile; this one ended.` };
+  if (state.status === "failed") return { kind: "ended", why: state.error ?? `The ${service} sign-in did not finish; no key was saved.` };
+  return state.status === "done" ? { kind: "done" } : { kind: "waiting" };
+}
+
+/**
+ * What a page leaving a sign-in half-way cancels: `signin`, sent as `?id=`, so only that sign-in goes if it is still
+ * the key's (a sign-in started elsewhere since is left alone); `signin` undefined, whatever is under way for the key
+ * (a code sign-in's start still coming up, which has no id yet); undefined, nothing (none under way here). A device
+ * sign-in's start has nothing to cancel before it answers.
+ */
+export function cancelOnLeave(flow: "code" | "device", under: { link?: string; device?: string; pending: boolean }): { signin: string | undefined } | undefined {
+  if (flow === "device") return under.device === undefined ? undefined : { signin: under.device };
+  if (under.link !== undefined) return { signin: under.link };
+  return under.pending ? { signin: undefined } : undefined;
+}
+
 /** A device sign-in under way, as the page shows it. */
 interface DeviceLogin { id: string; url: string; code: string }
 /** A code sign-in waiting for its code. */
@@ -70,8 +96,8 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
   useEffect(() => () => {
     const { source: from, name: key, flow } = current.current;
     if (from === undefined || flow !== "code") return;
-    if (open.current) void api.cancelSignin(from, key, open.current).catch(() => undefined);
-    else if (pending.current) void api.cancelSignin(from, key).catch(() => undefined);
+    const cancel = cancelOnLeave("code", { ...(open.current ? { link: open.current } : {}), pending: pending.current });
+    if (cancel) void api.cancelSignin(from, key, cancel.signin).catch(() => undefined);
   }, []);
 
   // While a code sign-in's start is under way: how far it has got (each answer is new: the elapsed time moves with it).
@@ -94,15 +120,16 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
     const timer = setInterval(() => {
       void api.signinState(source, name).then((state) => {
         if (stopped) return;
-        if (state.id !== device.id) return end(state.id === null ? "The sign-in ended before it finished (or Household restarted): start again." : `Another sign-in of key ${name} started meanwhile; this one ended.`);
-        if (state.status === "failed") return end(state.error ?? `The ${service} sign-in did not finish; no key was saved.`);
-        if (state.status === "done") { end(); done(); }
+        const now = deviceProgress(state, device.id, name, service);
+        if (now.kind === "ended") end(now.why);
+        else if (now.kind === "done") { end(); done(); }
       }, () => undefined);
     }, 2000);
     return () => {
       stopped = true;
       clearInterval(timer);
-      if (!over) void api.cancelSignin(source, name, device.id).catch(() => undefined);
+      const cancel = over ? undefined : cancelOnLeave("device", { device: device.id, pending: false });
+      if (cancel) void api.cancelSignin(source, name, cancel.signin).catch(() => undefined);
     };
   }, [device, source, name, service]);
 

@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { api, type KeyView } from "./api";
+import { api, type KeyView, type SourceSigninStateView } from "./api";
 import { AddKeyDialog } from "./components/add-key";
-import { SigninAbout, signinAccount, signinPhaseText } from "./components/signin";
+import { SigninAbout, cancelOnLeave, deviceProgress, signinAccount, signinPhaseText } from "./components/signin";
 import { setupCatalogOf } from "../src/app/agents";
 import type { SetupCatalog } from "../src/core/onboarding";
 
@@ -48,15 +48,65 @@ test("the sign-in calls go to the source's generic routes, never the old ones", 
   ]);
 });
 
-test("no web code speaks the old sign-in routes or names a harness's vendor in a sign-in", () => {
-  const dir = join(import.meta.dir, "components");
-  const sources = [join(import.meta.dir, "api.ts"), ...readdirSync(dir).filter((file) => file.endsWith(".tsx")).map((file) => join(dir, file))];
-  for (const file of sources) {
-    const text = readFileSync(file, "utf8");
-    expect(text).not.toMatch(/\/api\/onboarding\/[a-z]+\/login|\/api\/keys\/[a-z]+\/signin|-signin`/);
+/** The web's own code, every file of it (tests and dependencies apart). */
+function webSources(dir = import.meta.dir): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return entry.name === "node_modules" ? [] : webSources(path);
+    return /\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name) ? [path] : [];
+  });
+}
+/** A file's code without its comments (a `//` after a space or at a line's start, so an address's `https://` stays). */
+const code = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|\s)\/\/.*$/gm, "$1");
+
+test("no web code speaks the old sign-in routes, in any form: literal, template or concatenated", () => {
+  const files = webSources();
+  expect(files.length).toBeGreaterThan(20);
+  for (const file of files) {
+    const text = code(readFileSync(file, "utf8"));
+    for (const line of text.split("\n")) {
+      expect({ file, line, old: /\/api\/onboarding\/.*login|\/api\/keys\/.*signin|[a-z]+-signin(?![-\w])/.test(line) }).toEqual({ file, line, old: false });
+    }
   }
-  const signin = readFileSync(join(dir, "signin.tsx"), "utf8") + readFileSync(join(dir, "key-connect.tsx"), "utf8") + readFileSync(join(dir, "add-key.tsx"), "utf8");
-  expect(signin).not.toMatch(/claude|codex|chatgpt|anthropic|openai/i);
+  // The forms the check catches, so it can't go blind.
+  for (const old of ["`/api/onboarding/${word}/login`", '"/api/keys/" + k + "/claude-signin"', '"/api/keys/claude/signin"', "`/api/keys/${name}/${word}-signin`"]) {
+    expect(/\/api\/onboarding\/.*login|\/api\/keys\/.*signin|[a-z]+-signin(?![-\w])/.test(old)).toBe(true);
+  }
+});
+
+test("no harness vendor is named in the web's key, setup, harness and sign-in code (comments apart)", () => {
+  const dir = join(import.meta.dir, "components");
+  for (const file of ["signin.tsx", "key-connect.tsx", "add-key.tsx", "keys.tsx", "setup.tsx", "bots.tsx"].map((name) => join(dir, name)).concat(join(import.meta.dir, "api.ts"))) {
+    const found = code(readFileSync(file, "utf8")).match(/claude|codex|chatgpt|anthropic|openai/gi);
+    expect({ file, found }).toEqual({ file, found: null });
+  }
+  expect(code("// Claude\nconst a = 1; /* Codex */ const url = \"https://x.example/claude\";")).toContain("claude");
+});
+
+test("a source's about lines reach the page only through SigninAbout, as text; no web code renders raw HTML", () => {
+  const signin = readFileSync(join(import.meta.dir, "components", "signin.tsx"), "utf8");
+  // The hook's `about` (the source's lines) is set from GET /api/sources and read in one place: SigninAbout's lines.
+  expect(code(signin).match(/(?<![\w.-])about(?![\w:-])[^;\n]*/g)).toEqual(["about, setAbout] = useState<string[]>()", "about && <SigninAbout lines={about} />"]);
+  for (const file of webSources()) expect({ file, raw: readFileSync(file, "utf8").includes("dangerouslySetInnerHTML") }).toEqual({ file, raw: false });
+});
+
+test("a device sign-in's state, for the one this page started: waits, is done, failed, or ended by another or a restart", () => {
+  const state = (fields: Partial<SourceSigninStateView>): SourceSigninStateView => ({ flow: "device", id: "d1", status: "waiting", progress: null, ...fields });
+  expect(deviceProgress(state({}), "d1", "k", "S")).toEqual({ kind: "waiting" });
+  expect(deviceProgress(state({ status: "done" }), "d1", "k", "S")).toEqual({ kind: "done" });
+  expect(deviceProgress(state({ status: "failed", error: "refused" }), "d1", "k", "S")).toEqual({ kind: "ended", why: "refused" });
+  expect(deviceProgress(state({ status: "failed" }), "d1", "k", "S")).toEqual({ kind: "ended", why: "The S sign-in did not finish; no key was saved." });
+  // Another sign-in of the key, done or not, never finishes this one.
+  expect(deviceProgress(state({ id: "d2", status: "done" }), "d1", "k", "S")).toEqual({ kind: "ended", why: "Another sign-in of key k started meanwhile; this one ended." });
+  expect(deviceProgress(state({ id: null, status: "none" }), "d1", "k", "S")).toEqual({ kind: "ended", why: "The sign-in ended before it finished (or Household restarted): start again." });
+});
+
+test("leaving half-way cancels only this page's sign-in by its id; a code start without one, whatever is under way", () => {
+  expect(cancelOnLeave("device", { device: "d1", pending: false })).toEqual({ signin: "d1" });
+  expect(cancelOnLeave("device", { pending: true })).toBeUndefined();
+  expect(cancelOnLeave("code", { link: "l1", pending: false })).toEqual({ signin: "l1" });
+  expect(cancelOnLeave("code", { pending: true })).toEqual({ signin: undefined });
+  expect(cancelOnLeave("code", { pending: false })).toBeUndefined();
 });
 
 test("Sign in again, by the key's own source: a code sign-in starts with its link, a device sign-in with its service's code", () => {
