@@ -7,6 +7,7 @@ import { assertName } from "../core/names";
 import type { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
+import { daemonState } from "./background-daemon";
 import { api } from "./commands";
 import { inline } from "./print";
 import type { Terminal } from "./terminal";
@@ -43,8 +44,6 @@ const enc = encodeURIComponent;
 const signinPath = (source: string) => `/api/sources/${enc(source)}/signin`;
 const keyPath = (source: string, key: string, signin?: string) => `${signinPath(source)}/${enc(key)}${signin === undefined ? "" : `?id=${enc(signin)}`}`;
 
-/** Whether a daemon answers on this Household's control socket. */
-export const daemonUp = async (paths: Paths): Promise<boolean> => (await callControl(paths.socket, "/status")) !== undefined;
 
 /** What `options` asks of a sign-in of kind `flow`, refused when that kind has no such thing. */
 function checkOptions(flow: SigninSourceView["flow"], service: string, options: SigninOptions): void {
@@ -79,12 +78,14 @@ function onInterrupt(cancel: () => Promise<unknown>): () => void {
 }
 
 async function deviceAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView, key: string, options: SigninOptions): Promise<void> {
+  const replaces = (await api<KeysView>(paths, "GET", "/api/keys")).keys.some((each) => each.name === key);
   const started = await api<SourceSigninView>(paths, "POST", signinPath(view.id), { key, ...(options.note === undefined ? {} : { note: options.note }) });
   if (started.flow !== "device") throw new HouseholdError(`the ${view.service} sign-in did not give a code to enter`);
   const cancel = () => api(paths, "DELETE", keyPath(view.id, key, started.id));
   const undo = onInterrupt(cancel);
   try {
-    io.say(`Starting a new ${view.service} sign-in for key '${key}' (Household is running, so it signs in anew, as on the web).`);
+    io.say(`Starting a new ${view.service} sign-in for key '${key}'.`);
+    if (replaces) io.say(`A new sign-in replaces the one key '${key}' has.`);
     for (const line of view.about) io.say(line);
     io.say(`Open ${inline(started.url)} on any device, sign in, and enter the code ${inline(started.code)}.`);
     for (const deadline = Date.now() + (options.waitMs ?? DEVICE_WAIT_MS); ;) {
@@ -192,12 +193,14 @@ export interface KeyCommandDeps {
  */
 export async function keySignin(deps: KeyCommandDeps, source: string, key: string, options: SigninOptions = {}): Promise<void> {
   assertName("key", key); // before anything is asked or started for it
-  if (!(await daemonUp(deps.paths))) {
+  // Running: its API and first reload are there. Starting, or none: nothing waits for a code there yet.
+  if (await daemonState(deps.paths.socket) !== "running") {
     const signing = deps.sources().filter((each) => each.connect !== undefined);
     const declared = signing.find((each) => each.id === source);
     if (!declared?.connect) throw unknownSource(source, signing.map(({ id }) => id));
     checkOptions(declared.connect, declared.service, options);
-    await deps.ensureDaemon();
+    if (options.code !== undefined) throw new HouseholdError(`no sign-in waits for a code: start one with house key signin ${source} ${key} --link`);
+    await deps.ensureDaemon(); // one starting is waited for until it runs, never started again
   }
   await signInThroughDaemon(deps.paths, deps.io, source, key, options);
 }

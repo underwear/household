@@ -95,6 +95,7 @@ async function daemonAnswering(paths: { socket: string }, ends: { status: "done"
     "/api": async (body) => {
       const call = body as ApiCall;
       calls.push(call);
+      if (call.method === "GET" && call.path === "/api/keys") return { status: 200, body: { keys: [] } };
       if (call.method === "GET" && call.path === "/api/sources") return { status: 200, body: [{ id: "codex-chatgpt", service: "ChatGPT", flow: "device", about: ["It's Household's own ChatGPT sign-in."] }] };
       if (call.method === "POST" && call.path === "/api/sources/codex-chatgpt/signin") return { status: 201, body: { id: "login-1", key: "subscription", flow: "device", url: "https://auth.openai.com/codex/device", code: "ABCD-EFGHI" } };
       if (call.method === "GET" && call.path === "/api/sources/codex-chatgpt/signin/subscription") return { status: 200, body: { flow: "device", id: "login-1", progress: null, ...ends } };
@@ -118,8 +119,9 @@ test("with a daemon running, the sign-in goes through its routes by source id, a
     expect(result.out).toContain("https://auth.openai.com/codex/device");
     expect(result.out).toContain("ABCD-EFGHI");
     expect(result.out).toContain("key 'subscription' signed in");
-    expect(daemon.calls.slice(0, 3)).toEqual([
+    expect(daemon.calls.slice(0, 4)).toEqual([
       { method: "GET", path: "/api/sources" },
+      { method: "GET", path: "/api/keys" },
       { method: "POST", path: "/api/sources/codex-chatgpt/signin", body: { key: "subscription", note: "family plan" } },
       { method: "GET", path: "/api/sources/codex-chatgpt/signin/subscription" },
     ]);

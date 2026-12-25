@@ -6,7 +6,7 @@ import { credentialRoot } from "../../src/app/credential-sources";
 import type { ApiCall } from "../../src/app/daemon";
 import { configCheck, knownChannelKinds } from "../../src/app/kinds";
 import { keyRemove, keySignin, type KeyCommandDeps } from "../../src/cli/signin";
-import { ensureDaemon } from "../../src/cli/background-daemon";
+import { daemonState, ensureDaemon } from "../../src/cli/background-daemon";
 import type { CredentialSource } from "../../src/core/credential-source";
 import { ConfigStore } from "../../src/infra/config-store";
 import { serveControl } from "../../src/infra/control-socket";
@@ -50,18 +50,22 @@ function spySources() {
  * A daemon on the control socket answering the sign-in routes by source id (a device sign-in done at poll
  * `deviceDoneAt`, never by default); every /api call recorded.
  */
-async function fakeDaemon(paths: Paths, { deviceDoneAt = Infinity } = {}) {
+async function fakeDaemon(paths: Paths, { deviceDoneAt = Infinity, startingFor = 0, keys = [] as string[] } = {}) {
   const calls: ApiCall[] = [];
   let links = 0;
   let polls = 0;
+  let statuses = 0;
   const control = await serveControl(paths.socket, {
-    "/status": async () => ({ state: "running" }),
+    // `starting` for its first `startingFor` answers (its API and first reload not there yet), then `running`.
+    "/status": async () => ({ state: ++statuses > startingFor ? "running" : "starting" }),
     "/reload": async () => ({ warnings: [] }),
     "/api": async (body) => {
       const call = body as ApiCall;
       calls.push(call);
       const { method, path } = call;
+      if (startingFor > 0 && statuses <= startingFor) return { status: 400, body: { error: "the daemon is still starting: try again in a moment" } };
       if (method === "GET" && path === "/api/sources") return { status: 200, body: SOURCES };
+      if (method === "GET" && path === "/api/keys") return { status: 200, body: { keys: keys.map((name) => ({ name })) } };
       if (method === "POST" && path === "/api/sources/claude-signin/signin") return { status: 201, body: { id: `link-${++links}`, key: "fresh", flow: "code", url: "https://claude.example/oauth?state=abc" } };
       if (method === "POST" && /^\/api\/sources\/claude-signin\/(signin\/link-\d+|keys\/fresh)\/code$/.test(path)) return { status: 201, body: SIGNED_IN };
       if (method === "GET" && path === "/api/sources/claude-signin/signin/fresh") return { status: 200, body: { flow: "code", id: null, status: "starting", progress: { phase: "image", since: 1, startedAt: 1 } } };
@@ -195,9 +199,41 @@ test("with no daemon, a sign-in of either kind starts Household in the backgroun
   await expect(keySignin(refused.keyDeps, "claude-signin", "fresh", { note: "x" })).rejects.toThrow("leave out --note");
   expect(ensured).toBe(2);
   // A Household that does not come up: said in ensureDaemon's words, with what to do.
-  const late = deps(paths, config, spies.sources, [], () => ensureDaemon({ up: async () => false, start: () => {}, log: "/state/daemon.log", say: () => {}, timeoutMs: 30, wait: () => Bun.sleep(5), again: "run this again" }));
+  const late = deps(paths, config, spies.sources, [], () => ensureDaemon({ up: async () => undefined, start: () => {}, log: "/state/daemon.log", say: () => {}, timeoutMs: 30, wait: () => Bun.sleep(5), again: "run this again" }));
   await expect(keySignin(late.keyDeps, "codex-chatgpt", "fresh")).rejects.toThrow("Household did not answer within 0 s of starting in the background: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run this again");
   expect(spies.started).toEqual([]);
+});
+
+test("a Household still starting is waited for until it runs, never started again: the sign-in then goes through; one that never runs is said in ensureDaemon's words", async () => {
+  const { paths, config } = household();
+  const spies = spySources();
+  const daemon = await fakeDaemon(paths, { startingFor: 3, deviceDoneAt: 1, keys: ["fresh"] });
+  let started = 0;
+  const said: string[] = [];
+  const ensure = () => ensureDaemon({ up: () => daemonState(paths.socket), start: () => { started++; }, log: "/state/daemon.log", say: (text) => void said.push(text), timeoutMs: 10_000, wait: () => Bun.sleep(5), again: "run this again" });
+  const run = deps(paths, config, spies.sources, [], ensure);
+  await keySignin(run.keyDeps, "codex-chatgpt", "fresh", { pollMs: 5 });
+  expect([started, said]).toEqual([0, ["Household is starting: waiting for it…"]]);
+  expect(run.said).toContain("key 'fresh' signed in; its sign-in stays with Household");
+  // The key exists: the new sign-in is said to replace its sign-in.
+  expect(run.said).toContain("A new sign-in replaces the one key 'fresh' has.");
+  expect(daemon.calls.filter(({ method }) => method === "POST").map(({ path }) => path)).toEqual(["/api/sources/codex-chatgpt/signin"]);
+  await daemon.stop();
+  // One that answers but never runs: the bounded wait, then its words; nothing started.
+  await fakeDaemon(paths, { startingFor: Infinity });
+  const stuck = deps(paths, config, spies.sources, [], () => ensureDaemon({ up: () => daemonState(paths.socket), start: () => { started++; }, log: "/state/daemon.log", say: () => {}, timeoutMs: 50, wait: () => Bun.sleep(5), again: "run this again" }));
+  await expect(keySignin(stuck.keyDeps, "codex-chatgpt", "fresh")).rejects.toThrow("Household did not finish starting within 0 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run this again");
+  expect(started).toBe(0);
+  expect(spies.started).toEqual([]);
+});
+
+test("with no daemon running, --code is refused before Household is started: no sign-in can be waiting for it", async () => {
+  const { paths, config } = household();
+  const spies = spySources();
+  let ensured = 0;
+  const run = deps(paths, config, spies.sources, [], async () => { ensured++; });
+  await expect(keySignin(run.keyDeps, "claude-signin", "fresh", { code: "a-code" })).rejects.toThrow("no sign-in waits for a code: start one with house key signin claude-signin fresh --link");
+  expect([ensured, spies.started]).toEqual([0, []]);
 });
 
 /** `house …` in a child process of its own, killed whatever happens to the test. */

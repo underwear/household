@@ -1,6 +1,7 @@
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
+import { callControl } from "../infra/control-socket";
 
 /** What `house onboard` says to do when the Household it started does not answer in time. */
 const ONBOARD_AGAIN = "run `house onboard` again (what is set up so far is kept)";
@@ -8,10 +9,23 @@ const ONBOARD_AGAIN = "run `house onboard` again (what is set up so far is kept)
 export const START_WAIT_MS = 60_000;
 const ASK_EVERY_MS = 500;
 
+/**
+ * A Household on the control socket: `running` once it has started (its API and first reload are there), `starting`
+ * while it answers `/status` but has not yet; undefined when none answers.
+ */
+export type DaemonState = "running" | "starting" | undefined;
+
+/** The Household on `socket`, as its `/status` says. */
+export async function daemonState(socket: string): Promise<DaemonState> {
+  const status = await callControl<{ state?: unknown }>(socket, "/status");
+  if (status === undefined) return undefined;
+  return status?.state === "running" ? "running" : "starting";
+}
+
 /** What starting Household in the background needs: whether it answers, how to start it, and where its log goes. */
 export interface BackgroundStart {
-  /** Whether a Household answers on the control socket now. */
-  up(): Promise<boolean>;
+  /** The Household on the control socket now (`daemonState`). */
+  up(): Promise<DaemonState>;
   /** Starts `house start` detached from this terminal (its output to `log`): it runs on after this command ends. */
   start(): void;
   /** Where the started Household writes what it says, for the owner to look at when it does not answer. */
@@ -30,15 +44,21 @@ export interface BackgroundStart {
  * it answers, at most `timeoutMs`. One that does not answer in time is said in plain words, with what to do instead.
  */
 export async function ensureDaemon({ up, start, log, say, timeoutMs = START_WAIT_MS, wait = (ms) => Bun.sleep(ms), again = ONBOARD_AGAIN }: BackgroundStart): Promise<void> {
-  if (await up()) return;
-  say(`Starting Household in the background (its log: ${log})…`);
-  start();
+  const found = await up();
+  if (found === "running") return;
+  // One answering while it starts (its API, its first reload not there yet) is waited for, never started again.
+  if (found === "starting") say("Household is starting: waiting for it…");
+  else {
+    say(`Starting Household in the background (its log: ${log})…`);
+    start();
+  }
   for (const deadline = Date.now() + timeoutMs; Date.now() < deadline;) {
     await wait(ASK_EVERY_MS);
-    if (await up()) return;
+    if (await up() === "running") return;
   }
   // Not told to start another: the one started may still be coming up, and a second would meet its lock.
-  throw new HouseholdError(`Household did not answer within ${Math.round(timeoutMs / 1000)} s of starting in the background: it may still be starting: check \`house status\`, or see its log: ${log}; then ${again}`);
+  const what = found === "starting" ? `did not finish starting within ${Math.round(timeoutMs / 1000)} s` : `did not answer within ${Math.round(timeoutMs / 1000)} s of starting in the background`;
+  throw new HouseholdError(`Household ${what}: it may still be starting: check \`house status\`, or see its log: ${log}; then ${again}`);
 }
 
 /** Where a Household started in the background by `house onboard` writes what it says. */
@@ -84,7 +104,7 @@ export const pluginSetupPath = (plugins: readonly SetupPlugin[], ensure: () => P
  * background by `start` when none does (`ensureDaemon`), never in this process; and `setupPath`, a plugin's setup path,
  * that Household brought up first (`pluginSetupPath`).
  */
-export function onboardingDaemon({ plugins, up, start, log, say }: { plugins: readonly SetupPlugin[]; up(): Promise<boolean>; start(): void; log: string; say(text: string): void }) {
+export function onboardingDaemon({ plugins, up, start, log, say }: { plugins: readonly SetupPlugin[]; up(): Promise<DaemonState>; start(): void; log: string; say(text: string): void }) {
   const ensure = () => ensureDaemon({ up, start, log, say });
   return { ensure, setupPath: pluginSetupPath(plugins, ensure) };
 }

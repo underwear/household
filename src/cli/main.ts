@@ -38,7 +38,7 @@ import { onboard } from "./onboard";
 import { update } from "./update";
 import { consoleTerminal, hiddenLine } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
-import { daemonLog, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
+import { daemonLog, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
@@ -184,7 +184,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, registry: Chan
   // What onboarding asks of a running Household (a plugin's setup, a Claude sign-in's VM): one started in the background
   // when none answers, never in this process, which onboarding still needs.
   const { ensure, setupPath } = onboardingDaemon({
-    plugins: read, up: daemonUp, log: daemonLog(paths.stateDir), say,
+    plugins: read, up: () => daemonState(paths.socket), log: daemonLog(paths.stateDir), say,
     start: () => startDetached({ execPath: process.execPath, argv: process.argv, env: process.env, stateDir: paths.stateDir }),
   });
   // Core's kinds' checks and the plugins' as they describe them (a token's shape): the daemon asks the service.
@@ -439,7 +439,7 @@ async function main(argv: string[]): Promise<void> {
   const keys: KeyCommandDeps = {
     paths, config, sources: () => knownCredentialSources(), io: { say, ask: (question) => consoleTerminal().ask(question) },
     ensureDaemon: () => ensureDaemon({
-      up: async () => (await callControl(paths.socket, "/status")) !== undefined, log: daemonLog(paths.stateDir), say, again: "run this again",
+      up: () => daemonState(paths.socket), log: daemonLog(paths.stateDir), say, again: "run this again",
       start: () => startDetached({ execPath: process.execPath, argv: process.argv, env: process.env, stateDir: paths.stateDir }),
     }),
   };
