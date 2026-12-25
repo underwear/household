@@ -1159,6 +1159,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["POST", at("/owners"), async ({ request, params: [name] }) => {
       const { platform, id, note } = await bodyOf(request, ownerBody);
+      // A platform of a plugin installed but not on: refused naming it, as `house owner add` does with Household stopped.
+      const off = deps.platformPlugin?.(platform.trim());
+      if (off) return json({ error: `platform '${shownName(platform.trim(), "platform")}' is plugin ${off.label}'s, which is ${off.failed ? "not working (`house plugin ls` says why)" : `off: turn it on first (Settings → Plugins, or \`house plugin enable ${off.id}\`)`}, then add the owner` }, 409);
       return written(await config.addOwner(name!, platform, id, note), name!, `has owner ${platform} ${id.trim()}`, 201);
     }],
     ["PATCH", at("/owners/([^/]+)/([^/]+)"), async ({ request, params: [name, platform, id] }) => {
