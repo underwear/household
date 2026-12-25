@@ -6,7 +6,10 @@ import { credentialRoot } from "../../src/app/credential-sources";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { ConfigStore } from "../../src/infra/config-store";
 import { resolvePaths } from "../../src/infra/paths";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
+import { serveControl } from "../../src/infra/control-socket";
+import { holdInstanceLock, InstanceLockHeld } from "../../src/infra/instance-lock";
+import type { ApiCall } from "../../src/app/daemon";
 
 const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
 const credential = (exp = Math.floor(Date.now() / 1000) + 3600) => ({ auth_mode: "chatgpt", tokens: {
@@ -19,8 +22,8 @@ function setupLogin() {
   const bin = tempDir();
   const called = join(bin, "calls");
   const fake = (body: string) => writeFileSync(join(bin, "codex"), `#!${process.execPath}\n${body}`, { mode: 0o700 });
-  const run = async (name = "subscription") => {
-    const child = Bun.spawn([process.execPath, cli, "key", "codex", name], {
+  const run = async (name = "subscription", more: string[] = []) => {
+    const child = Bun.spawn([process.execPath, cli, "key", "codex", name, ...more], {
       env: { ...process.env, ...dirs, PATH: `${bin}:${process.env.PATH}`, HOUSEHOLD_CODEX: join(bin, "codex"), OPENAI_API_KEY: "unwanted-provider-secret", CODEX_HOME: "/unrelated/cli/login", HTTPS_PROXY: "http://unwanted-proxy" },
       stdin: "ignore", stdout: "pipe", stderr: "pipe",
     });
@@ -94,3 +97,74 @@ test("unsafe names and existing API keys fail before credential paths or login a
   expect(existsSync(existing.root)).toBe(false);
 });
 
+
+/** A daemon on the setup's control socket answering the ChatGPT sign-in routes, the login ending as `ends`; every /api call recorded. */
+async function daemonAnswering(paths: { socket: string }, ends: { status: "done"; key: string } | { status: "failed"; error: string }) {
+  const calls: ApiCall[] = [];
+  const control = await serveControl(paths.socket, {
+    "/status": async () => ({ state: "running" }),
+    "/reload": async () => ({ warnings: [] }),
+    "/api": async (body) => {
+      const call = body as ApiCall;
+      calls.push(call);
+      if (call.method === "POST" && call.path === "/api/onboarding/codex/login") return { status: 201, body: { id: "login-1", url: "https://auth.openai.com/codex/device", code: "ABCD-EFGHI" } };
+      if (call.method === "GET" && call.path === "/api/onboarding/codex/login/login-1") return { status: 200, body: ends };
+      return { status: 404, body: { error: "not here" } };
+    },
+  });
+  return { calls, stop: control.stop };
+}
+
+test("with a daemon running, the sign-in goes through its routes, as the web's does: no Codex runs here, not even to refresh an expired store", async () => {
+  const setup = setupLogin();
+  const home = join(setup.root, "subscription");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "auth.json"), JSON.stringify(credential(1))); // expired: the offline path would refresh it here
+  setup.fake(`import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(setup.called)}, process.argv.slice(2).join(' '));`);
+  const daemon = await daemonAnswering(setup.paths, { status: "done", key: "subscription" });
+  try {
+    const result = await setup.run("subscription", ["--note", "family plan"]);
+    expect([result.code, existsSync(setup.called)]).toEqual([0, false]);
+    expect(result.out).toContain("Starting a new ChatGPT sign-in for Household subscription 'subscription'");
+    expect(result.out).toContain("https://auth.openai.com/codex/device");
+    expect(result.out).toContain("ABCD-EFGHI");
+    expect(result.out).toContain("subscription 'subscription' connected");
+    expect(daemon.calls.slice(0, 2)).toEqual([
+      { method: "POST", path: "/api/onboarding/codex/login", body: { name: "subscription", note: "family plan" } },
+      { method: "GET", path: "/api/onboarding/codex/login/login-1" },
+    ]);
+    expect(readFileSync(join(home, "auth.json"), "utf8")).toBe(JSON.stringify(credential(1))); // untouched here
+  } finally { await daemon.stop(); }
+}, 20_000);
+
+test("with a daemon running, a sign-in that fails there fails the command with its words", async () => {
+  const setup = setupLogin();
+  setup.fake(`throw new Error('must not start');`);
+  const daemon = await daemonAnswering(setup.paths, { status: "failed", error: "the ChatGPT sign-in did not finish; no key was saved" });
+  try {
+    const result = await setup.run();
+    expect(result.code).toBe(1);
+    expect(result.out).toContain("the ChatGPT sign-in did not finish; no key was saved");
+  } finally { await daemon.stop(); }
+}, 20_000);
+
+test("with no daemon, the sign-in here holds the daemon's lock until it ends: a start meanwhile is refused, saying why", async () => {
+  const setup = setupLogin();
+  const go = join(tempDir(), "go");
+  // A device sign-in that waits for the person (here: for the file `go`), then writes its store.
+  setup.fake(`import {existsSync,writeFileSync} from 'node:fs';
+writeFileSync(${JSON.stringify(setup.called)}, 'started');
+while (!existsSync(${JSON.stringify(go)})) await Bun.sleep(20);
+writeFileSync(process.env.CODEX_HOME+'/auth.json', ${JSON.stringify(JSON.stringify(credential()))});`);
+  const running = setup.run();
+  try {
+    await waitFor(() => existsSync(setup.called), 10_000);
+    const refused = await holdInstanceLock(setup.paths.stateDir).then((lock) => { lock.release(); return undefined; }, (error: Error) => error);
+    expect(refused).toBeInstanceOf(InstanceLockHeld);
+    expect((refused as InstanceLockHeld).holder).toBe("signin");
+    expect(refused!.message).toContain("a ChatGPT sign-in at the terminal is running");
+  } finally { writeFileSync(go, ""); }
+  expect((await running).code).toBe(0);
+  // Done: the lock is given up.
+  (await holdInstanceLock(setup.paths.stateDir)).release();
+}, 30_000);

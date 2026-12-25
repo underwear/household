@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { runCommand } from './process';
+import { runPython } from './host-python';
 import type { ScoutFile, ScoutRun } from '../core/scouts';
 import type { ScoutStorage } from './scout-storage';
 import { HouseholdError } from "../core/errors";
@@ -21,7 +21,7 @@ export class ScoutArtifacts {
   }
   private async collectOnce(r:ScoutRun,paths?:string[]):Promise<ScoutFile[]>{
     if(paths?.length===0)return [];
-    const result=await runCommand(['python3','-c',String.raw`
+    const result=await runPython(['-c',String.raw`
 import os,sys,json,stat,base64
 D=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
 root=os.open('/',D)

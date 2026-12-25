@@ -225,6 +225,8 @@ interface Call {
 type Route = [method: string, pattern: RegExp, handle: (call: Call) => Promise<Response>];
 
 const nameBody = z.strictObject({ name: z.string() });
+/** A ChatGPT sign-in: its key, and the note of a new one (`house key codex <name> --note`). */
+const deviceLoginBody = z.strictObject({ name: z.string(), note: z.string().max(500).optional() });
 const codeBody = z.strictObject({ code: z.string().min(1).max(1100) });
 const hostBody = z.strictObject({ host: z.string() });
 const hostsBody = z.strictObject({ hosts: z.array(z.string()).min(1).max(50) });
@@ -711,9 +713,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     return id;
   };
   const routes: Route[] = [
+    // The web's setup and Keys page, and `house key codex` / `house onboard` with a daemon running: the daemon's one
+    // refresher of the stores is the only process that touches them (a refresh rotates the refresh token).
     ["POST", /^\/api\/onboarding\/codex\/login$/, async ({ request }) => {
-      const { name } = await bodyOf(request, nameBody);
-      return json(await onboarding().startLogin(name) satisfies DeviceLoginView, 201);
+      const { name, note } = await bodyOf(request, deviceLoginBody);
+      return json(await onboarding().startLogin(name, note) satisfies DeviceLoginView, 201);
     }],
     ["GET", /^\/api\/onboarding\/codex\/login\/([^/]+)$/, async ({ params: [id] }) => json(onboarding().login(id!))],
     // A Claude sign-in (key `name`, new or signed in again): a throwaway VM runs Claude Code's login and gives its link.

@@ -9,6 +9,7 @@ import type { Header } from "../../src/core/header";
 import type { Message } from "../../src/core/message";
 import type { DialogAnswer, DialogQuestion } from "../../src/core/dialog";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
 import { Delivery, PAUSED_FENCE, type AskPerson, type DeliveryUpdate } from "../../src/app/delivery";
 import type { AttachmentFetcher } from "../../src/app/attachments";
 import type { Attachment, FileRef } from "../../src/core/attachment";
@@ -2928,4 +2929,87 @@ test("a stop waits for a backup's pause a bounded while: one that does not end s
   } finally {
     delivery.stop();
   }
+});
+
+/** A command a backup's freeze refused before it ran (the runtime's answer for a frozen VM). */
+const FROZEN = { ok: false, output: "", frozen: true, unrun: true } as const;
+const RULE = "─".repeat(40);
+/** Claude Code's screen with its input box holding `typed`. */
+const claudeScreen = (typed = "") => `${RULE}\n❯\u00a0${typed}\n${RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)`;
+
+test("Codex: a backup's freeze landing between its status read and its one typing command keeps the message queued, and it is delivered after the freeze", async () => {
+  let frozen = false;
+  const typed: string[] = [];
+  const exec: Exec = async (command, stdin) => {
+    if (frozen) return FROZEN;
+    const action = command.at(-1);
+    if (action === "status") return { ok: true, output: JSON.stringify({ ready: true, busy: false, dialog: false }) };
+    if (action === "send") { typed.push(JSON.parse(stdin!).text); return { ok: true, output: JSON.stringify({ sent: true }) }; }
+    return { ok: false, output: "" };
+  };
+  // The freeze lands right after the first status read of the first send.
+  let reads = 0;
+  const freezing: Exec = async (command, stdin, still, use) => {
+    const result = await exec(command, stdin, still, use);
+    if (command.at(-1) === "status" && ++reads === 1) frozen = true;
+    return result;
+  };
+  const { delivery, pet, has, send, statuses, updates } = setup({ exec: freezing });
+  delivery.setPets([{ ...pet, agent: codexAppServer }]);
+  try {
+    send("hello");
+    await waitFor(() => has("message kept in queue (its VM is paused for a backup; nothing was typed); retrying") === 1);
+    expect(statuses()).toEqual(["hello:received"]);
+    expect(typed).toEqual([]);
+    frozen = false; // thawed
+    await waitFor(() => has("message delivered") === 1);
+    expect(typed).toEqual([expect.stringContaining("hello")]);
+    expect(has("typed but not submitted")).toBe(0);
+    expect(updates.filter((update) => update.kind === "failed")).toEqual([]);
+  } finally { delivery.stop(); }
+});
+
+test("Claude: a freeze before its paste keeps the message queued and delivers it after; one after the paste, before Enter, is stuck: failed and told as ever, never typed again", async () => {
+  /** Claude Code in tmux: its box, what was pasted, and the command a freeze lands right before (it refuses from there on). */
+  const claude = (freezeAt: "paste-buffer" | "capture after paste") => {
+    const state = { box: "", loaded: "", pastes: 0, enters: 0, frozen: false, froze: false };
+    const exec: Exec = async (command, stdin) => {
+      const words = command.join(" ");
+      if (!state.froze && (freezeAt === "paste-buffer" ? words.includes("paste-buffer") && state.pastes === 0 : words.includes("capture-pane") && state.pastes === 1 && state.enters === 0)) state.frozen = state.froze = true;
+      if (state.frozen) return FROZEN;
+      if (words.includes("display-message")) return { ok: true, output: "0" };
+      if (words.includes("capture-pane")) return { ok: true, output: claudeScreen(state.box) };
+      if (words.includes("load-buffer")) { state.loaded = stdin ?? ""; return { ok: true, output: "" }; }
+      if (words.includes("paste-buffer")) { state.pastes++; state.box = state.loaded.split("\n")[0]!; return { ok: true, output: "" }; }
+      if (words.includes("send-keys") && words.endsWith("Enter")) { state.enters++; state.box = ""; return { ok: true, output: "" }; }
+      return { ok: true, output: "" };
+    };
+    return { state, exec };
+  };
+
+  const before = claude("paste-buffer");
+  const first = setup({ exec: before.exec });
+  first.delivery.setPets([{ ...first.pet, agent: claudeCodeTmux }]);
+  try {
+    first.send("hello");
+    await waitFor(() => first.has("its VM is paused for a backup; nothing was typed") === 1);
+    expect([first.statuses(), before.state.pastes]).toEqual([["hello:received"], 0]);
+    before.state.frozen = false; // thawed
+    await waitFor(() => first.has("message delivered") === 1, 5000);
+    expect([before.state.pastes, before.state.enters]).toEqual([1, 1]);
+    expect(first.updates.filter((update) => update.kind === "failed")).toEqual([]);
+  } finally { first.delivery.stop(); }
+
+  const after = claude("capture after paste");
+  const second = setup({ exec: after.exec });
+  second.delivery.setPets([{ ...second.pet, agent: claudeCodeTmux }]);
+  try {
+    second.send("hello");
+    await waitFor(() => second.has("message typed but not submitted (cannot read the session after the paste; no Enter)") === 1, 5000);
+    after.state.frozen = false; // thawed: the text still sits in the box
+    await Bun.sleep(500);
+    expect([after.state.pastes, after.state.enters]).toEqual([1, 0]);
+    expect(second.updates).toContainEqual(expect.objectContaining({ kind: "failed", why: "stuck", messages: [expect.objectContaining({ text: "hello", status: "failed" })] }));
+    expect(second.has("message kept in queue")).toBe(0);
+  } finally { second.delivery.stop(); }
 });

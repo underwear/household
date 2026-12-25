@@ -1,4 +1,31 @@
-import { CONNECTOR_MARK } from "../../src/core/connector-lists";
+import { ConnectorBindings, type ConfiguredHouse } from "../../src/app/connector-host";
+import { LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS } from "../../src/app/connectors";
+import type { KeyValueStore } from "../../src/infra/sqlite-store";
+import { expect } from "bun:test";
+import { connectionCallers } from "../../src/core/connector-bindings";
+import { CONNECTOR_MARK, connectorListProblem, legacyConnectorKey } from "../../src/core/connector-lists";
+import { mailWritePolicy } from "../../src/core/mail-connectors";
+import type { ConnectorBindingStore } from "../../src/infra/connector-binding-store";
+
+/**
+ * Household's records of who uses each connection, kept in `store` (a database's, so a restart over the same files keeps
+ * them), taken in already; each name's live incarnation `of` it, or its own (`<house>/<name>`) when `of` knows none.
+ */
+export function recordedBindings(store: { connectorBindings: ConnectorBindingStore }, of?: (house: string, name: string) => string | undefined): ConnectorBindings {
+  const current = (house: string, name: string) => of?.(house, name) ?? `${house}/${name}`;
+  return new ConnectorBindings(store.connectorBindings, { current, dormant: () => undefined, ensure: current }, { adopted: true });
+}
+
+/**
+ * The same records, as a start makes them: what the lists of an older Household hold taken in first (re-adoption, as
+ * the daemon's first reload does), for the workspaces `houses` as configured.
+ */
+export function adoptedBindings(store: KeyValueStore & { connectorBindings: ConnectorBindingStore }, houses: readonly ConfiguredHouse[], of?: (house: string, name: string) => string | undefined): ConnectorBindings {
+  const current = (house: string, name: string) => of?.(house, name) ?? `${house}/${name}`;
+  const bindings = new ConnectorBindings(store.connectorBindings, { current, dormant: () => undefined, ensure: current });
+  bindings.adopt(store, { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION, revisions: LEGACY_CONNECTOR_REVISIONS }, houses);
+  return bindings;
+}
 
 /*
  * A connection of each of the five legacy connector lists as v0.21 wrote one, its binding fields fail-closed with the
@@ -62,4 +89,85 @@ export function v021WhatsAppStartup(list: Entry[], stored: readonly string[]): {
   const cleared = stored.filter((auth) => !named.has(auth));
   const links = list.filter((c) => !c.needsReconnect).map((c) => ({ auth: c.auth, connection: c.id }));
   return { cleared, links };
+}
+
+/**
+ * v0.20's reads of each list, copied from `git show v0.20.2:src/app/<kind>-connectors.ts` (each kind's `view`, the reads
+ * of `setHouses` (`callersLost` over `c.pets`), `boundBots` and `secretValues`), with core's `mailWritePolicy` and
+ * `connectionCallers` as they were there. The five files read the lists as v0.21's do (`git diff v0.20.2 v0.21.0` of them
+ * is empty); kept apart so a v0.20 downgrade row tests v0.20's own copy. `placed`: the workspace's agents as placed.
+ * Throws as v0.20 would.
+ */
+export const V020_READERS: Record<string, (list: Entry[], placed?: readonly { name: string; enabled?: boolean; sideworker?: { parent: string } }[]) => { views: unknown[]; bound: string[]; secrets: unknown[]; callers: string[][] }> = {
+  google: (list, placed = []) => ({
+    views: list.map((c) => ({ writePolicy: c.writePolicy ?? (c.writable?.length ? "auto" : "disabled"), id: c.id, email: c.email, services: [...c.services], writable: [...(c.writable ?? [])], pets: [...c.pets], connectedAt: c.connectedAt, needsReconnect: c.needsReconnect })),
+    bound: [...new Set(list.filter((c) => c.house === "work").flatMap((c) => c.pets))],
+    secrets: list.flatMap((c) => [c.accessToken, c.refreshToken]),
+    callers: list.map((c) => connectionCallers(placed, c.pets)),
+  }),
+  slack: (list, placed = []) => ({
+    views: list.map((c) => ({ writePolicy: c.writePolicy ?? (c.allowWrite === true ? "auto" : "disabled"), id: c.id, teamId: c.teamId, team: c.team, userId: c.userId, user: c.user, scopes: [...c.scopes], pets: [...c.pets], allowWrite: c.allowWrite === true, connectedAt: c.connectedAt, needsReconnect: c.needsReconnect })),
+    bound: [...new Set(list.filter((c) => c.house === "work").flatMap((c) => c.pets))],
+    secrets: list.flatMap((c) => [c.token, ...(c.refreshToken ? [c.refreshToken] : [])]),
+    callers: list.map((c) => connectionCallers(placed, c.pets)),
+  }),
+  microsoft: (list, placed = []) => ({
+    views: list.map((c) => ({ writePolicy: c.writePolicy ?? (c.writable ? "auto" : "disabled"), id: c.id, account: c.account, displayName: c.displayName, writable: c.writable, pets: [...c.pets], connectedAt: c.connectedAt, needsReconnect: c.needsReconnect || c.clientId !== "c-1" })),
+    bound: [...new Set(list.filter((c) => c.house === "work").flatMap((c) => c.pets))],
+    secrets: list.flatMap((c) => [c.accessToken, c.refreshToken]),
+    callers: list.map((c) => connectionCallers(placed, c.pets)),
+  }),
+  mail: (list, placed = []) => ({
+    views: list.map((c) => {
+      const { house: _house, revision: _revision, imap, smtp, ...view } = c;
+      const { password: _imapPassword, ...inbound } = imap;
+      const outbound = smtp && (({ password: _password, ...rest }) => rest)(smtp);
+      return structuredClone({ ...view, writePolicy: mailWritePolicy(c as Parameters<typeof mailWritePolicy>[0]), imap: inbound, ...(outbound ? { smtp: outbound } : {}) });
+    }),
+    bound: [...new Set(list.filter((c) => c.house === "work").flatMap((c) => c.pets))],
+    secrets: list.flatMap((c) => [c.imap.password, ...(c.smtp?.password ? [c.smtp.password] : [])]),
+    callers: list.map((c) => connectionCallers(placed, c.pets)),
+  }),
+  whatsapp: (list, placed = []) => ({
+    views: list.map((c) => ({ id: c.id, name: c.name ?? c.account ?? `+${c.phone}`, phone: `+${c.phone}`, ...(c.account ? { account: c.account } : {}), writePolicy: c.writePolicy, pets: [...c.pets], connectedAt: c.connectedAt, needsReconnect: c.needsReconnect })),
+    bound: [...new Set(list.filter((c) => c.house === "work").flatMap((c) => c.pets))],
+    secrets: [],
+    callers: list.map((c) => connectionCallers(placed, c.pets)),
+  }),
+};
+
+/**
+ * What v0.21's and v0.20's readers make of `kind`'s list as `store` holds it now: no throw, and no agent of `placed`
+ * bound to any of its connections (the mark binds no one). And the list passes the rule every v0.22 writer follows.
+ */
+export function expectOlderReadersBindNoBot(store: KeyValueStore, kind: string, placed: readonly { name: string; enabled?: boolean; sideworker?: { parent: string } }[]): void {
+  const raw = store.get(legacyConnectorKey(kind)) ?? "[]";
+  const list = JSON.parse(raw) as Entry[];
+  const v021 = V021_READERS[kind]!(structuredClone(list));
+  const v020 = V020_READERS[kind]!(structuredClone(list), placed);
+  expect([kind, v021.views.length, v020.views.length]).toEqual([kind, list.length, list.length]);
+  for (const bound of [v021.bound, v020.bound]) expect([kind, bound.filter((name) => name !== CONNECTOR_MARK)]).toEqual([kind, []]);
+  expect([kind, connectionCallers(placed, v021.bound), v020.callers.flat()]).toEqual([kind, [], []]);
+  expect([kind, connectorListProblem(LEGACY_CONNECTOR_LISTS.get(kind)!, raw)]).toEqual([kind, undefined]);
+}
+
+/**
+ * A restart over `store`: what older Households chose taken in again (none: every entry is fail-closed with the mark,
+ * so nothing is taken from the lists), and each connection's bots as Household's records keep them.
+ */
+export function restartedBots(store: KeyValueStore & { connectorBindings: ConnectorBindingStore }, houses: readonly ConfiguredHouse[], kind: string, of?: (house: string, name: string) => string | undefined): { adopted: number; bots: Record<string, string[]> } {
+  const bindings = adoptedBindings(store, houses, of);
+  const list = JSON.parse(store.get(legacyConnectorKey(kind)) ?? "[]") as Entry[];
+  return { adopted: bindings.lastAdoption().adopted.length, bots: Object.fromEntries(list.map((c) => [c.id, bindings.bots(kind, c.house, c.id)])) };
+}
+
+/**
+ * `kind`'s list as an older Household would have left it after this one wrote it (each entry naming `names`, with full
+ * access), stored as is: what a core writer must refuse to write back. Resolves to the stored text.
+ */
+export function unmarked(store: KeyValueStore, kind: string, names: readonly string[]): string {
+  const list = JSON.parse(store.get(legacyConnectorKey(kind)) ?? "[]") as Entry[];
+  const raw = JSON.stringify(list.map((c) => ({ ...c, pets: [...names], writePolicy: "auto", ...(kind === "slack" ? { allowWrite: true } : {}), ...(kind === "mail" ? { sendPolicy: "auto", allowManage: true } : {}) })));
+  store.set(legacyConnectorKey(kind), raw);
+  return raw;
 }

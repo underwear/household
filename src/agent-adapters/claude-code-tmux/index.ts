@@ -139,7 +139,7 @@ async function interrupt(exec: Exec, still: CommitGuard = () => true): Promise<{
   const mode = await exec(["tmux", "display-message", "-p", "-t", PANE, "#{pane_in_mode}"]);
   if (mode.ok && mode.output.trim() === "1") {
     if (!still()) return { status: "fenced" };
-    if ((await exec(["tmux", "send-keys", "-t", PANE, "-X", "cancel"], undefined, still)).fenced) return { status: "fenced" };
+    if ((await exec(["tmux", "send-keys", "-t", PANE, "-X", "cancel"], undefined, still, { writes: true })).fenced) return { status: "fenced" };
   }
   const before = await screen(exec);
   if (before === undefined) return { status: "failed" };
@@ -147,7 +147,7 @@ async function interrupt(exec: Exec, still: CommitGuard = () => true): Promise<{
   // Asked right before the key, after every read: one held meanwhile gets none.
   if (!still()) return { status: "fenced" };
   // The guard goes with the key too: the runtime asks it right before it spawns the command (after its own waits).
-  const escape = await exec(["tmux", "send-keys", "-t", PANE, "Escape"], undefined, still);
+  const escape = await exec(["tmux", "send-keys", "-t", PANE, "Escape"], undefined, still, { writes: true });
   if (escape.fenced) return { status: "fenced" };
   if (!escape.ok) return { status: "failed" };
   for (let look = 0; look < STOP_LOOKS; look++) {
@@ -233,7 +233,7 @@ export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: stri
   if (arrow && enter) {
     // The trust menu: the arrow alone, then Enter only once `❯` sits on the owner's option of that very dialog.
     if (!still()) return "fenced";
-    const moved = await exec(["tmux", "send-keys", "-t", PANE, arrow], undefined, still);
+    const moved = await exec(["tmux", "send-keys", "-t", PANE, arrow], undefined, still, { writes: true });
     if (moved.fenced) return "fenced";
     if (!moved.ok) return "not-taken";
     confirm = [enter];
@@ -250,7 +250,7 @@ export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: stri
   }
   // A failed exec may still have delivered the key: from here on, never "not pressed".
   if (!still()) return "fenced";
-  const confirmed = await exec(["tmux", "send-keys", "-t", PANE, ...confirm], undefined, still);
+  const confirmed = await exec(["tmux", "send-keys", "-t", PANE, ...confirm], undefined, still, { writes: true });
   if (confirmed.fenced) return "fenced";
   if (!confirmed.ok) return "not-taken";
   const goneAfter = goneWatch(dialog);
@@ -291,7 +291,9 @@ async function paste(exec: Exec, text: string, canSubmit: () => boolean, wait?: 
   if (!(await exec(["tmux", "load-buffer", "-b", "household", "-"], typeable(text))).ok) {
     return { status: "refused", reason: "load-buffer failed" };
   }
-  if (!(await exec(["tmux", "paste-buffer", "-p", "-d", "-b", "household", "-t", PANE])).ok) {
+  // Every key and the paste write to the input (`writes`); load-buffer only fills tmux's buffer. Once the paste ran, the
+  // text may sit in the box: a refusal after it leaves the send `stuck`, never retried.
+  if (!(await exec(["tmux", "paste-buffer", "-p", "-d", "-b", "household", "-t", PANE], undefined, undefined, { writes: true })).ok) {
     return { status: "stuck", reason: "paste-buffer failed" };
   }
   await Bun.sleep(300); // let the TUI take the paste before Enter
@@ -347,7 +349,7 @@ async function paste(exec: Exec, text: string, canSubmit: () => boolean, wait?: 
       if (!nativeIdle(after)) continue;
     }
     if (!canSubmit()) continue;
-    const enter = await exec(["tmux", "send-keys", "-t", PANE, "Enter"]);
+    const enter = await exec(["tmux", "send-keys", "-t", PANE, "Enter"], undefined, undefined, { writes: true });
     return enter.ok ? { status: "sent" } : { status: "stuck", reason: "send-keys failed after the paste" };
   }
 }

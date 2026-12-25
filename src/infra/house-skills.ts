@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertName, HOME_VOLUME, type HomeVolume } from "../core/names";
-import { runCommand } from "./process";
+import { runPython } from "./host-python";
 import { readFileSync, mkdirSync, lstatSync, realpathSync, readdirSync, existsSync } from "node:fs";
 import helper from "./skills-files.py" with { type: "text" };
 import { COMPILED, releaseShare } from "./release";
@@ -47,7 +47,7 @@ export const isBuiltinLink = (entry: SkillEntry, builtin: readonly string[]) => 
 class SkillFiles {
   private readonly pending = new Map<string, Promise<unknown>>();
   private async call<T>(root: string, op: string, args = {}): Promise<T> {
-    const result = await runCommand(["python3", "-c", helper], {
+    const result = await runPython(["-c", helper], {
       stdin: JSON.stringify({ root: root, op, ...args }), timeoutMs: 10_000,
     });
     if (!result.ok) throw new SkillFileError("Skills storage unavailable (requires Python 3)", 503);

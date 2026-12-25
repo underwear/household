@@ -16,6 +16,7 @@ import { SLACK_APPROVAL_OPERATIONS } from "../../src/infra/slack/operations";
 import type { SlackUploadWire } from "../../src/infra/slack/files";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir, waitFor } from "../helpers";
+import { recordedBindings } from "./connector-list-fixtures";
 
 const caller = { house: "home", pet: "alice" };
 const house: House = { name: "home", pets: [{ name: "alice" }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
@@ -44,7 +45,7 @@ function run(dir: string, approval?: ConnectorWriteApproval) {
   };
   const outbox = new Map([["clips/demo.mp4", new Uint8Array([1, 2, 3])]]);
   const files = { read: async (_c: unknown, path: string) => { const bytes = outbox.get(path); if (!bytes) throw new Error("gone"); return bytes; }, save: async () => "" };
-  const slack = new SlackConnectors(store, { fetcher, files, writes, incarnation: () => "life-1" });
+  const slack = new SlackConnectors(store, { fetcher, files, writes, incarnation: () => "life-1", bindings: recordedBindings(store, () => "life-1") });
   slack.setHouses([house]);
   const lineage = runLineageFile(join(dir, "approvals.run"));
   /** The start's claim, as the daemon makes it, with Slack's operations declared. */
