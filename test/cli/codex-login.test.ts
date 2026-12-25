@@ -124,6 +124,7 @@ test("with a daemon running, the sign-in goes through its routes, as the web's d
   try {
     const result = await setup.run("subscription", ["--note", "family plan"]);
     expect([result.code, existsSync(setup.called)]).toEqual([0, false]);
+    expect(result.out).toContain("Starting a new ChatGPT sign-in for Household subscription 'subscription'");
     expect(result.out).toContain("https://auth.openai.com/codex/device");
     expect(result.out).toContain("ABCD-EFGHI");
     expect(result.out).toContain("subscription 'subscription' connected");
@@ -160,7 +161,7 @@ writeFileSync(process.env.CODEX_HOME+'/auth.json', ${JSON.stringify(JSON.stringi
     const refused = await holdInstanceLock(setup.paths.stateDir).then((lock) => { lock.release(); return undefined; }, (error: Error) => error);
     expect(refused).toBeInstanceOf(InstanceLockHeld);
     expect((refused as InstanceLockHeld).holder).toBe("signin");
-    expect(refused!.message).toContain("`house key codex` is running");
+    expect(refused!.message).toContain("a ChatGPT sign-in at the terminal is running");
   } finally { writeFileSync(go, ""); }
   expect((await running).code).toBe(0);
   // Done: the lock is given up.

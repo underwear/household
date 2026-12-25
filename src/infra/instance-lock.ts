@@ -84,9 +84,9 @@ function parse(text: string): { state: LockState } | { unreadable: true } {
 }
 
 /** Who holds it, and what to do, for a refusal: a daemon is stopped; a command is waited for. */
-const COMMANDS: Partial<Record<LockState["holder"], string>> = { signin: "key codex" };
 const heldBy = (state: LockState) => (state.holder === "daemon" ? `a daemon is already running (pid ${state.pid}): stop it first`
-  : `\`house ${COMMANDS[state.holder] ?? state.holder}\` is running (pid ${state.pid}): wait for it to finish${state.holder === "export" || state.holder === "signin" ? " (Household can start once it has)" : ""}`);
+  : state.holder === "signin" ? `a ChatGPT sign-in at the terminal is running (pid ${state.pid}): finish or cancel it (Household can start once it has)`
+  : `\`house ${state.holder}\` is running (pid ${state.pid}): wait for it to finish${state.holder === "export" ? " (Household can start once it has)" : ""}`);
 
 /** The lock is held (by `holder`, pid `pid`): a refusal a caller can tell apart (a daemon's, or a command's). */
 export class InstanceLockHeld extends HouseholdError {

@@ -31,7 +31,7 @@ export async function signInChatGpt(paths: Paths, name: string, { note, say, off
 async function throughDaemon(paths: Paths, name: string, note: string | undefined, say: (line: string) => void, pollMs: number): Promise<void> {
   const { id, url, code } = await api<DeviceLoginView>(paths, "POST", "/api/onboarding/codex/login", { name, ...(note === undefined ? {} : { note }) });
   const login = `/api/onboarding/codex/login/${encodeURIComponent(id)}`;
-  say(`Sign in to ChatGPT for Household subscription '${name}'; this login is stored with Household and included in its backups.`);
+  say(`Starting a new ChatGPT sign-in for Household subscription '${name}' (Household is running, so it signs in anew, as on the web); this login is stored with Household and included in its backups.`);
   say(`Open ${url} on any device, sign in, and enter the code ${code} (within 15 minutes).`);
   // Ctrl-C ends the sign-in in the daemon too: nothing is left waiting there.
   const cancel = () => { void api(paths, "DELETE", login).catch(() => undefined).finally(() => process.exit(130)); };
