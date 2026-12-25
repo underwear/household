@@ -1,4 +1,4 @@
-import { knownChannelKinds } from "../../src/app/kinds";
+import { configCheck, knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -7,8 +7,8 @@ import { codexSubscription } from "../../src/agent-adapters/codex-app-server/cre
 import { ConfigStore } from "../../src/infra/config-store";
 import { resolvePaths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
-import { serveControl } from "../../src/infra/control-socket";
-import type { ApiCall } from "../../src/app/daemon";
+import { knownAgents, reservedEnvOf } from "../../src/app/agents";
+import { daemonWithRoutes, DEVICE_CODE, DEVICE_URL, type RoutesDaemonOptions } from "./daemon-with-routes";
 
 const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
 const credential = (exp = Math.floor(Date.now() / 1000) + 3600) => ({ auth_mode: "chatgpt", tokens: {
@@ -86,24 +86,9 @@ test("unsafe names and existing API keys fail before credential paths or a sign-
   expect([existsSync(existing.root), existsSync(existing.called)]).toEqual([false, false]);
 });
 
-/** A daemon on the setup's control socket answering the sign-in routes by source id, the login ending as `ends`; every /api call recorded. */
-async function daemonAnswering(paths: { socket: string }, ends: { status: "done" } | { status: "failed"; error: string }) {
-  const calls: ApiCall[] = [];
-  const control = await serveControl(paths.socket, {
-    "/status": async () => ({ state: "running" }),
-    "/reload": async () => ({ warnings: [] }),
-    "/api": async (body) => {
-      const call = body as ApiCall;
-      calls.push(call);
-      if (call.method === "GET" && call.path === "/api/keys") return { status: 200, body: { keys: [] } };
-      if (call.method === "GET" && call.path === "/api/sources") return { status: 200, body: [{ id: "codex-chatgpt", service: "ChatGPT", flow: "device", about: ["It's Household's own ChatGPT sign-in."] }] };
-      if (call.method === "POST" && call.path === "/api/sources/codex-chatgpt/signin") return { status: 201, body: { id: "login-1", key: "subscription", flow: "device", url: "https://auth.openai.com/codex/device", code: "ABCD-EFGHI" } };
-      if (call.method === "GET" && call.path === "/api/sources/codex-chatgpt/signin/subscription") return { status: 200, body: { flow: "device", id: "login-1", progress: null, ...ends } };
-      return { status: 404, body: { error: "not here" } };
-    },
-  });
-  return { calls, stop: control.stop };
-}
+/** The real routes on the setup's control socket (`daemonWithRoutes`), the ChatGPT sign-in settling at the first poll. */
+const daemonAnswering = (setup: ReturnType<typeof setupLogin>, options: RoutesDaemonOptions = {}) =>
+  daemonWithRoutes(setup.paths, new ConfigStore(setup.paths.configFile, knownChannelKinds, reservedEnvOf(), configCheck(knownAgents())), { deviceDoneAt: 1, ...options });
 
 test("with a daemon running, the sign-in goes through its routes by source id, as the web's does: no Codex runs here, not even to refresh an expired store", async () => {
   const setup = setupLogin();
@@ -111,14 +96,14 @@ test("with a daemon running, the sign-in goes through its routes by source id, a
   mkdirSync(home, { recursive: true });
   writeFileSync(join(home, "auth.json"), JSON.stringify(credential(1))); // expired: the offline path would refresh it here
   setup.fake(`import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(setup.called)}, process.argv.slice(2).join(' '));`);
-  const daemon = await daemonAnswering(setup.paths, { status: "done" });
+  const daemon = await daemonAnswering(setup);
   try {
     const result = await setup.run("subscription", ["--note", "family plan"]);
     expect([result.code, existsSync(setup.called)]).toEqual([0, false]);
     expect(result.out).toContain("Starting a new ChatGPT sign-in for key 'subscription'");
-    expect(result.out).toContain("https://auth.openai.com/codex/device");
-    expect(result.out).toContain("ABCD-EFGHI");
+    expect(result.out).toContain(`Open ${DEVICE_URL} on any device, sign in, and enter the code ${DEVICE_CODE}.`);
     expect(result.out).toContain("key 'subscription' signed in");
+    expect(readFileSync(setup.paths.configFile, "utf8")).toContain("family plan"); // saved by the daemon, with its note
     expect(daemon.calls.slice(0, 4)).toEqual([
       { method: "GET", path: "/api/sources" },
       { method: "GET", path: "/api/keys" },
@@ -132,7 +117,7 @@ test("with a daemon running, the sign-in goes through its routes by source id, a
 test("with a daemon running, a sign-in that fails there fails the command with its words", async () => {
   const setup = setupLogin();
   setup.fake(`throw new Error('must not start');`);
-  const daemon = await daemonAnswering(setup.paths, { status: "failed", error: "the ChatGPT sign-in did not finish; no key was saved" });
+  const daemon = await daemonAnswering(setup, { deviceFails: "the ChatGPT sign-in did not finish; no key was saved" });
   try {
     const result = await setup.run();
     expect(result.code).toBe(1);

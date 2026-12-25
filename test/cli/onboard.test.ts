@@ -9,6 +9,8 @@ import { houseFeatures } from "../../src/core/house-features";
 import { ConfigStore } from "../../src/infra/config-store";
 import { resolvePaths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
+import { signInThroughDaemon } from "../../src/cli/signin";
+import { daemonWithRoutes, DEVICE_CODE, DEVICE_URL } from "./daemon-with-routes";
 
 const TOKEN = "4242:good-token-of-the-house-bot-0001";
 const OTHER = "4343:good-token-of-another-bot-00001";
@@ -129,6 +131,22 @@ test("Enter all the way: a Claude key, a workspace with a budget, a group found 
   // Every answer is followed by a blank line: no wall of text.
   expect(io.saidLines().filter((text, index, all) => all[index - 1] === "<answer>" && text !== "")).toEqual([]);
 });
+
+test("the ChatGPT step signs in through the daemon's real routes: its link and code shown, the key it saves used for the bot", async () => {
+  const { config, paths, run, house } = setup({ daemonUp: async () => true });
+  // The real routes behind the control socket (the sign-in's Codex faked): what onboarding reads is what they answer.
+  const daemon = await daemonWithRoutes(paths, config, { deviceDoneAt: 2 });
+  try {
+    const io = await run(["2", "", "lab", "1", "0.5", "3", TOKEN, "n", "555"], {
+      signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name, { pollMs: 5 }),
+    });
+    expect(io.said()).toContain(`Open ${DEVICE_URL} on any device, sign in, and enter the code ${DEVICE_CODE}.`);
+    expect(io.said()).toContain("key 'chatgpt' signed in; its sign-in stays with Household");
+    expect((await config.load()).keys).toMatchObject([{ name: "chatgpt", provider: "openai", value: "codex-chatgpt:own-account" }]);
+    expect((await house("lab")).pets).toMatchObject([{ name: "assistant", agent: "codex-app-server", key: "chatgpt" }]);
+    expect(daemon.said()).toContain("POST /api/sources/codex-chatgpt/signin");
+  } finally { await daemon.stop(); }
+}, 20_000);
 
 test("wrong answers are said and asked again; Codex signs in; a plain chat; a running daemon is told, not started", async () => {
   const { calls, run, house } = setup({ daemonUp: async () => true });
