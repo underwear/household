@@ -310,6 +310,9 @@ test("plainRequest: a fresh plain copy (bytes copied), never invoking an accesso
   expect(() => plainRequest([1, undefined])).toThrow("undefined");
   expect(() => plainRequest({ n: Number.NaN })).toThrow("finite");
   expect(() => plainRequest({ d: new Date() })).toThrow("not plain data");
+  // An own __proto__ (as JSON.parse makes it): refused, never hashing one thing while the plugin's object reads another.
+  expect(() => plainRequest(JSON.parse('{"url":"u","__proto__":{"body":"B"}}'))).toThrow("__proto__");
+  expect(() => plainRequest({ nested: JSON.parse('{"__proto__":{"x":1}}') })).toThrow("__proto__");
   const frozen = frozenRequest(plainRequest({ a: { b: [1] } })) as { a: { b: number[] } };
   expect(Object.isFrozen(frozen) && Object.isFrozen(frozen.a) && Object.isFrozen(frozen.a.b)).toBe(true);
 });

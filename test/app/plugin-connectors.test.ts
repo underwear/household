@@ -592,22 +592,24 @@ describe("build-pinned approvals (p4-design.md §3.7)", () => {
   });
 
   test("m7c: an execute rejecting with an AbortError once its generation's signal fired goes by the ledger", async () => {
-    for (const dispatched of [0, 1]) {
+    for (const [dispatched, how] of [[0, "off"], [1, "off"], [0, "failed"], [1, "failed"], [0, "stop"], [1, "stop"]] as const) {
       const generation = new AbortController();
       const h = await harness({
         kinds: (kinds) => kinds.map((each) => ({
           ...each, signal: generation.signal,
-          execute: <T>() => ({ promise: new Promise<T>((_, reject) => { generation.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }); }), dispatched: () => dispatched, cut: new Promise<RunEnd>(() => {}), ended: () => "off" as const }),
+          execute: <T>() => ({ promise: new Promise<T>((_, reject) => { generation.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }); }), dispatched: () => dispatched, cut: new Promise<RunEnd>(() => {}), ended: () => how }),
         })),
       });
       const id = await h.connect(["alice"], "approval");
-      const { record } = await waitingOn(h, id, `aborted ${dispatched}`);
+      const { record } = await waitingOn(h, id, `aborted ${dispatched} ${how}`);
       await h.approvals.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
       await waitFor(() => h.store.approvals.get(record.id)!.state === "executing");
       generation.abort();
       await waitFor(() => h.store.approvals.get(record.id)!.state !== "executing");
-      expect(h.store.approvals.get(record.id)).toMatchObject(dispatched === 0 ? { state: "failed", detail: PINNED_WORDS.cutOff("Ledger", "off", false) } : { state: "unknown", detail: PINNED_WORDS.cutOff("Ledger", "off", true) });
+      // In the words of why its run is ending (turned off, failed, Household stopping).
+      expect([how, h.store.approvals.get(record.id)]).toMatchObject([how, dispatched === 0 ? { state: "failed", detail: PINNED_WORDS.cutOff("Ledger", how, false) } : { state: "unknown", detail: PINNED_WORDS.cutOff("Ledger", how, true) }]);
     }
+    expect(new Set((["off", "failed", "stop"] as const).map((how) => PINNED_WORDS.cutOff("Ledger", how, false))).size).toBe(3);
   });
 
   test("m1: execute is given the frozen plain copy that was hashed: a plugin writing into it fails, nothing sent", async () => {

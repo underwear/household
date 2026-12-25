@@ -105,6 +105,11 @@ test("Carry-over: a new build that builds the same request keeps the change (its
         expect(service.sent).toEqual([]);
         // Its card from the run before is closed through its messenger once that is open (its words: its record's detail).
         await waitFor(() => recordOf(f, record.id).cards.length > 0 && recordOf(f, record.id).cards.every((card) => card.closed), WAIT);
+        // In the bot's web chat: its post now shows the line with why, and no buttons.
+        const [card] = recordOf(f, record.id).cards;
+        expect(card!.channel).toBe("web:admin");
+        const shown = f.read((store) => store.recordByRef(FIXTURE.house, card!.ref, store.channelId(FIXTURE.house, card!.channel))?.look);
+        expect(shown).toMatchObject({ choices: [], text: expect.stringContaining(outcome) });
       }
     } finally { await daemon.stop(); }
   }

@@ -250,7 +250,7 @@ export const basisOf = (basis: ApprovalBasis): string => canonical({
  * hashed. Plain data only: objects of `Object.prototype` (or none) with enumerable own data properties under string keys,
  * lists with only their items (no holes, no other keys), strings, finite numbers, booleans, null, and byte arrays
  * (`Uint8Array`, copied). An object's property that is `undefined` is left out. Anything else throws, never invoking an
- * accessor; so does an object of its own with a `$sha256` key (it would read as bytes in the digest).
+ * accessor; so does an object of its own with a `$sha256` key (it would read as bytes in the digest) or a `__proto__` key.
  */
 export function plainRequest(value: unknown): unknown {
   const copy = (item: unknown, at: string, depth: number): unknown => {
@@ -284,7 +284,10 @@ export function plainRequest(value: unknown): unknown {
       const descriptor = field(key);
       if (!descriptor.enumerable) throw new Error(`canonical: ${at}.${key} is not enumerable`);
       if (key === "$sha256") throw new Error("canonical: the request has a $sha256 key of its own");
-      if (descriptor.value !== undefined) out[key] = copy(descriptor.value, `${at}.${key}`, depth + 1);
+      // An own `__proto__` (JSON.parse makes one) would set the copy's prototype if assigned: refused outright, and
+      // every property defined, never assigned.
+      if (key === "__proto__") throw new Error(`canonical: ${at || "the request"} has a __proto__ key`);
+      if (descriptor.value !== undefined) Object.defineProperty(out, key, { value: copy(descriptor.value, `${at}.${key}`, depth + 1), enumerable: true, writable: true, configurable: true });
     }
     return out;
   };
