@@ -3,6 +3,7 @@ import { lstat, mkdir, readdir, realpath, rename, rm, stat, writeFile } from "no
 import { join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { runCommand } from "./process";
+import { runPython } from "./host-python";
 import remover from "./home-remove.py" with { type: "text" };
 
 /** Where kept homes of deleted bots go, inside the homes' folder (the same file system, and protected as it is). */
@@ -195,7 +196,7 @@ export class HomeArchive {
   private async remover(operation: { names: readonly string[] } & Record<string, unknown>, signal?: AbortSignal): Promise<{ removed: string[]; left: AsideLeft[]; absent: string[] }> {
     const root = await this.root();
     if (!root) return { removed: [], left: [], absent: [...operation.names] };
-    const result = await runCommand(["python3", "-c", remover, JSON.stringify({ ...operation, root, mounts: await this.mounts() })], { timeoutMs: 30 * 60_000, ...(signal ? { signal } : {}) });
+    const result = await runPython(["-c", remover, JSON.stringify({ ...operation, root, mounts: await this.mounts() })], { timeoutMs: 30 * 60_000, ...(signal ? { signal } : {}) });
     if (!result.ok) throw new HouseholdError("Household's homes could not be cleaned up: its cleanup program failed");
     const value = JSON.parse(result.stdout) as { removed: string[]; left: AsideLeft[]; absent: string[] } | { error: string };
     if ("error" in value) throw new HouseholdError(value.error === "unsafe"

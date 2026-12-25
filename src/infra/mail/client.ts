@@ -1,6 +1,7 @@
 import { HouseholdError } from "../../core/errors";
 import type { MailConnectionInput } from "../../core/mail-connectors";
 import helper from "./driver.py" with { type: "text" };
+import { pythonProcess } from "../host-python";
 
 const errors: Record<string, string> = {
   certificate: "Mail certificate could not be verified. Check the hostname and expiry; for Proton Bridge, add its exported TLS certificate.",
@@ -67,7 +68,13 @@ export type MailDriver = (config: MailConnectionInput, operation: string, params
 /** One bounded host process. Never forwards stderr or server text into errors. */
 export const mailDriver: MailDriver = async (config, operation, params, signal) => {
   signal?.throwIfAborted();
-  const proc = Bun.spawn(["python3", "-c", helper], { stdin: new Blob([JSON.stringify({ config, operation, params })]), stdout: "pipe", stderr: "pipe", timeout: 180_000, killSignal: "SIGKILL", signal });
+  // Isolated, in an empty folder, with only PATH, HOME and OpenSSL's trust variables (infra/host-python.ts).
+  const python = await pythonProcess(["-c", helper]);
+  try { return await drive(python, config, operation, params, signal); } finally { await python.done().catch(() => {}); }
+};
+
+async function drive(python: Awaited<ReturnType<typeof pythonProcess>>, config: MailConnectionInput, operation: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<MailDriverResult> {
+  const proc = Bun.spawn(python.command, { cwd: python.cwd, env: python.env, stdin: new Blob([JSON.stringify({ config, operation, params })]), stdout: "pipe", stderr: "pipe", timeout: 180_000, killSignal: "SIGKILL", signal });
   const read = async (stream: ReadableStream<Uint8Array>, limit: number) => {
     const reader = stream.getReader(), chunks: Uint8Array[] = [];
     let size = 0;
@@ -91,5 +98,5 @@ export const mailDriver: MailDriver = async (config, operation, params, signal) 
   if (exit.value !== 0 || parsed.error) throw new MailTransportError(typeof parsed.error === "string" && Object.hasOwn(errors, parsed.error) ? parsed.error : "mail");
   if (!Object.hasOwn(parsed, "data") || parsed.data === undefined) throw new MailTransportError("mail");
   return parsed.data;
-};
+}
 export const mailErrorText = (code: string) => Object.hasOwn(errors, code) ? errors[code]! : errors.mail!;
