@@ -1,0 +1,488 @@
+{
+ "http": [
+  {
+   "method": "POST",
+   "path": "/api/auth.test",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": ""
+  },
+  {
+   "method": "POST",
+   "path": "/api/apps.connections.open",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xapp-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": ""
+  },
+  {
+   "method": "POST",
+   "path": "/api/conversations.info",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.postMessage",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&text=%F0%9F%90%BE%20Sibling%20%26%20co&blocks=%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22text%22%3A%22%F0%9F%8F%A0%20*%F0%9F%90%BE%20Sibling%20%26amp%3B%20co*%5CnReply%20in%20this%20thread%20to%20talk%20to%20%F0%9F%90%BE%20Sibling%20%26amp%3B%20co.%5CnMessages%2C%20approvals%20and%20progress%20stay%20together%20here.%22%2C%22verbatim%22%3Atrue%7D%7D%5D&unfurl_links=false&unfurl_media=false"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.postMessage",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&thread_ts=1700000000.000001&text=*%F0%9F%90%BE%20Sibling%20%26amp%3B%20co*%0APlan%3A%20*bold*%20%26%20%3Ctag%3E%20%F0%9F%90%BE%20a%2Bb%3Dc%3Fd%2Fe!'()*~%20%26lt%3B!channel%26gt%3B%0Asecond%20line&blocks=%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22text%22%3A%22*%F0%9F%90%BE%20Sibling%20%26amp%3B%20co*%5CnPlan%3A%20*bold*%20%26%20%3Ctag%3E%20%F0%9F%90%BE%20a%2Bb%3Dc%3Fd%2Fe!'()*~%20%26lt%3B!channel%26gt%3B%5Cnsecond%20line%22%2C%22verbatim%22%3Atrue%7D%7D%5D&unfurl_links=false&unfurl_media=false"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.postMessage",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&thread_ts=1700000000.000001&text=%F0%9F%8F%A0%20*Household*%0AAllow%20api.example.com%3F&blocks=%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22text%22%3A%22%F0%9F%8F%A0%20*Household*%5CnAllow%20api.example.com%3F%22%2C%22verbatim%22%3Atrue%7D%7D%2C%7B%22type%22%3A%22actions%22%2C%22elements%22%3A%5B%7B%22type%22%3A%22button%22%2C%22action_id%22%3A%22household_choice_0%22%2C%22value%22%3A%220%22%2C%22text%22%3A%7B%22type%22%3A%22plain_text%22%2C%22text%22%3A%22Allow%22%2C%22emoji%22%3Atrue%7D%7D%2C%7B%22type%22%3A%22button%22%2C%22action_id%22%3A%22household_choice_1%22%2C%22value%22%3A%221%22%2C%22text%22%3A%7B%22type%22%3A%22plain_text%22%2C%22text%22%3A%22Deny%22%2C%22emoji%22%3Atrue%7D%7D%5D%7D%5D&unfurl_links=false&unfurl_media=false"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.update",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&ts=1700000000.000002&text=*%F0%9F%90%BE%20Sibling%20%26amp%3B%20co*%0AEdited%20*text*&blocks=%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22text%22%3A%22*%F0%9F%90%BE%20Sibling%20%26amp%3B%20co*%5CnEdited%20*text*%22%2C%22verbatim%22%3Atrue%7D%7D%2C%7B%22type%22%3A%22actions%22%2C%22elements%22%3A%5B%7B%22type%22%3A%22button%22%2C%22action_id%22%3A%22household_choice_0%22%2C%22value%22%3A%220%22%2C%22text%22%3A%7B%22type%22%3A%22plain_text%22%2C%22text%22%3A%22Continue%22%2C%22emoji%22%3Atrue%7D%2C%22style%22%3A%22primary%22%7D%5D%7D%5D"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.update",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&ts=1700000000.000003&text=%F0%9F%8F%A0%20*Household*%0AAllow%20api.example.com%3F&blocks=%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22text%22%3A%22%F0%9F%8F%A0%20*Household*%5CnAllow%20api.example.com%3F%22%2C%22verbatim%22%3Atrue%7D%7D%2C%7B%22type%22%3A%22context%22%2C%22elements%22%3A%5B%7B%22type%22%3A%22plain_text%22%2C%22text%22%3A%22Allowed%20by%20the%20owner%22%2C%22emoji%22%3Atrue%7D%5D%7D%5D"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.postMessage",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&thread_ts=1700000000.000001&text=%F0%9F%8F%A0%20*Household*%0A%E2%8F%B3%20Reading%20files&blocks=%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22text%22%3A%22%F0%9F%8F%A0%20*Household*%5Cn%E2%8F%B3%20Reading%20files%22%2C%22verbatim%22%3Atrue%7D%7D%2C%7B%22type%22%3A%22actions%22%2C%22elements%22%3A%5B%7B%22type%22%3A%22button%22%2C%22action_id%22%3A%22household_choice_0%22%2C%22value%22%3A%220%22%2C%22text%22%3A%7B%22type%22%3A%22plain_text%22%2C%22text%22%3A%22Stop%22%2C%22emoji%22%3Atrue%7D%7D%5D%7D%5D&unfurl_links=false&unfurl_media=false"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.update",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&ts=1700000000.000004&text=%F0%9F%8F%A0%20*Household*%0ADone&blocks=%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22text%22%3A%22%F0%9F%8F%A0%20*Household*%5CnDone%22%2C%22verbatim%22%3Atrue%7D%7D%5D"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.delete",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&ts=1700000000.000004"
+  },
+  {
+   "method": "POST",
+   "path": "/api/reactions.add",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&timestamp=1700000001.000001&name=eyes"
+  },
+  {
+   "method": "POST",
+   "path": "/api/reactions.remove",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&timestamp=1700000001.000001&name=eyes"
+  },
+  {
+   "method": "POST",
+   "path": "/api/reactions.add",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&timestamp=1700000001.000001&name=%2B1"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.getPermalink",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&message_ts=1700000000.000001"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.update",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&ts=1700000000.000001&text=Renamed%20%3Cbot%3E&blocks=%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22text%22%3A%22%F0%9F%8F%A0%20*Renamed%20%26lt%3Bbot%26gt%3B*%5CnReply%20in%20this%20thread%20to%20talk%20to%20Renamed%20%26lt%3Bbot%26gt%3B.%5CnMessages%2C%20approvals%20and%20progress%20stay%20together%20here.%22%2C%22verbatim%22%3Atrue%7D%7D%5D"
+  },
+  {
+   "method": "POST",
+   "path": "/api/files.getUploadURLExternal",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "filename=notes%20%26%20plan.txt&length=10"
+  },
+  {
+   "method": "POST",
+   "path": "/upload/v1/CwABAAAAXgo",
+   "query": "?x=1",
+   "headerNames": [
+    "accept",
+    "user-agent"
+   ],
+   "accept": "*/*",
+   "body": "bytes:68656c6c6f2066696c65"
+  },
+  {
+   "method": "POST",
+   "path": "/api/files.completeUploadExternal",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "files=%5B%7B%22id%22%3A%22F0UPLOAD1%22%2C%22title%22%3A%22notes%20%26%20plan.txt%22%7D%5D&channel_id=DTEST&thread_ts=1700000000.000001&initial_comment=%F0%9F%90%BE%20Sibling%20%26amp%3B%20co%3A%20see%20%26lt%3Bthis%26gt%3B"
+  },
+  {
+   "method": "POST",
+   "path": "/api/files.info",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "file=F0FILE1"
+  },
+  {
+   "method": "GET",
+   "path": "/files-pri/TTEST-F0FILE1/download/a.txt",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "accept": "*/*",
+   "body": ""
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.postMessage",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&text=*Inbox*%0AAfter%20a%20pause&blocks=%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22text%22%3A%22*Inbox*%5CnAfter%20a%20pause%22%2C%22verbatim%22%3Atrue%7D%7D%5D&unfurl_links=false&unfurl_media=false"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.postMessage",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&text=*Inbox*%0AAfter%20a%20pause&blocks=%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22text%22%3A%22*Inbox*%5CnAfter%20a%20pause%22%2C%22verbatim%22%3Atrue%7D%7D%5D&unfurl_links=false&unfurl_media=false"
+  },
+  {
+   "method": "POST",
+   "path": "/api/chat.postEphemeral",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xoxb-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": "channel=DTEST&user=UGUEST&text=Only%20the%20owner%20can%20answer%20this.&thread_ts=1700000000.000001"
+  },
+  {
+   "method": "POST",
+   "path": "/api/apps.connections.open",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xapp-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": ""
+  },
+  {
+   "method": "POST",
+   "path": "/api/apps.connections.open",
+   "query": "",
+   "headerNames": [
+    "accept",
+    "authorization",
+    "content-type",
+    "user-agent"
+   ],
+   "authorization": "Bearer xapp-synthetic-wire-test-0000000000",
+   "contentType": "application/x-www-form-urlencoded",
+   "accept": "application/json",
+   "body": ""
+  }
+ ],
+ "sockets": [
+  {
+   "path": "/link/",
+   "query": "?ticket=fake-ticket-0&app_id=ATEST",
+   "headerNames": [
+    "sec-websocket-extensions",
+    "sec-websocket-version",
+    "upgrade"
+   ],
+   "frames": [
+    "{\"envelope_id\":\"env-1\",\"payload\":{}}",
+    "{\"envelope_id\":\"env-2\",\"payload\":{}}"
+   ],
+   "closedBy": 1000
+  },
+  {
+   "path": "/link/",
+   "query": "?ticket=fake-ticket-1&app_id=ATEST",
+   "headerNames": [
+    "sec-websocket-extensions",
+    "sec-websocket-version",
+    "upgrade"
+   ],
+   "frames": [
+    "{\"envelope_id\":\"env-4\",\"payload\":{}}"
+   ],
+   "closedBy": 1001
+  },
+  {
+   "path": "/link/",
+   "query": "?ticket=fake-ticket-2&app_id=ATEST",
+   "headerNames": [
+    "sec-websocket-extensions",
+    "sec-websocket-version",
+    "upgrade"
+   ],
+   "frames": [],
+   "closedBy": 1000
+  }
+ ],
+ "received": [
+  {
+   "from": {
+    "ref": "slack.user.TTEST.UOWNER",
+    "name": "Slack user"
+   },
+   "external": {},
+   "kept": {
+    "workspace": "TTEST",
+    "user": "UOWNER"
+   },
+   "kind": "text",
+   "ref": "slack.TTEST.DTEST.1700000010.000001",
+   "text": "Hello example.com & you"
+  },
+  {
+   "kind": "choice",
+   "ref": "slack.TTEST.DTEST.1700000000.000003.UGUEST.1700000020.000001",
+   "place": "pet:sibling@slack-private:TTEST:DTEST",
+   "from": {
+    "ref": "slack.user.TTEST.UGUEST",
+    "name": "guest"
+   },
+   "external": {},
+   "answersTo": "slack.TTEST.DTEST.1700000000.000003",
+   "index": 1,
+   "label": "Deny"
+  },
+  {
+   "from": {
+    "ref": "slack.user.TTEST.UOWNER",
+    "name": "Slack user"
+   },
+   "external": {},
+   "kept": {
+    "workspace": "TTEST",
+    "user": "UOWNER"
+   },
+   "kind": "text",
+   "ref": "slack.TTEST.DTEST.1700000030.000001",
+   "text": "Again"
+  }
+ ],
+ "state": {
+  "slack.TTEST.BBOT.seen": "[\"Ev1\",\"UGUEST:1700000000.000003:1700000020.000001\",\"Ev2\"]",
+  "slack.TTEST.DTEST.card.1700000000.000002": "{\"text\":\"*🐾 Sibling &amp; co*\\nEdited *text*\"}",
+  "slack.TTEST.DTEST.card.1700000000.000003": "{\"text\":\"🏠 *Household*\\nAllow api.example.com?\",\"notice\":true}",
+  "slack.TTEST.DTEST.card.1700000000.000004": "",
+  "slack.TTEST.DTEST.cards.index": "[\"1700000000.000002\",\"1700000000.000003\",\"1700000000.000004\"]",
+  "slack.TTEST.DTEST.place.1700000000.000001": "pet:sibling@slack-private:TTEST:DTEST",
+  "slack.TTEST.DTEST.reaction.1700000001.000001": "+1",
+  "slack.TTEST.DTEST.thread.pet:sibling@slack-private:TTEST:DTEST": "1700000000.000001",
+  "slack.TTEST.DTEST.title.pet:sibling@slack-private:TTEST:DTEST": "Renamed <bot>"
+ },
+ "errors": [
+  "Slack event of an unknown shape ignored; no content logged"
+ ],
+ "infos": [
+  "Slack Socket Mode connected"
+ ]
+}
