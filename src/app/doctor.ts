@@ -15,7 +15,7 @@ import { placePets, signedOutLine, type Agents, type PlacedPet } from "./agents"
 import type { MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { ChannelRegistry, configWarnings, workspaceOwnerProblems } from "./kinds";
-import { readBundled, describedMessengers, offBundled, type BundledRead } from "./bundled-kinds";
+import { readBundled, describedMessengers, offBundled, pluginDoctorFindings, type BundledRead } from "./bundled-kinds";
 import { budgetProblems } from "../core/resources";
 import { workspaceProblems } from "../core/workspace-problems";
 import { pausedWords } from "../core/resource-state";
@@ -185,6 +185,8 @@ export async function doctor({ paths, config, agents, run, messengers, released,
         findings.push({ ok: true, warning: true, text });
       }
     }
+    // What the bundled messenger plugins on say of their own channels (a static check each, wrapped: p4-design.md §4.10).
+    for (const text of pluginDoctorFindings(bundledRead, household.houses, kinds)) findings.push({ ok: true, warning: true, text });
     // A shared folder that overlaps Household's own (`protectedFolderList`) or reaches msb's files (`msbIsolation`):
     // its bots stay off.
     const folders = protectedFolderList(paths, microsandbox.env);

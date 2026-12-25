@@ -1,6 +1,9 @@
 import type { MessengerDescription } from "../core/messenger";
 import { pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
-import type { Described, HouseholdPlugin } from "../core/plugin";
+import type { Described, DescribedKind, HouseholdPlugin } from "../core/plugin";
+import { channelName, channelSecrets, type ChannelKinds } from "../core/channels";
+import type { House } from "../core/household";
+import { redactValues, sanitizeDescription } from "../core/redact";
 import type { ChannelRegistry } from "./kinds";
 import { pluginLib } from "./plugin-host";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
@@ -52,6 +55,46 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
       } catch { read.on = false; read.failed = true; }
     }
     out.push(read);
+  }
+  return out;
+}
+
+/** The longest a plugin's doctor finding may be, as it is shown. */
+const DOCTOR_FINDING_MAX = 300;
+
+/**
+ * What the bundled plugins on say of their own kinds' channels in `house` doctor (`DescribedKind.doctor`): each one's
+ * check run on the config alone, wrapped as a plugin's code is: told no secret, answering at once with one line or
+ * nothing, its words made plain, cut short and redacted of the channel's secret fields, the channel and its workspace
+ * named in front by core. One that throws or answers otherwise is said as the plugin's, never stops the doctor.
+ */
+export function pluginDoctorFindings(read: readonly BundledRead[], houses: readonly House[], kinds: ChannelKinds): string[] {
+  const out: string[] = [];
+  for (const plugin of read) {
+    if (!plugin.on) continue;
+    for (const kind of plugin.described?.messenger?.kinds ?? []) {
+      const doctor = (kind as DescribedKind).doctor;
+      if (typeof doctor !== "function") continue;
+      const secret = new Set(["token", ...(kind.spec.fields ?? []).filter((field) => field.secret).map((field) => field.key)]);
+      for (const house of houses) for (const channel of house.channels) {
+        if (channel.kind !== kind.spec.kind || channel.unavailable) continue;
+        const name = channelName(kinds, channel);
+        const where = `channel ${name} of workspace ${house.name}`;
+        const fields = Object.fromEntries(Object.entries(channel.fields ?? {}).filter(([key]) => !secret.has(key)));
+        const secrets = channelSecrets(kinds, channel).map(([, value]) => value).filter((value) => value.length >= 4);
+        let said: unknown;
+        try {
+          said = doctor.call(kind, { name, chat: channel.chat, workspace: house.name, fields: structuredClone(fields), owners: house.people.owners.filter((owner) => plugin.platforms.includes(owner.platform)).map(({ platform, id }) => ({ platform, id })) });
+        } catch {
+          out.push(`${where}: plugin ${plugin.label} could not check it (its doctor check failed)`);
+          continue;
+        }
+        if (said === undefined) continue;
+        if (typeof said !== "string") { out.push(`${where}: plugin ${plugin.label} could not check it (its doctor check must answer at once, with a line or nothing)`); continue; }
+        const line = sanitizeDescription(redactValues(said, secrets), DOCTOR_FINDING_MAX);
+        if (line) out.push(`${where}: ${line}`);
+      }
+    }
   }
   return out;
 }

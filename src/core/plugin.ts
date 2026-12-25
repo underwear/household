@@ -93,11 +93,29 @@ export interface FeatureSpec {
   default: boolean;
 }
 
+/**
+ * A channel of a kind as `house doctor` shows it to its kind's doctor check (`DescribedKind.doctor`): its name, chat and
+ * workspace, its fields that are no secret, and the workspace's owners on the plugin's platforms. Never a secret.
+ */
+export interface DoctorChannel {
+  name: string;
+  chat: string;
+  workspace: string;
+  fields: Readonly<Record<string, unknown>>;
+  owners: readonly { platform: string; id: string }[];
+}
+
 /** A channel kind a messenger plugin describes: its spec, the schema of its fields in household.yaml, and its field checks. */
 export interface DescribedKind {
   spec: ChannelKindSpec;
   schema: ZodType;
   checks?: Record<string, FieldCheck>;
+  /**
+   * `house doctor`'s look at one channel of this kind, from the config alone (static: synchronous, no IO, no ctx): a
+   * warning in the owner's words (one line, what to do about it), or undefined when there is nothing to say. Core names
+   * the channel and its workspace in front of it.
+   */
+  doctor?(channel: DoctorChannel): string | undefined;
 }
 
 /** What `describe(lib)` gives: static (no `ctx`, no IO), validated against the manifest's `provides` before the config is parsed. */

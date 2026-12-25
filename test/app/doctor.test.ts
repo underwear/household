@@ -370,3 +370,44 @@ test("an HTTP endpoint with no daemon to ask: read as the bundled HTTP channel p
     "channel HomePod of workspace work: unavailable: it needs plugin HTTP channel, which is off (Settings → Plugins, or `house plugin enable http-channel`); it stays in the config as it is, its history kept, and opens once the plugin is on",
   ]);
 });
+
+test("a bundled messenger plugin's doctor check of its own channels: static, told no secret, its line made plain and redacted, a failure its own", async () => {
+  const { paths, config } = await setup(healthy);
+  await house(config);
+  const room = `      - {kind: room-chat, name: Lobby, token: "room-secret-token-0001", chat: lobby, topic: tea, passphrase: "room-secret-pass-0001", pets: [sibling]}\n      - {kind: room-chat, name: Hall, token: "room-secret-token-0002", chat: hall, pets: [sibling]}\n      - {kind: room-chat, name: Attic, token: "room-secret-token-0003", chat: attic, pets: [sibling]}\n`;
+  writeFileSync(paths.configFile, (await Bun.file(paths.configFile).text()).replace("    channels:\n", `    channels:\n${room}`).replace("        telegram:", "        room: [boss]\n        telegram:"));
+  chmodSync(paths.configFile, 0o600);
+  const told: unknown[] = [];
+  const module = {
+    describe: (lib: { z: typeof import("zod").z }) => ({ messenger: {
+      platforms: [{ platform: "room", label: "Room", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Room user" }, valid: () => true }],
+      kinds: [{
+        spec: { kind: "room-chat", platform: "room", audience: "private", label: "Room chat", description: "A room.", chat: { key: "chat", label: "Room" }, fields: [{ key: "token", label: "Token", secret: true }, { key: "topic", label: "Topic" }, { key: "passphrase", label: "Passphrase", secret: true }] },
+        schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string(), topic: lib.z.string().optional(), passphrase: lib.z.string().optional() }),
+        doctor: (channel: { name: string; chat: string; workspace: string; fields: Record<string, unknown>; owners: { platform: string; id: string }[] }) => {
+          told.push(channel);
+          if (channel.chat === "hall") throw new Error("boom room-secret-token-0002");
+          if (channel.chat === "attic") return Promise.resolve("later") as unknown as string;
+          return `its room ${channel.chat} has no owner\nof yours (token room-secret-token-0001, ${"x".repeat(400)})`;
+        },
+      }],
+    } }),
+    activate: () => undefined,
+  };
+  const manifest = { name: "household-plugin-rooms", version: "1.0.0", type: "module", household: { id: "rooms", label: "Rooms", description: "Rooms.", entry: { daemon: "./daemon.ts" }, grants: ["messenger"], provides: { platforms: ["room"], channelKinds: ["room-chat"] }, defaultEnabled: true } };
+  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb, bundled: [{ manifest, load: async () => module }] });
+  const rooms = findings.filter((finding) => finding.text.startsWith("channel ") && finding.text.includes("of workspace work: ") && /Lobby|Hall|Attic/.test(finding.text));
+  expect(rooms.map(({ ok, warning }) => [ok, warning])).toEqual([[true, true], [true, true], [true, true]]);
+  const [lobby, hall, attic] = rooms.map((finding) => finding.text);
+  // One plain line, the channel named by core, the secret taken out, cut short.
+  expect(lobby!.startsWith("channel Lobby of workspace work: its room lobby has no owner of yours (token [redacted], xxx")).toBe(true);
+  expect(lobby!.length).toBeLessThanOrEqual("channel Lobby of workspace work: ".length + 300);
+  expect([hall, attic]).toEqual([
+    "channel Hall of workspace work: plugin Rooms could not check it (its doctor check failed)",
+    "channel Attic of workspace work: plugin Rooms could not check it (its doctor check must answer at once, with a line or nothing)",
+  ]);
+  // It was told no secret: its channels' names, chats and non-secret fields, and the owners on its own platform only.
+  expect(told[0]).toEqual({ name: "Lobby", chat: "lobby", workspace: "work", fields: { topic: "tea" }, owners: [{ platform: "room", id: "boss" }] });
+  expect(JSON.stringify(told)).not.toContain("room-secret-");
+  expect(JSON.stringify(findings)).not.toContain("room-secret-token");
+});
