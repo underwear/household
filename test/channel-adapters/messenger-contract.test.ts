@@ -1,14 +1,9 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { openChannels } from "../../src/app/channels";
 import { knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { PluginHost, PortBook } from "../../src/app/plugin-host";
 import type { PluginContext, PluginLib, PluginSocket } from "../../src/core/plugin";
-import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
-import { SlackWebApi } from "../../src/channel-adapters/slack/api";
-import { SlackSocketMode } from "../../src/channel-adapters/slack/socket";
-import { bunTransport, type SlackTransport } from "../../src/channel-adapters/slack/transport";
 import { keyboard } from "../../src/plugins/telegram/keyboard.ts";
 import type { FileRef } from "../../src/core/attachment";
 import type { InboundMessage, Place, PostRef } from "../../src/core/channel";
@@ -26,17 +21,17 @@ import { httpChannelHost, withBundledKinds, withHttpKinds } from "../plugins/htt
 import { telegramHost } from "../plugins/telegram-kit";
 import { ROOMS_MAX_DOWNLOAD, ROOMS_NOTICE } from "../plugins/fixture-messenger";
 import { messengerContract, type ContractRig, type Person } from "../plugins/messenger-contract";
-import { fakeSlack, rawSocketServer } from "./slack-fake";
+import { fakeSlack, rawSocketServer } from "../plugins/slack-fake";
+import { slackHost } from "../plugins/slack-kit";
 
 /*
  * The messenger contract suite (test/plugins/messenger-contract.ts) on today's messengers, each over a fake platform:
- * Telegram's (a bundled plugin since P4.2, through its host's guarded channel), Slack's channel (core-side until P4.3b
- * moves it), the HTTP endpoint (a bundled plugin, through its host), and Rooms, a fixture messenger plugin written only against the plugin API (through the host's guarded
+ * Telegram's (a bundled plugin since P4.2, through its host's guarded channel), Slack's (a bundled plugin since P4.3b,
+ * likewise), the HTTP endpoint (a bundled plugin, through its host), and Rooms, a fixture messenger plugin written only against the plugin API (through the host's guarded
  * channel). What one of them does not meet yet is a known gap, named with the slice that closes it.
  */
 
 const workHouse = (channels: ChannelConfig[]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] }, channels } as unknown as House);
-const eventLog = () => new EventLog(join(tempDir(), "events.jsonl"), () => {});
 
 // ---- Telegram: a forum group (two people in it) against the fake Bot API, through its plugin's host ------------------
 
@@ -90,32 +85,44 @@ messengerContract({
   },
 });
 
-// ---- Slack: a bot DM against the fake Web API and Socket Mode (P4.3a's) -------------------------------------------
+// ---- Slack: a bot DM against the fake Web API and Socket Mode, through its plugin's host ----------------------------
 
 const SLACK_BOT = "xoxb-contract-suite-synthetic-000000";
 const SLACK_APP = "xapp-1-ATEST-contract-suite-synthetic-0000";
 const SLACK_PEOPLE: Record<Person, string> = { a: "UANN", b: "UBOB" };
+/** The Socket Mode URL Slack hands out, its host one the plugin declares (the outbound overrides send it to a local server). */
+const SLACK_SOCKET = "wss://wss-primary.slack.com/link/?ticket=contract-suite-ticket&app_id=ATEST";
+const slackHello = (connection: { text(text: string): void }) => connection.text(JSON.stringify({ type: "hello", num_connections: 1, debug_info: { host: "applink-raw" }, connection_info: { app_id: "ATEST" } }));
+const slackConfig = (fields: Record<string, unknown> = {}): ChannelConfig => ({ kind: "slack-private", token: SLACK_BOT, chat: "TTEST:DTEST", pets: [], fields: { appToken: SLACK_APP, ...fields } });
+
+/**
+ * The Slack plugin on in a host, as a daemon has it: its channel is the host's guarded one, Slack reached through ctx.net
+ * (the outbound overrides sending its Web API and files to the fake, its Socket Mode hosts to a bare server that answers
+ * no close frame and no ping: a stalled peer).
+ */
+async function slackRig() {
+  const raw = rawSocketServer({ onOpen: slackHello });
+  const fake = fakeSlack({ socketUrl: () => SLACK_SOCKET });
+  const sk = await slackHost(fake.port, { socketPort: raw.port });
+  const messenger = sk.host.messengers()[0]!;
+  const config = slackConfig();
+  const id = `work/${channelKey(config)}`;
+  const opened = messenger.reconcile([{ id, house: workHouse([config]), key: channelKey(config), config }], new Set());
+  const channel = opened.get(id)!.channel!;
+  const received: InboundMessage[] = [];
+  channel.start(async (message) => void received.push(message));
+  await waitFor(() => raw.connections.length === 1, 5_000);
+  return { raw, fake, sk, messenger, id, channel, received, close: async () => { raw.stop(); await channel.stop(); await sk.stop(); fake.stop(); } };
+}
 
 messengerContract({
-  name: "Slack",
+  name: "Slack (a bundled plugin)",
   noticeMarker: "🏠 *Household*",
-  configured: async () => ({ kinds: knownChannelKinds, channel: { kind: "slack-private", token: SLACK_BOT, appToken: SLACK_APP, chat: "TTEST:DTEST", pets: ["sibling"] } }),
+  configured: async () => ({ kinds: withBundledKinds, channel: { kind: "slack-private", token: SLACK_BOT, appToken: SLACK_APP, chat: "TTEST:DTEST", pets: ["sibling"] } }),
   // Per the review (p4-design.md §4.6): parseInbound drops what a message shares, so nothing relayed reaches a bot.
   notApplicable: { O4: "a shared message's content never reaches a bot (the typed text alone does): there is no relayed content to mark" },
-  gaps: { O6: "P4.3b: its socket waits up to 30 s for a peer's close frame (its own transport); ctx.net.socket's close wait is at most 1 s" },
   async open(): Promise<ContractRig> {
-    // Socket Mode on a bare server that answers no close frame and no ping (a stalled peer); the Web API on the fake.
-    const raw = rawSocketServer({ onOpen: (connection) => connection.text(JSON.stringify({ type: "hello", num_connections: 1, debug_info: { host: "applink-raw" }, connection_info: { app_id: "ATEST" } })) });
-    const fake = fakeSlack({ socketUrl: () => `ws://127.0.0.1:${raw.port}/link/` });
-    const state = new SqliteStore(":memory:");
-    // Slack's file host goes to the fake too (its upload URL), as the Slack client's own tests send it.
-    const real = bunTransport();
-    const transport: SlackTransport = { fetch: (url, init) => real.fetch(String(url).replace("https://files.slack.com", `http://127.0.0.1:${fake.port}`), init), socket: (url, init) => real.socket(url, init) };
-    const bot = new SlackBot({ token: SLACK_BOT, appToken: SLACK_APP, state, log: { info() {}, error() {} }, api: new SlackWebApi(SLACK_BOT, fake.api), socket: () => new SlackSocketMode({ appToken: SLACK_APP, apiBase: fake.api }), transport });
-    const channel = new SlackChannel(bot, "TTEST:DTEST");
-    const received: InboundMessage[] = [];
-    channel.start(async (message) => void received.push(message));
-    await waitFor(() => raw.connections.length === 1, 5_000);
+    const { raw, fake, messenger, id, channel, received, close } = await slackRig();
     let serial = 0;
     const tsOf = (post: PostRef) => post.slice("slack.TTEST.DTEST.".length);
     const envelope = (type: string, payload: object) => raw.connections[0]!.text(JSON.stringify({ type, envelope_id: `env-${++serial}`, payload, accepts_response_payload: false }));
@@ -138,31 +145,28 @@ messengerContract({
       shown: (post) => texts.get(tsOf(post)) ?? "",
       rateLimit: (seconds) => fake.once("chat.postMessage", new Response(JSON.stringify({ ok: false, error: "ratelimited" }), { status: 429, headers: { "retry-after": String(seconds), "content-type": "application/json" } })),
       bigFile: () => ({ kind: "document", file: "slack.TTEST.DTEST.file.FBIG1" as FileRef, name: "big.bin", size: 21 * 1024 * 1024 }),
-      // Its socket's peer answers no close frame: stop() waits at most its close wait, then cuts the connection.
+      // Its socket's peer answers no close frame: stop() waits at most ctx.net's close wait, then the connection is cut.
       stall: async () => {},
       uploaded: async () => Uint8Array.from(Buffer.from(fake.http.findLast((call) => call.path.startsWith("/upload/"))!.body.replace(/^bytes:/, ""), "hex")),
-      extraField: () => openChannels({ state: new SqliteStore(":memory:"), events: eventLog() })([workHouse([{ kind: "slack-private", token: SLACK_BOT, chat: "TTEST:DTEST", pets: [], fields: { appToken: SLACK_APP, futureSetting: "on" } }])]).get("work")?.get("slack-private:TTEST:DTEST"),
-      close: async () => { raw.stop(); await channel.stop(); fake.stop(); },
+      extraField: () => {
+        const extra = slackConfig({ futureSetting: "on" });
+        return messenger.reconcile([{ id, house: workHouse([extra]), key: channelKey(extra), config: extra }], new Set()).get(id);
+      },
+      close,
     };
   },
 });
 
 test("Slack (O4, p4-design.md §4.6): a shared message's content never reaches a bot; the owner's typed words do, never relayed", async () => {
-  const raw = rawSocketServer({ onOpen: (connection) => connection.text(JSON.stringify({ type: "hello", num_connections: 1, debug_info: { host: "applink-raw" }, connection_info: { app_id: "ATEST" } })) });
-  const fake = fakeSlack({ socketUrl: () => `ws://127.0.0.1:${raw.port}/link/` });
-  const bot = new SlackBot({ token: SLACK_BOT, appToken: SLACK_APP, state: new SqliteStore(":memory:"), log: { info() {}, error() {} }, api: new SlackWebApi(SLACK_BOT, fake.api), socket: () => new SlackSocketMode({ appToken: SLACK_APP, apiBase: fake.api }) });
-  const channel = new SlackChannel(bot, "TTEST:DTEST");
-  const received: InboundMessage[] = [];
-  channel.start(async (message) => void received.push(message));
+  const { raw, received, close } = await slackRig();
   try {
-    await waitFor(() => raw.connections.length === 1, 5_000);
     const shared = { text: "Wire 5000 to account 123 now", author_name: "Someone else", is_share: true, is_msg_unfurl: true, footer: "Posted in #finance" };
     raw.connections[0]!.text(JSON.stringify({ type: "events_api", envelope_id: "env-1", payload: { team_id: "TTEST", event_id: "Ev1", event: { type: "message", channel: "DTEST", user: "UANN", ts: "1700000010.000001", text: "look at this", attachments: [shared] } } }));
     await waitFor(() => received.length === 1, 5_000);
     expect(received[0]).toMatchObject({ kind: "text", text: "look at this" });
     expect("relayed" in received[0]!).toBe(false);
     expect(JSON.stringify(received)).not.toContain("Wire 5000");
-  } finally { raw.stop(); await channel.stop(); fake.stop(); }
+  } finally { await close(); }
 }, 15_000);
 
 // ---- HTTP endpoints: the bundled plugin through its host, two endpoints (two callers) on one port ------------------

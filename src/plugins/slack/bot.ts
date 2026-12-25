@@ -1,21 +1,22 @@
-import type { SlackApi } from "./api";
-import { SlackWebApi } from "./api";
-import type { SlackIdentity } from "./kind";
-import type { SlackPayload } from "./events";
-import { SlackAppTokenRefused, SlackSocketMode, type SocketClient } from "./socket";
-import { bunTransport, type SlackTransport } from "./transport";
-export type { SocketClient } from "./socket";
+import type { Cancel } from "../../plugin-api/index.ts";
+import type { SlackApi } from "./api.ts";
+import { SlackWebApi } from "./api.ts";
+import type { SlackIdentity } from "./kind.ts";
+import type { SlackPayload } from "./events.ts";
+import type { SlackRuntime } from "./runtime.ts";
+import { SlackAppTokenRefused, SlackSocketMode, type SocketClient } from "./socket.ts";
+import type { SlackTransport } from "./transport.ts";
+export type { SocketClient } from "./socket.ts";
 
-export interface SlackState { get(key: string): string | undefined; set(key: string, value: string): void; }
 export interface SlackChat { take(body: SlackPayload): Promise<void>; }
 export interface SlackBotOptions {
-  token: string; appToken: string; state: SlackState;
-  log: { info(message: string): void; error(message: string): void };
+  token: string; appToken: string;
+  /** What the bot is given of Household: Slack through `ctx.net`, its records, its log and timers. */
+  runtime: SlackRuntime;
   claimIdentity?(identity: string, bot: SlackBot): void;
   releaseIdentity?(bot: SlackBot): void;
+  /** In place of the Web API and Socket Mode over the runtime's transport (a test's). */
   api?: SlackApi; socket?: () => SocketClient;
-  /** How the bot reaches Slack: its Web API, Socket Mode and files (Bun's fetch and WebSocket unless given). */
-  transport?: SlackTransport;
 }
 
 /**
@@ -37,11 +38,12 @@ const NOT_CONNECTED = "Slack connection failed (check the bot and app tokens, an
 /** One socket per installed bot; no user token, public listener, or credentials inside a pet. */
 export class SlackBot {
   readonly api: SlackApi;
+  readonly runtime: SlackRuntime;
   readonly transport: SlackTransport;
   private readonly chats = new Map<string, SlackChat>();
   private socket?: SocketClient;
   private generation = 0;
-  private retry?: ReturnType<typeof setTimeout>;
+  private retry?: Cancel;
   private identity?: Promise<SlackIdentity>;
   private queue = Promise.resolve();
   private readonly inFlight = new Set<string>();
@@ -56,8 +58,13 @@ export class SlackBot {
    */
   private down?: string;
   constructor(readonly options: SlackBotOptions) {
-    this.transport = options.transport ?? bunTransport();
-    this.api = options.api ?? new SlackWebApi(options.token, undefined, this.transport);
+    this.runtime = options.runtime;
+    this.transport = options.runtime.transport;
+    // Both tokens kept out of every line Household writes, by its app (the app token's public part, `xapp-1-A…`).
+    const app = options.appToken.split("-").slice(0, 3).join("-");
+    options.runtime.mark(`bot/${app}/token`, options.token);
+    options.runtime.mark(`bot/${app}/app-token`, options.appToken);
+    this.api = options.api ?? new SlackWebApi(options.token, options.runtime);
   }
   me(): Promise<SlackIdentity> {
     return this.identity ??= this.api.call<SlackIdentity>("auth.test").then(me => {
@@ -72,30 +79,30 @@ export class SlackBot {
   uploadingTo(host: string): void {
     if (this.uploadHosts.has(host)) return;
     this.uploadHosts.add(host);
-    this.options.log.info(`Slack file uploads go to ${host}`);
+    this.runtime.log.info(`Slack file uploads go to ${host}`);
   }
   /** Slack refused the app-level token: said once for as long as it refuses with the same code. */
   private refusedBy(error: SlackAppTokenRefused): void {
     const problem = `Slack refused the app-level token (${error.code}): check it`;
     if (this.refused === problem) return;
     this.refused = problem;
-    this.options.log.error(problem);
+    this.runtime.log.error(problem);
   }
   /** The socket is down for now, for `problem`: said when that is new (not each try), the channel's problem until it is back. */
   private wentDown(problem: string): void {
     if (this.down === problem) return;
     this.down = problem;
-    this.options.log.error(problem);
+    this.runtime.log.error(problem);
   }
   /** A socket is up (on `host`, when the client says): a refusal or an outage is over, and a host not seen before is said. */
   private connected(host: string | undefined): void {
-    if (this.refused) { this.refused = undefined; this.options.log.info("Slack accepts the app-level token again"); }
-    if (this.down) { this.down = undefined; this.options.log.info("Slack is reachable again: Socket Mode connected"); }
+    if (this.refused) { this.refused = undefined; this.runtime.log.info("Slack accepts the app-level token again"); }
+    if (this.down) { this.down = undefined; this.runtime.log.info("Slack is reachable again: Socket Mode connected"); }
     if (host === undefined) return;
     if (this.socketHosts.has(host)) return;
     this.socketHosts.add(host);
     // The host alone (Slack hands out several), never the URL: its ticket opens a socket.
-    this.options.log.info(`Slack Socket Mode connected to ${host}`);
+    this.runtime.log.info(`Slack Socket Mode connected to ${host}`);
   }
   add(chat: string, handler: SlackChat): void {
     this.chats.set(chat, handler);
@@ -104,26 +111,30 @@ export class SlackBot {
   async leave(chat: string, handler: SlackChat): Promise<void> {
     if (this.chats.get(chat) === handler) this.chats.delete(chat);
     if (this.chats.size) return;
-    this.generation++;
-    clearTimeout(this.retry); this.retry = undefined;
-    const socket = this.socket; this.socket = undefined;
-    await socket?.disconnect();
+    await this.halt();
     await this.queue;
     this.identity = undefined;
     this.refused = undefined;
     this.down = undefined;
     this.options.releaseIdentity?.(this);
   }
+  /** Its socket closed and no reconnect waiting: the plugin is turned off (or Household stops), or its last chat left. */
+  async halt(): Promise<void> {
+    this.generation++;
+    this.retry?.(); this.retry = undefined;
+    const socket = this.socket; this.socket = undefined;
+    await socket?.disconnect();
+  }
   private async connect(): Promise<void> {
     const generation = ++this.generation;
-    const socket = this.options.socket?.() ?? new SlackSocketMode({ appToken: this.options.appToken, transport: this.transport });
+    const socket = this.options.socket?.() ?? new SlackSocketMode({ appToken: this.options.appToken, runtime: this.runtime });
     this.socket = socket;
     socket.on("slack_event", (event: unknown) => {
       const { body, ack } = slackEvent(event) ?? {};
-      if (!body || !ack) { this.options.log.error("Slack event of an unknown shape ignored; no content logged"); return; }
+      if (!body || !ack) { this.runtime.log.error("Slack event of an unknown shape ignored; no content logged"); return; }
       // Slack requires a fast acknowledgement. Core owns durable delivery after take().
-      void ack().catch(() => this.options.log.error("Slack acknowledgement failed"));
-      void this.take(body).catch(() => this.options.log.error("Slack event delivery failed; no message content logged"));
+      void ack().catch(() => this.runtime.log.error("Slack acknowledgement failed"));
+      void this.take(body).catch(() => this.runtime.log.error("Slack event delivery failed; no message content logged"));
     });
     socket.on("error", (error: unknown) => {
       if (this.generation !== generation) return;
@@ -137,7 +148,7 @@ export class SlackBot {
       await socket.start();
       if (this.generation !== generation) { await socket.disconnect(); return; }
       // A client that says no `connected` (a test's) is said connected here, once.
-      if (socket.host === undefined) { if (this.refused || this.down) this.connected(undefined); this.options.log.info("Slack Socket Mode connected"); }
+      if (socket.host === undefined) { if (this.refused || this.down) this.connected(undefined); this.runtime.log.info("Slack Socket Mode connected"); }
       else this.connected(socket.host);
     } catch (error) {
       await socket.disconnect().catch(() => {});
@@ -145,7 +156,7 @@ export class SlackBot {
       this.socket = undefined;
       if (error instanceof SlackAppTokenRefused) this.refusedBy(error);
       else this.wentDown(NOT_CONNECTED);
-      if (this.chats.size) this.retry = setTimeout(() => { this.retry = undefined; void this.connect(); }, 30_000);
+      if (this.chats.size) this.retry = this.runtime.timeout(() => { this.retry = undefined; void this.connect(); }, 30_000);
     }
   }
   /** Shared by the real socket and the local protocol test harness. No unconfigured chat is dispatched. */
@@ -161,15 +172,15 @@ export class SlackBot {
     const id = body.event_id ?? (body.type === "block_actions" ? `${body.user?.id}:${body.container?.message_ts ?? body.message?.ts}:${body.actions?.[0]?.action_ts}` : undefined);
     if (!id) return;
     const key = `slack.${team}.${me.bot_id}.seen`;
-    const seen: string[] = JSON.parse(this.options.state.get(key) ?? "[]");
+    const seen: string[] = JSON.parse(this.runtime.state.get(key) ?? "[]");
     if (seen.includes(id) || this.inFlight.has(id)) return;
     if (this.inFlight.size >= 200) throw new Error("Slack inbound queue is full");
     this.inFlight.add(id);
     const work = this.queue.then(async () => {
       if (this.chats.get(`${team}:${channel}`) !== chat) return;
       await chat.take(body);
-      const latest: string[] = JSON.parse(this.options.state.get(key) ?? "[]");
-      this.options.state.set(key, JSON.stringify([...latest, id].slice(-1000)));
+      const latest: string[] = JSON.parse(this.runtime.state.get(key) ?? "[]");
+      this.runtime.state.set(key, JSON.stringify([...latest, id].slice(-1000)));
     });
     this.queue = work.catch(() => {});
     try { await work; } finally { this.inFlight.delete(id); }

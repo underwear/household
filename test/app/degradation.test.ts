@@ -106,7 +106,7 @@ test("without its harness, at a reload and across a restart, the daemon runs; th
   const accounts = async (pet: string) => JSON.parse((await f.mcp(pet, { method: "tools/call", params: { name: "household_connectors_google_accounts", arguments: {} } })).result.content[0].text);
   const send = (pet: string, text: string) => callControl<{ queued?: number; waiting?: boolean }>(f.paths.socket, "/send", { house: FIXTURE.house, pet, text });
   const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
-  const doctorSays = async () => (await doctor({ paths: f.paths, config: f.config, agents: f.agents, run: healthy, msb: healthy, released: async () => "released", messengers: { checkBots: async () => [] } }))
+  const doctorSays = async () => (await doctor({ paths: f.paths, config: f.config, agents: f.agents, run: healthy, msb: healthy, released: async () => "released" }))
     .filter(({ text }) => text.startsWith("bot ")).map(({ ok, text }) => [ok, text.slice(0, text.indexOf(" (known harnesses"))]);
   const needsHarness = (pet: string) => `bot ${FIXTURE.house}/${pet}: unavailable, needs its harness: unknown harness '${FAKE_HARNESS}'`;
 

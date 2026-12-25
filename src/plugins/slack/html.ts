@@ -1,4 +1,4 @@
-import { escapeSlack } from "./render";
+import { escapeSlack } from "./render.ts";
 
 function decode(text: string): string {
   return text.replace(/&(lt|gt|amp|quot|apos|#\d+|#x[\da-f]+);/gi, (entity, name: string) => {

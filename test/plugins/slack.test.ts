@@ -1,14 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
-import { SlackBot, SlackChannel } from "../../src/channel-adapters/slack";
-import { SlackError, SlackWebApi } from "../../src/channel-adapters/slack/api";
-import { parseInbound, type SlackPayload } from "../../src/channel-adapters/slack/events";
-import { blocks, pieces, choiceBlocks, quietMarkdown } from "../../src/channel-adapters/slack/render";
-import type { SlackApi } from "../../src/channel-adapters/slack/api";
+import { SlackBot } from "../../src/plugins/slack/bot.ts";
+import { SlackChannel } from "../../src/plugins/slack/channel.ts";
+import { slackError, SlackWebApi } from "../../src/plugins/slack/api.ts";
+import { parseInbound, type SlackPayload } from "../../src/plugins/slack/events.ts";
+import { blocks, pieces, choiceBlocks, quietMarkdown } from "../../src/plugins/slack/render.ts";
+import type { SlackApi } from "../../src/plugins/slack/api.ts";
 import type { InboundMessage, MessageRef, SenderRef } from "../../src/core/channel";
 import { DownloadRefused, RateLimited, StatusGone } from "../../src/core/channel";
 import { HouseholdError } from "../../src/core/errors";
-import { knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
-import { isSlackOwner, isSlackChat, slackTokenCheck } from "../../src/channel-adapters/slack/kind";
+import { pluginLib } from "../../src/app/plugin-host";
+import { isSlackOwner, isSlackChat, slackTokenCheck } from "../../src/plugins/slack/kind.ts";
+import { slackRegistry, testRuntime } from "./slack-kit";
 import { Chat } from "../../src/app/chat";
 import { Dialogs } from "../../src/app/dialogs";
 import { approvalCard } from "../../src/core/approvals";
@@ -23,6 +25,9 @@ const pet = { id: "pet:sibling@slack-private:TTEST:DTEST", kind: "pet-thread" as
 const inbox = { id: "inbox", kind: "house-inbox" as const, title: "Inbox" };
 const ref = (ts: string) => `slack.TTEST.DTEST.${ts}` as MessageRef;
 const stops: (() => Promise<void>)[] = [];
+const lib = pluginLib();
+/** Core's kinds and platforms with the Slack plugin's (as a running Household has them while it is on). */
+const registry = slackRegistry();
 afterEach(async () => { for (const stop of stops.splice(0)) await stop(); });
 function setup(state = new Map<string, string>()) {
   const errors: string[] = [];
@@ -44,7 +49,7 @@ function setup(state = new Map<string, string>()) {
   const received: InboundMessage[] = [];
   const listeners = new Map<string, (...args: any[]) => void>();
   let starts = 0, disconnects = 0;
-  const bot = new SlackBot({ token: "xoxb-fake-local-test-only-000000", appToken: "xapp-fake-local-test-only-000000", state, log: { info() {}, error(message) { errors.push(message); } }, api, socket: () => ({ on: (event, listener) => listeners.set(event, listener), start: async () => { starts++; }, disconnect: async () => { disconnects++; } }) });
+  const bot = new SlackBot({ token: "xoxb-fake-local-test-only-000000", appToken: "xapp-fake-local-test-only-000000", runtime: testRuntime({ state: { get: (key) => state.get(key), set: (key, value) => void state.set(key, value) }, log: { info() {}, error(message) { errors.push(message); } } }), api, socket: () => ({ on: (event, listener) => listeners.set(event, listener), start: async () => { starts++; }, disconnect: async () => { disconnects++; } }) });
   const channel = new SlackChannel(bot, "TTEST:DTEST");
   channel.start(async message => { received.push(message); });
   stops.push(() => channel.stop());
@@ -53,8 +58,8 @@ function setup(state = new Map<string, string>()) {
 }
 
 test("Slack is a private registered channel; identities are workspace scoped", () => {
-  expect(knownChannelKinds().get("slack-private")?.audience).toBe("private");
-  expect(knownPlatforms().get("slack")?.valid("TTEST:UOWNER")).toBe(true);
+  expect(registry.kinds().get("slack-private")?.audience).toBe("private");
+  expect(registry.platforms().get("slack")?.valid("TTEST:UOWNER")).toBe(true);
   expect(isSlackOwner("UOWNER")).toBe(false);
   expect(isSlackChat("TTEST:CTEAM")).toBe(false);
   const { channel } = setup();
@@ -158,7 +163,7 @@ test("status is one editable post with stop, then deleted; errors retain core se
   expect(s.calls.at(-1)?.params.ts).toBe(status.slice("slack.TTEST.DTEST.".length));
   s.fail("chat.update", new RateLimited(1500));
   await expect(s.channel.editStatus(status, { state: "over", title: "Stopped" })).rejects.toBeInstanceOf(RateLimited);
-  s.fail("chat.update", new SlackError("message_not_found"));
+  s.fail("chat.update", slackError(lib, "message_not_found"));
   await expect(s.channel.editStatus(status, { state: "over", title: "Stopped" })).rejects.toBeInstanceOf(StatusGone);
   await s.channel.dropStatus(status);
   expect(s.calls.at(-1)?.method).toBe("chat.delete");
@@ -167,11 +172,11 @@ test("status is one editable post with stop, then deleted; errors retain core se
 test("Slack's refusal of a post reaches the bot that sent it: its code, with a hint for the common ones; a rate limit says when", async () => {
   const s = setup();
   await s.channel.post(pet, "warm-up"); // the thread exists
-  s.fail("chat.postMessage", new SlackError("not_in_channel"));
+  s.fail("chat.postMessage", slackError(lib, "not_in_channel"));
   const refused = await s.channel.post(pet, "Hi").catch((error: unknown) => error);
   expect(refused).toBeInstanceOf(HouseholdError);
   expect((refused as Error).message).toBe("Slack refused the call: not_in_channel (the bot is not a member of this channel; ask your human to invite it)");
-  expect(new SlackError("ratelimited_weird").message).toBe("Slack refused the call: ratelimited_weird");
+  expect(slackError(lib, "ratelimited_weird").message).toBe("Slack refused the call: ratelimited_weird");
   expect(new RateLimited(1500)).toBeInstanceOf(HouseholdError);
   expect(new RateLimited(1500).message).toBe("rate limited: retry after 2 s");
 });
@@ -237,10 +242,10 @@ test("a socket event of another shape is ignored and said in the log, never thro
 });
 
 test("plain rendering, Block Kit limits, Unicode and disabled mass mentions", () => {
-  expect(pieces("🐾".repeat(5601)).map(part => [...part].length)).toEqual([2800, 2800, 1]);
-  expect(choiceBlocks([["A", "B"], ["C"]])).toMatchObject([{ elements: [{ value: "0" }, { value: "1" }, { value: "2" }] }]);
+  expect(pieces(lib, "🐾".repeat(5601)).map(part => [...part].length)).toEqual([2800, 2800, 1]);
+  expect(choiceBlocks(lib, [["A", "B"], ["C"]])).toMatchObject([{ elements: [{ value: "0" }, { value: "1" }, { value: "2" }] }]);
   expect(quietMarkdown("<!channel> <https://example.com|Link>")).toBe("&lt;!channel&gt; <https://example.com|Link>");
-  expect(blocks("Hello")).toMatchObject([{ text: { verbatim: true } }]);
+  expect(blocks(lib, "Hello")).toMatchObject([{ text: { verbatim: true } }]);
   expect(parseInbound({ event: { type: "message", user: "U1", ts: "bad", text: "x" } }, "slack.T.D", "T", () => undefined)).toBeUndefined();
 });
 
@@ -252,12 +257,12 @@ test("real Web API client talks HTTP, token checks sanitize errors, rate limits 
     return Response.json({ ok: true, team_id: "TTEST", bot_id: "BBOT", user_id: "UBOT", user: "household" });
   } });
   try {
-    const check = slackTokenCheck(`http://127.0.0.1:${server.port}/`);
+    const check = slackTokenCheck(testRuntime(), `http://127.0.0.1:${server.port}/`);
     const token = "xoxb-test-token-00000000000000000000";
     expect((await check.accept(token)).identity).toBe("TTEST:BBOT");
     expect(check.identityOf(token)).toBe("TTEST:BBOT");
     rate = true;
-    await expect(new SlackWebApi(token, `http://127.0.0.1:${server.port}/`).call("auth.test")).rejects.toBeInstanceOf(RateLimited);
+    await expect(new SlackWebApi(token, testRuntime(), `http://127.0.0.1:${server.port}/`).call("auth.test")).rejects.toBeInstanceOf(RateLimited);
   } finally { server.stop(true); }
 });
 
@@ -270,7 +275,7 @@ test("an inbox's event in Slack: its inbox on top, its title linked, its text qu
 });
 
 test("Household HTML retains emphasis, quotes, code and safe links in Slack", async () => {
-  const { slackHtml } = await import("../../src/channel-adapters/slack/html");
+  const { slackHtml } = await import("../../src/plugins/slack/html.ts");
   expect(slackHtml('<b>Launch scout</b>\n\nTask:\n<blockquote>First line\n&lt;!here&gt; &amp; &#128062;</blockquote>\n\nKey: <code>API_KEY</code>\n<i>Optional</i> <s>old</s>')).toBe('*Launch scout*\n\nTask:\n> First line\n> &lt;!here&gt; &amp; 🐾\n\nKey: `API_KEY`\n_Optional_ ~old~');
   expect(slackHtml('<pre><code class="language-sh">echo &quot;ok&quot;</code></pre>')).toBe('```\necho "ok"\n```');
   expect(slackHtml('<a href="https://example.com/?a=1&amp;b=2">Open</a>')).toBe('<https://example.com/?a=1&amp;b=2|Open>');
@@ -337,12 +342,12 @@ test("a card Slack posts in two pieces gets a reference even when short: Sol's 2
   } };
   const state = new SqliteStore(":memory:");
   const log = new EventLog(`${tempDir()}/slack.log`, () => {});
-  const bot = new SlackBot({ token: "xoxb-fake-local-test-only-000000", appToken: "xapp-fake-local-test-only-000000", state, log, api, socket: () => ({ on: () => {}, start: async () => {}, disconnect: async () => {} }) });
+  const bot = new SlackBot({ token: "xoxb-fake-local-test-only-000000", appToken: "xapp-fake-local-test-only-000000", runtime: testRuntime({ state, log }), api, socket: () => ({ on: () => {}, start: async () => {}, disconnect: async () => {} }) });
   const channel = new SlackChannel(bot, "TTEST:DTEST");
   const config = { kind: "slack-private" as const, token: "xoxb-synthetic", appToken: "xapp-synthetic", chat: "TTEST:DTEST", pets: ["sibling"], default: "sibling" };
   channel.setMainPlace(petPlaceKey("sibling", channelKey(config)));
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, people: { owners: [{ platform: "slack", id: "TTEST:UOWNER" }] }, pets: [{ name: "sibling" }], channels: [config] };
-  const chat = new Chat({ send: () => ({ activity: "idle", queued: 1 }), answered() {}, fenced: () => undefined, reject: () => true, interrupt: async () => ({ status: "stopped" }) }, () => new Map([["work", new Map([[channelKey(config), { channel }]])]]), log, new Dialogs(log), state);
+  const chat = new Chat({ send: () => ({ activity: "idle", queued: 1 }), answered() {}, fenced: () => undefined, reject: () => true, interrupt: async () => ({ status: "stopped" }) }, () => new Map([["work", new Map([[channelKey(config), { channel }]])]]), log, new Dialogs(log), state, undefined, { known: registry });
   const card = (lines: number, pad: string) => approvalCard(whatsappApprovalPreview("messages.send", { to: "Ann", address: "+34600111222", text: `${Array.from({ length: lines }, () => "ok").join("\n")}${pad}` })!, { account: "me", expiresAt: "2026-12-20T10:00:00.000Z", now: Date.parse("2026-12-20T09:41:00Z") });
   const text = card(720, "x".repeat(2292 - card(720, "").text.length)).text;
   expect(text.length).toBe(2292); // under any fixed threshold of 2,500

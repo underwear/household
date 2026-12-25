@@ -12,7 +12,6 @@ import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { placePets, signedOutLine, type Agents, type PlacedPet } from "./agents";
-import type { MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { ChannelRegistry, configWarnings, workspaceOwnerProblems } from "./kinds";
 import { readBundled, describedMessengers, offBundled, pluginDoctorFindings, type BundledRead } from "./bundled-kinds";
@@ -51,8 +50,6 @@ export interface DoctorDeps {
   agents: Agents;
   /** Runs a command: its stdout, or why it failed in `stderr`. */
   run: (command: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
-  /** Asks the messengers about the configured bots. */
-  messengers: Pick<MessengerSetup, "checkBots">;
   /** The released image of an agent's build context, or undefined when it is built here; all are built here when absent. */
   released?: (tag: string, contextDir: string) => Promise<string | undefined>;
   /** The msb to check (`resolveMsbExecutable`, outside the shared folders) unless a test says; none: refused. */
@@ -120,7 +117,7 @@ const firstLine = (text: string) => text.split("\n")[0]!.trim();
  * Checks what Household needs, in plain words: Docker (only to build images the release does not publish), openssl, the config (only its owner may read it: it holds
  * the keys and bot tokens; each pet has a key), each configured bot with its messenger (the only network calls), the daemon.
  */
-export async function doctor({ paths, config, agents, run, messengers, released, microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services }: DoctorDeps): Promise<Finding[]> {
+export async function doctor({ paths, config, agents, run, released, microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services }: DoctorDeps): Promise<Finding[]> {
   const findings: Finding[] = [];
   const built: string[] = [];
   for (const agent of agents.values()) if (!(await released?.(agentImage(agent), agent.imageContext))) built.push(agent.name);
@@ -223,7 +220,6 @@ export async function doctor({ paths, config, agents, run, messengers, released,
       if (why) findings.push({ ok: false, text: `workspace ${house.name}: volume ${volume.name} (${volume.path}) ${why}: its bots (${volume.bots.join(", ") || "none"}) are not started; stop sharing that folder` });
     }
     for (const { key, kind, pets: users } of keyUsers(pets)) findings.push({ ok: true, text: `key ${key} (${kind}): bots ${users.join(", ")}` });
-    findings.push(...await messengers.checkBots(household.houses));
   } catch (error) {
     findings.push({ ok: false, text: `config: ${(error as Error).message}` });
   }

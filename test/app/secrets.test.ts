@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents, placePets } from "../../src/app/agents";
-import { channelChecks, messengerSetup } from "../../src/app/channel-fields";
+import { channelChecks } from "../../src/app/channel-fields";
 import { petKeys } from "../../src/app/keys";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "../../src/app/credentials";
 import { configCheck } from "../../src/app/kinds";
@@ -92,7 +92,7 @@ test("the web API lists, adds, changes and removes secrets; secret hosts do not 
   const { config } = store();
   const handler = webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
-    checks: withHttpChecks(channelChecks("http://127.0.0.1:1")), features: httpFeatures(), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
+    checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
   });
@@ -195,7 +195,7 @@ test("keys and secrets carry when they were added and last replaced, as Househol
   await reconcileCredentials(config, times, new GeneratedTokens(kv, new Uint8Array(32).fill(1), withHttpKinds)).now();
   const handler = webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
-    checks: withHttpChecks(channelChecks("http://127.0.0.1:1")), features: httpFeatures(), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
+    checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
     credentialTimes: times,
@@ -248,7 +248,7 @@ test("a slow write's answer never erases what a newer write noted: views only re
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const handler = webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
-    checks: withHttpChecks(channelChecks("http://127.0.0.1:1")), features: httpFeatures(), messengers: messengerSetup("http://127.0.0.1:1"), apply: () => gate, applyWaitMs: 60_000, petStates: async () => [], channelProblem: () => undefined,
+    checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: () => gate, applyWaitMs: 60_000, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
     credentialTimes: times, generatedTokens: tokens,

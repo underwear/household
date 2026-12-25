@@ -82,7 +82,7 @@ function fixture(valid: (id: string) => boolean = (id) => /^[a-z]+$/.test(id)) {
     answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true,
   };
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
-  const chat = new Chat(delivery, openChannels({ state: store, events, messengers: registry.messengers }), events, new Dialogs(events), store, undefined, { known: registry });
+  const chat = new Chat(delivery, openChannels({ events, messengers: registry.messengers }), events, new Dialogs(events), store, undefined, { known: registry });
   stops.push(() => chat.stop());
   return { host, registry, config, chat, opened, sent, store };
 }

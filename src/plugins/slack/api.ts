@@ -1,6 +1,6 @@
-import { RateLimited, StatusGone } from "../../core/channel";
-import { HouseholdError } from "../../core/errors";
-import { bunTransport, type SlackTransport } from "./transport";
+import type { PluginLib } from "../../plugin-api/index.ts";
+import type { SlackRuntime } from "./runtime.ts";
+import type { SlackTransport } from "./transport.ts";
 
 export interface SlackApi {
   call<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T>;
@@ -14,12 +14,21 @@ const SLACK_HINTS: Record<string, string> = {
 };
 
 /**
- * Only Slack's error code is kept (checked to be one), never the request or the answer: a request carries the token and
- * message bodies. The code is for the bot whose call it refused.
+ * A refused Web API call: only Slack's error code is kept (checked to be one), never the request or the answer, which
+ * carry the token and message bodies. Its message is for the bot whose call it refused (a `lib.userError`).
  */
-export class SlackError extends HouseholdError {
-  constructor(readonly code: string) { super(`Slack refused the call: ${code}${SLACK_HINTS[code] ? ` (${SLACK_HINTS[code]})` : ""}`); }
+export interface SlackError extends Error {
+  readonly slack: true;
+  readonly code: string;
 }
+
+/** A SlackError of `code`: `lib.userError`'s, with the code it carries. */
+export const slackError = (lib: Pick<PluginLib, "userError">, code: string): SlackError =>
+  Object.assign(lib.userError(`Slack refused the call: ${code}${SLACK_HINTS[code] ? ` (${SLACK_HINTS[code]})` : ""}`), { slack: true as const, code });
+
+/** Whether `error` is a SlackError (by what it carries: errors cross Household's wrapping as they are). */
+export const isSlackError = (error: unknown): error is SlackError =>
+  !!error && typeof error === "object" && (error as { slack?: unknown }).slack === true && typeof (error as { code?: unknown }).code === "string";
 
 export const SLACK_API = "https://slack.com/api/";
 
@@ -92,25 +101,31 @@ export async function slackCall(transport: SlackTransport, base: string, token: 
   } catch { return { kind: "broken" }; }
 }
 
-/** The Web API with a bot token: Slack's refusals as `SlackError`, a 429 that says when as `RateLimited`, never retried. */
+/**
+ * The Web API with a bot token, through the runtime's transport (`ctx.net`): Slack's refusals as `SlackError`, a 429
+ * that says when as `RateLimited`, never retried. `apiBase`: Slack's own unless a test gives its fake's.
+ */
 export class SlackWebApi implements SlackApi {
   private readonly base: string;
-  constructor(private readonly token: string, apiBase: string = SLACK_API, private readonly transport: SlackTransport = bunTransport(), private readonly timeoutMs = 15_000) {
+  private readonly transport: SlackTransport;
+  constructor(private readonly token: string, private readonly runtime: Pick<SlackRuntime, "lib" | "transport">, apiBase: string = SLACK_API, private readonly timeoutMs = 15_000) {
     this.base = apiBase.endsWith("/") ? apiBase : `${apiBase}/`;
+    this.transport = runtime.transport;
   }
   async call<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     const outcome = await slackCall(this.transport, this.base, this.token, method, params, this.timeoutMs);
     if (outcome.kind === "ok") return outcome.data as T;
-    if (outcome.kind === "rate-limited" && outcome.retryAfter !== undefined) throw new RateLimited(outcome.retryAfter * 1000);
+    if (outcome.kind === "rate-limited" && outcome.retryAfter !== undefined) throw new this.runtime.lib.RateLimited(outcome.retryAfter * 1000);
     const code = outcome.kind === "refused" ? outcome.error : undefined;
-    throw new SlackError(typeof code === "string" && /^[a-z_]{1,80}$/.test(code) ? code : "request_failed");
+    throw slackError(this.runtime.lib, typeof code === "string" && /^[a-z_]{1,80}$/.test(code) ? code : "request_failed");
   }
 }
 
-export async function statusCall<T>(call: () => Promise<T>): Promise<T> {
+/** A status card's call: Slack's refusals that leave no card to edit as `StatusGone` (the card is posted again). */
+export async function statusCall<T>(lib: Pick<PluginLib, "StatusGone">, call: () => Promise<T>): Promise<T> {
   try { return await call(); }
   catch (error) {
-    if (error instanceof SlackError && ["message_not_found", "cant_update_message", "cant_delete_message", "channel_not_found", "not_in_channel", "is_archived", "invalid_blocks", "invalid_auth", "token_revoked"].includes(error.code)) throw new StatusGone(error.message);
+    if (isSlackError(error) && ["message_not_found", "cant_update_message", "cant_delete_message", "channel_not_found", "not_in_channel", "is_archived", "invalid_blocks", "invalid_auth", "token_revoked"].includes(error.code)) throw new lib.StatusGone(error.message);
     throw error;
   }
 }

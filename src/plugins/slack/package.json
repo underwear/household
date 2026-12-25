@@ -1,0 +1,17 @@
+{
+  "name": "household-plugin-slack",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "slack",
+    "label": "Slack",
+    "description": "Talk to your bots in Slack: your direct messages with a Slack app of yours, a thread per bot, over Socket Mode (no public server).",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["messenger", "outbound", "storage"],
+    "outbound": { "hosts": ["slack.com", "files.slack.com", "wss-primary.slack.com", "wss-backup.slack.com"] },
+    "provides": { "platforms": ["slack"], "channelKinds": ["slack-private"] }
+  }
+}

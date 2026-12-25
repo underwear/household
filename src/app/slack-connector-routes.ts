@@ -25,6 +25,7 @@ export const SLACK_CONNECTOR_ROUTES: readonly RouteEntry[] = [
 export function slackConnectorRoutes(connectors: SlackConnectors) {
   const summary = (house: string): ConnectorSummary => {
     const view = connectors.list(house);
+    // plugin-ids: the Slack connector's own kind (core's until P4.8), which the messenger plugin's id only shares a word with
     return { kind: "slack", label: "Slack", ready: view.oauthReady, connect: "admin",
       accounts: view.connections.map((c) => ({ id: c.id, account: `${c.user} in ${c.team}`, bots: c.pets, access: connectorWritePolicy(c.writePolicy, !!c.allowWrite), needsReconnect: c.needsReconnect })) };
   };

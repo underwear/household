@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { appendFileSync, existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
-import { channelChecks, messengerSetup } from "../../src/app/channel-fields";
+import { channelChecks } from "../../src/app/channel-fields";
 import { formatLogLine, logLine, readLog } from "../../src/app/household-log";
 import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { readPetLog } from "../../src/app/pet-logs";
@@ -230,8 +230,8 @@ function routes(petLog?: Parameters<typeof webRoutes>[0]["petLog"]) {
     agents: knownAgents(),
     channelKinds: knownChannelKinds(),
     platforms: knownPlatforms(),
-    checks: channelChecks("http://127.0.0.1:1"),
-    messengers: messengerSetup("http://127.0.0.1:1"),
+    checks: channelChecks(),
+
     apply: async () => {},
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     petStates: async () => [],

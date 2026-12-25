@@ -10,7 +10,7 @@ import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
 import { attachBundled, offBundled, type BundledRead } from "../app/bundled-kinds";
-import { channelChecks, checkFields, messengerSetup } from "../app/channel-fields";
+import { channelChecks, checkFields } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
 import { releasedImageFor } from "../app/agent-images";
 import { exportHousehold } from "../app/export";
@@ -37,7 +37,7 @@ import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signi
 import { signInChatGpt } from "./codex";
 import { onboard } from "./onboard";
 import { update } from "./update";
-import { consoleTerminal, hiddenLine } from "./terminal";
+import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
 import { daemonLog, onboardingDaemon, startDetached } from "./background-daemon";
 import { hostCapacity } from "../infra/host";
@@ -187,7 +187,6 @@ async function signInByDevice(paths: Paths, sources: readonly StartedSource[], n
 
 async function startOnboarding(paths: Paths, config: ConfigStore, sources: readonly StartedSource[], registry: ChannelRegistry, withPlugins: () => Promise<BundledRead[]>): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
-  const messengers = messengerSetup();
   const read = await withPlugins();
   const daemonUp = async () => (await callControl(paths.socket, "/status")) !== undefined;
   // What onboarding asks of a running Household (a plugin's setup, a Claude sign-in's VM): one started in the background
@@ -213,9 +212,11 @@ async function startOnboarding(paths: Paths, config: ConfigStore, sources: reado
       if (!(await daemonUp())) return undefined;
       return (await api<{ name: string }>(paths, "POST", await setupPath(kind, "bot-name"), { house, kind, token })).name;
     },
-    async checkSlack(tokens, member, household, house) {
-      const checked = await checkFields(registry.kinds(), checks(), "slack-private", tokens, { household, house, ref, platforms: registry.platforms() });
-      const found = await messengers.memberDm(checked.own.token!, member);
+    // A Slack app's tokens, checked from the config (their shapes, whose bot); then the daemon's plugin setup asks Slack
+    // for the member's DM with the app.
+    async checkSlack(tokens, member, household, house, kind) {
+      const checked = await checkFields(registry.kinds(), checks(), kind, tokens, { household, house, ref, platforms: registry.platforms() });
+      const found = await api<{ chat: string; owner: string }>(paths, "POST", await setupPath(kind, "resolve-chat"), { house, kind, fields: checked.own, member });
       return { ...checked, chat: found.chat, owner: found.owner };
     },
     // The daemon's own setup wait watches the bot (one reader per bot), under its plugin's setup.
@@ -247,7 +248,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, sources: reado
 
 async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
-    paths, config, agents: knownAgents(), run: runCommand, messengers: messengerSetup(),
+    paths, config, agents: knownAgents(), run: runCommand,
     released: (tag, contextDir) => releasedImageFor(tag, contextDir), systemTmp: tmpdir(), services: { home: homedir(), platform: process.platform },
   });
   for (const { ok, text, warning } of findings) say(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);
@@ -263,17 +264,6 @@ async function keyValue(given: string | undefined): Promise<string> {
 }
 
 /** All of stdin; typed on a terminal, without echo. */
-/**
- * An app's two tokens (its bot token and its app-level one), never from the command line: asked for one after the
- * other on a terminal (hidden), else piped in, one per line.
- */
-async function appTokens(): Promise<{ token: string; appToken: string }> {
-  if (process.stdin.isTTY) return { token: await hiddenLine("Bot token, xoxb-… (hidden): "), appToken: await hiddenLine("App-level token, xapp-… (hidden): ") };
-  const [token = "", appToken = ""] = (await Bun.stdin.text()).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  if (!appToken) throw new UsageError("pipe in both tokens, one per line: the bot token (xoxb-…), then the app-level token (xapp-…)");
-  return { token, appToken };
-}
-
 async function readStdin(): Promise<string> {
   if (!process.stdin.isTTY) return Bun.stdin.text();
   const stty = (mode: string) => Bun.spawnSync(["stty", mode], { stdin: "inherit" });
@@ -561,20 +551,20 @@ async function main(argv: string[]): Promise<void> {
     // The shell's history and the process list keep a command line: a bot token is pasted (hidden) or piped in, whatever
     // the kind, said before anything is asked of a daemon.
     if (values.token !== undefined) throw new UsageError("a bot token never goes on the command line, where the shell's history and the process list keep it: leave --token out, and paste it when asked (hidden) or pipe it in");
+    // A kind whose app also has an app-level token (Slack's Socket Mode) takes both as secrets: `--app-token -` says so,
+    // and both are asked for (hidden) or piped in, one per line, as every secret field of a kind is.
+    const twoTokens = spec?.fields.some((field) => field.key === "appToken" && field.secret) === true;
+    if (values["app-token"] !== undefined && (values["app-token"] !== "-" || !twoTokens)) throw new UsageError(twoTokens ? "an app-level token never goes on the command line, where the shell's history and the process list keep it: give --app-token - and paste it when asked (hidden), or pipe both tokens in, one per line" : `--app-token is not one of ${kind}'s`);
     // A kind a plugin brings is known only to the running Household: added through its API, its plugin's checks run
     // there (and a plugin that is off or failed is said so). Its fields are given with --setting <field>=<value>.
     if (!knownChannelKinds().has(kind)) {
       say(await addPluginChannel(paths, args[1]!, { kind, chat, ...(pets ? { pets } : {}), ...(first ? { default: first } : {}), ...(name ? { name } : {}), ...(values.note ? { note: values.note } : {}), ...(values.setting ? { setting: values.setting } : {}) }));
       return;
     }
-    // A kind whose app also has an app-level token (Socket Mode) takes both as secrets.
-    const twoTokens = knownChannelKinds().get(kind)?.fields.some((field) => field.key === "appToken") === true;
-    if (values["app-token"] !== undefined && (values["app-token"] !== "-" || !twoTokens)) throw new UsageError(twoTokens ? "an app-level token never goes on the command line, where the shell's history and the process list keep it: give --app-token - and paste it when asked (hidden), or pipe both tokens in, one per line" : `--app-token is not one of ${kind}'s`);
     const household = await config.load();
-    if (!findHouse(household, args[1]!)) throw new HouseholdError(`unknown workspace '${args[1]}'`); // before Telegram is asked
-    // The web's checks: the token's shape, then Telegram (the bot, Threaded Mode), one bot per house by its id.
-    if (twoTokens && !values["app-token"]) throw new UsageError("this kind needs its app-level token too: give --app-token - and paste it when asked (hidden). You can also configure it through Channels in the admin.");
-    const given = twoTokens ? await appTokens() : { token: await readStdin() };
+    if (!findHouse(household, args[1]!)) throw new HouseholdError(`unknown workspace '${args[1]}'`);
+    // The web's checks: each field's check, one bot per workspace.
+    const given = { token: await readStdin() };
     const { own, also } = await checkFields(knownChannelKinds(), channelChecks(), kind, given, { household, house: args[1]!, ref: (read, house, index) => config.channelRef(read, house, index) });
     await config.addChannel(args[1]!, { kind, ...own, chat: chat.trim(), pets, default: first, name, note: values.note?.trim() || undefined }, also);
     say(`workspace '${args[1]}' is in chat ${chat} (bots: ${pets?.join(", ") || "none yet"})`);
