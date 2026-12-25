@@ -17,7 +17,7 @@ import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
 import { connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
-import { ConnectorBindings } from "./connector-host";
+import type { ConnectorBindings } from "./connector-host";
 
 const KEY = "house.connectors.mail.v1";
 const MAX_ATTACHMENT = 25 * 1024 * 1024, APPROVAL_MS = 10 * 60_000;
@@ -72,8 +72,8 @@ export interface MailConnectorsOptions {
   /** The caller's live incarnation: a send is its bot's, never a bot's made later under its name. */
   incarnation?: (caller: PetIdentity) => string | undefined;
   gate?: CallerGate;
-  /** Who uses each connection, and how (Household's records); in memory, by `incarnation`, for one made alone. */
-  bindings?: ConnectorBindings;
+  /** Who uses each connection, and how: Household's records (required: no connector binds anyone on its own). */
+  bindings: ConnectorBindings;
 }
 /**
  * Driver failures before anything reached the mailbox: the connection or its TLS failing before the login, the login
@@ -112,8 +112,7 @@ export class MailConnectors {
     this.writes = options.writes;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
-    const of = options.incarnation;
-    this.bindings = options.bindings ?? ConnectorBindings.alone(of && ((house, pet) => of({ house, pet })));
+    this.bindings = options.bindings;
     // Its changes and emails asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
     if (this.writes) for (const descriptor of MAIL_APPROVAL_OPERATIONS) this.writes.bind(descriptor, descriptor.keys === "smtp" ? this.sendExecutor() : this.changeExecutor(descriptor), this.gate, "core");
   }
@@ -183,8 +182,16 @@ export class MailConnectors {
     // Each connection it was bound to changed: a new revision (what was approved on it is bound to it as it was).
     const items = this.connections();
     const bound = items.filter(c => c.house === house && touched.includes(c.id));
+    // Until this start took the older Households' lists in, the list is theirs: no revision of this one's is written.
+    if (!this.bindings.usable()) { for (const c of bound) this.abort(c.id); return this.forgetSends(house, pet, incarnation); }
     for (const c of bound) { c.revision = randomUUID(); this.abort(c.id); }
     if (bound.length) this.write(items);
+    // The records keep the revision written (re-adoption tells an older Household's save by it).
+    for (const c of bound) this.bindings.patchFields("mail", house, c.id, { revision: c.revision });
+    this.forgetSends(house, pet, incarnation);
+  }
+  /** A deleted bot's emails: those waiting cancelled, all kept under the deleted incarnation. */
+  private forgetSends(house: string, pet: string, incarnation?: string) {
     // Its emails (of the deleted incarnation, and its name's from before incarnations): those waiting are cancelled; one
     // being submitted finishes as it would. All stay in the owner's record, under the deleted incarnation (those from
     // before stamped so): a bot made again under its name never sees them, nor replays them.
@@ -278,7 +285,7 @@ export class MailConnectors {
     // go to Household's records alone (N1), first: records that can't take them now refuse the save.
     const { writePolicy: _writePolicy, ...settings } = config;
     const c: Connection = { ...settings, pets: [CONNECTOR_MARK], sendPolicy: "disabled", allowManage: false, id: old?.id ?? randomUUID(), house, revision: randomUUID(), connectedAt: old?.connectedAt ?? new Date(this.now()).toISOString() };
-    this.bindings.choose("mail", house, c.id, { account: c.email, names: config.pets, writePolicy: mailWritePolicy(config), fields: { sendPolicy: config.sendPolicy, allowManage: config.allowManage } });
+    this.bindings.choose("mail", house, c.id, { account: c.email, names: config.pets, writePolicy: mailWritePolicy(config), fields: { sendPolicy: config.sendPolicy, allowManage: config.allowManage, revision: c.revision } });
     if (old) this.abort(old.id);
     this.write([...all.filter(c => c.id !== old?.id), c]);
     return this.view(c);
@@ -295,7 +302,7 @@ export class MailConnectors {
     const grant = this.grantOf(c);
     const writePolicy = policy !== undefined ? connectorWritePolicySchema.parse(policy) : grant.writePolicy;
     const fields = writePolicy === "disabled" ? { sendPolicy: "disabled" as const, allowManage: false } : { sendPolicy: grant.sendPolicy === "disabled" ? grant.sendPolicy : writePolicy, allowManage: grant.allowManage };
-    this.bindings.choose("mail", house, id, { account: c.email, names, writePolicy, fields });
+    this.bindings.choose("mail", house, id, { account: c.email, names, writePolicy, fields: { ...fields, revision: c.revision } });
     this.abort(id);
     return this.view(c);
   }

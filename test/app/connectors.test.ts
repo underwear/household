@@ -363,7 +363,12 @@ test("the one access route: every kind takes its own edit through it; a narrowin
   health.degrade(connectorKey("google"), "connector Google", "its store could not be read");
   expect(await access([only!], "google", "g1", { pets: ["alice"], writePolicy: "auto" }).catch((error: Error) => error.message)).toBe("Google isn't working now, so only taking bots or access away is possible until it works");
   expect(base.bindings.policy("google", "home", "g1")).toBe("approval");
+  // A kind's own fields (Mail's) narrowed with it: a policy among them no wider than the access, its switches off at read only.
+  store.connectorBindings.put({ ...store.connectorBindings.get("google", "home", "g1")!, writePolicy: "auto", fields: { sendPolicy: "auto", allowManage: true, revision: "r1" } });
+  await access([only!], "google", "g1", { pets: ["alice"], writePolicy: "approval" });
+  expect(base.bindings.fields("google", "home", "g1")).toEqual({ sendPolicy: "approval", allowManage: true, revision: "r1" });
   expect(await (await access([only!], "google", "g1", { pets: [], writePolicy: "disabled" }))!.json()).toEqual({ id: "g1", bots: [], access: "disabled", notWorking: true });
   expect([base.bindings.bots("google", "home", "g1"), base.bindings.policy("google", "home", "g1")]).toEqual([[], "disabled"]);
+  expect(base.bindings.fields("google", "home", "g1")).toEqual({ sendPolicy: "disabled", allowManage: false, revision: "r1" });
   only!.stop();
 });

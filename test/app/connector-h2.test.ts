@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { ConnectorBindings } from "../../src/app/connector-host";
-import { connectionGone, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS } from "../../src/app/connectors";
+import { connectionGone, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS } from "../../src/app/connectors";
 import { GoogleConnectors } from "../../src/app/google-connectors";
 import { CONNECTOR_MARK, legacyConnectorKey } from "../../src/core/connector-lists";
 import type { House } from "../../src/core/household";
@@ -40,7 +40,7 @@ test("Household 0.21's removal of a workspace planned a bot's deletion for the m
 /** Workspaces as configured: work with bots sibling and chair; other with otto. */
 const WORK: House = { name: "work", pets: [{ name: "sibling" }, { name: "chair" }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
 const OTHER: House = { ...WORK, name: "other", pets: [{ name: "otto" }] };
-const LISTS = { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION };
+const LISTS = { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION, revisions: LEGACY_CONNECTOR_REVISIONS };
 /** A Google connection as Household 0.21 wrote it, bound to `pets` with full access. */
 const v021Google = (id: string, house: string, pets: string[], subject = id) => ({ ...V021_ENTRIES.google, id, house, subject, email: `${id}@example.org`, writable: ["gmail"], pets, writePolicy: "auto" });
 
@@ -174,3 +174,22 @@ test("the bindings' owner fails to migrate: Household runs, no bot uses any conn
     expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.connectorRecords?.notes).toEqual(["the bots of Google account owner@example.com were taken from your choice in an older Household"]);
   } finally { await daemon.stop(); }
 }, 30_000);
+
+test("HIGH 1: a bot's deletion v0.21 left pending, the name added again: the v0.22 start carries it out before it takes the lists in, and the new bot under the name inherits nothing", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  // v0.21's state: the fixture's Google connection bound to sibling by name (its list, unmarked); sibling deleted there
+  // (its deletion recorded, not carried out yet), then added again (it is in the config).
+  const old = f.read((store) => store.incarnations.ensure(FIXTURE.house, FIXTURE.bot, "bot")!.id);
+  f.read((store) => store.set("deletions.v1", JSON.stringify([{ id: "fedcba9876543210", house: FIXTURE.house, pet: FIXTURE.bot, reason: "bot", role: "bot", at: 1, phase: "asked", vm: `household.${FIXTURE.house}.${FIXTURE.bot}`, files: "delete", incarnation: old }])));
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.read((store) => store.get("deletions.v1")) === "[]", 10_000);
+    await waitFor(() => f.read((store) => store.incarnations.current(FIXTURE.house, FIXTURE.bot)?.id ?? old) !== old, 10_000);
+    await callControl(f.paths.socket, "/reload");
+    const binding = f.read((store) => store.connectorBindings.get("google", FIXTURE.house, FIXTURE_CONNECTION));
+    expect(binding?.pets ?? []).toEqual([]);
+    const answer = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "household_connectors_google_accounts", arguments: {} } });
+    expect(answer.result ? JSON.parse(answer.result.content[0].text) : []).toEqual([]);
+  } finally { await daemon.stop(); }
+}, 40_000);

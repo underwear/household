@@ -66,6 +66,12 @@ export interface AdoptionReport {
 export interface LegacyLists {
   shapes: ReadonlyMap<string, FailClosedShape>;
   adopted: ReadonlyMap<string, (entry: Readonly<Record<string, unknown>>) => AdoptedBinding>;
+  /**
+   * The field of a kind's entry every save of it renews (Mail's `revision`), by kind: kept in the binding's `fields`,
+   * so an older Household's save that left the fail-closed values as they showed reads as a choice too (no bots, read
+   * only). A kind without one can't tell such a save from no save: the records hold (p4-design.md §7.3).
+   */
+  revisions?: ReadonlyMap<string, string>;
 }
 
 /** Why a bindings' change is refused now: its records can't be read, or were not taken in yet. */
@@ -109,18 +115,23 @@ export class ConnectorBindings {
    * `store`: the records, none when they could not be opened (then every answer is fail-closed); `adopted`: whether
    * there is nothing to take in (a connector made alone); `now`: the clock its rows are stamped by.
    */
-  constructor(private readonly store: ConnectorBindingStore | undefined, private readonly incarnations: BindingIncarnations, options: { adopted?: boolean; now?: () => number } = {}) {
+  /**
+   * `legacy`: the older Households' lists and how each kind's is read: until this start took them in, a bot's deletion
+   * takes its name off their entries too (`forget`), as their own `forgetBot` did.
+   */
+  constructor(private readonly store: ConnectorBindingStore | undefined, private readonly incarnations: BindingIncarnations, options: { adopted?: boolean; now?: () => number; legacy?: { kv: KeyValueStore; lists: LegacyLists } } = {}) {
     this.adopted = options.adopted === true;
     this.now = options.now ?? Date.now;
+    this.legacy = options.legacy;
   }
+  private readonly legacy: { kv: KeyValueStore; lists: LegacyLists } | undefined;
 
   /**
-   * Records for a connector made alone (tests): in memory, nothing to take in, each name's incarnation `of` it, or the
-   * name's own (`<house>/<name>`) when `of` knows none.
+   * Records for a connector made alone (tests): in memory, nothing to take in, each name's incarnation `of` it; a name
+   * `of` knows none for is never bound (fail-closed).
    */
-  static alone(of?: (house: string, name: string) => string | undefined): ConnectorBindings {
-    const current = (house: string, name: string) => of?.(house, name) ?? `${house}/${name}`;
-    return new ConnectorBindings(new MemoryConnectorBindingStore(), { current, dormant: () => undefined, ensure: current }, { adopted: true });
+  static alone(of: (house: string, name: string) => string | undefined): ConnectorBindings {
+    return new ConnectorBindings(new MemoryConnectorBindingStore(), { current: of, dormant: () => undefined, ensure: of }, { adopted: true });
   }
 
   /** Whether its records can be read and were taken in at this start: else no bot is bound, and access is read only. */
@@ -237,9 +248,13 @@ export class ConnectorBindings {
    * as. Resolves to the connections it was bound to. Always allowed while its records can be read: it only narrows.
    */
   forget(provider: string, house: string, pet: string): string[] {
-    if (!this.store || !this.readable()) throw new HouseholdError(BINDINGS_UNAVAILABLE);
+    if (!this.store || !this.readable()) {
+      this.forgetInLists(provider, house, pet);
+      throw new HouseholdError(BINDINGS_UNAVAILABLE);
+    }
     const store = this.store;
     return store.atomically(() => {
+      this.forgetInLists(provider, house, pet);
       const touched: string[] = [];
       for (const row of store.list(provider)) {
         if (row.house !== house || !row.pets.some((each) => each.name === pet)) continue;
@@ -251,10 +266,40 @@ export class ConnectorBindings {
   }
 
   /**
+   * Until this start took the older Households' lists in: a deleted bot's name taken off every entry of `provider`'s
+   * list that is still an older Household's choice (binding fields not fail-closed), as that Household's `forgetBot` did:
+   * else re-adoption would bind a bot made again under the name. Only `pets` changes, in place; it only narrows. Written
+   * as is: those entries are the older Household's, not this one's (the write guard is for this one's own).
+   */
+  private forgetInLists(provider: string, house: string, pet: string): void {
+    if (this.adopted || !this.legacy) return;
+    const shape = this.legacy.lists.shapes.get(provider);
+    const raw = shape && this.legacy.kv.get(legacyConnectorKey(provider));
+    if (!shape || raw === undefined) return;
+    const read = readConnectorList(raw);
+    if ("unreadable" in read) return;
+    let changed = false;
+    const next = read.entries.map((entry) => {
+      if (entry.house !== house || bindingFieldsFailClosed(shape, entry) || !Array.isArray(entry.pets) || !entry.pets.includes(pet)) return entry;
+      changed = true;
+      return { ...entry, pets: (entry.pets as unknown[]).filter((name) => name !== pet) };
+    });
+    if (changed) this.legacy.kv.set(legacyConnectorKey(provider), JSON.stringify(next));
+  }
+
+  /** The kind's own binding fields of a connection merged with `fields` (a revision renewed): nothing else changes. */
+  patchFields(provider: string, house: string, connection: string, fields: Readonly<Record<string, unknown>>): void {
+    const store = this.writable();
+    const prior = store.get(provider, house, connection);
+    if (prior) store.put({ ...prior, fields: { ...prior.fields, ...fields }, updatedAt: this.now() });
+  }
+
+  /**
    * A reload: the workspaces as configured now (which bots are configured, for stamping), and the bindings of a removed
-   * workspace's connections dropped. Of those, each whose kind does not run now (`running`: its plugin off) is kept to
-   * forget once it does (`connector_pending`); a running kind forgets its own (each core kind's reload does). Resolves
-   * to the connections dropped. Nothing while its records can't be read.
+   * workspace's connections dropped. Of those, each whose kind does not run now (`running`: not offered, its plugin off)
+   * is kept to forget once it does (`connector_pending`); a running kind forgets its own at this reload (each core kind's
+   * `setHouses` does), so its rows kept from before go. Resolves to the connections dropped. Nothing while its records
+   * can't be read.
    */
   follow(houses: readonly ConfiguredHouse[], running: (provider: string) => boolean = () => true): { provider: string; house: string; connection: string; pending: boolean }[] {
     this.houses = houses.map((house) => ({ name: house.name, pets: house.pets.map((pet) => ({ name: pet.name, ...(pet.scout ? { scout: pet.scout } : {}), ...(pet.sideworker ? { sideworker: pet.sideworker } : {}) })) }));
@@ -269,6 +314,7 @@ export class ConnectorBindings {
         if (pending) store.addPending({ provider: row.provider, house: row.house, connection: row.connection, createdAt: this.now() });
         dropped.push({ provider: row.provider, house: row.house, connection: row.connection, pending });
       }
+      for (const row of store.pending()) if (running(row.provider)) store.deletePending(row.provider, row.house, row.connection);
       return dropped;
     });
   }
@@ -295,6 +341,10 @@ export class ConnectorBindings {
    * Resolves to what it did; throws why it could not.
    */
   adopt(kv: KeyValueStore, lists: LegacyLists, houses: readonly ConfiguredHouse[]): AdoptionReport {
+    return this.adoptFrom(kv, lists, houses);
+  }
+
+  private adoptFrom(kv: KeyValueStore, lists: LegacyLists, houses: readonly ConfiguredHouse[]): AdoptionReport {
     if (this.adopted) return this.report;
     this.follow(houses, () => true);
     if (!this.store || !this.readable()) {
@@ -323,6 +373,7 @@ export class ConnectorBindings {
       const raw = kv.get(legacyConnectorKey(provider));
       const rows = store.list(provider);
       if (raw === undefined) {
+        dropUnreadable(kv, provider);
         // No list: every connection of the kind disconnected, when the records have any; else nothing to do.
         for (const row of rows) { store.delete(provider, row.house, row.connection); report.removed.push({ provider, house: row.house, connection: row.connection }); }
         continue;
@@ -334,14 +385,21 @@ export class ConnectorBindings {
         keepUnreadable(kv, provider, raw);
         continue;
       }
+      // Its list reads again: the copy kept aside of it (tokens among them) goes.
+      dropUnreadable(kv, provider);
+      const revision = lists.revisions?.get(provider);
       let changed = false;
       const next = read.entries.map((entry) => {
-        if (bindingFieldsFailClosed(shape, entry)) return entry; // untouched since 0.22 last wrote it: the records hold
-        const choice = adopted(entry);
         const prior = store.get(provider, entry.house, entry.id);
+        // Untouched since 0.22 last wrote it: the records hold. A kind's save renews its revision: one an older
+        // Household saved, even leaving the fail-closed values as they showed, is a choice (a false one only narrows).
+        const renewed = revision !== undefined && prior?.fields?.[revision] !== undefined && entry[revision] !== prior.fields[revision];
+        if (bindingFieldsFailClosed(shape, entry) && !renewed) return entry;
+        const choice = adopted(entry);
+        const fields = { ...choice.fields, ...(revision !== undefined && typeof entry[revision] === "string" ? { [revision]: entry[revision] } : {}) };
         store.put({
           provider, house: entry.house, connection: entry.id, account: choice.account, ...(choice.accountId !== undefined ? { accountId: choice.accountId } : {}),
-          pets: this.stamped(entry.house, choice.names), writePolicy: choice.writePolicy, ...(choice.fields !== undefined ? { fields: { ...choice.fields } } : {}),
+          pets: this.stamped(entry.house, choice.names), writePolicy: choice.writePolicy, ...(Object.keys(fields).length ? { fields } : {}),
           createdAt: prior?.createdAt ?? now, updatedAt: now,
         });
         report.adopted.push({ provider, house: entry.house, connection: entry.id, account: choice.account });
@@ -373,6 +431,21 @@ function keepUnreadable(kv: KeyValueStore, provider: string, raw: string): void 
   kv.set(UNREADABLE_CONNECTORS_KEY, JSON.stringify({ ...kept, [provider]: raw }));
 }
 
+/** A kind's copy kept aside, gone (its list reads again, or every connection of it went). */
+function dropUnreadable(kv: KeyValueStore, provider: string): void {
+  const before = kv.get(UNREADABLE_CONNECTORS_KEY);
+  if (before === undefined) return;
+  let kept: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(before);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Object.hasOwn(parsed, provider)) return;
+    kept = { ...(parsed as Record<string, unknown>) };
+  } catch { return; }
+  delete kept[provider];
+  if (Object.keys(kept).length) kv.set(UNREADABLE_CONNECTORS_KEY, JSON.stringify(kept));
+  else kv.delete(UNREADABLE_CONNECTORS_KEY);
+}
+
 /** The line a start logs for each binding taken in from an older Household (status and log, §8.1). */
 export const adoptedLine = (label: string, account: string) => `the bots of ${label} account ${account} were taken from your choice in an older Household`;
 
@@ -389,7 +462,7 @@ export function connectorRecordLines(bindings: ConnectorBindings, label: (provid
     ...(trouble ? { problem: trouble } : {}),
     warnings: [
       ...report.unreadable.map((each) => `the ${label(each.provider)} connections' list can't be read (${each.why}): Household left it and its bots as they were, and kept a copy; no bot can use it until it is fixed or connected again`),
-      ...(pending.length ? [`${pending.length} connection(s) of removed workspaces wait for their plugin to be turned on, to be forgotten`] : []),
+      ...[...new Set(pending.map((row) => row.provider))].map((provider) => `${pending.filter((row) => row.provider === provider).length} ${label(provider)} connection(s) of removed workspaces wait to be forgotten until ${label(provider)} runs again`),
     ],
     notes: report.adopted.map((each) => adoptedLine(label(each.provider), each.account)),
   };

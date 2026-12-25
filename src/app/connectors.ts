@@ -214,6 +214,9 @@ export const LEGACY_CONNECTOR_LISTS: ReadonlyMap<string, FailClosedShape> = new 
   ["mail", MAIL_FAIL_CLOSED],
 ]);
 
+/** The field each save of a kind's entry renews, by kind (re-adoption tells an older Household's save by it). */
+export const LEGACY_CONNECTOR_REVISIONS: ReadonlyMap<string, string> = new Map([["mail", "revision"]]);
+
 /**
  * How start-time re-adoption reads an entry an older Household wrote (p4-design.md §7.3), by kind: the bots it binds
  * and its access, as that Household resolved them, and the account it is.

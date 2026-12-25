@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { ConnectorBindings, connectorRecordLines, UNREADABLE_CONNECTORS_KEY, type ConfiguredHouse } from "../../src/app/connector-host";
 import { connectorRecordFindings } from "../../src/app/doctor";
-import { LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS } from "../../src/app/connectors";
+import { MailConnectors } from "../../src/app/mail-connectors";
+import { LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS } from "../../src/app/connectors";
 import { CONNECTOR_MARK, failClosedBinding, legacyConnectorKey } from "../../src/core/connector-lists";
 import type { ConnectorBindingStore } from "../../src/infra/connector-binding-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -12,7 +13,7 @@ import { V021_ENTRIES } from "./connector-list-fixtures";
  * real database: its incarnations, its key-value store, its `connector_bindings`.
  */
 
-const LISTS = { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION };
+const LISTS = { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION, revisions: LEGACY_CONNECTOR_REVISIONS };
 const KINDS = [...LEGACY_CONNECTOR_LISTS.keys()];
 /** Workspace work: bots sibling and chair configured (chair never placed: no incarnation), and sideworker helper of sibling. */
 const HOUSES: ConfiguredHouse[] = [{ name: "work", pets: [{ name: "sibling" }, { name: "chair" }, { name: "helper", sideworker: { parent: "sibling" } }] }];
@@ -25,7 +26,7 @@ function setup() {
     current: (house, name) => store.incarnations.current(house, name)?.id,
     dormant: (house, name) => store.incarnations.dormant(house, name)?.id,
     ensure: (house, name) => store.incarnations.ensure(house, name, "bot")?.id,
-  });
+  }, { legacy: { kv: store, lists: LISTS } });
   const bindings = fresh();
   /** A start: re-adoption by a new service over the same records (what a daemon's first reload does). */
   const start = (houses: readonly ConfiguredHouse[] = HOUSES) => { const service = fresh(); return { service, report: service.adopt(store, LISTS, houses) }; };
@@ -118,21 +119,49 @@ test("re-adoption (§7.3): an untouched entry keeps the records' binding; any ot
   expect(service.bots("google", "work", "g1")).toEqual(["sibling"]);
 });
 
-test("the fail-closed shape without the mark is a choice too (no bots, read only); only the binding fields are compared: tokens, needsReconnect and Mail's folders change freely", () => {
+test("the fail-closed shape without the mark is a choice too (no bots, read only); only the binding fields are compared: tokens, needsReconnect and folders change freely", () => {
   const s = setup();
   s.put("google", [v021("google", { pets: ["sibling"], writePolicy: "auto" })]);
   s.put("mail", [v021("mail", { pets: ["sibling"], sendPolicy: "auto", allowManage: true })]);
   s.bindings.adopt(s.store, LISTS, HOUSES);
+  expect(s.row("mail", "e1")!.fields).toEqual({ sendPolicy: "auto", allowManage: true, revision: "r1" });
   const [mail] = s.list("mail")!;
-  s.put("mail", [{ ...mail, draftsFolder: "Entwürfe", trashFolder: "Papierkorb", revision: "r2" }]);
+  s.put("mail", [{ ...mail, draftsFolder: "Entwürfe", trashFolder: "Papierkorb" }]);
   const [google] = s.list("google")!;
-  s.put("google", [{ ...google, pets: [] }]);
+  s.put("google", [{ ...google, pets: [], accessToken: "at-2", needsReconnect: true }]);
   const mailBefore = s.row("mail", "e1");
   const { report } = s.start();
   expect(report.adopted.map(({ provider }) => provider)).toEqual(["google"]);
   expect(s.row("google", "g1")).toMatchObject({ pets: [], writePolicy: "disabled" });
   expect(s.row("mail", "e1")).toEqual(mailBefore);
-  expect(s.list("mail")![0]).toMatchObject({ draftsFolder: "Entwürfe", revision: "r2" });
+  expect(s.list("mail")![0]).toMatchObject({ draftsFolder: "Entwürfe" });
+});
+
+test("Email: a save in Household 0.21 renews its revision, so one that left the fail-closed values as they showed (a server edit) is a choice too: no bots, read only (a false one only narrows)", () => {
+  const s = setup();
+  s.put("mail", [v021("mail", { pets: ["sibling"], sendPolicy: "auto", allowManage: true })]);
+  s.bindings.adopt(s.store, LISTS, HOUSES);
+  const [mail] = s.list("mail")!;
+  // Saved in 0.21 with its IMAP server changed, its bots and access as the form showed them (the mark, everything off).
+  s.put("mail", [{ ...mail, imap: { ...(mail!.imap as object), host: "imap2.example.org" }, revision: "r2" }]);
+  const { report } = s.start();
+  expect(report.adopted.map(({ connection }) => connection)).toEqual(["e1"]);
+  expect(s.row("mail", "e1")).toMatchObject({ pets: [], writePolicy: "disabled", fields: { sendPolicy: "disabled", allowManage: false, revision: "r2" } });
+  // Untouched since: the next start changes nothing.
+  expect(s.start().report.adopted).toEqual([]);
+});
+
+test("Email's writePolicy is a binding field when present: one an older Household set on a marked entry is a choice, taken in", () => {
+  const s = setup();
+  s.put("mail", [v021("mail", { pets: ["sibling"], sendPolicy: "approval" })]);
+  s.bindings.adopt(s.store, LISTS, HOUSES);
+  const [mail] = s.list("mail")!;
+  expect(Object.hasOwn(mail!, "writePolicy")).toBe(false);
+  s.put("mail", [{ ...mail, writePolicy: "approval" }]);
+  const { report } = s.start();
+  expect(report.adopted.map(({ connection }) => connection)).toEqual(["e1"]);
+  expect(s.row("mail", "e1")).toMatchObject({ pets: [], writePolicy: "approval" });
+  expect(s.list("mail")![0]!.writePolicy).toBe("disabled");
 });
 
 test("a bot deleted and made again in Household 0.21: its entry untouched (0.21's forgetBot finds no real name in the mark), the records hold its old incarnation, so the new bot is refused", () => {
@@ -156,6 +185,7 @@ test("a list that can't be read changes nothing (nothing deleted, kept verbatim 
   s.put("google", [v021("google", { pets: ["sibling"], writePolicy: "auto" })]);
   s.put("slack", [v021("slack", { pets: ["sibling"] })]);
   s.bindings.adopt(s.store, LISTS, HOUSES);
+  const readable = s.store.get(legacyConnectorKey("google"))!;
   for (const broken of ["{not json", JSON.stringify({ id: "g1" }), JSON.stringify([{ house: "work" }]), JSON.stringify(["x"])]) {
     s.store.set(legacyConnectorKey("google"), broken);
     const { service, report } = s.start();
@@ -165,6 +195,11 @@ test("a list that can't be read changes nothing (nothing deleted, kept verbatim 
     expect(JSON.parse(s.store.get(UNREADABLE_CONNECTORS_KEY)!).google).toBe(broken);
     expect(service.usable()).toBe(true);
   }
+  // Readable again: its copy aside (tokens among them) goes.
+  s.store.set(legacyConnectorKey("google"), readable);
+  expect(s.start().report).toEqual({ adopted: [], removed: [], unreadable: [] });
+  expect(s.store.get(UNREADABLE_CONNECTORS_KEY)).toBeUndefined();
+  expect(s.row("google", "g1")).toBeDefined();
   // Missing: every Slack connection disconnected there.
   s.store.delete(legacyConnectorKey("slack"));
   expect(s.start().report.removed).toEqual([{ provider: "slack", house: "work", connection: "s1" }]);
@@ -243,14 +278,67 @@ test("status and doctor: why no bot can use any connector, a list that can't be 
   s.bindings.follow([], (provider) => provider !== "plugin-kind");
   const lines = connectorRecordLines(s.bindings, label);
   expect(lines).toEqual({
-    warnings: ["the Slack connections' list can't be read (it is not JSON): Household left it and its bots as they were, and kept a copy; no bot can use it until it is fixed or connected again", "1 connection(s) of removed workspaces wait for their plugin to be turned on, to be forgotten"],
+    warnings: ["the Slack connections' list can't be read (it is not JSON): Household left it and its bots as they were, and kept a copy; no bot can use it until it is fixed or connected again", "1 plugin-kind connection(s) of removed workspaces wait to be forgotten until plugin-kind runs again"],
     notes: ["the bots of Google account me@example.org were taken from your choice in an older Household"],
   });
   expect(connectorRecordFindings({ connectorRecords: { problem: "none can", warnings: ["w"], notes: ["n"] } })).toEqual([{ ok: false, text: "none can" }, { ok: true, warning: true, text: "w" }, { ok: true, text: "n" }]);
 });
 
 test("a name no bot can have (the mark of a fail-closed entry) is never bound, even where every name has an incarnation", () => {
-  const bindings = ConnectorBindings.alone();
+  const bindings = ConnectorBindings.alone((house, name) => `${house}/${name}`);
   bindings.choose("google", "work", "g1", { account: "me", names: [CONNECTOR_MARK, "sibling"], writePolicy: "auto" });
   expect(bindings.binding("google", "work", "g1")!.pets.map((pet) => pet.name)).toEqual(["sibling"]);
+});
+
+test("HIGH 1: until this start took the lists in, a deleted bot comes off older Households' entries too (as their own forgetBot did); an adoption that failed, a deletion, then one that succeeds binds no new bot of the name", () => {
+  const s = setup();
+  s.put("google", [v021("google", { pets: ["sibling", "chair"], writePolicy: "auto" }), closed("google", v021("google", { id: "g2" }))]);
+  s.put("mail", [v021("mail", { pets: ["sibling"], sendPolicy: "auto" })]);
+  const failing = new Proxy(s.store, { get(target, prop) {
+    if (prop === "set") return () => { throw new Error("disk full"); };
+    const value: unknown = Reflect.get(target, prop, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  expect(() => s.bindings.adopt(failing, LISTS, HOUSES)).toThrow("disk full");
+  const marked = s.list("google")![1];
+  // sibling deleted meanwhile (its deletion ran before the next try): off every older Household's entry, the marked one as it was.
+  for (const kind of ["google", "mail"]) expect(s.bindings.forget(kind, "work", "sibling")).toEqual([]);
+  expect(s.list("google")!.map((entry) => entry.pets)).toEqual([["chair"], [CONNECTOR_MARK]]);
+  expect(s.list("google")![1]).toEqual(marked);
+  expect(s.list("mail")![0]!.pets).toEqual([]);
+  s.store.incarnations.retire(s.sibling);
+  s.store.incarnations.ensure("work", "sibling", "bot");
+  s.bindings.adopt(s.store, LISTS, HOUSES);
+  expect(s.row("google", "g1")!.pets.map((pet) => pet.name)).toEqual(["chair"]);
+  expect(s.row("mail", "e1")!.pets).toEqual([]);
+  expect(s.bindings.bots("google", "work", "g1")).toEqual(["chair"]);
+  // Taken in: a deletion now touches only the records (every entry is this Household's, fail-closed).
+  const after = s.store.get(legacyConnectorKey("google"));
+  s.bindings.forget("google", "work", "chair");
+  expect(s.store.get(legacyConnectorKey("google"))).toBe(after);
+  expect(s.bindings.bots("google", "work", "g1")).toEqual([]);
+});
+
+test("HIGH 1 side effect: Email's forgetBot before the lists are taken in neither throws on the guard nor writes a revision of its own", () => {
+  const s = setup();
+  s.put("mail", [v021("mail", { pets: ["sibling", "chair"], sendPolicy: "auto" }), v021("mail", { id: "e2", pets: ["chair"] })]);
+  // A binding of chair's in the records from an earlier start (this start's adoption not run, or failed).
+  s.store.connectorBindings.put({ provider: "mail", house: "work", connection: "e2", account: "me", pets: [{ name: "chair", incarnation: "c-1" }], writePolicy: "disabled", fields: { revision: "r1" }, createdAt: 1, updatedAt: 1 });
+  const mail = new MailConnectors(s.store, { files: { read: async () => new Uint8Array(), save: async () => "" }, bindings: s.bindings });
+  expect(() => mail.forgetBot("work", "chair")).not.toThrow();
+  expect(s.list("mail")!.map((entry) => [entry.id, entry.pets, entry.revision])).toEqual([["e1", ["sibling"], "r1"], ["e2", [], "r1"]]);
+  expect(s.row("mail", "e2")!.pets).toEqual([]);
+});
+
+test("records made alone bind no name they know no incarnation for (fail-closed); a kind running again drops its connections kept to forget (its own reload forgets them)", () => {
+  const alone = ConnectorBindings.alone((_house, name) => (name === "sibling" ? "inc-1" : undefined));
+  alone.choose("google", "work", "g1", { account: "me", names: ["sibling", "ghost"], writePolicy: "auto" });
+  expect(alone.binding("google", "work", "g1")!.pets).toEqual([{ name: "sibling", incarnation: "inc-1" }]);
+  const s = setup();
+  s.bindings.adopt(s.store, LISTS, HOUSES);
+  s.bindings.choose("whatsapp", "work", "w1", { account: "x", names: [], writePolicy: "disabled" });
+  s.bindings.follow([], (provider) => provider !== "whatsapp");
+  expect(s.bindings.pendingForgets().map((row) => row.connection)).toEqual(["w1"]);
+  s.bindings.follow([], () => true);
+  expect(s.bindings.pendingForgets()).toEqual([]);
 });

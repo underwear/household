@@ -381,7 +381,7 @@ test("a send is its bot's incarnation's: a bot made again under the name sees no
   let incarnation = "first";
   const files = { read: async () => Buffer.from("bytes"), save: async () => ".household/inbox/x" };
   const driver: MailDriver = async (_c, op) => op === "compose" ? { raw: "fixed" } : op === "send" ? { delivery: "sent" } : { ok: true };
-  const service = new MailConnectors(store, { files, driver, writes: new ConnectorWrites(store), incarnation: (c) => (c.pet === "alice" ? incarnation : "bob-1") });
+  const service = new MailConnectors(store, { files, driver, writes: new ConnectorWrites(store), incarnation: (c) => (c.pet === "alice" ? incarnation : "bob-1"), bindings: recordedBindings(store, (_house, pet) => (pet === "alice" ? incarnation : "bob-1")) });
   const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
   service.setHouses([house]);
   const id = (await service.save("home", config("auto"))).id;

@@ -1,5 +1,5 @@
 import { ConnectorBindings, type ConfiguredHouse } from "../../src/app/connector-host";
-import { LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS } from "../../src/app/connectors";
+import { LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS } from "../../src/app/connectors";
 import type { KeyValueStore } from "../../src/infra/sqlite-store";
 import { expect } from "bun:test";
 import { connectionCallers } from "../../src/core/connector-bindings";
@@ -23,7 +23,7 @@ export function recordedBindings(store: { connectorBindings: ConnectorBindingSto
 export function adoptedBindings(store: KeyValueStore & { connectorBindings: ConnectorBindingStore }, houses: readonly ConfiguredHouse[], of?: (house: string, name: string) => string | undefined): ConnectorBindings {
   const current = (house: string, name: string) => of?.(house, name) ?? `${house}/${name}`;
   const bindings = new ConnectorBindings(store.connectorBindings, { current, dormant: () => undefined, ensure: current });
-  bindings.adopt(store, { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION }, houses);
+  bindings.adopt(store, { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION, revisions: LEGACY_CONNECTOR_REVISIONS }, houses);
   return bindings;
 }
 

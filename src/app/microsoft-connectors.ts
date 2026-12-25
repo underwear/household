@@ -1,7 +1,7 @@
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
-import { ConnectorBindings } from "./connector-host";
+import type { ConnectorBindings } from "./connector-host";
 import type { ConnectorWrites } from "./connector-writes";
 import { NotDone, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { randomUUID } from "node:crypto";
@@ -37,8 +37,8 @@ export interface MicrosoftConnectorsOptions {
   /** The caller's live incarnation: what a sign-in under way binds, and a write is stamped with. */
   incarnation?: (caller: PetIdentity) => string | undefined;
   gate?: CallerGate;
-  /** Who uses each connection, and how (Household's records); in memory, by `incarnation`, for one made alone. */
-  bindings?: ConnectorBindings;
+  /** Who uses each connection, and how: Household's records (required: no connector binds anyone on its own). */
+  bindings: ConnectorBindings;
 }
 
 /** The host owns OAuth and tokens; bots can call only the fixed To Do operation registry. */
@@ -55,15 +55,14 @@ export class MicrosoftConnectors {
   private readonly incarnation: (caller: PetIdentity) => string | undefined;
   private readonly gate?: CallerGate;
   private readonly bindings: ConnectorBindings;
-  constructor(private store: KeyValueStore, options: MicrosoftConnectorsOptions = {}) {
+  constructor(private store: KeyValueStore, options: MicrosoftConnectorsOptions) {
     this.client = options.client ?? microsoftClient();
     this.fetcher = options.fetcher ?? fetch;
     this.now = options.now ?? Date.now;
     this.writes = options.writes;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
-    const of = options.incarnation;
-    this.bindings = options.bindings ?? ConnectorBindings.alone(of && ((house, pet) => of({ house, pet })));
+    this.bindings = options.bindings;
     // Its changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
     if (this.writes) for (const descriptor of MICROSOFT_APPROVAL_OPERATIONS) this.writes.bind(descriptor, this.executorOf(descriptor), this.gate, "core");
   }

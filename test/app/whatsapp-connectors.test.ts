@@ -107,7 +107,7 @@ test("pairing shows a QR as an image, then becomes a connection that keeps its c
   expect(s.clients[0]!.ended).toBe(false);
   // Keys of the pairing survive; a restart starts the same pairing again.
   s.store.whatsapp.authSet(s.clients[0]!.options.auth, [["creds", "{}"]]);
-  const again = new WhatsAppConnectors(s.store, { data: s.store.whatsapp, factory: (o) => { s.clients.push({ options: o } as Fake); return { end() {} } as any; } });
+  const again = new WhatsAppConnectors(s.store, { data: s.store.whatsapp, bindings: recordedBindings(s.store), factory: (o) => { s.clients.push({ options: o } as Fake); return { end() {} } as any; } });
   again.setHouses([s.house]);
   expect(s.clients.at(-1)!.options.auth).toBe(s.clients[0]!.options.auth);
   expect(s.store.whatsapp.authGet(s.clients[0]!.options.auth, "creds")).toBe("{}");

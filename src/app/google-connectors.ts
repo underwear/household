@@ -1,7 +1,7 @@
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
-import { ConnectorBindings } from "./connector-host";
+import type { ConnectorBindings } from "./connector-host";
 import type { ConnectorWrites, DurableWrite } from "./connector-writes";
 import { NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -69,8 +69,8 @@ export interface GoogleConnectorsOptions {
   /** The caller's live incarnation: what a sign-in under way binds, and a write is stamped with. */
   incarnation?: (caller: PetIdentity) => string | undefined;
   gate?: CallerGate;
-  /** Who uses each connection, and how (Household's records); in memory, by `incarnation`, for one made alone. */
-  bindings?: ConnectorBindings;
+  /** Who uses each connection, and how: Household's records (required: no connector binds anyone on its own). */
+  bindings: ConnectorBindings;
 }
 
 /** Owner-only OAuth enrollment; pets act only through the closed operation registry, and change only what a
@@ -90,7 +90,7 @@ export class GoogleConnectors {
   private readonly incarnation: (caller: PetIdentity) => string | undefined;
   private readonly gate?: CallerGate;
   private readonly bindings: ConnectorBindings;
-  constructor(private store: KeyValueStore, options: GoogleConnectorsOptions = {}) {
+  constructor(private store: KeyValueStore, options: GoogleConnectorsOptions) {
     this.client = options.client ?? googleClient();
     this.fetcher = options.fetcher ?? fetch;
     this.now = options.now ?? Date.now;
@@ -98,8 +98,7 @@ export class GoogleConnectors {
     this.files = options.files;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
-    const of = options.incarnation;
-    this.bindings = options.bindings ?? ConnectorBindings.alone(of && ((house, pet) => of({ house, pet })));
+    this.bindings = options.bindings;
     // Its changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
     if (this.writes) for (const descriptor of GOOGLE_APPROVAL_OPERATIONS) this.writes.bind(descriptor, this.executorOf(descriptor), this.gate, "core");
   }

@@ -6,7 +6,7 @@ import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-sto
 import { holdInstanceLock } from "../infra/instance-lock";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
-import { buildConnectors, ConnectorNotWorking, connectionGone, connectorAccessRoutes, connectorKinds, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
+import { buildConnectors, ConnectorNotWorking, connectionGone, connectorAccessRoutes, connectorKinds, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
 import { ProviderHealth, toolsKey, type ProviderTrouble } from "./provider-health";
 import { PET_NAME_PATTERN, petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
@@ -1033,6 +1033,8 @@ export async function startDaemon(deps: DaemonDeps) {
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations, approvalService);
   /** The connectors and sources of bots' tools that failed on their own, with why: status, doctor and the admin show them. */
   const providerHealth = new ProviderHealth();
+  /** The connector lists older Households keep, and how each kind's is read and closed again. */
+  const legacyLists = { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION, revisions: LEGACY_CONNECTOR_REVISIONS };
   /**
    * Who uses each connection, and how (owner `connector-host`, p4-design.md §3.2): every connector kind reads it, each
    * bot at the incarnation it was chosen as. Fail-closed until the first reload took in what older Households chose.
@@ -1041,7 +1043,7 @@ export async function startDaemon(deps: DaemonDeps) {
     current: (house, name) => records.incarnations.current(house, name)?.id,
     dormant: (house, name) => records.incarnations.dormant(house, name)?.id,
     ensure: (house, name) => records.incarnations.ensure(house, name, "bot")?.id,
-  });
+  }, { legacy: { kv: records, lists: legacyLists } });
   /** The agent API's handler: built at the start; what a reload asks to try again the tool providers that failed. */
   let agentHandle: AgentRoutes | undefined;
   const connectorOptions: ConnectorOptions = {
@@ -1572,7 +1574,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const followBindings = (houses: readonly House[]) => {
     if (!connectorBindings.usable()) {
       try {
-        const report = connectorBindings.adopt(records, { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION }, houses);
+        const report = connectorBindings.adopt(records, legacyLists, houses);
         const label = (provider: string) => kinds.find((kind) => kind.provider === provider)?.label ?? provider;
         for (const each of report.adopted) events.info(adoptedLine(label(each.provider), each.account));
         for (const each of report.removed) events.info(`connector ${label(each.provider)}: a connection gone from its list (disconnected in an older Household) has no bots now`);
@@ -1583,7 +1585,7 @@ export async function startDaemon(deps: DaemonDeps) {
     }
     try {
       for (const each of connectorBindings.follow(houses, (provider) => connectors.some((connector) => connector.provider === provider))) {
-        if (each.pending) events.info(`connector ${each.provider}: a removed workspace's connection is kept to forget once its plugin is on`);
+        if (each.pending) events.info(`connector ${kinds.find((kind) => kind.provider === each.provider)?.label ?? each.provider}: a removed workspace's connection is kept to forget once it runs again`);
       }
     } catch (error) { logFailure(() => `connectors: a removed workspace's bindings could not be dropped now: ${loggable(error)}`); }
   };
