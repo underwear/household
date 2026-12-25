@@ -54,7 +54,7 @@ const VITAL: AgentEvent["kind"][] = ["prompt-accepted", "turn-finished", "turn-f
 const unfetched = (message: Message) => message.attachments?.some((attachment) => !fetched(attachment)) ?? false;
 
 /** Compare the prompt body, allowing Claude's whole-paste transport envelope, never stripping content tags. */
-const sameText = (typed: string, accepted: string) => {
+export const sameText = (typed: string, accepted: string) => {
   const plain = (text: string) => text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").replace(/\s+/g, " ").trim();
   const expected = plain(typed);
   const actual = plain(accepted);
