@@ -7,7 +7,13 @@ import { credentialsFile, type ClaudeCredentials } from "../../src/agent-adapter
 import { petKeys } from "../../src/app/keys";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
 import { decide } from "../../src/core/egress";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
+
+/**
+ * How long a renewal its timer starts (a second at the soonest) may take to be seen done: a busy machine fires timers
+ * late and is slow to write the store.
+ */
+const RENEWED_WITHIN_MS = 4000;
 
 const HOUR = 3_600_000;
 const account = { email: "me@example.com", orgId: "org-1", orgName: "Home", subscriptionType: "max" };
@@ -88,7 +94,7 @@ test("keeping sign-ins: the first look publishes what there is without a VM; a d
   // Inside a network reload a VM (which needs one of its own) would wait for it forever: none on the first look.
   expect(vm.used.launched).toBe(0);
   expect(published).toEqual(["sk-ant-oat01-old"]);
-  await Bun.sleep(1300);
+  await waitFor(() => published.length === 2, RENEWED_WITHIN_MS);
   expect(vm.used).toEqual({ launched: 1, closed: 1 });
   expect(published).toEqual(["sk-ant-oat01-old", "sk-ant-oat01-new"]);
   expect((await store.credentials("claude")).refreshToken).toBe("sk-ant-ort01-new");
@@ -102,7 +108,7 @@ test("once Household is stopping (mayRenew false) a due token boots no renewal V
   const logs: string[] = [];
   const renewing: string[] = [];
   const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, log: (text) => logs.push(text), renewing: (name, underway) => renewing.push(`${name} ${underway}`), mayRenew: () => false }, { store, state: new SigninState(), launch: vm.launch });
-  await Bun.sleep(1300); // its timer's renewal, refused at the gate
+  await waitFor(() => renewing.length === 2, RENEWED_WITHIN_MS); // its timer's renewal, refused at the gate
   expect([vm.used.launched, logs, renewing]).toEqual([0, [], ["claude true", "claude false"]]);
   expect((await store.credentials("claude")).refreshToken).toBe("sk-ant-ort01-old");
   keeper.stop();
@@ -120,7 +126,7 @@ test("a stop that begins while the renewal VM boots: the VM closes before the re
   };
   const logs: string[] = [];
   const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, log: (text) => logs.push(text), mayRenew: () => open }, { store, state: new SigninState(), launch });
-  await Bun.sleep(1300);
+  await waitFor(() => closed === 1, RENEWED_WITHIN_MS);
   expect([commands, closed, logs]).toEqual([[], 1, []]);
   keeper.stop();
   // Closed after the refresh token went in, the renewal failing (its VM removed by the stop): no "renewal failed" line.
@@ -150,7 +156,7 @@ test("a token that runs out while a failed renewal backs off is withdrawn as it 
   }, { store, state, launch: vm.launch });
   try {
     expect([vm.used.launched, published]).toEqual([0, ["sk-ant-oat01-old"]]);
-    await Bun.sleep(2600);
+    await waitFor(() => order.includes("renewed"), RENEWED_WITHIN_MS);
     expect(vm.used.launched).toBe(1);
     // Withdrawn once its renewal is under way (a request in between is held, not refused): meanwhile requests wait for
     // the new one, never carry the dead one.
@@ -183,7 +189,7 @@ test("a renewal that comes back for another account is kept but never published,
   const published: (string | undefined)[] = [];
   const logged: string[] = [];
   const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: (_, token) => void published.push(token), log: (text) => logged.push(text) }, { store, state: new SigninState(), launch: vm.launch });
-  await Bun.sleep(1300);
+  await waitFor(() => logged.length > 0, RENEWED_WITHIN_MS);
   keeper.stop();
   // The rotated tokens are kept (the old ones are dead), never published.
   expect(published).toEqual(["sk-ant-oat01-old", undefined]);
@@ -238,7 +244,7 @@ test("a failing renewal is tried again in 5 minutes whatever reloads come (each 
   const failing = async (): Promise<SigninVm> => { launched++; return { exec: async () => ({ ok: false, output: "" }), close: async () => {} }; };
   const keys = [{ name: "claude", value: "claude-signin:org-1" }];
   const first = await startClaudeRefresh({ keys, onToken: () => {} }, { store, state, launch: failing });
-  await Bun.sleep(1300);
+  await waitFor(() => state.retryAt.has("claude"), RENEWED_WITHIN_MS); // its renewal failed, the retry set
   expect(launched).toBe(1);
   first.stop();
   // Reloads now and then: each new keeper waits for the retry time instead of renewing at once.

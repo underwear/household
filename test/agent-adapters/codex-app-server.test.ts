@@ -9,6 +9,7 @@ import { translatePacket } from "../../src/agent-adapters/codex-app-server/trans
 import { failureFileFor, runBridge } from "../../src/agent-adapters/codex-app-server/entrypoint";
 import { CODEX_MODES, codexPermissions } from "../../src/agent-adapters/codex-app-server/modes";
 import { agentOf } from "../../src/app/agents";
+import { waitFor } from "../helpers";
 
 test("subscription reference contains metadata only and refuses invalid keys without repeating them", () => {
   expect(codexAccountId("codex-chatgpt:account_123")).toBe("account_123");
@@ -149,7 +150,8 @@ if(p.method==='thread/backgroundTerminals/list')reply({data:[],nextCursor:null})
   const call = async (route: string, body?: unknown) => (await fetch(`http://local/${route}`, { unix: bridge.socket, method: "POST", ...(body ? { body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {}) })).json() as Promise<any>;
   expect(bridge.ready).toBe(true);
   expect(await call("send", { text: "Hello" })).toEqual({ sent: true });
-  for (let i = 0; i < 50 && !(await call("status")).dialog; i++) await Bun.sleep(5);
+  // Its native process's events come over a pipe: asked until the dialog shows, as a busy machine can be slow to pass them.
+  for (const deadline = Date.now() + 2000; Date.now() < deadline && !(await call("status")).dialog;) await Bun.sleep(5);
   expect((await call("status")).dialog).toBe(true);
   expect(await call("send", { text: "Blocked" })).toEqual({ sent: false });
   expect(await call("interrupt")).toEqual({ status: "stopped" });
@@ -239,7 +241,7 @@ if(p.method==='thread/backgroundTerminals/terminate'){killed.push(p.params.proce
   cleanups.push(() => bridge.stop());
   const call = async (route: string, body?: object) => (await fetch(`http://local/${route}`, { unix: bridge.socket, method: "POST", ...(body ? { body: JSON.stringify(body) } : {}) })).json() as Promise<any>;
   expect(await call("send", { text: "start process" })).toEqual({ sent: true });
-  for (let i = 0; i < 100 && !posted.some(p => p.params?.item?.id === "current-command"); i++) await Bun.sleep(5);
+  await waitFor(() => posted.some(p => p.params?.item?.id === "current-command"));
   expect(await call("interrupt")).toEqual({ status: "stopped" });
   expect(await Bun.file(terminated).json()).toEqual(["current-process"]);
   expect(await call("send", { text: "new turn" })).toEqual({ sent: true });
@@ -277,7 +279,7 @@ if(p.method==='turn/start'){out({method:'turn/started',params:{threadId:'thread1
     for (const arg of sandboxArgs) expect(observed.args.includes(arg)).toBe(expected.sandbox === "workspace-write");
     if (mode === "autoReview") {
       await fetch("http://local/send", { unix: bridge.socket, method: "POST", body: JSON.stringify({ text: "Test review" }) });
-      for (let i = 0; i < 100 && !posted.some(p => p.method === "item/autoApprovalReview/completed"); i++) await Bun.sleep(5);
+      await waitFor(() => posted.some(p => p.method === "item/autoApprovalReview/completed"));
       expect(posted.some(p => p.method === "item/autoApprovalReview/started")).toBe(true);
       expect(posted.some(p => p.method === "item/autoApprovalReview/completed")).toBe(true);
     }
