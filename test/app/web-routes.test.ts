@@ -1626,6 +1626,8 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   for (const bad of [setupOf({ telegram: { listen: listen.id, owner: "ann" } }), setupOf(null, { workspace: { name: "work", cpus: 2, memoryMiB: 2048 } }), setupOf(null, { key: "missing" })]) {
     expect((await call("POST", "/api/onboarding/setup", bad)).status).toBeGreaterThanOrEqual(400);
   }
+  // A pasted key of a provider setup offers no harness for: refused in the providers' own names.
+  expect(await (await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "gem", provider: "gemini", value: "g-123456789" } }))).json()).toEqual({ error: "Setup adds keys for Claude or ChatGPT / OpenAI only, not gemini" });
   expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
 
   const made = await call("POST", "/api/onboarding/setup", setupOf({ telegram: { listen: listen.id, owner: "555", chat: "-1000000000001" } })); // a typed id does not win over the group found

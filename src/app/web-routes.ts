@@ -717,7 +717,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (!newKey && !provider) throw new NotFoundError(`no key '${keyName}'`);
     if (newKey && household.keys.some((key) => key.name === keyName)) throw new HouseholdError(`key '${keyName}' exists already`);
     const agent = setup.providers.find((each) => each.id === provider)?.harness;
-    if (!agent) throw new HouseholdError(`setup runs keys of ${setup.providers.map((each) => each.label).join(" or ") || "no provider"}, not ${shownName(provider ?? "", "provider")}`);
+    if (!agent) throw new HouseholdError(`Setup adds keys for ${setup.providers.map((each) => each.label).join(" or ") || "no provider"} only, not ${shownName(provider ?? "", "provider")}`);
     // The channel, checked with its service before anything is written.
     let channel: { fields: { kind: string; chat: string } & Record<string, string>; also: AlsoChannel[]; owner: { platform: string; id: string }; listen?: string } | undefined;
     if (body.channel && "telegram" in body.channel) {
