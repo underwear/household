@@ -21,7 +21,7 @@ export function memoryInputs(z: PluginLib["z"]) {
   // Each limit in the words of whoever reads the refusal (the owner in the CLI or the admin, a bot), never zod's.
   const key = z.string().min(1, "a note's key is empty: give one, as lowercase segments separated by dots")
     .max(KEY_MAX, `a note's key is at most ${KEY_MAX} characters: shorten it`)
-    .regex(/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/, "Use lowercase segments separated by dots");
+    .regex(/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/, "a note's key is lowercase segments separated by dots (letters, digits, _ and -)");
   return {
     key,
     write: z.strictObject({ key, value: z.string().max(NOTE_MAX, `a note is at most ${NOTE_MAX} characters: shorten it`), revision: z.number().int().nonnegative() }),

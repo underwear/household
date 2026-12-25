@@ -66,6 +66,7 @@ describe("the memory plugin", () => {
     await expect(tool("memory_list", "p", { limit: 0 })).rejects.toThrow();
     // Its limits in the words of whoever reads them (the CLI's --grep and the admin go through the API), never zod's.
     expect(await api("GET", `${at("p")}?query=${"w".repeat(201)}`)).toMatchObject({ status: 400, body: { error: "a memory search is at most 200 characters: search for fewer words" } });
+    expect(await api("PUT", at("p"), put("Notes/Today", "x"))).toMatchObject({ status: 400, body: { error: "a note's key is lowercase segments separated by dots (letters, digits, _ and -)" } });
     expect(await api("PUT", at("p"), put("k".repeat(201), "x"))).toMatchObject({ status: 400, body: { error: "a note's key is at most 200 characters: shorten it" } });
     expect(await api("PUT", at("p"), put("a", "x".repeat(32001)))).toMatchObject({ status: 400, body: { error: "a note is at most 32000 characters: shorten it" } });
     expect(await api("GET", "/api/houses/h/pets/missing/plugins/memory/entries/core")).toMatchObject({ status: 404 });
