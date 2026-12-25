@@ -21,8 +21,10 @@ import type { House } from "./household";
  *    no contract is `messenger@1`, so a Household of `messenger@2` can refuse a plugin that declares none;
  * 6. the contract suite travels with it: a new obligation is a new test, never a silent rule.
  * `Channel.tools()` stays @unstable (channel tools, step 5): a local plugin offering it keeps a one-minor range.
- * Known to come, additively (P4.2): a plugin's counterpart of core's `chatWatchers` (`WatchChats`, how a kind with
- * `pickChat` lists the chats a bot no channel runs sees), an optional member of the setup.
+ * Added under rule 1 (P4.2): the setup's `watchChats` (a plugin's counterpart of core's `chatWatchers`: how a kind with
+ * `pickChat` lists the chats a bot no channel runs sees), and the messenger's `checks` (field checks given at activation,
+ * which may ask the messenger's service, in place of the described ones while the plugin is on). Each is optional, and
+ * core has a defined behaviour without it (no list of chats; the described checks).
  */
 
 /** The version of the messenger contract this Household implements (p4-design.md §4.2, rule 5). */

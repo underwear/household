@@ -1,7 +1,7 @@
 import { HouseholdError } from "../core/errors";
 import type { House, Household } from "../core/household";
 import type { ConfigStore } from "../infra/config-store";
-import { botAssignments } from "./kinds";
+import { botAssignments, CORE_KNOWN, type KnownBots } from "./kinds";
 
 /**
  * A reader of a messenger's bot for good: a channel's poller or an inbox. It takes the bot's lock once, as it starts,
@@ -160,12 +160,16 @@ export class BotReservations {
 /**
  * The bots the config as last written gives a channel or an inbox (`botAssignments`), in memory: told of every config
  * the store writes (`followWrittenConfig`) and of every config a reload reads (a hand edit made outside the daemon).
+ * Bots are told apart by the kinds and platforms `known` has at each config (a running Household's registry: a
+ * plugin's bots while it is on).
  */
 export class WrittenBots {
   private used = new Map<string, string>();
 
+  constructor(private readonly known: KnownBots = CORE_KNOWN) {}
+
   set(houses: readonly House[]): void {
-    this.used = botAssignments(houses);
+    this.used = botAssignments(houses, this.known);
   }
 
   usedBy(bot: string): string | undefined {

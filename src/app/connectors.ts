@@ -9,7 +9,7 @@ import { MAIL_FAIL_CLOSED, mailAdopted } from "../core/mail-connectors";
 import { MICROSOFT_FAIL_CLOSED, microsoftAdopted } from "../core/microsoft-connectors";
 import { SLACK_FAIL_CLOSED, slackAdopted } from "../core/slack-connectors";
 import { WHATSAPP_FAIL_CLOSED, whatsappAdopted } from "../core/whatsapp-connectors";
-import { connectionRemovedDetail, type ApprovalOperationDescriptor } from "../core/approval-records";
+import { ASKED_CHANGE, ASKED_EMAIL, askedFor, connectionRemovedDetail, type ApprovalOperationDescriptor } from "../core/approval-records";
 import type { ConnectorSummary } from "../core/connectors";
 import { connectorAccessSchema, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import { tabled, type RouteEntry } from "./route-table";
@@ -17,7 +17,7 @@ import { HouseholdError } from "../core/errors";
 import type { House } from "../core/household";
 import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
-import type { StoredApproval } from "../infra/approval-store";
+import { basisPreview, type StoredApproval } from "../infra/approval-store";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorProvider, ConnectorWrites } from "./connector-writes";
@@ -138,11 +138,11 @@ export type ConnectorService = Omit<Connector, "provider" | "label">;
  * Why a change waiting from the run before can't wait on (`restoredCheck`): the connection it was asked on is gone
  * (disconnected while Household was stopped), its connector working and sure of it. Undefined otherwise.
  */
-export function connectionGone(connectors: readonly Connector[], record: Pick<StoredApproval, "provider" | "house" | "connection" | "keyNamespace">): string | undefined {
+export function connectionGone(connectors: readonly Connector[], record: Pick<StoredApproval, "provider" | "house" | "connection" | "keyNamespace" | "basis">): string | undefined {
   const kind = connectors.find((each) => `connector:${each.provider}` === record.provider);
   if (!kind || record.connection === undefined) return undefined;
   if (kind.connected?.(record.house, record.connection) !== false) return undefined;
-  return connectionRemovedDetail(kind.provider === "mail" ? "email" : kind.label, "disconnected", record.keyNamespace === "smtp" ? "email" : "change");
+  return connectionRemovedDetail(kind.provider === "mail" ? "email" : kind.label, "disconnected", askedFor(basisPreview(record), record.keyNamespace === "smtp" ? ASKED_EMAIL : ASKED_CHANGE));
 }
 
 /** A service and what the daemon reaches it by (tests make a kind over fakes with it). */
@@ -452,12 +452,13 @@ function narrowedFields(fields: Readonly<Record<string, unknown>> | undefined, p
  * edit does (its bots it may bind, its work under way stopped). One that doesn't work can still be narrowed, through
  * Household's records alone: only bots bound now, an access no wider, so the owner can always take access away.
  */
-export function connectorAccessRoutes(connectors: readonly Connector[], bindings: ConnectorBindings) {
+export function connectorAccessRoutes(connectors: readonly Connector[] | (() => readonly Connector[]), bindings: ConnectorBindings) {
+  const every = typeof connectors === "function" ? connectors : () => connectors;
   return tabled(CONNECTOR_ACCESS_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const match = /^\/api\/houses\/([^/]+)\/connectors\/([a-z][a-z0-9]{1,30})\/([^/]+)\/access$/.exec(new URL(request.url).pathname);
     if (!match) return undefined;
     const house = decodeURIComponent(match[1]!), kind = match[2]!, id = decodeURIComponent(match[3]!);
-    const found = connectors.find((each) => each.provider === kind);
+    const found = every().find((each) => each.provider === kind);
     if (!found) return Response.json({ error: `no connector kind ${kind}` }, { status: 404 });
     let body: unknown;
     try { body = await request.json(); } catch { throw new HouseholdError("The request body is not valid JSON"); }

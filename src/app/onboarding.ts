@@ -16,7 +16,7 @@ export interface OnboardingDeps {
   watch: WatchBot;
   /** What a group the bot is in still needs, as a channel of `kind`. */
   checkGroup: (token: string, chat: string, kind: string) => Promise<FoundGroup>;
-  /** Whether a new bot for a channel of `kind` is watched for its group too; undefined: core's rule (Telegram's forum group's). */
+  /** Whether a new bot for a channel of `kind` is watched for its group too (a group's kind); none: its owner only. */
   needsGroup?: (kind: string) => boolean | undefined;
   /**
    * Takes the one reservation of the bot of `token` (a channel of `kind`'s) for the setup's wait, with `stop` to end the
@@ -105,7 +105,7 @@ export class Onboarding {
     this.sweep();
     for (const [id, other] of this.listens) if (other.token === token) this.stop(id); // one wait per bot
     const id = randomUUID();
-    const needsGroup = this.deps.needsGroup?.(kind) ?? kind === "telegram-group";
+    const needsGroup = this.deps.needsGroup?.(kind) ?? false;
     const entry: Listen = { token, house, kind, bot, state: { status: poll ? "waiting" : "manual", needsGroup }, abort: new AbortController(), at: this.now() };
     this.listens.set(id, entry);
     if (poll) this.wait(entry);

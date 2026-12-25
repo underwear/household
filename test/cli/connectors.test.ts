@@ -95,3 +95,54 @@ test("access: an account's bots and access through the one route every kind shar
   await expect(runConnectors(paths, "connector", ["access", "work", "mail", "m1"], { access: "all" })).rejects.toThrow("--access read, ask or full");
   await expect(runConnectors(paths, "connector", ["access", "work", "mail", "m9"], { access: "read" })).rejects.toThrow("no Email account m9 in workspace 'work'");
 });
+
+const LEDGER: ConnectorSummary = {
+  kind: "ledger", label: "Ledger", ready: true, connect: "flows", plugin: "ledger", accounts: [],
+  flows: [
+    { kind: "oauth", label: "Sign in on Ledger", fields: [], reconnect: true },
+    { kind: "paste", label: "Paste the address", fields: [], reconnect: false },
+    { kind: "device", label: "Enter a code", fields: [], reconnect: false },
+    { kind: "form", label: "Use an API key", fields: [{ key: "apiKey", label: "API key", type: "string", secret: true }], reconnect: false },
+  ],
+};
+const soon = () => new Date(Date.now() + 60_000).toISOString();
+
+test("a plugin's kind: how is asked (--flow); a sign-in page is a one-time link to open in the signed-in browser, then waited for", async () => {
+  const { paths, calls, said } = await daemon({
+    "GET /api/houses/work/connectors": [[LEDGER]],
+    "POST /api/houses/work/connectors/ledger/flows": [{ id: "f1", flow: "oauth", status: "pending", expiresAt: soon(), link: "http://127.0.0.1:8780/login?next=%2Fapi%2Fconnectors%2Fledger%2Fbegin%2Fabc" }],
+    "GET /api/houses/work/connectors/ledger/flows/f1": [{ id: "f1", flow: "oauth", status: "pending", expiresAt: soon() }, { id: "f1", flow: "oauth", status: "connected", expiresAt: soon(), connection: "c1", account: "Ann's ledger" }],
+  });
+  await expect(runConnectors(paths, "connector", ["add", "work", "ledger"], {}, async () => {})).rejects.toThrow("say how with --flow: oauth (Sign in on Ledger), paste");
+  await runConnectors(paths, "connector", ["add", "work", "ledger"], { pets: "owl", access: "ask", flow: "oauth" }, async () => {});
+  expect(calls.find((call) => call.method === "POST")).toMatchObject({ path: "/api/houses/work/connectors/ledger/flows", body: { flow: "oauth", fields: {}, pets: ["owl"], writePolicy: "approval" } });
+  expect(said.join("\n")).toContain("http://127.0.0.1:8780/login?next=%2Fapi%2Fconnectors%2Fledger%2Fbegin%2Fabc");
+  expect(said.at(-1)).toBe("Ledger connected to workspace 'work': c1 (Ann's ledger)");
+});
+
+test("a plugin's kind: a pasted address asked at the terminal; a form's secret from a file, never the command line; a reconnect only by a flow that offers it", async () => {
+  const { paths, calls, said, dir } = await daemon({
+    "GET /api/houses/work/connectors": [[LEDGER]],
+    "POST /api/houses/work/connectors/ledger/flows": [{ id: "f2", flow: "paste", status: "pending", expiresAt: soon(), url: "https://login.ledger-fixture.com/authorize?state=s" }, { id: "f3", flow: "form", status: "connected", expiresAt: soon(), connection: "c3" }],
+    "POST /api/houses/work/connectors/ledger/flows/f2/paste": [{ id: "f2", flow: "paste", status: "connected", expiresAt: soon(), connection: "c2" }],
+  });
+  const asked: string[] = [];
+  await runConnectors(paths, "connector", ["add", "work", "ledger"], { flow: "paste" }, async () => {}, async (question) => { asked.push(question); return "https://pages.ledger-fixture.com/callback/?state=s&code=c"; });
+  expect(asked).toEqual(["address: "]);
+  expect(calls.find((call) => call.path.endsWith("/paste"))).toMatchObject({ method: "POST", body: { url: "https://pages.ledger-fixture.com/callback/?state=s&code=c" } });
+  expect(said.join("\n")).toContain("https://login.ledger-fixture.com/authorize?state=s");
+  const file = join(dir, "key.json");
+  writeFileSync(file, JSON.stringify({ apiKey: "ledger-api-key-0123456789" }));
+  await runConnectors(paths, "connector", ["add", "work", "ledger", file], { flow: "form" }, async () => {});
+  expect(calls.filter((call) => call.method === "POST").at(-1)).toMatchObject({ body: { flow: "form", fields: { apiKey: "ledger-api-key-0123456789" } } });
+  expect(said.join("\n")).not.toContain("ledger-api-key-0123456789");
+  await expect(runConnectors(paths, "connector", ["add", "work", "ledger"], { flow: "device", reconnect: "c1" }, async () => {})).rejects.toThrow("say how with --flow: oauth (Sign in on Ledger)");
+});
+
+test("a plugin's kind whose plugin is off: listed with what it needs, not connected", async () => {
+  const off: ConnectorSummary = { ...LEDGER, ready: false, flows: [], needsPlugin: "Ledger needs plugin Ledger, which is off: turn it on first (house plugin enable ledger)", accounts: [{ id: "c1", account: "Ann's ledger", bots: ["owl"], access: "auto", needsReconnect: false }] };
+  const { paths, said } = await daemon({ "GET /api/houses/work/connectors": [[off]] });
+  await runConnectors(paths, "connector", ["ls", "work"], {});
+  expect(said).toEqual(["Ledger (ledger)  not available: Ledger needs plugin Ledger, which is off: turn it on first (house plugin enable ledger)", "  c1  Ann's ledger  bots: owl  full access"]);
+  await expect(runConnectors(paths, "connector", ["add", "work", "ledger"], { flow: "form" })).rejects.toThrow("can't be connected now: Ledger needs plugin Ledger");
+});

@@ -5,15 +5,16 @@ import type { Server } from "bun";
 import { join } from "node:path";
 import { z } from "zod";
 import { brandOf, HouseholdError } from "../core/errors";
-import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel } from "../core/channel";
+import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel, type SeenChat } from "../core/channel";
 import { DoneThen, MayHaveHappened, NotDone } from "../core/approval-records";
-import { channelName, inboxKey, parsePlaceKey, petPlaceKey, shownChatTitle, topicPlaceKey, type ChannelKindSpec } from "../core/channels";
+import { channelName, inboxKey, parsePlaceKey, petPlaceKey, shownChatTitle, topicPlaceKey, type ChannelKindSpec, type FieldCheck, type WatchChats } from "../core/channels";
 import { profileOf } from "../core/agent-profile";
 import { credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { timerMs } from "../core/clock";
 import { redactValues, sanitizeDescription, valuesRedactor } from "../core/redact";
 import { SecretSlots } from "../core/secret-slots";
 import { connectorListProblem, type FailClosedShape } from "../core/connector-lists";
+import { connectorContributionsProblem, describedConnectorProblem } from "../core/connector-contract";
 import type { KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
@@ -22,7 +23,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller } from "../core/plugin";
+import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -287,12 +288,19 @@ interface Entry {
   timerFailures: number[];
   /** Its messenger as core holds it (`messengerOf`): one object for the plugin, across its activations. */
   messenger?: MessengerContribution;
+  /**
+   * The bots its messenger was last asked to open channels on (`channelBots`, `<platform>:<bot>`), and while it is being
+   * asked, those of the call before too: the only bots its `holdBot` takes.
+   */
+  toldBots?: ReadonlySet<string>;
   /** Failed as it was turned on because deleted bots' data of it could not be finished: the owner's choice tries again. */
   drainFailed?: true;
   /** On, and its deleted bots' data could not be finished at the last reload. */
   drainFailing?: true;
   /** That failure: it gives no way to clear a bot's data (no `botData`). Finishing then forgets the rows, while it is off. */
   drainNoHook?: true;
+  /** Its connector operations' parameters as JSON Schema, by kind and operation, made as `describe`'s copy was. */
+  connectorSchemas?: Map<string, Map<string, unknown>>;
 }
 
 interface Activation {
@@ -308,6 +316,8 @@ interface Activation {
   contextFailed?: true;
   /** What it handed the log once its generation had ended (as it let go): waited for, within bounds, by `disable`. */
   leaving: Promise<void>[];
+  /** Its connector kinds are registered (`PluginHostDeps.connectors.register` resolved). */
+  connectorsRegistered?: true;
 }
 
 /** Where the host's ports come from and go: the core's, reserved before any plugin runs, and those plugins hold. */
@@ -362,6 +372,36 @@ export interface LegacyGrant {
    * (`house.connectors.google.v1`), reached by `get`, `set` and `delete` alone, and prefixes (`telegram.`), listed too.
    */
   kv?: { keys?: readonly string[]; prefixes?: readonly string[] };
+  /**
+   * The daemon's environment variables that sent its service to a local test server before it was a plugin
+   * (`HOUSEHOLD_TELEGRAM_API`), each now standing for the outbound override of `host` (`HOUSEHOLD_OUTBOUND_ORIGINS`), for
+   * one more release; one the overrides name already is left to them.
+   */
+  originEnv?: readonly { name: string; host: string }[];
+  /**
+   * The owner's API paths it answered before it was a plugin, as paths of its own now (`from` and `to` under `/api/`, the
+   * rest of the path kept): answered there, for one more release.
+   */
+  ownRoutes?: readonly { from: string; to: string }[];
+}
+
+/**
+ * `HOUSEHOLD_OUTBOUND_ORIGINS` as the daemon reads it (`env`'s), with each legacy variable a grant names
+ * (`LegacyGrant.originEnv`) that is set taken as its host's override, unless the overrides name that host already. Such a
+ * variable takes one origin only (`http://127.0.0.1:<port>`): one with a `,` (more entries smuggled in) is left out, and
+ * said (`problems`).
+ */
+export function outboundOriginsText(env: Readonly<Record<string, string | undefined>>, legacy: Readonly<Record<string, LegacyGrant>>): { text: string | undefined; problems: string[] } {
+  const given = env.HOUSEHOLD_OUTBOUND_ORIGINS;
+  const named = new Set((given ?? "").split(",").map((part) => part.slice(0, part.indexOf("=")).trim().toLowerCase()).filter(Boolean));
+  const problems: string[] = [];
+  const aliased = Object.values(legacy).flatMap((grant) => grant.originEnv ?? []).flatMap(({ name, host }) => {
+    const value = env[name]?.trim();
+    if (!value || named.has(host)) return [];
+    if (value.includes(",")) { problems.push(`${name}: it takes one local test server (http://127.0.0.1:<port>), not a list: left out`); return []; }
+    return [`${host}=${value}`];
+  });
+  return { text: aliased.length ? [given, ...aliased].filter(Boolean).join(",") : given, problems };
 }
 
 /**
@@ -463,6 +503,45 @@ export interface PluginHostDeps {
    * (grant `messenger`). None: nothing else reads bots, and a plugin's lock is granted at once.
    */
   reservations?: Pick<BotReservations, "hold" | "take">;
+  /**
+   * Core's frame around plugins' connector kinds (app/plugin-connectors.ts): `register` as a plugin with connectors is
+   * turned on, after its contributions are checked and before it counts as on (its removed workspaces' accounts
+   * forgotten, its approvals bound, its tools made; a throw fails it), resolving to what undoes that at its end; and what
+   * its `ctx.connectors` tells (each only narrows or renames). None: a plugin with connectors fails as it is turned on.
+   */
+  connectors?: {
+    register(plugin: string): Promise<() => void>;
+    removed(plugin: string, house: string, kind: string, connection: string, how: "disconnected" | "reconnected"): void;
+    relabel(plugin: string, house: string, kind: string, connection: string, account: string): void;
+  };
+}
+
+/**
+ * One connector kind of an installed plugin, as core's frame sees it (`PluginHost.connectorKinds`): its plugin, what it
+ * described and contributed while its code runs (each function run through `run`, as the plugin's code), and what its
+ * manifest names for its flows. `described` and `contribution` are there only while the plugin is on.
+ */
+export interface PluginConnectorKind {
+  plugin: string;
+  /** The plugin's label (`needs plugin X`). */
+  pluginLabel: string;
+  kind: string;
+  state: PluginState;
+  /** Its contribution is registered now (the plugin is on, and turned on fully). `contribution` is there while it registers too. */
+  active: boolean;
+  described?: DescribedConnector;
+  /** Each operation's parameters as JSON Schema, by id (what `…_operations` shows bots). */
+  schemas?: ReadonlyMap<string, unknown>;
+  contribution?: ConnectorContribution;
+  connect: { browserHosts: readonly string[]; pasteRedirects: readonly string[] };
+  /** Its activation's number (a new one on each turning on) and signal. */
+  generation?: number;
+  signal?: AbortSignal;
+  /**
+   * Runs `fn` (a call into the plugin's connector) as its code under its activation, refused once that ends; one that
+   * answers with a promise is bounded by `ms`. A failure that is not its own words makes the plugin degraded.
+   */
+  run<T>(what: string, fn: () => T, ms?: number): T;
 }
 
 /**
@@ -563,7 +642,19 @@ function copyContributions(raw: unknown): Contributions {
       const setupCopy = setup === undefined ? undefined : setup && typeof setup === "object"
         ? Object.fromEntries(propertyNames(setup).map((name) => [name, SETUP_MEMBERS.has(name) ? bound(setup, name) : (setup as Record<string, unknown>)[name]]))
         : setup;
-      out.messenger = { reconcile: bound(value, "reconcile"), ...(setupCopy === undefined ? {} : { setup: setupCopy }) };
+      // Its field checks read once too, kind by field, each check's members bound; anything else kept, for the check to refuse.
+      const checks: unknown = value && typeof value === "object" ? (value as Record<string, unknown>).checks : undefined;
+      const record = (given: unknown) => (given && typeof given === "object" && !Array.isArray(given) ? given as Record<string, unknown> : undefined);
+      const checksCopy = checks === undefined ? undefined : record(checks)
+        ? Object.fromEntries(Object.keys(record(checks)!).map((kind) => {
+          const fields = record(record(checks)![kind]);
+          return [kind, fields ? Object.fromEntries(Object.keys(fields).map((key) => {
+            const check = fields[key];
+            return [key, check && typeof check === "object" ? Object.fromEntries(CHECK_MEMBERS.map((name) => [name, bound(check, name)])) : check];
+          })) : record(checks)![kind]];
+        }))
+        : checks;
+      out.messenger = { reconcile: bound(value, "reconcile"), ...(setupCopy === undefined ? {} : { setup: setupCopy }), ...(checksCopy === undefined ? {} : { checks: checksCopy }) };
     }
     else if (key === "prompt") {
       // Line ends as one: a CR (alone or before a line feed) is a line break, before its text is checked.
@@ -571,9 +662,31 @@ function copyContributions(raw: unknown): Contributions {
       out.prompt = Object.freeze({ title: lines(bound(value, "title")), for: bound(value, "for"), text: lines(bound(value, "text")) });
     }
     else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle") })) : value;
+    else if (key === "connectors") out.connectors = Array.isArray(value) ? [...value].map(copyConnector) : value;
     else out[key] = value;
   }
   return out as Contributions;
+}
+
+/**
+ * A connector kind `activate` gave, copied (`copyContributions`): its known members read once, each function bound to
+ * its object; its write steps and its flows' handlers the same, one level down. What the check then reads is what is kept.
+ */
+function copyConnector(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const own = raw as Record<string, unknown>;
+  const members = (value: unknown, names: readonly string[]) => value && typeof value === "object"
+    ? Object.freeze(Object.fromEntries(names.flatMap((name) => { const member = bound(value, name); return member === undefined ? [] : [[name, member]]; })))
+    : value;
+  const flows: unknown = own.flows;
+  return Object.freeze({
+    kind: own.kind,
+    connections: bound(raw, "connections"), disconnect: bound(raw, "disconnect"), forget: bound(raw, "forget"), read: bound(raw, "read"),
+    write: members(own.write, ["validate", "prepare", "recheck", "execute", "lockKey"]),
+    flows: flows && typeof flows === "object"
+      ? Object.freeze(Object.fromEntries(["oauth", "paste", "device", "form"].flatMap((kind) => { const handlers: unknown = (flows as Record<string, unknown>)[kind]; return handlers === undefined ? [] : [[kind, members(handlers, ["authorize", "exchange", "start", "poll", "submit"])]]; })))
+      : flows,
+  });
 }
 
 /** Whether a JSON Schema names an identity property at any depth. */
@@ -587,6 +700,23 @@ function identityProperty(schema: unknown, depth = 0): string | undefined {
   }
   for (const value of Object.values(record)) { const found = identityProperty(value, depth + 1); if (found) return found; }
   return undefined;
+}
+
+/**
+ * The bots the channels `wanted` run on, as the bot lock keys them (`<platform>:<bot>`): each channel's credential (its
+ * token) by its kind's platform's `botOf`, as the plugin described it (wrapped: one that fails names no bot).
+ */
+function channelBots(entry: { described?: Described }, wanted: readonly WantedChannel[]): Set<string> {
+  const kinds = new Map((entry.described?.messenger?.kinds ?? []).map((kind) => [kind.spec.kind, kind.spec.platform]));
+  const platforms = new Map((entry.described?.messenger?.platforms ?? []).map((platform) => [platform.platform, platform]));
+  const bots = new Set<string>();
+  for (const { config } of wanted) {
+    const platform = kinds.get(config.kind);
+    let bot: unknown;
+    try { bot = platform === undefined ? undefined : platforms.get(platform)?.botOf?.(config.token); } catch { bot = undefined; }
+    if (typeof bot === "string" && bot !== "") bots.add(`${platform}:${bot}`);
+  }
+  return bots;
 }
 
 /**
@@ -614,7 +744,9 @@ function narrowed(entry: { manifest?: PluginManifest; described?: Described }, w
 const MESSENGER_PROBLEM_MAX = 300;
 
 /** What a messenger's setup may have (`MessengerSetup`): each optional, each a function. */
-const SETUP_MEMBERS: ReadonlySet<string> = new Set(["watch", "checkChat", "botName", "resolveChat"]);
+const SETUP_MEMBERS: ReadonlySet<string> = new Set(["watch", "checkChat", "botName", "resolveChat", "watchChats"]);
+/** A field check's members: each read once from what a messenger gives at activation (`Contributions.messenger.checks`). */
+const CHECK_MEMBERS = ["accept", "identityOf", "identify", "describe"] as const;
 
 /** A messenger's setup as core serves it (`PluginHost.messengerSetup`): each member run as the plugin's code, what it gives checked. */
 export interface WrappedSetup {
@@ -624,10 +756,27 @@ export interface WrappedSetup {
   checkChat?(token: string, chat: string, kind: string): Promise<SetupChat>;
   botName?(token: string, kind: string): Promise<string>;
   resolveChat?(fields: Record<string, string>, member: string, kind: string): Promise<{ chat: string; owner: string; url: string }>;
+  watchChats?: MessengerSetup["watchChats"];
 }
 
 /** One line of a plugin's setup's text as the owner may be shown it: printable, at most `max` characters; empty when it is not text. */
 const setupLine = (value: unknown, max: number) => (typeof value === "string" ? sanitizeDescription(value, max) : "");
+
+/**
+ * The JSON Schemas made of a copy's connector operations (by `<connector index>/<operation index>`), by kind and
+ * operation id as the copy names them; anything that is not such a name is skipped (the copy's check refuses it).
+ */
+function connectorSchemasOf(copy: Described, byIndex: ReadonlyMap<string, unknown>): Map<string, Map<string, unknown>> {
+  const out = new Map<string, Map<string, unknown>>();
+  if (!Array.isArray(copy.connectors)) return out;
+  for (const [i, connector] of copy.connectors.entries()) {
+    if (!connector || typeof connector.kind !== "string" || !Array.isArray(connector.operations)) continue;
+    const ops = new Map<string, unknown>();
+    for (const [j, operation] of connector.operations.entries()) if (operation && typeof operation.id === "string" && byIndex.has(`${i}/${j}`)) ops.set(operation.id, byIndex.get(`${i}/${j}`));
+    out.set(connector.kind, ops);
+  }
+  return out;
+}
 
 /** The members every `Channel` has (core/channel.ts): what a plugin's channel must have to be taken as one. */
 const CHANNEL_METHODS = ["isSender", "start", "stop", "post", "notice", "setChoices", "resolve", "delivered", "react"] as const;
@@ -1125,7 +1274,7 @@ export class PluginHost {
     delete entry.reason;
     if (typeof plugin.describe !== "function") {
       if (typeof plugin.activate !== "function") { this.failRun(entry, "its daemon entry exports neither describe nor activate"); return false; }
-      if (manifest.provides.channelKinds?.length || manifest.provides.platforms?.length || manifest.provides.features?.length) { this.failRun(entry, "it provides kinds, platforms or features but exports no describe"); return false; }
+      if (manifest.provides.channelKinds?.length || manifest.provides.platforms?.length || manifest.provides.features?.length || manifest.provides.connectors?.length) { this.failRun(entry, "it provides kinds, platforms, features or connectors but exports no describe"); return false; }
       return true;
     }
     this.deps.marker.enter(entry.id, "describe");
@@ -1140,7 +1289,17 @@ export class PluginHost {
     // throws is the plugin's failure), and what is checked is what core keeps.
     let copy: Described;
     try {
-      copy = this.wrapDescribed(entry, gen, described);
+      // Its connector operations' parameters as JSON Schema, made from the very schema the copy wraps (read once).
+      const schemas = new Map<string, unknown>();
+      copy = this.wrapDescribed(entry, gen, described, (what, schema) => {
+        const at = /^describe\.connectors\[(\d+)\]\.operations\[(\d+)\]\.params$/.exec(what);
+        if (!at) return;
+        let json: unknown;
+        // One that can't be made is no schema at all (refused at the check), never an open one.
+        try { json = this.call(entry.id, gen, `${what} (its JSON Schema)`, () => z.toJSONSchema(schema, { unrepresentable: "any", io: "input" })); } catch { json = null; }
+        schemas.set(`${at[1]}/${at[2]}`, json ?? null);
+      });
+      entry.connectorSchemas = connectorSchemasOf(copy, schemas);
       const problem = this.describedProblem(entry, copy);
       if (problem) { this.failRun(entry, problem); return false; }
     } catch (error) {
@@ -1182,7 +1341,7 @@ export class PluginHost {
   private describedProblem(entry: Entry, described: unknown): string | undefined {
     const manifest = entry.manifest!;
     if (!described || typeof described !== "object") return "describe gave nothing a plugin describes";
-    const { messenger, features } = described as Described;
+    const { messenger, features, connectors } = described as Described;
     const kinds = messenger?.kinds ?? [], platforms = messenger?.platforms ?? [];
     if (messenger && !manifest.grants.includes("messenger")) return "it describes a messenger without the grant messenger";
     const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((each) => b.includes(each));
@@ -1198,6 +1357,16 @@ export class PluginHost {
     for (const platform of platforms) if (platform.implicitOwner !== undefined) return `its platform ${platform.platform} may not have an implicit owner`;
     const featureNames = (features ?? []).map((feature) => feature?.name);
     if (!sameSet(featureNames, manifest.provides.features ?? [])) return "the features it describes are not the ones its manifest provides";
+    // Its connector kinds (p4-design.md §3.1): exactly the ones its manifest provides, each by the contract's rules.
+    if (connectors !== undefined && !manifest.grants.includes("connector")) return "it describes connectors without the grant connector";
+    if (connectors !== undefined && !Array.isArray(connectors)) return "its connectors must be a list";
+    if (!sameSet((connectors ?? []).map((connector) => connector?.kind), manifest.provides.connectors ?? [])) return "the connector kinds it describes are not the ones its manifest provides";
+    const hosts = { browserHosts: manifest.connect?.browserHosts ?? [], pasteRedirects: manifest.connect?.pasteRedirects ?? [] };
+    for (const connector of connectors ?? []) {
+      // The JSON Schema made of the very schema the copy wraps (`operation.params` is the copy's: found by identity).
+      const problem = describedConnectorProblem(connector, hosts, (params) => entry.connectorSchemas?.get(connector.kind)?.get(connector.operations.find((operation) => operation.params === params)?.id ?? ""));
+      if (problem) return problem;
+    }
     const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest && !other.clashed).map((other) => other.manifest!);
     const clash = this.nameClash(manifest, others);
     if (clash) entry.clashed = true;
@@ -1209,7 +1378,7 @@ export class PluginHost {
    * platform checks, schemas (run with `safeParse` inside the call), anything else a spec holds. A throw in one is the
    * plugin's failure, said with a ref, and makes it degraded; once the generation has ended each refuses.
    */
-  private wrapDescribed(entry: Entry, gen: Generation, described: Described): Described {
+  private wrapDescribed(entry: Entry, gen: Generation, described: Described, schemaSeen?: (what: string, schema: z.ZodType) => void): Described {
     const wrapFn = (what: string, fn: (...args: unknown[]) => unknown, self: object) => (...args: unknown[]) => {
       // A field check's accept and identify answer with a promise (`FieldCheck`): a refusal (the plugin off) or a throw
       // is a rejected one then, never thrown where the caller waits for a promise.
@@ -1225,7 +1394,7 @@ export class PluginHost {
     };
     const wrapObject = <T>(value: T, what: string, depth = 0): T => {
       if (!value || typeof value !== "object" || depth > 8) return value;
-      if (value instanceof z.ZodType) return this.wrapSchema(entry, gen, value, what) as T;
+      if (value instanceof z.ZodType) { schemaSeen?.(what, value); return this.wrapSchema(entry, gen, value, what) as T; }
       if (Array.isArray(value)) return [...value].map((each, index) => wrapObject(each, `${what}[${index}]`, depth + 1)) as T;
       const out: Record<string, unknown> = {};
       // Its own properties and its class's methods (a check made as a class instance), each read once.
@@ -1372,6 +1541,7 @@ export class PluginHost {
   private async activate(entry: Entry): Promise<void> {
     const plugin = entry.module!;
     if (typeof plugin.activate !== "function") {
+      if (entry.described?.connectors?.length) { this.failRun(entry, "it describes connectors but exports no activate"); return; }
       this.registered(entry.id);
       return;
     }
@@ -1413,6 +1583,21 @@ export class PluginHost {
       }
     }
     activation.contributions = copy;
+    // Its connector kinds, by core (p4-design.md §3.1 Registration): its removed workspaces' accounts forgotten first,
+    // then its approvals bound and its tools made. A throw fails it; what was registered goes at its end.
+    if (copy.connectors?.length) {
+      const register = this.deps.connectors?.register;
+      if (!register) { this.failRun(entry, "this Household runs no connector plugins"); return; }
+      try {
+        const undo = await timed(register(entry.id), this.timeout("activate"), "its connectors could not be registered within its time");
+        gen.onEnd(() => { try { undo(); } catch { /* what it registered goes with its generation anyway */ } });
+        activation.connectorsRegistered = true;
+      } catch (error) {
+        this.failRun(entry, error instanceof TimedOut ? `its connectors could not be registered within ${this.timeout("activate") / 1000} s` : reasonOf(error));
+        return;
+      }
+      if (!gen.alive) return;
+    }
     entry.state = "active";
     delete entry.reason;
     delete entry.drainFailed;
@@ -1427,7 +1612,7 @@ export class PluginHost {
     if (typeof contributions !== "object") return "activate gave something that is not its contributions";
     const manifest = entry.manifest!;
     const given = contributions as Contributions;
-    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"]];
+    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"], ["connectors", "connector"]];
     for (const key of Object.keys(given)) if (!needs.some(([known]) => known === key)) return `activate gave ${JSON.stringify(key.slice(0, 40))}, which is no contribution`;
     for (const [key, grant] of needs) if (given[key] !== undefined && !manifest.grants.includes(grant)) return `it contributes ${key} without the grant ${grant}`;
     if (given.context !== undefined && manifest.provides.contextTag === undefined) return "it contributes context without a context tag (provides.contextTag)";
@@ -1436,12 +1621,33 @@ export class PluginHost {
     if (given.context !== undefined && typeof given.context?.read !== "function") return "its context contribution has no read()";
     if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
     if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
+    // Its connector kinds: each one it described, with the handlers of the flows it described (p4-design.md §3.1).
+    const described = entry.described?.connectors ?? [];
+    if (given.connectors !== undefined || described.length) {
+      const problem = connectorContributionsProblem(given.connectors ?? [], described);
+      if (problem) return problem;
+    }
     const setup: unknown = given.messenger?.setup;
     if (setup !== undefined) {
       if (!setup || typeof setup !== "object") return "its messenger's setup is not an object of functions";
       for (const [name, member] of Object.entries(setup)) {
-        if (!SETUP_MEMBERS.has(name)) return `its messenger's setup has ${JSON.stringify(name.slice(0, 40))}, which is none of watch, checkChat, botName and resolveChat`;
+        if (!SETUP_MEMBERS.has(name)) return `its messenger's setup has ${JSON.stringify(name.slice(0, 40))}, which is none of watch, checkChat, botName, resolveChat and watchChats`;
         if (member !== undefined && typeof member !== "function") return `its messenger's setup's ${name} is not a function`;
+      }
+    }
+    const checks: unknown = given.messenger?.checks;
+    if (checks !== undefined) {
+      if (!checks || typeof checks !== "object" || Array.isArray(checks)) return "its messenger's checks are not its kinds' field checks";
+      const kinds = entry.described?.messenger?.kinds ?? [];
+      for (const [kind, fields] of Object.entries(checks)) {
+        const spec = kinds.find((each) => each.spec.kind === kind)?.spec;
+        if (!spec) return `its messenger checks the fields of ${JSON.stringify(kind.slice(0, 40))}, which is none of its kinds`;
+        if (!fields || typeof fields !== "object" || Array.isArray(fields)) return `its messenger's checks of ${kind} are not field checks by field`;
+        for (const [key, check] of Object.entries(fields as Record<string, unknown>)) {
+          if (key !== spec.chat.key && !spec.fields.some((field) => field.key === key)) return `its messenger checks ${kind}'s field ${JSON.stringify(key.slice(0, 40))}, which that kind does not have`;
+          const members = check && typeof check === "object" ? check as Record<string, unknown> : {};
+          if (typeof members.accept !== "function" || typeof members.identityOf !== "function" || typeof members.describe !== "function" || (members.identify !== undefined && typeof members.identify !== "function")) return `its messenger's check of ${kind}'s field ${key} needs accept(), identityOf() and describe()`;
+        }
       }
     }
     if (given.prompt !== undefined && (typeof given.prompt?.title !== "string" || typeof given.prompt?.text !== "string" || !["bot", "bot-and-helpers"].includes(given.prompt?.for))) return "its prompt needs a title, a text and whom it is for (`bot` or `bot-and-helpers`)";
@@ -1546,6 +1752,7 @@ export class PluginHost {
       ...(manifest.grants.includes("storage") && this.deps.kv ? { kv: this.kvOf(entry, gen) } : {}),
       ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, strict) } : {}),
       ...(manifest.grants.includes("messenger") ? { messenger: this.messengerLocks(entry, gen, strict) } : {}),
+      ...(manifest.grants.includes("connector") ? { connectors: this.connectorEvents(entry, live) } : {}),
     };
     return ctx;
   }
@@ -1556,13 +1763,14 @@ export class PluginHost {
    * otherwise, so no plugin reaches another messenger's bots (H1). What the plugin gives (its reader's words and `stop`,
    * `waiting`) runs as its code, checked; every lock it holds is let go at its drain's end.
    */
-  // P4.2 must key bots from the live registry's platforms (`PlatformSpec.botOf`, wrapped), not core's: `WrittenBots`,
-  // Onboarding's `reserve`, the one-bot-one-workspace rule (`channelBotKey`, `botKeyProblems`, `checkFields`) and the
-  // chat watches. Until then the config's assignment of a plugin's bot is not weighed by `takeBot`, and `holdBot` takes
-  // the id the plugin names: P4.2 checks it equals `botOf` of the channel's credential.
+  // Core keys bots from the live registry's platforms (`PlatformSpec.botOf`, wrapped): `WrittenBots` (so `takeBot` is
+  // refused a bot the config as written gives a channel or an inbox), the one-bot-one-workspace rule and the chat watches.
+  // `holdBot` takes only a bot one of the channels its messenger was asked to open runs on (`toldBots`).
   private messengerLocks(entry: Entry, gen: Generation, strict: () => void): PluginMessenger {
     const held = new Set<() => void>();
-    gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); });
+    // At the drain's end: every lock it holds let go, and the bots its channels were told of forgotten (a next activation
+    // holds only those its own reconcile is told of).
+    gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); entry.toldBots = undefined; });
     const keyOf = (bot: PluginBot): string => {
       const platforms = entry.manifest?.provides.platforms ?? [];
       const id = typeof bot === "string" ? bot : bot && typeof bot === "object" ? (bot as { id?: unknown }).id : undefined;
@@ -1603,6 +1811,9 @@ export class PluginHost {
         strict();
         const key = keyOf(bot);
         if (typeof reader?.words !== "function") throw new HouseholdError("a bot's reader says who it is (words())");
+        // Its bot is one a channel it was asked to open names (its credential's `botOf`): never another bot, a plugin's or
+        // core's, read for good under its name.
+        if (!entry.toldBots?.has(key)) throw new HouseholdError("a bot is held for good only for a channel the plugin was asked to open: this bot is none of its channels'");
         const stopped = AbortSignal.any([signal, gen.controller.signal]);
         if (!this.deps.reservations) return stopped.aborted ? undefined : keep(() => {});
         const release = await this.deps.reservations.hold(key, { kind: "channel", words: wordsOf(reader) }, stopped, waiting === undefined ? undefined : told(waiting, "its wait for a bot"));
@@ -1620,6 +1831,31 @@ export class PluginHost {
         const release = await this.deps.reservations.take(key, { kind: reader.kind, stop: told(reader.stop.bind(reader), "its reader's stop") });
         if (gen.finished) { release(); throw new HouseholdError(offWords(entry.label)); }
         return keep(release);
+      },
+    });
+  }
+
+  /**
+   * `ctx.connectors` (grant `connector`, p4-design.md §3.2): a connection of one of its own kinds gone or renamed, told to
+   * core's frame. Both only narrow or rename; nothing here creates or moves a binding (those come from flows core began).
+   */
+  private connectorEvents(entry: Entry, live: () => void): PluginConnectors {
+    const own = (kind: unknown) => {
+      if (typeof kind !== "string" || !(entry.manifest?.provides.connectors ?? []).includes(kind)) throw new HouseholdError(`plugin ${entry.label} may tell only of its own connector kinds`);
+      return kind;
+    };
+    const text = (value: unknown, what: string, max = 500) => {
+      if (typeof value !== "string" || value.length === 0 || value.length > max) throw new HouseholdError(`plugin ${entry.label}: ${what} is text of at most ${max} characters`);
+      return value;
+    };
+    return Object.freeze({
+      removed: (house: string, kind: string, connection: string, how?: "disconnected" | "reconnected") => {
+        live();
+        this.deps.connectors?.removed(entry.id, text(house, "a workspace", 100), own(kind), text(connection, "a connection", 200), how === "reconnected" ? "reconnected" : "disconnected");
+      },
+      relabel: (house: string, kind: string, connection: string, account: string) => {
+        live();
+        this.deps.connectors?.relabel(entry.id, text(house, "a workspace", 100), own(kind), text(connection, "a connection", 200), sanitizeDescription(text(account, "an account", 500), 200));
       },
     });
   }
@@ -1844,6 +2080,66 @@ export class PluginHost {
   // ---- what plugins contribute -------------------------------------------------------------------------------------
 
   /**
+   * Every connector kind of every plugin installed (on or off, but one that failed for claiming another's names), for
+   * core's frame (app/plugin-connectors.ts): what it described and contributed while its code runs, run through `run`.
+   */
+  connectorKinds(): PluginConnectorKind[] {
+    return this.sorted().flatMap((entry) => {
+      const manifest = entry.manifest;
+      if (!manifest || entry.clashed || !manifest.provides.connectors?.length) return [];
+      const activation = entry.activation;
+      const on = !!activation?.gen.alive;
+      return manifest.provides.connectors.map((kind): PluginConnectorKind => {
+        const described = on ? entry.described?.connectors?.find((each) => each.kind === kind) : undefined;
+        const contribution = on ? activation?.contributions.connectors?.find((each) => each.kind === kind) : undefined;
+        const schemas = on ? entry.connectorSchemas?.get(kind) : undefined;
+        return {
+          plugin: entry.id, pluginLabel: entry.label, kind, state: entry.state, active: on && contribution !== undefined && activation?.connectorsRegistered === true,
+          ...(described ? { described } : {}), ...(schemas ? { schemas } : {}), ...(contribution ? { contribution } : {}),
+          connect: { browserHosts: manifest.connect?.browserHosts ?? [], pasteRedirects: manifest.connect?.pasteRedirects ?? [] },
+          ...(activation && on ? { generation: activation.gen.id, signal: activation.gen.controller.signal } : {}),
+          run: <T>(what: string, fn: () => T, ms?: number): T => this.runConnector(entry, what, fn, ms),
+        };
+      });
+    });
+  }
+
+  /** `PluginConnectorKind.run`: `fn` as the plugin's code under its activation now; a promise within `ms`; its failure degrading it. */
+  private runConnector<T>(entry: Entry, what: string, fn: () => T, ms = 30_000): T {
+    const activation = entry.activation;
+    if (!activation?.gen.alive) throw new HouseholdError(offWords(entry.label));
+    const failed = (error: unknown) => {
+      if (error instanceof PluginFailure) this.degrade(entry, error.reason);
+      if (error instanceof TimedOut) {
+        this.degrade(entry, `its connector's ${what} did not finish within ${Math.round(ms / 1000)} s`);
+        return new HouseholdError(`plugin ${entry.label}: its ${what} did not finish within ${Math.round(ms / 1000)} s`);
+      }
+      return error;
+    };
+    try {
+      const result = this.call(entry.id, activation.gen, `its connector's ${what}`, fn);
+      if (result && typeof (result as { then?: unknown }).then === "function") return timed(result as unknown as Promise<unknown>, ms, what).catch((error: unknown) => { throw failed(error); }) as T;
+      return result;
+    } catch (error) { throw failed(error); }
+  }
+
+  /** A value plugin `id`'s own code handled (a connect form's secret field) marked for redaction, as `ctx.secrets.mark` would. */
+  markFor(id: string, slot: string, value: string): void {
+    try { this.slotsOf(id).mark(slot, value); } catch { /* a mark never fails */ }
+  }
+
+  /** A slot `markFor` marked let go: its value redacted for an hour more, then dropped. */
+  releaseFor(id: string, slot: string): void {
+    try { this.slotsOf(id).release(slot); } catch { /* never fails */ }
+  }
+
+  /** Plugin `id` made degraded with `reason` (core's frame refused what it gave: an authorize URL off its hosts, say). */
+  troubleFor(id: string, reason: string): void {
+    const entry = this.entries.get(id);
+    if (entry) this.degrade(entry, reason);
+  }
+
+  /**
    * The tools of every plugin on, as the agent API's providers (`AgentRoutesOptions.providers`, asked live): one per plugin
    * with tools, the same object for its whole activation, gone the moment it is turned off. Each is its plugin's switch's
    * (`feature`: its id, for a plugin with `provides.switch`), so its tools are offered only where that is on, for any
@@ -1944,12 +2240,18 @@ export class PluginHost {
         let given: unknown;
         // What it is told is made here, as core's work, before any of its code runs.
         const told = narrowed(entry, wanted);
+        // The bots it may hold from now: those of the channels it is asked of. While it is asked (a reload under way), those
+        // of the call before too, so a channel of either, starting meanwhile, is never refused its bot.
+        const bots = channelBots(entry, wanted);
+        entry.toldBots = new Set([...(entry.toldBots ?? []), ...bots]);
         try {
           given = this.call(entry.id, activation.gen, "its messenger's reconcile", () => contribution.reconcile(told, reserved));
           if (!(given instanceof Map)) throw new PluginFailure(entry.label, "its messenger's reconcile gave no map of channels", entry.id);
         } catch (error) {
           if (error instanceof PluginFailure) this.degrade(entry, error.reason);
           throw error;
+        } finally {
+          entry.toldBots = bots;
         }
         const secrets = wanted.flatMap((channel) => secretFieldValues(entry, channel.config as unknown as { kind: string } & Record<string, unknown>));
         const said = (text: string) => this.messengerProblem(entry, text, secrets);
@@ -2045,7 +2347,78 @@ export class PluginHost {
         return { chat: chat as string, owner: owner as string, url: link.href };
       };
     }
+    if (setup.watchChats) {
+      const watchChats = setup.watchChats;
+      wrapped.watchChats = async (token, options) => {
+        own(options.kind);
+        const said = (chats: unknown) => {
+          if (!gen.alive || options.signal.aborted || !Array.isArray(chats)) return;
+          options.seen(chats.slice(0, 200).flatMap((chat): SeenChat[] => {
+            const { id, title, type, at, by } = chat && typeof chat === "object" ? chat as Record<string, unknown> : {};
+            const word = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 200 && !/[\p{Cc}\s]/u.test(value);
+            if (!word(id) || typeof at !== "number" || !Number.isFinite(at)) return [];
+            return [{ id: id as string, title: typeof title === "string" ? title.slice(0, 512) : "", type: setupLine(type, 40) || "chat", at, ...(word(by) ? { by: by as string } : {}) }];
+          }));
+        };
+        const end: unknown = await run("watchChats", () => watchChats(token, { kind: options.kind, signal: AbortSignal.any([options.signal, gen.controller.signal]), timeoutMs: options.timeoutMs, maxUpdates: options.maxUpdates, seen: said }));
+        if (end !== "timeout" && end !== "full" && end !== "stopped") throw fail("watchChats ended with none of timeout, full and stopped");
+        return end;
+      };
+    }
     return wrapped;
+  }
+
+  /**
+   * How the kinds of the plugins on that pick their chat (`ChannelKindSpec.pickChat`) list the chats a bot no channel
+   * runs sees (their setup's `watchChats`, wrapped), by kind: core's `chatWatchers`' counterpart. Core holds the bot's
+   * lock while one reads.
+   */
+  chatWatchers(): Map<string, WatchChats> {
+    const out = new Map<string, WatchChats>();
+    for (const entry of this.sorted()) {
+      const setup = this.messengerSetup(entry.id);
+      if (typeof setup !== "object" || !setup.watchChats) continue;
+      const watchChats = setup.watchChats;
+      for (const kind of entry.described?.messenger?.kinds ?? []) {
+        if (kind.spec.pickChat !== true || out.has(kind.spec.kind)) continue;
+        out.set(kind.spec.kind, (token, options) => watchChats(token, { kind: kind.spec.kind, ...options }));
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The field checks the messengers of the plugins on gave at activation (`Contributions.messenger.checks`), by kind then
+   * field key, each run as the plugin's code under its activation: refused once it ends (`accept` and `identify` then
+   * reject, never throw), its throw the plugin's (degraded).
+   */
+  activeChecks(): Map<string, Map<string, FieldCheck>> {
+    const out = new Map<string, Map<string, FieldCheck>>();
+    for (const entry of this.sorted()) {
+      const activation = entry.activation;
+      const checks = activation?.gen.alive ? activation.contributions.messenger?.checks : undefined;
+      if (!activation || !checks) continue;
+      for (const [kind, fields] of Object.entries(checks)) {
+        const into = out.get(kind) ?? out.set(kind, new Map()).get(kind)!;
+        for (const [key, check] of Object.entries(fields)) into.set(key, this.wrapCheck(entry, activation.gen, `its messenger's check of ${kind}'s field ${key}`, check));
+      }
+    }
+    return out;
+  }
+
+  /** A field check a plugin gave at activation, each member run in `call` under `gen`: `accept` and `identify` reject. */
+  private wrapCheck(entry: Entry, gen: Generation, what: string, check: FieldCheck): FieldCheck {
+    const sync = <T>(name: string, fn: () => T): T => {
+      try { return this.call(entry.id, gen, `${what} (${name})`, fn); }
+      catch (error) { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; }
+    };
+    const later = <T>(name: string, fn: () => Promise<T>): Promise<T> => Promise.resolve().then(() => this.call(entry.id, gen, `${what} (${name})`, fn)).catch((error: unknown) => { if (error instanceof PluginFailure) this.degrade(entry, error.reason); throw error; });
+    return {
+      accept: (value) => later("accept", () => check.accept(value)),
+      identityOf: (value) => sync("identityOf", () => check.identityOf(value)),
+      ...(check.identify ? { identify: (value: string) => later("identify", () => check.identify!(value)) } : {}),
+      describe: (value) => sync("describe", () => check.describe(value)),
+    };
   }
 
   /** The messenger setup of the plugin on that describes channel kind `kind` (`messengerSetup`), if any. */
@@ -2074,9 +2447,14 @@ export class PluginHost {
     return map;
   }
 
-  /** What the plugins on describe of their messengers (wrapped): the kinds and platforms the config is parsed with. */
+  /**
+   * What the plugins on describe of their messengers (wrapped): the kinds and platforms the config is parsed with. The
+   * bundled ones' in their registry's order (what the admin offers first), then local ones' by id.
+   */
   messengerDescriptions(): MessengerDescription[] {
-    return this.described().flatMap(({ described }) => (described.messenger ? [{ platforms: described.messenger.platforms, kinds: described.messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) }] : []));
+    const order = new Map(this.deps.bundled.map((each, index) => [PluginHost.idOf(each.manifest), index]));
+    const rank = (id: string) => order.get(id) ?? Number.MAX_SAFE_INTEGER;
+    return [...this.described()].sort((a, b) => rank(a.id) - rank(b.id) || a.id.localeCompare(b.id)).flatMap(({ described }) => (described.messenger ? [{ platforms: described.messenger.platforms, kinds: described.messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) }] : []));
   }
 
   /** A problem a plugin's messenger states, as core may log and show it: its plugin named, redacted, at most 300 characters. */
@@ -2217,6 +2595,14 @@ export class PluginHost {
     try { removed = this.deps.records.removedRecords?.() ?? []; } catch (error) { throw new HouseholdError(`the plugin records cannot be read (${(error as Error).message}); a bot's deletion waits until they can be`); }
     for (const record of removed) if (!this.entries.has(record.id) && PLUGIN_ID.test(record.id) && this.keepsBotData(record.id, undefined, record)) ids.add(record.id);
     return [...ids].sort();
+  }
+
+  /**
+   * The keepers `botDataKeepersOff` names, as a bot's removal says them: each with its label, and `removed` for a local
+   * one whose code was removed (no longer installed: its record and data kept), never said to be off.
+   */
+  laterKeepers(): { id: string; label: string; removed?: true }[] {
+    return this.botDataKeepersOff().map((id) => ({ id, label: this.label(id), ...(this.entries.has(id) ? {} : { removed: true as const }) }));
   }
 
   /** Whether `id`'s rows say its code gave no way to clear them when it last tried (kept across restarts). */
@@ -2606,7 +2992,7 @@ export class PluginHost {
     return this.sorted().map((entry) => {
       const manifest = entry.manifest;
       const pending = this.pending(entry.id);
-      const provides = manifest ? [...(manifest.provides.channelKinds ?? []).map((kind) => `kind ${kind}`), ...(manifest.provides.platforms ?? []).map((platform) => `platform ${platform}`), ...(manifest.provides.switch ? [`switch ${entry.id}`] : []), ...(manifest.provides.contextTag ? [`context ${manifest.provides.contextTag}`] : [])] : [];
+      const provides = manifest ? [...(manifest.provides.channelKinds ?? []).map((kind) => `kind ${kind}`), ...(manifest.provides.platforms ?? []).map((platform) => `platform ${platform}`), ...(manifest.provides.connectors ?? []).map((kind) => `connector ${kind}`), ...(manifest.provides.switch ? [`switch ${entry.id}`] : []), ...(manifest.provides.contextTag ? [`context ${manifest.provides.contextTag}`] : [])] : [];
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
         source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : {}),

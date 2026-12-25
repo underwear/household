@@ -349,6 +349,8 @@ function TelegramCheck({ listen, back, onDone }: { listen: BotListenView; back: 
   /** Why the watch is gone (Household restarted, or forgot it): only Back is left, to give the token again. */
   const [gone, setGone] = useState<string>();
   const action = useAction();
+  /** The bot's chat in Telegram (its @username's link), to write to it there. */
+  const link = `https://t.me/${listen.bot.replace(/^@/, "")}`;
 
   // The watch: asked about every two seconds while it goes on.
   useEffect(() => {
@@ -382,7 +384,7 @@ function TelegramCheck({ listen, back, onDone }: { listen: BotListenView; back: 
           <CheckLine ok={!!state.contact}>
             {state.contact
               ? <>Owner: <b>{state.contact.name}</b>{state.contact.username ? ` (@${state.contact.username})` : ""}</>
-              : <>Open <a className="text-link" href={listen.link} target="_blank" rel="noreferrer">{listen.link}</a> and send the bot any message in a private chat (pressing <b>Start</b> works): you become the workspace's owner.</>}
+              : <>Open <a className="text-link" href={link} target="_blank" rel="noreferrer">{link}</a> and send the bot any message in a private chat (pressing <b>Start</b> works): you become the workspace's owner.</>}
           </CheckLine>
           {state.needsGroup && (
             <CheckLine ok={groupReady}>
@@ -510,8 +512,10 @@ export function ReviewStep({ draft, agents, open, refresh, onMade }: { draft: Se
 function DoneStep({ house, channel, applying }: { house: WorkspaceView; channel?: ChannelDraft; applying: boolean }) {
   const pet = house.pets.find((each) => !each.sideworker);
   const state = pet ? petState(pet.state) : undefined;
+  // plugin-ids: the setup page offers Telegram's kinds until plugins bring their own setup pages (step 5)
   const group = channel?.kind === "telegram-group";
   const link = !group && channel?.bot?.startsWith("@") ? `https://t.me/${channel.bot.slice(1)}` : undefined;
+  // plugin-ids: as above, the setup page's Telegram words until step 5
   const where = channel?.kind === "telegram-private" ? ". It answers in its own thread." : ".";
   return (
     <Screen title={`${pet?.display ?? "Your bot"} is ready`} hint={applying ? "Household is still applying it: the bot starts in a minute or two (its first start downloads its VM image)." : "The first start downloads the bot's VM image: give it a minute or two."}

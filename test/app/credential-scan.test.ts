@@ -11,6 +11,7 @@ import { petEnvironment } from "../../src/app/environment";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { configCheck } from "../../src/app/kinds";
 import { httpFeatures, withHttpChecks, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
+import { telegramSetupDeps } from "../plugins/telegram-kit";
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
 import { LEGACY_GRANTS } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
@@ -99,9 +100,9 @@ function fixture() {
   const deletions = new Deletions(new SqliteStore(":memory:"));
   setWorkers(db.agentRecords, [{ house: "work", name: "sw-scan", parent: "sibling", cwd: "/home/agent/projects/demo", createdAt: 1, cpus: 1, memoryMiB: 512 }]);
   const sideworkers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, registry: db.agentRecords, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => {}, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
+  const telegramSetup = telegramSetupDeps(telegram.url);
   const onboarding = new Onboarding({
-    watch: messengerSetup(telegram.url).watch,
-    checkGroup: messengerSetup(telegram.url).checkGroup,
+    ...telegramSetup.onboarding,
     apply: async () => { await store.load(); },
     deviceLogin: async () => ({ url: "https://auth.example/codex/device", code: "ABCD-12345", done: new Promise<void>(() => {}), cancel: () => {} }),
   });
@@ -117,6 +118,7 @@ function fixture() {
   const times = new CredentialTimes(db, new Uint8Array(32).fill(3), withHttpKinds), tokens = new GeneratedTokens(db, new Uint8Array(32).fill(3), withHttpKinds);
   // As the daemon does: every write noted under the config's lock; reads never note.
   reconcileCredentials(store, times, tokens);
+  const checks = withHttpChecks(channelChecks(slack.url), telegram.url);
   const memory = memoryHost(":memory:", [{ name: "work", pets: [{ name: "sibling" }], features: {} }] as unknown as House[]);
   const handle: ApiHandler = webRoutes({
     // Parked data: stand-ins (app/parked.ts is tested on its own); no credential in what they say.
@@ -126,9 +128,11 @@ function fixture() {
     agents: knownAgents(),
     channelKinds: withHttpKinds(),
     platforms: withHttpPlatforms(),
-    checks: withHttpChecks(channelChecks(telegram.url, slack.url)),
+    checks,
     features: httpFeatures(),
-    messengers: messengerSetup(telegram.url, slack.url),
+    messengers: messengerSetup(slack.url),
+    // Telegram's setup, at the plugin's paths and the ones it had before it was a plugin.
+    setupRoutes: telegramSetup.routes(store, () => onboarding, { kinds: withHttpKinds(), platforms: withHttpPlatforms(), checks }),
     apply: async () => { houseInboxes.setHouses((await store.load()).houses); },
     petStates: async () => [{ house: "work", pet: "sibling", agent: "claude-code-tmux", container: "household.work.sibling", state: "running" }],
     channelProblem: () => undefined,
@@ -155,7 +159,7 @@ function fixture() {
     petLog: async (_house, _pet, source) => ({ source, text: "ran", cursor: "c", missing: false }),
     onboarding,
     chatWatches,
-    chatWatchers: messengerSetup(telegram.url).chatWatchers,
+    chatWatchers: telegramSetup.chatWatchers,
     claudeSignins: {
       start: async (key) => ({ id: "signin-1", key, url: "https://claude.example/oauth", startedAt: 1 }),
       finish: async () => ({ email: "me@example.com", orgName: "Home" }) as never,

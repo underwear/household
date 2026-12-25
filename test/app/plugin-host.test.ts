@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { HouseholdError } from "../../src/core/errors";
 import type { House } from "../../src/core/household";
 import { LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type Contributions, type Described, type ListenOptions, type PluginConnection, type PluginContext, type PluginLib } from "../../src/core/plugin";
+import { ChannelRegistry } from "../../src/app/kinds";
 import { Generation, generationFetch, PluginHost, PortBook, PluginFailure, pluginsDir, RESTART_WORDS, shownCallback } from "../../src/app/plugin-host";
 import { loadLocalPlugin, type LocalLoad } from "../../src/app/plugin-loader";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
@@ -41,7 +42,7 @@ interface Setup {
   bundled?: BundledPlugin[];
   houses?: House[];
   loader?: (load: LocalLoad) => Promise<unknown>;
-  timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number };
+  timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number };
   stateDir?: string;
   records?: MemoryRecords;
   pid?: number;
@@ -255,7 +256,7 @@ describe("describe (§3.2 step 8, describe callbacks)", () => {
     ["its kind is built in", { describe: (lib: PluginLib) => { const d = kind(lib); (d.messenger!.kinds[0]!.spec as { builtin?: true }).builtin = true; return d; } }, messenger, "its kind chat-room may not be built in"],
     ["its platform has an implicit owner", { describe: (lib: PluginLib) => { const d = kind(lib); d.messenger!.platforms[0]!.implicitOwner = "admin"; return d; } }, messenger, "its platform chat may not have an implicit owner"],
     ["its kind is on a platform it does not provide", { describe: (lib: PluginLib) => { const d = kind(lib); (d.messenger!.kinds[0]!.spec as { platform: string }).platform = "telegram"; return d; } }, messenger, "its kind chat-room is on the platform telegram, which it does not provide"],
-    ["it provides kinds but exports no describe", { activate: () => undefined }, messenger, "it provides kinds, platforms or features but exports no describe"],
+    ["it provides kinds but exports no describe", { activate: () => undefined }, messenger, "it provides kinds, platforms, features or connectors but exports no describe"],
     ["it exports nothing", {}, {}, "its daemon entry exports neither describe nor activate"],
   ])("failed when %s", async (_what, module, household, reason) => {
     const { host, lines } = setup({ bundled: [bundled("chatty", module, household)] });
@@ -1129,11 +1130,60 @@ describe("the frozen messenger contract (messenger@1) on the host", () => {
     const { host } = setup({ bundled: [plugin("odd", { guess: async () => "x" }), plugin("half", { botName: "@bot" }), plugin("fine", { botName: async () => "@bot" })] });
     await start(host, on("odd", "half", "fine"));
     expect([view(host, "odd").reason, view(host, "half").reason, view(host, "fine").state]).toEqual([
-      expect.stringContaining('its messenger\'s setup has "guess", which is none of watch, checkChat, botName and resolveChat'),
+      expect.stringContaining('its messenger\'s setup has "guess", which is none of watch, checkChat, botName, resolveChat and watchChats'),
       expect.stringContaining("its messenger's setup's botName is not a function"),
       "active",
     ]);
     expect([host.messengerSetup("fine") !== undefined, host.messengerSetup("odd"), host.messengerSetup("nobody")]).toEqual([true, "failed", undefined]);
+  });
+
+  test("a setup's watchChats lists a bot's chats for its own kinds that pick their chat: what it sees is checked, and it ends with the plugin", async () => {
+    const chatKind = (lib: PluginLib, name: string, pickChat: boolean) => ({ spec: { kind: name, platform: "room", audience: "group", label: name, description: "A room.", ...(pickChat ? { pickChat: true } : {}), chat: { key: "chat", label: "Room" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }) });
+    const asked: { token: string; kind: string; maxUpdates: number }[] = [];
+    const plugin = bundled("rooms", {
+      describe: (lib: PluginLib) => ({ messenger: { platforms: [{ platform: "room", label: "Room", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Room user" }, valid: () => true }], kinds: [chatKind(lib, "room-group", true), chatKind(lib, "room-dm", false)] } }),
+      activate: () => ({ messenger: { reconcile: () => new Map(), setup: { watchChats: async (token: string, options: { kind: string; maxUpdates: number; seen(chats: unknown[]): void }) => {
+        asked.push({ token, kind: options.kind, maxUpdates: options.maxUpdates });
+        options.seen([{ id: "-1001", title: "Family", type: "supergroup", at: 2, by: "42" }, { id: "has space", title: "x", type: "group", at: 1 }, { id: "-1002", title: 7, type: "group\nx", at: 1, by: "a b" }, "not a chat"]);
+        return "full";
+      } } } }),
+    }, { grants: ["messenger"], provides: { platforms: ["room"], channelKinds: ["room-group", "room-dm"] } });
+    const { host } = setup({ bundled: [plugin] });
+    await start(host, on("rooms"));
+    // Only a kind that picks its chat lists them.
+    expect([...host.chatWatchers().keys()]).toEqual(["room-group"]);
+    const seen: unknown[] = [];
+    const end = await host.chatWatchers().get("room-group")!("t0ken", { signal: new AbortController().signal, timeoutMs: 1000, maxUpdates: 5, seen: (chats) => void seen.push(chats) });
+    expect([end, asked]).toEqual(["full", [{ token: "t0ken", kind: "room-group", maxUpdates: 5 }]]);
+    expect(seen).toEqual([[{ id: "-1001", title: "Family", type: "supergroup", at: 2, by: "42" }, { id: "-1002", title: "", type: "group x", at: 1 }]]);
+    await host.disable("rooms");
+    expect(host.chatWatchers().size).toBe(0);
+  });
+
+  test("field checks a messenger gives at activation take the described ones' place while it is on; only its own kinds' fields", async () => {
+    const describe = (lib: PluginLib) => ({ messenger: { platforms: [{ platform: "room", label: "Room", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Room user" }, valid: () => true }], kinds: [{
+      spec: { kind: "room-chat", platform: "room", audience: "group", label: "Room chat", description: "A room.", chat: { key: "chat", label: "Room" }, fields: [{ key: "token", label: "Token", secret: true }] },
+      schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }),
+      checks: { token: { accept: async (value: string) => ({ value, identity: "described", shown: "described" }), identityOf: () => "described", describe: () => "described" } },
+    }] } });
+    const check = (said: string) => ({ accept: async (value: string) => ({ value, identity: said, shown: `@${said}` }), identityOf: () => said, describe: () => `@${said}` });
+    const plugin = (id: string, checks: unknown) => bundled(id, { describe: (lib: PluginLib) => { const described = describe(lib); return { messenger: { platforms: described.messenger.platforms.map((each) => ({ ...each, platform: id })), kinds: described.messenger.kinds.map((kind) => ({ ...kind, spec: { ...kind.spec, kind: `${id}-chat`, platform: id } })) } }; }, activate: () => ({ messenger: { reconcile: () => new Map(), checks } }) }, { grants: ["messenger"], provides: { platforms: [id], channelKinds: [`${id}-chat`] } });
+    const { host } = setup({ bundled: [plugin("rooms", { "rooms-chat": { token: check("asked") } }), plugin("strays", { "other-chat": { token: check("x") } }), plugin("fields", { "fields-chat": { port: check("x") } }), plugin("halves", { "halves-chat": { token: { accept: async () => ({}) } } })] });
+    await start(host, on("rooms", "strays", "fields", "halves"));
+    expect([view(host, "strays").reason, view(host, "fields").reason, view(host, "halves").reason]).toEqual([
+      expect.stringContaining('its messenger checks the fields of "other-chat", which is none of its kinds'),
+      expect.stringContaining('its messenger checks fields-chat\'s field "port", which that kind does not have'),
+      expect.stringContaining("its messenger's check of halves-chat's field token needs accept(), identityOf() and describe()"),
+    ]);
+    const registry = new ChannelRegistry();
+    registry.attach({ described: () => host.messengerDescriptions(), messengers: () => host.messengerMap(), checks: () => host.activeChecks() });
+    const token = () => registry.checks().get("rooms-chat")!.get("token")!;
+    expect([await token().accept("v"), token().identityOf("v"), token().describe("v")]).toEqual([{ value: "v", identity: "asked", shown: "@asked" }, "asked", "@asked"]);
+    const held = token();
+    await host.disable("rooms");
+    // Off: its kind is gone from the registry, and a check still held refuses with a rejected promise, never a throw.
+    expect(registry.checks().has("rooms-chat")).toBe(false);
+    await expect(held.accept("v")).rejects.toThrow("turned off");
   });
 
   test("a channel with the host's own input (`host`) is refused: only Household's own channels have one", async () => {
@@ -1175,17 +1225,27 @@ describe("the frozen messenger contract (messenger@1) on the host", () => {
 });
 
 describe("ctx.messenger: the bot lock with the plugin's registered platform (p4-design.md §4.9, H1)", () => {
-  const platform = (name: string) => ({ platform: name, label: name, icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "User" }, valid: () => true });
+  // A credential names its bot as it is (`botOf`): the token "42" is bot 42's.
+  const platform = (name: string) => ({ platform: name, label: name, icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "User" }, valid: () => true, botOf: (credential: string) => (credential.startsWith("none") ? undefined : credential) });
   const kind = (lib: PluginLib, name: string, on: string) => ({ spec: { kind: name, platform: on, audience: "private", label: name, description: "A chat.", chat: { key: "chat", label: "Chat" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }) });
-  /** A messenger plugin `id` on `platforms` (one kind on each, `<platform>-chat`), its ctx handed out. */
-  async function locks(platforms: string[], reservations = new BotReservations(50)) {
+  const house = { name: "work", pets: [{ name: "sibling" }], channels: [], features: {}, people: { owners: [] } } as unknown as House;
+  /** Channels of `kind` on the bots `tokens` name, as core asks a messenger to open them. */
+  const channelsOn = (kind: string, tokens: string[]): WantedChannel[] => tokens.map((token, index) => ({ id: `work/${kind}:c${index}`, house, key: `${kind}:c${index}`, config: { kind, token, chat: `c${index}`, pets: [] } }));
+  /**
+   * A messenger plugin `id` on `platforms` (one kind on each, `<platform>-chat`), its ctx handed out, asked to open
+   * channels on `bots` of each kind (what its holdBot may take). `during`: run inside its reconcile.
+   */
+  async function locks(platforms: string[], reservations = new BotReservations(50), bots = ["42", "telegram:42", "7", "1", "2", "3"]) {
     let ctx: PluginContext | undefined;
+    const during: { run?: () => void } = {};
     const env = setup({ reservations, bundled: [bundled("rooms", {
       describe: (lib: PluginLib) => ({ messenger: { platforms: platforms.map(platform), kinds: platforms.map((each) => kind(lib, `${each}-chat`, each)) } }),
-      activate: (given: PluginContext) => { ctx = given; return { messenger: { reconcile: () => new Map() } }; },
+      activate: (given: PluginContext) => { ctx = given; return { messenger: { reconcile: () => { during.run?.(); return new Map(); } } }; },
     }, { grants: ["messenger"], provides: { platforms, channelKinds: platforms.map((each) => `${each}-chat`) } })] });
     await start(env.host, on("rooms"));
-    return { ...env, ctx: ctx!, reservations };
+    const tell = (tokens: string[]) => env.host.messengers()[0]!.reconcile(platforms.flatMap((each) => channelsOn(`${each}-chat`, tokens)), new Set());
+    tell(bots);
+    return { ...env, ctx: ctx!, reservations, tell, during };
   }
   const forever = new AbortController().signal;
 
@@ -1205,6 +1265,50 @@ describe("ctx.messenger: the bot lock with the plugin's registered platform (p4-
     release!();
     sneaky!();
     expect(reservations.holderOf("room:42")).toBeUndefined();
+  });
+
+  test("holdBot takes only a bot one of the channels it was asked to open runs on (botOf of its credential)", async () => {
+    const { ctx, reservations, tell } = await locks(["room"], undefined, ["42", "none-of-them"]);
+    // A bot no channel of it names: refused, whoever else holds it or not.
+    await expect(ctx.messenger!.holdBot("43", { words: () => "x" }, forever)).rejects.toThrow("only for a channel the plugin was asked to open");
+    await expect(ctx.messenger!.holdBot("none-of-them", { words: () => "x" }, forever)).rejects.toThrow("only for a channel the plugin was asked to open");
+    expect(reservations.holderOf("room:43")).toBeUndefined();
+    const release = await ctx.messenger!.holdBot("42", { words: () => "poller" }, forever);
+    release!();
+    // Asked again without the channel on bot 42: no longer its to hold; a channel on 43 now is.
+    tell(["43"]);
+    await expect(ctx.messenger!.holdBot("42", { words: () => "x" }, forever)).rejects.toThrow("only for a channel the plugin was asked to open");
+    (await ctx.messenger!.holdBot("43", { words: () => "poller" }, forever))!();
+  });
+
+  test("the bots it was told of are forgotten when its activation ends: on again, it holds only those its new reconcile names", async () => {
+    let ctx: PluginContext | undefined;
+    const env = setup({ reservations: new BotReservations(50), bundled: [bundled("rooms", {
+      describe: (lib: PluginLib) => ({ messenger: { platforms: [platform("room")], kinds: [kind(lib, "room-chat", "room")] } }),
+      activate: (given: PluginContext) => { ctx = given; return { messenger: { reconcile: () => new Map() } }; },
+    }, { grants: ["messenger"], provides: { platforms: ["room"], channelKinds: ["room-chat"] } })], timeouts: { refreshWindow: 0 } });
+    await start(env.host, on("rooms"));
+    env.host.messengers()[0]!.reconcile(channelsOn("room-chat", ["42"]), new Set());
+    (await ctx!.messenger!.holdBot("42", { words: () => "poller" }, forever))!();
+    await env.host.disable("rooms");
+    await env.host.reconcile({ rooms: { enabled: true } });
+    // The new activation, before any reconcile of its own: bot 42 is none of its channels'.
+    await expect(ctx!.messenger!.holdBot("42", { words: () => "poller" }, forever)).rejects.toThrow("only for a channel the plugin was asked to open");
+    env.host.messengers()[0]!.reconcile(channelsOn("room-chat", ["42"]), new Set());
+    (await ctx!.messenger!.holdBot("42", { words: () => "poller" }, forever))!();
+  });
+
+  test("the reload window: while it is asked again, a channel of the call before or of this one still gets its bot", async () => {
+    const { ctx, tell, during } = await locks(["room"], undefined, ["1"]);
+    const outcomes: Promise<string>[] = [];
+    const hold = (bot: string) => ctx.messenger!.holdBot(bot, { words: () => `poller ${bot}` }, forever).then((release) => { release?.(); return "held"; }, (error: Error) => error.message);
+    // Inside the reload that moves its channel from bot 1 to bot 2: both are its to hold meanwhile.
+    during.run = () => { outcomes.push(hold("1"), hold("2"), hold("9")); };
+    tell(["2"]);
+    delete during.run;
+    expect(await Promise.all(outcomes)).toEqual(["held", "held", expect.stringContaining("only for a channel the plugin was asked to open")]);
+    // Once it is over, only bot 2's.
+    expect([await hold("1"), await hold("2")]).toEqual([expect.stringContaining("only for a channel"), "held"]);
   });
 
   test("several platforms: a bot is named with one of its kinds, and the lock is on that kind's platform", async () => {

@@ -17,7 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # macOS runs on the project's own Mac (a self-hosted runner) for pushes, tags and pull requests from branches of
+    # this repository. A fork's pull request goes to GitHub's macos-latest instead; the Mac also refuses it on its
+    # own (its job-started hook), whatever the fork's copy of this file says.
+    runs-on: ${{ matrix.os != 'macos-latest' && matrix.os || (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64", "household"]') || 'macos-latest' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0

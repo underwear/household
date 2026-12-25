@@ -62,6 +62,22 @@ export class SecretSlots {
     this.changes++;
   }
 
+  /**
+   * `slot` let go (a value Household marked for a flow that is over): its value is retired, redacted for its retirement
+   * time still, then dropped. Nothing for a slot not held; never throws.
+   */
+  release(slot: unknown): void {
+    let key: string;
+    try { key = this.keyOf(String(slot)); } catch { return; }
+    const old = this.live.get(key);
+    if (!old) return;
+    this.live.delete(key);
+    this.liveBytes -= old.value.length;
+    this.retire(old);
+    this.trim();
+    this.changes++;
+  }
+
   /** A value Household marks for the plugin under `name` (its host environment's): redacted for as long as it is held. */
   pin(name: string, value: string): void {
     if (value.length < SLOT_MIN_CHARS || this.pinned.get(name) === value) return;

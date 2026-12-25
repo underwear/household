@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
-import { channelChecks, checkFields, fieldsShown } from "../../src/app/channel-fields";
-import { knownChannelKinds } from "../../src/app/kinds";
+import { checkFields, fieldsShown } from "../../src/app/channel-fields";
+import { withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-kit";
+import { telegramChecks } from "../plugins/telegram-kit";
 import type { ChannelConfig } from "../../src/core/channels";
 import type { House, Household } from "../../src/core/household";
 import { fakeTelegram } from "../fake-telegram";
@@ -16,11 +17,15 @@ const house = (name: string, channels: ChannelConfig[]): House => ({ name, netwo
 const household = (...houses: House[]): Household => ({ daemon: {}, keys: [], houses });
 /** A channel's id as a store would give it: here, only where it is. */
 const ref = (_household: Household, house: string, index: number) => `${house} ${index}`;
+/** Telegram's kinds' checks as its plugin's activation gives them (asking the Bot API at `api`). */
+const channelChecks = (api: string) => telegramChecks(api);
+/** The kinds a daemon with Telegram's plugin on knows; bots told apart by its platforms. */
+const knownChannelKinds = () => withBundledKinds();
 
 test("a token given is checked with Telegram and kept trimmed; one the channel has is not asked about again; empty is refused", async () => {
   const checks = channelChecks(telegram.url);
   const kinds = knownChannelKinds();
-  const at = { household: household(house("work", [channel("1", TOKEN)])), house: "work", ref };
+  const at = { household: household(house("work", [channel("1", TOKEN)])), house: "work", ref, platforms: withBundledPlatforms() };
   expect(await checkFields(kinds, checks, "telegram-private", { token: ` ${OTHER} ` }, at)).toEqual({ own: { token: OTHER }, also: [] });
   await expect(checkFields(kinds, checks, "telegram-private", { token: "not a token" }, at)).rejects.toThrow("that is not a bot token");
   await expect(checkFields(kinds, checks, "telegram-private", { token: "  " }, at)).rejects.toThrow("Bot token is required");
@@ -33,17 +38,20 @@ test("one bot, one house: another house's bot is refused; this house's other cha
   const checks = channelChecks(telegram.url);
   const kinds = knownChannelKinds();
   const both = household(house("work", [channel("1", TOKEN), channel("2", TOKEN)]), house("home", [channel("3", OTHER)]));
-  await expect(checkFields(kinds, checks, "telegram-private", { token: OTHER }, { household: both, house: "work", ref })).rejects.toThrow("is workspace home's bot, and a bot serves one workspace");
-  const rotated = await checkFields(kinds, checks, "telegram-private", { token: NEW }, { household: both, house: "work", chat: "1", ref });
+  await expect(checkFields(kinds, checks, "telegram-private", { token: OTHER }, { household: both, house: "work", ref, platforms: withBundledPlatforms() })).rejects.toThrow("is workspace home's bot, and a bot serves one workspace");
+  const rotated = await checkFields(kinds, checks, "telegram-private", { token: NEW }, { household: both, house: "work", chat: "1", ref, platforms: withBundledPlatforms() });
   expect(rotated).toEqual({ own: { token: NEW }, also: [{ id: "work 1", chat: "2", fields: { token: NEW } }] });
 });
 
-test("a token shows as its bot: its id at once, its @username once Telegram told", async () => {
+test("a token shows as its bot: its id at once, its @username once Telegram told (a plugin's words of a token its service issues, never the token)", async () => {
   const checks = channelChecks(telegram.url);
-  expect(fieldsShown(checks, channel("1", "not a token"))).toEqual({ token: null });
-  expect(fieldsShown(checks, channel("1", TOKEN))).toEqual({ token: "bot 4242" });
+  expect(fieldsShown(checks, channel("1", "not a token"), knownChannelKinds())).toEqual({ token: null });
+  expect(fieldsShown(checks, channel("1", TOKEN), knownChannelKinds())).toEqual({ token: "bot 4242" });
   await Bun.sleep(100);
-  expect(fieldsShown(checks, channel("1", TOKEN))).toEqual({ token: "@fake_bot" });
+  expect(fieldsShown(checks, channel("1", TOKEN), knownChannelKinds())).toEqual({ token: "@fake_bot" });
+  // A plugin whose words of the token would repeat it: nothing is shown.
+  const echo = new Map([["telegram-private", new Map([["token", { ...checks.get("telegram-private")!.get("token")!, describe: (value: string) => `bot ${value}` }]])]]);
+  expect(fieldsShown(echo, channel("1", TOKEN), knownChannelKinds())).toEqual({ token: null });
 });
 
 test("ordinary Telegram DM accepts a bot with Threaded Mode off", async () => {
@@ -51,7 +59,7 @@ test("ordinary Telegram DM accepts a bot with Threaded Mode off", async () => {
   api.botInfo.has_topics_enabled = false;
   try {
     const checks = channelChecks(api.url);
-    const at = { household: household(house("work", [])), house: "work", ref };
+    const at = { household: household(house("work", [])), house: "work", ref, platforms: withBundledPlatforms() };
     expect((await checkFields(knownChannelKinds(), checks, "telegram-dm", { token: TOKEN }, at)).own).toEqual({ token: TOKEN });
     await expect(checkFields(knownChannelKinds(), checks, "telegram-private", { token: TOKEN }, at)).rejects.toThrow("threads off");
   } finally { api.stop(); }

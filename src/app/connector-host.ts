@@ -169,6 +169,12 @@ export class ConnectorBindings {
     return binding ? liveBots(binding.pets, (name) => this.incarnations.current(house, name)) : [];
   }
 
+  /** Every binding of `provider`'s connections in workspace `house`; none while it answers fail-closed. */
+  connectionsOf(provider: string, house: string): StoredBinding[] {
+    if (!this.usable()) return [];
+    try { return this.store!.list(provider).filter((row) => row.house === house); } catch { return []; }
+  }
+
   /** A connection's write policy: read only for one with no binding, or while it answers fail-closed. */
   policy(provider: string, house: string, connection: string): ConnectorWritePolicy {
     return this.binding(provider, house, connection)?.writePolicy ?? "disabled";

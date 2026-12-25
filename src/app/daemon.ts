@@ -96,6 +96,7 @@ import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { ConnectorBindingStore } from "../infra/connector-binding-store";
 import { adoptedLine, ConnectorBindings, connectorRecordLines } from "./connector-host";
+import { PluginConnectors } from "./plugin-connectors";
 import type { AgentRecordStore } from "../infra/agent-record-store";
 import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
 import { drainPending, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
@@ -121,7 +122,7 @@ import { coalesced } from "./coalesced";
 import { codeSignin, configKeys, deviceSignin, forgetSignin, keepersOf, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
-import { ChannelRegistry, channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
+import { ChannelRegistry, channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, liveMap, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery, PAUSED_FENCE } from "./delivery";
 import { Dialogs } from "./dialogs";
@@ -152,7 +153,7 @@ import { messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
-import { pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
+import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
@@ -200,10 +201,8 @@ export interface DaemonDeps {
   /** Where the pets' history searches run, off the daemon's connection. */
   history: HistorySearch;
   openChannels: OpenChannels;
-  /** What checks the channel kinds' fields a form gives (a bot token: its shape, with Telegram). */
+  /** What checks core's channel kinds' fields a form gives (a Slack app's tokens, with Slack). */
   channelChecks: ChannelChecks;
-  /** The Telegram Bot API the web's setup asks (a fake one in tests); Telegram's when not given. */
-  telegramApi?: string;
   /** The web UI's signed-in browsers. */
   sessions: SessionStore;
   /** The web UI's files, built at the start. A failure leaves the UI off, nothing else. */
@@ -262,7 +261,7 @@ export interface DaemonDeps {
    */
   outbound?: { resolve?: Resolve; dialer?: OutboundDialer; ownAddresses?: () => string[]; origins?: ReadonlyMap<string, OutboundOrigin> };
   plugins?: {
-    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number };
+    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; devicePoll?: number };
     /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
     hostEnv?: Readonly<Record<string, string>>;
   };
@@ -1009,7 +1008,7 @@ export async function startDaemon(deps: DaemonDeps) {
   // One reader per messenger bot (`BotReservations`), and what the config as last written gives a channel or an inbox
   // (`WrittenBots`): a list of a bot's groups or the setup's wait never gets the lock of a bot so given, and stops the
   // moment a config write gives it so (`followWrittenConfig`, whatever wrote it).
-  const writtenBots = deps.writtenBots ?? new WrittenBots();
+  const writtenBots = deps.writtenBots ?? new WrittenBots(channelRegistry);
   const reservations = deps.reservations ?? new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
   await followWrittenConfig(config, writtenBots, reservations).catch(() => undefined); // a config that cannot be read: the first reload says so
   /**
@@ -1071,17 +1070,24 @@ export async function startDaemon(deps: DaemonDeps) {
   const declared = declaredApprovals(kinds);
   const connectors = buildConnectors(connectorOptions, kinds);
   connectorSecrets = () => connectors.flatMap((connector) => connector.secretValues());
+  /**
+   * Core's frame around plugins' connector kinds (p4-design.md §3): made once the plugin host is (it reads the kinds the
+   * plugins describe and contribute), each kind a `Connector` beside core's own.
+   */
+  let pluginConnectors: PluginConnectors | undefined;
+  /** Every connector there is now: core's kinds, then the plugins' (installed, on or off). */
+  const allConnectors = () => [...connectors, ...(pluginConnectors?.list() ?? [])];
   /** Every kind of connector's routes, in the order they are asked; each with its summary for `/connectors`, if it has one. */
   const connectorRouters = listed(connectors).map((connector) => connector.routes);
   /** Any connection's bots and access, whatever its kind (the admin and `house connector access` alike). */
-  const connectorAccess = connectorAccessRoutes(connectors, connectorBindings);
+  const connectorAccess = connectorAccessRoutes(allConnectors, connectorBindings);
   /** The admin's Approvals (web and `house approvals`): every decision through the approvals' service. */
   const approvalRouter = approvalRoutes({
     store: records.approvals, service: approvalService,
     // A connector's change in its connector's words; any other record (an email) as its fingerprinted basis shows it.
     preview: (record) => connectorWrites.previewOf(record) ?? basisPreview(record),
-    label: (provider) => connectors.find((connector) => `connector:${connector.provider}` === provider)?.label ?? provider,
-    ending: (record) => connectors.find((connector) => `connector:${connector.provider}` === record.provider)?.ending?.(record),
+    label: (provider) => allConnectors().find((connector) => `connector:${connector.provider}` === provider)?.label ?? provider,
+    ending: (record) => allConnectors().find((connector) => `connector:${connector.provider}` === record.provider)?.ending?.(record),
     title: (house, agent) => {
       const pet = appliedHousehold?.houses.find(({ name }) => name === house)?.pets.find(({ name }) => name === agent);
       return pet ? petTitle(pet) : agent;
@@ -1091,7 +1097,7 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The bots bound to any connection of the workspace, of every connector: a failure if one cannot say. */
   const boundToConnections = (house: string) => {
     const bound: string[] = [];
-    everyConnector(connectors, (connector) => { bound.push(...connector.boundBots(house)); });
+    everyConnector(allConnectors(), (connector) => { bound.push(...connector.boundBots(house)); });
     return bound;
   };
   const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
@@ -1180,7 +1186,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const backup = [...backupFindings(paths.stateDir).map(({ text }) => text), ...(holds?.status() ?? [])]; return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
-      ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => kinds.find((kind) => kind.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
+      ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       ...(() => {
         const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
@@ -1264,7 +1270,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const agent = placed.find((each) => each.house === caller.house && each.pet === caller.pet);
       return agent ? { bot: memoryOwnerIn(placed, caller.house, caller.pet), role: roleOf(agent) } : undefined;
     },
-    ...(deps.plugins?.timeouts ? { timeouts: deps.plugins.timeouts } : {}),
+    ...(deps.plugins?.timeouts ? { timeouts: (({ devicePoll: _, ...host }) => host)(deps.plugins.timeouts) } : {}),
     // A plugin turned on while its previous run was still finishing (p4-design.md §2.6 c): a reload turns it on.
     windowClosed: () => { void reload().catch((error: unknown) => logFailure(() => `plugins: the reload that turns a plugin on failed: ${loggable(error)}`)); },
     ...(deps.outbound ? { outbound: deps.outbound } : {}),
@@ -1273,14 +1279,35 @@ export async function startDaemon(deps: DaemonDeps) {
     // reads, each stored by a plugin only fail-closed (N1).
     kv: records,
     connectorLists: new Map([...LEGACY_CONNECTOR_LISTS].map(([kind, shape]) => [legacyConnectorKey(kind), shape])),
+    // Plugins' connector kinds, through core's frame (made right below): registered as each is turned on.
+    connectors: {
+      register: (plugin) => {
+        if (!pluginConnectors) throw new HouseholdError("Household's connectors are not up yet");
+        return pluginConnectors.register(plugin, () => coreToolNames);
+      },
+      removed: (plugin, house, kind, connection, how) => pluginConnectors?.removed(plugin, house, kind, connection, how),
+      relabel: (plugin, house, kind, connection, account) => pluginConnectors?.relabel(plugin, house, kind, connection, account),
+    },
   });
+  pluginConnectors = new PluginConnectors({
+    kinds: () => plugins.connectorKinds(), bindings: connectorBindings, writes: connectorWrites, gate: revocations, files: connectorOptions.files, incarnation: incarnationOf,
+    webOrigin: () => (web ? `http://127.0.0.1:${web.port}` : undefined),
+    mark: (plugin, slot, value) => plugins.markFor(plugin, slot, value),
+    unmark: (plugin, slot) => plugins.releaseFor(plugin, slot),
+    trouble: (plugin, reason) => plugins.troubleFor(plugin, reason),
+    redact: (text) => pluginRedact(redactSecrets(text, loggedSecrets())),
+    log: (line) => events.info(line),
+    ...(deps.plugins?.timeouts?.devicePoll !== undefined ? { devicePollMs: deps.plugins.timeouts.devicePoll } : {}),
+  });
+  // A plugin's kind's operations, described: what titles a generic card of a change of its.
+  connectorWrites.describeOperations((provider, operation) => plugins.connectorKinds().find((each) => each.kind === provider)?.described?.operations.find((each) => each.id === operation)?.description);
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
   const features = new FeatureRegistry(() => plugins.switches());
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
   // their kinds' channels (`openChannels`, through this registry).
-  channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind), needs: (kind) => plugins.offOwner("kind", kind) });
+  channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind), needs: (kind) => plugins.offOwner("kind", kind), checks: () => plugins.activeChecks() });
   // Adding a local plugin (from the CLI only): never from a folder a bot can write, bots' homes or Household's own.
   const pluginInstalls = new PluginInstalls({
     stateDir: paths.stateDir, host: plugins, records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
@@ -1568,6 +1595,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // reload updates it, and never keeps the others' callers as they were. Who has no access is refused by every
     // connector meanwhile all the same (`revocations`).
     for (const connector of connectors) connector.setHouses(live);
+    pluginConnectors?.setHouses(live);
     // The tool providers that failed asked again: a connector made or working again since offers its tools at once.
     agentHandle?.retry();
   };
@@ -1970,7 +1998,7 @@ export async function startDaemon(deps: DaemonDeps) {
     { scope: "inbox audiences", forgetBot: (house, pet) => houseInboxes.forgetBot(house, pet, records.keysWithPrefix(`house.inboxes.v1.${house}/`).map((key) => key.slice(`house.inboxes.v1.${house}/`.length))) },
     { scope: "sideworker names", forgetBot: (house, pet) => sideworkers.forgetBot(house, pet) },
     // Every connector's connections: a deleted bot bound to none (its sends and work under way cancelled).
-    { scope: "connector bindings", forgetBot: (house, pet, incarnation) => everyConnector(connectors, (connector) => connector.forgetBot(house, pet, incarnation)) },
+    { scope: "connector bindings", forgetBot: (house, pet, incarnation) => everyConnector(allConnectors(), (connector) => connector.forgetBot(house, pet, incarnation)) },
     { scope: "history allowance", forgetBot: (house, pet) => histories.forgetBot(house, pet) },
     { scope: "previews", forgetBot: (house, pet) => previews.closePet({ house, pet }, "its bot was deleted") },
     { scope: "metrics", forgetBot: (house, pet) => monitoring?.forgetBot(house, pet) },
@@ -2516,7 +2544,7 @@ export async function startDaemon(deps: DaemonDeps) {
           placed: (house, agent) => placed.some((each) => each.house === house && each.pet === agent && each.enabled !== false),
           active: (house, agent) => active.name(house, agent),
           revoked: (caller) => revocations.revoked(caller),
-          connection: (record) => connectionGone(connectors, record),
+          connection: (record) => connectionGone(allConnectors(), record),
         }));
         // Each gets a fresh card where its last one was, when it still can (its old card then points to it): a
         // connector's change through the writes, a connector's own (an email) through it.
@@ -2592,16 +2620,19 @@ export async function startDaemon(deps: DaemonDeps) {
       throw error;
     }
   };
-  const messengers = messengerSetup(deps.telegramApi);
+  const messengers = messengerSetup();
   const onboarding = new Onboarding({
     ...(deviceLogin ? { deviceLogin: (name: string, note?: string) => deviceLogin.flow.start(name, note) } : {}),
-    // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), core's own kinds by core's
-    // messengers, any other refused: a plugin's credential never reaches a core messenger's service.
-    ...onboardingSetups({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind), coreKinds: knownChannelKinds, core: messengers }),
-    // A plugin's kind of group is watched for its group too; core's kinds as ever (undefined).
-    needsGroup: (kind) => (plugins.setupFor(kind) ? channelRegistry.kinds().get(kind)?.audience === "group" : undefined),
+    // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), any other refused: a plugin's
+    // credential never reaches anything but its own plugin.
+    ...onboardingSetups({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),
+    // A kind of group (its audience) is watched for its group too.
+    needsGroup: (kind) => channelRegistry.kinds().get(kind)?.audience === "group",
     reserve: async (kind, token, stop) => {
-      const bot = channelBotKey(kind, token);
+      // A plugin's setup takes the bot's lock itself, in its watch (`MessengerSetup.watch`, `ctx.messenger.takeBot`): core
+      // takes it here for its own kinds, the bot told apart by the live registry.
+      if (plugins.setupFor(kind)) return () => {};
+      const bot = channelBotKey(channelRegistry, kind, token);
       // Only a bot the config as written gives nothing: checked by the lock as it would grant it (`WrittenBots`).
       if (bot === undefined) return () => {};
       return reservations.take(bot, { kind: "setup", stop: (why) => void stop(why) });
@@ -2665,7 +2696,8 @@ export async function startDaemon(deps: DaemonDeps) {
         },
         onboarding,
         chatWatches,
-        chatWatchers: messengers.chatWatchers,
+        // Core's kinds' and the plugins' on (their setup's `watchChats`), as they are at each use.
+        chatWatchers: liveMap(() => new Map([...messengers.chatWatchers, ...plugins.chatWatchers()])),
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
         msbShareCheck: (share) => pets.msbShareCheck(share),
@@ -2678,9 +2710,10 @@ export async function startDaemon(deps: DaemonDeps) {
             const answer = await route(request);
             if (answer) return answer;
           }
-          return undefined;
+          // A plugin's kind: core's frame answers its paths (its flows, its callback, its list, disconnecting).
+          return pluginConnectors?.routes(request);
         },
-        connectorSummaries: house => connectorRouters.flatMap((route) => (route.summary ? [route.summary(house)] : [])),
+        connectorSummaries: house => [...connectorRouters.flatMap((route) => (route.summary ? [route.summary(house)] : [])), ...(pluginConnectors?.list() ?? []).map((connector) => connector.routes.summary!(house))],
         homePlace: (house, pet) => chat.homePlace(house, pet),
         availability: (house, pet) => {
           const named = (each: UnplacedPet) => each.house === house && each.pet === pet;
@@ -2695,7 +2728,8 @@ export async function startDaemon(deps: DaemonDeps) {
         approvalRoutes: (request, surface) => approvalRouter(request, surface),
         pluginRoutes: (request, surface) => pluginRouter(request, surface),
         // A sideworker's path names its parent's data (as its tools do); memory's old paths still answer, for one release.
-        setupRoutes: messengerSetupRoutes({ host: plugins, config, kinds: channelRegistry.liveKinds, checks: channelRegistry.liveChecks, onboarding: () => onboarding }),
+        // The paths a messenger plugin's setup answered before it was one (Telegram's `/api/onboarding/telegram…`), for one release.
+        setupRoutes: messengerSetupRoutes({ host: plugins, config, kinds: channelRegistry.liveKinds, platforms: channelRegistry.livePlatforms, checks: channelRegistry.liveChecks, onboarding: () => onboarding, aliases: Object.values(LEGACY_GRANTS).flatMap((grant) => grant.ownRoutes ?? []) }),
         pluginOwnerApi: pluginOwnerApi({ host: plugins, config, helperOf: (house, pet) => sideworkers.worker(house, pet)?.parent, aliases: Object.values(LEGACY_GRANTS).flatMap((grant) => grant.botRoutes ?? []) }),
         features,
         chatRoutes: chatRoutes({
@@ -2739,7 +2773,7 @@ export async function startDaemon(deps: DaemonDeps) {
         platforms: channelRegistry.livePlatforms,
         apply: applyConfig,
         removal,
-        laterKeepers: () => plugins.botDataKeepersOff().map((id) => ({ id, label: plugins.label(id) })),
+        laterKeepers: () => plugins.laterKeepers(),
         applySecrets,
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates()],
         allowances: (key) => allowances.of(key),
@@ -2932,7 +2966,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // Every tool bots are served, provider by provider, in the order they are listed.
       const toolProviders: ToolProvider[] = [
         { id: "chat", tools: () => chatTools(chat, histories) },
-        { id: "connector-writes", tools: () => connectorWriteTools(connectorWrites, caller => connectors.flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))) },
+        { id: "connector-writes", tools: () => connectorWriteTools(connectorWrites, caller => allConnectors().flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))) },
         ...connectorToolProviders(connectors),
         { id: "inboxes", feature: "inboxes", tools: () => inboxTools(deps.inboxEvents, houseInboxes) },
         { id: "scout-secrets", feature: "scouts", tools: () => [scoutSecretRequests.tool()] },
@@ -2984,7 +3018,7 @@ export async function startDaemon(deps: DaemonDeps) {
         profileOfCaller: caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined),
         // Household's own, then the plugins' on (`<id>_*`, one provider each, asked live): a plugin turned on brings its
         // tools at once, one turned off takes them away.
-        providers: () => [...toolProviders, ...plugins.toolProviders()],
+        providers: () => [...toolProviders, ...(pluginConnectors?.toolProviders() ?? []), ...plugins.toolProviders()],
         featureEnabled: (caller, feature) => features.enabled(appliedHousehold?.houses, caller, feature),
         guard: { redact: (c, payload) => scouts.redactPayload(c, payload), replied: (c, text) => scouts.recordReply(c, text) },
         failed: toolFailureLog(failures),
@@ -3031,6 +3065,8 @@ export async function startDaemon(deps: DaemonDeps) {
   } catch (error) {
     // Its approvals' timers first: an expiry scheduled by what the start had adopted never fires into a closed store.
     approvalService.stop();
+    await chatWatches.stopAll();
+    onboarding.stopAll();
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
@@ -3042,9 +3078,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await stopSignins();
     await network.stop();
     denies.stop();
-    await chatWatches.stopAll();
     await chat.stop();
-    onboarding.stopAll();
     await agentApi?.stop();
     await web?.stop();
     await control.stop();
@@ -3163,6 +3197,7 @@ export async function startDaemon(deps: DaemonDeps) {
       approvalService.stop();
       connectorWrites.stop();
       for (const connector of connectors) connector.stop();
+      pluginConnectors?.stop();
       await houseInboxes.stop();
       lifecycles?.stop();
       stopSweeping();
@@ -3179,11 +3214,13 @@ export async function startDaemon(deps: DaemonDeps) {
       // not from the signal (what stops before takes a moment): deadlines from the signal are P6.3's (p6-design §4.7).
       await Promise.race([Promise.all([subscriptionKeys.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(STOP_RENEWAL_WAIT_MS)]);
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
+      // A list of a bot's chats and a setup's wait read through a messenger plugin's code: ended before the plugins are.
+      await chatWatches.stopAll();
+      onboarding.stopAll();
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
       subscriptionKeys.stop();
       stopLapses();
       await stopSignins();
-      await chatWatches.stopAll();
       await chat.stop();
       // Resumes a backup could not do stay recorded (backup-frozen.json): the next start does them.
       holds?.stop();
@@ -3262,10 +3299,11 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const unreadable = backup ? unreadableAgentCount(store) : 0;
   if (unreadable) events.error(unreadableAgentsLine(unreadable));
   const history = new HistoryRunner(paths.database, HISTORY_LIMITS.timeoutMs);
-  const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API; // a fake Bot API, for the e2e run
-  // Plugins' named hosts sent to local test servers (development and QA): said at the start, and by doctor and status.
-  const outboundOrigins = parseOutboundOrigins(process.env.HOUSEHOLD_OUTBOUND_ORIGINS);
-  for (const problem of outboundOrigins.problems) events.error(problem);
+  // Plugins' named hosts sent to local test servers (development and QA, the legacy variables standing for theirs): said
+  // at the start, and by doctor and status.
+  const originsText = outboundOriginsText(process.env, LEGACY_GRANTS);
+  const outboundOrigins = parseOutboundOrigins(originsText.text);
+  for (const problem of [...originsText.problems, ...outboundOrigins.problems]) events.error(problem);
   if (outboundOrigins.origins.size) events.warn(outboundOverridesLine([...outboundOrigins.origins.keys()].map((key) => key.replace(/:443$/, ""))));
   const reservedPorts = new Set<number>();
   // The plugins' ports (the core's reserved before any plugin runs) and the crash-loop breaker's marker.
@@ -3281,9 +3319,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   }));
   // An edit that moves the web or agent port onto one a plugin holds now is refused (p3-design.md §4).
   // The kinds the config is parsed with and the messengers channels open through: core's and the plugins' on.
-  const checks = channelChecks(telegramApi);
+  const checks = channelChecks();
   const channelRegistry = new ChannelRegistry(checks);
-  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents(), undefined, channelRegistry.platforms)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
+  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents(), undefined, channelRegistry.platforms, channelRegistry.kinds)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
   const signalled = Promise.withResolvers<void>();
   let stopping = false;
   const onSignal = (name: string) => {
@@ -3337,8 +3375,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   })();
   try { marker.beginStart(localOn); } catch { /* the marker cannot be written: this start is not kept */ }
   if (marker.loopNotLocal()) events.error(START_LOOP_WORDS);
-  // One lock per messenger bot, for the channels' pollers and for the daemon's other readers alike.
-  const writtenBots = new WrittenBots();
+  // One lock per messenger bot, for the channels' pollers and for the daemon's other readers alike, its bots told apart by
+  // the live registry (a plugin's while it is on).
+  const writtenBots = new WrittenBots(channelRegistry);
   const reservations = new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
   try {
     daemon = await startDaemon({
@@ -3356,12 +3395,11 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       whatsapp: store.whatsapp,
       records: store,
       history,
-      openChannels: openChannels({ state: store, events, telegramApi, reservedPorts: () => reservedPorts, reservations, messengers: channelRegistry.messengers, needs: channelRegistry.needs }),
+      openChannels: openChannels({ state: store, events, reservedPorts: () => reservedPorts, messengers: channelRegistry.messengers, needs: channelRegistry.needs, kinds: channelRegistry.kinds }),
       channels: channelRegistry,
       reservations,
       writtenBots,
       channelChecks: checks,
-      telegramApi,
       sessions: store,
       webAssets: () => (COMPILED ? readWebBundle(join(releaseShare(), "web")) : buildWebBundle(WEB_ENTRY)),
       reservedPorts,

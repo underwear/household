@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { AttachmentFetcher, sweepInboxes, type FetchTiming } from "../../src/app/attachments";
 import { HomeLocks } from "../../src/app/home-locks";
 import { HomeAccess } from "../../src/app/homes";
-import { TelegramBot, TelegramChannel } from "../../src/channel-adapters/telegram";
+import { TelegramChannel } from "../../src/plugins/telegram/channel.ts";
+import { testBot } from "../plugins/telegram-kit";
 import type { Attachment, FileRef } from "../../src/core/attachment";
 import type { Message } from "../../src/core/message";
 import { PetInboxFiles } from "../../src/infra/pet-inbox";
@@ -32,7 +33,7 @@ function setup() {
   mkdirSync(home);
   const lines: string[] = [];
   const log = { info: (line: string) => lines.push(line), error: (line: string) => lines.push(`ERROR ${line}`) };
-  const bot = new TelegramBot({ name: "house work", token: TOKEN, log, apiBase: api.url, state: { get: () => undefined, set: () => {} } });
+  const bot = testBot(api.url, { name: "house work", token: TOKEN, log, state: { get: () => undefined, set: () => {} } });
   const channel = new TelegramChannel(bot, 1, "house work");
   const places: (string | undefined)[] = [];
   const fetcher = new AttachmentFetcher(
@@ -104,7 +105,7 @@ test("a scout's file is stored in its run's home, which is not among the pets' h
   const run = join(realpathSync(tempDir()), "run");
   const scoutHome = join(run, "home");
   mkdirSync(scoutHome, { recursive: true });
-  const channel = new TelegramChannel(new TelegramBot({ name: "house work", token: TOKEN, log: { info: () => {}, error: () => {} }, apiBase: api.url, state: { get: () => undefined, set: () => {} } }), 1, "house work");
+  const channel = new TelegramChannel(testBot(api.url, { name: "house work", token: TOKEN, log: { info: () => {}, error: () => {} }, state: { get: () => undefined, set: () => {} } }), 1, "house work");
   const fetcher = new AttachmentFetcher((_house, _place, attachment, signal) => channel.download(attachment, signal), new PetInboxFiles(homes), { info: (l) => lines.push(l), error: (l) => lines.push(`ERROR ${l}`) }, () => "UTC", TIMING,
     (house, pet) => (house === "work" && pet === "scout-1" ? { files: new PetInboxFiles(run), volume: "home" as HomeVolume } : undefined), undefined, byName);
   api.file("photo", new Uint8Array([7]), "photos/file.jpg");

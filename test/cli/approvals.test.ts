@@ -53,3 +53,10 @@ test("approve with no --fingerprint says the fingerprint is missing and how to g
   }
   await expect(runApprovals(paths, "approvals", ["approve", "abc"], { fingerprint: "0123456789abcdef" })).rejects.toThrow("abc is too short for an approval's id");
 });
+
+test("`house approvals --all` lists why one ended when its record says (its connection disconnected); one waiting says when it expires", () => {
+  const detail = "its Slack account was disconnected, so this Slack message was cancelled; nothing was sent.";
+  expect(approvalLine(view({ state: "cancelled", detail }), at)).toEndWith(`  cancelled: ${detail}`);
+  expect(approvalLine(view({ state: "cancelled" }), at)).toEndWith("  cancelled: nothing was done");
+  expect(approvalLine(view({ detail: "late" }), at)).toEndWith("  expires in 10 min");
+});

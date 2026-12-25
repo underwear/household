@@ -1,4 +1,5 @@
 import { knownChannelKinds } from "../../src/app/kinds";
+import { withBundledKinds } from "../plugins/http-channel-kit";
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -18,8 +19,8 @@ afterAll(() => telegram.stop());
 
 async function setup(run: DoctorDeps["run"], images?: DoctorDeps["images"]) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
-  const config = new ConfigStore(paths.configFile, knownChannelKinds);
-  const check = () => doctor({ paths, config, agents: knownAgents(), run, messengers: messengerSetup(telegram.url), msb: (args) => run([MSB, ...args]), ...(images ? { images } : {}) });
+  const config = new ConfigStore(paths.configFile, withBundledKinds);
+  const check = () => doctor({ paths, config, agents: knownAgents(), run, messengers: messengerSetup(), msb: (args) => run([MSB, ...args]), ...(images ? { images } : {}) });
   return { paths, config, check };
 }
 
@@ -42,7 +43,7 @@ async function house(config: ConfigStore, token = GOOD, chat = "1") {
   await config.addChannel("work", { kind: "telegram-private", token, chat });
 }
 
-test("all good: every check passes (the daemon may be down); each key with its pets, each bot with Telegram", async () => {
+test("all good: every check passes (the daemon may be down); each key with its pets; Telegram's bots are the daemon's to check", async () => {
   const { paths, config, check } = await setup(healthy);
   await house(config);
   expect(await check()).toEqual([
@@ -53,10 +54,11 @@ test("all good: every check passes (the daemon may be down); each key with its p
     { ok: true, text: "openssl: OpenSSL 4.0.3 29 Sep 2026" },
     { ok: true, text: `config: valid, workspaces: work, bots: 1 (${paths.configFile})` },
     { ok: true, text: "key claude (subscription): bots work/sibling" },
-    { ok: true, text: "bot of workspace work, channel Telegram Bot DM (threaded): @fake_bot, threads on" },
     { ok: true, text: "daemon: not running; start it with `house start`" },
   ]);
-  expect(telegram.calls.map((call) => call.method)).toEqual(["getMe"]); // the only network call
+  // Telegram is a plugin's: only the daemon runs its code (a bot's token refused is a channel's problem there, which
+  // `house status` and a doctor with the daemon running say). Nothing here asks Telegram.
+  expect(telegram.calls).toEqual([]);
 });
 
 test("a service of this Household that would kill a stop short is a warning after the machine's checks; another Household's (a dev run beside it) or none asked for is not looked at", async () => {
@@ -91,7 +93,6 @@ test("each problem is said in plain words: no docker or openssl, a config others
     "python3: required for shared skills, bots' instructions and inbox files",
     "openssl: not found; Household makes its certificates with it, install it",
     `config: others can read it (mode 644), and it holds keys and bot tokens; chmod 600 ${paths.configFile}`,
-    "bot of workspace work, channel Telegram Bot DM (threaded): Telegram did not accept the token (Telegram getMe failed (401): Unauthorized)",
   ]);
   expect(JSON.stringify(findings)).not.toContain("wrong"); // never the token
   expect(JSON.stringify(findings)).not.toContain("doctor-test"); // nor the key
@@ -136,15 +137,6 @@ test("every bot that cannot run is named, one finding each, with what it needs",
   ]);
 });
 
-test("a Telegram that does not answer is unreachable, not a refusal", async () => {
-  const { paths, config } = await setup(healthy);
-  await house(config);
-  const nowhere = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup("http://127.0.0.1:1"), msb });
-  expect(nowhere.filter((finding) => finding.text.startsWith("bot"))).toEqual([
-    { ok: false, text: "bot of workspace work, channel Telegram Bot DM (threaded): Telegram unreachable (Telegram getMe failed: unreachable)" },
-  ]);
-});
-
 test("an owner the config names wrong, or bots past the budget, fail their workspace alone: the config and the other workspaces are checked on", async () => {
   const { paths, check } = await setup(healthy);
   mkdirSync(dirname(paths.configFile), { recursive: true });
@@ -157,24 +149,26 @@ test("an owner the config names wrong, or bots past the budget, fail their works
   ]);
 });
 
-test("a token that is no bot token is a failure, and is never sent to Telegram", async () => {
+test("a token that is no bot token is never sent to Telegram, nor shown", async () => {
   const { config, check } = await setup(healthy);
   await house(config, "sk-ant-not-a-bot-token");
   const before = telegram.calls.length;
-  expect(await check()).toContainEqual({ ok: false, text: "bot of workspace work, channel Telegram Bot DM (threaded): its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather); not sent to Telegram" });
+  expect(JSON.stringify(await check())).not.toContain("not-a-bot-token");
   expect(telegram.calls.length).toBe(before);
 });
 
 /** A Bot API that answers getMe per token as `bots` says: threads on or off, refused, failing, or never. */
 function botsApi(bots: Record<string, { username: string; threads: boolean } | "refused" | "failing" | "silent">) {
+  const asked: string[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, async fetch(request) {
+    asked.push(new URL(request.url).pathname);
     const bot = bots[new URL(request.url).pathname.split("/")[1]!.slice(3)];
     if (bot === "refused" || bot === undefined) return Response.json({ ok: false, error_code: 401, description: "Unauthorized" }, { status: 401 });
     if (bot === "failing") return Response.json({ ok: false, error_code: 502, description: "Bad Gateway" }, { status: 502 });
     if (bot === "silent") return new Promise<Response>(() => {});
     return Response.json({ ok: true, result: { id: 1, is_bot: true, username: bot.username, has_topics_enabled: bot.threads } });
   } });
-  return { url: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
+  return { url: `http://127.0.0.1:${server.port}`, asked, stop: () => server.stop(true) };
 }
 
 /** A Slack Web API that knows the apps of `apps` (by bot token): their workspace, and whether the chat asked about is a DM. */
@@ -188,7 +182,7 @@ function slackApi(apps: Record<string, { team: string; im: boolean }>) {
   return { url: `http://127.0.0.1:${server.port}/`, stop: () => server.stop(true) };
 }
 
-test("each bot once, Telegram's before Slack's, in plain words: threads on and off, a group bot, a shared token, bad, refused, failing and silent tokens, Slack apps", async () => {
+test("each Slack app in plain words; Telegram's bots, a plugin's, are the daemon's to check: none of them is asked here", async () => {
   const tg = (id: number) => `${id}:token-of-a-doctor-test-bot-000000000`;
   const xoxb = (name: string) => `xoxb-${name}-0000000000000000000000`;
   const app = "xapp-1-A0000-0000000000000000000000";
@@ -196,7 +190,7 @@ test("each bot once, Telegram's before Slack's, in plain words: threads on and o
   const slack = slackApi({ [xoxb("dm")]: { team: "TTEST", im: true }, [xoxb("room")]: { team: "TTEST", im: false }, [xoxb("elsewhere")]: { team: "TOTHER", im: true } });
   try {
     const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
-    const config = new ConfigStore(paths.configFile, knownChannelKinds);
+    const config = new ConfigStore(paths.configFile, withBundledKinds);
     await config.addKey("claude", { provider: "anthropic", value: "sk-ant-oat01-doctor-test" });
     for (const name of ["work", "home"]) {
       await config.createHouse(name);
@@ -215,7 +209,7 @@ test("each bot once, Telegram's before Slack's, in plain words: threads on and o
     await config.addChannel("home", { kind: "telegram-plain-group", token: tg(4), chat: "-1004" });
     await config.addChannel("home", { kind: "telegram-dm", token: tg(5), chat: "1" });
     await config.addChannel("home", { kind: "telegram-private", token: tg(6), chat: "2" });
-    const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(bots.url, slack.url), msb });
+    const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(slack.url), msb });
     // The whole report, so the bots' lines keep their place in it: after the keys, before the daemon.
     expect(findings).toEqual([
       { ok: true, text: "images built here: this is a development checkout (claude-code-tmux, codex-app-server)" },
@@ -226,19 +220,13 @@ test("each bot once, Telegram's before Slack's, in plain words: threads on and o
       { ok: true, text: `config: valid, workspaces: work, home, bots: 2 (${paths.configFile})` },
       { ok: true, warning: true, text: "channel Telegram Bot DM (threaded) of workspace home: its chat 2 is not among the owners, so its person is a guest there (`house owner add home telegram 2` if they are yours)" },
       { ok: true, text: "key claude (subscription): bots work/sibling, home/sibling" },
-      { ok: true, text: "bot of workspace work, channel Telegram Bot DM (threaded): @on_bot, threads on" },
-      { ok: true, text: "bot of workspace work, channel Telegram Bot Group (topics): @group_bot, group bot" },
-      { ok: false, text: "bot of workspace work, channel Telegram Bot DM: its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather); not sent to Telegram" },
-      { ok: false, text: "bot of workspace home, channel Telegram Bot DM (threaded): @off_bot has threads off; turn on Threaded Mode in BotFather (Bot Settings → Threads Settings)" },
-      { ok: false, text: "bot of workspace home, channel Telegram Bot Group: Telegram did not accept the token (Telegram getMe failed (401): Unauthorized)" },
-      { ok: false, text: "bot of workspace home, channel Telegram Bot DM: Telegram unreachable (Telegram getMe failed (502): Bad Gateway)" },
-      { ok: false, text: "bot of workspace home, channel Telegram Bot DM (threaded): Telegram unreachable (Telegram getMe failed: no answer in time)" },
       { ok: false, text: "workspace work, Slack channel Malformed: needs bot and Socket Mode app tokens" },
       { ok: true, text: "workspace work, Slack channel Inbox: bot and private conversation verified; Socket Mode connects at daemon start" },
       { ok: false, text: "workspace home, Slack channel TTEST:DTWO: not a bot DM" },
       { ok: false, text: "workspace home, Slack channel TTEST:DTHREE: bot or DM could not be verified; check token, workspace and scopes" },
       { ok: true, text: "daemon: not running; start it with `house start`" },
     ]);
+    expect(bots.asked).toEqual([]);
   } finally {
     bots.stop();
     slack.stop();
@@ -288,7 +276,7 @@ test("a shared folder that msb's config moved its storage into is a failure that
   await config.putVolume("work", "nas", { path: shared, access: "write", bots: ["sibling"] }, { create: true });
   writeFileSync(join(msbHome, "config.json"), JSON.stringify({ paths: { volumes: join(shared, "vm-disks") } }));
   const microsandbox = { env: { MSB_HOME: msbHome }, managedFile: null };
-  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), microsandbox, msb });
+  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(), microsandbox, msb });
   expect(findings).toContainEqual({ ok: false, text: expect.stringMatching(new RegExp(`^workspace work: volume nas \\(${shared}\\) reaches microsandbox's files \\(microsandbox's volumes folder ${join(shared, "vm-disks")} is in a folder bots can write to or that is shared \\(${shared}\\).*its bots \\(sibling\\) are not started; stop sharing that folder$`)) });
   expect(findings).toContainEqual({ ok: true, text: `microsandbox storage, moved by its config: volumes ${join(shared, "vm-disks")}` });
 });
@@ -310,11 +298,11 @@ test("doctor runs msb only as the runtime does, through its checks; a refusal is
   const { paths, config } = await setup(healthy);
   await house(config);
   const asked: string[][] = [];
-  await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb: async (args) => { asked.push(args); return healthy([MSB, ...args]); } });
+  await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(), msb: async (args) => { asked.push(args); return healthy([MSB, ...args]); } });
   expect(asked).toEqual([["--version"], ["doctor"]]);
   asked.length = 0;
   const refusal = "no msb executable outside the folders shared with bots: Household runs no msb command";
-  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb: async (args) => { asked.push(args); throw new Error(refusal); } });
+  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(), msb: async (args) => { asked.push(args); throw new Error(refusal); } });
   expect(findings).toContainEqual({ ok: false, text: `microsandbox: ${refusal}` });
   expect(asked).toEqual([["--version"]]);
 });
@@ -391,12 +379,23 @@ test("a feature that is an installed plugin's switch: known while the config wan
   mkdirSync(join(paths.stateDir, "plugins", "notes"), { recursive: true });
   writeFileSync(join(paths.stateDir, "plugins", "notes", "package.json"), JSON.stringify(own("notes", "Notes")));
   const bundled = [{ manifest: own("mail", "Mail", { defaultEnabled: true }), load: async () => ({}) }];
-  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb, bundled });
+  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(), msb, bundled });
   const features = findings.filter((finding) => finding.warning && finding.text.includes("feature")).map((finding) => finding.text);
   expect(features).toEqual([
     "workspace work: feature 'notes' is plugin Notes's switch; the plugin is off: it is kept as written, and applies once the plugin is on",
     "workspace work: feature 'teleport' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored",
   ]);
+});
+
+test("the bundled plugins' switches as v0.21.0's `house features` wrote them (memory: true): known while on, said to be the plugin's while off", async () => {
+  const { paths, config } = await setup(healthy);
+  await house(config);
+  await config.setHouseFeatures("work", { features: { memory: true, httpChannels: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }, ["memory", "httpChannels"]);
+  const featureWarnings = async () => (await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb })).filter((finding) => finding.warning && finding.text.includes("feature")).map((finding) => finding.text);
+  expect(await featureWarnings()).toEqual([]);
+  writeFileSync(paths.configFile, `plugins:\n  memory:\n    enabled: false\n${await Bun.file(paths.configFile).text()}`);
+  chmodSync(paths.configFile, 0o600);
+  expect(await featureWarnings()).toEqual(["workspace work: feature 'memory' is plugin Memory's switch; the plugin is off: it is kept as written, and applies once the plugin is on"]);
 });
 
 test("an HTTP endpoint with no daemon to ask: read as the bundled HTTP channel plugin reads it while the config wants it on; off, it and its owner are said to need it", async () => {
@@ -448,7 +447,7 @@ test("a bundled messenger plugin's doctor check of its own channels: static, tol
     activate: () => undefined,
   };
   const manifest = { name: "household-plugin-rooms", version: "1.0.0", type: "module", household: { id: "rooms", label: "Rooms", description: "Rooms.", entry: { daemon: "./daemon.ts" }, grants: ["messenger"], provides: { platforms: ["room"], channelKinds: ["room-chat", "vault-chat"] }, defaultEnabled: true } };
-  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb, bundled: [{ manifest, load: async () => module }] });
+  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(), msb, bundled: [{ manifest, load: async () => module }] });
   const vault = findings.find((finding) => finding.text.startsWith("channel Vault of workspace work: "));
   expect(vault?.text).toBe('channel Vault of workspace work: its path "" is fine; was it [redacted]?');
   expect(told.at(-1)).toMatchObject({ chat: "" });
@@ -469,7 +468,7 @@ test("a bundled messenger plugin's doctor check of its own channels: static, tol
   // The plugin off: its check is not run (its channels are said to need it instead).
   writeFileSync(paths.configFile, `${await Bun.file(paths.configFile).text()}plugins:\n  rooms: {enabled: false}\n`);
   const asked = told.length;
-  const off = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb, bundled: [{ manifest, load: async () => module }] });
+  const off = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(), msb, bundled: [{ manifest, load: async () => module }] });
   expect(told.length).toBe(asked);
   expect(off.some((finding) => finding.text.includes("could not check it") || finding.text.includes("has no owner"))).toBe(false);
   expect(off.some((finding) => finding.text.startsWith("channel Lobby of workspace work: unavailable: it needs plugin Rooms"))).toBe(true);

@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { buildWebBundle, writeWebBundle } from "../src/infra/web-bundle";
 import pkg from "../package.json" with { type: "json" };
 import { MICROSANDBOX_VERSION } from "../src/infra/microsandbox-runtime";
-import { RELEASE_BUILD_ENV, releaseBuildArgv } from "./release-build-flags";
+import { packRelease, RELEASE_BUILD_ENV, releaseBuildArgv } from "./release-build-flags";
 import { compileWithLock, releaseLock } from "./image-lock";
 import { IMAGE_REGISTRY } from "../src/app/agent-images";
 import { knownAgents } from "../src/app/agents";
@@ -90,6 +90,5 @@ cpSync(join(root, "src", "builtin-skills"), join(out, "share", "builtin-skills")
 await writeWebBundle(await buildWebBundle(join(root, "web", "index.html")), join(out, "share", "web"));
 
 run(["chmod", "755", join(out, "bin", "house"), join(out, "bin", "codex")]);
-// macOS tar would add its extended attributes, which Linux tar warns about.
-run(["tar", ...(process.platform === "darwin" ? ["--no-xattrs", "--no-mac-metadata"] : []), "-czf", `${name}.tar.gz`, name], dist);
+packRelease(dist, name);
 console.log(`dist/${name}.tar.gz`);

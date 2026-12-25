@@ -1,6 +1,6 @@
 import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
@@ -37,7 +37,8 @@ test("dedicated valid login attaches without running Codex, stores only an accou
   const setup = setupLogin();
   const home = join(setup.root, "subscription");
   mkdirSync(home, { recursive: true });
-  writeFileSync(join(home, "auth.json"), JSON.stringify(credential()), { mode: 0o644 });
+  writeFileSync(join(home, "auth.json"), JSON.stringify(credential()));
+  chmodSync(join(home, "auth.json"), 0o644); // a umask would narrow a creation mode
   setup.fake(`throw new Error('must not start');`);
   const result = await setup.run();
   expect(result.code).toBe(0);

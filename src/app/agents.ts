@@ -413,10 +413,13 @@ export function typedKeyProblem(agents: Agents, value: string): string | undefin
   const typed = value.trim();
   const marked = subscriptionOf(agents, { value: typed });
   if (marked) return `that value is how Household refers to a ${marked.marker.label} it keeps itself, not a key: sign in through Household instead (on the Keys page of the admin, or with the sign-in command \`house help\` lists)`;
+  const placeholder = "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself";
   for (const agent of agents.values()) {
+    // One made per account is no value the harness takes as a key: asked before its acceptance is.
+    if (agent.isPlaceholder?.(typed)) return placeholder;
     for (const provider of agent.providers) {
       const use = agent.useKey(provider, typed);
-      if (!("problem" in use) && Object.values(use.env).includes(typed)) return "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself";
+      if (!("problem" in use) && Object.values(use.env).includes(typed)) return placeholder;
     }
   }
   return undefined;
