@@ -58,13 +58,16 @@ export function scoutVmSecret(secrets: readonly Secret[], key: CapabilityKey & {
 }
 
 export const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
-// What Household or an agent sets in a pet's VM itself, or what would reroute or untrust its traffic.
-const RESERVED_ENV = /^(PATH|HOME|USER|SHELL|LANG|TERM|PWD|HOSTNAME|.*_PROXY|SSL_CERT_.*|NODE_EXTRA_CA_CERTS|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|HOUSEHOLD_.*|ANTHROPIC_.*|CLAUDE_.*|OPENAI_.*|CODEX_.*)$/;
+// What Household sets in a pet's VM itself, or what would reroute or untrust its traffic.
+const RESERVED_ENV = /^(PATH|HOME|USER|SHELL|LANG|TERM|PWD|HOSTNAME|.*_PROXY|SSL_CERT_.*|NODE_EXTRA_CA_CERTS|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|HOUSEHOLD_.*)$/;
 
-/** Why `name` cannot be a secret's variable, or undefined. */
-export function envProblem(name: string): string | undefined {
+/**
+ * Why `name` cannot be a secret's variable, or undefined. `reserved`: the prefixes the harnesses keep for themselves
+ * (`AgentAdapter.reservedEnv`), besides Household's own names.
+ */
+export function envProblem(name: string, reserved: readonly string[]): string | undefined {
   if (!ENV_NAME.test(name)) return "an environment variable: A–Z, 0–9 and _, not starting with a digit";
-  if (RESERVED_ENV.test(name)) return `${name} is set by Household or the agent itself`;
+  if (RESERVED_ENV.test(name) || reserved.some((prefix) => name.startsWith(prefix))) return `${name} is set by Household or the agent itself`;
   return undefined;
 }
 

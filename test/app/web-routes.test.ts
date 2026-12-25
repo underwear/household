@@ -19,7 +19,7 @@ import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents } from "../../src/app/agents";
+import { knownAgents, reservedEnvOf } from "../../src/app/agents";
 import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
 import { channelChecks, fieldRefusal, messengerSetup } from "../../src/app/channel-fields";
 import { ConfigInvalid } from "../../src/infra/config-schema";
@@ -110,7 +110,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   let applyHold: Promise<void> | undefined;
   let statesError: Error | undefined;
   // The HTTP channel plugin on, as a daemon has it by default: its kind, platform, token check and kept switch.
-  const store = new ConfigStore(configFile, withHttpKinds, configCheck(knownAgents(), HOST, withHttpPlatforms));
+  const store = new ConfigStore(configFile, withHttpKinds, reservedEnvOf(), configCheck(knownAgents(), HOST, withHttpPlatforms));
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
   const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
@@ -298,6 +298,8 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
     channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, telegramPrivate, httpEndpoint, slackPrivate, webChat].map(({ schema: _schema, ...spec }) => spec),
     platforms: [telegram, http, slack, web].map(({ valid: _valid, botOf: _bot, ...spec }) => spec), // its checks stay on the server
     providers: ["anthropic", "openai"],
+    // What the harnesses keep for themselves: the forms refuse a secret's variable among them as the server does.
+    reservedEnv: ["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_"],
     noteMax: 200,
     host: HOST, // the most one pet may be given
   });

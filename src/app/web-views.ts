@@ -41,6 +41,8 @@ export interface MeView {
   platforms: PlatformView[];
   /** The providers a key may be of. */
   providers: readonly Provider[];
+  /** Environment variable name prefixes the harnesses keep for themselves: no secret may take one (`envProblem`). */
+  reservedEnv: readonly string[];
   /** How long a note (an owner's, a channel's, a key's) may be. */
   noteMax: number;
   /** The machine's CPUs and memory: the most one pet may be given, and what all of them share. */

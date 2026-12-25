@@ -6,15 +6,15 @@ import { keyViews, petKeys } from "../../src/app/keys";
 import { SubscriptionKeys, type Keeper } from "../../src/app/subscription-keys";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
 import type { Household } from "../../src/core/household";
-import { tempDir } from "../helpers";
+import { fakeSourceUse, tempDir } from "../helpers";
 
 // Harnesses of no vendor: what Household does with a marker is what its adapter declares, never its prefix.
 const base = knownAgents().get("claude-code-tmux")!;
 const account = (prefix: string) => (value: string) => value.startsWith(prefix) && value.length > prefix.length ? value.slice(prefix.length) : undefined;
-const waits: AgentAdapter = { ...base, name: "waits", subscription: { prefix: "wait-signin:", account: account("wait-signin:"), label: "Fake sign-in", withoutToken: "empty" } };
-const refuses: AgentAdapter = { ...base, name: "refuses", subscription: { prefix: "refuse-signin:", account: account("refuse-signin:"), label: "Fake subscription", withoutToken: "refuse" } };
-const third: AgentAdapter = { ...base, name: "third", subscription: { prefix: "third-signin:", account: account("third-signin:"), label: "Third sign-in", withoutToken: "empty" } };
-const plain: AgentAdapter = { ...base, name: "plain", subscription: undefined };
+const waits: AgentAdapter = { ...base, name: "waits", accepts: [fakeSourceUse("waits", { prefix: "wait-signin:", account: account("wait-signin:"), label: "Fake sign-in" }, "empty")] };
+const refuses: AgentAdapter = { ...base, name: "refuses", accepts: [fakeSourceUse("refuses", { prefix: "refuse-signin:", account: account("refuse-signin:"), label: "Fake subscription" }, "refuse")] };
+const third: AgentAdapter = { ...base, name: "third", accepts: [fakeSourceUse("third", { prefix: "third-signin:", account: account("third-signin:"), label: "Third sign-in" }, "empty")] };
+const plain: AgentAdapter = { ...base, name: "plain", accepts: undefined };
 const agents = new Map([[waits.name, waits], [refuses.name, refuses], [third.name, third], [plain.name, plain]]);
 
 const keys = [
@@ -27,7 +27,7 @@ const use: KeyUse = { kind: "sign-in", env: {}, wire: [{ target: { host: "api.ex
 const placed = (agent: AgentAdapter, key: string): PlacedPet => ({ house: "work", pet: key, agent, key, keyUse: use, model: "opus" });
 
 test("a key names a sign-in when its value starts with an adapter's marker, which also reads its account", () => {
-  expect(subscriptionOf(agents, keys[0]!)).toEqual({ agent: waits, marker: waits.subscription!, account: "org-1" });
+  expect(subscriptionOf(agents, keys[0]!)).toEqual({ agent: waits, marker: waits.accepts![0]!.marker, account: "org-1" });
   expect(subscriptionOf(agents, keys[1]!)).toMatchObject({ agent: refuses, account: "acct-1" });
   // The prefix decides, as before: a malformed account is still a marker, never a credential.
   expect(subscriptionOf(agents, { value: "wait-signin:" })).toMatchObject({ agent: waits, account: undefined });
@@ -37,7 +37,7 @@ test("a key names a sign-in when its value starts with an adapter's marker, whic
 
 test("a sign-in belongs to the source whose marker it is: another harness's marker is not one, whatever it declares", () => {
   // As the daemon and a source ask it, for a sign-in's refusal and its reminders.
-  const sourceOf = (agent: AgentAdapter) => ({ provider: "anthropic", marker: agent.subscription! });
+  const sourceOf = (agent: AgentAdapter) => ({ provider: "anthropic", marker: agent.accepts![0]!.marker });
   expect(keys.filter((key) => namesSource(sourceOf(waits), key)).map(({ name }) => name)).toEqual(["wait"]);
   expect(keys.filter((key) => namesSource(sourceOf(third), key)).map(({ name }) => name)).toEqual(["third"]);
   // A key of another provider is never its sign-in.

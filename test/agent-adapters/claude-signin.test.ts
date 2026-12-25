@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
-import { placedKeyUse } from "../../src/core/agent";
+import { keyUse, placedKeyUse } from "../../src/core/agent";
 import {
   checkCode, credentialsFile, finishLogin, parseCredentials, parseSigninMarker, parseStatus, renew, SIGNIN_SCOPES, startLogin,
   type ClaudeCredentials, type VmExec,
@@ -30,7 +30,7 @@ test("a sign-in key is a reference: the bot gets a placeholder and the sign-in's
   expect(parseSigninMarker("claude-signin:org-1")).toBe("org-1");
   expect(parseSigninMarker("claude-signin:../x")).toBeUndefined();
   expect(parseSigninMarker("sk-ant-oat01-x")).toBeUndefined();
-  const use = claudeCodeTmux.useKey("anthropic", "claude-signin:org-1");
+  const use = keyUse(claudeCodeTmux, "anthropic", "claude-signin:org-1");
   if ("problem" in use) throw new Error(use.problem);
   expect(use).toMatchObject({ kind: "sign-in", accountConnectors: true, env: { CLAUDE_CODE_OAUTH_SCOPES: SIGNIN_SCOPES } });
   expect(use.env.CLAUDE_CODE_OAUTH_TOKEN).not.toContain("org-1");
@@ -40,7 +40,7 @@ test("a sign-in key is a reference: the bot gets a placeholder and the sign-in's
   expect(placedKeyUse(use, claudeCodeTmux, {}, false).wire.map(({ target }) => target.host)).toEqual(["api.anthropic.com"]);
   expect(placedKeyUse(use, claudeCodeTmux, { claudeAiConnectors: "true" }, true).wire.map(({ target }) => target.host)).toEqual(["api.anthropic.com"]);
   // A pasted token stays inference-only: no scopes claude could read connectors from.
-  const token = claudeCodeTmux.useKey("anthropic", "sk-ant-oat01-x");
+  const token = keyUse(claudeCodeTmux, "anthropic", "sk-ant-oat01-x");
   if ("problem" in token) throw new Error(token.problem);
   expect(token.accountConnectors).toBeUndefined();
   expect(token.env.CLAUDE_CODE_OAUTH_SCOPES).toBeUndefined();

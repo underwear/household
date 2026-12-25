@@ -18,7 +18,8 @@ const agent: AgentAdapter = {
   models: ["small", "big"],
   defaultModel: "small",
   providers: ["anthropic"],
-  useKey: () => ({ kind: "test", env: {}, wire: [] }),
+  keys: [{ provider: "anthropic", kind: "test", match: { prefix: "" }, env: {}, wire: [] }],
+  keyProblem: "not a key",
   credentialHeaders: [],
   async isReady(exec, mode) {
     const { output } = await exec(["screen"]);

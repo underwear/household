@@ -68,7 +68,7 @@ export interface ChatLimits {
   stopWaitMs: number;
 }
 
-/** How long a pet's dialog waits for the person. Its agent's own limit must be longer (claude's hook timeout). */
+/** How long a pet's dialog waits for the person, at most: less when its harness's own limit is shorter (`dialogLimit`). */
 export const DIALOG_WAIT_MS = 30 * 60_000;
 
 const LIMITS: ChatLimits = {
@@ -1100,11 +1100,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
 
   /**
    * A dialog of the pet's agent, put to the person in its conversation or at its home (`household`); resolves to their
-   * answer (see `Dialogs.ask`). Undefined, so the dialog stays in the pet's session, when the pet has no chat or asks
-   * too often; then the person is told (now and then) that something waits in the terminal. Refused, with why, when
-   * there is nowhere to put it.
+   * answer (see `Dialogs.ask`), waiting `limitMs` at most (its harness's own limit, before). Undefined, so the dialog
+   * stays in the pet's session, when the pet has no chat or asks too often; then the person is told (now and then) that
+   * something waits in the terminal. Refused, with why, when there is nowhere to put it.
    */
-  async ask(house: string, pet: string, dialog: DialogQuestion, signal?: AbortSignal): Promise<DialogAnswer | undefined> {
+  async ask(house: string, pet: string, dialog: DialogQuestion, signal?: AbortSignal, limitMs?: number): Promise<DialogAnswer | undefined> {
     const { found } = this.channels.spotsOf(house, pet);
     const name = `${house}/${pet}`;
     // Where it is put, decided now (the hook's turn): a turn that starts while it waits for its budget never moves it.
@@ -1126,7 +1126,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       }
       return undefined;
     }
-    const waitMs = permission ? this.limits.permissionWaitMs : this.limits.dialogWaitMs;
+    const waitMs = Math.min(permission ? this.limits.permissionWaitMs : this.limits.dialogWaitMs, limitMs ?? Infinity);
     const board = this.board(house, pet, at);
     try {
       const answer = await this.dialogs.ask({ pet: name, title: petDisplay(found), board, waitMs }, dialog, signal);

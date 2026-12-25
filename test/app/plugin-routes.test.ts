@@ -37,7 +37,7 @@ function setup() {
   const stateDir = tempDir();
   const configFile = join(tempDir(), "household.yaml");
   writeFileSync(configFile, "# my household\nplugins:\n  other: {x: 1} # someone else's\n");
-  const config = new ConfigStore(configFile, knownChannelKinds);
+  const config = new ConfigStore(configFile, knownChannelKinds, []);
   const store = new SqliteStore(":memory:");
   const marker = new StartMarker(markerPath(stateDir));
   const host = new PluginHost({
@@ -115,7 +115,7 @@ test("turned on but not running: a restart asked for, or a failure, is said so, 
 test("house plugin disable with Household stopped turns it off in household.yaml, comments kept", async () => {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "# mine\nplugins:\n  notes:\n    enabled: true # on for now\n");
-  const config = new ConfigStore(paths.configFile, knownChannelKinds);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
   expect(await runPlugins(paths, config, "plugin", ["disable", "notes"], {})).toBe(true);
   expect(readFileSync(paths.configFile, "utf8")).toBe("# mine\nplugins:\n  notes:\n    enabled: false # on for now\n");
   await expect(runPlugins(paths, config, "plugin", ["disable", "Bad Id"], {})).rejects.toThrow("is not a plugin's id");

@@ -22,8 +22,8 @@ export function parseSigninMarker(value: string): string | undefined {
   return /^[A-Za-z0-9_-]{1,128}$/.test(org) ? org : undefined;
 }
 
-/** How the harness tells a key of a sign-in Household holds from a credential (`AgentAdapter.subscription`). */
-export const SIGNIN_MARKER: SubscriptionMarker = { prefix: SIGNIN_PREFIX, account: parseSigninMarker, label: "Claude sign-in", withoutToken: "empty" };
+/** How a key of a sign-in Household holds is told from a credential (the source's marker, `SourceUse.marker`). */
+export const SIGNIN_MARKER: SubscriptionMarker = { prefix: SIGNIN_PREFIX, account: parseSigninMarker, label: "Claude sign-in" };
 
 /** The scopes a bot's claude is told its token has (`CLAUDE_CODE_OAUTH_SCOPES`): enough for claude.ai connectors. */
 export const SIGNIN_SCOPES = "user:inference user:mcp_servers";
