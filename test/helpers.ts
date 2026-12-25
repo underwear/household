@@ -1,6 +1,6 @@
 import { afterAll } from "bun:test";
-import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { channelKey, inboxKey, parsePlaceKey, petPlaceKey } from "../src/core/channels";
 import type { Clock } from "../src/core/clock";
@@ -23,7 +23,33 @@ for (const name of Object.keys(process.env)) {
 // Linux runners: so the hook only moves it aside (one rename, whatever its size) and a process of its own removes it,
 // not waited for. Where that cannot start, it is removed here, as before.
 const root = mkdtempSync(join(tmpdir(), "household-test-"));
-afterAll(() => removeAside(root));
+
+// Tests must not write into the home folder of whoever runs them either: its ~/.codex or ~/.claude holds a real
+// sign-in. What the tests start with this environment (node:child_process, or Bun.spawn given `{ ...process.env }`)
+// gets a home of the run's own instead, and no Codex, Claude or XDG folder of the machine's. Bun's os.homedir() and a
+// Bun.spawn without `env` keep the home the run started with, so the guard below fails the run when anything appeared
+// in that real home. The opt-in end-to-end tests drive the machine's own Docker, microsandbox and Claude, which need
+// its home: those runs keep it, unguarded.
+const testHome = join(root, "home");
+const realHome = homedir();
+const keepsRealHome = ["E2E_MICROVM", "E2E_CLAUDE_TMUX", "HOUSEHOLD_NATIVE_ADAPTER_SMOKE"].some(name => process.env[name]);
+const realHomeBefore = keepsRealHome ? undefined : homeEntries(realHome);
+if (!keepsRealHome) {
+  mkdirSync(testHome, { recursive: true });
+  process.env.HOME = testHome;
+  for (const name of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) delete process.env[name];
+}
+
+afterAll(() => {
+  removeAside(root);
+  if (!realHomeBefore) return;
+  const added = [...homeEntries(realHome)].filter(name => !realHomeBefore.has(name));
+  if (added.length > 0) throw new Error(`The tests created ${added.map(name => join(realHome, name)).join(", ")} in the real home folder: give the code under test a tempDir() (or a home from tempDir()) instead`);
+});
+
+function homeEntries(home: string): Set<string> {
+  try { return new Set(readdirSync(home)); } catch { return new Set(); }
+}
 
 /** `dir` gone from where it was at once (renamed aside), and removed by an `rm -rf` this process does not wait for. */
 export function removeAside(dir: string): void {
@@ -38,7 +64,7 @@ export function removeAside(dir: string): void {
 
 /** A fresh temp dir, removed after the test run (`--rerun-each` runs the global afterAll between reruns: made again). */
 export function tempDir(): string {
-  mkdirSync(root, { recursive: true });
+  mkdirSync(keepsRealHome ? root : testHome, { recursive: true });
   return mkdtempSync(join(root, "t-"));
 }
 
