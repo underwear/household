@@ -3097,6 +3097,9 @@ export async function startDaemon(deps: DaemonDeps) {
       strayError: (id: string, ref: string | undefined) => { void enqueue(() => plugins.strayError(id, ref)).catch(() => {}); },
     },
     async stop() {
+      // No sign-in renewal starts from here: the wait below is for those already under way, and nothing would wait for
+      // one that started during it.
+      subscriptionKeys.closeRenewals();
       harnessWatch?.stop();
       sideworkers.stop();
       await scouts.stop();

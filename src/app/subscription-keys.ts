@@ -24,6 +24,8 @@ export class SubscriptionKeys {
   private readonly ended = new Set<string>();
   /** Who waits for no renewal of any key to be under way (`settled`). */
   private readonly quiet = new Set<() => void>();
+  /** Whether a keeper may start a renewal (`KeeperOptions.mayRenew`): no longer once a stop has begun. */
+  private renewalsOpen = true;
 
   constructor(
     private readonly directory: string,
@@ -90,7 +92,7 @@ export class SubscriptionKeys {
       const own = byHarness.get(harness);
       if (!own?.length) continue;
       const ended = (name: string) => { if (!(active && this.live !== tokens) && !tokens.has(name)) this.ended.add(name); };
-      try { started.push(await keeper({ keys: own, log: this.log, onToken, renewing, ended })); }
+      try { started.push(await keeper({ keys: own, log: this.log, onToken, renewing, ended, mayRenew: () => this.renewalsOpen })); }
       catch {
         // Fixed words: what a keeper says may quote a store.
         this.log(`the sign-ins of harness ${harness} could not be checked; their bots wait for the next reload`);
@@ -127,6 +129,12 @@ export class SubscriptionKeys {
     this.renewals.clear();
     this.hushed();
   }
+
+  /**
+   * No keeper starts a renewal from now on (`KeeperOptions.mayRenew`): a stop closes it first, then waits for the
+   * renewals under way (`settled`), so none starts during that wait that nothing would wait for.
+   */
+  closeRenewals(): void { this.renewalsOpen = false; }
 
   /**
    * Resolves once no renewal of any key is under way (each one a keeper said started has its outcome), at once when

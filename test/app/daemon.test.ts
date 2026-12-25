@@ -4797,7 +4797,7 @@ test("one that may no longer be started by the time its start's turn comes on th
   } finally { await daemon.stop(); }
 });
 
-test("a stop waits for a sign-in renewal under way, whichever harness's keeper runs it (one with no jobs of its own to wait on), before it stops anything", async () => {
+test("a stop waits for a sign-in renewal under way, whichever harness's keeper runs it (one with no jobs of its own to wait on), and lets none start meanwhile", async () => {
   const { config, runtime, deps } = setup();
   runtime.output = () => READY;
   const agents = new Map(knownAgents()).set("tester", tester("refuse"));
@@ -4808,10 +4808,13 @@ test("a stop waits for a sign-in renewal under way, whichever harness's keeper r
   await config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
   await connect(config, "work");
   const daemon = await startDaemon({ ...deps, agents, keepers });
+  expect(keeper!.mayRenew!()).toBe(true);
   keeper!.renewing!("sub", true); // it has handed the refresh token in: its new tokens are the only live ones until saved
   let stopped = false;
   const stopping = daemon.stop().then(() => { stopped = true; });
   try {
+    // From the stop's first step no renewal starts (none would be waited for); the one under way is.
+    expect(keeper!.mayRenew!()).toBe(false);
     await Bun.sleep(500);
     expect(stopped).toBe(false);
   } finally { keeper!.renewing!("sub", false); }

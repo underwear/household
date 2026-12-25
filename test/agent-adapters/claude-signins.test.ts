@@ -95,6 +95,19 @@ test("keeping sign-ins: the first look publishes what there is without a VM; a d
   keeper.stop();
 });
 
+test("once Household is stopping (mayRenew false) a due token boots no renewal VM, logs no failure and schedules nothing", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  const vm = renewingVm(credentials("new", Date.now() + 8 * HOUR));
+  const logs: string[] = [];
+  const renewing: string[] = [];
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, log: (text) => logs.push(text), renewing: (name, underway) => renewing.push(`${name} ${underway}`), mayRenew: () => false }, { store, state: new SigninState(), launch: vm.launch });
+  await Bun.sleep(1300); // its timer's renewal, refused at the gate
+  expect([vm.used.launched, logs, renewing]).toEqual([0, [], ["claude true", "claude false"]]);
+  expect((await store.credentials("claude")).refreshToken).toBe("sk-ant-ort01-old");
+  keeper.stop();
+});
+
 test("a token that runs out while a failed renewal backs off is withdrawn as it does and renewed at once, not when the backoff ends", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));
   await store.save("claude", credentials("old", Date.now() + 1500), account);

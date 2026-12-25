@@ -169,6 +169,8 @@ export interface CodexRefreshOptions {
   log?: (text: string) => void;
   /** A refresh of the key's store started (`true`) or has its outcome (`false`): `KeeperOptions.renewing`. */
   renewing?: (name: string, underway: boolean) => void;
+  /** Whether a refresh may start now (false once Household is stopping): `KeeperOptions.mayRenew`. */
+  mayRenew?: () => boolean;
 }
 
 /** By store (its home): refreshes that failed in a row, and when the next may run. */
@@ -305,6 +307,8 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
         // it waits for it, whatever its store holds.
         const lapsed = own.some(({ name }) => published.get(name) !== undefined && !tokens.get(name));
         if (due() && (!failed || now() >= failed.retryAt || lapsed)) {
+          // Household is stopping: no refresh starts (the stop waits only for those under way), nothing is scheduled.
+          if (options.mayRenew?.() === false) return;
           for (const { name } of own) { renewing.push(name); options.renewing?.(name, true); }
           // Codex's account/read can answer even when its refresh failed: whether the store is still due tells.
           try { await refresh(home); } catch { /* judged by the store below */ }
