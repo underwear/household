@@ -68,7 +68,10 @@ test("the catalog is only what is declared: a provider once (its first harness),
   // Every source's sign-in is offered whatever harness is on (p6-design.md A.2.5): one of a provider no harness offers
   // brings its provider, as its service, its harness named by its label.
   expect(providers.map(({ id, harness, harnessLabel }) => [id, harness, harnessLabel])).toEqual([["p", "h1", "One"], ["q", "h2", "Two"], ["r", "h5", "h5 (off)"]]);
-  expect(methods.map((method) => [method.id, method.provider])).toEqual([["s1", "p"], ["s-other", "q"], ["s-unused", "p"], ["s-alone", "r"]]);
+  // Never under a provider another harness offers (s-other's q is h2's, s-unused's p is h1's).
+  expect(methods.map((method) => [method.id, method.provider])).toEqual([["s1", "p"], ["s-alone", "r"]]);
+  // Under its own harness's provider, though that harness accepts it not: offered.
+  expect(setupCatalog(harnesses, [{ ...sources[2]!, harness: "h1" }]).methods.map((method) => method.id)).toEqual(["s-unused"]);
   expect(methods.find((method) => method.id === "s-alone")!.steps[0]).toBe("Household starts h5 (off)'s own sign-in for you and shows its link.");
   expect(methods[0]!.steps[1]).toBe("Open the link, sign in to S and enter the code.");
 });

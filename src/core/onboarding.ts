@@ -129,8 +129,9 @@ function signinSteps(flow: "code" | "device", service: string, harness: string, 
 /**
  * What setup offers, from the declarations: each harness's providers (the first harness of a provider runs its keys),
  * and for each, the sign-ins of the sources the harness accepts (recommended first, as declared), then its pasted keys.
- * Every other source's sign-in comes after, whatever harness is on (p6-design.md A.2.5), under its provider (offered as
- * its source's service when no harness given offers it), its steps naming its harness by `label`.
+ * Every other source's sign-in comes after, whatever harness is on (p6-design.md A.2.5), under its provider: offered as
+ * its source's service when no harness given offers it, never under a provider another harness offers; its steps name
+ * its harness by `label`.
  */
 export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonly SetupSource[], label: (harness: string) => string = (harness) => harness): SetupCatalog {
   const providers: ProviderOption[] = [];
@@ -162,7 +163,10 @@ export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonl
   }
   for (const source of sources) {
     if (!offersSignin(source) || methods.some((method) => method.id === source.id)) continue;
-    if (!providers.some((each) => each.id === source.provider)) providers.push({ id: source.provider, label: source.service, description: source.setup.description, harness: source.harness, harnessLabel: label(source.harness) });
+    // Under a provider another harness offers, it would read as that harness's: offered only under its own harness's.
+    const offered = providers.find((each) => each.id === source.provider);
+    if (offered && offered.harness !== source.harness) continue;
+    if (!offered) providers.push({ id: source.provider, label: source.service, description: source.setup.description, harness: source.harness, harnessLabel: label(source.harness) });
     methods.push(signin(source, label(source.harness)));
   }
   return { providers, methods };
