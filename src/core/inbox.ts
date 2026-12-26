@@ -27,13 +27,39 @@ export class PetInbox {
   /** Ids of messages no later one may join: boundaries the queue does not show (`close`). */
   private readonly closed = new Set<number>();
   private readonly catchup = new Set<number>();
+  /**
+   * The origins held now (p5-design.md §3.4, N1): their plugin is off or failed. Their messages stay waiting, in place,
+   * and `next` passes over them: none is handed out, and none stands at the head for what waits behind it.
+   */
+  private readonly held = new Set<string>();
 
   get activity(): Activity {
     return this.dialog ? "dialog" : this.current;
   }
 
+  /** Everything waiting, held messages included (what status and log lines count). */
   get size(): number {
     return this.waiting.length;
+  }
+
+  /** What waits and may go: the messages of an origin not held (what a retry or a flush is scheduled for). */
+  get deliverable(): number {
+    return this.held.size === 0 ? this.waiting.length : this.waiting.filter((message) => !this.held.has(message.origin)).length;
+  }
+
+  /** Holds the messages of `origin`: they stay waiting, and nothing of them is handed out until `release`. */
+  hold(origin: string): void {
+    this.held.add(origin);
+  }
+
+  /** Lets the messages of `origin` go again, in their places. */
+  release(origin: string): void {
+    this.held.delete(origin);
+  }
+
+  /** Whether any of these is of an origin held now (picked before it was held: not to be handed out). */
+  masks(messages: readonly Pick<Message, "origin">[]): boolean {
+    return this.held.size > 0 && messages.some(({ origin }) => this.held.has(origin));
   }
 
   /** What waits now, in order (a copy). */
@@ -93,30 +119,46 @@ export class PetInbox {
 
   /**
    * The messages to deliver now, together: the first waiting one, and those right behind it that join it, at
-   * most `max`. None while a dialog is open. They stay queued until `delivered()`.
+   * most `max`. None while a dialog is open. They stay queued until `delivered()`. Messages of a held origin are
+   * passed over as if they were not there (a boundary after one stays after the message before it).
    */
   next(max: number): Next {
-    const { waiting, closed } = this;
+    const { waiting, ends } = this.open();
     const first = waiting[0];
     if (this.dialog || !first || ((first.origin === "cron" || first.origin === "inbox") && this.current !== "idle")) return { messages: [], complete: true };
     if (first.origin === "inbox" && this.catchup.has(first.id) && first.header && first.place) {
       const messages: Message[] = [];
       const groups = new Set<string>();
-      for (const message of waiting) {
+      for (const [i, message] of waiting.entries()) {
         if (message.origin !== "inbox" || !message.header || message.place !== first.place || messages.length >= 500) break;
         const group = String(message.header.channel.meta?.inbox ?? message.header.from.id);
         if (!groups.has(group) && groups.size >= 30) break;
         groups.add(group); messages.push(message);
-        if (closed.has(message.id)) break;
+        if (ends(i)) break;
       }
       return { messages, complete: true, digest: true };
     }
-    const ends = (i: number) => closed.has(waiting[i]!.id); // a boundary right after message i
     let count = 1;
     while (count < max && count < waiting.length && !ends(count - 1) && joins(first, waiting[count]!)) count += 1;
     // Nothing more can join: it is full, something else waits behind it, a boundary closed it, or it is no batch.
     const blocked = count === max || count < waiting.length || ends(count - 1) || !batchable(first);
     return { messages: waiting.slice(0, count), complete: blocked };
+  }
+
+  /**
+   * What waits and may go, in order (the whole queue while nothing is held), and whether a boundary follows its message
+   * `i` (`close`): one after a held message is after the last message before it that may go.
+   */
+  private open(): { waiting: Message[]; ends: (i: number) => boolean } {
+    const { closed, held } = this;
+    if (held.size === 0) return { waiting: this.waiting, ends: (i) => closed.has(this.waiting[i]!.id) };
+    const waiting: Message[] = [];
+    const ends = new Set<number>();
+    for (const message of this.waiting) {
+      if (!held.has(message.origin)) waiting.push(message);
+      if (closed.has(message.id) && waiting.length > 0) ends.add(waiting.length - 1);
+    }
+    return { waiting, ends: (i) => ends.has(i) };
   }
 
   /** What waits now goes on its own, joined by nothing that comes later (e.g. after a message that was refused). */
