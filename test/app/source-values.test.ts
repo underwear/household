@@ -1,0 +1,314 @@
+import { expect, test } from "bun:test";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { knownAgents, placePets } from "../../src/app/agents";
+import { configCheck } from "../../src/app/kinds";
+import { petKeys } from "../../src/app/keys";
+import { SourceValues, type SourceProvider } from "../../src/app/source-values";
+import type { CredentialSourceContribution, SourceOut, SourceRef } from "../../src/core/plugin";
+import type { Household } from "../../src/core/household";
+import { ConfigStore } from "../../src/infra/config-store";
+import { pruneSecrets, writeSecrets } from "../../src/infra/secrets";
+import { withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
+import { VAULT_HOSTS } from "../plugins/fixture-source";
+import { tempDir } from "../helpers";
+
+/*
+ * `SourceValues` (p4-design.md §5.2): a source's secret resolved in its own workspace, each source told what to keep
+ * with a new generation; publications staged (redacted, the latest per ref), taken by the apply (never the marker), a
+ * file only once a value comes; the commit takes what is staged as of the commit (N4); a publication between reloads
+ * writes its file at once; a source turned off or failed withdrawn at once (N3). The gateway's side is
+ * test/infra/mitm-server.test.ts; the host's, test/app/plugin-sources.test.ts.
+ */
+
+const KEY = "sk-ant-oat01-source-values-test-key";
+const CONFIG = `version: 4\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude}\n  play:\n    network: {allow: []}\n    pets:\n      cat: {key: claude}\n`;
+const GH = "secret.work.gh";
+const REF: SourceRef = { target: "secret", house: "work", secret: "gh", account: "acct-1" };
+
+async function household(secrets: { house: string; name: string; value: string; hosts: string[]; header?: string }[]): Promise<Household> {
+  const path = join(tempDir(), "household.yaml");
+  writeFileSync(path, CONFIG);
+  const config = new ConfigStore(path, withHttpKinds, [], configCheck(knownAgents(), undefined, withHttpPlatforms));
+  for (const { house, name, value, hosts, header } of secrets) await config.addSecret(house, name, { value, hosts, env: `${name.toUpperCase()}_TOKEN`, ...(header ? { header } : {}) });
+  return config.load();
+}
+
+/** A source "vault" of plugin "vault" (its accounts by workspace), and the frame over it. */
+function frame(options: { accounts?: Map<string, string[]> } = {}) {
+  const directory = tempDir();
+  const lines: string[] = [];
+  const marks: { plugin: string; slot: string; value: string; expiresAt?: number }[] = [];
+  const keeps: { generation: number; refs: readonly SourceRef[]; out: SourceOut }[] = [];
+  const accounts = options.accounts ?? new Map([["work", ["acct-1", "acct-2"]], ["play", ["acct-9"]]]);
+  let now = 1_000_000;
+  const contribution: CredentialSourceContribution = {
+    id: "vault", flows: {},
+    accounts: (house) => (accounts.get(house) ?? []).map((id) => ({ id, account: id, accountId: id, services: [], writable: [] })),
+    keep: (generation, refs, out) => { keeps.push({ generation, refs, out }); },
+  };
+  const provider: SourceProvider = { plugin: "vault", pluginLabel: "Vault plugin", id: "vault", label: "Vault", hosts: VAULT_HOSTS, active: true, generation: 7, contribution, run: (_what, fn) => fn() };
+  const values = new SourceValues({
+    directory, sources: () => [provider],
+    log: { info: (text) => lines.push(`info: ${text}`), warn: (text) => lines.push(`warn: ${text}`) },
+    mark: (plugin, slot, value, expiresAt) => marks.push({ plugin, slot, value, ...(expiresAt === undefined ? {} : { expiresAt }) }),
+    now: () => now,
+  });
+  /** One apply as the daemon does it: prepare, the credentials, the gateway's files written and pruned, then the commit. */
+  const apply = (config: Household, between?: () => void) => {
+    const stage = values.prepare(config.houses);
+    const credentials = petKeys(placePets(knownAgents(), config).placed, config.keys, new Map(), config.houses, stage);
+    between?.();
+    writeSecrets(directory, credentials.secrets);
+    pruneSecrets(directory, Object.keys(credentials.secrets));
+    stage.commit(credentials);
+    return credentials;
+  };
+  const file = (name: string) => (existsSync(join(directory, name)) ? readFileSync(join(directory, name), "utf8") : undefined);
+  return { values, provider, directory, lines, marks, keeps, accounts, apply, file, tick: (ms: number) => { now += ms; } };
+}
+
+test("a source's secret: its staged value, never the marker; its rule managed, on the hosts both name; no file until a value comes, then at once", async () => {
+  const config = await household([
+    { house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com", "github.com"] },
+    { house: "work", name: "npm", value: "npm_literal-personal-token", hosts: ["registry.npmjs.org"] },
+  ]);
+  const f = frame();
+  const credentials = f.apply(config);
+  // Told what to keep: this workspace's secret, its account, a new generation.
+  expect(f.keeps.map(({ generation, refs }) => ({ generation, refs }))).toEqual([{ generation: 1, refs: [REF] }]);
+  // No value yet: no file, never the marker; the rule is built all the same (the gateway holds or refuses), only where
+  // the source may fill it.
+  expect(credentials.secrets).toEqual({ "key.claude": KEY, "secret.work.npm": "npm_literal-personal-token" });
+  const rules = credentials.pets.find(({ pet }) => pet === "sibling")!.credentials;
+  expect(rules.filter((rule) => rule.secret === GH)).toEqual([{ target: { host: "api.vault-fixture.com", port: 443 }, header: "authorization", prefix: "", secret: GH, strip: [], match: "household-secret-gh", managed: true }]);
+  expect(rules.find((rule) => rule.secret === "secret.work.npm")).toEqual({ target: { host: "registry.npmjs.org", port: 443 }, header: "authorization", prefix: "", secret: "secret.work.npm", strip: [], match: "household-secret-npm" });
+  expect(f.file(GH)).toBeUndefined();
+  expect(f.values.warnings()).toEqual(["secret work/gh: Vault gives values only for api.vault-fixture.com, uploads.vault-fixture.com: it is not filled in on github.com"]);
+  // A value comes: its file at once, redacted from then on (its own slot, its expiry).
+  f.keeps[0]!.out.publish(REF, "vault-token-one-0123456789", 2_000_000);
+  expect(f.file(GH)).toBe("vault-token-one-0123456789");
+  expect(f.marks).toEqual([{ plugin: "vault", slot: "source/vault/work/gh", value: "vault-token-one-0123456789", expiresAt: 2_000_000 }]);
+  // The marker is in no file, ever.
+  for (const name of readdirSync(f.directory)) expect(readFileSync(join(f.directory, name), "utf8")).not.toContain("household-source:");
+  // The next apply takes the value staged between reloads (it is not pruned).
+  f.keeps[0]!.out.publish(REF, "vault-token-two-0123456789");
+  const next = f.apply(config);
+  expect(next.secrets[GH]).toBe("vault-token-two-0123456789");
+  expect(f.file(GH)).toBe("vault-token-two-0123456789");
+  expect(f.keeps.map(({ generation }) => generation)).toEqual([1, 2]);
+});
+
+test("refs are the secret's own workspace's: another workspace's account is never served, a publication for it ignored, doctor says so", async () => {
+  const config = await household([
+    { house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] },
+    // The play workspace names work's account: not served there, whatever the source would give.
+    { house: "play", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] },
+    { house: "play", name: "odd", value: "household-source:Vault", hosts: ["api.vault-fixture.com"] },
+    { house: "play", name: "gone", value: "household-source:elsewhere:acct-9", hosts: ["api.vault-fixture.com"] },
+  ]);
+  const f = frame();
+  const credentials = f.apply(config);
+  expect(f.keeps[0]!.refs).toEqual([REF]);
+  const out = f.keeps[0]!.out;
+  out.publish({ target: "secret", house: "play", secret: "gh", account: "acct-1" }, "stolen-across-workspaces-0123");
+  out.publish({ target: "secret", house: "play", secret: "gh", account: "acct-1" }, "stolen-across-workspaces-0456");
+  expect(f.file("secret.play.gh")).toBeUndefined();
+  expect(credentials.secrets["secret.play.gh"]).toBeUndefined();
+  // Its rule is there (the placeholder is never sent unfilled): the gateway is told its source isn't available.
+  expect(credentials.pets.find(({ pet }) => pet === "cat")!.credentials.filter((rule) => rule.secret === "secret.play.gh")).toHaveLength(1);
+  expect(f.values.outlook("secret.play.gh")).toEqual({ ended: true });
+  expect(f.values.outlook("secret.play.odd")).toEqual({ ended: true });
+  expect(f.values.outlook("secret.play.gone")).toEqual({ ended: true });
+  expect(f.values.warnings()).toEqual([
+    "secret play/gh: it names an account of Vault that is not this workspace's: requests that carry it are refused",
+    "secret play/odd: its value names a credential source in a form Household can't read (household-source:<source>:<account>): requests that carry it are refused",
+    "secret play/gone: it comes from credential source elsewhere, which no plugin installed provides: requests that carry it are refused",
+  ]);
+  // Ignored, said once (never the value).
+  const ignored = f.lines.filter((line) => line.includes("what it gave was ignored"));
+  expect(ignored).toEqual(["warn: credential source Vault: what it gave was ignored: it was not asked to keep a value for that secret"]);
+  expect(JSON.stringify(f.lines)).not.toContain("stolen-across");
+  expect(f.marks).toEqual([]);
+});
+
+test("generations: a superseded out, an ended plugin run, a ref not handed, a value a header can't carry: each ignored, said once", async () => {
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const f = frame();
+  f.apply(config);
+  f.apply(config);
+  const [first, second] = f.keeps.map(({ out }) => out);
+  // The first generation's out, after the second committed: superseded.
+  first!.publish(REF, "late-from-generation-one-0123");
+  expect(f.file(GH)).toBeUndefined();
+  first!.renewing(REF, new Promise(() => {}));
+  expect(f.values.outlook(GH)).toEqual({});
+  // A value a header can't carry, or a marker, is refused.
+  second!.publish(REF, "two words");
+  second!.publish(REF, "household-source:vault:acct-2");
+  second!.publish(REF, "expired-already-0123456789", 999_999);
+  expect(f.file(GH)).toBeUndefined();
+  // A ref it was not handed (another secret, another account of its own workspace): ignored.
+  second!.publish({ ...REF, account: "acct-2" }, "not-handed-account-0123");
+  second!.publish({ ...REF, secret: "other" }, "not-handed-secret-0123");
+  second!.publish({ house: "work" } as SourceRef, "not-a-ref-at-all-0123");
+  expect(f.file(GH)).toBeUndefined();
+  // Its plugin's run ended (a new activation since): what the old run's out says is ignored.
+  f.provider.generation = 8;
+  second!.publish(REF, "from-an-ended-run-0123456");
+  expect(f.file(GH)).toBeUndefined();
+  f.provider.generation = 7;
+  second!.publish(REF, "the-current-token-0123456");
+  expect(f.file(GH)).toBe("the-current-token-0123456");
+  expect(f.lines.filter((line) => line.includes("ignored")).map((line) => line.replace(/^warn: credential source Vault: what it gave was ignored: /, ""))).toEqual([
+    "a later reload asked it again",
+    "a value it gave for secret work/gh was refused: it has spaces, line breaks or characters a header can't carry",
+    "a value it gave for secret work/gh was refused: it is a marker, not a value",
+    "a value it gave for secret work/gh had expired already",
+    "it was not asked to keep a value for that secret",
+    "its run is over",
+  ]);
+  for (const value of ["late-from", "two words", "expired-already", "not-handed", "from-an-ended"]) expect(JSON.stringify(f.lines)).not.toContain(value);
+});
+
+test("N4: the commit writes what is staged as of the commit: a value published between prepare and commit is never overwritten by an older one", async () => {
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const f = frame();
+  f.apply(config);
+  f.keeps[0]!.out.publish(REF, "token-a-0123456789");
+  // The next reload: its credentials are made with token A; token B comes while its policy is applied (after the
+  // credentials were made, before the gateway's files are written), so the files are first written with A.
+  const credentials = f.apply(config, () => { f.keeps[1]!.out.publish(REF, "token-b-0123456789"); });
+  expect(credentials.secrets[GH]).toBe("token-a-0123456789");
+  expect(f.file(GH)).toBe("token-b-0123456789");
+  // And a withdrawal meanwhile: the commit leaves no file.
+  f.apply(config, () => { f.keeps[2]!.out.withdraw(REF); });
+  expect(f.file(GH)).toBeUndefined();
+  expect(f.lines).toContain("warn: secret work/gh: its value from Vault was withdrawn: requests that carry it are answered without it until a new one comes");
+});
+
+test("withdrawal: a plugin turned off or failed has its values dropped and files deleted at once; requests told its source isn't available; on again, it counts from its next keep", async () => {
+  const config = await household([
+    { house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] },
+    { house: "work", name: "npm", value: "npm_literal-personal-token", hosts: ["registry.npmjs.org"] },
+  ]);
+  const f = frame();
+  f.apply(config);
+  const out = f.keeps[0]!.out;
+  out.publish(REF, "vault-token-live-0123456");
+  expect(f.file(GH)).toBe("vault-token-live-0123456");
+  f.values.ended("vault", "off");
+  expect(f.file(GH)).toBeUndefined();
+  expect(f.values.outlook(GH)).toEqual({ ended: true });
+  expect(f.lines).toContain("warn: plugin Vault plugin: turned off: the values of its credential sources were withdrawn, and requests that carry their secrets are refused");
+  // A literal secret is never withdrawn.
+  expect(f.file("secret.work.npm")).toBe("npm_literal-personal-token");
+  // What the ended run still says is ignored.
+  out.publish(REF, "after-the-end-0123456789");
+  expect(f.file(GH)).toBeUndefined();
+  // A reload while it is off: no keep, nothing staged, still ended.
+  f.provider.active = false;
+  f.apply(config);
+  expect(f.keeps).toHaveLength(1);
+  expect(f.values.outlook(GH)).toEqual({ ended: true });
+  expect(f.values.warnings()).toEqual(["secret work/gh: it comes from plugin Vault plugin, which is not on: requests that carry it are refused"]);
+  // On again: what its new keep publishes counts.
+  f.provider.active = true;
+  f.provider.generation = 8;
+  f.values.register("vault");
+  f.apply(config);
+  f.keeps[1]!.out.publish(REF, "vault-token-again-012345");
+  expect(f.file(GH)).toBe("vault-token-again-012345");
+  // Failed: the same, at once.
+  f.values.ended("vault", "failed");
+  expect(f.file(GH)).toBeUndefined();
+  expect(f.lines.at(-1)).toBe("warn: plugin Vault plugin: not working: the values of its credential sources were withdrawn, and requests that carry their secrets are refused");
+  expect(JSON.stringify(f.lines)).not.toContain("vault-token");
+});
+
+test("renewing and expiry: a request waits while a new value is under way (until it comes, the renewal ends, or the caller's bound); an expired value goes", async () => {
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const f = frame();
+  f.apply(config);
+  const out = f.keeps[0]!.out;
+  expect(f.values.outlook(GH)).toEqual({});
+  let finish = () => {};
+  out.renewing(REF, new Promise<void>((done) => { finish = done; }));
+  const waiting = f.values.outlook(GH);
+  expect("renewal" in waiting && waiting.renewal).toBeInstanceOf(Promise);
+  let woke = false;
+  void (waiting as { renewal: Promise<void> }).renewal.then(() => { woke = true; });
+  out.publish(REF, "renewed-token-0123456789", 1_000_000 + 60_000);
+  await Bun.sleep(1);
+  expect(woke).toBe(true);
+  expect(f.values.outlook(GH)).toEqual({}); // a value: the gateway reads it again
+  finish();
+  await Bun.sleep(1);
+  // The caller's bound ends its wait.
+  out.withdraw(REF);
+  out.renewing(REF, new Promise<void>(() => {}));
+  const hold = new AbortController();
+  const held = f.values.outlook(GH, hold.signal) as { renewal: Promise<void> };
+  let released = false;
+  void held.renewal.then(() => { released = true; });
+  hold.abort();
+  await Bun.sleep(1);
+  expect(released).toBe(true);
+  out.renewing(REF, undefined);
+  expect(f.values.outlook(GH)).toEqual({});
+  // A value with an expiry goes when it runs out: its file deleted, said in fixed words.
+  out.publish(REF, "short-lived-token-012345", 1_000_000 + 30);
+  expect(f.file(GH)).toBe("short-lived-token-012345");
+  await Bun.sleep(80);
+  expect(f.file(GH)).toBeUndefined();
+  expect(f.lines.at(-1)).toBe("warn: secret work/gh: its value from Vault expired: requests that carry it are answered without it until a new one comes");
+  f.values.stop();
+});
+
+test("a secret gone, or naming another account, keeps no value; a source whose accounts can't be listed fills nothing", async () => {
+  const f = frame();
+  const before = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  f.apply(before);
+  f.keeps[0]!.out.publish(REF, "token-for-acct-1-0123456");
+  // The owner points it at the other account: the old value is not the new account's.
+  const moved = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-2", hosts: ["api.vault-fixture.com"] }]);
+  const credentials = f.apply(moved);
+  expect(credentials.secrets[GH]).toBeUndefined();
+  expect(f.file(GH)).toBeUndefined();
+  expect(f.keeps[1]!.refs).toEqual([{ ...REF, account: "acct-2" }]);
+  // Its accounts can't be listed: not filled, said.
+  f.provider.contribution = { ...f.provider.contribution!, accounts: () => { throw new Error("unreadable"); } };
+  f.apply(moved);
+  expect(f.values.warnings()).toEqual(["secret work/gh: plugin Vault plugin could not list its accounts: requests that carry it are refused"]);
+  expect(f.values.outlook(GH)).toEqual({ ended: true });
+});
+
+test("a literal secret (a personal token) is placed byte for byte as without any source: never parsed, staged or withdrawn", async () => {
+  const config = await household([
+    { house: "work", name: "github", value: "ghp_personal-token-0123456789", hosts: ["github.com", "api.github.com"] },
+    { house: "work", name: "jira", value: "Basic dXNlcjp0b2tlbg==", hosts: ["jira.example.com"], header: "x-custom" },
+  ]);
+  const placed = placePets(knownAgents(), config).placed;
+  const without = petKeys(placed, config.keys, new Map(), config.houses);
+  const f = frame();
+  const stage = f.values.prepare(config.houses);
+  const withSources = petKeys(placed, config.keys, new Map(), config.houses, stage);
+  expect(JSON.stringify(withSources)).toBe(JSON.stringify(without));
+  expect(f.keeps[0]!.refs).toEqual([]);
+  f.values.ended("vault", "failed");
+  expect(JSON.stringify(petKeys(placed, config.keys, new Map(), config.houses, f.values.prepare(config.houses)))).toBe(JSON.stringify(without));
+});
+
+test("a source is told to keep only the secrets some agent about to be placed holds; the rest are resolved (and said) all the same", async () => {
+  const config = await household([
+    { house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] },
+    { house: "play", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] },
+  ]);
+  const f = frame();
+  const stage = f.values.prepare(config.houses, (house) => house === "play");
+  expect(f.keeps[0]!.refs).toEqual([]);
+  f.keeps[0]!.out.publish(REF, "not-asked-for-now-0123456");
+  expect(stage.of("work", "gh")).toEqual({ hosts: [{ host: "api.vault-fixture.com", port: 443 }] });
+  stage.commit({ pets: [], secrets: {} });
+  expect(f.values.warnings()).toEqual(["secret play/gh: it names an account of Vault that is not this workspace's: requests that carry it are refused"]);
+});
