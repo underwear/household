@@ -2117,11 +2117,12 @@ export class PluginHost {
     // Its scheduled turns' part after the drain (p5-design.md §3.4, N2): adopting its rows from before targets, reconciling
     // its unfinished runs, starting its scheduler; within the activation's time. Its origin stays held until it returned
     // (released just before it registers, below); a throw or a timeout fails it, the hold kept, nothing registered.
+    // What its turns' agents did while it was off (their answers, failures, a failed tool), kept by core: told to its
+    // listeners now, each with its acknowledgement, before its afterDrain reconciles their statuses (P5.4 review, H3; M8).
+    // Whatever it contributes: until they are told, new events are kept behind them (m4).
+    const turnOrigin = entry.manifest?.grants.includes("bot-turns") ? this.turnOriginOf(entry) : undefined;
+    if (turnOrigin) { try { this.deps.turns?.replay(turnOrigin); } catch (error) { this.deps.log.error(`plugin ${entry.label}: its turns' events kept while it was off could not be told: ${reasonOf(error)}`); } }
     if (copy.turns) {
-      // What its turns' agents did while it was off (their answers, failures, a failed tool), kept by core: told to its
-      // listeners now, before its afterDrain reconciles their statuses (P5.4 review, H3).
-      const origin = this.turnOriginOf(entry);
-      if (origin) { try { this.deps.turns?.replay(origin); } catch (error) { this.deps.log.error(`plugin ${entry.label}: its turns' events kept while it was off could not be told: ${reasonOf(error)}`); } }
       try {
         await timed(Promise.resolve().then(() => this.call(entry.id, gen, "turns.afterDrain", () => copy.turns!.afterDrain(), { record: (record) => { activation.afterDrain = record; } })), this.timeout("activate"), "turns.afterDrain did not finish within its time");
       } catch (error) {
@@ -2759,7 +2760,11 @@ export class PluginHost {
           try {
             const result: unknown = this.call(entry.id, gen, "its turn events' listener", () => listener({ ...event }));
             if (result && typeof (result as { then?: unknown }).then === "function") (result as Promise<unknown>).then(undefined, (error: unknown) => { if (gen.alive) this.degrade(entry, reasonOf(error)); });
-          } catch (error) { this.degrade(entry, reasonOf(error)); }
+          } catch (error) {
+            this.degrade(entry, reasonOf(error));
+            // Told on: a live event's teller drops it (status() is the truth); a replayed one stays kept (M8).
+            throw error;
+          }
         });
         gen.onEnd(stop);
       },

@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
+import { CronStore } from "../../src/plugins/cron/store";
 import { tempDir } from "../helpers";
 import { cronKit, HOUSE, tasksAt, type CronKit } from "./cron-kit";
 
@@ -336,4 +337,64 @@ test("an owner's request whose config read waits, the bot deleted and made again
   expect(answer.status).toBe(409);
   expect(((await answer.json()) as { error: string }).error).toContain("was deleted or made again while this request came in");
   expect(raw(kit).query<{ n: number }, []>("SELECT count(*) AS n FROM cron_jobs").get()!.n).toBe(0);
+});
+
+/** A kit with a's task fired and taken by its agent, then turned off: what follows happens while it is off. */
+async function offWithTurn() {
+  const kit = cronKit();
+  await kit.start();
+  await create(kit, "a", ONCE);
+  kit.tick(60_000);
+  const id = kit.admitted[0]!.message.id;
+  kit.store.turnEvent([id], { kind: "prompt-accepted", text: "x", turn: 1 } as never);
+  kit.store.setStatus(id, "delivered");
+  await kit.set(false);
+  return { kit, id };
+}
+const keptCount = (kit: CronKit) => raw(kit).query<{ n: number }, []>("SELECT count(*) AS n FROM turn_events_kept").get()!.n;
+
+test("a replayed event is taken out only with its success: a handler failing midway keeps it and the rest, the next activation tells them once, nothing doubled (P5.4 re-review M8)", async () => {
+  const { kit, id } = await offWithTurn();
+  kit.store.turnEvent([id], { kind: "tool-finished", tool: "reply", failed: true, household: true } as never);
+  kit.store.turnEvent([id], { kind: "turn-finished", text: "All green.", turn: 1 } as never);
+  kit.store.setStatus(id, "answered");
+  expect(keptCount(kit)).toBe(2);
+  // Its handler fails on the second kept event, once.
+  const real = CronStore.prototype.turnEvent;
+  let calls = 0;
+  const spy = spyOn(CronStore.prototype, "turnEvent").mockImplementation(function (this: CronStore, event) {
+    if (++calls === 2) throw new Error("disk full");
+    return real.call(this, event);
+  });
+  try {
+    await kit.set(true);
+  } finally { spy.mockRestore(); }
+  expect(keptCount(kit)).toBe(1);
+  await kit.set(false);
+  await kit.set(true);
+  expect(keptCount(kit)).toBe(0);
+  const run = (await kit.api("GET", tasksAt("a"))).body.runs[0];
+  expect(run).toMatchObject({ result: "All green.", error: "reply failed", outcome: { label: "Done, a step failed" } });
+  expect((await kit.api("GET", tasksAt("a"))).body.events.filter((event: { kind: string }) => event.kind === "tool-failed")).toHaveLength(1);
+});
+
+test("live events while kept ones wait to be told are kept behind them: the order holds (P5.4 re-review m4)", async () => {
+  const path = join(tempDir(), "household.db");
+  const first = cronKit({ path });
+  await first.start();
+  await create(first, "a", ONCE);
+  first.tick(60_000);
+  const id = first.admitted[0]!.message.id;
+  first.store.setStatus(id, "delivered");
+  await first.set(false);
+  first.store.turnEvent([id], { kind: "tool-finished", tool: "first", failed: true, household: true } as never);
+  await first.host.stopAll();
+  first.store.close();
+  // As it comes on again, after its listener is live and before its kept events are told (its drain), a second one.
+  const holder: { kit?: CronKit } = {};
+  const kit = cronKit({ path, drain: async () => { holder.kit!.store.turnEvent([id], { kind: "tool-finished", tool: "second", failed: true, household: true } as never); } });
+  holder.kit = kit;
+  await kit.start();
+  expect((await kit.api("GET", tasksAt("a"))).body.runs[0].error).toBe("first failed; second failed");
+  expect(keptCount(kit)).toBe(0);
 });
