@@ -136,6 +136,19 @@ export function isPrivateNetworkAddress(text: string): boolean {
   return isLanAddress(text) || (v4 !== undefined && cidrContains(CGNAT_V4, v4));
 }
 
+/**
+ * Cloud metadata services' IPv6 addresses: AWS's, Google Cloud's (IPv6-only instances) and Oracle Cloud's (IPv6-only
+ * VNICs). Unique local, so `isLanAddress` takes them; never a device on the local network. (Their IPv4 addresses are
+ * link-local or CGNAT, never public or local.)
+ */
+const CLOUD_METADATA_V6 = ["fd00:ec2::254", "fd20:ce::254", "fd00:c1::a9fe:a9fe"];
+
+/** Whether an address is a cloud metadata service's IPv6 one, in any spelling. */
+export function isCloudMetadataAddress(text: string): boolean {
+  const address = canonicalAddress(text);
+  return CLOUD_METADATA_V6.some((metadata) => canonicalAddress(metadata) === address);
+}
+
 /** Whether `address` lies in `subnet` (`192.168.64.0/24`, `fd00:1::/64`; the address part need not be the network's). */
 export function inSubnet(address: string, subnet: string): boolean {
   const [base = "", bitsText = ""] = subnet.split("/");

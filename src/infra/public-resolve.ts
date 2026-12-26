@@ -1,7 +1,7 @@
 import { lookup } from "node:dns/promises";
 import { networkInterfaces } from "node:os";
 import { isIpLiteral } from "../core/network-policy";
-import { canonicalAddress, inSubnet, isLanAddress, isPublicAddress, unwrapV4 } from "../core/private-address";
+import { canonicalAddress, inSubnet, isCloudMetadataAddress, isLanAddress, isPublicAddress, unwrapV4 } from "../core/private-address";
 
 /** Every address a host name resolves to. */
 export type Resolve = (host: string) => Promise<string[]>;
@@ -32,7 +32,7 @@ export type Screened = { address: string; addresses: string[]; /** One of them t
  * address to connect to (an IPv4 one when there is one), which is the one checked: connecting by name would resolve
  * again, and DNS may answer otherwise the second time (rebinding). With `lan`, addresses on the local network pass
  * too (what an owner approves, the address shown to them): still never this machine's own, one of its VMs' or
- * containers' (a subnet in `own`), loopback or a reserved range.
+ * containers' (a subnet in `own`), a cloud metadata service, loopback or a reserved range.
  */
 export async function screenHost(host: string, resolve: Resolve, own: () => string[], timeoutMs = 10_000, lan = false): Promise<Screened> {
   const resolved = isIpLiteral(host) ? { addresses: [host] } : await resolveWithin(host, resolve, timeoutMs);
@@ -43,12 +43,13 @@ export async function screenHost(host: string, resolve: Resolve, own: () => stri
   const mine = new Set(owned.filter((entry) => !entry.includes("/")).map((entry) => unwrapV4(entry) ?? canonicalAddress(entry)));
   const subnets = owned.filter((entry) => entry.includes("/"));
   const local = (address: string) => lan && isLanAddress(address);
-  // This machine and its VMs' networks in any spelling: an IPv6 address carrying an IPv4 one is that IPv4 one (`::ffff:c0a8:4002`).
+  // This machine, one of its VMs or containers, in every spelling: an IPv6 address carrying an IPv4 one (mapped, also in
+  // hex, `::ffff:ac11:2`; translated, compatible, NAT64, 6to4) is that IPv4 one (`unwrapV4`).
   const ours = (address: string) => {
     const v4 = unwrapV4(address);
     return mine.has(v4 ?? address) || subnets.some((subnet) => inSubnet(address, subnet) || (v4 !== undefined && inSubnet(v4, subnet)));
   };
-  const refused = addresses.find((address) => (!isPublicAddress(address) && !local(address)) || ours(address));
+  const refused = addresses.find((address) => (!isPublicAddress(address) && !local(address)) || isCloudMetadataAddress(address) || ours(address));
   if (refused !== undefined) return { private: refused };
   const onLan = addresses.find(local);
   return { address: addresses.find((address) => !address.includes(":")) ?? addresses[0]!, addresses: [...new Set(addresses)], ...(onLan === undefined ? {} : { lan: onLan }) };

@@ -3,7 +3,7 @@ import { offPublic, reaches, type PetGrant } from "../core/egress";
 import { HouseholdError } from "../core/errors";
 import type { AllowEntry, NetworkPolicy } from "../core/network-policy";
 import { parseIpv4 } from "../core/cidr";
-import { canonicalAddress, isLanAddress, isPublicAddress } from "../core/private-address";
+import { canonicalAddress, isCloudMetadataAddress, isLanAddress, isPublicAddress } from "../core/private-address";
 import { carriesAnyHouseholdTag } from "../core/tags";
 import type { Screened } from "../infra/public-resolve";
 import type { KeyValueStore } from "../infra/sqlite-store";
@@ -174,10 +174,10 @@ function requestReason(value: string): string {
   return reason;
 }
 
-/** Addresses a grant may be pinned to: some, each public or on the local network, and canonical (as `screenHost` gives them). */
+/** Addresses a grant may be pinned to: some, each public or on the local network (never cloud metadata), and canonical (as `screenHost` gives them). */
 function pinnable(addresses: unknown): addresses is string[] {
   return Array.isArray(addresses) && addresses.length > 0 && addresses.length <= 64 &&
-    addresses.every((address) => typeof address === "string" && (isPublicAddress(address) || isLanAddress(address)) && canonicalAddress(address) === address);
+    addresses.every((address) => typeof address === "string" && (isPublicAddress(address) || isLanAddress(address)) && !isCloudMetadataAddress(address) && canonicalAddress(address) === address);
 }
 
 /** A grant as the gateway allows it: its pet's, until its deadline, to its own addresses only. */
