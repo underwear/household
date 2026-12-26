@@ -471,14 +471,15 @@ export interface LegacyGrant {
 }
 
 /**
- * What a manifest of an id is checked with of its legacy grant (`ManifestContext`'s `legacy…`): its tables, context
- * tag, variables and skill names; and, with `registry` (the bundled plugin of the id, or a local one added over a bundled
- * one), the switches it keeps, the one that gates its tools, its registry grants, origins and owner-request kinds (D17).
+ * What a manifest of an id is checked with of its legacy grant (`ManifestContext`'s `legacy…`): its tables, context tag
+ * and variables; and, with `registry` (the bundled plugin of the id, or a local one added over a bundled one), the
+ * switches and skill names it keeps, the one that gates its tools, its registry grants, origins and owner-request kinds
+ * (D17). An override record whose id no plugin of Household's own has any more keeps no skill name of Household's.
  */
 export function legacyContext(legacy: LegacyGrant | undefined, registry: boolean) {
   return {
-    ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}), ...(legacy?.skills ? { legacySkills: legacy.skills } : {}),
-    ...(registry && legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(registry && legacy?.toolSwitch ? { legacyToolSwitch: legacy.toolSwitch } : {}),
+    ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}),
+    ...(registry && legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(registry && legacy?.skills ? { legacySkills: legacy.skills } : {}), ...(registry && legacy?.toolSwitch ? { legacyToolSwitch: legacy.toolSwitch } : {}),
     ...(registry && legacy?.grants ? { legacyGrants: legacy.grants } : {}), ...(registry && legacy?.origins ? { legacyOrigins: legacy.origins } : {}), ...(registry && legacy?.ownerRequests ? { legacyOwnerRequests: legacy.ownerRequests } : {}),
   };
 }

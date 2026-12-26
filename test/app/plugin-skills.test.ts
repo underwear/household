@@ -109,6 +109,26 @@ describe("a plugin's skill names, at add and at load", () => {
   });
 });
 
+test("a legacy name is the registry's part: an override record of an id no longer bundled can't keep it; the bundled plugin of the id does", () => {
+  const legacy = { cron: { skills: ["household-tasks"] } };
+  const raw = skilled("cron", ["household-tasks"]);
+  // Added over cron once, with --override; cron is no plugin of Household's own any more.
+  const orphan = setup({ legacy });
+  installed(orphan.stateDir, orphan.store, raw, {}, true);
+  orphan.host.discover();
+  expect(view(orphan.host, "cron")).toMatchObject({ state: "failed" });
+  expect(view(orphan.host, "cron").reason).toContain("a plugin's skills are named after it: household-cron, or household-cron-<word>");
+  // The bundled cron keeps it, and so does a local one added over it while it is bundled.
+  const cron: BundledPlugin = { manifest: { ...raw, engines: undefined }, load: async () => ({}) };
+  const bundled = setup({ legacy, bundled: [cron] });
+  bundled.host.discover();
+  expect(view(bundled.host, "cron").state).toBe("disabled");
+  const over = setup({ legacy, bundled: [cron] });
+  installed(over.stateDir, over.store, raw, {}, true);
+  over.host.discover();
+  expect(view(over.host, "cron").state).not.toBe("failed");
+  });
+
 describe("a plugin's skill files, at add and at load", () => {
   test("a refused file refuses the plugin, with the file and why", async () => {
     const raw = skilled("notes", ["household-notes"]);
