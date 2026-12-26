@@ -407,9 +407,8 @@ itself (`reservedEnv`, which no workspace secret may take), its own transport en
 (`sameSubmission`), the answers the log treats as expected (`expectedMisses`, exact host and path) and its own limit on
 a dialog's wait (`dialogWaitMs`, which Household's wait stays below).
 
-Core's are registered in `knownAgents()` (`app/agents.ts`): today `codex-app-server` (Codex's app-server over
-JSON-RPC), until it moves too (P6.7). `claude-code-tmux` (interactive Claude Code in tmux, hooks posted to the relay) is
-the bundled plugin `claude-code` (`src/plugins/claude-code/`, P6.6), the first real harness plugin: the §3.3 layout,
+Core has no harness of its own any more: `knownAgents()` (`app/agents.ts`) is empty, kept as the registries' core part.
+`claude-code-tmux` (interactive Claude Code in tmux, hooks posted to the relay) is the bundled plugin `claude-code` (`src/plugins/claude-code/`, P6.6), the first real harness plugin: the §3.3 layout,
 its driver's modules in the plugin's folder (`daemon.ts` gives `describe`, its declaration `CLAUDE_CODE`, and
 `activate`, its driver `claudeDriver`, whose waits go through `ctx.timers.sleep`), its guest files in `image/` (no
 shared files: nothing of the daemon imports from there; the Dockerfile's first line is the sentinel
@@ -420,6 +419,21 @@ reading takes core's plain record as `Headers`. The Claude sign-in source stays 
 `src/agent-adapters/claude-code-tmux/` (`credential-source.ts`, `signin.ts`), until P6.8. Tests use the plugin as the
 daemon composes it, through `test/plugins/claude-code-kit.ts` (`claudeCodeTmux`, `withClaudeCode()`), or through a
 plugin host. A bundled harness plugin's folder is a vendor home for the repo rules, as an adapter's folder was.
+
+`codex-app-server` (Codex's app server over JSON-RPC, behind a bridge in the guest) is the bundled plugin `codex`
+(`src/plugins/codex/`, P6.7), in the same layout: `daemon.ts` gives `describe` (`CODEX`) and `activate` (`codexDriver`),
+and its driver reads the bridge's replies, dialogs and forwarded packets with the zod its activation hands it
+(`ctx.lib.z`; `dialogs.ts`, `translate.ts` and `packets.ts` are factories over it). Its `image/` holds the guest files
+(Dockerfile with the sentinel `# household-image:codex`, `entrypoint.ts`, `control.ts`, `codex/` with its lockfile) and
+the two files its manifest shares with the daemon (`image.shared`: `models.ts`, `modes.ts`, IO-free, imported by
+`daemon.ts` as `./image/models.ts` and `./image/modes.ts`): the only files of an image folder a release binary holds.
+`.oxlintrc.json` lists the two guest entry points by path (out of `no-env-read`, `no-console` and `plugin-ctx-only`).
+A ChatGPT sign-in's placeholder is made per account, so no key kind matches it: the harness declares its fixed end
+(`placeholderSuffix`, checked at describe: 8 to 128 printable characters, no space, no key's shape, no marker's start),
+and core refuses a typed key ending with it wherever a typed key comes in (`typedKeyProblem`). The ChatGPT sign-in
+source stays core's, in `src/agent-adapters/codex-app-server/` (`credential-source.ts`, `host-auth.ts`, `host-codex.ts`,
+`auth.ts`), until P6.9; it runs on the host's Codex, so no harness plugin's state matters to it. Tests use the plugin
+through `test/plugins/codex-kit.ts` (`codexAppServer`, `withCodex()`; `withClaudeCode()` has both).
 
 Harnesses are listed by name wherever they are offered (`byHarnessName`: the live registry, `describedHarnesses`,
 `harnessImages`), so Claude Code comes before Codex in setup and the admin whichever of them a plugin provides.

@@ -100,6 +100,16 @@ their settings.
   Household from before Claude Code was a plugin, its bots run there whatever you set here, as Claude Code was part of
   Household then. No other plugin may take its harness's name (`claude-code-tmux`) while it is installed, on or off.
 
+- **Codex** is the harness your Codex bots run on: OpenAI's agent, in each bot's VM, on a ChatGPT sign-in or an OpenAI
+  API key. Like Claude Code it is on by default, and a household whose bots ran Codex before keeps them exactly as they
+  were: the same keys, models, reasoning efforts, modes, ChatGPT apps setting, homes and threads, and the same VMs. Its
+  bots' keys go only to OpenAI's hosts (`chatgpt.com` for a ChatGPT sign-in, `api.openai.com` for an API key). Turned
+  off, its bots, their sideworkers and scout runs stop and are kept; your OpenAI keys and ChatGPT sign-ins stay listed,
+  and you can still sign in to ChatGPT, since Household's own Codex on this computer does that whether the plugin is on
+  or off. A ChatGPT sign-in is renewed only while a bot runs on it. Going back to a Household from before Codex was a
+  plugin, its bots run there whatever you set here. No other plugin may take its harness's name (`codex-app-server`)
+  while it is installed, on or off.
+
 ## What Household checks, and what it can't
 
 Household reads a local plugin's files before any of its code runs, at `house plugin add` (before you confirm) and
