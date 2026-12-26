@@ -131,6 +131,14 @@ export interface PluginLib {
    * is a `lib.userError` in the words scheduled tasks use. Its behaviour is part of the plugin API (cron-parser, pinned).
    */
   schedule: { next(cron: string, timezone: string, after: number): string; local(localAt: string, timezone: string): string };
+  /**
+   * Whether text a bot wrote, kept and given back raw later (a scheduled task's name and body), carries any tag named for
+   * Household at all (`<household…>` and its disguises, any plugin's included): Household's one guard against a forged
+   * block, which a copy would miss a disguise of.
+   */
+  carriesHouseholdTag(text: string): boolean;
+  /** `value` as one line of JSON that never holds a tag (`<` and `>` escaped), as Household writes what a bot reads back. */
+  tagFreeJson(value: unknown): string;
   /** The errors core reads by their brand (never by `instanceof`): a channel's refusals, an executor's outcomes. */
   RateLimited: typeof RateLimited;
   StatusGone: typeof StatusGone;

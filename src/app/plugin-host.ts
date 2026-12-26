@@ -776,6 +776,8 @@ export const pluginLib = (): PluginLib => {
   sanitizeDescription,
   redact: (text: string, values: Iterable<string>) => redactValues(String(text), [...values].filter((value) => typeof value === "string")),
   schedule: Object.freeze({ next: (cron: string, timezone: string, after: number) => scheduleNext(cron, timezone, after), local: (localAt: string, timezone: string) => scheduleLocal(localAt, timezone) }),
+  carriesHouseholdTag: (text: string) => carriesAnyHouseholdTag(String(text)),
+  tagFreeJson: (value: unknown) => tagFreeJson(value),
   RateLimited, StatusGone, DownloadRefused, NotDone, MayHaveHappened, DoneThen,
   });
 };
@@ -1323,6 +1325,29 @@ export class PluginHost {
   originsOf(id: string): readonly string[] {
     const entry = this.entries.get(id);
     return (entry && this.registryOf(entry)?.origins) ?? [];
+  }
+
+  /** The plugin Household's registry gives origin `origin` (`LegacyGrant.origins`), as it is installed here; none when not. */
+  private ownerOf(origin: string): Entry | undefined {
+    return this.sorted().find((entry) => this.registryOf(entry)?.origins?.includes(origin) === true);
+  }
+
+  /**
+   * Whether the plugin that owns origin `origin` is on and running (its activation alive): what core says of that origin
+   * while it is (the `household-task` frame's meaning for `cron`, p5-design.md m7), by origin, never by a plugin's id.
+   */
+  originActive(origin: string): boolean {
+    return !!this.ownerOf(origin)?.activation?.gen.alive;
+  }
+
+  /**
+   * Whether the workspace `house` (as last applied) has the switch of the plugin that owns origin `origin` on: its own
+   * switch (`provides.switch`) as the config sets it, else its default; on when it has none. The owner's decision whether
+   * that workspace's bots get the origin's turns now (Scheduled tasks off in a workspace: its tasks wait).
+   */
+  originSwitchOn(origin: string, house: Pick<House, "features"> | undefined): boolean {
+    const owner = this.ownerOf(origin);
+    return owner === undefined || this.switchOn(owner, house);
   }
 
   /**
