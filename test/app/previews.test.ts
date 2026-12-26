@@ -167,3 +167,31 @@ test("the workspace's switch turned off while the listener opens: what opened is
   expect(service.list(caller)).toEqual([]);
   await service.stop();
 });
+
+describe("reconcile counts what it closes, and holds each preview to the settings it was shown (P5.10 re-check)", () => {
+  test("per workspace, each preview counted once by the call that closes it; a second call counts none of them", async () => {
+    const f = fixture(); f.service.request(caller, input); await f.decide();
+    f.service.request(caller, { ...input, port: 3001 }); await tick();
+    const off = { ...f.house, features: { preview: false } };
+    const [first, second] = await Promise.all([f.service.reconcile([off]), f.service.reconcile([off])]);
+    expect(first).toEqual(new Map([["work", 2]]));
+    expect(second).toEqual(new Map());
+    expect(await f.service.reconcile([off])).toEqual(new Map());
+    await f.service.stop();
+  });
+
+  test("a preview shown on the settings in force before a reload published new ones is closed by the pass after publication", async () => {
+    const f = fixture();
+    f.service.request(caller, input); await f.decide(); // approved while the old settings are still the applied ones
+    expect(f.service.list(caller)[0]!.status).toBe("active");
+    // Published: the applied workspace now has another link host; the reconcile after publication holds it to them.
+    f.house.preview = { bindAddress: "127.0.0.1", publicHost: "localhost" };
+    expect(await f.service.reconcile([f.house])).toEqual(new Map([["work", 1]]));
+    expect(f.closed).toBe(1);
+    expect(f.service.list(caller)).toEqual([]);
+    // One shown on the settings in force now stays.
+    f.service.request(caller, input); await f.decide(0, 1);
+    expect(await f.service.reconcile([f.house])).toEqual(new Map());
+    await f.service.stop();
+  });
+});

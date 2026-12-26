@@ -190,7 +190,7 @@ function fixture() {
     pluginOwnerApi: async (request) => pluginOwnerApi({ host: (await memory).host, config: store, aliases: LEGACY_GRANTS.memory!.botRoutes })(request),
     monitoring: { history: () => ({ from: 0, to: 60_000, interval: 60_000, samples: [] }), latest: () => null },
     environment: petEnvironment(store, { environmentSetupResult: () => environmentResult, runEnvironmentSetup: async () => environmentResult }, (job) => job(), () => true, async () => {}, undefined, async () => {}),
-    previews: { of: (house) => previews.filter((p) => p.house === house).map((p) => p.id), list: (caller) => previews.filter((p) => p.house === caller.house && p.pet === caller.pet), close: async (_caller, id) => { previews.splice(previews.findIndex((p) => p.id === id), 1); } },
+    previews: { list: (caller) => previews.filter((p) => p.house === caller.house && p.pet === caller.pet), close: async (_caller, id) => { previews.splice(previews.findIndex((p) => p.id === id), 1); } },
     networkRequests: { active: (house) => grants.filter((grant) => house === undefined || grant.house === house), revoke: async (house, pet, domain) => { grants = grants.filter((g) => g.house !== house || g.pet !== pet || g.domain !== domain); } },
     // A model list that fails unexpectedly, its error quoting a stored secret: what the log keeps is masked.
     modelCatalog: { list: async (_agent, key) => { if (key === "boom") throw new Error(`boom ${SECRET} ${HOOK_URL}`); return { models: [{ id: "m", label: "M" }], source: "live" as const }; } },

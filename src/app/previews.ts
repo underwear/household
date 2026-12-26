@@ -15,7 +15,7 @@ export interface PreviewView extends PetIdentity {
   requested_at: string; url?: string; expires_at?: string;
 }
 export interface PreviewListener { url: string; close(): Promise<void> }
-interface Entry { view: PreviewView; at?: Admission; reason: string; requester?: Requester; controller: AbortController; cancelTimer(): void; listener?: PreviewListener; done: boolean; result?: string; opening?: Promise<Decision>; closing?: Promise<void> }
+interface Entry { view: PreviewView; at?: Admission; reason: string; requester?: Requester; settings?: { bindAddress: string; publicHost: string }; controller: AbortController; cancelTimer(): void; listener?: PreviewListener; done: boolean; result?: string; opening?: Promise<Decision>; closing?: Promise<void> }
 type Decision = { state: "waiting" } | { state: "done"; text: string };
 export interface PreviewDeps {
   house(name: string): House | undefined;
@@ -55,8 +55,6 @@ export class Previews {
     this.clock = deps.clock ?? CLOCK;
     this.botErrors = deps.botErrors ?? botErrors(failureLog((text, failure) => deps.log({ house: failure.house, pet: failure.pet }, text)));
   }
-  /** The ids of workspace `house`'s previews waiting for the owner or open now (any bot's). */
-  of(house: string): string[] { return [...this.entries.values()].filter(e => !e.done && e.view.house === house).map(e => e.view.id); }
   list(caller: PetIdentity): PreviewView[] { return [...this.entries.values()].filter(e => !e.done && same(e.view, caller)).map(e => ({ ...e.view })); }
   private allowed(caller: PetIdentity) {
     const house = this.deps.house(caller.house);
@@ -91,6 +89,8 @@ export class Previews {
     if (before !== undefined) { await this.finish(entry, before); return; }
     const house = this.deps.house(entry.view.house)!;
     const settings = previewSettings(house);
+    // The owner's settings it is shown (and opened) with: what a later reconcile holds it to.
+    entry.settings = settings;
     const local = settings.bindAddress === "127.0.0.1" || settings.bindAddress === "::1";
     // Who wants to show what (its words, quoted), then where the link will be and that it has no login.
     const pet = house.pets.find(p => p.name === entry.view.pet)?.title ?? entry.view.pet;
@@ -184,12 +184,24 @@ export class Previews {
   async endPlugin(plugin: string, words: { pending: string; open: string }) {
     await Promise.all([...this.entries.values()].filter(e => e.requester?.plugin === plugin).map(e => this.finish(e, e.view.status === "active" ? words.open : words.pending)));
   }
-  async reconcile(houses: House[]) {
-    await Promise.all([...this.entries.values()].filter(e => {
+  /**
+   * Closes every preview `houses` (a reload's config) no longer allows: its workspace or bot gone, the switch off, or the
+   * owner's settings other than those it was shown and opened with. Called as a reload cancels what its config ends, and
+   * again once it has published that config (a preview asked or approved meanwhile, on the settings in force then, is
+   * closed then). Resolves, per workspace, how many previews this call closed (each counted by the call that starts its
+   * closing, never again), once their listeners are closed.
+   */
+  async reconcile(houses: House[]): Promise<Map<string, number>> {
+    const closing = [...this.entries.values()].filter(e => {
+      if (e.done) return false;
       const house = houses.find(h => h.name === e.view.house);
-      const oldHouse = this.deps.house(e.view.house);
-      return !house || !previewSwitch(house) || !house.pets.some(p => p.name === e.view.pet && p.enabled !== false) || JSON.stringify(previewSettings(house)) !== JSON.stringify(previewSettings(oldHouse ?? house));
-    }).map(e => this.finish(e, "workspace settings changed or VM removed")));
+      const shown = e.settings ?? previewSettings(this.deps.house(e.view.house) ?? house ?? {});
+      return !house || !previewSwitch(house) || !house.pets.some(p => p.name === e.view.pet && p.enabled !== false) || JSON.stringify(previewSettings(house)) !== JSON.stringify(shown);
+    });
+    const closed = new Map<string, number>();
+    for (const e of closing) closed.set(e.view.house, (closed.get(e.view.house) ?? 0) + 1);
+    await Promise.all(closing.map(e => this.finish(e, "workspace settings changed or VM removed")));
+    return closed;
   }
   async stop() {
     this.stopped = true;

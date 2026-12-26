@@ -1901,23 +1901,30 @@ test("a write answers once its reload is done, or after a short wait that it is 
   release();
 });
 
-test("a features save answers what became of the workspace's previews once applied, from the previews themselves; while still applying, nothing of them, a repeated save too", async () => {
-  // The workspace's previews as core keeps them; the reload decides what it closes (here: p-1, whenever `closing`).
-  let open = ["p-1", "p-2"];
-  let closing = true;
+test("a features save answers how many of the workspace's previews the reload applying it closed, as that reload counted them; while still applying, nothing", async () => {
+  // The reload's own count, per workspace (`Previews.reconcile`, as the daemon's job adds it up); its bots' status slow.
+  let counts = new Map([["work", 1], ["home", 3]]);
   let gate: Promise<void> = Promise.resolve();
+  let statusGate: Promise<void> = Promise.resolve();
+  let applies = 0, statusAsked = 0;
   const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({
-    previews: { of: (house: string) => (house === "work" ? [...open] : []), list: () => [], close: async () => {} },
-    apply: async () => { await gate; if (closing) open = open.filter((id) => id !== "p-1"); },
+    apply: async () => { await gate; applies++; return { previewsClosed: counts }; },
+    petStates: async () => { statusAsked++; await statusGate; return []; },
   }));
   await env.signIn();
   const save = async (preview = { bindAddress: "127.0.0.1", publicHost: "localhost" }) => (await env.call("PUT", "/api/houses/work/features", { features: {}, preview })).json() as Promise<Record<string, unknown>>;
-  // Applied: the reload closed p-1 and left p-2 (it decides, never the route from the config).
-  expect(await save()).toMatchObject({ previews: { closed: 1, open: 1 } });
-  // A reload that closes nothing: said as such.
-  closing = false;
-  expect(await save()).toMatchObject({ previews: { closed: 0, open: 1 } });
-  // Still applying (a bot starting holds the reload): nothing said of the previews, and a second save while the first waits likewise.
+  expect(await save()).toMatchObject({ previews: { closed: 1 } }); // this workspace's, never another's
+  // A slow status lookup after the reload changes nothing of what the reload counted.
+  let releaseStatus!: () => void;
+  statusGate = new Promise<void>((resolve) => { releaseStatus = resolve; });
+  const [appliedBefore, askedBefore] = [applies, statusAsked];
+  const slow = save();
+  while (applies === appliedBefore || statusAsked === askedBefore) await Bun.sleep(1); // its reload done, its view's status asked
+  counts = new Map(); // a later reload's count is not this one's
+  releaseStatus();
+  expect(await slow).toMatchObject({ previews: { closed: 1 } });
+  expect(await save()).toMatchObject({ previews: { closed: 0 } });
+  // Still applying (a bot starting holds the reload): nothing said of previews, a repeated save while the first waits likewise.
   let release!: () => void;
   gate = new Promise<void>((resolve) => { release = resolve; });
   const first = await save({ bindAddress: "127.0.0.1", publicHost: "mac-mini.local" });

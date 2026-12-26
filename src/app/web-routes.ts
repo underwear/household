@@ -125,7 +125,7 @@ export interface WebRoutesDeps {
   pluginOwnerApi?: (request: Request) => Promise<Response | undefined>;
   /** The messenger plugins' setup, served by core at `/api/plugins/<id>/setup/*` (`messengerSetupRoutes`): before their own routes. */
   setupRoutes?: (request: Request) => Promise<Response | undefined>;
-  previews?: Pick<Previews, "list" | "close" | "of">;
+  previews?: Pick<Previews, "list" | "close">;
   sideworkers?: Pick<Sideworkers, "list" | "closeForOwner" | "expanded">;
   auth: WebAuth;
   skills?: HouseSkills;
@@ -865,14 +865,17 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["GET", /^\/api\/features$/, async () => json(featureRegistry.list() satisfies FeatureView[])],
     ["PUT", at("/features"), async ({ request, params: [house] }) => {
       const settings = await bodyOf(request, featureRegistry.settingsSchema());
-      // What became of the workspace's previews (a switch or the links' address changed closes them, as the reload that
-      // applies it decides): taken from the previews themselves once it is applied, never worked out from the config.
-      const before = deps.previews?.of(house!) ?? [];
       const household = await config.setHouseFeatures(house!, settings, featureRegistry.names());
       events.info(`web: workspace ${house!} features changed`);
-      const state = await applied();
-      const after = state.applying || !deps.previews ? undefined : new Set(deps.previews.of(house!));
-      return json({ house: await viewOf(household, house!), ...state, ...pausedAfter(household, house!), ...(after ? { previews: { closed: before.filter((id) => !after.has(id)).length, open: after.size } } : {}) } satisfies WriteView);
+      // How many of the workspace's previews the reload applying this closed, as that reload's own job counted them (a
+      // switch or the links' address changed closes them): never worked out here from the config or from samples.
+      let closed: number | undefined;
+      const state = await applied(async () => {
+        const result: unknown = await deps.apply();
+        const counts = result !== null && typeof result === "object" ? (result as { previewsClosed?: unknown }).previewsClosed : undefined;
+        if (counts instanceof Map) closed = Number(counts.get(house!) ?? 0);
+      });
+      return json({ house: await viewOf(household, house!), ...state, ...pausedAfter(household, house!), ...(!state.applying && closed !== undefined ? { previews: { closed } } : {}) } satisfies WriteView);
     }],
     ["GET", at("/sideworkers"), async ({ params: [house] }) => {
       if (!findHouse(await config.load(), house!)) throw new NotFoundError("workspace not found");

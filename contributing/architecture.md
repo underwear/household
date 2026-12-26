@@ -1212,7 +1212,10 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
   that bridges to one port in the bot's VM; never persisted across restarts. Core's owner-request kind `preview`: the
   bots' tools, prompt section and skill are the bundled plugin `preview`'s (`src/plugins/preview/`), through
   `ctx.ownerRequests.preview`; the owner's routes (`/api/houses/:h/pets/:p/previews`, the Previews page,
-  `house bot previews`) stay core's and work with the plugin off.
+  `house bot previews`) stay core's and work with the plugin off. A reload reconciles previews twice: as it cancels
+  what its config ends, and again once it has published that config (each preview is held to the settings it was shown
+  with, so one approved during placement never outlives the reload). Each pass counts what it closes per workspace; the
+  reload job adds them up (`jobPreviewsClosed`) and the features route reports that job's count.
 - **Memory** (`app/memory.ts`), **skills** (`infra/house-skills.ts`), **instructions** (`infra/pet-instructions.ts`),
   **volumes** (`app/volumes.ts`), **lifecycle restarts** (`app/lifecycle.ts`), **monitoring** (`app/monitoring.ts`).
 - **Backup** (`app/export.ts`, `app/import.ts`, `app/backup.ts`): one private `.tar.gz` with the config, a database

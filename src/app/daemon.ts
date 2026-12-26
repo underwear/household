@@ -2499,11 +2499,21 @@ export async function startDaemon(deps: DaemonDeps) {
    * workspace): skipped when the config is the one the last reload failed on or stopped early for, so a failure never
    * loops; any reload asked by the owner runs.
    */
-  const reload = async (options: { unlessFailed?: boolean } = {}) => {
+  /**
+   * The previews the reload job running now closed, by workspace (`Previews.reconcile`'s count, each preview once): the
+   * job's own, set as it starts and read as it ends (jobs run one at a time on the queue). None outside a job.
+   */
+  let jobPreviewsClosed: Map<string, number> | undefined;
+  const reload = async (options: { unlessFailed?: boolean } = {}) => (await reloadReporting(options)).warnings;
+  /** A reload, and what its own job did to previews: per workspace, how many it closed (none for a job skipped). */
+  const reloadReporting = async (options: { unlessFailed?: boolean } = {}): Promise<{ warnings: string[]; previewsClosed: ReadonlyMap<string, number> }> => {
     await refreshWritten();
-    const warnings = await enqueue(async () => {
-      if (options.unlessFailed && failedOn !== undefined && failedOn === await config.digest()) return [];
-      return refreshWritten().then(() => reloadJob()).finally(releaseGateHolds);
+    const { warnings, previewsClosed } = await enqueue(async () => {
+      const closed = jobPreviewsClosed = new Map<string, number>();
+      try {
+        if (options.unlessFailed && failedOn !== undefined && failedOn === await config.digest()) return { warnings: [] as string[], previewsClosed: closed };
+        return { warnings: await refreshWritten().then(() => reloadJob()).finally(releaseGateHolds), previewsClosed: closed };
+      } finally { jobPreviewsClosed = undefined; }
     });
     // What is kept of admissions goes for the agents no longer anyone's (a bot deleted, a scout run ended, a sideworker
     // closed): one made under the name later starts on a fresh admission, and nothing admitted before goes on.
@@ -2513,7 +2523,7 @@ export async function startDaemon(deps: DaemonDeps) {
       || records.incarnations.current(house, pet) !== undefined);
     // A sideworker's start that waited for its bot goes on once a reload placed them again.
     sideworkers.resumeStarts();
-    return warnings;
+    return { warnings, previewsClosed };
   };
   const reloadJob = async () => {
       // microsandbox's storage moved since the start (or had no baseline then): nothing of this reload runs, no deletion
@@ -2751,7 +2761,7 @@ export async function startDaemon(deps: DaemonDeps) {
         try { scoutDrafts.prune(configured, frozen); } catch (error) { events.error(`scout drafts not pruned: ${(error as Error).message}`); }
         secretRequests.setPets(keep, frozen);
         volumeRequests.setPets(keep, frozen);
-        await previews.reconcile(houses);
+        countPreviewsClosed(await previews.reconcile(houses));
       } catch (error) {
         rollBack(pausing, effective.unavailable, [], (each) => wasPlaced.has(`${each.house}/${each.pet}`));
         await Promise.all(pausing.holds);
@@ -2769,6 +2779,9 @@ export async function startDaemon(deps: DaemonDeps) {
       crons?.setTimezone(timezone);
       plugins.timezoneChanged();
       appliedHousehold = household;
+      // Published: a preview asked or approved while it was being placed, on the settings in force then, is held to the
+      // config now in force, so none on old settings outlives this reload (turned off, or its address changed).
+      countPreviewsClosed(await previews.reconcile(houses));
       seeConfig(household);
       heldHouses = holding;
       events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);
@@ -2879,6 +2892,19 @@ export async function startDaemon(deps: DaemonDeps) {
       return warnings;
   };
   /** A reload asked for (CLI, web UI): one that fails is logged. */
+  /** Adds what one of the reload job's passes closed of previews to the job's own count (`jobPreviewsClosed`). */
+  const countPreviewsClosed = (closed: ReadonlyMap<string, number>) => {
+    for (const [house, n] of closed) jobPreviewsClosed?.set(house, (jobPreviewsClosed.get(house) ?? 0) + n);
+  };
+  /** `applyConfig`, and what the reload's own job closed of previews (the web routes' features save reports it). */
+  const applyReporting = async (): Promise<{ previewsClosed: ReadonlyMap<string, number> }> => {
+    try {
+      return { previewsClosed: (await reloadReporting()).previewsClosed };
+    } catch (error) {
+      logFailure(() => `reload failed: ${loggable(error)}`);
+      throw error;
+    }
+  };
   const applyConfig = async (): Promise<string[]> => {
     try {
       return await reload();
@@ -3042,7 +3068,7 @@ export async function startDaemon(deps: DaemonDeps) {
         platformPlugin: (platform) => plugins.offOwner("platform", platform),
         resolveChat: memberChats({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),
         platforms: channelRegistry.livePlatforms,
-        apply: applyConfig,
+        apply: applyReporting,
         removal,
         laterKeepers: () => plugins.laterKeepers(),
         applySecrets,

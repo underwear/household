@@ -292,14 +292,18 @@ test("features: the preview switch is said as what it is: told like Household's 
 test("features: who can open preview links is set with --preview-listen and --preview-host, sending no switch; only what the daemon reports of open previews is said", async () => {
   const before = { features: { scouts: true, preview: true, sideworkers: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } };
   const answered = (preview: { bindAddress: string; publicHost: string }, more: Record<string, unknown> = {}) => ({ body: { house: { ...before, preview }, ...more } });
-  const { paths, calls, said } = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": () => answered({ bindAddress: "0.0.0.0", publicHost: "mac-mini.local" }, { previews: { closed: 1, open: 0 } }) });
+  const { paths, calls, said } = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": () => answered({ bindAddress: "0.0.0.0", publicHost: "mac-mini.local" }, { previews: { closed: 1 } }) });
   await runScouts(paths, "features", ["work"], { "preview-listen": "0.0.0.0", "preview-host": "mac-mini.local" });
   expect(calls.at(-1)).toEqual({ method: "PUT", path: "/api/houses/work/features", body: { features: {}, preview: { bindAddress: "0.0.0.0", publicHost: "mac-mini.local" } } });
-  expect(said).toEqual(["workspace 'work': preview links listen on 0.0.0.0, links use mac-mini.local", "previews: 1 closed, 0 still open or waiting for you"]);
-  // Saved and applied with a preview left open (the running address restored, say): said as reported, nothing inferred.
-  const kept = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": () => answered(before.preview, { previews: { closed: 0, open: 1 } }) });
+  expect(said).toEqual(["workspace 'work': preview links listen on 0.0.0.0, links use mac-mini.local", "1 preview closed"]);
+  // Applied, the reload closing none (the running address restored, say): what was saved, nothing more.
+  const kept = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": () => answered(before.preview, { previews: { closed: 0 } }) });
   await runScouts(kept.paths, "features", ["work"], { "preview-host": "127.0.0.1" });
-  expect(kept.said).toEqual(["workspace 'work': preview links listen on 127.0.0.1, links use 127.0.0.1", "previews: 0 closed, 1 still open or waiting for you"]);
+  expect(kept.said).toEqual(["workspace 'work': preview links listen on 127.0.0.1, links use 127.0.0.1"]);
+  // Several: plural.
+  const many = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": () => answered(before.preview, { previews: { closed: 3 } }) });
+  await runScouts(many.paths, "features", ["work", "preview=off"], {});
+  expect(many.said).toContain("3 previews closed");
   // Still being applied: said so, and nothing of the links.
   const later = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": () => answered({ bindAddress: "127.0.0.1", publicHost: "192.168.1.5" }, { applying: true }) });
   await runScouts(later.paths, "features", ["work", "sideworkers=on"], { "preview-host": "192.168.1.5" });

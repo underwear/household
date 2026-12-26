@@ -208,22 +208,84 @@ test("`house features` with a preview open says only what became of it, as the d
     const url = await openOne(3000);
     await f.config.setHouseFeatures(FIXTURE.house, { features: {}, preview: { bindAddress: "127.0.0.1", publicHost: "localhost" } });
     await runScouts(f.paths, "features", [FIXTURE.house], { "preview-host": "127.0.0.1" });
-    expect(said.slice(-2)).toEqual([`workspace '${FIXTURE.house}': preview links listen on 127.0.0.1, links use 127.0.0.1`, "previews: 0 closed, 1 still open or waiting for you"]);
+    expect(said.at(-1)).toBe(`workspace '${FIXTURE.house}': preview links listen on 127.0.0.1, links use 127.0.0.1`);
     expect(await listening(url)).toBe(true);
     // Previews turned off with the address unchanged: the link closes, and that is what is said.
     await runScouts(f.paths, "features", [FIXTURE.house, "preview=off"], { "preview-host": "127.0.0.1" });
-    expect(said).toContain("previews: 1 closed, 0 still open or waiting for you");
+    expect(said).toContain("1 preview closed");
     expect(said.some((line) => line.includes("stay open"))).toBe(false);
     expect(await listening(url)).toBe(false);
     // On again, another link host: the open link closes, reported.
     await runScouts(f.paths, "features", [FIXTURE.house, "preview=on"], {});
     const next = await openOne(3001);
     await runScouts(f.paths, "features", [FIXTURE.house], { "preview-host": "localhost" });
-    expect(said.at(-1)).toBe("previews: 1 closed, 0 still open or waiting for you");
-    expect(said.filter((line) => line === "previews: 1 closed, 0 still open or waiting for you")).toHaveLength(2);
+    expect(said.at(-1)).toBe("1 preview closed");
+    expect(said.filter((line) => line === "1 preview closed")).toHaveLength(2);
     expect(await listening(next)).toBe(false);
   } finally {
     log.mockRestore();
+    await daemon.stop();
+  }
+}, 30_000);
+
+/** Holds the reload's placement (the network's publication) until the returned release, from the next reload on. */
+function holdPlacement(f: HouseholdFixture): { release(): void; reached: Promise<void> } {
+  const gate = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  const gateway = f.gateway as unknown as { reconcile: (...args: unknown[]) => Promise<unknown> };
+  const original = gateway.reconcile.bind(gateway);
+  gateway.reconcile = async (...args: unknown[]) => { reached.resolve(); await gate.promise; gateway.reconcile = original; return original(...args); };
+  return { release: () => gate.resolve(), reached: reached.promise };
+}
+
+test("a preview approved while a reload is placing, on the settings in force then, is closed once that reload publishes: turned off, or its link host changed; the save reports it", async () => {
+  for (const change of ["off", "host"] as const) {
+    const f = await householdFixture();
+    await f.config.setHouseFeatures(FIXTURE.house, { features: { preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+    f.runtime.output = () => "READY";
+    fakeDial(f, []);
+    const daemon = await f.start();
+    try {
+      await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+      const held = holdPlacement(f);
+      const saving = f.api("PUT", `/api/houses/${FIXTURE.house}/features`, change === "off"
+        ? { features: { preview: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }
+        : { features: {}, preview: { bindAddress: "127.0.0.1", publicHost: "localhost" } });
+      await held.reached; // its cancellation pass is over; the new config is not published yet
+      await call(f, FIXTURE.bot, "preview_open", { port: 3000, title: "App", reason: "Review the page" });
+      await f.channel!.press(await cardFor(f, 3000), 0, "Open for 15 minutes");
+      await until(async () => ((await f.api("GET", PREVIEWS))!.body as PreviewView[]).some((view) => view.status === "active"));
+      const url = ((await f.api("GET", PREVIEWS))!.body as PreviewView[])[0]!.url!;
+      expect(url).toStartWith("http://127.0.0.1:"); // on the settings in force while it was approved
+      expect(await listening(url)).toBe(true);
+      held.release();
+      const answer = (await saving)!;
+      expect(answer.status).toBe(200);
+      expect(answer.body).toMatchObject({ previews: { closed: 1 } });
+      expect(await listening(url)).toBe(false);
+      expect((await f.api("GET", PREVIEWS))!.body).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  }
+}, 60_000);
+
+test("two saves racing over one open link: it is closed once, and counted once between them", async () => {
+  const f = await householdFixture();
+  await f.config.setHouseFeatures(FIXTURE.house, { features: { preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  f.runtime.output = () => "READY";
+  fakeDial(f, []);
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    await call(f, FIXTURE.bot, "preview_open", { port: 3000, title: "App", reason: "Review the page" });
+    await f.channel!.press(await cardFor(f, 3000), 0, "Open for 15 minutes");
+    await until(async () => ((await f.api("GET", PREVIEWS))!.body as PreviewView[]).some((view) => view.status === "active"));
+    const body = { features: {}, preview: { bindAddress: "127.0.0.1", publicHost: "localhost" } };
+    const answers = await Promise.all([f.api("PUT", `/api/houses/${FIXTURE.house}/features`, body), f.api("PUT", `/api/houses/${FIXTURE.house}/features`, body)]);
+    const closed = answers.map((answer) => (answer!.body as { previews?: { closed: number } }).previews?.closed);
+    expect(closed.sort()).toEqual([0, 1]);
+  } finally {
     await daemon.stop();
   }
 }, 30_000);
