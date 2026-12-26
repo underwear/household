@@ -10,7 +10,8 @@ import { SKILL_FILE, SKILL_MAX_BYTES, SKILL_MAX_FILES, skillEntryProblem, skillF
  * file by `lstat`, every file opened with `O_NOFOLLOW` and checked again on its descriptor (a plain file, one link, the
  * very file the folder's listing showed), so what is written is regular files with exactly the bytes that were checked.
  * A link, a device, a pipe, a hard-linked file or anything past the limits refuses the whole skill. A skill in the folder
- * is replaced by renaming it aside: a VM looking meanwhile finds the old one, none, or the new one, never a mix.
+ * is replaced or removed by renaming it aside, and what is aside is deleted only at the next build: a VM looking meanwhile
+ * finds the old one, none, or the new one, never a mix, also through a folder or file it opened before.
  */
 
 /** A skill as read: its files (paths inside its folder, `/`-separated, sorted) and their digest. */
@@ -174,7 +175,8 @@ function entryName(name: string): string {
 
 /**
  * The folder of skills Household mounts read-only into bots' VMs, in its state folder: written by Household alone (no
- * VM mounts it writable), each skill replaced or removed whole by renaming it aside first.
+ * VM mounts it writable), each skill replaced or removed whole by renaming it aside first; what is aside goes at the
+ * next build's `sweep()`.
  */
 export class GuestSkillsFolder {
   constructor(readonly root: string) {}
@@ -209,7 +211,7 @@ export class GuestSkillsFolder {
 
   /**
    * Puts `skill` in the folder as `name`: written whole beside it (`.<name>.<nonce>`), then the old one renamed aside
-   * (`.<name>.old-<nonce>`), the new one renamed into place, and the old one removed.
+   * (`.<name>.old-<nonce>`) and the new one renamed into place. The old one stays aside, whole, until `sweep()`.
    */
   place(name: string, skill: SkillFiles): void {
     entryName(name);
@@ -242,16 +244,30 @@ export class GuestSkillsFolder {
       rmSync(fresh, { recursive: true, force: true });
       throw error;
     }
-    if (had) rmSync(old, { recursive: true, force: true });
   }
 
-  /** Removes entry `name` whole: renamed aside first (a VM sees it or nothing), then deleted. Nothing when it is not there. */
+  /**
+   * Removes entry `name` whole: renamed aside (`.<name>.gone-<nonce>`), where it stays whole until `sweep()`, so a VM
+   * sees it or nothing, also through a folder or file of it opened before. Nothing when it is not there.
+   */
   remove(name: string): void {
     const target = join(this.root, entryName(name));
     if (!lstatSync(target, { throwIfNoEntry: false })) return;
-    if (name.startsWith(".")) { rmSync(target, { recursive: true, force: true }); return; }
-    const aside = join(this.root, `.${name}.gone-${randomBytes(8).toString("hex")}`);
-    renameSync(target, aside);
-    rmSync(aside, { recursive: true, force: true });
+    if (name.startsWith(".")) throw new Error("what is aside goes at the sweep");
+    renameSync(target, join(this.root, `.${name}.gone-${randomBytes(8).toString("hex")}`));
+  }
+
+  /**
+   * Deletes what is aside (every entry whose name starts with a dot: skills replaced or removed since the last sweep, a
+   * copy left halfway). Called at the start of a build: whoever held one open has had a build's time to finish reading.
+   * Throws the first failure after trying them all.
+   */
+  sweep(): void {
+    let first: unknown;
+    for (const name of this.entries()) {
+      if (!name.startsWith(".")) continue;
+      try { rmSync(join(this.root, entryName(name)), { recursive: true, force: true }); } catch (error) { first ??= error; }
+    }
+    if (first !== undefined) throw first;
   }
 }

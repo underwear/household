@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, linkSync, openSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { GuestSkillsFolder, pluginSkillsProblem, readPluginSkill, readSkill, SkillRefused, type SkillRules } from "../../src/infra/skill-copy";
 import { SKILL_MAX_BYTES, SKILL_MAX_FILES } from "../../src/core/skill-rules";
@@ -182,15 +182,26 @@ describe("the folder VMs mount", () => {
     folder.place("household-notes", second);
     expect(folder.digestOf("household-notes")).toBe(second.digest);
     expect(readdirSync(join(folder.root, "household-notes", "assets"))).toEqual(["b.md"]);
-    expect(folder.entries()).toEqual(["household-notes"]); // nothing left beside it
+    const aside = folder.entries().filter((name) => name !== "household-notes");
+    expect(aside).toHaveLength(1); // the old one, whole, until the sweep
+    expect(aside[0]).toMatch(/^\.household-notes\.old-[0-9a-f]{16}$/);
+    expect(readdirSync(join(folder.root, aside[0]!, "assets"))).toEqual(["a.md"]);
     expect(lstatSync(join(folder.root, "household-notes", "SKILL.md")).nlink).toBe(1);
+    folder.sweep();
+    expect(folder.entries()).toEqual(["household-notes"]);
     folder.remove("household-notes");
-    expect(folder.entries()).toEqual([]);
+    expect(folder.entries()).toHaveLength(1);
+    expect(folder.entries()[0]).toMatch(/^\.household-notes\.gone-[0-9a-f]{16}$/);
     folder.remove("household-notes"); // gone already: nothing
+    folder.sweep();
+    expect(folder.entries()).toEqual([]);
     expect(folder.digestOf("household-notes")).toBeUndefined();
     expect(() => folder.place("../escape", first)).toThrow("not a name in the skills folder");
     expect(() => folder.place(".hidden", first)).toThrow("never starts with a dot");
     expect(() => folder.remove("..")).toThrow("not a name in the skills folder");
+    folder.place("household-notes", first);
+    folder.remove("household-notes");
+    expect(() => folder.remove(folder.entries()[0]!)).toThrow("what is aside goes at the sweep");
   });
 
   test("a file in the way inside the folder is never written through: a new copy goes beside it and replaces it whole", () => {
@@ -268,53 +279,42 @@ describe("the folder VMs mount", () => {
     expect(folder.entries()).toEqual(["household-notes"]); // its half-written copy removed
   });
 
-  test("a reader looking while a skill is removed and placed again and again sees it whole or not at all: never half of one", async () => {
+  test("a reader that opened a skill's folder and file before it was removed or replaced still reads them whole; the sweep deletes them later", () => {
     const folder = new GuestSkillsFolder(join(tempDir(), "guest", "skills"));
     folder.ensure();
     const assets = Array.from({ length: 60 }, (_, index) => `f${String(index).padStart(2, "0")}.md`);
-    const whole = copy(Object.fromEntries(assets.map((name) => [`assets/${name}`, "x".repeat(2048)])));
-    folder.place("household-notes", whole);
-    const script = join(tempDir(), "reader.ts");
-    writeFileSync(script, `
-      import { readdirSync } from "node:fs";
-      const root = process.argv[2];
-      const assets = ${JSON.stringify(assets.join(","))};
-      const bad = [];
-      let reads = 0;
-      const until = Date.now() + 1500;
-      while (Date.now() < until) {
-        try {
-          const top = readdirSync(root + "/household-notes").sort().join(",");
-          if (top !== "SKILL.md,assets") bad.push("top: " + top);
-          reads++;
-        } catch (error) { if (error.code !== "ENOENT") bad.push(String(error.code)); }
-        try {
-          const names = readdirSync(root + "/household-notes/assets").sort().join(",");
-          if (names !== assets) bad.push("assets: " + names.split(",").length);
-        } catch (error) { if (error.code !== "ENOENT") bad.push(String(error.code)); }
-      }
-      console.log(JSON.stringify({ bad: bad.slice(0, 5), reads }));
-    `);
-    const reader = Bun.spawn([process.execPath, script, folder.root], { stdout: "pipe", stderr: "pipe" });
+    const files = (letter: string) => ({ "SKILL.md": `${SKILL}${letter.repeat(4096)}`, ...Object.fromEntries(assets.map((name) => [`assets/${name}`, letter])) });
+    // A folder held open: the working directory, which follows the folder itself wherever it is renamed (synchronous
+    // throughout, so nothing else runs in it meanwhile).
+    const held = process.cwd();
+    const hold = (path: string) => { process.chdir(path); return { listed: () => { try { return readdirSync(".").sort(); } finally { process.chdir(held); } } }; };
+    const content = (fd: number) => { try { return readFileSync(fd, "utf8"); } finally { closeSync(fd); } };
+    const skillAt = join(folder.root, "household-notes");
     try {
-      const started = Date.now();
-      let removals = 0;
-      while (Date.now() - started < 1200) {
-        folder.remove("household-notes");
-        removals++;
-        await Bun.sleep(1);
-        folder.place("household-notes", whole);
-        await Bun.sleep(1);
-      }
-      const out = JSON.parse(await new Response(reader.stdout).text()) as { bad: string[]; reads: number };
-      expect(out.bad).toEqual([]);
-      expect(out.reads).toBeGreaterThan(10);
-      expect(removals).toBeGreaterThan(10);
-    } finally {
-      reader.kill();
-      await reader.exited;
-    }
-  }, 15_000);
+      // Removed: what a reader opened before still reads whole; by its path the skill is gone at once.
+      folder.place("household-notes", copy(files("A")));
+      let fd = openSync(join(skillAt, "SKILL.md"), "r");
+      let dir = hold(join(skillAt, "assets"));
+      folder.remove("household-notes");
+      expect(existsSync(skillAt)).toBe(false);
+      expect(dir.listed()).toEqual(assets);
+      expect(content(fd)).toBe(`${SKILL}${"A".repeat(4096)}`);
+      folder.sweep();
+      // Replaced: the same for the old one, and the new one by its path.
+      folder.place("household-notes", copy(files("B")));
+      fd = openSync(join(skillAt, "SKILL.md"), "r");
+      dir = hold(join(skillAt, "assets"));
+      folder.place("household-notes", copy(files("C")));
+      expect(dir.listed()).toEqual(assets);
+      expect(content(fd)).toBe(`${SKILL}${"B".repeat(4096)}`);
+      expect(readFileSync(join(skillAt, "SKILL.md"), "utf8")).toBe(`${SKILL}${"C".repeat(4096)}`);
+      expect(readFileSync(join(skillAt, "assets", "f00.md"), "utf8")).toBe("C");
+      // The sweep deletes what is aside, and only that.
+      expect(folder.entries()).toHaveLength(2);
+      folder.sweep();
+      expect(folder.entries()).toEqual(["household-notes"]);
+    } finally { process.chdir(held); }
+  });
 
   test("an entry it can't remove is said, not swallowed", () => {
     if (process.getuid?.() === 0) return; // root removes it anyway

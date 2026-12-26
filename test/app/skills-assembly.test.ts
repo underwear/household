@@ -57,6 +57,10 @@ function setup(core: string, plugins: PluginSkills[] = []) {
 }
 
 const read = (root: string, name: string) => readFileSync(join(root, name, "SKILL.md"), "utf8");
+/** The skills in the folder, as a VM sees them: what is aside (a dot first) left out. */
+const skillsIn = (root: string) => readdirSync(root).filter((name) => !name.startsWith(".")).sort();
+/** What is aside in the folder: a skill replaced or removed since the last build, by its name. */
+const asideIn = (root: string) => readdirSync(root).filter((name) => name.startsWith(".")).map((name) => /^\.(.+)\.(?:old|gone)-[0-9a-f]{16}$/.exec(name)?.[1] ?? name).sort();
 
 test("the folder holds Household's own skills and each active plugin's; VMs mount it once built, Household's own folder before", () => {
   const core = coreSkills("household-network", "household-storage");
@@ -78,10 +82,14 @@ test("a plugin turned off: its skills leave the folder at once (disable step 5),
   const { root, active, assembly } = setup(core, [memory, notes]);
   assembly.build();
   assembly.removeOf("memory");
-  expect(readdirSync(root).sort()).toEqual(["household-network", "household-notes"]);
+  expect(skillsIn(root)).toEqual(["household-network", "household-notes"]);
+  expect(asideIn(root)).toEqual(["household-memory"]); // whole, until the next build
   assembly.removeOf("memory"); // again: nothing
   active.plugins = [memory];
   assembly.build(); // notes is gone without a disable that told it, memory is on again
+  expect(skillsIn(root)).toEqual(["household-memory", "household-network"]);
+  expect(asideIn(root)).toEqual(["household-notes"]); // memory's old copy went at this build, notes went aside
+  assembly.build();
   expect(readdirSync(root).sort()).toEqual(["household-memory", "household-network"]);
   expect(assembly.list().find((skill) => skill.name === "household-notes")).toBeUndefined();
 });
@@ -96,7 +104,9 @@ test("a skill that did not change is left as it is (no moment without it); one t
   writeFileSync(join(notes.root, "skills", "household-notes", "SKILL.md"), skillText("household-notes", "changed\n"));
   assembly.build();
   expect(read(root, "household-notes")).toContain("changed");
-  expect(readdirSync(root).filter((name) => name.startsWith("."))).toEqual([]);
+  expect(asideIn(root)).toEqual(["household-notes"]); // the old copy, whole, until the next build
+  assembly.build();
+  expect(asideIn(root)).toEqual([]);
 });
 
 test("a plugin's skill with a link or a hard-linked file, or a tag, is left out with its plugin's other skills, with a warning and a mark; the rest is built", () => {
@@ -229,8 +239,10 @@ test("a plugin turned off while the folder can't be written: its skills leave wh
     expect(lines.some((line) => line.includes("household-memory, no one's now, is still in it"))).toBe(true);
   } finally { chmodSync(root, 0o755); }
   assembly.build();
-  expect(readdirSync(root)).toEqual(["household-network"]);
+  expect(skillsIn(root)).toEqual(["household-network"]);
   expect(assembly.source()).toBe(root);
+  assembly.build();
+  expect(readdirSync(root)).toEqual(["household-network"]);
 });
 
 test("what is in the folder and no one's is removed: a copy left halfway, an entry Household didn't make", () => {
@@ -239,6 +251,9 @@ test("what is in the folder and no one's is removed: a copy left halfway, an ent
   mkdirSync(join(root, ".household-network.0123abcd"));
   mkdirSync(join(root, "household-gone"));
   symlinkSync("/etc", join(root, "household-link"));
+  assembly.build();
+  expect(skillsIn(root)).toEqual(["household-network"]);
+  expect(asideIn(root)).toEqual(["household-gone", "household-link"]); // the copy left halfway is deleted at once
   assembly.build();
   expect(readdirSync(root)).toEqual(["household-network"]);
 });

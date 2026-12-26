@@ -80,6 +80,9 @@ export class SkillsAssembly {
       this.folderTrouble(`the folder could not be made (${(error as Error).message})`);
       return;
     }
+    const failed: string[] = [];
+    // What the last build or removal put aside (or a copy left halfway) goes now, never in the build that put it there.
+    try { this.folder.sweep(); } catch (error) { failed.push(`what was put aside could not be deleted (${(error as Error).message})`); }
     const wanted = new Map<string, { owner?: { id: string; label: string }; skill: SkillFiles }>();
     for (const name of this.coreNames()) {
       try { wanted.set(name, { skill: readSkill(join(this.deps.core, name), CORE_SKILL_RULES) }); }
@@ -98,7 +101,6 @@ export class SkillsAssembly {
     }
     // A plugin no longer on has nothing left out any more.
     for (const id of [...this.marked]) if (!seen.has(id)) { this.marked.delete(id); this.deps.trouble?.recover(pluginKey(id)); }
-    const failed: string[] = [];
     for (const [name, { skill }] of wanted) {
       // Unchanged: left as it is (no gap for a VM looking now). One that can't be written keeps its old copy, if any.
       try { if (this.folder.digestOf(name) !== skill.digest) this.folder.place(name, skill); }
@@ -106,9 +108,9 @@ export class SkillsAssembly {
     }
     let entries: string[] = [];
     try { entries = this.folder.entries(); } catch (error) { failed.push(`the folder could not be listed (${(error as Error).message})`); }
-    // Everything else in it is no one's now (a plugin turned off, a skill gone, a copy left halfway): removed.
+    // Everything else in it is no one's now (a plugin turned off, a skill gone): put aside, deleted at the next build.
     for (const name of entries) {
-      if (wanted.has(name)) continue;
+      if (wanted.has(name) || name.startsWith(".")) continue;
       try { this.folder.remove(name); } catch (error) { failed.push(`${name} could not be removed (${(error as Error).message})`); }
     }
     this.owners = new Map([...wanted].map(([name, { owner }]) => [name, owner]));

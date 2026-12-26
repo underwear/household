@@ -45,7 +45,7 @@ test("the start builds the folder before placing the bot: Household's skills and
     expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.degraded).toBeUndefined();
     // Memory turned off: its skill leaves the folder (a VM sees that at its next start); Household's own stay.
     expect((await f.api("POST", "/api/plugins/memory/disable", {}))!.status).toBe(200);
-    expect(readdirSync(root).sort()).toEqual([...core].sort());
+    expect(readdirSync(root).filter((name) => !name.startsWith(".")).sort()).toEqual([...core].sort()); // its copy aside until the next build
     expect((await listed(f)).map((skill) => skill.name)).not.toContain("household-memory");
     expect((await f.api("POST", "/api/plugins/memory/enable", {}))!.status).toBe(200);
     await waitFor(() => readdirSync(root).includes("household-memory"), 5000);
