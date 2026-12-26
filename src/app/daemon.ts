@@ -164,6 +164,7 @@ import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
 import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { harnessImageOf, type UtilityImage } from "./harness-images";
+import { inheritedWords, noteInheritedSections, settleInherited } from "./plugin-inherited";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
 import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
@@ -372,7 +373,7 @@ interface Pausing {
  * paused, its agents unavailable (`needs: "workspace"`) and nothing of it opened, until its config is fixed.
  */
 /** A plugin as status and doctor name it: not working, with why; or one holding ports. */
-export interface PluginStatus { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; /** Words its section holds that Household does not read: it works on. */ warning?: string }
+export interface PluginStatus { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; /** Words its section holds that Household does not read: it works on. */ warning?: string; /** Kept off by a section an older Household left for a local plugin of its id: why, and the way out. */ inherited?: string }
 
 export interface HeldWorkspace {
   house: string;
@@ -1321,8 +1322,8 @@ export async function startDaemon(deps: DaemonDeps) {
       })(),
       ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
       ...(() => {
-        const shown = plugins.list().filter((each) => each.state === "failed" || each.state === "degraded" || each.ports.length || each.warning)
-          .map((each): PluginStatus => ({ id: each.id, label: each.label, state: each.state, ...(each.reason ? { reason: each.reason } : {}), ...(each.ports.length ? { ports: each.ports } : {}), ...(each.breaker ? { breaker: true as const } : {}), ...(each.warning ? { warning: each.warning } : {}) }));
+        const shown = plugins.list().filter((each) => each.state === "failed" || each.state === "degraded" || each.ports.length || each.warning || each.inherited)
+          .map((each): PluginStatus => ({ id: each.id, label: each.label, state: each.state, ...(each.reason ? { reason: each.reason } : {}), ...(each.ports.length ? { ports: each.ports } : {}), ...(each.breaker ? { breaker: true as const } : {}), ...(each.warning ? { warning: each.warning } : {}), ...(each.inherited ? { inherited: each.inherited } : {}) }));
         const unknown = plugins.unknownLocal();
         // The fallback kept the local plugins off, and Household went on stopping soon after starting: not theirs.
         let loop = false;
@@ -1360,6 +1361,8 @@ export async function startDaemon(deps: DaemonDeps) {
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: deps.plugins?.legacy ?? LEGACY_GRANTS,
     ...(deps.plugins?.compiled === undefined ? {} : { compiled: deps.plugins.compiled }),
+    // A bundled plugin kept off by a section an older Household left for a local plugin of its id: said, never turned on.
+    inherited: (id, label, sections) => inheritedWords(records, id, label, sections),
     records: pluginRecords,
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
@@ -1509,7 +1512,7 @@ export async function startDaemon(deps: DaemonDeps) {
     ],
   });
   const pluginRouter = pluginRoutes({
-    host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`), records: pluginRecords,
+    settled: (id) => settleInherited(records, id), host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`), records: pluginRecords,
     queued: (job) => enqueue(job),
     connectorPending: (plugin) => plugins.connectorKinds().filter((each) => each.plugin === plugin).flatMap((each) => connectorBindings.pendingForgets(each.kind).map((row) => ({ kind: each.kind, house: row.house, connection: row.connection, since: row.createdAt }))),
   });
@@ -3298,6 +3301,11 @@ export async function startDaemon(deps: DaemonDeps) {
       // A plugin registered keeps its deaths until the start has finished: one that ends it later still counts.
       plugins.holdDeaths();
       plugins.discover();
+      // A bundled plugin new since an older Household whose section that one wrote for a local plugin of its id: noted
+      // before its own start reads the section (app/plugin-inherited.ts).
+      noteInheritedSections(records, (deps.plugins?.bundled ?? bundledPlugins()).flatMap((plugin) => { const id = bundledManifest(plugin)?.id; return id ? [{ id, ...(plugin.since ? { since: plugin.since } : {}) }] : []; }), loaded.plugins, (() => {
+        try { return { installed: pluginRecords.list(), removed: pluginRecords.removedRecords?.() ?? [] }; } catch { return { installed: [], removed: [] }; }
+      })());
       await plugins.prepare(loaded.plugins);
       // The config parsed with what the plugins described (§3.2 step 10), in its phase: a described callback that ends
       // the start here is its plugin's death, in parse. A moment is let pass in it too, so an error such a callback left

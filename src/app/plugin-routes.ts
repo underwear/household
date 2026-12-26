@@ -128,6 +128,8 @@ export interface PluginRoutesDeps {
   queued?<T>(job: () => Promise<T>): Promise<T>;
   now?: () => number;
   config: Pick<ConfigStore, "setPlugin" | "load">;
+  /** The owner turned plugin `id` on or off themselves: a section an older Household left for it is decided (app/plugin-inherited.ts). */
+  settled?(id: string): void;
   /** The reload that applies a change (on the queue); waited for `applyWaitMs` at most. */
   apply(): Promise<unknown>;
   applyWaitMs?: number;
@@ -259,6 +261,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const failed = viewOf(id)?.state === "failed";
         const breaker = deps.host.retry(id);
         await deps.config.setPlugin(id, { enabled: true });
+        deps.settled?.(id);
         const state = await applied();
         deps.log(`plugin ${id}: turned on${failed ? " (tried again)" : ""}`);
         const now = viewOf(id)!;
@@ -271,6 +274,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         return json({ plugin: now, done, ...state } satisfies PluginToggleView);
       }
       await deps.config.setPlugin(id, { enabled: false });
+      deps.settled?.(id);
       const state = await applied();
       deps.log(`plugin ${id}: turned off`);
       return json({ plugin: viewOf(id)!, done: "turned off", ...state } satisfies PluginToggleView);

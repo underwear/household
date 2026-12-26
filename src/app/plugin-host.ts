@@ -248,6 +248,11 @@ export interface PluginView {
   ports: number[];
   /** Words its section in household.yaml holds that Household does not read (`sectionWarning`): it works on. */
   warning?: string;
+  /**
+   * A bundled plugin kept off by a section an older Household left for a local plugin of its id: why, and the way out
+   * (app/plugin-inherited.ts). It stays off until the owner turns it on or off.
+   */
+  inherited?: string;
   /** A local plugin that replaces a bundled one of its id. */
   override?: true;
   /** Kept off by the crash-loop breaker: turning it on tries again. */
@@ -352,6 +357,8 @@ interface Entry {
   sectionProblem?: true;
   /** Words its section holds that Household does not read (`sectionWarning`): said, the plugin working on. */
   sectionWarning?: string;
+  /** Off by a section an older Household left for a local plugin of its id (`PluginView.inherited`). */
+  inherited?: string;
   /** Its connector operations' parameters as JSON Schema, by kind and operation, made as `describe`'s copy was. */
   connectorSchemas?: Map<string, Map<string, unknown>>;
   /** Each harness's key env (its names, its source uses' literals) as its describe's check found it (a source use's `env` is asked once, there). */
@@ -417,7 +424,8 @@ export class PortBook {
 }
 
 /** What `house status` and `house doctor` say of a plugin not working, or listening on ports (`StatusReport.plugins`). */
-export function pluginLine(plugin: { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; warning?: string }): string {
+export function pluginLine(plugin: { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; warning?: string; inherited?: string }): string {
+  if (plugin.inherited) return `plugin ${plugin.label}: ${plugin.inherited}`;
   const ports = plugin.ports?.length ? `; listens on port${plugin.ports.length === 1 ? "" : "s"} ${plugin.ports.join(", ")}` : "";
   const warning = plugin.warning ? `; ${plugin.warning}` : "";
   if (plugin.state === "failed" || plugin.state === "degraded") return `plugin ${plugin.label}: ${plugin.state}: ${plugin.reason ?? "see the log"}${plugin.breaker ? " (`house plugin enable " + plugin.id + "` tries it again)" : ""}${ports}${warning}`;
@@ -555,6 +563,11 @@ export interface PluginHostDeps {
   bundled: readonly BundledPlugin[];
   /** A release (a compiled Household): its harness images are its lock's, by name, never a folder's. `COMPILED` unless a test says. */
   compiled?: boolean;
+  /**
+   * Why bundled plugin `id` (`label`) is off when its section (`sections`) was left by an older Household for a local
+   * plugin of its id (app/plugin-inherited.ts); undefined when it isn't. None: never.
+   */
+  inherited?(id: string, label: string, sections: Readonly<Record<string, unknown>> | undefined): string | undefined;
   legacy?: Readonly<Record<string, LegacyGrant>>;
   /** The local plugins' records; refusing (its tables could not be made) leaves local plugins unknown this start. */
   records: PluginRecords;
@@ -1605,6 +1618,10 @@ export class PluginHost {
   private wants(entry: Entry, sections: Readonly<Record<string, unknown>> | undefined): { on: boolean; settings?: unknown; problem?: string } {
     const raw = sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined;
     this.noteSection(entry, sectionWarning(raw));
+    const inherited = entry.source === "bundled" ? this.deps.inherited?.(entry.id, entry.label, sections) : undefined;
+    if (inherited !== undefined && inherited !== entry.inherited) this.deps.log.warn(`plugin ${entry.label}: ${inherited}`);
+    if (inherited === undefined) delete entry.inherited;
+    else entry.inherited = inherited;
     try {
       const section = pluginSection(raw);
       return { on: section.enabled ?? entry.manifest?.defaultEnabled ?? false, ...(section.settings === undefined ? {} : { settings: section.settings }) };
@@ -3963,7 +3980,7 @@ export class PluginHost {
         grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, manifest ? grantNamesOf(manifest) : {}) })),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
-        ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
+        ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.inherited ? { inherited: entry.inherited } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(manifest?.grants.includes("outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),

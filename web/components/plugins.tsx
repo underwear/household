@@ -202,6 +202,8 @@ export function PluginRow({ plugin, onToggle, onFinish, notify }: { plugin: Plug
       </div>
       <p className="muted">{plugin.description}</p>
       <p>{stateWords(plugin)}</p>
+      {/* Off by a section an older Household left for a local plugin of its id: why, and the way out (the switch above). */}
+      {plugin.inherited && <p className="hint busy">{plugin.inherited}</p>}
       {plugin.grants.length > 0 && <p className="muted">It may: {plugin.grants.map((grant) => grant.words).join("; ")}.</p>}
       {plugin.ports.length > 0 && <p className="muted">Listens on port{plugin.ports.length === 1 ? "" : "s"} {plugin.ports.join(", ")}.</p>}
       {plugin.outbound && <p className="muted">Connects outward {outboundWords(plugin.outbound)}.</p>}
