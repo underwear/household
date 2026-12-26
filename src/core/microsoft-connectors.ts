@@ -1,28 +1,11 @@
-import { z } from "zod";
-import { adoptedPolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "./connector-write-policy";
+/*
+ * What Household itself still knows of Microsoft To Do's connections now that it is a plugin (src/plugins/microsoft):
+ * the shape of an entry in the list Household 0.21 and older keep, so start-time re-adoption (p4-design.md §7.3) and the
+ * plugin's `ctx.kv.set` guard (§2.3) read it, and fail-close it, as for every kind with such a list.
+ */
+import { adoptedPolicy } from "./connector-write-policy";
 import { textOf, writtenNames } from "./connector-entries";
 import type { AdoptedBinding, FailClosedShape } from "./connector-lists";
-
-export const microsoftConnectSchema = z.strictObject({
-  writePolicy: connectorWritePolicySchema.optional(),
-  write: z.boolean().default(false),
-  pets: z.array(z.string().min(1).max(64)).max(100),
-  /** The connection this sign-in reconnects (Reconnect): its bots bound already stay choosable. */
-  connection: z.uuid().optional(),
-});
-export interface MicrosoftConnectionView {
-  writePolicy?: ConnectorWritePolicy;
-  id: string;
-  account: string;
-  displayName: string;
-  writable: boolean;
-  pets: string[];
-  connectedAt: string;
-  needsReconnect: boolean;
-}
-export interface MicrosoftConnectorsView { ready: boolean; connections: MicrosoftConnectionView[] }
-export interface MicrosoftAuthorizationView { id: string; userCode: string; verificationUri: string; expiresAt: string; interval: number }
-export type MicrosoftPollView = { status: "pending"; interval: number } | { status: "connected" };
 
 /** A Microsoft To Do connection's entry in Household 0.21's list, as every writer leaves it from 0.22 on (§7.2). */
 export const MICROSOFT_FAIL_CLOSED: FailClosedShape = { fields: { writePolicy: "disabled" }, types: {

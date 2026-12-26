@@ -1,8 +1,6 @@
 import type { ConnectorWritePolicy } from "../src/core/connector-write-policy";
 import type { MailConnectionInput, MailConnectionView, MailConnectorsView } from "../src/core/mail-connectors";
 export type { MailConnectionInput, MailConnectionView, MailConnectorsView, MailSendView, MailEndpoint, MailSendPolicy } from "../src/core/mail-connectors";
-import type { MicrosoftConnectionView, MicrosoftConnectorsView, MicrosoftAuthorizationView, MicrosoftPollView } from "../src/core/microsoft-connectors";
-export type { MicrosoftConnectionView, MicrosoftConnectorsView, MicrosoftAuthorizationView, MicrosoftPollView };
 import type { WhatsAppConnectionView, WhatsAppConnectorsView, WhatsAppPairingView, WhatsAppPollView } from "../src/core/whatsapp-connectors";
 export type { WhatsAppConnectionView, WhatsAppConnectorsView, WhatsAppPairingView, WhatsAppPollView };
 import type { SlackConnectionView, SlackConnectorsView } from "../src/core/slack-connectors";
@@ -325,12 +323,6 @@ export const api = {
   testMail: (house: string, config: MailConnectionInput, id?: string) => call<{ ok: boolean; message: string }>("POST", `${housePath(house)}/connectors/mail/test`, { config, id }),
   saveMail: (house: string, config: MailConnectionInput, id?: string) => call<MailConnectionView>(id ? "PUT" : "POST", `${housePath(house)}/connectors/mail${id ? `/${encodeURIComponent(id)}` : ""}`, config),
   disconnectMail: (house: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/mail/${encodeURIComponent(id)}`),
-  microsoftConnections: (house: string) => call<MicrosoftConnectorsView>("GET", `${housePath(house)}/connectors/microsoft`),
-  authorizeMicrosoft: (house: string, pets: string[], write: boolean, writePolicy?: ConnectorWritePolicy, connection?: string) => call<MicrosoftAuthorizationView>("POST", `${housePath(house)}/connectors/microsoft/authorize`, { pets, write, writePolicy, connection }),
-  pollMicrosoft: (house: string, id: string) => call<MicrosoftPollView>("POST", `${housePath(house)}/connectors/microsoft/poll`, { id }),
-  cancelMicrosoft: (house: string, id: string) => call<{ ok: boolean }>("POST", `${housePath(house)}/connectors/microsoft/cancel`, { id }),
-  shareMicrosoft: (house: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => call<unknown>("PATCH", `${housePath(house)}/connectors/microsoft/${encodeURIComponent(id)}/access`, { pets, writePolicy }),
-  disconnectMicrosoft: (house: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/microsoft/${encodeURIComponent(id)}`),
   whatsappConnections: (house: string) => call<WhatsAppConnectorsView>("GET", `${housePath(house)}/connectors/whatsapp`),
   pairWhatsApp: (house: string, input: { name?: string; pets: string[]; writePolicy: ConnectorWritePolicy; phone?: string; connection?: string }) => call<WhatsAppPairingView>("POST", `${housePath(house)}/connectors/whatsapp/pair`, input),
   pollWhatsApp: (house: string, id: string) => call<WhatsAppPollView>("POST", `${housePath(house)}/connectors/whatsapp/poll`, { id }),

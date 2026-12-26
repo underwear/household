@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { draftAttachments, googleOperations } from "../../src/plugins/google/operations.ts";
 import { pluginLib } from "../../src/app/plugin-host";
-import { MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
+import { MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "./connector-operation-samples";
 import { MAIL_APPROVAL_OPERATIONS, MAIL_OPERATIONS } from "../../src/infra/mail/operations";
 import { SLACK_APPROVAL_OPERATIONS, SLACK_OPERATIONS } from "../../src/infra/slack/operations";
 import { WHATSAPP_APPROVAL_OPERATIONS, WHATSAPP_OPERATIONS } from "../../src/infra/whatsapp/operations";
