@@ -19,7 +19,7 @@ One Markdown document per bot, read at the start of every session. Each harness 
 
 ### Skills
 
-A skill is a folder with a `SKILL.md` (a name, a line on when to use it, the instructions) and any files it needs. The bot opens one only when a task fits that line, so make it specific: "Review a diff for bugs before merging", not "Code review". A bot has its own skills, the workspace's shared ones, and read-only built-in `household-…` skills that teach it how to work in Household. [Scouts](../scouts/) don't get the bot's own.
+A skill is a folder with a `SKILL.md` (a name, a line on when to use it, the instructions) and any files it needs. The bot opens one only when a task fits that line, so make it specific: "Review a diff for bugs before merging", not "Code review". A bot has its own skills, the workspace's shared ones, and read-only built-in `household-…` skills that teach it how to work in Household. Some built-in skills come with a [plugin](../plugins/) (memory's, for one): a bot has those while their plugin is on, from its next start. [Scouts](../scouts/) don't get the bot's own.
 
 ### Memory
 
