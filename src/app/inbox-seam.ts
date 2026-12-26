@@ -205,14 +205,15 @@ export class InboxSeam {
    * owner's words before anything runs.
    * Undefined: no destinations here (a unit test), or a kind that reaches no owner address.
    */
-  private async fetchOf(house: string, inbox: HouseInbox, draft: boolean): Promise<SourceFetch | undefined> {
+  private async fetchOf(house: string, inbox: HouseInbox, draft: boolean, signal: AbortSignal): Promise<SourceFetch | undefined> {
     const destinations = this.deps.destinations;
     if (!destinations) return undefined;
-    const targets = draft ? await destinations.draft(house, inbox) : destinations.targets(house, inbox);
+    // What waits on a lookup here (a mailbox's) is cut short by the poll's signal.
+    const targets = draft ? await untilAborted(destinations.draft(house, inbox), signal, "Poll cancelled") : destinations.targets(house, inbox);
     if ("refused" in targets) throw new InboxDestinationError(targets.refused);
     if (targets.length === 0) return undefined;
-    // Classified and not unavailable (a draft was classified just now); the request itself is screened, once.
-    const refused = draft ? undefined : await destinations.ready(house, inbox);
+    // Not unavailable (a URL's is classified and screened at its request, once); a draft's is checked at its request.
+    const refused = draft ? undefined : await untilAborted(destinations.ready(house, inbox), signal, "Poll cancelled");
     if (refused !== undefined) throw new InboxDestinationError(refused);
     const get = destinations.fetchFor(targets);
     // A refusal by the screen reaches the owner in its words (they name the host only, which bots never get: their
@@ -235,7 +236,7 @@ export class InboxSeam {
     if (!provider) throw new InboxPollError(`Its source kind ${inbox.source.kind} is unavailable now`);
     const source = this.sourceFor(provider, inbox);
     const masks = this.masks(inbox);
-    const get = provider.owner === "core" ? await this.fetchOf(house, inbox, false) : undefined;
+    const get = provider.owner === "core" ? await this.fetchOf(house, inbox, false, signal) : undefined;
     const raw = await provider.poll(source, cursor, inbox.initial, signal, inbox.title, alertScope(this.deps.key, house, inbox.name), get);
     const result = pollResultSchema.parse(raw);
     return { ...result, items: result.items.map((item) => ingestItem(item, masks)) };
@@ -269,7 +270,7 @@ export class InboxSeam {
     const source = this.sourceFor(provider, draft);
     const masks = this.masks(draft);
     if (this.deps.destinations && house === undefined) throw new HouseholdError("A test names its workspace");
-    const get = provider.owner === "core" && house !== undefined ? await this.fetchOf(house, draft, true) : undefined;
+    const get = provider.owner === "core" && house !== undefined ? await this.fetchOf(house, draft, true, signal) : undefined;
     // A plugin's kind: its draft's destination classified for this call alone, carried in the call (its fetchOwned's).
     let targets: readonly OwnedTarget[] | undefined;
     if (provider.owner !== "core" && house !== undefined && this.deps.destinations) {

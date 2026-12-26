@@ -147,18 +147,21 @@ test("post and deliver: the workspace's switch (core's own reader), the inbox pa
 test("HouseInboxes reads through the seam: a destination refused stops the poll with the owner's words, and bots never get the address", async () => {
   const store = new SqliteStore(":memory:");
   const owner = new OwnerDestinations({ kv: store, resolve: async () => ["127.0.0.1"], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(new Set([7080])), () => []), clock: fakeClock() });
-  const dialer: OutboundDialer = { fetch: async () => { throw new Error("never dialed"); }, socket: () => { throw new Error("no"); } };
+  let dials = 0;
+  const dialer: OutboundDialer = { fetch: async () => { dials++; throw new Error("never dialed"); }, socket: () => { throw new Error("no"); } };
   const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
+  const { pollInbox } = await import("../../src/infra/inbox-pollers");
   let polled = 0;
   const notices: InboxItem[] = [];
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], initial: "latest", source: { kind: "rss", url: "https://rebound.example.com/rss" } });
-  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { notices.push(item); }, pet: () => {} }, async () => { polled++; return { items: [] }; }, () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
+  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { notices.push(item); }, pet: () => {} }, Object.assign(async (...args: Parameters<typeof pollInbox>) => { polled++; return pollInbox(...args); }), () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
   service.setHouses([work([feed])]);
   for (let n = 0; n < 3; n++) {
     const view = await service.run("work", "feed");
-    expect(view.status.error).toBe("unavailable: use 127.0.0.1 or localhost for this computer");
+    expect(view.status.error).toMatch(/^(rebound\.example\.com: )?unavailable: use 127\.0\.0\.1 or localhost for this computer$/);
   }
-  expect(polled).toBe(0);
+  // Classified at its first request (refused there, before any dial); after that never run at all.
+  expect([polled, dials]).toEqual([1, 0]);
   // The problem notice the bots get (after three failures) names no address.
   expect(JSON.stringify(notices)).not.toContain("rebound.example.com");
   expect(notices.at(-1)?.text).toContain("can't be reached as it was saved");
@@ -269,4 +272,33 @@ test("a test's answer is masked as a poll's is (MH); a delivery's receivedAt mus
   expect(JSON.stringify(result)).not.toContain("hdr-secret-123");
   for (const at of ["yesterday", "x".repeat(50), 5 as unknown as string]) expect(() => s.deliverItem("work", "feed", "alice", { id: "e", title: "t", text: "x" }, at)).toThrow("receivedAt is a time");
   expect(delivered).toHaveLength(0);
+});
+
+test("a health check's budget covers its first classification; a wait on a mailbox's lookup is cut by the poll's signal (GPT re-check minor 3)", async () => {
+  const { pollInbox } = await import("../../src/infra/inbox-pollers");
+  const store = new SqliteStore(":memory:");
+  let dials = 0;
+  const owner = new OwnerDestinations({ kv: store, resolve: async () => { await Bun.sleep(270); return ["93.184.215.14"]; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const dialer: OutboundDialer = { fetch: async () => { dials++; return new Response(null, { status: 200 }); }, socket: () => { throw new Error("no"); } };
+  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
+  const monitor = houseInboxSchema.parse({ name: "site", title: "Site", channel: "1", pets: ["alice"], source: { kind: "health", url: "https://slow.example.com/health", failures: 1, timeoutMs: 100 } });
+  const posted: string[] = [];
+  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
+  service.setHouses([work([monitor])]);
+  const started = Date.now();
+  await service.run("work", "site");
+  // Its first lookup is inside its 100 ms: a check that took too long, with no dial.
+  expect(Date.now() - started).toBeLessThan(250);
+  expect(posted).toEqual(["Health check «Site» is down (no answer)"]);
+  expect(dials).toBe(0);
+  await service.stop();
+  // A mailbox's (screened before its helper runs): the poll's abort cuts the wait.
+  const hanging = new OwnerDestinations({ kv: new SqliteStore(":memory:"), resolve: () => new Promise(() => {}), own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const seamed = new InboxSeam({ core: coreProviders(async () => ({ items: [] })), destinations: new InboxDestinations({ owner: hanging, kind: coreInboxKind, dialer }), key: KEY, deliver: { post: async () => {}, pet: () => {} } });
+  seamed.setHouses([work([imap])]);
+  const abort = new AbortController();
+  setTimeout(() => abort.abort(), 50);
+  const cut = Date.now();
+  await expect(seamed.poll("work", "mail", undefined, abort.signal)).rejects.toThrow("Poll cancelled");
+  expect(Date.now() - cut).toBeLessThan(500);
 });

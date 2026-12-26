@@ -212,7 +212,11 @@ test("a draft's test classifies for that call alone: nothing kept, refused words
   expect(s.dialed.map(({ target }) => target.address)).toEqual(["93.184.215.14"]);
   expect(s.kv.rows.size).toBe(0);
   expect(s.destinations.view("home", draft)).toEqual({ state: "waiting" });
-  expect(await s.destinations.draft("home", rss("https://self.example.com/x", "x"))).toEqual({ refused: `self.example.com: ${THIS_COMPUTER}` });
+  // Classified at its request (within its deadline): a refused one refused there with the words, nothing dialed.
+  const refused = await s.destinations.draft("home", rss("https://self.example.com/x", "x"));
+  if ("refused" in refused) throw new Error("classified at its request");
+  await expect(s.destinations.fetchFor(refused)("https://self.example.com/x", request)).rejects.toThrow(`self.example.com: ${THIS_COMPUTER}`);
+  expect(s.dialed).toHaveLength(1);
 });
 
 const saved = { proxy: process.env.HTTP_PROXY, secure: process.env.HTTPS_PROXY };

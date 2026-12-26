@@ -2,7 +2,7 @@ import { HouseholdError } from "../core/errors";
 import type { House } from "../core/household";
 import type { InboxDestinationView } from "../core/house-inboxes";
 import { destinationOf, type SourceFields } from "../core/inbox-kinds";
-import { inboxResource, resourceLabel, urlDestination, type Screen } from "../core/owner-destinations";
+import { inboxResource, resourceLabel, urlDestination, type Classified, type Screen } from "../core/owner-destinations";
 import type { DescribedInboxSource } from "../core/plugin";
 import type { SourceFetch } from "../infra/inbox-pollers";
 import type { OutboundDialer } from "../infra/outbound";
@@ -171,6 +171,9 @@ export class InboxDestinations {
     if ("refused" in reach) return `unavailable: ${reach.refused}`;
     const { destination } = reach;
     let state = this.deps.owner.state(destination);
+    // A URL's still waiting: classified at its request (`targets`' screen), within its deadline and its health
+    // check's time, a name that does not resolve then kept waiting. A mailbox's (its helper connects by itself) now.
+    if (state.state === "unclassified" && reach.scheme !== undefined) return undefined;
     if (state.state === "unclassified") state = await this.deps.owner.adopt(destination);
     if (state.state === "unclassified") return `${destination.host}: waiting for its address`;
     if (state.state === "unavailable") return `unavailable: ${state.reason}`;
@@ -190,10 +193,27 @@ export class InboxDestinations {
     if (!reach) return [];
     if ("refused" in reach) return { refused: reach.refused };
     const { destination, scheme } = reach;
-    const classified = await this.deps.owner.classify(destination.host, destination.port);
-    if ("refused" in classified) return { refused: `${destination.host}: ${classified.refused}` };
-    if ("unresolved" in classified) return { refused: classified.unresolved };
-    return [{ scheme: scheme ?? "https:", host: destination.host, port: destination.port, screen: () => this.deps.owner.screenDraft(destination, classified) }];
+    // A URL's draft is classified at its first request, within that request's deadline (a health check's time); a
+    // mailbox's now, its helper connecting by itself.
+    const classify = async (): Promise<Classified | { refused: string }> => {
+      const classified = await this.deps.owner.classify(destination.host, destination.port);
+      if ("refused" in classified) return { refused: `${destination.host}: ${classified.refused}` };
+      if ("unresolved" in classified) return { refused: classified.unresolved };
+      return classified;
+    };
+    if (scheme === undefined) {
+      const classified = await classify();
+      if ("refused" in classified) return classified;
+      return [{ scheme: "https:", host: destination.host, port: destination.port, screen: () => this.deps.owner.screenDraft(destination, classified) }];
+    }
+    let classifying: Promise<Classified | { refused: string }> | undefined;
+    return [{
+      scheme, host: destination.host, port: destination.port,
+      screen: async () => {
+        const classified = await (classifying ??= classify());
+        return "refused" in classified ? classified : this.deps.owner.screenDraft(destination, classified);
+      },
+    }];
   }
 
   /**

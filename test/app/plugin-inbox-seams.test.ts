@@ -324,12 +324,12 @@ describe("review minors", () => {
   });
 
   test("a refused address reaches the consumer in words that name no address", async () => {
-    const s = setup({ table: { "imap.example.com": ["93.184.215.24"] } });
+    const s = setup({ table: {} });
     await start(s.host);
-    // notes.example.com does not resolve: waiting for its address, the owner's words name it; the consumer's don't.
-    const error = await s.seen.consumer!.inbox!.poll("work", "feed", undefined, AbortSignal.timeout(2000)).then(() => undefined, (failure: Error) => failure);
+    // imap.example.com does not resolve: waiting for its address, the owner's words name it; the consumer's don't.
+    const error = await s.seen.consumer!.inbox!.poll("work", "mail", undefined, AbortSignal.timeout(2000)).then(() => undefined, (failure: Error) => failure);
     expect(error?.message).toBe("Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.");
-    expect(error?.message).not.toContain("feeds.example.com");
+    expect(error?.message).not.toContain("imap.example.com");
   });
 
   test("a provider without a test of its own: testing a draft is unsupported, never a poll in its place", async () => {
