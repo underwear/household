@@ -1,0 +1,115 @@
+import { expect, test } from "bun:test";
+import { createPublicKey } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { SecretView } from "../../src/app/web-views";
+import type { SourceSummary } from "../../src/core/secret-sources";
+import { scoutVmSecret } from "../../src/core/secrets";
+import { keyParts } from "../../src/plugins/github-app/jwt.ts";
+import { waitFor } from "../helpers";
+import { APP_ID, appKey, GitHubFake, githubAppBundled, INSTALLATION } from "../plugins/github-app-kit";
+import { FIXTURE, householdFixture } from "./household-fixture";
+
+/*
+ * The GitHub App plugin through the daemon (p4-design.md §5.3, D-77), GitHub a fake in memory under `ctx.net`'s rules:
+ * off by default and saying so; turned on, an installation added through the API (its key in no answer, no line, no VM),
+ * a secret from it filled by the gateway on GitHub's hosts only; turned off, failed or removed, its values withdrawn at
+ * once and its data kept. Beside it the regression rows (D-77): a personal GitHub token saved as a literal secret fills
+ * on its hosts byte for byte as before, its file and its rules the same, with the plugin off, on, failed and removed.
+ */
+
+const LITERAL = "ghp_personalTokenOfTheOwner0123456789abcd";
+const PLUGIN = "GitHub App";
+
+test("the daemon: the GitHub App off by default, then a secret from one of its installations filled by the gateway; withdrawn when it is off, failed or removed; a personal token beside it never changes; the key, its JWTs and its tokens nowhere", async () => {
+  const github = new GitHubFake();
+  const { pem } = appKey();
+  github.installations.set(INSTALLATION, { appId: APP_ID, publicKey: createPublicKey(pem), login: "acme" });
+  const f = await householdFixture();
+  const extra = { plugins: { bundled: [githubAppBundled()] }, outbound: github.outbound() };
+  const daemon = await f.start(extra);
+  const at = `/api/houses/${FIXTURE.house}`;
+  const answers: string[] = [];
+  const call = async (method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown) => {
+    const answer = (await f.api(method, path, body ?? (method === "POST" ? {} : undefined)))!;
+    answers.push(JSON.stringify(answer.body));
+    return answer;
+  };
+  const dir = f.paths.gatewaySecretsDir;
+  const file = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : undefined);
+  const rules = () => f.gateway.policy.keys?.find((each) => each.house === FIXTURE.house && each.pet === FIXTURE.bot)?.credentials ?? [];
+  const literalRule = () => JSON.stringify(rules().filter((rule) => rule.secret === "secret.work.github"));
+  /** The personal token's file and rules, as main places them: compared again in every state of the plugin. */
+  let literal = "";
+  const sameLiteral = () => {
+    expect(file("secret.work.github")).toBe(LITERAL);
+    expect(literalRule()).toBe(literal);
+  };
+  try {
+    // The personal token, as the owner has always saved it (the GitHub preset's hosts).
+    expect((await call("POST", `${at}/secrets`, { name: "github", value: LITERAL, hosts: ["github.com", "api.github.com", "uploads.github.com", "raw.githubusercontent.com"], env: "GITHUB_TOKEN" })).status).toBe(201);
+    await waitFor(() => file("secret.work.github") === LITERAL, 10_000);
+    literal = literalRule();
+    expect(JSON.parse(literal)).toEqual(["github.com", "api.github.com", "uploads.github.com", "raw.githubusercontent.com"].map((host) => ({ target: { host, port: 443 }, header: "authorization", prefix: "", secret: "secret.work.github", strip: [], match: "household-secret-github" })));
+    // Off by default, and said so.
+    const off = (await call("GET", `${at}/sources`)).body as SourceSummary[];
+    expect(off).toEqual([expect.objectContaining({ id: "github-app", label: PLUGIN, unavailable: `not available: needs plugin ${PLUGIN} (off); its accounts' data (private keys included) is kept`, accounts: [] })]);
+    expect((await call("POST", `${at}/sources/github-app/accounts`, { fields: { appId: APP_ID } })).status).toBe(400);
+    sameLiteral();
+    // On.
+    expect((await call("POST", "/api/plugins/github-app/enable")).status).toBe(200);
+    await waitFor(() => f.lines.some((line) => line.includes(`plugin ${PLUGIN} (github-app 1.0.0) is on`)), 10_000);
+    sameLiteral();
+    // An installation added by its form, then a secret from it.
+    const added = await call("POST", `${at}/sources/github-app/accounts`, { flow: "form", fields: { appId: APP_ID, installationId: INSTALLATION, privateKey: pem, repositories: "web", permissions: "contents:read" } });
+    expect([added.status, added.body]).toEqual([201, { account: INSTALLATION, label: `acme (installation ${INSTALLATION})` }]);
+    const secret = await call("POST", `${at}/secrets`, { name: "gh", from: { source: "github-app", account: INSTALLATION }, env: "GH_TOKEN" });
+    expect(secret.status).toBe(201);
+    expect((secret.body as { secrets: SecretView[] }).secrets.find((each) => each.name === "gh")!.source).toEqual({ source: "github-app", label: PLUGIN, account: INSTALLATION, accountLabel: `acme (installation ${INSTALLATION})` });
+    await waitFor(() => file("secret.work.gh") === GitHubFake.token(1), 10_000);
+    // Filled by managed rules on GitHub's four hosts (the source's, as the secret took them), only where its placeholder stands.
+    expect(rules().filter((rule) => rule.match === "household-secret-gh")).toEqual(["api.github.com", "github.com", "uploads.github.com", "codeload.github.com"].map((host) => ({ target: { host, port: 443 }, header: "authorization", prefix: "", secret: "secret.work.gh", strip: [], match: "household-secret-gh", managed: true })));
+    sameLiteral();
+    // Never a VM's: the bot's VM holds no key, token or marker; a scout's in-VM key is never this secret's value.
+    const vm = JSON.stringify([...f.runtime.containers.values()]);
+    for (const part of [...keyParts(pem), GitHubFake.token(1), "household-source:"]) expect(vm).not.toContain(part);
+    const house = (await f.config.load()).houses.find((each) => each.name === FIXTURE.house)!;
+    expect(scoutVmSecret(house.secrets ?? [], { secret: "gh", via: "vm", env: "GH_TOKEN", capability: "deploy" } as never)).toBeUndefined();
+    // The gateway's files: no key, no marker.
+    for (const name of readdirSync(dir)) {
+      const text = readFileSync(join(dir, name), "utf8");
+      expect(text).not.toContain("household-source:");
+      for (const part of keyParts(pem)) expect(text).not.toContain(part);
+    }
+    // Off: withdrawn at once; its accounts kept (said so); on again, the same account, a fresh token.
+    expect((await call("POST", "/api/plugins/github-app/disable")).status).toBe(200);
+    expect(file("secret.work.gh")).toBeUndefined();
+    sameLiteral();
+    expect(((await call("GET", `${at}/secrets`)).body as SecretView[]).find((each) => each.name === "gh")!.source!.unavailable).toBe(`not available: needs plugin ${PLUGIN} (off); its accounts' data (private keys included) is kept`);
+    expect((await call("POST", "/api/plugins/github-app/enable")).status).toBe(200);
+    await waitFor(() => file("secret.work.gh") === GitHubFake.token(2), 10_000);
+    expect(((await call("GET", `${at}/sources`)).body as SourceSummary[])[0]!.accounts.map((each) => each.id)).toEqual([INSTALLATION]);
+    // Failed: withdrawn at once.
+    await daemon.strayError("github-app", "abcd1234");
+    expect(file("secret.work.gh")).toBeUndefined();
+    sameLiteral();
+    await f.reload();
+    sameLiteral();
+  } finally { await daemon.stop(); }
+  // Removed (a Household without the plugin): the personal token as it was; the App's secret refused, never sent unfilled.
+  const without = await f.start({ plugins: { bundled: [] } });
+  try {
+    await waitFor(() => rules().length > 0, 10_000);
+    sameLiteral();
+    expect(file("secret.work.gh")).toBeUndefined();
+    expect(rules().filter((rule) => rule.match === "household-secret-gh").every((rule) => rule.managed === true)).toBe(true);
+    expect(((await call("GET", `${at}/secrets`)).body as SecretView[]).find((each) => each.name === "gh")!.source!.unavailable).toBe("not available: no plugin installed provides github-app");
+  } finally { await without.stop(); }
+  // The gate: the key (whole, each line, its body on one line), every JWT and every token GitHub gave are in no API
+  // answer, no line Household wrote, and not in its event log.
+  const jwts = github.received.map((each) => each.headers.authorization!.slice("Bearer ".length));
+  expect(jwts.length).toBeGreaterThan(0);
+  const tokens = Array.from({ length: github.minted }, (_, n) => GitHubFake.token(n + 1));
+  const written = [answers.join("\n"), f.lines.join("\n"), existsSync(f.paths.eventLog) ? readFileSync(f.paths.eventLog, "utf8") : ""];
+  for (const part of [pem, ...keyParts(pem), ...jwts, ...tokens]) for (const text of written) expect(text).not.toContain(part);
+}, 90_000);

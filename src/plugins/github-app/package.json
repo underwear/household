@@ -1,0 +1,18 @@
+{
+  "name": "household-plugin-github-app",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "github-app",
+    "label": "GitHub App",
+    "description": "Workspace secrets filled with short-lived tokens of a GitHub App you own, instead of a personal token: each installation added with its private key, which stays on this computer and reaches GitHub only as a signature. Tokens are renewed before they run out. Off by default.",
+    "defaultEnabled": false,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["credential-source", "outbound", "storage"],
+    "outbound": { "hosts": ["api.github.com"] },
+    "provides": { "credentialSources": [{ "id": "github-app", "hosts": ["api.github.com", "github.com", "uploads.github.com", "codeload.github.com"] }] },
+    "data": { "keeps": "its accounts' data (private keys included)", "holdsSecrets": true }
+  }
+}

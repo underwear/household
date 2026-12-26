@@ -33,6 +33,8 @@ export interface SourceProvider {
   hosts: readonly string[];
   /** Its plugin's state (on and working, degraded, failed, off): what the owner is told of its secrets. */
   state?: PluginState;
+  /** What its plugin keeps while it is off, in the owner's words ("<keeps> is kept"): its manifest's `data.keeps`. */
+  keeps?: string;
   /** What it describes while its plugin is on: its connect flows. */
   described?: DescribedCredentialSource;
   /** On now: its contribution registered, its plugin's run not ended. */

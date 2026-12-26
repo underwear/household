@@ -2534,6 +2534,7 @@ export class PluginHost {
         const contribution: CredentialSourceContribution | undefined = on ? activation?.contributions.credentialSources?.find((each) => each.id === source.id) : undefined;
         return {
           plugin: entry.id, pluginLabel: entry.label, id: source.id, label: described?.label ?? entry.label, hosts: source.hosts, state: entry.state,
+          ...(this.keptWords(entry.id) ? { keeps: this.keptWords(entry.id) } : {}),
           ...(described ? { described } : {}),
           active: on && contribution !== undefined && activation?.sourcesRegistered === true,
           ...(activation && on ? { generation: activation.gen.id } : {}), ...(contribution ? { contribution } : {}),

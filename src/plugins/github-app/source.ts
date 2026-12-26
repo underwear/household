@@ -1,0 +1,238 @@
+import type { Cancel, ConnectionView, CredentialSourceContribution, PluginContext, SourceOut, SourceRef } from "../../plugin-api/index.ts";
+import { idOf, narrowingFields, narrowingOf, type Narrowing } from "./fields.ts";
+import { appJwt, keyParts, keyText, privateKeyProblem } from "./jwt.ts";
+import { Accounts, type Account } from "./store.ts";
+
+/*
+ * The GitHub App as a credential source (p4-design.md §5.3): installation tokens for the workspace secrets that name one
+ * of its accounts. Each account is one installation of one App in one workspace, with its private key; its tokens are
+ * minted with a JWT signed by that key (`POST /app/installations/<id>/access_tokens`, narrowed to the account's
+ * repositories and permissions), renewed at 50 minutes (GitHub's last an hour), and while a renewal is under way the
+ * gateway is told so (`renewing`). A failed mint is said on the account (`trouble`) and tried again every 5 minutes; the
+ * token it has stays in use until it expires.
+ *
+ * The key never leaves this computer: only JWTs signed with it go to api.github.com, through `ctx.net`. It is redacted
+ * from the moment it is seen (whole, each line of it, its body on one line), and so is every JWT and token.
+ */
+
+/** When a token is renewed, after it was minted; how long after a failure a mint is tried again; the API's address. */
+export const RENEW_AFTER_MS = 50 * 60_000;
+export const RETRY_AFTER_MS = 5 * 60_000;
+export const API = "https://api.github.com";
+/** A token this close to its end is not handed out: a new one is minted first. */
+const MARGIN_MS = 60_000;
+/** GitHub's API version, as it asks callers to say. */
+const HEADERS = { accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "household-github-app" };
+
+/** The clock and timers it runs on: the plugin's own (`ctx.timers`), or a test's. */
+export interface Clock {
+  now(): number;
+  timeout(fn: () => void, ms: number): Cancel;
+}
+
+interface Token { value: string; expiresAt: number }
+/** What is live for one account: its token, the mint under way, the next mint's timer, what went wrong last. */
+interface Live { token?: Token; minting?: Promise<void>; timer?: Cancel; trouble?: string }
+
+const keyOf = (house: string, id: string) => `${house}\n${id}`;
+/** One line of a provider's words, cut short (a refusal's `message`). */
+const oneLine = (text: unknown, max = 200) => (typeof text === "string" ? text.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim().slice(0, max) : "");
+
+export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => Date.now(), timeout: (fn, ms) => ctx.timers.timeout(fn, ms) }): CredentialSourceContribution {
+  const storage = ctx.storage;
+  if (!storage) throw ctx.lib.userError("it has no storage: Household gives it no database");
+  const net = ctx.net?.fetch;
+  if (!net) throw ctx.lib.userError("it can't reach GitHub: Household gives it no outbound network");
+  const accounts = new Accounts(storage);
+  const live = new Map<string, Live>();
+  /** What the latest `keep` handed over, and where to publish for it. */
+  let latest: { refs: readonly SourceRef[]; out: SourceOut } | undefined;
+
+  /** The key of `account` redacted wherever Household writes: whole, and each part a log could show apart. */
+  const markKey = (account: Pick<Account, "house" | "id" | "privateKey">) => {
+    ctx.secrets.mark(`key/${account.house}/${account.id}`, account.privateKey);
+    keyParts(account.privateKey).forEach((part, n) => ctx.secrets.mark(`key/${account.house}/${account.id}/${n}`, part));
+  };
+  const releaseKey = (account: Pick<Account, "house" | "id" | "privateKey">) => {
+    ctx.secrets.release(`key/${account.house}/${account.id}`);
+    keyParts(account.privateKey).forEach((_, n) => ctx.secrets.release(`key/${account.house}/${account.id}/${n}`));
+  };
+  // Every key kept, redacted from the start (before any of it is used).
+  for (const account of accounts.all()) markKey(account);
+
+  const refusal = (what: string, status: number, body: unknown) => {
+    const message = oneLine(body && typeof body === "object" ? (body as { message?: unknown }).message : undefined);
+    return ctx.lib.userError(`GitHub refused ${what}: HTTP ${status}${message ? ` (${message})` : ""}`);
+  };
+  /** A request to GitHub's API with a JWT of `account`'s App (the JWT redacted from the moment it is made). */
+  const asApp = async (account: Pick<Account, "house" | "id" | "appId" | "privateKey">, method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal) => {
+    const { jwt, expiresAt } = appJwt(account.appId, account.privateKey, clock.now());
+    ctx.secrets.mark(`jwt/${account.house}/${account.id}`, jwt, expiresAt);
+    let response: Response;
+    try {
+      response = await net(`${API}${path}`, { method, headers: { ...HEADERS, authorization: `Bearer ${jwt}`, ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), ...(signal ? { signal } : {}), timeoutMs: 30_000 });
+    } catch (error) {
+      // Host-only words (`ctx.net`): never a path, a header or a body.
+      throw ctx.lib.userError(`GitHub could not be reached: ${oneLine(error instanceof Error ? error.message : String(error))}`);
+    }
+    let answer: unknown;
+    try { answer = await response.json(); } catch { answer = undefined; }
+    return { status: response.status, answer };
+  };
+
+  /** A new installation token of `account`, narrowed as it says. */
+  const mint = async (account: Account, signal?: AbortSignal): Promise<Token> => {
+    const narrowing = account.narrowing;
+    const body = { ...(narrowing.repositories.length ? { repositories: narrowing.repositories } : {}), ...(Object.keys(narrowing.permissions).length ? { permissions: narrowing.permissions } : {}) };
+    const { status, answer } = await asApp(account, "POST", `/app/installations/${account.installationId}/access_tokens`, body, signal);
+    if (status !== 201) throw refusal(`a token for installation ${account.installationId}`, status, answer);
+    const given = answer && typeof answer === "object" ? (answer as { token?: unknown; expires_at?: unknown }) : {};
+    const expiresAt = typeof given.expires_at === "string" ? Date.parse(given.expires_at) : Number.NaN;
+    if (typeof given.token !== "string" || !/^[\x21-\x7e]{8,16384}$/.test(given.token) || !Number.isFinite(expiresAt)) throw ctx.lib.userError(`GitHub gave installation ${account.installationId} a token Household can't use`);
+    ctx.secrets.mark(`token/${account.house}/${account.id}`, given.token, expiresAt);
+    return { value: given.token, expiresAt };
+  };
+
+  /** The refs the latest `keep` handed over that name `house`'s account `id`. */
+  const refsOf = (house: string, id: string) => (latest?.refs ?? []).filter((ref) => ref.house === house && ref.account === id);
+  const publish = (house: string, id: string, token: Token) => {
+    for (const ref of refsOf(house, id)) latest!.out.publish(ref, token.value, token.expiresAt);
+  };
+
+  /** The next mint of `house`'s account `id`, in `ms`. */
+  const schedule = (house: string, id: string, ms: number) => {
+    const state = live.get(keyOf(house, id));
+    if (!state) return;
+    state.timer?.();
+    state.timer = clock.timeout(() => { delete state.timer; renew(house, id); }, Math.max(1000, ms));
+  };
+
+  /**
+   * A new token for `house`'s account `id`, unless one is under way: the gateway told while it is; on success published
+   * and renewed at 50 minutes; on failure said on the account, tried again in 5 minutes, the token it has kept.
+   */
+  const renew = (house: string, id: string): void => {
+    const key = keyOf(house, id);
+    const state = live.get(key);
+    if (!state || state.minting) return;
+    const account = accounts.get(house, id);
+    if (!account) { forget(house, id); return; }
+    const underway = (async () => {
+      try {
+        const token = await mint(account, ctx.signal);
+        if (live.get(key) !== state) return;
+        state.token = token;
+        delete state.trouble;
+        publish(house, id, token);
+        schedule(house, id, Math.min(RENEW_AFTER_MS, token.expiresAt - clock.now() - MARGIN_MS));
+      } catch (error) {
+        if (live.get(key) !== state) return;
+        const words = error instanceof Error && error.message ? error.message : "a new token could not be had";
+        state.trouble = `${oneLine(words, 300)}; trying again every 5 minutes${state.token ? ", using the token it has until it expires" : ""}`;
+        ctx.log.warn(`installation ${account.installationId} in workspace ${house}: no new token: ${oneLine(words, 300)}`);
+        schedule(house, id, RETRY_AFTER_MS);
+      } finally {
+        if (live.get(key) === state) delete state.minting;
+      }
+    })();
+    state.minting = underway;
+    for (const ref of refsOf(house, id)) latest?.out.renewing(ref, underway);
+  };
+
+  /** What is live for `house`'s account `id` let go: its timer, its token (still redacted until it expires). */
+  const forget = (house: string, id: string) => {
+    const key = keyOf(house, id);
+    const state = live.get(key);
+    if (!state) return;
+    state.timer?.();
+    live.delete(key);
+    ctx.secrets.release(`token/${house}/${id}`);
+    ctx.secrets.release(`jwt/${house}/${id}`);
+  };
+
+  return {
+    id: "github-app",
+    flows: {
+      form: {
+        /**
+         * An installation added (or replaced whole: its key, its narrowing) in `house`: the key checked, redacted, a token
+         * minted with it as a proof (what GitHub refuses is said, nothing is kept), the account kept with the label GitHub
+         * gives the installation's owner.
+         */
+        submit: async ({ house, fields, signal }) => {
+          const appId = idOf(fields.appId, "App ID");
+          if (typeof appId !== "string") throw ctx.lib.userError(appId.problem);
+          const installationId = idOf(fields.installationId, "installation ID");
+          if (typeof installationId !== "string") throw ctx.lib.userError(installationId.problem);
+          const problem = privateKeyProblem(fields.privateKey);
+          if (problem) throw ctx.lib.userError(problem);
+          const privateKey = keyText(fields.privateKey as string);
+          const narrowing = narrowingOf(fields.repositories, fields.permissions);
+          if ("problem" in narrowing) throw ctx.lib.userError(narrowing.problem);
+          const id = installationId;
+          const before = accounts.get(house, id);
+          const draft: Account = { house, id, appId, installationId, privateKey, narrowing: narrowing as Narrowing, label: before?.label ?? `installation ${installationId}` };
+          markKey(draft);
+          try {
+            const token = await mint(draft, signal);
+            const about = await asApp(draft, "GET", `/app/installations/${installationId}`, undefined, signal).catch(() => undefined);
+            const login = about?.status === 200 ? oneLine((about.answer as { account?: { login?: unknown } } | undefined)?.account?.login, 100) : "";
+            const account: Account = { ...draft, label: login ? `${login} (installation ${installationId})` : `installation ${installationId} of App ${appId}` };
+            accounts.put(account, new Date(clock.now()).toISOString());
+            // A replaced key: the old one's slots let go (redacted an hour more), the new one's kept.
+            if (before && before.privateKey !== privateKey) { releaseKey(before); markKey(account); }
+            forget(house, id);
+            const state: Live = { token };
+            live.set(keyOf(house, id), state);
+            if (refsOf(house, id).length) {
+              publish(house, id, token);
+              schedule(house, id, Math.min(RENEW_AFTER_MS, token.expiresAt - clock.now() - MARGIN_MS));
+            }
+            ctx.log.info(`installation ${installationId} added in workspace ${house}`);
+            return { connection: id, account: account.label, accountId: id };
+          } catch (error) {
+            // Nothing kept: a key GitHub refused is let go (redacted an hour more), unless it is the one kept already.
+            if (!before || before.privateKey !== privateKey) releaseKey(draft);
+            if (before) markKey(before);
+            throw error;
+          }
+        },
+      },
+    },
+    accounts: (house) => accounts.list(house).map((account): ConnectionView => {
+      const trouble = live.get(keyOf(house, account.id))?.trouble;
+      return {
+        id: account.id, account: account.label, accountId: account.id, services: [], writable: [],
+        ...(trouble ? { trouble } : {}),
+        fields: { appId: account.appId, installationId: account.installationId, ...narrowingFields(account.narrowing) },
+      };
+    }),
+    keep: (_generation, refs, out) => {
+      latest = { refs, out };
+      const wanted = new Set(refs.map((ref) => keyOf(ref.house, ref.account)));
+      // An account no secret names any more keeps no token, and is renewed no more.
+      for (const key of [...live.keys()]) if (!wanted.has(key)) { const [house, id] = key.split("\n"); forget(house!, id!); }
+      for (const key of wanted) {
+        const [house, id] = key.split("\n") as [string, string];
+        let state = live.get(key);
+        if (!state) { state = {}; live.set(key, state); }
+        const token = state.token;
+        if (token && token.expiresAt - clock.now() > MARGIN_MS) {
+          publish(house, id, token);
+          if (!state.timer && !state.minting) schedule(house, id, Math.min(RENEW_AFTER_MS, token.expiresAt - clock.now() - MARGIN_MS));
+        } else renew(house, id);
+        if (state.minting) for (const ref of refsOf(house, id)) out.renewing(ref, state.minting);
+      }
+    },
+    /** An account removed by the owner: its row (its key) deleted at once, its token withdrawn and forgotten. */
+    disconnect: async (house, id) => {
+      const account = accounts.get(house, id);
+      accounts.delete(house, id);
+      for (const ref of refsOf(house, id)) latest?.out.withdraw(ref);
+      forget(house, id);
+      if (account) releaseKey(account);
+      ctx.log.info(`installation ${id} removed from workspace ${house}`);
+    },
+  };
+}
+

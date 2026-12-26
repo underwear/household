@@ -52,8 +52,10 @@ const formsOf = (provider: SourceProvider): (ConnectFlowSpec & { kind: "form" })
 export function sourceUnavailable(provider: SourceProvider | undefined, source: string): string | undefined {
   if (!provider) return `not available: no plugin installed provides ${source}`;
   if (provider.active && provider.contribution) return undefined;
-  if (provider.state === "failed") return `not available: needs plugin ${provider.pluginLabel} (not working)`;
-  return `not available: needs plugin ${provider.pluginLabel} (off)`;
+  // What it keeps is kept meanwhile, and said so (P3): its accounts' private keys are not lost by turning it off.
+  const kept = provider.keeps ? `; ${provider.keeps} is kept` : "";
+  if (provider.state === "failed") return `not available: needs plugin ${provider.pluginLabel} (not working)${kept}`;
+  return `not available: needs plugin ${provider.pluginLabel} (off)${kept}`;
 }
 
 export class SourceAccounts {
