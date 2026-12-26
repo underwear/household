@@ -78,12 +78,20 @@ their settings.
   on a repeat. It is on by default, so a household that had tasks before keeps them with nothing to change: the same
   tasks, their runs and history, each one firing as before; the first start after the update takes them over, and a
   task that fell due while Household was down fires once, late. It brings a workspace switch, **Scheduled tasks**, also
-  on by default. Turned off for a workspace, that workspace's bots lose their task tools and their tasks wait without
-  firing; turned off altogether, no bot's task fires. Either way the tasks are kept: a task's message already queued
-  waits (it never stops the bot answering other messages), and with the switch off you can still see and edit the
-  tasks, while with the plugin off the admin and `house bot tasks` say it is off and that the tasks are kept. Turned on
-  again, each task that fell due meanwhile fires once, marked late. Its built-in skill, `household-schedule`, comes
-  with it. Which bot a task's turn goes to, and what a firing task means to the bot, stay Household's own.
+  on by default.
+  - **The switch off for a workspace:** its bots lose their task tools, and their tasks stop firing; a task's turn
+    already queued for a bot when you switch it off still goes. You can still see and edit the tasks, and the admin
+    and `house bot tasks` say they wait. The `household-schedule` skill stays, as any skill does with its switch off.
+  - **The plugin off:** no bot's task fires, and a task's turn already queued waits, kept, while the bot answers other
+    messages. The admin and `house bot tasks` say it is off and that the tasks are kept. What a task's turn did while
+    it was off (its answer, a step that failed) is kept and shows in its history once it is on again. Its skill goes
+    with it from the bots' next start.
+  - **On again:** each task that fell due meanwhile fires once, marked late.
+
+  A bot deleted takes its tasks with it at once, whether the plugin is on or off. Which bot a task's turn goes to, and
+  what a firing task means to the bot, stay Household's own. If you go back to an older release, its own scheduler
+  runs the tasks again; its answers about a task also show a `target` field it doesn't know (an id, or empty), which
+  means nothing to it.
 - **GitHub App** fills [secrets](../network/#secrets) with short-lived tokens of a [GitHub App](../github-app/) you
   own, instead of a personal token. It is **off by default**: its accounts hold your App's private keys, so turning it
   on is your decision. It connects only to `api.github.com`, and its tokens go only to GitHub's own hosts. Turned off,
