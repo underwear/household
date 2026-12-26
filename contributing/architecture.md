@@ -634,7 +634,9 @@ The flow of a message:
    (p5-design.md §3.4): `Delivery.holdOrigin` adds it to its held set and to every mailbox's `PetInbox` (a mailbox
    made later takes the set before it restores its queue). Held messages stay queued and stored as `received`;
    `PetInbox.next` picks the first message, the batch and the inbox digest from unheld ones only, `deliverable` (not
-   `size`) decides a retry, and the flush re-checks the mask after its awaits (`masks`). Withdrawal, restarts,
+   `size`) decides a retry, and the flush re-checks the mask after its awaits (`masks`). A message already being
+   typed (`box.sending`) counts as handed out, as for `withdraw`: a hold that lands during its `agent.send` does not
+   stop it. Withdrawal, restarts,
    `recoverInbox` and `restore` work on held messages unchanged. `releaseOrigin` clears the mask, marks inbox
    catch-up (one digest per place) and flushes; no store read. The plugin host holds an origin at disable step 2 and
    at a failure, releases it once the plugin is on (after its drain, before it registers), and at the start holds

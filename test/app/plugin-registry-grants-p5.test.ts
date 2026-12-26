@@ -242,6 +242,17 @@ describe("holds of the origins plugins own (P5.3a, p5-design.md §3.4)", () => {
     expect(told).toEqual(["release cron"]);
   });
 
+  test("a registry plugin that exports only describe (no activate) has its origin released as it is on", async () => {
+    const { told, holds } = recorder();
+    const { host } = setup({ legacy, holds, bundled: [bundled("tasks", { describe: () => ({}) }, { grants: ["bot-tools", "bot-turns"] })] });
+    host.discover();
+    await host.prepare(on("tasks"));
+    host.holdOwnedOrigins();
+    await host.activateAll();
+    expect(view(host, "tasks").state).not.toBe("failed");
+    expect(told).toEqual(["hold cron", "hold inbox", "release cron"]);
+  });
+
   test("with no plugin there to own them, every origin of the registry stays held", async () => {
     const { told, holds } = recorder();
     const { host } = setup({ legacy, holds });

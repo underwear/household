@@ -1086,7 +1086,9 @@ export class Delivery {
    * The messages of `origin` are held (p5-design.md §3.4, N1): its plugin is off or failed. They stay queued in every
    * mailbox, in place, and stored as they are; each mailbox passes over them, so what waits behind them still goes, and
    * none is handed out from now on (a flush that picked one before re-checks). A mailbox made later holds them too.
-   * Withdrawal, restarts and recovery work on them as ever. Named apart from `hold`, which holds a bot.
+   * Withdrawal, restarts and recovery work on them as ever. A message already being typed (`box.sending`) counts as
+   * handed out, as for `withdraw`: a hold that lands during its `agent.send` does not stop it. Named apart from `hold`,
+   * which holds a bot.
    */
   holdOrigin(origin: string): void {
     this.heldOrigins.add(origin);
