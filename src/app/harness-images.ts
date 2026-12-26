@@ -86,13 +86,13 @@ export interface HarnessImage { harness: string; image: string; context?: string
 /**
  * Whether the config (`sections`: its `plugins`) has bundled plugin `id` on: its section's `enabled`, else its
  * manifest's default; one whose section can't be read is not on. No sections (no config to read): every one is.
- * `inherited`: the plugins whose section the daemon doesn't read now or deletes at its next start (an older Household's
- * local plugin's, app/plugin-inherited.ts): their default, as the daemon decides.
+ * `blocked`: the plugins that can't start now, whatever their section says (an older Household's local copy of their
+ * id installed, app/plugin-inherited.ts): not on.
  */
-export function pluginWantedOn(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, inherited: ReadonlySet<string> = new Set()): (id: string) => boolean {
+export function pluginWantedOn(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, blocked: ReadonlySet<string> = new Set()): (id: string) => boolean {
   return (id) => {
+    if (blocked.has(id)) return false;
     if (!sections) return true;
-    if (inherited.has(id)) return bundled.map(manifestOf).find((manifest) => manifest?.id === id)?.defaultEnabled ?? false;
     try { return pluginSection(Object.hasOwn(sections, id) ? sections[id] : undefined).enabled ?? bundled.map(manifestOf).find((manifest) => manifest?.id === id)?.defaultEnabled ?? false; } catch { return false; }
   };
 }

@@ -93,14 +93,11 @@ their settings.
   before keeps them as they were configured, with nothing to change: the same keys and sign-ins, models, modes,
   settings, homes and sessions, and what Claude Code is started with in them is the same. A bot's VM may still be made
   anew at the update, as at any update that changes its image or what is mounted in it (this one mounts the built-in
-  skills from a new place): its home and its Docker disk are kept across that. A `plugins.claude-code` section
-  an older Household wrote belonged to a local plugin of that id (Claude Code ran whatever it said). While such a local
-  copy is still installed, Claude Code runs as Household's own and that section is the copy's: Household neither reads
-  nor changes it, so turning Claude Code on or off, or its settings, waits until you remove the copy (`house plugin
-  remove claude-code`); status, `house doctor` and **Settings → Plugins** say so. With no copy installed, the first start
-  of this release deletes such a section (it says so once, and in the log), and from then on the section is yours like
-  any plugin's. Before that first start, `house plugin disable claude-code` with Household stopped asks you to start it
-  first. A crash history that local plugin left doesn't count against Claude Code. Its
+  skills from a new place): its home and its Docker disk are kept across that. If a local plugin named `claude-code`, added
+  to an older Household, is still installed, Claude Code can't start until you remove it (`house plugin remove
+  claude-code`): status, `house doctor` and **Settings → Plugins** say so, and turning Claude Code on or off, or its
+  settings, waits until then. Otherwise a `plugins.claude-code` section is Claude Code's own: one such a plugin left
+  with `enabled: false` keeps it off until you turn it on. Its
   bots' keys go only to Anthropic's hosts (`api.anthropic.com`, and `mcp-proxy.anthropic.com` for the account's
   claude.ai connectors). Turned off, its bots, their sideworkers and scout runs stop and are kept (see
   [Turning a plugin off](#turning-a-plugin-off)); your Claude keys and sign-ins stay listed, and you can still sign in,

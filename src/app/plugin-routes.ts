@@ -170,9 +170,11 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
       const id = known(rawId);
       if (request.method === "DELETE") {
         if (surface !== "cli") return json({ error: `a plugin's code is removed on this computer, with \`house plugin remove ${id}\`` }, 403);
+        // An older Household's copy of a bundled plugin's id kept that one from starting: tried at once, by a reload.
+        const blocked = deps.host.legacyBlocked?.(id);
         deps.installs.remove(id);
         deps.log(`plugin ${id}: its code removed (its data and record kept)`);
-        return json({ removed: id });
+        return json({ removed: id, ...(blocked ? await applied() : {}) });
       }
       if (action === "pending") {
         if (request.method === "GET") return json({ plugin: viewOf(id)!, pending: deps.host.pending(id), connectors: deps.connectorPending?.(id) ?? [] } satisfies PluginPendingView);
@@ -206,18 +208,16 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const state = await applied();
         return json({ plugin: viewOf(id)!, recorded, pending: deps.host.pending(id), ...(unclearable ? { forgotten: true as const } : {}), ...state } satisfies PluginFinishView);
       }
-      // A bundled plugin whose section is an older Household's local copy's (still installed, or no telling): that section
-      // is neither read nor written here (p6-design.md, SIMPLIFIED).
+      // A bundled plugin an older Household's local copy of its id keeps from starting (still installed, or no telling):
+      // nothing written to its section until that copy is removed (p6-design.md, "legacy section, FINAL").
       const blocked = deps.host.legacyBlocked?.(id);
-      if (blocked && (action === "enable" || action === "disable" || (action === "settings" && request.method !== "GET"))) {
-        return json({ error: `plugin ${deps.host.label(id)}: nothing was changed: ${blocked}` }, 409);
-      }
+      if (blocked && (action === "enable" || action === "disable" || (action === "settings" && request.method !== "GET"))) return json({ error: blocked }, 409);
       if (action === "settings") {
         const manifest: PluginManifest | undefined = deps.host.manifestOf(id);
         if (!manifest) return json({ error: `plugin ${deps.host.label(id)} cannot be read: see why in \`house plugin ls\`` }, 409);
         const fields = settingFields(manifest);
         if (request.method === "GET") {
-          const raw = blocked ? {} : writtenSettings((await deps.config.load()).plugins?.[id]);
+          const raw = writtenSettings((await deps.config.load()).plugins?.[id]);
           return json({ plugin: viewOf(id)!, fields, ...shownSettings(fields, raw), written: plainMap(raw) } satisfies PluginSettingsView);
         }
         const body = settingsBody.safeParse(await request.json().catch(() => undefined));

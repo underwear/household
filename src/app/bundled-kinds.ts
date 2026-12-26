@@ -44,8 +44,11 @@ export interface BundledRead {
   problem?: string;
 }
 
-/** Reads the bundled plugins against the config's `plugins` sections. */
-export async function readBundled(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[] = bundledPlugins()): Promise<BundledRead[]> {
+/**
+ * Reads the bundled plugins against the config's `plugins` sections. `blocked`: those that can't start whatever their
+ * section says, with why (`legacyBlocks`, as the daemon decides): not working, their section not read.
+ */
+export async function readBundled(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[] = bundledPlugins(), blocked: ReadonlyMap<string, string> = new Map()): Promise<BundledRead[]> {
   const out: BundledRead[] = [];
   for (const each of bundled) {
     let manifest: PluginManifest;
@@ -57,10 +60,12 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
       // switch read as none this Household has.
       manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) });
     } catch { continue; }
-    let on: boolean;
-    let problem: string | undefined;
+    let on = false;
+    let problem = blocked.get(manifest.id);
     // A section that cannot be read fails the plugin (the daemon's rule, plugin-host `wants`): not working, never off.
-    try { on = pluginSection(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined).enabled ?? manifest.defaultEnabled; } catch (error) { on = false; problem = (error as Error).message; }
+    if (problem === undefined) {
+      try { on = pluginSection(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined).enabled ?? manifest.defaultEnabled; } catch (error) { on = false; problem = (error as Error).message; }
+    }
     const provides = manifest.provides;
     const read: BundledRead = {
       id: manifest.id, label: manifest.label, on,
@@ -137,9 +142,9 @@ export function offBundled(read: readonly BundledRead[], what: "switch" | "kind"
  * daemon knows them), and the plugin each kind of one off needs. The config is read once first, with core's kinds only,
  * for its `plugins` sections; a config that cannot be read leaves the registry as it was (the caller's read says why).
  */
-export async function attachBundled(registry: ChannelRegistry, sections: () => Promise<Readonly<Record<string, unknown>> | undefined>, bundled: readonly BundledPlugin[] = bundledPlugins()): Promise<BundledRead[]> {
+export async function attachBundled(registry: ChannelRegistry, sections: () => Promise<Readonly<Record<string, unknown>> | undefined>, bundled: readonly BundledPlugin[] = bundledPlugins(), blocked: () => ReadonlyMap<string, string> = () => new Map()): Promise<BundledRead[]> {
   let read: BundledRead[];
-  try { read = await readBundled(await sections(), bundled); } catch { return []; }
+  try { read = await readBundled(await sections(), bundled, blocked()); } catch { return []; }
   const messengers = describedMessengers(read);
   registry.attach({ described: () => messengers, messengers: () => new Map(), needs: (kind) => offBundled(read, "kind", kind) });
   return read;

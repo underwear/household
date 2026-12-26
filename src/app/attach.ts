@@ -5,6 +5,8 @@ import { askDaemonMicrosandbox, microvmRuntime } from "./runtime-services";
 import type { Paths } from "../infra/paths";
 import { DEFAULT_AGENT, knownAgents, offHarness } from "./agents";
 import { describedHarnesses, readBundled } from "./bundled-kinds";
+import { legacyBlocks } from "./plugin-inherited";
+import { bundledManifest, bundledPlugins } from "./plugins";
 import { petContainer } from "../core/names";
 import { notWorking } from "../core/plugin-manifest";
 import { callControl } from "../infra/control-socket";
@@ -28,7 +30,8 @@ async function attachOf(paths: Paths, running: boolean, name: string, sections: 
     if (live) return live.attach ?? { problem: `harness '${name}' has no interactive session` };
   }
   // Else what the bundled plugins the config has on describe (their facts, checked as the daemon checks them).
-  const facts = describedHarnesses(await readBundled(sections));
+  const bundled = bundledPlugins();
+  const facts = describedHarnesses(await readBundled(sections, bundled, legacyBlocks(paths.database, bundled, bundledManifest)), bundled);
   const described = facts.get(name);
   if (described) return described.attach?.length ? described.attach : { problem: `harness '${name}' has no interactive session` };
   const off = offHarness(facts, name);

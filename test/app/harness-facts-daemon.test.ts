@@ -46,7 +46,7 @@ for (const variant of ["off", "failed"] as const) {
     f.agents.get = (name: string) => { asked.push(name); return get(name); };
     const daemon = await f.start({ plugins: { bundled: variant === "off" ? bundledPlugins() : claudeFailing() } });
     try {
-      // Off by the owner (a section from before this release would not apply to it: test/app/plugin-inherited.test.ts).
+      // Off by the owner.
       if (variant === "off") expect((await f.api("POST", "/api/plugins/claude-code/disable", {}))!.status).toBe(200);
       const plugin = ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "claude-code")!;
       expect(plugin.state).toBe(variant === "off" ? "disabled" : "failed");

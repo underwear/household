@@ -5,7 +5,7 @@ import { isHouseFeature } from "../core/house-features";
 import { outboundOverridesLine } from "../core/outbound";
 import { parseManifestText, PLUGIN_ID, pluginSection, sectionWarning } from "../core/plugin-manifest";
 import { readPluginManifest } from "../infra/plugin-sources";
-import { bundledIds, bundledManifest, bundledPlugins, type BundledPlugin } from "./plugins";
+import { bundledManifest, bundledPlugins, type BundledPlugin } from "./plugins";
 import { channelName, channelProblemLine } from "../core/channels";
 import type { Household } from "../core/household";
 import { ConfigStore } from "../infra/config-store";
@@ -13,7 +13,7 @@ import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { knownAgents, placePets, reservedEnvOf, signedOutLine, type Agents, type PlacedPet } from "./agents";
 import { harnessImages, pluginWantedOn } from "./harness-images";
-import { sectionIgnored } from "./plugin-inherited";
+import { legacyBlocks } from "./plugin-inherited";
 import type { HarnessFacts } from "../core/agent";
 import { unavailableWords } from "./channels";
 import { ChannelRegistry, configWarnings, workspaceOwnerProblems } from "./kinds";
@@ -128,7 +128,9 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   // Every harness's image, a bundled plugin's on or off (one the config has off marked so: a config that can't be read
   // marks none, and says why below).
   const sections = await config.load().then((household) => household.plugins, () => undefined);
-  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest, sectionIgnored(paths.database, bundledIds(bundled), sections))), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
+  // The bundled plugins an older Household's local copy of their id keeps from starting, as the daemon decides (read-only).
+  const blocked = legacyBlocks(paths.database, bundled, bundledManifest);
+  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest, new Set(blocked.keys()))), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
   findings.push(...statuses.filter((status) => status.source.kind !== "build").map(imageStatusLine));
   const built = statuses.filter((status) => status.source.kind === "build").map((status) => status.harness);
   if (built.length) {
@@ -168,6 +170,8 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   let household: Household | undefined;
   // What the running daemon says of its plugins, if one runs (read again below for its own lines).
   const running = await callControl<StatusReport>(paths.socket, "/status").catch(() => undefined);
+  // With no daemon to say so (its status does, below), a bundled plugin that can't start is said here, in its words.
+  if (!running) for (const [id, words] of blocked) findings.push({ ok: false, text: pluginLine({ id, label: bundled.map(bundledManifest).find((manifest) => manifest?.id === id)?.label ?? id, state: "failed", reason: words }) });
   /** By workspace: why its config cannot apply, each line with the workspace a shared bot's problem would go to instead. */
   const cannot = new Map<string, { reason: string; instead?: string }[]>();
   try {
@@ -181,7 +185,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
       const problem = failedThere.get(read.id) ?? read.problem;
       return { ...rest, on: false, failed: true, ...(problem === undefined ? {} : { problem }) };
     };
-    const bundledRead = (await readBundled(household.plugins, bundled)).map(asThere);
+    const bundledRead = (await readBundled(household.plugins, bundled, blocked)).map(asThere);
     const installed = [...bundledRead, ...installedLocal(paths.stateDir, household.plugins).map(asThere)];
     const registry = new ChannelRegistry();
     const describedHere = describedMessengers(bundledRead);
@@ -222,6 +226,8 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
     for (const text of configWarnings(known, facts, { ...household, pluginSections: sections }, features)) findings.push({ ok: true, warning: true, text });
     // Words a plugin's own section holds that Household does not read (a typo, a newer release's): the plugin works on.
     for (const each of installed) {
+      // One that can't start has its section not read: nothing said of it.
+      if (blocked.has(each.id)) continue;
       const warning = sectionWarning(household.plugins && Object.hasOwn(household.plugins, each.id) ? household.plugins[each.id] : undefined);
       if (warning) findings.push({ ok: true, warning: true, text: `plugin ${each.label}: ${warning}` });
     }
@@ -371,9 +377,7 @@ export const destinationFindings = (status: Pick<StatusReport, "destinations">):
 /** The plugins not working: failed (a problem) or degraded (a warning), each with why (`StatusReport.plugins`). */
 export const pluginFindings = (status: Pick<StatusReport, "plugins">): Finding[] =>
   // A section's unread words are said from the config itself (above), not twice.
-  [...(status.plugins ?? []).filter((plugin) => plugin.state === "failed" || plugin.state === "degraded").map(({ warning: _warning, inherited: _inherited, ...plugin }): Finding => (plugin.state === "failed" ? { ok: false, text: pluginLine(plugin) } : { ok: true, warning: true, text: pluginLine(plugin) })),
-    // One whose section is an older Household's local plugin's: not read while that copy is installed, or deleted at this start.
-    ...(status.plugins ?? []).filter((plugin) => plugin.inherited).map((plugin): Finding => ({ ok: true, warning: true, text: `plugin ${plugin.label}: ${plugin.inherited}` }))];
+  (status.plugins ?? []).filter((plugin) => plugin.state === "failed" || plugin.state === "degraded").map(({ warning: _warning, ...plugin }): Finding => (plugin.state === "failed" ? { ok: false, text: pluginLine(plugin) } : { ok: true, warning: true, text: pluginLine(plugin) }));
 
 export function degradedFindings(status: Pick<StatusReport, "degraded">): Finding[] {
   return (status.degraded ?? []).map((trouble): Finding => ({ ok: false, text: `${troubleLine(trouble)} (the daemon's log says what failed; house reload tries again)` }));
