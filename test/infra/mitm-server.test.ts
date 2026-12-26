@@ -458,7 +458,7 @@ test("an owner's secret a credential source keeps: held while a value is under w
     const started = Date.now();
     expect(await answer(`token ${SOURCED}`)).toEqual(unavailable);
     expect(Date.now() - started).toBeLessThan(3000);
-    expect([asked, calledOff]).toEqual([["secret.work.vault"], true]);
+    expect([asked, calledOff]).toEqual([["secret.work.vault", "secret.work.vault"], true]);
     // Its source isn't available (off, failed, another workspace's account): 403 at once.
     coming = () => ({ ended: true });
     expect(await answer(`Bearer ${SOURCED}`)).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SOURCE_UNAVAILABLE}\n` });
@@ -476,14 +476,22 @@ test("an owner's secret a credential source keeps: held while a value is under w
     expect((await answer(basic(`x-access-token:${SOURCED}`))).status).toBe(200);
     expect((await answer(`token ${SOURCED}`)).status).toBe(200);
     expect(seen.map(({ headers }) => headers.authorization)).toEqual([basic("x-access-token:ghs_MINTED-BY-SOURCE"), "token ghs_MINTED-BY-SOURCE"]);
+    // Its keeper is asked before the file is read: a value it no longer has (a file whose deletion failed) is never
+    // sent. Its source isn't available: 403; nothing staged for it now: 503.
+    seen.length = 0;
+    coming = () => ({ ended: true });
+    expect(await answer(`token ${SOURCED}`)).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SOURCE_UNAVAILABLE}\n` });
+    coming = () => ({ none: true });
+    expect(await answer(`token ${SOURCED}`)).toEqual(unavailable);
+    expect(seen).toEqual([]);
   } finally {
     coming = undefined;
     delete secrets["secret.work.vault"];
     at("sibling");
   }
   const requests = logs.filter((e) => e.kind === "request");
-  expect(requests.map((e) => e.status)).toEqual([503, 503, 403, 200, 200, 200, 200]);
-  expect(requests.map((e) => (e as { swapped: boolean }).swapped)).toEqual([false, false, false, false, false, true, true]);
+  expect(requests.map((e) => e.status)).toEqual([503, 503, 403, 200, 200, 200, 200, 403, 503]);
+  expect(requests.map((e) => (e as { swapped: boolean }).swapped)).toEqual([false, false, false, false, false, true, true, false, false]);
   // The log never names the value, the secret's file or its source.
   expect(JSON.stringify(logs)).not.toContain("MINTED");
   expect(JSON.stringify(logs)).not.toContain("secret.work.vault");

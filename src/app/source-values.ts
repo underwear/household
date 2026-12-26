@@ -345,18 +345,20 @@ export class SourceValues {
   }
 
   /**
-   * Whether the secret in gateway file `file` (a source's, with no value now) gets one again (`TokenOutlook`): ended when
-   * its source isn't available (off, failed, not this workspace's account); else, while a renewal is under way, what
-   * settles once it is over, a value comes, or `signal` aborts.
+   * What the gateway may do with the secret in gateway file `file` (`TokenOutlook`), asked before it reads the file: ended
+   * when its source isn't available (off, failed, not this workspace's account); `none` when nothing is staged for it now
+   * (a file left behind, its deletion failed, is not used), and, while a renewal is under way, what settles once it is
+   * over, a value comes, or `signal` aborts.
    */
-  outlook(file: string, signal?: AbortSignal): { ended: true } | { renewal?: Promise<void> } {
+  outlook(file: string, signal?: AbortSignal): { ended: true } | { renewal?: Promise<void>; none?: true } {
     const entry = this.live.get(file);
     if (!entry) return {};
     if (entry.key === undefined || entry.plugin === undefined || this.withdrawn.has(entry.plugin)) return { ended: true };
     if (this.staged.has(entry.key)) return {};
     const renewal = this.renewals.get(entry.key);
-    if (!renewal || signal?.aborted) return {};
+    if (!renewal || signal?.aborted) return { none: true };
     return {
+      none: true,
       renewal: new Promise<void>((done) => {
         const finish = () => { renewal.waiting.delete(finish); signal?.removeEventListener("abort", finish); done(); };
         renewal.waiting.add(finish);

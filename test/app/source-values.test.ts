@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents, placePets } from "../../src/app/agents";
 import { configCheck } from "../../src/app/kinds";
@@ -142,7 +142,7 @@ test("generations: a superseded out, an ended plugin run, a ref not handed, a va
   first!.publish(REF, "late-from-generation-one-0123");
   expect(f.file(GH)).toBeUndefined();
   first!.renewing(REF, new Promise(() => {}));
-  expect(f.values.outlook(GH)).toEqual({});
+  expect(f.values.outlook(GH)).toEqual({ none: true });
   // A value a header can't carry, or a marker, is refused.
   second!.publish(REF, "two words");
   second!.publish(REF, "household-source:vault:acct-2");
@@ -248,12 +248,33 @@ test("withdrawal: a plugin turned off or failed has its values dropped and files
   expect(JSON.stringify(f.lines)).not.toContain("vault-token");
 });
 
+test("a file whose deletion failed is never what the gateway goes by: its keeper says the value is gone (withdrawn, expired, its plugin off)", async () => {
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const f = frame();
+  f.apply(config);
+  const out = f.keeps[0]!.out;
+  out.publish(REF, "vault-token-stuck-0123456");
+  expect(f.values.outlook(GH)).toEqual({});
+  // The gateway's folder refuses deletions from now on: the file stays, the value in memory goes.
+  chmodSync(f.directory, 0o500);
+  try {
+    out.withdraw(REF);
+    expect(f.file(GH)).toBe("vault-token-stuck-0123456");
+    expect(f.values.outlook(GH)).toEqual({ none: true });
+    expect(f.lines).toContain("warn: secret work/gh: the gateway's copy of its value could not be removed");
+    // Its plugin turned off: the file still there, the gateway told its source isn't available.
+    f.values.ended("vault", "off");
+    expect(f.file(GH)).toBe("vault-token-stuck-0123456");
+    expect(f.values.outlook(GH)).toEqual({ ended: true });
+  } finally { chmodSync(f.directory, 0o700); }
+});
+
 test("renewing and expiry: a request waits while a new value is under way (until it comes, the renewal ends, or the caller's bound); an expired value goes", async () => {
   const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
   const f = frame();
   f.apply(config);
   const out = f.keeps[0]!.out;
-  expect(f.values.outlook(GH)).toEqual({});
+  expect(f.values.outlook(GH)).toEqual({ none: true });
   let finish = () => {};
   out.renewing(REF, new Promise<void>((done) => { finish = done; }));
   const waiting = f.values.outlook(GH);
@@ -277,7 +298,7 @@ test("renewing and expiry: a request waits while a new value is under way (until
   await Bun.sleep(1);
   expect(released).toBe(true);
   out.renewing(REF, undefined);
-  expect(f.values.outlook(GH)).toEqual({});
+  expect(f.values.outlook(GH)).toEqual({ none: true });
   // A value with an expiry goes when it runs out: its file deleted, said in fixed words.
   out.publish(REF, "short-lived-token-012345", 1_000_000 + 30);
   expect(f.file(GH)).toBe("short-lived-token-012345");
