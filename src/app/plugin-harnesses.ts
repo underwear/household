@@ -270,8 +270,11 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
     } } : {}),
     ...(driver.listModels ? { listModels: async (given: Exec, key: { provider: string; kind: string; account?: string }): Promise<AgentModel[]> => {
       // From the bot's VM, where the bot can forge it: a picker only, each id one it accepts (checked again at placement).
-      const models = modelsOf(await per("listModels", given, (exec) => call("its listModels", () => driver.listModels!(exec, { ...key })), () => undefined), acceptsModel);
+      const answered = await per("listModels", given, (exec) => call("its listModels", () => driver.listModels!(exec, { ...key })), () => undefined);
+      const models = modelsOf(answered, acceptsModel);
       if (!models) throw new HouseholdError(`${described.label} gave no list of models`);
+      // A list none of whose models passed is no catalog: never one to replace what the picker had (a cached one).
+      if (models.length === 0 && Array.isArray(answered) && answered.length > 0) throw new HouseholdError(`${described.label} gave a list of models none of which Household could read`);
       return models;
     } } : {}),
   };

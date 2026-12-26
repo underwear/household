@@ -46,6 +46,38 @@ const SUBSCRIPTION_USE: HarnessSourceUse = {
 };
 const CONTROL = ["bun", "/etc/household/control.ts"];
 
+/**
+ * What a harness's model list may hold (the plugin contract's limits, core/harness-contract.ts `modelsOf`): the bridge
+ * gives up to 1000 models, descriptions of 1200 characters and 20 efforts, so the driver shortens them to these, never
+ * dropping a model for its metadata.
+ */
+export const MODEL_LIMITS = { models: 200, label: 160, description: 400, efforts: 16, effortDescription: 400 } as const;
+/** `text` cut to at most `max` UTF-16 units, never inside a character. */
+const clip = (text: string, max: number): string => {
+  if (text.length <= max) return text;
+  let out = "";
+  for (const char of text) { if (out.length + char.length > max) break; out += char; }
+  return out;
+};
+type CatalogModel = { id: string; label: string; description?: string | undefined; supportedReasoningEfforts?: { reasoningEffort: string; description: string }[] | undefined; defaultReasoningEffort?: string | undefined };
+/**
+ * The bridge's catalog within `MODEL_LIMITS`: the first 200 models, each label, description and effort description
+ * shortened, at most 16 efforts (its default effort kept among them, in the last place if it came later).
+ */
+export function boundedModels(models: readonly CatalogModel[]) {
+  return models.slice(0, MODEL_LIMITS.models).map(({ id, label, description, supportedReasoningEfforts, defaultReasoningEffort }) => {
+    let efforts = supportedReasoningEfforts?.slice(0, MODEL_LIMITS.efforts);
+    const fallback = supportedReasoningEfforts?.find((option) => option.reasoningEffort === defaultReasoningEffort);
+    if (efforts && fallback && !efforts.includes(fallback)) efforts = [...efforts.slice(0, MODEL_LIMITS.efforts - 1), fallback];
+    return {
+      id, label: clip(label, MODEL_LIMITS.label) || id,
+      ...(description === undefined ? {} : { description: clip(description, MODEL_LIMITS.description) }),
+      ...(efforts === undefined ? {} : { supportedReasoningEfforts: efforts.map((option) => ({ reasoningEffort: option.reasoningEffort, description: clip(option.description, MODEL_LIMITS.effortDescription) })) }),
+      ...(defaultReasoningEffort === undefined ? {} : { defaultReasoningEffort }),
+    };
+  });
+}
+
 /** What Codex declares (`describe`): known without its driver, with no IO. */
 export const CODEX: DescribedHarness = {
   name: "codex-app-server",
@@ -126,7 +158,7 @@ export function codexDriver(z: PluginLib["z"]): HarnessDriver {
       if (key.provider !== "openai" || !catalog || catalog.authType !== expected || (account && catalog.accountId !== account)) {
         throw new Error("Codex model discovery is unavailable for this account");
       }
-      return catalog.models;
+      return boundedModels(catalog.models);
     },
     async isReady(exec) {
       const state = await control(exec, "status", statusReply);

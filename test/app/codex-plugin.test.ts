@@ -2,18 +2,22 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { knownCredentialSources } from "../../src/app/agents";
 import { bundledFolder, bundledManifest, bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import { harnessImageOf } from "../../src/app/harness-images";
 import { DIALOG_LIMITS as CORE_DIALOG_LIMITS } from "../../src/core/dialog";
 import { declaredKeyEnv, describedHarnessProblem } from "../../src/core/harness-contract";
 import { MCP_SERVER as CORE_MCP_SERVER } from "../../src/core/instructions";
 import { SOURCE_MARKER } from "../../src/core/secrets";
-import type { PluginContext } from "../../src/plugin-api";
+import type { Exec, PluginContext } from "../../src/plugin-api";
 import { SUBSCRIPTION_MARKER } from "../../src/agent-adapters/codex-app-server/auth";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { CLAUDE_CODE } from "../../src/plugins/claude-code/daemon";
-import { activate, CODEX, createPlaceholderJwt, describe, PLACEHOLDER_SUFFIX } from "../../src/plugins/codex/daemon";
+import { activate, CODEX, createPlaceholderJwt, describe, MODEL_LIMITS, PLACEHOLDER_SUFFIX } from "../../src/plugins/codex/daemon";
+import { AgentModels } from "../../src/app/agent-models";
+import { knownCredentialSources, placePets } from "../../src/app/agents";
+import { knownChannelKinds } from "../../src/app/kinds";
+import { ConfigStore } from "../../src/infra/config-store";
+import { tempDir } from "../helpers";
 import { DIALOG_LIMITS, MCP_SERVER } from "../../src/plugins/codex/household";
 import { waitFor } from "../helpers";
 import { CODEX_MANIFEST, codexAppServer, codexBundled } from "../plugins/codex-kit";
@@ -187,3 +191,59 @@ test("upgrade from v0.23.1 with a local codex turned off or removed: Household's
     }
   }
 }, 60_000);
+
+/** The composed Codex adapter's catalog for a bridge whose models answer is `models` (account acct-1). */
+async function catalogOf(models: unknown[]) {
+  const exec: Exec = async (command) => ({ ok: true, output: command.includes("models") ? JSON.stringify({ authType: "chatgpt", accountId: "acct-1", models }) : "{}" });
+  return codexAppServer.listModels!(exec, { provider: "openai", kind: "subscription", account: "acct-1" });
+}
+const model = (fields: Record<string, unknown> = {}) => ({ id: "gpt-6-astra", label: "Astra", ...fields });
+const efforts = (count: number, description = "d") => Array.from({ length: count }, (_, at) => ({ reasoningEffort: `e${at}`, description }));
+
+test("the catalog is shortened to the plugin contract's limits, never a model dropped for its metadata: both sides of each limit", async () => {
+  expect(MODEL_LIMITS).toEqual({ models: 200, label: 160, description: 400, efforts: 16, effortDescription: 400 });
+  // Descriptions: 400 kept as it is; 401 shortened to 400, the model kept (before, the composed adapter returned none).
+  expect((await catalogOf([model({ description: "x".repeat(400) })]))[0]!.description).toHaveLength(400);
+  expect(await catalogOf([model({ description: "y".repeat(401) })])).toEqual([model({ description: "y".repeat(400) })]);
+  expect((await catalogOf([model({ description: `${"z".repeat(399)}😀` })]))[0]!.description).toBe("z".repeat(399));
+  // Labels: 160 kept, 161 shortened.
+  expect((await catalogOf([model({ label: "l".repeat(160) })]))[0]!.label).toHaveLength(160);
+  expect((await catalogOf([model({ label: "l".repeat(161) })]))[0]!.label).toHaveLength(160);
+  // Efforts: 16 kept; 17 shortened to 16, its default kept (last, when it came later); their descriptions 400 / 401.
+  expect((await catalogOf([model({ supportedReasoningEfforts: efforts(16), defaultReasoningEffort: "e15" })]))[0]!.supportedReasoningEfforts).toEqual(efforts(16));
+  const seventeen = (await catalogOf([model({ supportedReasoningEfforts: efforts(20), defaultReasoningEffort: "e18" })]))[0]!;
+  expect(seventeen.supportedReasoningEfforts!.map((each) => each.reasoningEffort)).toEqual([...efforts(15).map((each) => each.reasoningEffort), "e18"]);
+  expect(seventeen.defaultReasoningEffort).toBe("e18");
+  expect((await catalogOf([model({ supportedReasoningEfforts: efforts(17), defaultReasoningEffort: "e1" })]))[0]!.supportedReasoningEfforts).toEqual(efforts(16));
+  expect((await catalogOf([model({ supportedReasoningEfforts: efforts(1, "q".repeat(400)) })]))[0]!.supportedReasoningEfforts![0]!.description).toHaveLength(400);
+  expect((await catalogOf([model({ supportedReasoningEfforts: efforts(1, "q".repeat(401)) })]))[0]!.supportedReasoningEfforts![0]!.description).toHaveLength(400);
+  // Models: 200 kept, 201 and the bridge's 1000 shortened to the first 200 (before, the whole list was refused).
+  const many = (count: number) => Array.from({ length: count }, (_, at) => model({ id: `gpt-6-m${at}`, label: `M${at}` }));
+  expect(await catalogOf(many(200))).toHaveLength(200);
+  expect((await catalogOf(many(201))).map((each) => each.id)).toEqual(many(200).map((each) => each.id));
+  expect(await catalogOf(many(1000))).toHaveLength(200);
+});
+
+test("a catalog none of whose models core can read is refused, so the picker keeps the good one it had", async () => {
+  // Ids no Codex model has: each is dropped, and the whole answer is no catalog (an empty one stays a catalog).
+  await expect(catalogOf([model({ id: "not a model" }), model({ id: "https://x.example" })])).rejects.toThrow("Codex gave a list of models none of which Household could read");
+  expect(await catalogOf([])).toEqual([]);
+  expect(await catalogOf([model(), model({ id: "not a model" })])).toEqual([model()]);
+  // In the picker's service: a cached catalog stays when the next answer is wholly refused.
+  const dir = tempDir();
+  const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
+  await config.addKey("one", { provider: "openai", value: "codex-chatgpt:acct-1" });
+  await config.createHouse("work");
+  await config.addPet("work", "first", { agent: "codex-app-server", key: "one" });
+  const household = await config.load();
+  let answer: unknown[] = [model()];
+  const agents = new Map([[codexAppServer.name, codexAppServer]]);
+  const service = new AgentModels({
+    agents, configured: () => config.load(), applied: () => ({ keys: household.keys, pets: placePets(agents, household).placed }),
+    exec: () => async (command: string[]) => ({ ok: true, output: command.includes("models") ? JSON.stringify({ authType: "chatgpt", accountId: "acct-1", models: answer }) : "{}" }),
+    cacheFile: join(dir, "model-catalog.json"),
+  });
+  expect(await service.list("codex-app-server", "one")).toMatchObject({ source: "live", models: [{ id: "gpt-6-astra", label: "Astra" }] });
+  answer = [model({ id: "not a model" })];
+  expect(await service.list("codex-app-server", "one")).toMatchObject({ source: "cache", models: [{ id: "gpt-6-astra", label: "Astra" }] });
+});
