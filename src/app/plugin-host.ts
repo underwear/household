@@ -13,8 +13,10 @@ import { credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { timerMs } from "../core/clock";
 import { redactValues, sanitizeDescription, valuesRedactor } from "../core/redact";
 import { SecretSlots } from "../core/secret-slots";
+import { SOURCE_MARKER } from "../core/secrets";
 import { connectorListProblem, type FailClosedShape } from "../core/connector-lists";
 import { connectorContributionsProblem, describedConnectorProblem } from "../core/connector-contract";
+import { describedSourceProblem, sourceContributionsProblem } from "../core/secret-sources";
 import type { KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
@@ -23,7 +25,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, type OwnerRequestKind, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors } from "../core/plugin";
+import { grantWords, type OwnerRequestKind, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type HarnessFiles, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -33,6 +35,7 @@ import type { PendingRow, PluginRecord, PluginRecords } from "../infra/plugin-st
 import { guardedSteps, ownership, type PluginStorage, type SqlScope } from "../infra/plugin-sql";
 import type { OwnerProblem } from "../infra/migration-registry";
 import { parseManifestText } from "../core/plugin-manifest";
+import type { SourceProvider } from "./source-values";
 import type { BundledPlugin } from "./plugins";
 import type { PluginSkills } from "./skills-assembly";
 import type { LocalLoad } from "./plugin-loader";
@@ -367,6 +370,8 @@ interface Activation {
   leaving: Promise<void>[];
   /** Its connector kinds are registered (`PluginHostDeps.connectors.register` resolved). */
   connectorsRegistered?: true;
+  /** Its credential sources are registered (`PluginHostDeps.credentialSources.register` called). */
+  sourcesRegistered?: true;
   /** Its harnesses as core runs them (`harnessAdapters`): one adapter per harness for the activation. */
   harnesses?: Map<string, AgentAdapter>;
 }
@@ -656,6 +661,16 @@ export interface PluginHostDeps {
      */
     ended?(plugin: string, how: "off" | "failed" | "stop"): void;
   };
+  /**
+   * Core's frame around plugins' credential sources (app/source-values.ts, p4-design.md §5.2): `register` as a plugin
+   * with sources is turned on (what they publish counts from then on); `ended` at once when its run ends (its disable's
+   * step 1, its failure, Household stopping): their values are withdrawn before anything of it drains. None: a plugin
+   * with credential sources fails as it is turned on.
+   */
+  credentialSources?: {
+    register(plugin: string): void;
+    ended(plugin: string, how: "off" | "failed" | "stop"): void;
+  };
 }
 
 /**
@@ -826,6 +841,7 @@ function copyContributions(raw: unknown): Contributions {
     else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle") })) : value;
     else if (key === "connectors") out.connectors = Array.isArray(value) ? [...value].map(copyConnector) : value;
     else if (key === "harnesses") out.harnesses = Array.isArray(value) ? [...value].map(copyDriver) : value;
+    else if (key === "credentialSources") out.credentialSources = Array.isArray(value) ? [...value].map(copySource) : value;
     else out[key] = value;
   }
   return out as Contributions;
@@ -850,6 +866,22 @@ function copyConnector(raw: unknown): unknown {
       ? Object.freeze(Object.fromEntries(["oauth", "paste", "device", "form"].flatMap((kind) => { const handlers: unknown = (flows as Record<string, unknown>)[kind]; return handlers === undefined ? [] : [[kind, members(handlers, ["authorize", "exchange", "start", "poll", "submit"])]]; })))
       : flows,
   });
+}
+
+/** A flow's handlers (`ConnectHandlers`), read once each and bound, by flow; anything but an object kept as it is. */
+function copyFlows(flows: unknown): unknown {
+  if (!flows || typeof flows !== "object") return flows;
+  const members = (value: unknown) => value && typeof value === "object"
+    ? Object.freeze(Object.fromEntries(["authorize", "exchange", "start", "poll", "submit"].flatMap((name) => { const member = bound(value, name); return member === undefined ? [] : [[name, member]]; })))
+    : value;
+  return Object.freeze(Object.fromEntries(["oauth", "paste", "device", "form"].flatMap((kind) => { const handlers: unknown = (flows as Record<string, unknown>)[kind]; return handlers === undefined ? [] : [[kind, members(handlers)]]; })));
+}
+
+/** A credential source `activate` gave, copied (`copyContributions`): its members read once, functions bound to it. */
+function copySource(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const own = raw as Record<string, unknown>;
+  return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows) });
 }
 
 /** A harness driver's members (`HarnessDriver`): read once each, functions bound to their object. */
@@ -1103,8 +1135,8 @@ export class PluginHost {
 
   /** The plugin is failed: its generations end, its resources close, and `reason` says why. */
   private fail(entry: Entry, reason: string): void {
-    // What waits on its connector kinds learns it failed (before its executors are let go).
-    if (entry.activation?.gen.alive) this.connectorsEnded(entry, "failed");
+    // What waits on its connector kinds learns it failed (before its executors are let go); its sources' values go.
+    if (entry.activation?.gen.alive) { this.sourcesEnded(entry, "failed"); this.connectorsEnded(entry, "failed"); }
     entry.activation?.gen.endAndRelease();
     entry.describeGen?.end();
     entry.state = "failed";
@@ -1594,6 +1626,7 @@ export class PluginHost {
     if (typeof plugin.describe !== "function") {
       if (typeof plugin.activate !== "function") { this.failRun(entry, "its daemon entry exports neither describe nor activate"); return false; }
       if (manifest.provides.channelKinds?.length || manifest.provides.platforms?.length || manifest.provides.features?.length || manifest.provides.connectors?.length || manifest.provides.harnesses?.length) { this.failRun(entry, "it provides kinds, platforms, features, connectors or harnesses but exports no describe"); return false; }
+      if (manifest.provides.credentialSources?.length) { this.failRun(entry, "it provides credential sources but exports no describe"); return false; }
       return true;
     }
     this.deps.marker.enter(entry.id, "describe");
@@ -1695,9 +1728,9 @@ export class PluginHost {
     const markers = this.deps.harnessSources?.() ?? new Map<string, SourceOfHarness>();
     const sources = new Map([...markers].map(([id, source]) => [id, source.harness]));
     // What its literals may not look like: every installed harness's key kinds (core's, and the plugins' described now),
-    // and the sources' markers.
+    // and the sources' markers (core's, and the plugins' sources' `household-source:`).
     const otherKinds = [...this.entries.values()].filter((other) => other.id !== entry.id).flatMap((other) => (other.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : [])));
-    const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...otherKinds], markers: [...markers.values()].map((source) => source.marker.prefix) };
+    const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...otherKinds], markers: [...[...markers.values()].map((source) => source.marker.prefix), SOURCE_MARKER] };
     const keyEnv = new Map<string, DeclaredKeyEnv>();
     for (const harness of harnessList) {
       const declared = manifest.provides.harnesses!.find((each) => each.name === (harness as { name: string }).name)!;
@@ -1707,6 +1740,16 @@ export class PluginHost {
       keyEnv.set(declared.name, found);
     }
     entry.harnessKeyEnv = keyEnv;
+    // Its credential sources (p4-design.md §5.2): exactly the ones its manifest provides, each by the contract's rules.
+    const credentialSources: unknown = (described as Described).credentialSources;
+    if (credentialSources !== undefined && !manifest.grants.includes("credential-source")) return "it describes credential sources without the grant credential-source";
+    if (credentialSources !== undefined && !Array.isArray(credentialSources)) return "its credential sources must be a list";
+    const sourceList = (credentialSources ?? []) as unknown[];
+    if (!sameSet(sourceList.map((source) => (source as { id?: unknown } | null)?.id as string), (manifest.provides.credentialSources ?? []).map((source) => source.id))) return "the credential sources it describes are not the ones its manifest provides";
+    for (const source of sourceList) {
+      const problem = describedSourceProblem(source, hosts);
+      if (problem) return problem;
+    }
     const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest && !other.clashed).map((other) => other.manifest!);
     const clash = this.nameClash(manifest, others);
     if (clash) entry.clashed = true;
@@ -1883,6 +1926,7 @@ export class PluginHost {
     if (typeof plugin.activate !== "function") {
       if (entry.described?.connectors?.length) { this.failRun(entry, "it describes connectors but exports no activate"); return; }
       if (entry.described?.harnesses?.length) { this.failRun(entry, "it describes harnesses but exports no activate"); return; }
+      if (entry.described?.credentialSources?.length) { this.failRun(entry, "it describes credential sources but exports no activate"); return; }
       this.registered(entry.id);
       return;
     }
@@ -1945,6 +1989,13 @@ export class PluginHost {
       }
       if (!gen.alive) return;
     }
+    // Its credential sources (p4-design.md §5.2): what they publish counts from now on; their values go at its end.
+    if (copy.credentialSources?.length) {
+      const sources = this.deps.credentialSources;
+      if (!sources) { this.failRun(entry, "this Household runs no credential sources"); return; }
+      try { sources.register(entry.id); } catch (error) { this.failRun(entry, reasonOf(error)); return; }
+      activation.sourcesRegistered = true;
+    }
     entry.state = "active";
     delete entry.reason;
     delete entry.drainFailed;
@@ -1961,13 +2012,22 @@ export class PluginHost {
     try { this.deps.connectors?.ended?.(entry.id, how); } catch (error) { this.deps.log.error(`plugin ${entry.label}: what waited on its connectors could not be told it ${how === "off" ? "was turned off" : how === "failed" ? "failed" : "stopped"} (${error instanceof Error ? error.message : "error"})`); }
   }
 
+  /**
+   * Tells core's frame its credential sources' run ends (`credentialSources.ended`): their values withdrawn at once,
+   * before anything of it drains (N3). Never throws into the protocol.
+   */
+  private sourcesEnded(entry: Entry, how: "off" | "failed" | "stop"): void {
+    if (!entry.manifest?.provides.credentialSources?.length || !entry.activation?.sourcesRegistered) return;
+    try { this.deps.credentialSources?.ended(entry.id, how); } catch (error) { this.deps.log.error(`plugin ${entry.label}: the values of its credential sources could not be withdrawn as it ${how === "off" ? "was turned off" : how === "failed" ? "failed" : "stopped"} (${error instanceof Error ? error.message : "error"})`); }
+  }
+
   /** Why the contributions do not match the plugin's grants and `provides`, or undefined. */
   private contributionProblem(entry: Entry, contributions: unknown): string | undefined {
     if (contributions === undefined || contributions === null) return undefined;
     if (typeof contributions !== "object") return "activate gave something that is not its contributions";
     const manifest = entry.manifest!;
     const given = contributions as Contributions;
-    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"], ["connectors", "connector"], ["harnesses", "harness"]];
+    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"], ["connectors", "connector"], ["harnesses", "harness"], ["credentialSources", "credential-source"]];
     for (const key of Object.keys(given)) if (!needs.some(([known]) => known === key)) return `activate gave ${JSON.stringify(key.slice(0, 40))}, which is no contribution`;
     for (const [key, grant] of needs) if (given[key] !== undefined && !manifest.grants.includes(grant)) return `it contributes ${key} without the grant ${grant}`;
     if (given.context !== undefined && manifest.provides.contextTag === undefined) return "it contributes context without a context tag (provides.contextTag)";
@@ -1980,6 +2040,12 @@ export class PluginHost {
     const described = entry.described?.connectors ?? [];
     if (given.connectors !== undefined || described.length) {
       const problem = connectorContributionsProblem(given.connectors ?? [], described);
+      if (problem) return problem;
+    }
+    // Its credential sources: each one it described, with the handlers of the flows it described (p4-design.md §5.2).
+    const sources = entry.described?.credentialSources ?? [];
+    if (given.credentialSources !== undefined || sources.length) {
+      const problem = sourceContributionsProblem(given.credentialSources ?? [], sources);
       if (problem) return problem;
     }
     // Its harnesses' drivers: one for each harness it described, each with the driver's members (p6-design.md §2.3).
@@ -2480,6 +2546,49 @@ export class PluginHost {
   }
 
   /**
+   * Every credential source of every plugin installed (on or off, but one that failed for claiming another's names), for
+   * core's frame (app/source-values.ts): its manifest's hosts, and while its plugin is on, what it contributed, run
+   * through `run` as the plugin's code.
+   */
+  credentialSources(): SourceProvider[] {
+    return this.sorted().flatMap((entry) => {
+      const manifest = entry.manifest;
+      if (!manifest || entry.clashed || !manifest.provides.credentialSources?.length) return [];
+      const activation = entry.activation;
+      const on = !!activation?.gen.alive;
+      return manifest.provides.credentialSources.map((source): SourceProvider => {
+        const described = on ? entry.described?.credentialSources?.find((each) => each.id === source.id) : undefined;
+        const contribution: CredentialSourceContribution | undefined = on ? activation?.contributions.credentialSources?.find((each) => each.id === source.id) : undefined;
+        return {
+          plugin: entry.id, pluginLabel: entry.label, id: source.id, label: described?.label ?? entry.label, hosts: source.hosts,
+          active: on && contribution !== undefined && activation?.sourcesRegistered === true,
+          ...(activation && on ? { generation: activation.gen.id } : {}), ...(contribution ? { contribution } : {}),
+          run: <T>(what: string, fn: () => T, ms?: number): T => this.runSource(entry, what, fn, ms),
+        };
+      });
+    });
+  }
+
+  /** `SourceProvider.run`: `fn` as the plugin's code under its activation now; a promise within `ms`; its failure degrading it. */
+  private runSource<T>(entry: Entry, what: string, fn: () => T, ms = 30_000): T {
+    const activation = entry.activation;
+    if (!activation?.gen.alive) throw new HouseholdError(offWords(entry.label));
+    const failed = (error: unknown) => {
+      if (error instanceof PluginFailure) this.degrade(entry, error.reason);
+      if (error instanceof TimedOut) {
+        this.degrade(entry, `its credential source's ${what} did not finish within ${Math.round(ms / 1000)} s`);
+        return new HouseholdError(`plugin ${entry.label}: its ${what} did not finish within ${Math.round(ms / 1000)} s`);
+      }
+      return error;
+    };
+    try {
+      const result = this.call(entry.id, activation.gen, `its credential source's ${what}`, fn);
+      if (result && typeof (result as { then?: unknown }).then === "function") return timed(result as unknown as Promise<unknown>, ms, what).catch((error: unknown) => { throw failed(error); }) as T;
+      return result;
+    } catch (error) { throw failed(error); }
+  }
+
+  /**
    * The build of a plugin's code (p4-design.md §3.7): a bundled one's version and the digest of its files (so two dev
    * builds of one version differ), a local one's approved copy's digest.
    */
@@ -2535,9 +2644,12 @@ export class PluginHost {
     } catch (error) { throw failed(error); }
   }
 
-  /** A value plugin `id`'s own code handled (a connect form's secret field) marked for redaction, as `ctx.secrets.mark` would. */
-  markFor(id: string, slot: string, value: string): void {
-    try { this.slotsOf(id).mark(slot, value); } catch { /* a mark never fails */ }
+  /**
+   * A value plugin `id`'s own code handled (a connect form's secret field, a credential source's value) marked for
+   * redaction, as `ctx.secrets.mark` would (until `expiresAt`, or an hour after it is replaced).
+   */
+  markFor(id: string, slot: string, value: string, expiresAt?: number): void {
+    try { this.slotsOf(id).mark(slot, value, expiresAt); } catch { /* a mark never fails */ }
   }
 
   /** A slot `markFor` marked let go: its value redacted for an hour more, then dropped. */
@@ -3481,7 +3593,8 @@ export class PluginHost {
     if (!own) return;
     // What waits on its connector kinds follows the lifecycle (p4-design.md §3.7), before anything of it is let go: the
     // owner's turning off cancels it (one being decided by its decision's own check), a failure leaves it waiting.
-    if (own.activation?.gen.alive) { own.activation.gen.endedHow ??= how; this.connectorsEnded(own, how); }
+    // Its credential sources' values are withdrawn first, at once: a value has no work in flight to drain (N3).
+    if (own.activation?.gen.alive) { own.activation.gen.endedHow ??= how; this.sourcesEnded(own, how); this.connectorsEnded(own, how); }
     // A failure (an error nothing handled) ends it at once: nothing drains, nothing is exempt, no window (§2.6 is for
     // the owner's turning off). A daemon stop drains within its bound, but exempts nothing and leaves no window.
     if (how === "failed") { own.activation?.gen.end(); own.describeGen?.end(); }
