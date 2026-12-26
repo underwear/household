@@ -90,8 +90,12 @@ their settings.
 
 - **Claude Code** is the [harness](../bots/) your Claude bots run on: Anthropic's agent, in each bot's VM, on a Claude
   sign-in, a subscription token or an Anthropic API key. It is on by default, so a household whose bots ran Claude Code
-  before keeps them exactly as they were, with nothing to change: the same keys, models, modes, settings, homes and
-  sessions, and the same VMs (a bot restarts only when its image changes with a new release, as it always has). Its
+  before keeps them as they were configured, with nothing to change: the same keys and sign-ins, models, modes,
+  settings, homes and sessions, and what Claude Code is started with in them is the same. A bot's VM may still be made
+  anew at the update, as at any update that changes its image or what is mounted in it (this one mounts the built-in
+  skills from a new place): its home and its Docker disk are kept across that. If an older Household's
+  household.yaml turned off a local plugin that had the id `claude-code`, Claude Code stays off, and status, `house
+  doctor` and **Settings → Plugins** say why until you turn it on or off yourself. Its
   bots' keys go only to Anthropic's hosts (`api.anthropic.com`, and `mcp-proxy.anthropic.com` for the account's
   claude.ai connectors). Turned off, its bots, their sideworkers and scout runs stop and are kept (see
   [Turning a plugin off](#turning-a-plugin-off)); your Claude keys and sign-ins stay listed, and you can still sign in,

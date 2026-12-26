@@ -11,7 +11,7 @@ import { readAnthropicAllowance } from "../../src/plugins/claude-code/allowance"
 import { activate, CLAUDE_CODE, describe, SIGNIN_SCOPES } from "../../src/plugins/claude-code/daemon";
 import { DIALOG_LIMITS, MCP_SERVER } from "../../src/plugins/claude-code/household";
 import { waitFor } from "../helpers";
-import { CLAUDE_CODE_MANIFEST, claudeCodeBundled } from "../plugins/claude-code-kit";
+import { CLAUDE_CODE_MANIFEST, claudeCodeBundled, withClaudeCode } from "../plugins/claude-code-kit";
 import { fixtureDatabase, FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
 import { BUNDLED_SEEN_KEY, INHERITED_OFF_KEY } from "../../src/app/plugin-inherited";
 import { pluginFindings } from "../../src/app/doctor";
@@ -19,6 +19,8 @@ import type { StatusReport } from "../../src/app/daemon";
 import { pluginLine, type PluginView } from "../../src/app/plugin-host";
 import { callControl } from "../../src/infra/control-socket";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { BUILTIN_SKILLS } from "../../src/infra/house-skills";
+import { placePets } from "../../src/app/agents";
 
 /*
  * Claude Code as a bundled harness plugin (p6-design.md §3.3, A.5, A.6, P6.6): what it copies of Household's is held
@@ -41,8 +43,10 @@ test("the plugin's copies of Household's MCP server name and dialog limits equal
 
 test("the allowance shim: core's plain record read as the Headers Claude Code's reading takes, the same answer", () => {
   const headers = { "anthropic-ratelimit-unified-5h-utilization": "0.25", "anthropic-ratelimit-unified-5h-reset": "1767225600", "anthropic-ratelimit-unified-5h-status": "allowed", "anthropic-ratelimit-unified-7d-utilization": "0.5", "anthropic-ratelimit-unified-7d-reset": "1767830400" };
-  expect(CLAUDE_CODE.allowance!.read(headers)).toEqual(readAnthropicAllowance(new Headers(headers)));
-  expect(CLAUDE_CODE.allowance!.read(headers)).toBeDefined();
+  // Read once, and compared at the same instant (each reading is stamped with its own clock).
+  const shimmed = CLAUDE_CODE.allowance!.read(headers);
+  expect(shimmed).toBeDefined();
+  expect(shimmed).toEqual(readAnthropicAllowance(new Headers(headers), shimmed!.at));
   expect(CLAUDE_CODE.allowance!.read({})).toBeUndefined();
 });
 
@@ -216,6 +220,40 @@ test("a Household that ran Claude Code as its own already: an owner's enabled: f
   try {
     const view = await claudeView(f);
     expect({ state: view.state, inherited: view.inherited }).toEqual({ state: "disabled", inherited: undefined });
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("upgrade from v0.23.1, whose VMs mounted the release's built-in skills directly: the Claude bot's VM is recreated for the new mount, its home and its Docker disk kept", async () => {
+  const f = await householdFixture({ houseSkills: true });
+  await f.config.addPet(FIXTURE.house, "claude", { title: "Claude", agent: "claude-code-tmux", key: "fake" });
+  f.runtime.output = () => "READY";
+  const container = `household.${FIXTURE.house}.claude`;
+  // The VM as v0.23.1 launched it: the built-in skills mounted from the release's own folder (not the assembled one).
+  const household = await f.config.load();
+  const placed = placePets(withClaudeCode(), household).placed.filter((each) => each.pet === "claude");
+  expect(placed).toHaveLength(1);
+  f.pets.builtinSkillsFrom(() => BUILTIN_SKILLS);
+  await f.pets.reconcile({ wanted: placed });
+  const before = f.runtime.specs.find((each) => each.name === container)!;
+  expect(before.mounts!.find((mount) => mount.target === "/opt/household/builtin-skills")!.source).toBe(BUILTIN_SKILLS);
+  const homeOf = (spec: typeof before) => spec.mounts!.find((mount) => mount.target === "/home/agent");
+  f.runtime.calls = [];
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.runtime.specs.filter((each) => each.name === container).length === 2, 10_000);
+    const after = f.runtime.specs.filter((each) => each.name === container).at(-1)!;
+    // Recreated: the skills mount is the assembled folder now, so its identity is another.
+    expect(after.mounts!.find((mount) => mount.target === "/opt/household/builtin-skills")!.source).not.toBe(BUILTIN_SKILLS);
+    expect(after.labels?.["household.identity"]).not.toBe(before.labels?.["household.identity"]);
+    // Kept: its home (the same volume) and its Docker disk (the same disk, never removed).
+    expect(homeOf(after)).toEqual(homeOf(before));
+    expect(homeOf(after)!.source).toBe(`household.${FIXTURE.house}.claude.home`);
+    expect(after.labels?.["household.disk"]).toBe(before.labels?.["household.disk"]);
+    expect(after.mounts!.find((mount) => mount.source === before.labels?.["household.disk"])).toBeDefined();
+    expect(f.runtime.calls.filter((call) => call.startsWith("rm disk"))).toEqual([]);
+    expect(f.runtime.containers.get(container)?.state).toBe("running");
   } finally {
     await daemon.stop();
   }
