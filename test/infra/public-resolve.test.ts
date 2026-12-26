@@ -88,3 +88,20 @@ test("the networks of this machine's VMs and containers are this machine: never 
   expect(linux.filter((entry) => entry.includes("/"))).toEqual(["10.9.0.1/24", "10.9.1.1/24", "10.9.2.1/24", "10.9.3.1/24", "10.9.4.1/24"]);
   expect(await lan("fd07:b51a:cc67::9")).toMatchObject({ lan: "fd07:b51a:cc67:0:0:0:0:9" });
 });
+
+test("with lan, this machine and its VMs' networks are refused in every IPv6 form that carries their IPv4 address", async () => {
+  const face = (address: string, cidr: string) => [{ address, cidr, netmask: "", family: "IPv4", mac: "", internal: false } as never];
+  const own = () => ownAddresses({ en0: face("192.168.1.5", "192.168.1.5/24"), bridge100: face("192.168.64.1", "192.168.64.1/24") });
+  const answers = { "vm.example": ["::ffff:c0a8:4002"], "nat64-vm.example": ["64:ff9b::c0a8:4002"], "compat-vm.example": ["::c0a8:4002"], "6to4-vm.example": ["2002:c0a8:4002::1"], "me.example": ["::FFFF:C0A8:0105"], "nat64-me.example": ["64:ff9b::192.168.1.5"], "printer.example": ["::ffff:c0a8:0178"] };
+  const lan = (host: string) => screenHost(host, dns(answers).resolve, own, undefined, true);
+  // A container on the VM bridge (192.168.64.2) and this machine (192.168.1.5), each in a form `inSubnet` and the own-address set missed.
+  expect(await lan("vm.example")).toEqual({ private: "0:0:0:0:0:ffff:c0a8:4002" });
+  expect(await lan("nat64-vm.example")).toEqual({ private: "64:ff9b:0:0:0:0:c0a8:4002" });
+  expect(await lan("compat-vm.example")).toEqual({ private: "0:0:0:0:0:0:c0a8:4002" });
+  expect(await lan("6to4-vm.example")).toEqual({ private: "2002:c0a8:4002:0:0:0:0:1" });
+  expect(await lan("me.example")).toEqual({ private: "0:0:0:0:0:ffff:c0a8:105" });
+  expect(await lan("nat64-me.example")).toEqual({ private: "64:ff9b:0:0:0:0:c0a8:105" });
+  expect(await lan("::ffff:c0a8:4002")).toEqual({ private: "0:0:0:0:0:ffff:c0a8:4002" });
+  // Another device on the local network still passes, in its hex form too.
+  expect(await lan("printer.example")).toMatchObject({ lan: "0:0:0:0:0:ffff:c0a8:178" });
+});
