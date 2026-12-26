@@ -114,7 +114,7 @@ import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, too
 import { cronTools } from "./cron-tools";
 import { sourceUseOf, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
-import { DEFAULT_AGENT, keptHarnessNames, knownAgents, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, harnessVariableClashes, keptHarnessNames, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -425,6 +425,8 @@ export interface StatusReport {
   strayErrors?: number;
   /** The hosts `HOUSEHOLD_OUTBOUND_ORIGINS` sends to local test servers (plugins' `ctx.net`): doctor and status warn while there are any. */
   outboundOverrides?: string[];
+  /** Workspace secrets' and capability keys' variables a harness sets itself, one line each (`variableClashWarning`). */
+  variableClashes?: string[];
   /**
    * What Household's records of who uses each connection say (`connectorRecordLines`): why no bot can use any
    * connector (`problem`), a list it could not read or connections waiting to be forgotten (`warnings`), the bindings
@@ -1198,6 +1200,8 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
+      // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
+      ...(() => { const lines = harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning); return lines.length ? { variableClashes: lines } : {}; })(),
       ...(() => {
         const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
         const unreadable = records.approvals.unreadable().length + unreadableApprovalCount(records);

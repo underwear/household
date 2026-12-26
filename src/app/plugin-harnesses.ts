@@ -1,4 +1,5 @@
 import type { AgentAdapter, AgentModel, Exec, SourceUse, SubscriptionMarker } from "../core/agent";
+import { probeContexts } from "./agents";
 import { HouseholdError } from "../core/errors";
 import { allowanceOf, dialogOf, eventsOf, harnessKeys, harnessTarget, interruptOf, modelsOf, readyOf, screenChoiceOf, screenDialogOf, sendResultOf } from "../core/harness-contract";
 import { CORE_LAUNCH_NAMES, envSnapshot, harnessEnvProblem } from "../core/harness-env";
@@ -69,7 +70,7 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
   const kinds = described.keys.map((kind) => `${kind.kind} (${kind.match.prefix}…)`);
   const rules = { coreNames: CORE_LAUNCH_NAMES, keyNames: declared.keyNames };
   const files = described.files;
-  return {
+  const adapter: AgentAdapter = {
     name: described.name,
     label: described.label,
     ...(described.description === undefined ? {} : { description: described.description }),
@@ -142,4 +143,11 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
       return models;
     } } : {}),
   };
+  // The variables it sets, found once now (asked with every way a launch differs, its own checks aside): what a
+  // workspace secret's variable is checked against, without asking its code again at each edit.
+  const envNames = new Set<string>();
+  for (const context of probeContexts(adapter)) {
+    try { for (const name of Object.keys(envSnapshot(call("its env", () => driver.env(context))) ?? {})) envNames.add(name); } catch { /* that context it can't make: the others say */ }
+  }
+  return { ...adapter, envNames: [...envNames] };
 }

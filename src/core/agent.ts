@@ -315,6 +315,11 @@ export interface AgentAdapter {
   readonly formerInstructionsFiles?: readonly string[];
   /** Agent-specific environment: CA trust, Household's URLs and instructions, the model (the key's placeholders are its kind's). */
   env(context: PetContext): Record<string, string>;
+  /**
+   * The variables its `env` sets, as found once (a plugin's harness, as it was turned on); absent: core finds them by
+   * asking `env` (a built-in harness's is pure). What a workspace secret's variable is checked against.
+   */
+  readonly envNames?: readonly string[];
   /** Picker seeds (also the strict allowed ids when acceptsModel is absent), and the default model. */
   readonly models: readonly string[];
   readonly defaultModel: string;

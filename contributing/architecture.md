@@ -395,9 +395,10 @@ placeholder, nothing that reads as a key, token or base URL, at most 256 variabl
 snapshot that is what is launched). The rule on names that read as a credential or an endpoint (`…_API_KEY`, `…_TOKEN`,
 `…_SECRET`, `…_BASE_URL`, `…_ENDPOINT` and the like) is a deliberate addition to the design's list (which names only
 core's own names): a harness's keys reach its bots only as core's placeholders through the kinds it declares, so it has
-no reason to set such a name, and one that did would be the start of going around the gateway's swap. A harness
-variable that is also one of the bot's secrets' or capability keys' is refused at launch (`pet-plane.ts`), never put
-over the other. Exec handles live only while the call they were given to does. `HarnessRegistry` (`app/harness-registry.ts`)
+no reason to set such a name, and one that did would be the start of going around the gateway's swap. A workspace
+secret's or capability key's variable that a harness sets (`harnessVariables`: its declared `envNames`, else what its
+`env` gives over every launch variation) is refused when an edit adds it (`configCheck`); one already there launches
+with today's precedence (the harness's value wins) and is said by status and doctor (`harnessVariableClashes`). Exec handles live only while the call they were given to does. `HarnessRegistry` (`app/harness-registry.ts`)
 is the live map placement and the config check read: core's adapters and those of the plugins on. A harness whose
 plugin is off reads as `needs: "plugin"` and its fields are not judged meanwhile (`offHarness`); its names, providers
 and reserved prefixes keep counting while it is installed. Harness names are reserved: core's, those a legacy grant

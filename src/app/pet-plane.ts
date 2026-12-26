@@ -1213,11 +1213,9 @@ export class PetPlane {
     // placeholders, under what Household and the agent set (their names cannot clash: core/secrets.ts reserves those).
     // A secret's value changes only on the gateway.
     const harnessEnv = agent.env({ additionalDirectories: (placed.volumes ?? []).map(volume => volumeTarget(volume.name)), ...(placed.scout ? { home: agent.home, workspace: "/work", scout: true } : {}), ...(placed.sideworker ? { home: effectivePetHome(placed, agent.home), workspace: placed.sideworker.cwd } : {}), caCertPath: PET_CA_CERT, eventsUrl: `${relay}/events`, mcpUrl: `${relay}/mcp`, instructions: placed.instructions ?? "", model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(mode === undefined ? {} : { mode }), ...(settings === undefined ? {} : { settings }) });
-    // A variable of its harness's that is also one of its secrets' or capability keys': refused, never one silently
-    // put over the other (the bot would lose its placeholder, or its harness its setting). Named, never its value.
-    const ownVariables = [...Object.keys(placed.scout?.env ?? {}), ...secrets.map(({ env }) => env)];
-    const clash = ownVariables.find((variable) => Object.hasOwn(harnessEnv, variable));
-    if (clash) throw new HouseholdError(`its harness ${agent.label} sets ${clash}, which is also the variable of one of its secrets or keys: give that secret or key another variable`);
+    // A variable of its harness's that is also one of its secrets' or capability keys' keeps today's precedence (the
+    // harness's wins): an existing config launches as it did. Status and doctor say it (`harnessVariableClashes`), and
+    // an edit that adds one is refused.
     const env: Record<string, string> = {
       ...(placed.scout?.env ?? {}),
       ...Object.fromEntries(secrets.map(({ env, placeholder }) => [env, placeholder])),

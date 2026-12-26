@@ -10,6 +10,7 @@ import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-sour
 import { DEFAULT_HARNESS, keyUse, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type KeyUse, type SubscriptionMarker } from "../core/agent";
 import type { CredentialSource } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
+import type { PetContext } from "../core/agent";
 import { HouseholdError } from "../core/errors";
 import { html } from "../core/card";
 import type { House, Household, Pet } from "../core/household";
@@ -524,3 +525,52 @@ export function agentSubjects(pets: PlacedPet[], settingUp: (house: string, pet:
     return [{ subject: { kind: "agent" as const, house: pet.house, pet: pet.pet, role }, policy: { kind: "allowlist" as const, allow: [...own, ...setup, ...pet.keyUse.wire.map(wire => wire.target)] }, intercept }];
   });
 }
+/** The contexts a harness's environment is asked with to find the variables it sets: every way a launch differs. */
+export function probeContexts(agent: Pick<AgentAdapter, "defaultModel" | "home" | "settings" | "modelOptions" | "modes">): PetContext[] {
+  const base: PetContext = { caCertPath: "/ca", eventsUrl: "http://relay/events", mcpUrl: "http://relay/mcp", instructions: "", model: agent.defaultModel };
+  const settings = (agent.settings ?? []).flatMap((setting) => setting.options.map((option) => ({ [setting.key]: option.id })));
+  const efforts = agent.modelOptions?.(agent.defaultModel).supportedReasoningEfforts?.map(({ reasoningEffort }) => reasoningEffort) ?? [];
+  return [
+    base,
+    { ...base, scout: true, home: agent.home, workspace: "/work" },
+    { ...base, home: `${agent.home}/sideworker`, workspace: "/work/repo" },
+    ...settings.map((each) => ({ ...base, settings: each })),
+    ...(agent.modes?.options ?? []).map((option) => ({ ...base, mode: option.id })),
+    ...efforts.map((reasoningEffort) => ({ ...base, reasoningEffort })),
+  ];
+}
+
+/** The variables harness `agent` sets in its bots' VMs: as it declares them (`envNames`), else as its `env` gives them. */
+export function harnessVariables(agent: AgentAdapter): string[] {
+  if (agent.envNames) return [...agent.envNames];
+  const names = new Set<string>();
+  for (const context of probeContexts(agent)) {
+    try { for (const name of Object.keys(agent.env(context))) names.add(name); } catch { /* one context it can't make: the others say */ }
+  }
+  return [...names];
+}
+
+/** A workspace secret's or capability key's variable that a harness sets too (`harnessVariableClashes`). */
+export interface VariableClash { house: string; what: string; variable: string; harness: string }
+
+/**
+ * The secrets' and capability keys' variables (`env`) of `houses` that a harness of `agents` sets in its bots' VMs too:
+ * the harness's value is what its bots get (as it always was), never the placeholder. A new one is refused at write
+ * (`configCheck`); one already there is said (`configWarnings`, status), never refused at launch.
+ */
+export function harnessVariableClashes(agents: Agents, houses: readonly House[]): VariableClash[] {
+  const setters = new Map<string, string[]>();
+  for (const agent of agents.values()) for (const name of harnessVariables(agent)) setters.set(name, [...(setters.get(name) ?? []), agent.label]);
+  return houses.flatMap((house) => [
+    ...(house.secrets ?? []).map((secret) => ({ what: `secret ${secret.name}`, variable: secret.env })),
+    ...(house.capabilities ?? []).flatMap((capability) => capability.keys.flatMap((key) => (key.via === "vm" ? [{ what: `capability ${capability.name}'s key ${key.secret}`, variable: key.env }] : []))),
+  ].flatMap(({ what, variable }) => (setters.get(variable) ?? []).map((harness) => ({ house: house.name, what, variable, harness }))));
+}
+
+/** What an edit that adds such a variable is refused with (`configCheck`), naming the harness, never a value. */
+export const variableClashProblem = ({ house, what, variable, harness }: VariableClash) =>
+  `workspace ${house}: ${what}: its variable ${variable} is one harness ${harness} sets itself: give it another variable`;
+
+/** What status and `house doctor` say of one already there: kept, and the harness's value wins in its bots, as before. */
+export const variableClashWarning = ({ house, what, variable, harness }: VariableClash) =>
+  `workspace ${house}: ${what}: its variable ${variable} is one harness ${harness} sets itself, so bots on ${harness} get the harness's value, not the secret's placeholder: give it another variable`;

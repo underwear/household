@@ -147,8 +147,9 @@ its bots hold instead, Household tells which kind a key is, and the gateway puts
 the hosts the harness named. Its bots' environment is checked before anything is launched with it: a harness may not
 set where their traffic goes (a proxy), what Household sets itself (the bot's own token, a key's placeholder), or a
 variable that reads as a key, a token or a base URL. One that does is shown as not working fully, with the variable
-it set, and its bot is not started. A harness variable that is also the variable of one of the bot's secrets stops that
-bot from starting too, saying which variable, rather than one silently replacing the other. Variable names a harness keeps for itself can't be taken by a workspace secret,
+it set, and its bot is not started. A workspace secret can't take a variable a harness sets itself:
+saving one is refused, naming the harness. One saved before keeps working as it did (the harness's value is what its
+bots get), and status and `house doctor` say so, naming the variable and the harness. Variable names a harness keeps for itself can't be taken by a workspace secret,
 whether its plugin is on or off.
 
 What a bot tells its harness (its events, its answers to a dialog, the models it says it has) comes from inside its
