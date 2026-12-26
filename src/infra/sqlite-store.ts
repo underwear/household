@@ -19,6 +19,7 @@ import { pluginHostMigrations, SqlitePluginRecords } from "./plugin-store";
 import { connectorHostMigrations, SqliteConnectorBindingStore } from "./connector-binding-store";
 import { SqlitePluginStorage } from "./plugin-sql";
 import { MessageStatusListeners } from "./message-status";
+import { TurnTargetStore } from "./turn-targets";
 import { HouseholdError } from "../core/errors";
 
 export { SCHEMA_VERSION } from "./sqlite-schema";
@@ -73,6 +74,7 @@ export const BOT_TABLES: Readonly<Record<string, string>> = {
   pet_memory_history: "its memory's history: deleted with it, by the same hook",
   chat_journal: "its journal, what its history tools read: deleted",
   inbox_event_pets: "the inbox events it was an audience of: no longer its (the events stay the workspace's)",
+  turn_targets: "which bot plugins' scheduled turns are for (owner plugin-host, written by core alone): deleted, so a bot made again under its name never matches an old target; the start sweeps those of incarnations no longer live",
 };
 /** Tables with a column that names a bot or its place, that a bot's deletion keeps, and why. */
 export const BOT_TABLES_KEPT: Readonly<Record<string, string>> = {
@@ -349,6 +351,8 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   readonly inboxEvents: InboxEventStore;
   readonly whatsapp: WhatsAppStore;
   readonly incarnations: IncarnationStore;
+  /** Which bot plugins' scheduled turns are for (owner `plugin-host`): issued, forgotten and swept by core alone. */
+  readonly turnTargets: TurnTargetStore;
   /** The spawned agents' records (core/agent-records.ts). */
   readonly agentRecords: AgentRecordStore;
   /** The stored approvals (core/approval-records.ts). */
@@ -386,6 +390,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.inboxEvents = new InboxEventStore(this.db);
     this.whatsapp = new WhatsAppStore(this.db);
     this.incarnations = new IncarnationStore(this.db);
+    this.turnTargets = new TurnTargetStore(this.db);
     this.agentRecords = new SqliteAgentRecords(this.db);
     this.approvals = new SqliteApprovalStore(this.db);
     this.plugins = new SqlitePluginRecords(this.db);
@@ -494,6 +499,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       this.db.run("UPDATE messages SET status = 'failed', updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", [house, pet]);
       for (const { id, origin, status } of failing) this.statuses.notify({ id, origin, from: status, to: "failed" });
       this.crons.purge(house, pet);
+      this.turnTargets.forget(house, pet);
       this.db.run("DELETE FROM chat_journal WHERE house = ? AND pet = ?", [house, pet]);
       this.db.run("DELETE FROM inbox_event_pets WHERE pet = ? AND event IN (SELECT id FROM inbox_events WHERE house = ?)", [pet, house]);
     }).immediate();

@@ -32,6 +32,7 @@ function rowsOf(db: Database, house: string, pet: string): Record<string, number
     pet_memory_history: count("pet_memory_history WHERE house = ? AND pet = ?", house, pet),
     chat_journal: count("chat_journal WHERE house = ? AND pet = ?", house, pet),
     inbox_event_pets: count("inbox_event_pets WHERE pet = ? AND event IN (SELECT id FROM inbox_events WHERE house = ?)", pet, house),
+    turn_targets: count("turn_targets WHERE house = ? AND bot = ?", house, pet),
   };
 }
 
@@ -56,6 +57,7 @@ test("each table a bot's deletion clears, filled by its own producer, holds noth
     store.add("work", pet, { origin: "cli", text: `for ${pet}` });
     const job = store.crons.create("work", pet, { name: "Notes", body: "Read them.", at: "2026-12-20T09:00" }, Date.parse("2026-12-19T09:00:00Z"));
     store.crons.fire(store.crons.due(Date.parse("2026-12-21T09:00:00Z")).find((each) => each.id === job.id)!, Date.parse("2026-12-21T09:00:00Z"));
+    store.turnTargets.issue("tasks", "work", pet, store.incarnations.ensure("work", pet, "bot")!.id);
     store.remember("work", { refs: [`ref-${pet}`], place: `pet:${pet}@telegram-private:1`, pet, journals: [pet], sender: { kind: "person", ref: "telegram.user.1" as SenderRef, name: "Oleg" }, text: "hi", excerpt: "hi" });
   }
   store.inboxEvents.record("work", inbox, { id: "a", title: "CPU spike", text: "high" });
@@ -81,7 +83,7 @@ test("each table a bot's deletion clears, filled by its own producer, holds noth
   try {
     expect(rowsOf(after, "work", "sibling")).toEqual(Object.fromEntries(Object.keys(before).map((table) => [table, 0])));
     const other = rowsOf(after, "work", "chair");
-    for (const table of ["messages", "cron_jobs", "pet_memory", "pet_memory_history", "chat_journal", "inbox_event_pets"]) expect([table, other[table]! > 0]).toEqual([table, true]);
+    for (const table of ["messages", "cron_jobs", "pet_memory", "pet_memory_history", "chat_journal", "inbox_event_pets", "turn_targets"]) expect([table, other[table]! > 0]).toEqual([table, true]);
     expect(Object.keys(before).sort()).toEqual(Object.keys(BOT_TABLES).sort());
   } finally { after.close(); }
 });

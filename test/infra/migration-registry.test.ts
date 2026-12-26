@@ -152,9 +152,9 @@ const registryOf = (core: readonly OwnerMigration[], ...owners: { owner: string;
 
 /**
  * Core's own tables after the frozen history: the agents' records (B15), the stored approvals and their request ids
- * (P2.2); and the plugin host's (P3.4) and the connectors' bindings (P4.4), optional owners'.
+ * (P2.2); and the plugin host's (P3.4, its turn targets P5.3b) and the connectors' bindings (P4.4), optional owners'.
  */
-const CORE_TABLES = ["agents", "approvals", "approval_keys", "plugins", "plugin_pending", "connector_bindings", "connector_pending"];
+const CORE_TABLES = ["agents", "approvals", "approval_keys", "plugins", "plugin_pending", "turn_targets", "connector_bindings", "connector_pending"];
 
 test("a database v0.15 left (user_version 24, with data) upgrades: nothing changes but owner_versions and core's own steps (B15: the agents' records, none here; P2.2: the approvals, none here)", () => {
   const path = join(tempDir(), "household.db");
@@ -175,9 +175,9 @@ test("a database v0.15 left (user_version 24, with data) upgrades: nothing chang
   const upgraded = new Database(path);
   expect(upgraded.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
   expect(schemaOf(upgraded).filter((row) => row.tbl_name !== "owner_versions" && !CORE_TABLES.includes(row.tbl_name))).toEqual(schema);
-  const { owner_versions: versions, agents, approvals, approval_keys: keys, plugins, plugin_pending: pending, connector_bindings: bindings, connector_pending: forgets, ...rest } = contents(upgraded);
+  const { owner_versions: versions, agents, approvals, approval_keys: keys, plugins, plugin_pending: pending, turn_targets: targets, connector_bindings: bindings, connector_pending: forgets, ...rest } = contents(upgraded);
   expect(rest).toEqual(data);
-  expect([agents, approvals, keys, plugins, pending, bindings, forgets]).toEqual([[], [], [], [], [], [], []]);
+  expect([agents, approvals, keys, plugins, pending, targets, bindings, forgets]).toEqual([[], [], [], [], [], [], [], []]);
   expect(versions).toEqual([JSON.stringify({ owner: "connector-host", version: CONNECTOR_HOST_MIGRATIONS.length }), JSON.stringify({ owner: "core", version: CORE_MIGRATIONS.length }), JSON.stringify({ owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length })]);
   upgraded.close();
 });
