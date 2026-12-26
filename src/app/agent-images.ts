@@ -48,7 +48,7 @@ export const LOCK_MAX_BYTES = 64 * 1024;
  * - A checkout at a clean release tag (or sources outside a git checkout): pinned by the lock published with that
  *   release (its `SHA256SUMS` checked), building here if the pull fails; built here when that lock cannot be had.
  */
-export function imageSources(options: ImageSourceOptions = {}): (tag: string, contextDir: string) => Promise<ImageSource> {
+export function imageSources(options: ImageSourceOptions = {}): (tag: string, contextDir?: string) => Promise<ImageSource> {
   const { compiled = COMPILED, lock = builtLock, root = REPO_ROOT, version = VERSION, arch = process.arch, run = runCommand, env = process.env, fetchImpl = fetch } = options;
   let published: Promise<ImageLock | undefined> | undefined;
   return async (tag, contextDir) => {
@@ -60,6 +60,8 @@ export function imageSources(options: ImageSourceOptions = {}): (tag: string, co
       const pin = oci ? pinnedImage(embedded, tag, oci) : undefined;
       return pin ? { kind: "pinned", pin } : { kind: "unavailable", reason: `release v${version} has no pinned ${tag} image for ${oci ?? arch}` };
     }
+    // A checkout builds from the context, or checks it against the release tag: with none, neither can be done.
+    if (contextDir === undefined) return { kind: "unavailable", reason: `no image context: Household doesn't know where the folder of ${tag} is, so it can't build or check it here` };
     if (env.HOUSEHOLD_BUILD_IMAGES === "1" || !oci || !(await atRelease(contextDir, { root, version, run }))) return { kind: "build" };
     published ??= publishedLock(version, env.HOUSEHOLD_DOWNLOADS || RELEASE_DOWNLOADS, fetchImpl);
     const lockOf = await published;
@@ -128,7 +130,7 @@ export interface ImageStatus {
 }
 
 /** Each harness's image source and, when pinned, what msb holds of it (`inspect`: `msb image inspect <ref> --format json`). */
-export async function imageStatuses(harnesses: readonly { harness: string; image: string; context: string }[], images: (tag: string, contextDir: string) => Promise<ImageSource>, inspect: (ref: string) => Promise<{ ok: boolean; stdout: string }>): Promise<ImageStatus[]> {
+export async function imageStatuses(harnesses: readonly { harness: string; image: string; context?: string }[], images: (tag: string, contextDir?: string) => Promise<ImageSource>, inspect: (ref: string) => Promise<{ ok: boolean; stdout: string }>): Promise<ImageStatus[]> {
   const out: ImageStatus[] = [];
   for (const { harness, image, context } of harnesses) {
     const source = await images(image, context);

@@ -1,9 +1,8 @@
 import { imageSources, imageStatusLine, imageStatuses } from "../app/agent-images";
 import { knownAgents } from "../app/agents";
-import { harnessImages } from "../app/harness-images";
+import { harnessImages, pluginWantedOn } from "../app/harness-images";
 import { householdConfig } from "../app/kinds";
 import { bundledManifest, bundledPlugins } from "../app/plugins";
-import { pluginSection } from "../core/plugin-manifest";
 import { askDaemonMicrosandbox, microvmRuntime } from "../app/runtime-services";
 import type { Paths } from "../infra/paths";
 import { inline, say } from "./print";
@@ -21,11 +20,7 @@ export async function images(paths: Paths, pull: boolean): Promise<void> {
   // one the config has off is marked so. A config that can't be read marks none.
   const sections = await householdConfig(paths.configFile).load().then((household) => household.plugins, () => undefined);
   const bundled = bundledPlugins();
-  const on = (id: string) => {
-    if (!sections) return true;
-    try { return pluginSection(Object.hasOwn(sections, id) ? sections[id] : undefined).enabled ?? bundled.map(bundledManifest).find((manifest) => manifest?.id === id)?.defaultEnabled ?? false; } catch { return false; }
-  };
-  const harnesses = harnessImages(knownAgents().values(), bundled, bundledManifest, on);
+  const harnesses = harnessImages(knownAgents().values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest));
   const statuses = await imageStatuses(harnesses, imageSources(), (ref) => runtime.invoke(["image", "inspect", ref, "--format", "json"]));
   let failed = false;
   for (const status of statuses) {

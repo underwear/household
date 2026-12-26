@@ -5,6 +5,9 @@ import { agentCheck, agentOf, expectedMissesOf, harnessLayouts, keyKind, knownAg
 import { describedHarnesses, HarnessHolder, readBundled } from "../../src/app/bundled-kinds";
 import { HarnessRegistry } from "../../src/app/harness-registry";
 import { harnessImages } from "../../src/app/harness-images";
+import { imageSources, imageStatuses, imageStatusLine } from "../../src/app/agent-images";
+import { doctor } from "../../src/app/doctor";
+import { resolvePaths } from "../../src/infra/paths";
 import { keyViews } from "../../src/app/keys";
 import { configCheck, configWarnings, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { PetPlane, skillLinks } from "../../src/app/pet-plane";
@@ -341,4 +344,20 @@ test("a new secret under a prefix an installed harness keeps is refused at write
     await checked.createHouse(`other-${where.length}`);
     expect(configWarnings(knownPlatforms(), agents, await checked.load())).toContain("workspace work: secret old: its variable ECHO_OLD_SETTING starts with ECHO_, which harness Echo keeps for itself, so its bots may set it over the secret's placeholder: give it another variable");
   }
+});
+
+test("house doctor marks an off plugin's image so; a plugin folder Household doesn't know gives no image context, said in words", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nkeys: {}\nplugins:\n  echo: {enabled: false}\n`);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  const findings = await doctor({ paths, config, run: healthy, msb: healthy, bundled: [echoBundled()] });
+  expect(findings.map(({ text }) => text)).toContain("images built here: this is a development checkout (claude-code-tmux, codex-app-server, echo-harness (plugin off))");
+  // A bundled plugin with no folder (a release's): no context, never a relative ./image.
+  const noFolder: BundledPlugin = { ...echoBundled(), folder: undefined };
+  expect(harnessImages([], [noFolder], bundledManifest)).toEqual([{ harness: "echo-harness", image: "household-agent-echo-harness" }]);
+  const source = await imageSources({ compiled: false })("household-agent-echo-harness", undefined);
+  expect(source).toEqual({ kind: "unavailable", reason: "no image context: Household doesn't know where the folder of household-agent-echo-harness is, so it can't build or check it here" });
+  const [status] = await imageStatuses(harnessImages([], [noFolder], bundledManifest), imageSources({ compiled: false }), async () => ({ ok: false, stdout: "" }));
+  expect(imageStatusLine(status!)).toEqual({ ok: false, text: "image of echo-harness: no image context: Household doesn't know where the folder of household-agent-echo-harness is, so it can't build or check it here" });
 });
