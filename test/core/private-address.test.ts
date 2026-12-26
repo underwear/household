@@ -66,8 +66,8 @@ describe("isLocalName", () => {
 });
 
 describe("isLanAddress", () => {
-  test.each(["10.0.0.5", "172.16.0.1", "172.31.255.255", "192.168.2.120", "::ffff:192.168.1.1", "fd00::1", "fc00::1", "::ffff:c0a8:101", "::FFFF:C0A8:0101", "::c0a8:101", "64:ff9b::a00:5", "2002:c0a8:101::1", "::ffff:0:c0a8:101"])("%p is on a local network", (address) => expect(isLanAddress(address)).toBe(true));
-  test.each(["127.0.0.1", "0.0.0.0", "169.254.169.254", "100.64.1.1", "172.32.0.1", "8.8.8.8", "::1", "fe80::1", "2606:4700::1111", "::ffff:127.0.0.1", "::ffff:7f00:1", "64:ff9b::7f00:1", "2002:a9fe:a9fe::", "printer.local"])("%p is not", (address) => expect(isLanAddress(address)).toBe(false));
+  test.each(["10.0.0.5", "172.16.0.1", "172.31.255.255", "192.168.2.120", "::ffff:192.168.1.1", "fd00::1", "fc00::1", "::ffff:c0a8:101", "::FFFF:C0A8:0101", "0:0:0:0:0:ffff:c0a8:101"])("%p is on a local network", (address) => expect(isLanAddress(address)).toBe(true));
+  test.each(["127.0.0.1", "0.0.0.0", "169.254.169.254", "100.64.1.1", "172.32.0.1", "8.8.8.8", "::1", "fe80::1", "2606:4700::1111", "::ffff:127.0.0.1", "::ffff:7f00:1", "64:ff9b::7f00:1", "2002:a9fe:a9fe::", "printer.local", "::c0a8:101", "64:ff9b::a00:5", "64:ff9b::192.168.1.1", "2002:c0a8:101::1", "::ffff:0:c0a8:101"])("%p is not (NAT64, 6to4, compatible and translated forms of RFC 1918 reach no local network)", (address) => expect(isLanAddress(address)).toBe(false));
 });
 
 describe("unwrapV4: every IPv6 form that carries an IPv4 address gives it, dotted", () => {
@@ -107,9 +107,9 @@ describe("unwrapV4: every IPv6 form that carries an IPv4 address gives it, dotte
   ])("%p carries none (%s)", (address) => expect(unwrapV4(address)).toBeUndefined());
 });
 
-describe("isPrivateNetworkAddress: RFC 1918, unique local and CGNAT, judged unwrapped", () => {
-  test.each(["10.0.0.5", "172.16.0.1", "192.168.1.5", "100.64.0.1", "100.101.102.103", "100.127.255.255", "fd12:3456::1", "fc00::1", "::ffff:6465:6667", "64:ff9b::6440:1"])("%p is private", (address) => expect(isPrivateNetworkAddress(address)).toBe(true));
-  test.each(["8.8.8.8", "100.63.255.255", "100.128.0.1", "127.0.0.1", "169.254.169.254", "192.0.2.1", "198.18.0.1", "::1", "fe80::1", "2606:4700::1111", "::ffff:7f00:1"])("%p is not", (address) => expect(isPrivateNetworkAddress(address)).toBe(false));
+describe("isPrivateNetworkAddress: RFC 1918, unique local and CGNAT, plain or mapped", () => {
+  test.each(["10.0.0.5", "172.16.0.1", "192.168.1.5", "100.64.0.1", "100.101.102.103", "100.127.255.255", "fd12:3456::1", "fc00::1", "::ffff:6465:6667", "::ffff:192.168.1.5"])("%p is private", (address) => expect(isPrivateNetworkAddress(address)).toBe(true));
+  test.each(["8.8.8.8", "100.63.255.255", "100.128.0.1", "127.0.0.1", "169.254.169.254", "192.0.2.1", "198.18.0.1", "::1", "fe80::1", "2606:4700::1111", "::ffff:7f00:1", "64:ff9b::6440:1", "2002:6465:6667::", "::6465:6667", "::ffff:0:a00:1"])("%p is not", (address) => expect(isPrivateNetworkAddress(address)).toBe(false));
 });
 
 test("inSubnet: by prefix, IPv4 and IPv6, never across families or on a malformed subnet", () => {

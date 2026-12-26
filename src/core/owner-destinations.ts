@@ -55,8 +55,10 @@ export function addressCategory(address: string, own: readonly string[]): Addres
   if (ip !== undefined ? cidrContains(LOOPBACK_V4, ip) : canonicalAddress(address) === "0:0:0:0:0:0:0:1") return "loopback";
   const mine = new Set(own.filter((entry) => !entry.includes("/")).map((entry) => unwrapV4(entry) ?? canonicalAddress(entry)));
   if (mine.has(v4 ?? canonicalAddress(address))) return "own";
-  if (isPrivateNetworkAddress(v4 ?? address)) return "private";
-  return isPublicAddress(v4 ?? address) ? "public" : "reserved";
+  // Private or public as connected to: a mapped address as its IPv4 one, but NAT64, 6to4, compatible or translated forms
+  // of a private address are no local network (`isLanAddress`).
+  if (isPrivateNetworkAddress(address)) return "private";
+  return isPublicAddress(address) ? "public" : "reserved";
 }
 
 /**

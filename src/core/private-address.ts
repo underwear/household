@@ -100,27 +100,40 @@ export function unwrapV4(text: string): string | undefined {
 }
 
 /**
+ * The IPv4 address itself, or the one a mapped IPv6 address (`::ffff:a.b.c.d`, also in hex) carries: what dual-stack
+ * sockets connect to as that IPv4 address. Other forms that carry one (NAT64, 6to4, compatible, translated) reach it
+ * through a gateway, if at all: never the local network.
+ */
+function plainOrMappedV4(text: string): number | undefined {
+  if (!text.includes(":")) return parseIpv4(text);
+  const groups = parseIpv6(text);
+  if (!groups || !groups.slice(0, 5).every((group) => group === 0) || groups[5] !== 0xffff) return undefined;
+  return groups[6]! * 0x10000 + groups[7]!;
+}
+
+/**
  * Whether an address is on a local network (RFC 1918, or an IPv6 unique local one, `fc00::/7`): another device
- * there, such as a printer or a NAS. Never loopback, link-local (cloud metadata) or a reserved range. An IPv6 address
- * that carries an IPv4 one is judged by it (`unwrapV4`). That it is not this machine's own address is the caller's to
+ * there, such as a printer or a NAS. Never loopback, link-local (cloud metadata) or a reserved range. A mapped address
+ * is judged by its IPv4 one; NAT64, 6to4, compatible and translated forms of an RFC 1918 address are not on the local
+ * network (refusals still judge them by it, `unwrapV4`). That it is not this machine's own address is the caller's to
  * check (`screenHost`).
  */
 export function isLanAddress(text: string): boolean {
-  const v4 = unwrapV4(text);
-  if (v4 !== undefined) return LAN_V4.some((cidr) => cidrContains(cidr, parseIpv4(v4)!));
+  const v4 = plainOrMappedV4(text);
+  if (v4 !== undefined) return LAN_V4.some((cidr) => cidrContains(cidr, v4));
   const groups = parseIpv6(text);
   return !!groups && (groups[0]! & 0xfe00) === 0xfc00;
 }
 
 /**
  * Whether an address is "private" to an owner destination's `local` class: RFC 1918, IPv6 unique local `fc00::/7`, or
- * CGNAT `100.64.0.0/10` (Tailscale and other overlay networks), judged after `unwrapV4`. The always-refused addresses
- * among them (`100.100.100.200`, `fd00:ec2::254`) are the destination screen's to refuse, before this.
+ * CGNAT `100.64.0.0/10` (Tailscale and other overlay networks); an IPv4 address only plain or mapped, as
+ * `isLanAddress`. The always-refused addresses among them (`100.100.100.200`, `fd00:ec2::254`) are the destination
+ * screen's to refuse, before this.
  */
 export function isPrivateNetworkAddress(text: string): boolean {
-  const v4 = unwrapV4(text);
-  if (v4 !== undefined) return isLanAddress(v4) || cidrContains(CGNAT_V4, parseIpv4(v4)!);
-  return isLanAddress(text);
+  const v4 = plainOrMappedV4(text);
+  return isLanAddress(text) || (v4 !== undefined && cidrContains(CGNAT_V4, v4));
 }
 
 /** Whether `address` lies in `subnet` (`192.168.64.0/24`, `fd00:1::/64`; the address part need not be the network's). */
