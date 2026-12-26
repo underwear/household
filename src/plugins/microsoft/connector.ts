@@ -202,7 +202,9 @@ export function microsoftConnector(ctx: PluginContext): ConnectorContribution {
     disconnect: async (house, id) => { list.write(list.read().filter((c) => c.house !== house || c.id !== id)); releaseTokens(id); },
     forget: async (house, id) => { list.write(list.read().filter((c) => c.house !== house || c.id !== id)); releaseTokens(id); },
     read: async (call, operation, params) => {
-      const { url, init } = operations.microsoftRequest(operation, params);
+      const { url, init, spec } = operations.microsoftRequest(operation, params);
+      // A change never goes out as a read, whatever asked: only through its approval (Household's write path).
+      if (spec.write) throw refuse(`${operation} is a change: it goes through its approval, never as a read. Nothing was done.`);
       try {
         const bearer = await access(connectionFor(call.caller.house, call.connection, call.accountId));
         call.signal.throwIfAborted();

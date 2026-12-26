@@ -167,6 +167,20 @@ test("a copy whose OAuth client is named empty can't begin a sign-in, and says w
   expect(k.microsoft.calls).toEqual([]);
 });
 
+test("a write operation never goes out as a read, whatever calls it: refused, nothing sent to Microsoft", async () => {
+  const k = await setup();
+  const id = await k.connect("auto");
+  const contribution = k.kind().contribution!;
+  const subject = k.stored()[0]!.subject as string;
+  const before = k.microsoft.calls.length;
+  for (const operation of ["todo.lists.create", "todo.tasks.delete"]) {
+    const params = operation === "todo.lists.create" ? { displayName: "Sneaky" } : { listId: "l", taskId: "t" };
+    const call = { caller: { house: "home", bot: "alice", agent: "alice", role: "bot" as const }, connection: id, accountId: subject, signal: new AbortController().signal };
+    await expect(contribution.read(call, operation, params)).rejects.toThrow(`${operation} is a change: it goes through its approval`);
+  }
+  expect(k.microsoft.calls).toHaveLength(before);
+});
+
 // ---- bots, access and the account's changes --------------------------------------------------------------------------
 
 test("modes gate changes and cancel a waiting change when access changes; read only refuses before anything is asked of Microsoft", async () => {
