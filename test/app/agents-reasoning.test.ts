@@ -1,14 +1,15 @@
 import { knownChannelKinds } from "../../src/app/kinds";
+import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import { expect, test } from "bun:test";
 import type { AgentAdapter } from "../../src/core/agent";
 import { agentCheck, agentOf, placePets } from "../../src/app/agents";
 import type { Household } from "../../src/core/household";
-import { knownAgents } from "../../src/app/agents";
+
 import { ConfigStore } from "../../src/infra/config-store";
 import { join } from "node:path";
 import { tempDir } from "../helpers";
 
-const base = knownAgents().get("claude-code-tmux")!;
+const base = claudeCodeTmux;
 const agent: AgentAdapter = {
   ...base,
   name: "reasoner",

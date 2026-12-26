@@ -163,7 +163,7 @@ import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
 import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
-import { bundledHarnessImage, type UtilityImage } from "./harness-images";
+import { harnessImageOf, type UtilityImage } from "./harness-images";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
 import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
@@ -287,6 +287,8 @@ export interface DaemonDeps {
     bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; executeDrain?: number; devicePoll?: number };
     /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
     hostEnv?: Readonly<Record<string, string>>;
+    /** A release: harness images are the lock's, by name (`harnessImageOf`). `COMPILED` unless a test says (a release-like build). */
+    compiled?: boolean;
     /** What each plugin id keeps from before it was one (tests: a fixture id owning an origin); Household's registry unless given. */
     legacy?: Readonly<Record<string, LegacyGrant>>;
   };
@@ -1016,17 +1018,22 @@ export async function startDaemon(deps: DaemonDeps) {
   const bundledHere = deps.plugins?.bundled ?? bundledPlugins();
   /**
    * The image a source's sign-in VM boots (its `utility`, checked): the bundled plugin's whose manifest provides its
-   * harness (its folder, contained), else core's built-in adapter's (until its harness moves); never the live registry.
+   * harness (in a release the lock's, by name, lock first: its plugins have no folder; in a checkout its folder,
+   * contained), else core's built-in adapter's (until its harness moves); never the live registry.
    */
   const utilityImageOf = (source: CredentialSource): UtilityImage => {
     const utility = source.utility;
     if (!utility) throw new HouseholdError(`this Household boots no VMs for ${source.service} sign-ins`);
     const problem = utilityProblem(utility);
     if (problem) throw new HouseholdError(`${source.service} sign-ins: ${problem}`);
-    const bundledOne = bundledHarnesses(bundledHere).some((harness) => harness.name === utility.image) ? bundledHarnessImage(utility.image, bundledHere, bundledManifest) : undefined;
-    const context = typeof bundledOne === "string" ? bundledOne : bundledOne === undefined ? deps.agents.get(utility.image)?.imageContext : undefined;
-    if (context === undefined) throw new HouseholdError(`this Household has no image for ${source.service} sign-ins${bundledOne && typeof bundledOne !== "string" ? ` (${bundledOne.problem})` : ""}`);
-    return { name: utility.image, context, home: utility.home };
+    if (bundledHarnesses(bundledHere).some((harness) => harness.name === utility.image)) {
+      const image = harnessImageOf(utility.image, bundledHere, bundledManifest, undefined, deps.plugins?.compiled);
+      if ("problem" in image) throw new HouseholdError(`this Household has no image for ${source.service} sign-ins (${image.problem})`);
+      return { name: utility.image, ...image, home: utility.home };
+    }
+    const core = deps.agents.get(utility.image);
+    if (!core) throw new HouseholdError(`this Household has no image for ${source.service} sign-ins`);
+    return { name: utility.image, ...(core.imageContext === undefined ? {} : { context: core.imageContext }), home: utility.home };
   };
   const launchSigninVm = (source: CredentialSource) => async (mode: SigninVmMode, progress?: (phase: SigninPhase) => void): Promise<SigninVm> => {
     if (!appliedHousehold) throw new HouseholdError("Household is still starting: try again in a moment");
@@ -1352,6 +1359,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const pluginRecords = deps.plugins?.records ?? NO_PLUGIN_RECORDS;
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: deps.plugins?.legacy ?? LEGACY_GRANTS,
+    ...(deps.plugins?.compiled === undefined ? {} : { compiled: deps.plugins.compiled }),
     records: pluginRecords,
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),

@@ -55,7 +55,7 @@ import { declaredKeyEnv, describedHarnessProblem, type DeclaredKeyEnv } from "..
 import type { HarnessDriver } from "../core/plugin";
 import type { InstalledHarness } from "./agents";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
-import { bundledHarnessImage } from "./harness-images";
+import { harnessImageOf } from "./harness-images";
 import { ownAddresses, systemResolve } from "../infra/public-resolve";
 
 /*
@@ -553,6 +553,8 @@ export interface PluginHostDeps {
   stateDir: string;
   version: string;
   bundled: readonly BundledPlugin[];
+  /** A release (a compiled Household): its harness images are its lock's, by name, never a folder's. `COMPILED` unless a test says. */
+  compiled?: boolean;
   legacy?: Readonly<Record<string, LegacyGrant>>;
   /** The local plugins' records; refusing (its tables could not be made) leaves local plugins unknown this start. */
   records: PluginRecords;
@@ -3292,12 +3294,13 @@ export class PluginHost {
   // ---- harnesses (p6-design.md §2) ---------------------------------------------------------------------------------
 
   /**
-   * The folder harness `name` of `entry` builds its image from: its bundled plugin's folder and the manifest's
-   * `image.context`; for a local plugin in place of a bundled one (which declares no image), the bundled one's.
+   * Where harness `name` of `entry` has its image from: its bundled plugin's folder and the manifest's `image.context`
+   * in a checkout, the release's lock by name in a release (`context` none); for a local plugin in place of a bundled
+   * one (which declares no image), the bundled one's.
    */
-  private imageContextOf(entry: Entry, name: string): string | { problem: string } {
+  private imageContextOf(entry: Entry, name: string): { context?: string } | { problem: string } {
     // The bundled plugin of its id, read as this host reads it (an override's is the bundled one's).
-    return bundledHarnessImage(name, this.deps.bundled, (plugin) => (PluginHost.idOf(plugin.manifest) === entry.id ? (entry.source === "bundled" ? entry.manifest : this.bundledManifest(entry.id)) : undefined), entry.id);
+    return harnessImageOf(name, this.deps.bundled, (plugin) => (PluginHost.idOf(plugin.manifest) === entry.id ? (entry.source === "bundled" ? entry.manifest : this.bundledManifest(entry.id)) : undefined), entry.id, this.deps.compiled);
   }
 
   /**
@@ -3315,8 +3318,8 @@ export class PluginHost {
       const keyEnv = entry.harnessKeyEnv?.get(described.name);
       if (!driver) return { problem: `its harness ${described.name} has no driver` };
       if (!declared || !keyEnv) return { problem: `its harness ${described.name} is not declared in its manifest` };
-      const context = this.imageContextOf(entry, described.name);
-      if (typeof context !== "string") return context;
+      const image = this.imageContextOf(entry, described.name);
+      if ("problem" in image) return image;
       try {
         made.set(described.name, composeHarness(described, driver, declared, {
           plugin: entry.id, label: entry.label,
@@ -3327,7 +3330,7 @@ export class PluginHost {
           onEnd: (fn) => gen.onEnd(fn),
           generation: gen.id,
           ...(this.deps.harnessBounds ? { bounds: this.deps.harnessBounds } : {}),
-        }, context, (source) => markers.get(source)?.marker, keyEnv));
+        }, image.context, (source) => markers.get(source)?.marker, keyEnv));
       } catch (error) {
         return { problem: error instanceof HouseholdError ? error.message : this.failureWords(entry, `making its harness ${described.name}`, error) };
       }

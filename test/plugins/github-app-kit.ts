@@ -1,7 +1,8 @@
 import { createPublicKey, generateKeyPairSync, verify, type KeyObject } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents, placePets } from "../../src/app/agents";
+import { placePets } from "../../src/app/agents";
+import { withClaudeCode } from "./claude-code-kit";
 import { LEGACY_CONNECTOR_LISTS } from "../../src/app/connectors";
 import { configCheck } from "../../src/app/kinds";
 import { petKeys } from "../../src/app/keys";
@@ -215,12 +216,12 @@ export async function githubKit(options: { enabled?: boolean; hostClock?: boolea
   await host.activateAll();
   const configPath = join(tempDir(), "household.yaml");
   writeFileSync(configPath, CONFIG);
-  const config = new ConfigStore(configPath, withHttpKinds, [], configCheck(knownAgents(), undefined, withHttpPlatforms));
+  const config = new ConfigStore(configPath, withHttpKinds, [], configCheck(withClaudeCode(), undefined, withHttpPlatforms));
   /** One apply as the daemon does it: prepare, the credentials, the gateway's files written and pruned, then the commit. */
   const apply = async (household?: Household) => {
     const now = household ?? await config.load();
     const stage = values!.prepare(now.houses);
-    const credentials = petKeys(placePets(knownAgents(), now).placed, now.keys, new Map(), now.houses, stage);
+    const credentials = petKeys(placePets(withClaudeCode(), now).placed, now.keys, new Map(), now.houses, stage);
     writeSecrets(directory, credentials.secrets);
     pruneSecrets(directory, Object.keys(credentials.secrets));
     stage.commit(credentials);

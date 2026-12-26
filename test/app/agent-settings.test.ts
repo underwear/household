@@ -1,14 +1,15 @@
 import { expect, test } from "bun:test";
+import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import { join } from "node:path";
 import type { AgentAdapter } from "../../src/core/agent";
-import { agentCheck, agentOf, knownAgents, placePets } from "../../src/app/agents";
+import { agentCheck, agentOf, placePets } from "../../src/app/agents";
 import type { Household } from "../../src/core/household";
 
 import { withHttpKinds } from "../plugins/http-channel-kit";
 import { ConfigStore } from "../../src/infra/config-store";
 import { tempDir } from "../helpers";
 
-const claude = knownAgents().get("claude-code-tmux")!;
+const claude = claudeCodeTmux;
 /** An agent with no settings of its own. */
 const plain: AgentAdapter = { ...claude, name: "plain", settings: undefined };
 const agents = new Map([[claude.name, claude], [plain.name, plain]]);
@@ -69,7 +70,6 @@ test("a key's overage switch: off unless written, written only when on", async (
   await config.addKey("paid", { provider: "anthropic", value: "sk-ant-oat01-paid", allowOverage: true });
   expect((await config.load()).keys[1]).toMatchObject({ name: "paid", allowOverage: true });
 });
-
 
 test("connector opt-in is validated as a pet setting", async () => {
   // Validation uses the same metadata that exposes the checkbox.

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { claudeCodeBundled } from "../plugins/claude-code-kit";
 import { SecretRequests, commandFields, unquoted, type SecretDecision, type SecretInput, type SecretRequestOptions } from "../../src/app/secret-requests";
 import { harnessVariableWords, reservedEnvOf, type HarnessMap } from "../../src/app/agents";
 import { describedHarnesses, readBundled } from "../../src/app/bundled-kinds";
@@ -380,8 +381,10 @@ function harnessRequests(agents: HarnessMap, save: SecretRequestOptions["save"] 
 }
 
 test("a bot's secret on a harness's reserved prefix, or on a variable an off harness sets, is refused in plain words before any card", async () => {
-  const on = describedHarnesses(await readBundled({ echo: { enabled: true } }, [echoBundled()]), [echoBundled()]);
-  const off = describedHarnesses(await readBundled({ echo: { enabled: false } }, [echoBundled()]), [echoBundled()]);
+  // With the bundled Claude Code plugin (on by default) beside Echo.
+  const bundled = [claudeCodeBundled(), echoBundled()];
+  const on = describedHarnesses(await readBundled({ echo: { enabled: true } }, bundled), bundled);
+  const off = describedHarnesses(await readBundled({ echo: { enabled: false } }, bundled), bundled);
   for (const agents of [on, off]) {
     const s = harnessRequests(agents);
     await expect(s.requests.request("work", "pet", { name: "echo", env: "ECHO_PLACEHOLDER", domains: ["api.example.com"], reason: "Tool" })).rejects.toThrow("env ECHO_PLACEHOLDER starts with ECHO_, which harness Echo keeps for itself: choose another variable");

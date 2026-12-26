@@ -1,6 +1,6 @@
 # Bots
 
-A bot is a long-lived assistant: a coding-agent harness such as Claude Code or Codex, running in its own microVM on your machine and answering you in your messenger. Unlike a chat window, it stays, and remembers that Anna is allergic to nuts.
+A bot is a long-lived assistant: a coding-agent harness such as Claude Code or Codex, running in its own microVM on your machine and answering you in your messenger. Unlike a chat window, it stays, and remembers that Anna is allergic to nuts. Claude Code comes as a built-in [plugin](../plugins/#built-in-plugins), on by default, which you can turn off like any other.
 
 ## Bots, sideworkers, scouts
 

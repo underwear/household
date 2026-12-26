@@ -1,4 +1,5 @@
 import { metricGap } from "../../src/core/metrics";
+import { claudeAgents, withClaudeCode } from "../plugins/claude-code-kit";
 import type { FieldCheck } from "../../src/core/channels";
 import { HomeAccess } from "../../src/app/homes";
 import { guardedHomes, HomeLocks } from "../../src/app/home-locks";
@@ -18,7 +19,7 @@ import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents, reservedEnvOf, setupCatalogOf } from "../../src/app/agents";
+import { reservedEnvOf, setupCatalogOf } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
 import type { CodeSignin, DeviceSignin } from "../../src/core/credential-source";
 import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
@@ -110,7 +111,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   let applyHold: Promise<void> | undefined;
   let statesError: Error | undefined;
   // The HTTP channel plugin on, as a daemon has it by default: its kind, platform, token check and kept switch.
-  const store = new ConfigStore(configFile, withHttpKinds, reservedEnvOf(), configCheck(knownAgents(), HOST, withHttpPlatforms));
+  const store = new ConfigStore(configFile, withHttpKinds, reservedEnvOf(claudeAgents()), configCheck(claudeAgents(), HOST, withHttpPlatforms));
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
   const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
@@ -157,7 +158,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       terminalSnapshot,
       environment: environment?.(store),
       config: store,
-      agents: knownAgents(),
+      agents: claudeAgents(),
       channelKinds: withHttpKinds(),
       platforms: withHttpPlatforms(),
       checks,
@@ -1243,7 +1244,7 @@ test("worker views are readable without becoming configured pets and their skill
   const record = { house: "work", name: "sw-test", parent: "sibling", cwd: "/home/agent/projects/demo", createdAt: 1, cpus: 1, memoryMiB: 512 };
   setWorkers(db.agentRecords, ([record]));
   let reloaded = 0;
-  const workers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, registry: db.agentRecords, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => { reloaded++; }, resolveDirectory: async (_house, _pet, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
+  const workers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, registry: db.agentRecords, agents: claudeAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => { reloaded++; }, resolveDirectory: async (_house, _pet, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
   const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, workers);
   const endpoint = "/api/houses/work/sideworkers";
   expect((await env.call("DELETE", endpoint + "/sw-test")).status).toBe(401);
@@ -1286,7 +1287,7 @@ test("active worker snapshot protects its credential after the profile is remove
   const db = new SqliteStore(":memory:");
   setWorkers(db.agentRecords, ([{ house: "work", name: "sw-snapshot", parent: "sibling", parentHome: "/home/agent", cwd: "/home/agent/work", createdAt: 1, cpus: 1, memoryMiB: 512,
     profile: "removed-profile", launch: { agent: "codex-app-server", key: "worker-only", model: "gpt-6.1-terra", mode: "auto" } }]));
-  const workers = new Sideworkers({ place: () => { throw new Error("not called"); }, agents: knownAgents(), store: db, registry: db.agentRecords, configured: async () => { throw new Error("unused"); }, reload: async () => {}, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
+  const workers = new Sideworkers({ place: () => { throw new Error("not called"); }, agents: claudeAgents(), store: db, registry: db.agentRecords, configured: async () => { throw new Error("unused"); }, reload: async () => {}, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
   const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, workers);
   await env.store.addKey("worker-only", { provider: "openai", value: "sk-household-worker-test-key" });
   await env.signIn();
@@ -1300,7 +1301,7 @@ test("active worker snapshot protects its credential after the profile is remove
 test("a Claude worker in the parent's work directory edits canonical personal skills without following its harness symlink", async () => {
   const db = new SqliteStore(":memory:");
   setWorkers(db.agentRecords, ([{ house: "work", name: "sw-personal", parent: "sibling", parentHome: "/home/agent", cwd: "/home/agent/work", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
-  const workers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, registry: db.agentRecords, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => {}, resolveDirectory: async (_house, _pet, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
+  const workers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, registry: db.agentRecords, agents: claudeAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => {}, resolveDirectory: async (_house, _pet, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
   const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, workers);
   await env.signIn();
   const parentSkills = "/api/houses/work/pets/sibling/skills";
@@ -1510,10 +1511,10 @@ function fakeSignins() {
 }
 
 test("/api/me carries setup's catalog as the registry declares it, and each harness's label and the sign-in its connectors need", async () => {
-  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ setup: setupCatalogOf() }));
+  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ setup: setupCatalogOf(withClaudeCode()) }));
   await signIn();
   const me = await (await call("GET", "/api/me")).json() as MeView;
-  expect(me.setup).toEqual(setupCatalogOf());
+  expect(me.setup).toEqual(setupCatalogOf(withClaudeCode()));
   expect(me.setup.methods.filter((method) => method.input.kind === "signin").map((method) => method.input)).toEqual([
     { kind: "signin", source: "claude-signin", service: "Claude", flow: "code", connectors: "claude.ai connectors" },
     { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device", connectors: "ChatGPT apps" },

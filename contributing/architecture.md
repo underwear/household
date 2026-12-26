@@ -407,8 +407,22 @@ itself (`reservedEnv`, which no workspace secret may take), its own transport en
 (`sameSubmission`), the answers the log treats as expected (`expectedMisses`, exact host and path) and its own limit on
 a dialog's wait (`dialogWaitMs`, which Household's wait stays below).
 
-Registered in `knownAgents()` (`app/agents.ts`). Today: `claude-code-tmux` (interactive Claude Code in tmux, hooks
-posted to the relay) and `codex-app-server` (Codex's app-server over JSON-RPC).
+Core's are registered in `knownAgents()` (`app/agents.ts`): today `codex-app-server` (Codex's app-server over
+JSON-RPC), until it moves too (P6.7). `claude-code-tmux` (interactive Claude Code in tmux, hooks posted to the relay) is
+the bundled plugin `claude-code` (`src/plugins/claude-code/`, P6.6), the first real harness plugin: the §3.3 layout,
+its driver's modules in the plugin's folder (`daemon.ts` gives `describe`, its declaration `CLAUDE_CODE`, and
+`activate`, its driver `claudeDriver`, whose waits go through `ctx.timers.sleep`), its guest files in `image/` (no
+shared files: nothing of the daemon imports from there; the Dockerfile's first line is the sentinel
+`# household-image:claude-code`, which the release-build test finds absent from the compiled `house`). It imports no
+value of Household's: the MCP server's name and the dialog limits are copies in `household.ts`, held equal to core's by
+`test/app/claude-code-plugin.test.ts`; the sign-in's scopes are a fixed literal of its source use (A.1); its allowance
+reading takes core's plain record as `Headers`. The Claude sign-in source stays core's, in
+`src/agent-adapters/claude-code-tmux/` (`credential-source.ts`, `signin.ts`), until P6.8. Tests use the plugin as the
+daemon composes it, through `test/plugins/claude-code-kit.ts` (`claudeCodeTmux`, `withClaudeCode()`), or through a
+plugin host. A bundled harness plugin's folder is a vendor home for the repo rules, as an adapter's folder was.
+
+Harnesses are listed by name wherever they are offered (`byHarnessName`: the live registry, `describedHarnesses`,
+`harnessImages`), so Claude Code comes before Codex in setup and the admin whichever of them a plugin provides.
 
 A bundled plugin may provide harnesses too (grant `harness`, p6-design.md §2; P6.5a). Its manifest names each harness
 (`provides.harnesses`: its providers, the exact hosts its keys go to, its image folder with the files the daemon shares,
@@ -472,7 +486,14 @@ harness's `reservedEnv` prefix, on or off (`reservedVariableClashes` in `configC
 and `/api/me` gives the admin the same prefixes. Sorted, the built-ins' string
 is the one registry order gave, and turning a harness's plugin off or on changes no other bot's launch. `house images`
 and `house doctor` list every harness's image (`harnessImages` in `app/harness-images.ts`): core's adapters' and every
-bundled manifest's harness, on or off, by name (`household-agent-<harness>`, what the image lock pins). A harness whose
+bundled manifest's harness, on or off, by name (`household-agent-<harness>`, what the image lock pins). Where a bundled
+harness's image comes from is `harnessImageOf`: in a release (compiled) lock first, whatever folder a plugin names (a
+release's bundled plugins have none: `bundledFolder` gives `folder()` only in a checkout), so the composed adapter's
+`imageContext` and a sign-in VM's `UtilityImage.context` are absent and `imageSources` pins the image by its name from
+the embedded lock; in a checkout its folder's `image.context`, contained by realpath. `prepareImage` with no context
+pulls a pin and never builds. The release build (`scripts/build-release.ts`) checks the lock against every harness's
+image (`harnessImages`, core's and bundled), and `images.yml` builds each from its own folder (its matrix `context`:
+`src/plugins/claude-code/image` for Claude Code), as a checkout builds it. A harness whose
 plugin is off reads as `needs: "plugin"` and its fields are not judged meanwhile (`offHarness`); its names, providers
 and reserved prefixes keep counting while it is installed. Harness names are reserved: core's, those a legacy grant
 keeps for a bundled id (`claude-code-tmux` for `claude-code`), the config's and live agents' (`keptHarnessNames`), and

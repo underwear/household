@@ -1,0 +1,31 @@
+{
+  "name": "household-plugin-claude-code",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "claude-code",
+    "label": "Claude Code",
+    "description": "The Claude Code harness: bots run Anthropic's agent in their VMs, on a Claude sign-in, a subscription token or an Anthropic API key.",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["harness"],
+    "provides": {
+      "harnesses": [{
+        "name": "claude-code-tmux",
+        "providers": ["anthropic"],
+        "wire": ["api.anthropic.com", "mcp-proxy.anthropic.com"],
+        "image": { "context": "./image" },
+        "reservedEnv": ["ANTHROPIC_", "CLAUDE_"],
+        "envNames": [
+          "HOUSEHOLD_ADDITIONAL_DIRECTORIES", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT",
+          "CLAUDE_CODE_DISABLE_CRON", "ENABLE_CLAUDEAI_MCP_SERVERS", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_FAST_MODE", "DISABLE_TELEMETRY",
+          "MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "NODE_EXTRA_CA_CERTS", "HOUSEHOLD_EVENTS_URL", "HOUSEHOLD_MCP_URL", "HOUSEHOLD_INSTRUCTIONS",
+          "HOUSEHOLD_MODEL", "HOME", "HOUSEHOLD_WORKSPACE", "CLAUDE_CODE_SUBAGENT_MODEL", "HOUSEHOLD_PERMISSION_MODE", "CLAUDE_CODE_EFFORT_LEVEL"
+        ],
+        "files": { "skills": ".claude/skills", "workspaceSkills": ".claude/skills", "instructions": "CLAUDE.md", "formerInstructions": [".claude/CLAUDE.md"] }
+      }]
+    }
+  }
+}

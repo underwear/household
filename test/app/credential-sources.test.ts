@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
+import { withClaudeCode } from "../plugins/claude-code-kit";
 import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents, knownCredentialSources, readiness, type PlacedPet } from "../../src/app/agents";
+import { knownCredentialSources, readiness, type PlacedPet } from "../../src/app/agents";
 import { configKeys, credentialRoot, forgetSignin, keepersOf, removeSigninFolders, signinFlows, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
 import { keySecret } from "../../src/app/gateway";
 import { SubscriptionKeys } from "../../src/app/subscription-keys";
@@ -18,7 +19,7 @@ const credentialSourceOf = (sources: readonly CredentialSource[], key: Pick<Agen
 const noKeys: CredentialKeys = { find: async () => undefined, add: async () => {}, update: async () => {} };
 
 test("the registry lists every source this build knows, whatever harnesses run; each one's marker is the one its harness's use names (p6-design.md A.2.5)", () => {
-  const agents = knownAgents();
+  const agents = withClaudeCode();
   const sources = knownCredentialSources();
   expect(sources).toEqual([claudeSignin, codexSubscription]);
   // Each one's marker is the one its harness's use of it names.
@@ -136,7 +137,7 @@ test("configKeys reads and saves the config's keys", async () => {
 });
 
 // Harnesses of no vendor, each with a sign-in marker; only one has a source registered.
-const base = knownAgents().get(claudeSignin.harness)!;
+const base = withClaudeCode().get(claudeSignin.harness)!;
 const account = (prefix: string) => (value: string) => value.startsWith(prefix) ? value.slice(prefix.length) || undefined : undefined;
 const kept: AgentAdapter = { ...base, name: "kept", accepts: [fakeSourceUse("kept", { prefix: "kept-signin:", account: account("kept-signin:"), label: "Kept sign-in" }, "refuse")] };
 const orphanRefuse: AgentAdapter = { ...base, name: "orphan-refuse", accepts: [fakeSourceUse("orphan-refuse", { prefix: "orphan-r:", account: account("orphan-r:"), label: "Orphan subscription" }, "refuse")] };

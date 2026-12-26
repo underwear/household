@@ -469,6 +469,17 @@ describe("vendor names", () => {
     expect(vendorHits("src/plugins/slackers/x.ts", src)).toHaveLength(4);
     expect(vendorHits("src/plugins/google-connector/x.ts", src)).toHaveLength(4);
   });
+
+  test("a bundled harness plugin's folder (one with an image folder) is a home of every vendor, as an agent adapter's was; another plugin's is not", () => {
+    const src = 'const anthropicHost = "api.anthropic.com";\nconst claude = 1;\n';
+    const harness: PluginNames = { ...NO_PLUGIN_NAMES, images: new Map([["src/plugins/claude-code", [{ context: "src/plugins/claude-code/image", shared: new Set<string>() }]]]) };
+    const hits = (file: string, plugins: PluginNames = harness) => only("vendor-names", checkFile(file, src, plugins)).map((h) => `${h.line} ${h.detail.split(" ").slice(0, 2).join(" ")}`);
+    expect(hits("src/plugins/claude-code/daemon.ts")).toEqual([]);
+    expect(hits("src/plugins/claude-code/allowance.ts")).toEqual([]);
+    // Without its image folder it is no harness plugin: named for no vendor (`claude-code` is not `claude`), it is no home.
+    expect(hits("src/plugins/claude-code/daemon.ts", NO_PLUGIN_NAMES)).toEqual(["1 anthropic identifier", "1 anthropic string", "2 claude identifier"]);
+    expect(hits("src/plugins/memory/x.ts")).toHaveLength(3);
+  });
 });
 
 describe("module state", () => {

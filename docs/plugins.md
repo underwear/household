@@ -88,6 +88,18 @@ their settings.
   still take bots or access away), and changes waiting for your approval are cancelled. No other plugin may take its
   connector (`microsoft`) while it is installed, on or off.
 
+- **Claude Code** is the [harness](../bots/) your Claude bots run on: Anthropic's agent, in each bot's VM, on a Claude
+  sign-in, a subscription token or an Anthropic API key. It is on by default, so a household whose bots ran Claude Code
+  before keeps them exactly as they were, with nothing to change: the same keys, models, modes, settings, homes and
+  sessions, and the same VMs (a bot restarts only when its image changes with a new release, as it always has). Its
+  bots' keys go only to Anthropic's hosts (`api.anthropic.com`, and `mcp-proxy.anthropic.com` for the account's
+  claude.ai connectors). Turned off, its bots, their sideworkers and scout runs stop and are kept (see
+  [Turning a plugin off](#turning-a-plugin-off)); your Claude keys and sign-ins stay listed, and you can still sign in,
+  since a sign-in runs in a VM of Claude Code's image whether the plugin is on or off. A sign-in is renewed only while
+  a bot runs on it: one whose bots were off longer than about a month has to be signed in again. Going back to a
+  Household from before Claude Code was a plugin, its bots run there whatever you set here, as Claude Code was part of
+  Household then. No other plugin may take its harness's name (`claude-code-tmux`) while it is installed, on or off.
+
 ## What Household checks, and what it can't
 
 Household reads a local plugin's files before any of its code runs, at `house plugin add` (before you confirm) and

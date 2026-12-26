@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { actionOf, HOME, program, short, shortPath } from "../../src/agent-adapters/claude-code-tmux/actions";
-import { BASH_DESCRIPTIONS, claudeCodeTmux, inputBox, isClaudeReady, modeMismatch, PLACEHOLDER_API_KEY, PLACEHOLDER_TOKEN } from "../../src/agent-adapters/claude-code-tmux";
+import { actionOf, HOME, program, short, shortPath } from "../../src/plugins/claude-code/actions";
+import { BASH_DESCRIPTIONS, inputBox, isClaudeReady, modeMismatch, PLACEHOLDER_API_KEY, PLACEHOLDER_TOKEN } from "../../src/plugins/claude-code/daemon";
+import { CLAUDE_IMAGE, claudeCodeTmux } from "../plugins/claude-code-kit";
 import { dialogLimit, keyUse, type Exec } from "../../src/core/agent";
 import { DIALOG_WAIT_MS } from "../../src/app/chat";
 import { MCP_SERVER } from "../../src/core/instructions";
@@ -70,12 +71,12 @@ test("provisioning: CA trust in env; the key's placeholder by its kind, the real
   expect(inputBox("Detected a custom API key in your environment\n❯ 1. Yes")).toBeUndefined();
   expect(claudeCodeTmux.home).toBe("/home/agent");
   for (const file of ["Dockerfile", "entrypoint.sh", "launch.py", "household-hook", "mcp.json", "seed/.claude.json", "seed/.claude/settings.json"]) {
-    expect(existsSync(join(claudeCodeTmux.imageContext, file))).toBe(true);
+    expect(existsSync(join(CLAUDE_IMAGE, file))).toBe(true);
   }
 });
 
 test("claude gets Household's MCP server (and no other) from a root-owned file, and the instructions", async () => {
-  const file = (name: string) => readFileSync(join(claudeCodeTmux.imageContext, name), "utf8");
+  const file = (name: string) => readFileSync(join(CLAUDE_IMAGE, name), "utf8");
   // claude expands ${VAR} in MCP configs (checked with 2.1.296), so the image needs no per-pet file.
   // The server's name is Household's (core); the model sees tools as mcp__<server>__<tool>.
   expect(JSON.parse(file("mcp.json"))).toEqual({ mcpServers: { [MCP_SERVER]: { type: "http", url: "${HOUSEHOLD_MCP_URL}", headers: { "x-household-token": "${HOUSEHOLD_PET_TOKEN}" } } } });
@@ -91,7 +92,7 @@ test("models: Claude Code's family aliases, opus by default", () => {
 });
 
 test("seed files switch off every first-run dialog and turn bypass on", async () => {
-  const seed = (file: string) => Bun.file(join(claudeCodeTmux.imageContext, "seed", file)).json();
+  const seed = (file: string) => Bun.file(join(CLAUDE_IMAGE, "seed", file)).json();
   expect(await seed(".claude.json")).toMatchObject({
     hasCompletedOnboarding: true,
     hasSeenAutoDefaultNudge: true,
@@ -341,7 +342,7 @@ test("failed tools and Household's own tools become agent-neutral events; the ag
 });
 
 test("hooks come from a root-owned --settings file for all supported events, through the hook script", async () => {
-  const settings = await Bun.file(join(claudeCodeTmux.imageContext, "claude-settings.json")).json();
+  const settings = await Bun.file(join(CLAUDE_IMAGE, "claude-settings.json")).json();
   expect(Object.keys(settings.hooks).sort()).toEqual([
     "Elicitation",
     "Notification",
@@ -369,10 +370,10 @@ test("hooks come from a root-owned --settings file for all supported events, thr
   // Root-owned, so old homes get them too: Household's tools never ask, auto mode's opt-in never shows.
   expect(settings.permissions).toEqual({ allow: ["mcp__household"] });
   expect(settings.skipAutoPermissionPrompt).toBe(true);
-  const entrypoint = await Bun.file(join(claudeCodeTmux.imageContext, "entrypoint.sh")).text();
+  const entrypoint = await Bun.file(join(CLAUDE_IMAGE, "entrypoint.sh")).text();
   expect(entrypoint).toContain('claude --settings "$settings"');
   expect(settings.promptSuggestionEnabled).toBe(false);
-  const dockerfile = await Bun.file(join(claudeCodeTmux.imageContext, "Dockerfile")).text();
+  const dockerfile = await Bun.file(join(CLAUDE_IMAGE, "Dockerfile")).text();
   expect(dockerfile).toContain("COPY --chmod=644 claude-settings.json /etc/household/claude-settings.json");
 });
 
@@ -488,7 +489,7 @@ test("answers in claude's terms: allow with the original input and answers (seve
 });
 
 test.skipIf(!Bun.which("jq"))("the entrypoint approves the API key placeholder on every start, also in a home from before; an OAuth pet is left alone", () => {
-  const entrypoint = readFileSync(join(claudeCodeTmux.imageContext, "entrypoint.sh"), "utf8");
+  const entrypoint = readFileSync(join(CLAUDE_IMAGE, "entrypoint.sh"), "utf8");
   const approve = /^if \[ -n "\$\{ANTHROPIC_API_KEY:-\}" \]; then\n[^]*?\nfi$/m.exec(entrypoint)![0];
   const home = mkdtempSync(join(tmpdir(), "household-entrypoint-"));
   const run = (env: Record<string, string>) => Bun.spawnSync(["sh", "-eu", "-c", approve], { env: { PATH: process.env.PATH!, HOME: home, ...env } });
@@ -669,7 +670,7 @@ test("scheduled readiness distinguishes busy Claude from its editable input box"
 
 test("account connectors are opt-in for pets and always off for scouts, including the launch arguments", () => {
   const context = { caCertPath: "/ca", eventsUrl: "http://gw/events", mcpUrl: "http://gw/mcp", instructions: "", model: "opus" };
-  const entrypoint = readFileSync(join(claudeCodeTmux.imageContext, "entrypoint.sh"), "utf8");
+  const entrypoint = readFileSync(join(CLAUDE_IMAGE, "entrypoint.sh"), "utf8");
   const launch = entrypoint.slice(entrypoint.indexOf("set -- --strict-mcp-config"), entrypoint.indexOf("launch=$(mktemp"));
   for (const scout of [false, true]) for (const enabled of [undefined, "false", "true"]) {
     const env = claudeCodeTmux.env({ ...context, scout, settings: enabled ? { claudeAiConnectors: enabled } : {} });

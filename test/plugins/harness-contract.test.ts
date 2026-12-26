@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { claudeCodeBundled } from "./claude-code-kit";
 import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
 import { knownAgents, knownCredentialSources } from "../../src/app/agents";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
@@ -14,7 +14,10 @@ import { expect, test } from "bun:test";
 import { echoBundled, EchoVm, type EchoBehaviour } from "./fixture-harness";
 import { harnessContract, unmarkedWriters, type FakeAgent } from "./harness-contract";
 
-/* The harness contract suite (./harness-contract.ts) on Claude Code, Codex and the fixture plugin harness Echo. */
+/*
+ * The harness contract suite (./harness-contract.ts) on Claude Code (its bundled plugin, through the plugin host), Codex
+ * and the fixture plugin harness Echo.
+ */
 
 // ---- Claude Code: a fake tmux pane ------------------------------------------------------------------------------
 
@@ -107,12 +110,33 @@ async function echoHost(behaviour: EchoBehaviour = {}): Promise<{ agent: AgentAd
   return { agent: host.harnessAdapters().get("echo-harness")!, host };
 }
 
+/** The bundled Claude Code plugin turned on in a plugin host: its harness's composed adapter, and the host (to turn it off). */
+async function claudeHost(): Promise<{ agent: AgentAdapter; host: PluginHost }> {
+  const stateDir = tempDir();
+  const store = new SqliteStore(":memory:");
+  const host = new PluginHost({
+    stateDir, version: "0.24.0", bundled: [claudeCodeBundled()], legacy: LEGACY_GRANTS, records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (value) => value,
+    reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], harnesses: knownAgents().keys() }), houses: () => [], ports: new PortBook(),
+    marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
+    harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source])),
+  });
+  host.discover();
+  await host.prepare({});
+  host.parsed();
+  await host.activateAll();
+  const agent = host.harnessAdapters().get("claude-code-tmux");
+  if (!agent) throw new Error(`Claude Code did not come on: ${JSON.stringify(host.list())}`);
+  return { agent, host };
+}
+
 /** An Echo screen with a dialog it answers from the chat. */
 const echoDialog = (fake: FakeAgent) => { const vm = (fake as FakeAgent & { vm: EchoVm }).vm; vm.dialog = { question: "Go on?", options: [{ key: "1", label: "Yes" }, { key: "2", label: "No" }] }; return vm.dialog; };
 
 harnessContract("Claude Code", {
-  agent: () => claudeCodeTmux, fake: claudePane, typesThenSubmits: true,
+  agent: async () => (await claudeHost()).agent, fake: claudePane, typesThenSubmits: true,
   payloads: [{ hook_event_name: "Stop", last_assistant_message: "done", session_id: "s" }, { hook_event_name: "SessionStart", source: "startup", model: "opus" }],
+  decided: true,
+  ending: async () => { const { agent, host } = await claudeHost(); return { agent, end: () => host.reconcile({ "claude-code": { enabled: false } }) }; },
 });
 
 harnessContract("Codex", {

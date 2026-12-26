@@ -112,7 +112,13 @@ function scoped<T>(given: Exec, alive: () => boolean, ending: Set<() => void>, i
   // Left to itself once cut off: what it does after is nothing of core's (its exec handle runs nothing).
   own.catch(() => {});
   return Promise.race([own.then((value) => ({ value })), stopped.promise.then((why) => ({ why }))])
-    .then((settled) => ("why" in settled ? cut(record, settled.why) : settled.value))
+    .then(async (settled) => {
+      if (!("why" in settled)) return settled.value;
+      // A command its driver handed in as the activation ended is refused (`boundExec`) a turn later: once it has
+      // settled, the record says whether one that writes was really spawned (one refused so was never typed).
+      if (settled.why === "ended") await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+      return cut(record, settled.why);
+    })
     .finally(() => { open = false; clearTimeout(timer); if (watch) clearInterval(watch); ending.delete(end); });
 }
 
@@ -180,10 +186,10 @@ export function harnessFacts(described: DescribedHarness, manifest: ManifestHarn
 /**
  * The agent adapter of plugin harness `described` (checked against `manifest`), its driver `driver`: its facts
  * (`harnessFacts`) and the driver half. `imageContext`: the build context of its image (the plugin's `image.context`,
- * or the bundled one's for an override). Its driver's `env` must set only what its manifest lists (`envNames`): asked
+ * or the bundled one's for an override); none in a release, whose image is its lock's, by name. Its driver's `env` must set only what its manifest lists (`envNames`): asked
  * in every probe context now, a name outside fails the activation; at every launch, one outside is refused.
  */
-export function composeHarness(described: DescribedHarness, driver: HarnessDriver, manifest: ManifestHarness, run: HarnessRun, imageContext: string, marker: (source: string) => SubscriptionMarker | undefined, keyEnv: DeclaredKeyEnv): AgentAdapter {
+export function composeHarness(described: DescribedHarness, driver: HarnessDriver, manifest: ManifestHarness, run: HarnessRun, imageContext: string | undefined, marker: (source: string) => SubscriptionMarker | undefined, keyEnv: DeclaredKeyEnv): AgentAdapter {
   const facts = harnessFacts(described, manifest, marker, keyEnv);
   const call = <T>(what: string, fn: () => T): T => run.run(what, fn);
   const bounds = { ...DRIVER_BOUNDS, ...run.bounds };
@@ -211,7 +217,7 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
   const adapter: AgentAdapter = {
     ...facts,
     generation: run.generation,
-    imageContext,
+    ...(imageContext === undefined ? {} : { imageContext }),
   env(context) {
       let given: unknown;
       try { given = call("its env", () => driver.env(context)); }

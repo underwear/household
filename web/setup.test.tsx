@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { withClaudeCode } from "../test/plugins/claude-code-kit";
 import { renderToStaticMarkup } from "react-dom/server";
 import { SetupPage, setupFields, type SetupDraft } from "./components/setup";
 import { CHANNELS, guidePieces } from "../src/core/onboarding";
@@ -8,7 +9,7 @@ import type { KeyView } from "./api";
 
 const HOST = { cpus: 8, memoryMiB: 16384 };
 /** What /api/me gives: the catalog of the built-in harnesses and sources. */
-const SETUP = setupCatalogOf();
+const SETUP = setupCatalogOf(withClaudeCode());
 const claude = { name: "claude", provider: "anthropic", kind: "subscription" } as KeyView;
 const page = (props: Partial<Parameters<typeof SetupPage>[0]>) =>
   renderToStaticMarkup(<SetupPage houses={[]} keys={[]} agents={[{ name: "claude-code-tmux" }, { name: "codex-app-server" }]} setup={SETUP} host={HOST} refresh={async () => {}} {...props} />);

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import { join } from "node:path";
-import { knownAgents, subscriptionOf, type PlacedPet } from "../../src/app/agents";
+import { subscriptionOf, type PlacedPet } from "../../src/app/agents";
 import { namesSource, type CredentialSource } from "../../src/core/credential-source";
 import { keyViews, petKeys } from "../../src/app/keys";
 import { SubscriptionKeys, type Keeper } from "../../src/app/subscription-keys";
@@ -9,7 +10,7 @@ import type { Household } from "../../src/core/household";
 import { fakeSourceUse, tempDir } from "../helpers";
 
 // Harnesses of no vendor: what Household does with a marker is what its adapter declares, never its prefix.
-const base = knownAgents().get("claude-code-tmux")!;
+const base = claudeCodeTmux;
 const account = (prefix: string) => (value: string) => value.startsWith(prefix) && value.length > prefix.length ? value.slice(prefix.length) : undefined;
 const waits: AgentAdapter = { ...base, name: "waits", accepts: [fakeSourceUse("waits", { prefix: "wait-signin:", account: account("wait-signin:"), label: "Fake sign-in" }, "empty")] };
 const refuses: AgentAdapter = { ...base, name: "refuses", accepts: [fakeSourceUse("refuses", { prefix: "refuse-signin:", account: account("refuse-signin:"), label: "Fake subscription" }, "refuse")] };

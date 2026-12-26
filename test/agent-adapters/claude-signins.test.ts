@@ -6,7 +6,7 @@ import { ClaudeSignins, SigninState, SigninStore, startClaudeRefresh } from "../
 import type { SigninVm } from "../../src/core/credential-source";
 import { credentialsFile, type ClaudeCredentials } from "../../src/agent-adapters/claude-code-tmux/signin";
 import { petKeys } from "../../src/app/keys";
-import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import { decide } from "../../src/core/egress";
 import { tempDir, waitFor } from "../helpers";
 

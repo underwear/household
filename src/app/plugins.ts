@@ -3,6 +3,7 @@
  * literal JSON import of its manifest and a literal `import()` thunk of its daemon entry: a plugin turned off never
  * has its top-level code run, and the bundler sees every file. Only this module imports a plugin (AGENTS.md, Layers).
  */
+import claudeCode from "../plugins/claude-code/package.json" with { type: "json" };
 import githubApp from "../plugins/github-app/package.json" with { type: "json" };
 import google from "../plugins/google/package.json" with { type: "json" };
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
@@ -35,6 +36,12 @@ export function bundledFiles(id: string): string {
   }
   try { return digestPluginFolder(join(import.meta.dir, "..", "plugins", id)); } catch { return "unknown"; }
 }
+
+/**
+ * Bundled plugin `id`'s folder (`src/plugins/<id>/`), where its harness's image context is: a checkout's; none in a
+ * release (`compiled`), whose binary holds no such folder and whose images are pinned by the lock, by name.
+ */
+export const bundledFolder = (id: string, compiled = COMPILED): (() => string) | undefined => (compiled ? undefined : () => join(import.meta.dir, "..", "plugins", id));
 
 /** Where bundled plugin `id`'s skills' paths are read from (`BundledPlugin.guestRoot`): the release's share, or its folder here. */
 export const bundledGuestRoot = (id: string, compiled = COMPILED): string => (compiled ? join(releaseShare(), "plugins", id) : join(import.meta.dir, "..", "plugins", id));
@@ -75,7 +82,16 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector"), guestRoot: () => bundledGuestRoot("slack-connector") },
   // Off by default (p4-design.md §5.3): its accounts hold GitHub App private keys, so it is the owner's to turn on.
   { manifest: githubApp, load: () => import("../plugins/github-app/daemon.ts"), files: () => bundledFiles("github-app"), guestRoot: () => bundledGuestRoot("github-app") },
+  // A harness: its image's folder in a checkout (built there, or checked against the release tag); a release pulls it
+  // by the lock's digest, by its name, with no folder at all (app/harness-images.ts `harnessImageOf`).
+  { manifest: claudeCode, load: () => import("../plugins/claude-code/daemon.ts"), files: () => bundledFiles("claude-code"), guestRoot: () => bundledGuestRoot("claude-code"), ...withFolder("claude-code") },
 ];
+
+/** `folder` of bundled plugin `id`, when this Household has its folder (a checkout). */
+function withFolder(id: string): Pick<BundledPlugin, "folder"> {
+  const folder = bundledFolder(id);
+  return folder ? { folder } : {};
+}
 
 /**
  * What a plugin keeps from before it was one, by its id: tables it may name though they are not `p_<id>__*` (when its
@@ -111,8 +127,8 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   // threads, cards and reactions (`slack.<team>.<chat>.…`) and of each bot's events seen (`slack.<team>.<bot>.seen`),
   // adopted in place. Not the Slack connector's record (`house.connectors.slack.v1`): that is plugin slack-connector's.
   slack: { kv: { prefixes: ["slack."] } },
-  // The built-in harnesses' names, reserved for the plugins they become (p6-design.md §2.1, D1): no other id may provide
-  // one, while core still does (and so no plugin at all, until they move).
+  // The harnesses' names that were core's, reserved for the plugins they become (p6-design.md §2.1, D1): no other id may
+  // provide one. Claude Code's plugin provides its own (P6.6); Codex's is still core's, so no plugin at all, until it moves.
   "claude-code": { harnesses: ["claude-code-tmux"] },
   codex: { harnesses: ["codex-app-server"] },
   // Microsoft To Do, as Household kept it before it was a plugin (p4-design.md §3.4, §7.1): its connections' list (its

@@ -79,8 +79,9 @@
 //   (`telegramApi`, `CLAUDE_AUTH_DIR`), string literals and templates without whitespace ("codex",
 //   "claude-code-tmux"), regular expressions, and value imports of vendor packages (VENDOR_PACKAGES). Prose (a string
 //   or a template with whitespace anywhere in its text, JSX text), comments and module specifiers don't count; the
-//   code inside a template's substitutions does. Homes, where a vendor may be named:
-//   the adapter folders, the six registries, and a folder or a file named after the vendor or `<vendor>-connector…`.
+//   code inside a template's substitutions does. Homes, where a vendor may be named (AGENTS.md's seams): the adapter
+//   folders, the six registries, a bundled harness plugin's folder (`src/plugins/claude-code/`: what an agent adapter's
+//   folder was, p6-design.md D15), and a folder or file named after the vendor or `<vendor>-connector…` files or folders.
 // - home-paths counts, outside src/app/homes.ts and src/core/names.ts (where they are defined), every reference to
 //   `petVolume` or `homesDirectory` (and the homes module's names outside its allowlist and marked daemon lines),
 //   every template or concatenation ending in `.home` or into `homes/`, every `join(…)` or `resolve(…)` with a literal
@@ -106,7 +107,7 @@ export const RULES = {
   "adapter-imports": "An adapter imports only src/core and its own folder (npm packages are fine), never another adapter, app or infra. Put what it needs into the AgentAdapter or Channel contract in core (AGENTS.md, Layers).",
   "adapter-registry-only": "Only the registries (app/agents.ts, app/kinds.ts, app/channels.ts, app/channel-fields.ts, app/connectors.ts, app/plugins.ts) import adapters, and only app/plugins.ts imports plugins (a view may `import type` a plugin's api-types.ts). Go through a registry, or add what you need to the AgentAdapter or Channel contract or the plugin's contributions (AGENTS.md, Layers).",
   "web-no-server-values": "web/ reaches the daemon over /api only. From src/ it imports types (`import type`) and IO-free helpers from src/core; add an /api route for the rest (AGENTS.md, Layers).",
-  "vendor-names": "Vendor names (telegram, slack, whatsapp, claude, codex, anthropic, openai) and vendor packages belong in the adapters, the registries and modules named after that vendor. Ask the adapter or registry for what differs instead of naming the vendor (AGENTS.md, Layers; Harnesses and messengers).",
+  "vendor-names": "Vendor names (telegram, slack, whatsapp, claude, codex, anthropic, openai) and vendor packages belong in the adapters, the registries, a bundled harness plugin's folder and modules named after that vendor. Ask the adapter or registry for what differs instead of naming the vendor (AGENTS.md, Layers; Harnesses and messengers).",
   "module-mutable-state": "No mutable module state: no top-level let/var and no module-level Map/Set that code changes. Keep the state in an object and pass it through constructors and parameters (AGENTS.md, Layers).",
   "no-commonjs-loaders": "Use a static `import` or `import()` with a literal specifier; module loaders bypass the layer rules (AGENTS.md, Layers).",
   "plugin-imports": "A plugin (src/plugins/<id>/) imports only its own folder, by a relative path with its extension (`./store.ts`), types from src/plugin-api (`import type`) and node:crypto. What it needs of Household at run time comes through ctx and lib: no other module of the repository, no npm package, nothing a local copy of the plugin could not load (AGENTS.md, Layers).",
@@ -341,8 +342,11 @@ function vendorOfPackage(pkg: string): string | undefined {
  * vendor: a folder (`infra/slack/`), a file (`infra/inbox-pollers/telegram.ts`) or `<vendor>-connector…`, a file
  * (`app/slack-connectors.ts`, `core/whatsapp-connectors.ts`) or a folder (a connector plugin's, `plugins/slack-connector/`).
  */
-export function vendorHome(file: string, vendor: string): boolean {
+export function vendorHome(file: string, vendor: string, plugins: PluginNames = NO_PLUGIN_NAMES): boolean {
   if (isAdapterPath(file) || REGISTRIES.has(file)) return true;
+  // A bundled harness plugin (one with an image folder): an agent adapter's folder, moved (p6-design.md §3.3, D15).
+  const plugin = pluginDir(file);
+  if (plugin !== undefined && plugins.images?.has(plugin)) return true;
   const segments = file.split("/");
   const base = segments.pop()!.replace(/\.tsx?$/, "");
   return segments.some((segment) => segment === vendor || segment.startsWith(`${vendor}-connector`)) || base === vendor || base.startsWith(`${vendor}-connector`);
@@ -393,7 +397,7 @@ function importHits(file: string, sites: ImportSite[], hit: (rule: RuleId, line:
       if (ownPlugin && !PLUGIN_NODE_MODULES.has(to.pkg)) hit("plugin-imports", site.line, detail);
       if (inPluginApi && !site.typeOnly) hit("plugin-api-types-only", site.line, `a value import of ${detail}`);
       const vendor = vendorOfPackage(to.pkg);
-      if (vendor && !site.typeOnly && !vendorHome(file, vendor)) hit("vendor-names", site.line, `${vendor} package "${site.spec}"`);
+      if (vendor && !site.typeOnly && !vendorHome(file, vendor, plugins)) hit("vendor-names", site.line, `${vendor} package "${site.spec}"`);
       continue;
     }
     const repo = to.repo;
@@ -761,7 +765,7 @@ function pluginIdHits(file: string, program: AstNode, specifiers: Set<AstNode>, 
   visit(program);
 }
 
-function vendorHits(file: string, program: AstNode, specifiers: Set<AstNode>, src: string, hit: (rule: RuleId, line: number, detail: string) => void) {
+function vendorHits(file: string, program: AstNode, specifiers: Set<AstNode>, src: string, hit: (rule: RuleId, line: number, detail: string) => void, plugins: PluginNames = NO_PLUGIN_NAMES) {
   const counted = new Set<string>(); // `{ a }` and `import { a }` hold the same identifier twice
   const count = (node: AstNode, kind: string, text: string) => {
     const at = `${node.start}:${node.end}`;
@@ -769,7 +773,7 @@ function vendorHits(file: string, program: AstNode, specifiers: Set<AstNode>, sr
     counted.add(at);
     for (const m of text.matchAll(VENDORS)) {
       const vendor = m[0].toLowerCase();
-      if (!vendorHome(file, vendor)) hit("vendor-names", lineAt(src, node.start), `${vendor} ${kind} ${JSON.stringify(text.length > 70 ? `${text.slice(0, 67)}...` : text)}`);
+      if (!vendorHome(file, vendor, plugins)) hit("vendor-names", lineAt(src, node.start), `${vendor} ${kind} ${JSON.stringify(text.length > 70 ? `${text.slice(0, 67)}...` : text)}`);
     }
   };
   const visit = (node: AstNode) => {
@@ -941,7 +945,7 @@ export function checkFile(file: string, src: string, plugins: PluginNames = NO_P
   importHits(file, sites, hit, plugins);
   pluginApiHits(file, program, src, hit);
   pluginIdHits(file, program, specifiers, src, plugins, hit);
-  vendorHits(file, program, specifiers, src, hit);
+  vendorHits(file, program, specifiers, src, hit, plugins);
   stateHits(program, src, hit);
   loaderHits(program, sites, src, hit);
   homePathHits(file, program, src, hit);
