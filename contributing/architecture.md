@@ -1058,8 +1058,11 @@ marked whole, per line and as one line; every JWT and token in its own slot. Its
 in an archive's top-level `pluginsHoldingSecrets` once it has data there (`secretHolders`; never a member of the strict
 `plugins` entries, which 0.22 and 0.23 would refuse: `test/fixtures/backup-readers/v023.ts` is their reader), and
 export and import say so (`holdsSecretsNote`). A removed workspace's accounts: core keeps which workspaces each source
-has accounts in (owner `source-host`, `source_houses`); at a reload a workspace gone has them deleted through the
-plugin's `disconnect` (at once while it runs, else when it is next turned on, before it counts as on), and until then
+has accounts in (owner `source-host`, `source_houses`, written before the plugin's `submit`). A workspace is gone only
+by the config as written (`ConfigStore.onWrite`) or as read (each reload's `refreshWritten` and `loadWithDigest`, a
+record made since the read began left to the next look), never by a reload's snapshot (`noteConfig`); it is marked
+pending at once, and its accounts deleted through the plugin's `disconnect` (at once while it runs, else when it is next
+turned on, before it counts as on; each deletion followed by a WAL checkpoint), and until then
 `SourceAccounts.hidden` keeps them from a workspace of that name: not listed, added to or served (`SourceValues`).
 `household.db` runs with `secure_delete` on, so a deleted key leaves no copy in the file's free space. `test/plugins/github-app-kit.ts` runs it in a real host over a fake GitHub with the test's clock.
 
