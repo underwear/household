@@ -63,3 +63,15 @@ test("the workspace's switch off is said above the tasks (Opus minor 2)", () => 
   const on = renderToStaticMarkup(<BotCrons house="work" pet="sibling" crons={{ view: { ...view, paused: undefined }, error: "", now: 0, refresh: async () => {} }} />);
   expect(on).not.toContain("Scheduled tasks are off in this workspace");
 });
+
+test("the view gone unavailable closes both dialogs, the editor's task and a cancel's confirmation, so neither reopens from an old snapshot (re-review m1)", async () => {
+  const { dialogsAfter } = await import("./components/bot-crons");
+  const view = { timezone: "UTC", jobs: [], runs: [], events: [] };
+  const job = { id: "j1" };
+  // The editor open on a task, then a cancel's confirmation open: kept while there is a view, both gone without one.
+  expect(dialogsAfter(view, { editing: job, confirming: false })).toEqual({ editing: job, confirming: false });
+  expect(dialogsAfter(undefined, { editing: job, confirming: false })).toEqual({ editing: undefined, confirming: false });
+  expect(dialogsAfter(view, { editing: undefined, confirming: true })).toEqual({ editing: undefined, confirming: true });
+  expect(dialogsAfter(undefined, { editing: undefined, confirming: true })).toEqual({ editing: undefined, confirming: false });
+  expect(dialogsAfter(undefined, { editing: "new" as const, confirming: true })).toEqual({ editing: undefined, confirming: false });
+});

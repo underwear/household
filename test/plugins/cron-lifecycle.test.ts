@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
 import { CronStore } from "../../src/plugins/cron/store";
 import { tempDir } from "../helpers";
-import { cronKit, HOUSE, tasksAt, type CronKit } from "./cron-kit";
+import { cronKit, HOUSE, tasksAt, World, type CronKit } from "./cron-kit";
 
 /*
  * Scheduled tasks as a plugin across its life (P5.4, p5-design.md §3.4, §4.2, §9): targets core issues and checks (a
@@ -270,9 +270,27 @@ test("a gate row (Opus minor 3): one name in two workspaces, a ghost with tasks 
   expect((await kit.api("GET", tasksAt("a"))).body.jobs.map((job: { id: string }) => job.id)).toEqual([mine.id]);
   expect((await kit.api("GET", tasksAt("a", "", "home"))).status).toBe(404);
   expect((await kit.api("PUT", tasksAt("a", "/ghost-a"), { ...ONCE, revision: 1 })).status).toBe(404);
-  // Only work/a's task fires.
+  // Only work/a's task fires, its run work/a's alone; the ghost's task has none.
   kit.tick(60_000);
   expect(kit.admitted.map((each) => `${each.house}/${each.bot}`)).toEqual([`${HOUSE}/a`]);
+  expect((await kit.api("GET", tasksAt("a"))).body.runs.map((run: { job: string }) => run.job)).toEqual([mine.id]);
+  expect(JSON.parse(await kit.call("cron_list", "a")).runs.map((run: { job: string }) => run.job)).toEqual([mine.id]);
+  expect(raw(kit).query<{ n: number }, []>("SELECT count(*) AS n FROM cron_runs WHERE job = 'ghost-a'").get()!.n).toBe(0);
+});
+
+test("a deletion row (Opus 4): a bot's deletion takes its tasks and runs; the same name in another workspace keeps its own", async () => {
+  const kit = cronKit({ world: new World([{ house: HOUSE, pet: "a" }, { house: "home", pet: "a" }]) });
+  await kit.start();
+  const work = await create(kit, "a", ONCE);
+  const home = JSON.parse(await kit.call("cron_create", "a", ONCE, "home"));
+  kit.tick(60_000);
+  expect(kit.admitted.map((each) => `${each.house}/${each.bot}`).sort()).toEqual(["home/a", `${HOUSE}/a`]);
+  kit.store.forgetBot(HOUSE, "a", "inc-a-1");
+  const left = raw(kit).query<{ id: string }, []>("SELECT id FROM cron_jobs").all().map((row) => row.id);
+  expect(left).toEqual([home.id]);
+  expect(raw(kit).query<{ job: string }, []>("SELECT job FROM cron_runs").all().map((row) => row.job)).toEqual([home.id]);
+  expect(left).not.toContain(work.id);
+  expect((await kit.api("GET", tasksAt("a", "", "home"))).body.runs).toHaveLength(1);
 });
 
 test("adoption only for a live incarnation whose name the daemon's checks cleared: none made there, none past an unfinished deletion (P5.4 re-review H4)", async () => {

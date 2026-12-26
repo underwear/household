@@ -66,6 +66,13 @@ export function cronInWords(expression: string): string | null {
  */
 export const cronsAfter = (view: CronView | undefined, failure: unknown): CronView | undefined => (failure instanceof ApiError && failure.status === 409 ? undefined : view);
 
+/**
+ * The dialogs a bot's Tasks section keeps open as its view changes: none once the view is unavailable (refused: the
+ * plugin off), the editor's task and a cancel's confirmation alike, so neither acts on, or reopens from, an old snapshot.
+ */
+export const dialogsAfter = <E,>(view: CronView | undefined, dialogs: { editing: E | undefined; confirming: boolean }): { editing: E | undefined; confirming: boolean } =>
+  view ? dialogs : { editing: undefined, confirming: false };
+
 /** A bot's scheduler state, polled every 5 s while its page is open (its Tasks tab and the tab's count share it). */
 export function useBotCrons(house: string, pet: string, enabled = true) {
   const [view, setView] = useState<CronView>();
@@ -116,6 +123,13 @@ export const scheduledCount = (view: CronView | undefined) => view?.jobs.filter(
 export function BotCrons({ house, pet, crons: { view, error, now, refresh } }: { house: string; pet: string; crons: ReturnType<typeof useBotCrons> }) {
   const [editing, setEditing] = useState<CronJob | "new">();
   const dialog = useDialog();
+  const { close } = dialog;
+  // The view gone unavailable (refused): both dialogs close, their state cleared (re-review m1).
+  useEffect(() => {
+    const kept = dialogsAfter(view, { editing: "any", confirming: true });
+    if (kept.editing === undefined && error) setEditing(undefined);
+    if (!kept.confirming && error) close();
+  }, [view, error, close]);
   const timezone = view?.timezone ?? "UTC";
   const cancel = (job: CronJob) =>
     dialog.open({
