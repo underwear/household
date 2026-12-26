@@ -177,3 +177,14 @@ test("the backup of a Household that used the GitHub App (an account there, or i
   expect(target.lines).toContain("this backup may hold the secrets of plugin GitHub App (github-app) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
   }
 });
+
+test("an export into a folder that isn't there, or isn't a folder, says so plainly and writes nothing", async () => {
+  const { paths, deps } = blank();
+  await new ConfigStore(paths.configFile, knownChannelKinds, []).createHouse("work");
+  new SqliteStore(paths.database).close();
+  const missing = join(tempDir(), "no-such-folder", "house.tar.gz");
+  await expect(exportHousehold(deps, missing)).rejects.toThrow(`no folder ${join(missing, "..")}: make it first, or give a file in a folder that exists; nothing was written`);
+  const file = join(tempDir(), "a-file");
+  writeFileSync(file, "x");
+  await expect(exportHousehold(deps, join(file, "house.tar.gz"))).rejects.toThrow(`${file} is not a folder`);
+});

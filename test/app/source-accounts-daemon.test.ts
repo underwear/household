@@ -76,3 +76,23 @@ test("the API: a source's accounts added by its form and removed through it; sec
     }
   } finally { await daemon.stop(); }
 }, 60_000);
+
+test("the API: a secret's variable under a harness's prefix is refused in the words bots get, naming the harness", async () => {
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [] } });
+  try {
+    for (const [method, path, body] of [
+      ["POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "x", value: "ghp_x-0123456789", hosts: ["api.example.com"], env: "CLAUDE_X" }],
+      ["POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "y", value: "ghp_x-0123456789", hosts: ["api.example.com"], env: "ANTHROPIC_FOO" }],
+    ] as const) {
+      const answer = (await f.api(method, path, body))!;
+      expect(answer.status).toBe(400);
+      const words = JSON.stringify(answer.body);
+      expect(words).toMatch(/starts with (CLAUDE_|ANTHROPIC_), which harness [^:]+ keeps for itself: choose another variable/);
+      expect(words).not.toContain("invalid config");
+    }
+    expect((await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "z", value: "ghp_x-0123456789", hosts: ["api.example.com"], env: "Z_TOKEN" }))!.status).toBe(201);
+    const changed = (await f.api("PATCH", `/api/houses/${FIXTURE.house}/secrets/z`, { env: "CLAUDE_Z" }))!;
+    expect([changed.status, JSON.stringify(changed.body)]).toEqual([400, expect.stringContaining("which harness")]);
+  } finally { await daemon.stop(); }
+}, 60_000);

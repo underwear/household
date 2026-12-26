@@ -38,7 +38,7 @@ import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
-import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, LEGACY_SIGNIN_WORDS, reservedEnvOf, typedKeyProblem, type Agents } from "./agents";
+import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, harnessVariableWords, LEGACY_SIGNIN_WORDS, reservedEnvOf, typedKeyProblem, type Agents } from "./agents";
 import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
@@ -570,6 +570,15 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     return json({ keys: keysOf(household), ...state } satisfies KeysView, status);
   };
 
+  /**
+   * A secret's variable one a harness sets itself, or under a prefix one keeps: refused in the words bots get (naming the
+   * harness), before the config's own check says only that it is reserved.
+   */
+  const harnessVariable = (env: string | undefined) => {
+    const words = env?.trim() ? harnessVariableWords(deps.agents, env.trim()) : undefined;
+    if (words) throw new HouseholdError(`${words}: choose another variable`);
+  };
+
   /** After a write to the secrets: the reload, and the secrets as written (never their values in the log). */
   const secretsWritten = async (household: Household, houseName: string, what: string, status = 200, extra: Record<string, unknown> = {}): Promise<Response> => {
     events.info(`web: secret ${what}`);
@@ -1049,6 +1058,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["POST", /^\/api\/houses\/([^/]+)\/secrets$/, async ({ request, params: [houseName] }) => {
       const { name, from, ...fields } = await bodyOf(request, newSecretBody);
+      harnessVariable(fields.env);
       if (!from) return secretsWritten(await config.addSecret(houseName!, name, fields), houseName!, `${houseName}/${name} added`, 201);
       // From a source's account: one it has in this very workspace, checked now (and at every reload); its hosts the
       // source's unless the owner names some (a value goes only to those both name).
@@ -1101,6 +1111,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["PATCH", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ request, params: [houseName, name] }) => {
       // Write-only: a value kept (none given) goes only where it went; the config's update refuses a host added without it.
       const fields = await bodyOf(request, secretBody);
+      harnessVariable(fields.env);
       return secretsWritten(await config.updateSecret(houseName!, name!, fields), houseName!, `${houseName}/${name} changed`);
     }],
     ["DELETE", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ params: [houseName, name] }) => secretsWritten(await config.removeSecret(houseName!, name!), houseName!, `${houseName}/${name} removed`)],

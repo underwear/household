@@ -1,9 +1,11 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createPublicKey } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { addSecretFrom, runSecretSources, type FormIo } from "../../src/cli/sources";
 import { blockReader } from "../../src/cli/terminal";
 import { keyParts } from "../../src/plugins/github-app/jwt.ts";
-import { waitFor } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 import { APP_ID, appKey, GitHubFake, githubAppBundled, INSTALLATION } from "../plugins/github-app-kit";
 import { FIXTURE, householdFixture } from "../app/household-fixture";
 
@@ -64,6 +66,12 @@ test("house secret add --from: refused while its plugin is off (and how to turn 
   // A second secret from the same account, by --account: no form, no key asked.
   const noKey: FormIo = { secret: async () => { throw new Error("asked for the key"); }, interactive: false, ask: async () => "" };
   expect(await add("gh3", { from: "github-app", account: INSTALLATION, env: "GH3_TOKEN", hosts: "api.github.com" }, noKey)).toEqual([`secret '${FIXTURE.house}/gh3' added: its value from GitHub App account ${INSTALLATION}; bots get a placeholder in GH3_TOKEN from their next VM`]);
+  // A host GitHub App never fills: added, and said.
+  expect(await add("gh5", { from: "github-app", account: INSTALLATION, env: "GH5_TOKEN", hosts: "api.github.com,raw.githubusercontent.com" }, noKey)).toEqual([
+    `secret '${FIXTURE.house}/gh5' added: its value from GitHub App account ${INSTALLATION}; bots get a placeholder in GH5_TOKEN from their next VM`,
+    "warning: GitHub App gives values only for api.github.com, github.com, uploads.github.com, codeload.github.com: requests to raw.githubusercontent.com that carry this secret are refused, never filled",
+  ]);
+  expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/secrets/gh5`))!.status).toBe(200);
   await expect(add("gh4", { from: "github-app", account: "9999", env: "GH4_TOKEN" }, noKey)).rejects.toThrow(`no GitHub App account 9999 in workspace ${FIXTURE.house}: add it first (its form), then the secret`);
   // Listed, then removed only once no secret uses it.
   await runSecretSources(f.paths, ["ls", FIXTURE.house]);
@@ -95,4 +103,19 @@ test("a hidden block: a key pasted whole ends at its END line (CRLF or not), at 
   expect(read(["abcdefgh\r", "ijkl\r", "\r"])).toEqual({ state: "done", text: "abcdefgh\nijkl" });
   expect(read(["abc\x7fd", "\x04"])).toEqual({ state: "done", text: "abd" });
   expect(read(["abc", "\x03"]).state).toBe("quit");
+});
+
+test("house secret add|set: a variable under a harness's prefix is refused in plain words naming the harness, not as an invalid config", async () => {
+  const config = tempDir();
+  const state = tempDir();
+  writeFileSync(join(config, "household.yaml"), "version: 4\nhouses:\n  work:\n    network: {allow: []}\n");
+  const run = async (...args: string[]) => {
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "..", "src", "cli", "main.ts"), ...args], { env: { ...process.env, HOUSEHOLD_CONFIG_DIR: config, HOUSEHOLD_STATE_DIR: state }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    await proc.exited;
+    return `${out}${err}`;
+  };
+  const said = await run("secret", "add", "work", "x", "--host", "api.example.com", "--env", "CLAUDE_X", "--value", "ghp_x-0123456789");
+  expect(said).toMatch(/CLAUDE_X starts with CLAUDE_, which harness [^:]+ keeps for itself: choose another variable/);
+  expect(said).not.toContain("invalid config");
 });

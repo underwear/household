@@ -123,11 +123,15 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   if (!values.env) throw new UsageError("say the variable bots find its placeholder in: --env VAR");
   const source = await sourceOf(paths, house, values.from);
   const hosts = listOf(values.hosts);
+  // A host the source gives no values for: the secret's placeholder is refused there (403), never filled. Said, as the
+  // admin's dialog says it.
+  const outside = (hosts ?? []).filter((host) => !source.hosts.includes(host.trim().toLowerCase()));
+  const warning = outside.length ? [`warning: ${source.label} gives values only for ${source.hosts.join(", ")}: requests to ${outside.join(", ")} that carry this secret are refused, never filled`] : [];
   const secret = { name, env: values.env, ...(hosts?.length ? { hosts } : {}), ...(values.header ? { header: values.header } : {}), ...(values.note ? { note: values.note } : {}) };
   if (values.account !== undefined) {
     if (values.set?.length) throw new UsageError("--set is for a new account's form: leave out --account to add one");
     await api<{ secrets: SecretView[] }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, { ...secret, from: { source: source.id, account: values.account } });
-    return [`secret '${house}/${name}' added: its value from ${source.label} account ${values.account}; bots get a placeholder in ${values.env} from their next VM`];
+    return [`secret '${house}/${name}' added: its value from ${source.label} account ${values.account}; bots get a placeholder in ${values.env} from their next VM`, ...warning];
   }
   const form = source.flows[0];
   if (!form) throw new HouseholdError(`${inline(source.label)}'s accounts can't be added here`);
@@ -140,6 +144,7 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   return [
     ...(made ? [`${source.label} account ${made.account} (${made.label}) added to workspace '${house}'`] : []),
     `secret '${house}/${name}' added: its value from ${source.label}${made ? ` account ${made.account}` : ""}; bots get a placeholder in ${values.env} from their next VM`,
+    ...warning,
   ];
 }
 

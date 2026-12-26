@@ -5,7 +5,7 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, setupCatalogOf, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
+import { DEFAULT_AGENT, harnessVariableWords, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, setupCatalogOf, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
@@ -496,6 +496,11 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
   if (command === "secret" && args[0] === "source" && await runSecretSources(paths, args.slice(1))) return;
+  // A variable a harness sets itself, or under a prefix one keeps: refused in the words bots get, naming the harness.
+  if (command === "secret" && (args[0] === "add" || args[0] === "set") && values.env) {
+    const words = harnessVariableWords(await facts(), values.env.trim());
+    if (words) throw new HouseholdError(`${words}: choose another variable`);
+  }
   if (command === "secret" && args[0] === "add" && args.length === 3 && values.host && values.env) {
     await config.addSecret(args[1]!, args[2]!, { value: await keyValue(values.value), hosts: listOf(values.host)!, env: values.env, header: values.header, note: values.note });
     say(`secret '${args[1]}/${args[2]}' added: bots get a placeholder in ${values.env} from their next VM`);
