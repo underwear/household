@@ -298,7 +298,12 @@ test("Connect flows: a form's secret quoted by the plugin's failure reaches neit
 /** What a read's answer says first: what came back is the provider's, not the owner's. */
 const READ = '\\"trust\\":\\"external\\"';
 const gates: { stop(): Promise<void> }[] = [];
-afterEach(async () => { for (const daemon of gates.splice(0)) await daemon.stop().catch(() => undefined); });
+/** Every answer a test held back: given (an error) before its daemon stops, so no fake keeps a request open. */
+const holds: ((response: Response) => void)[] = [];
+afterEach(async () => {
+  for (const answer of holds.splice(0)) answer(Response.json({ error: "the test ended" }, { status: 500 }));
+  for (const daemon of gates.splice(0)) await daemon.stop().catch(() => undefined);
+});
 /** Starts `g`'s daemon, stopped after the test whatever happens. */
 async function run(g: ConnectorGate, extra?: Parameters<ConnectorGate["start"]>[0]) {
   const daemon = await g.start(extra);
@@ -481,9 +486,9 @@ test("H2: bot without an incarnation: a bot configured but never placed, bound i
 }, 60_000);
 
 /** The owner signs in to Google in the admin (a signed-in browser), Google's page answering at once: the flow's answer. */
-async function googleSignIn(g: ConnectorGate, pets: string[], writePolicy: string, reconnects?: string) {
+async function googleSignIn(g: ConnectorGate, pets: string[], writePolicy: string, reconnects?: string, house: string = FIXTURE.house) {
   const { origin, cookie } = await g.browser();
-  const begun = await fetch(`${origin}/api/houses/${FIXTURE.house}/connectors/google/flows`, { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify({ flow: "oauth", fields: { services: ["gmail", "drive", "calendar"] }, pets, writePolicy, ...(reconnects ? { reconnects } : {}) }) });
+  const begun = await fetch(`${origin}/api/houses/${house}/connectors/google/flows`, { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify({ flow: "oauth", fields: { services: ["gmail", "drive", "calendar"] }, pets, writePolicy, ...(reconnects ? { reconnects } : {}) }) });
   expect(begun.status).toBe(200);
   const page = new URL(((await begun.json()) as { url: string }).url);
   const back = await fetch(`${page.searchParams.get("redirect_uri")}?code=gate-code&state=${page.searchParams.get("state")}`, { redirect: "manual", headers: { cookie: cookieOf(begun.headers)! } });
@@ -662,3 +667,193 @@ test("Zero plugins: none bundled, Household runs as without plugins; Email works
   expect(byConnection(bindingsOf(g.f, "google")).map((row) => row.pets.map((pet) => pet.name))).toEqual([[A], [A]]);
   await daemon.stop();
 }, 60_000);
+
+/** A Slack answer held until the test lets it go: the promise to answer with, and how to answer. */
+function held() {
+  let answer!: (response: Response) => void;
+  const response = new Promise<Response>((resolve) => { answer = resolve; });
+  holds.push((made) => answer(made));
+  return { response, answer: (made: Response) => answer(made) };
+}
+/** Whether a plugin's activation `ctx` has ended (step 1 of its turning off): it refuses a call from outside one. */
+const endedCtx = (ctx: PluginContext) => { try { ctx.kv!.get("gate.probe"); return false; } catch { return true; } };
+const refreshesOf = (g: ConnectorGate) => g.providers.slack.method("oauth.v2.access").filter((call) => new URLSearchParams(call.text).get("grant_type") === "refresh_token");
+
+test("Draining: a Slack refresh under way as the plugin is turned off, answered after its end with a rotated refresh token: the token is stored, and the next activation refreshes with it; the same when the refresh runs in a promise shared with a call that settled first", async () => {
+  const g = await connectorGate();
+  const daemon = await run(g, { timeouts: { inFlight: 5_000, refreshWindow: 300 } });
+  // The connection's token expired: B's next read refreshes it; Slack holds its answer.
+  editLive(g, "slack", (entry) => ({ ...entry, expiresAt: 1, refreshToken: "xoxe-before-disable" }));
+  const refresh = held();
+  g.providers.slack.oauth = () => refresh.response;
+  const reading = g.request(B, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" });
+  await waitFor(() => refreshesOf(g).length === 1, GATE_WAIT);
+  // Turned off while it waits: once its activation has ended, Slack answers with a rotated pair.
+  const ctx = g.contexts.get("slack-connector")!.at(-1)!;
+  const off = g.f.api("POST", "/api/plugins/slack-connector/disable", {});
+  await waitFor(() => endedCtx(ctx), GATE_WAIT);
+  refresh.answer(Response.json({ ok: true, token_type: "user", access_token: "xoxp-after-disable", refresh_token: "xoxe-rotated-at-disable", expires_in: 43_200 }));
+  expect((await off)!.status).toBe(200);
+  await reading;
+  expect(listOf(g.f, "slack")[0]).toMatchObject({ token: "xoxp-after-disable", refreshToken: "xoxe-rotated-at-disable" });
+  // On again (once its run's window closed): its next refresh is with the refresh token stored at the disable.
+  await g.f.api("POST", "/api/plugins/slack-connector/enable", {});
+  await waitFor(() => (g.contexts.get("slack-connector") ?? []).length === 2, GATE_WAIT);
+  await waitFor(() => g.f.gateway.policy.tokens.some((entry) => entry.pet === B), GATE_WAIT);
+  editLive(g, "slack", (entry) => ({ ...entry, expiresAt: 1 }));
+  g.providers.slack.oauth = (request) => Response.json({ ok: true, token_type: "user", access_token: "xoxp-next", refresh_token: `next-after-${new URLSearchParams(request.text).get("refresh_token")}`, expires_in: 43_200 });
+  expect((await g.request(B, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" })).text).toContain(READ);
+  expect(new URLSearchParams(refreshesOf(g).at(-1)!.text).get("refresh_token")).toBe("xoxe-rotated-at-disable");
+  expect(listOf(g.f, "slack")[0]!.refreshToken).toBe("next-after-xoxe-rotated-at-disable");
+
+  // A shared refresh: A's read starts it, B's joins it; A is taken off the connection (its call aborted, settled first).
+  expect((await g.access("slack", SLACK_CONNECTION, [A, B], "auto"))!.status).toBe(200);
+  editLive(g, "slack", (entry) => ({ ...entry, expiresAt: 1, refreshToken: "xoxe-before-shared" }));
+  const shared = held();
+  g.providers.slack.oauth = () => shared.response;
+  const before = refreshesOf(g).length;
+  const first = g.request(A, "slack", SLACK_CONNECTION, "search.messages", { query: "a" });
+  await waitFor(() => refreshesOf(g).length === before + 1, GATE_WAIT);
+  const second = g.request(B, "slack", SLACK_CONNECTION, "search.messages", { query: "b" });
+  const signal = g.providers.slack.signals[g.providers.slack.calls.indexOf(refreshesOf(g).at(-1)!)]!;
+  expect((await g.access("slack", SLACK_CONNECTION, [B], "auto"))!.status).toBe(200);
+  expect((await first).text).toContain("isError");
+  // The refresh was made on the plugin's own signal, never A's call's: still open.
+  expect(signal.aborted).toBe(false);
+  const ctx2 = g.contexts.get("slack-connector")!.at(-1)!;
+  const off2 = g.f.api("POST", "/api/plugins/slack-connector/disable", {});
+  await waitFor(() => endedCtx(ctx2), GATE_WAIT);
+  shared.answer(Response.json({ ok: true, token_type: "user", access_token: "xoxp-after-shared", refresh_token: "xoxe-rotated-shared", expires_in: 43_200 }));
+  expect((await off2)!.status).toBe(200);
+  await second;
+  expect(listOf(g.f, "slack")[0]).toMatchObject({ token: "xoxp-after-shared", refreshToken: "xoxe-rotated-shared" });
+  expect(refreshesOf(g)).toHaveLength(before + 1);
+  await daemon.stop();
+}, 60_000);
+
+test("Draining: an approved Slack change cut off by the plugin's turning off before its request went out is failed, saying so; one cut off after it went out may have happened (unknown)", async () => {
+  const g = await connectorGate();
+  const daemon = await run(g, { timeouts: { inFlight: 300, refreshWindow: 0, executeDrain: 300 } });
+  expect((await g.access("slack", SLACK_CONNECTION, [B], "approval"))!.status).toBe(200);
+  /** B's post, asked and approved: its record. */
+  const post = async (text: string) => {
+    const asked = g.request(B, "slack", SLACK_CONNECTION, "chat.postMessage", { channel: "C123", text }, `gate-${text.replace(/\W/g, "")}`).catch(() => undefined);
+    await waitFor(() => g.f.read((store) => store.approvals.list().some((each) => each.provider === "connector:slack" && each.state === "pending" && JSON.stringify(each.params).includes(text))), GATE_WAIT);
+    const record = g.f.read((store) => store.approvals.list().find((each) => each.provider === "connector:slack" && JSON.stringify(each.params).includes(text)))!;
+    return { asked, record };
+  };
+  // Before: a refresh B's read started is under way (Slack holds it); the approved change waits on its token.
+  editLive(g, "slack", (entry) => ({ ...entry, expiresAt: 1 }));
+  const refresh = held();
+  g.providers.slack.oauth = () => refresh.response;
+  const { record: early } = await post("cut before");
+  void g.request(B, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" });
+  await waitFor(() => refreshesOf(g).length === 1, GATE_WAIT);
+  expect((await approve(g, early.id))!.status).toBe(200);
+  await waitFor(() => recordOf(g.f, early.id).state === "executing", GATE_WAIT);
+  expect((await g.f.api("POST", "/api/plugins/slack-connector/disable", {}))!.status).toBe(200);
+  await waitFor(() => recordOf(g.f, early.id).state === "failed", GATE_WAIT);
+  expect(recordOf(g.f, early.id).detail).toBe("The Slack plugin was turned off before it sent anything; nothing was done.");
+  expect(g.providers.slack.method("chat.postMessage")).toEqual([]);
+  refresh.answer(Response.json({ ok: false, error: "invalid_auth" }));
+
+  // After: on again, the post's request is on the wire (Slack holds its answer) when the plugin is turned off.
+  await g.f.api("POST", "/api/plugins/slack-connector/enable", {});
+  await waitFor(() => (g.contexts.get("slack-connector") ?? []).length === 2, GATE_WAIT);
+  editLive(g, "slack", (entry) => ({ ...entry, expiresAt: Date.now() + 3_600_000, needsReconnect: false }));
+  const posted = held();
+  g.providers.slack.api = () => posted.response;
+  const { record: late } = await post("cut after");
+  expect((await approve(g, late.id))!.status).toBe(200);
+  await waitFor(() => g.providers.slack.method("chat.postMessage").length === 1, GATE_WAIT);
+  expect((await g.f.api("POST", "/api/plugins/slack-connector/disable", {}))!.status).toBe(200);
+  await waitFor(() => recordOf(g.f, late.id).state === "unknown", GATE_WAIT);
+  expect(recordOf(g.f, late.id).detail).toBe("The Slack plugin was turned off while carrying it out; check before asking again.");
+  posted.answer(Response.json({ ok: true, ts: "1.2" }));
+  await daemon.stop();
+}, 60_000);
+
+/** A's Google read under way (Google holds its answer): its call, and the signal of its request on the wire. */
+async function googleReadUnderWay(g: ConnectorGate, connection: string) {
+  const answer = held();
+  g.providers.google.api = () => answer.response;
+  const seen = g.providers.google.signals.length;
+  const call = g.request(A, "google", connection, "gmail.messages.list");
+  await waitFor(() => g.providers.google.signals.length > seen, GATE_WAIT);
+  const signal = g.providers.google.signals.at(-1)!;
+  return { call, signal, answer: (made: Response) => answer.answer(made) };
+}
+/**
+ * The read cut off: its request cancelled (the fake saw it; the wire's connection would close); Google answering it
+ * anyway (the fake ignores the abort) reaches nobody: the bot is told it failed.
+ */
+async function cutOff(read: Awaited<ReturnType<typeof googleReadUnderWay>>, what: string) {
+  await waitFor(() => read.signal.aborted, GATE_WAIT).catch(() => { throw new Error(`${what}: the read under way was not cut off`); });
+  read.answer(Response.json({ messages: [{ id: "late-private-answer" }] }));
+  // An error, or its connection closed (a revoked bot's calls are dropped whole).
+  const told = await read.call.then((answer) => answer.text, (error: Error) => `isError: ${error.message}`);
+  expect([what, told.includes("isError"), told.includes("late-private-answer")]).toEqual([what, true, false]);
+}
+
+test("Narrowing (M3): a Google read under way is cut off, its request cancelled, when the owner takes its bot off the connection, the bot is revoked, the connection is disconnected, a reload loses the bot, and the bot is deleted", async () => {
+  const g = await connectorGate();
+  const daemon = await run(g);
+  let read = await googleReadUnderWay(g, FIXTURE_CONNECTION);
+  expect((await g.access("google", FIXTURE_CONNECTION, [B], "approval"))!.status).toBe(200);
+  await cutOff(read, "taken off");
+  expect((await g.access("google", FIXTURE_CONNECTION, [A], "approval"))!.status).toBe(200);
+
+  read = await googleReadUnderWay(g, FIXTURE_CONNECTION);
+  g.f.revocations.revoke([{ house: FIXTURE.house, pet: A }]);
+  await cutOff(read, "revoked");
+  g.f.revocations.lift([{ house: FIXTURE.house, pet: A }]);
+
+  read = await googleReadUnderWay(g, SECOND);
+  expect((await g.f.api("DELETE", `/api/houses/${FIXTURE.house}/connectors/google/${SECOND}`))!.status).toBe(200);
+  await cutOff(read, "disconnected");
+
+  read = await googleReadUnderWay(g, FIXTURE_CONNECTION);
+  await g.f.config.updatePet(FIXTURE.house, A, { enabled: false });
+  await g.f.reload();
+  await cutOff(read, "lost at a reload");
+  await g.f.config.updatePet(FIXTURE.house, A, { enabled: true });
+  await g.f.reload();
+  await waitFor(() => g.f.gateway.policy.tokens.some((entry) => entry.pet === A), GATE_WAIT);
+
+  read = await googleReadUnderWay(g, FIXTURE_CONNECTION);
+  expect((await g.f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${A}?files=keep`))!.status).toBe(200);
+  await cutOff(read, "deleted");
+  await daemon.stop();
+}, 90_000);
+
+test("Narrowing (M3): a workspace removed with Google on has its accounts forgotten through the plugin; removed while Google is off, they wait in Household's records and are forgotten as it turns on again, before it is registered", async () => {
+  const g = await connectorGate();
+  const daemon = await run(g);
+  /** A workspace with a bot and a Google account of its own (signed in in the admin). */
+  const spare = async (house: string, subject: string) => {
+    await g.f.config.createHouse(house);
+    await g.f.config.addPet(house, "desk", { title: "Desk", agent: FAKE_HARNESS, key: "fake" });
+    await g.f.reload();
+    await waitFor(() => g.f.gateway.policy.tokens.some((entry) => entry.house === house && entry.pet === "desk"), GATE_WAIT);
+    g.providers.google.subject = subject;
+    await googleSignIn(g, ["desk"], "disabled", undefined, house);
+    expect(listOf(g.f, "google").filter((entry) => entry.house === house)).toHaveLength(1);
+  };
+  await spare("spare", "spare-subject");
+  expect((await g.f.api("DELETE", "/api/houses/spare?files=delete"))!.status).toBe(200);
+  await waitFor(() => !listOf(g.f, "google").some((entry) => entry.house === "spare"), GATE_WAIT);
+  expect(g.f.read((store) => store.connectorBindings.pending("google"))).toEqual([]);
+
+  await spare("idle", "idle-subject");
+  expect((await g.f.api("POST", "/api/plugins/google/disable", {}))!.status).toBe(200);
+  expect((await g.f.api("DELETE", "/api/houses/idle?files=delete"))!.status).toBe(200);
+  await waitFor(() => g.f.read((store) => store.connectorBindings.pending("google")).length === 1, GATE_WAIT);
+  expect(listOf(g.f, "google").filter((entry) => entry.house === "idle")).toHaveLength(1);
+  const seen = g.lines.length;
+  expect((await g.f.api("POST", "/api/plugins/google/enable", {}))!.status).toBe(200);
+  // As it is registered (said on), the account is forgotten already.
+  await waitFor(() => g.lines.slice(seen).some((line) => line.includes("plugin Google (google") && line.includes("is on")), GATE_WAIT);
+  expect(listOf(g.f, "google").filter((entry) => entry.house === "idle")).toEqual([]);
+  expect(g.f.read((store) => store.connectorBindings.pending("google"))).toEqual([]);
+  await daemon.stop();
+}, 90_000);

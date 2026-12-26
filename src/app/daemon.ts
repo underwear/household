@@ -264,7 +264,7 @@ export interface DaemonDeps {
    */
   outbound?: { resolve?: Resolve; dialer?: OutboundDialer; ownAddresses?: () => string[]; origins?: ReadonlyMap<string, OutboundOrigin> };
   plugins?: {
-    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; devicePoll?: number };
+    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; executeDrain?: number; devicePoll?: number };
     /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
     hostEnv?: Readonly<Record<string, string>>;
   };

@@ -197,7 +197,7 @@ export async function connectorGate() {
   const captured = capturedBundled();
   const lines = f.lines;
   /** Starts the daemon over the fakes; `extra` replaces its plugins or deadlines. Waits for the three connector plugins to be on unless `plugins` is given. */
-  const start = async (extra: { bundled?: BundledPlugin[]; timeouts?: { refreshWindow?: number; inFlight?: number } } = {}) => {
+  const start = async (extra: { bundled?: BundledPlugin[]; timeouts?: { refreshWindow?: number; inFlight?: number; executeDrain?: number } } = {}) => {
     const seen = lines.length;
     const daemon = await f.start({ connectorKinds: fakedKinds(mail, whatsapp), plugins: { bundled: extra.bundled ?? captured.bundled, hostEnv: HOST_ENV, timeouts: { devicePoll: 50, ...extra.timeouts } }, outbound: providers.outbound });
     try {
