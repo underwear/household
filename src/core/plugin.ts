@@ -804,6 +804,10 @@ export interface PluginContext {
   readonly messenger?: PluginMessenger;
   /** Grant `connector`: what it may tell core of its kinds' connections (`PluginConnectors`). */
   readonly connectors?: PluginConnectors;
+  /** The household as a whole, read-only, no grant: its timezone (`PluginHousehold`). */
+  readonly household: PluginHousehold;
+  /** Registry grant `bot-turns`, with an origin Household's registry gives it: bots' scheduled turns (`PluginTurns`). */
+  readonly turns?: PluginTurns;
 }
 
 /**

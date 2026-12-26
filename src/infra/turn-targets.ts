@@ -20,6 +20,19 @@ export interface TurnTargetRow {
   createdAt: number;
 }
 
+/**
+ * Where a plugin's rows from before targets are (`LegacyGrant.adoptFrom`, Household's registry): a table it was granted,
+ * the columns naming a row's workspace and bot, and the one its target goes in (NULL until it has one). Core only reads it.
+ */
+export interface AdoptFrom {
+  table: string;
+  house: string;
+  bot: string;
+  target: string;
+}
+
+const IDENTIFIER = /^[a-z_][a-z0-9_]*$/;
+
 interface Row { id: string; plugin: string; house: string; bot: string; incarnation: string; created_at: number }
 
 /** The words for a target that cannot be issued: the owner's table could not be made as the database opened. */
@@ -67,6 +80,21 @@ export class TurnTargetStore {
   sweep(): number {
     if (!this.present()) return 0;
     return this.db.run("DELETE FROM turn_targets WHERE incarnation NOT IN (SELECT id FROM incarnations WHERE retired IS NULL)").changes;
+  }
+
+  /**
+   * Whether `bot` of `house` still has a scheduled row without a target in the table `from` names (read only:
+   * `SELECT 1 … WHERE <house> = ? AND <bot> = ? AND <target> IS NULL AND state = 'scheduled' LIMIT 1`). False for a
+   * table or column not there, or a name that is no plain identifier: nothing is adopted then.
+   */
+  targetless(from: AdoptFrom, house: string, bot: string): boolean {
+    if (![from.table, from.house, from.bot, from.target].every((name) => typeof name === "string" && IDENTIFIER.test(name))) return false;
+    // Bracketed, not double-quoted: a name that is no column is an error (nothing adopted), never a string literal.
+    try {
+      return this.db.query<{ one: number }, [string, string]>(`SELECT 1 AS one FROM [${from.table}] WHERE [${from.house}] = ? AND [${from.bot}] = ? AND [${from.target}] IS NULL AND state = 'scheduled' LIMIT 1`).get(house, bot) !== null;
+    } catch {
+      return false;
+    }
   }
 
   /** How many rows there are for `bot` of `house` (tests, doctor). */

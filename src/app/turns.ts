@@ -1,0 +1,109 @@
+import { HouseholdError } from "../core/errors";
+import type { Message, MessageOrigin, MessageStatus } from "../core/message";
+import type { TurnEvent, TurnTask } from "../core/plugin";
+import type { ScheduledTurns } from "../infra/scheduled-turns";
+import type { AdoptFrom, TurnTargetStore } from "../infra/turn-targets";
+
+/*
+ * Scheduled turns, core's side (p5-design.md §3.4, D7): what `ctx.turns` (app/plugin-host.ts) asks of core, apart from
+ * its handles. Which bot a target names and whether it may get a turn now are decided here, never by a plugin: a target
+ * is a row core issued (infra/turn-targets.ts), checked by plugin, bot and live incarnation at every use; a turn is
+ * written and framed by core (infra/scheduled-turns.ts) and admitted after commit.
+ */
+
+/** Whether a bot may get a scheduled turn: `ready`; `waiting` (configured, not runnable now); `gone` (no such bot with scheduled tasks). */
+export type TurnReadiness = "ready" | "waiting" | "gone";
+
+export interface TurnsDeps {
+  store: Pick<ScheduledTurns, "schedule" | "status" | "on">;
+  targets: Pick<TurnTargetStore, "issue" | "get" | "targetless">;
+  /**
+   * The bot's side (today's predicate, `daemon.ts`): `gone` unless it is configured with scheduled tasks (a bot, placed
+   * or unavailable); `waiting` unless it is placed, enabled, not suspended or held, and its name active; else `ready`.
+   */
+  bot(house: string, bot: string): TurnReadiness;
+  /** Whether the origin's messages are held now (its plugin off or failed, `Delivery.holdOrigin`). */
+  originHeld(origin: MessageOrigin): boolean;
+  /** A turn committed: into its bot's mailbox (`Delivery.acceptScheduled`). */
+  admit(house: string, bot: string, message: Message): void;
+  /** The household's timezone as applied now: what a turn's frame shows its local time in. */
+  timezone(): string;
+  /** The bot's live incarnation. */
+  incarnationOf(house: string, bot: string): string | undefined;
+  /** The bot's live incarnation, made now for a configured bot that has none (`IncarnationStore.ensure`). */
+  ensureIncarnation(house: string, bot: string): string | undefined;
+  now?(): number;
+}
+
+/** A task as a plugin gives it: checked before core frames it. */
+function checkedTask(task: unknown): TurnTask {
+  const given = task as Partial<Record<keyof TurnTask, unknown>> | null;
+  const text = (value: unknown) => typeof value === "string" && value.length > 0;
+  if (!given || typeof given !== "object" || !text(given.id) || !text(given.name) || !text(given.body) || !text(given.scheduled)
+    || Number.isNaN(Date.parse(given.scheduled as string)) || !(given.repeat === null || typeof given.repeat === "string")) {
+    throw new HouseholdError("a scheduled turn's task needs id, name, body, scheduled (an ISO 8601 instant) and repeat (a cron expression, or null)");
+  }
+  return { id: (given.id as string).slice(0, 200), name: given.name as string, body: given.body as string, scheduled: new Date(Date.parse(given.scheduled as string)).toISOString(), repeat: given.repeat === null ? null : (given.repeat as string).slice(0, 200) };
+}
+
+export class Turns {
+  constructor(private readonly deps: TurnsDeps) {}
+
+  /** Whether `bot` of `house` may get a turn of `origin` now: its own state, and `waiting` while the origin is held. */
+  ready(origin: MessageOrigin, house: string, bot: string): TurnReadiness {
+    const state = this.deps.bot(house, bot);
+    return state === "ready" && this.deps.originHeld(origin) ? "waiting" : state;
+  }
+
+  /** Whether `bot` of `house` is a bot with scheduled tasks now (configured, placed or unavailable). */
+  hasTurns(house: string, bot: string): boolean {
+    return this.deps.bot(house, bot) !== "gone";
+  }
+
+  /**
+   * A turn of `origin` for `bot` of `house`: framed and written by core inside the transaction under way (joining it),
+   * admitted to its mailbox once that committed. Refused unless `ready`. The message's id.
+   */
+  schedule(origin: MessageOrigin, house: string, bot: string, task: unknown): number {
+    const checked = checkedTask(task);
+    const state = this.ready(origin, house, bot);
+    if (state !== "ready") throw new HouseholdError(state === "gone" ? `bot ${bot} of workspace ${house} has no scheduled tasks (deleted, made again, or not a bot)` : `bot ${bot} of workspace ${house} can't take a scheduled turn now (it is stopped, held, or its scheduled turns are held): try again later`);
+    return this.deps.store.schedule(origin, house, bot, { ...checked, timezone: this.deps.timezone(), now: this.deps.now?.() ?? Date.now() }, (message) => this.deps.admit(house, bot, message)).id;
+  }
+
+  /** The statuses of `origin`'s messages among `ids` (others left out). */
+  status(origin: MessageOrigin, ids: readonly number[]): Record<number, MessageStatus> {
+    return this.deps.store.status(origin, ids);
+  }
+
+  /** `hear` told each turn event of `origin` after commit; a throw is `failed`'s. What stops it. */
+  on(origin: MessageOrigin, hear: (event: TurnEvent) => void, failed?: (error: unknown) => void): () => void {
+    return this.deps.store.on(origin, hear, failed);
+  }
+
+  /** `plugin`'s target for `bot` of `house` at `incarnation` (idempotent). */
+  issue(plugin: string, house: string, bot: string, incarnation: string): string {
+    return this.deps.targets.issue(plugin, house, bot, incarnation);
+  }
+
+  /**
+   * The bot target `id` names for `plugin`, when it may still be acted for: the row is `plugin`'s, its bot still has
+   * scheduled tasks, and its incarnation is still the live one. Undefined otherwise (forged, foreign, gone).
+   */
+  resolve(plugin: string, id: string): { house: string; bot: string } | undefined {
+    const row = this.deps.targets.get(id);
+    if (!row || row.plugin !== plugin) return undefined;
+    if (!this.hasTurns(row.house, row.bot) || this.deps.incarnationOf(row.house, row.bot) !== row.incarnation) return undefined;
+    return { house: row.house, bot: row.bot };
+  }
+
+  /**
+   * A target for rows of `plugin`'s from before targets (`from`, Household's registry's): only for a configured bot with
+   * scheduled tasks that still has such rows (read, never written), at its current incarnation. Undefined otherwise.
+   */
+  adopt(plugin: string, from: AdoptFrom, house: string, bot: string): string | undefined {
+    if (!this.hasTurns(house, bot) || !this.deps.targets.targetless(from, house, bot)) return undefined;
+    const incarnation = this.deps.ensureIncarnation(house, bot);
+    return incarnation === undefined ? undefined : this.issue(plugin, house, bot, incarnation);
+  }
+}

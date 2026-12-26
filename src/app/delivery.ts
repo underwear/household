@@ -1110,6 +1110,11 @@ export class Delivery {
     }
   }
 
+  /** Whether the messages of `origin` are held now (`holdOrigin`): a scheduled turn of it waits (`Turns.ready`). */
+  isOriginHeld(origin: string): boolean {
+    return this.heldOrigins.has(origin);
+  }
+
   /** Admit an already persisted scheduler message; the scheduler commits it atomically with its run. */
   acceptScheduled(house: string, pet: string, message: Message): void {
     // Its row is the scheduler's: a bot with no mailbox yet takes it up from the store once it has one.
