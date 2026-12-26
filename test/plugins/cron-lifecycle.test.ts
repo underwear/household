@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
+import { pluginOwnerApi } from "../../src/app/plugin-routes";
 import { tempDir } from "../helpers";
 import { cronKit, HOUSE, tasksAt, type CronKit } from "./cron-kit";
 
@@ -310,4 +311,29 @@ test("no trigger may hang on the tables Household deletes a bot's rows of: refus
   await again.start();
   expect(again.host.list().find((each) => each.id === "cron")).toMatchObject({ state: "failed", reason: expect.stringContaining("the trigger sneaky hangs on its tables from before") });
   expect(again.toolOf("cron_list")).toBeUndefined();
+});
+
+test("a configured bot with no live incarnation yet: its tasks are still listed (paused read without one), and the switch still said (re-review Opus 2)", async () => {
+  const kit = cronKit();
+  await kit.start();
+  kit.world.incarnations.delete(`${HOUSE}/a`);
+  expect(await kit.api("GET", tasksAt("a"))).toMatchObject({ status: 200, body: { jobs: [] } });
+  kit.world.features.set(HOUSE, { cron: false });
+  expect((await kit.api("GET", tasksAt("a"))).body.paused).toBe("switch");
+});
+
+test("an owner's request whose config read waits, the bot deleted and made again meanwhile: refused, nothing made for the new bot (P5.4 re-review M6)", async () => {
+  const kit = cronKit();
+  await kit.start();
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const owner = pluginOwnerApi({ host: kit.host, config: { load: async () => { await gate; return { houses: kit.world.configured() } as never; } } });
+  const answering = owner(new Request(`http://admin${tasksAt("a")}`, { method: "POST", body: JSON.stringify(ONCE), headers: { "content-type": "application/json" } }));
+  await Bun.sleep(20);
+  kit.world.remade("a");
+  release();
+  const answer = (await answering)!;
+  expect(answer.status).toBe(409);
+  expect(((await answer.json()) as { error: string }).error).toContain("was deleted or made again while this request came in");
+  expect(raw(kit).query<{ n: number }, []>("SELECT count(*) AS n FROM cron_jobs").get()!.n).toBe(0);
 });

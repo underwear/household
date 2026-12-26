@@ -2743,8 +2743,11 @@ export class PluginHost {
       },
       paused: (handle: ToolCaller | RouteBot) => {
         live();
-        const vouched = this.vouch(entry.id, handle, "bot");
-        const house = vouched.kind === "caller" ? vouched.caller.house : vouched.bot.house;
+        // Only the workspace is read, from a handle core gave in this generation; no incarnation is checked (a bot
+        // configured with none yet still has its tasks listed, re-review Opus 2). Any other: undefined.
+        const record = gen.handles.recordOf(handle);
+        const house = record?.kind === "caller" ? record.caller.house : record?.bot.house;
+        if (house === undefined) return undefined;
         return this.originSwitchOn(origin, this.deps.houses().find((each) => each.name === house)) ? undefined : "switch" as const;
       },
       on: (listener: (event: TurnEvent) => void) => {

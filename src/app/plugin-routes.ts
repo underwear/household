@@ -351,6 +351,10 @@ export function pluginOwnerApi(deps: PluginOwnerApiDeps) {
     const kept = keeps ? `${keeps} is kept; ` : "";
     if (routes === "off") return json({ error: `plugin ${deps.host.label(place.id)} is off: ${kept}turn it on first (Settings → Plugins, or \`house plugin enable ${place.id}\`)` }, 409);
     if (routes === "failed") return json({ error: `plugin ${deps.host.label(place.id)} failed: ${kept}\`house plugin ls\` says why` }, 409);
+    // The path's bot as it is when the request is recognised, before any await (the config's read waits on its lock):
+    // a bot deleted and made again under the name meanwhile is another bot (P5.4 re-review, M6).
+    const early = place.house !== undefined && deps.host.botIncarnation ? deps.host.botIncarnation(place.house, place.pet!) : undefined;
+    const replaced = () => json({ error: `bot ${place.pet} of workspace ${place.house} was deleted or made again while this request came in; nothing was done` }, 409);
     let exact: string | undefined;
     let parent: string | undefined;
     if (place.house !== undefined) {
@@ -372,8 +376,10 @@ export function pluginOwnerApi(deps: PluginOwnerApiDeps) {
     const bot = exact ?? (chosen.route.helpers === "parent" ? parent : undefined);
     if (place.house !== undefined && bot === undefined) return json({ error: `workspace '${place.house}' has no bot '${place.pet}'` }, 404);
     const found = { route: chosen.route, params: bot === undefined ? chosen.params : { ...chosen.params, pet: bot } };
-    // The bot's incarnation bound now, before the body is read (M6): a bot made again under the name meanwhile is refused.
-    const incarnation = place.house !== undefined && bot !== undefined && deps.host.botIncarnation ? deps.host.botIncarnation(place.house, bot) : undefined;
+    // The bot's incarnation as bound when the request came in (its own path's), checked again now the config is read and
+    // once more at dispatch, after the body (M6); a sideworker's parent's (memory's routes), as it is now.
+    if (exact !== undefined && early !== undefined && deps.host.botIncarnation!(place.house!, exact) !== early) return replaced();
+    const incarnation = place.house !== undefined && bot !== undefined && deps.host.botIncarnation ? (bot === exact ? early : deps.host.botIncarnation(place.house, bot)) : undefined;
     const headers = new Headers(request.headers);
     for (const name of WITHHELD_HEADERS) headers.delete(name);
     // A body with every method that may carry one: a DELETE names what it deletes in it too (memory's did, before it was a plugin).
