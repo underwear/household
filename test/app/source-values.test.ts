@@ -42,7 +42,7 @@ async function household(secrets: { house: string; name: string; value: string; 
 }
 
 /** A source "vault" of plugin "vault" (its accounts by workspace), and the frame over it. */
-function frame(options: { accounts?: Map<string, string[]>; hidden?: (source: string, house: string) => boolean; timers?: SourceValuesDeps["timers"]; writeRetryMs?: { base: number; max: number } } = {}) {
+function frame(options: { accounts?: Map<string, string[]>; binding?: SourceValuesDeps["binding"]; timers?: SourceValuesDeps["timers"]; writeRetryMs?: { base: number; max: number } } = {}) {
   const directory = tempDir();
   const lines: string[] = [];
   const marks: { plugin: string; slot: string; value: string; expiresAt?: number }[] = [];
@@ -60,7 +60,7 @@ function frame(options: { accounts?: Map<string, string[]>; hidden?: (source: st
     log: { info: (text) => lines.push(`info: ${text}`), warn: (text) => lines.push(`warn: ${text}`) },
     mark: (plugin, slot, value, expiresAt) => marks.push({ plugin, slot, value, ...(expiresAt === undefined ? {} : { expiresAt }) }),
     now: () => now,
-    ...(options.hidden ? { hidden: options.hidden } : {}),
+    ...(options.binding ? { binding: options.binding } : {}),
     ...(options.timers ? { timers: options.timers } : {}),
     ...(options.writeRetryMs ? { writeRetryMs: options.writeRetryMs } : {}),
   });
@@ -376,17 +376,113 @@ test("a source is told to keep only the secrets some agent about to be placed ho
   expect(f.values.warnings()).toEqual(["secret play/gh: it names an account of Vault that is not this workspace's: requests that carry it are refused"]);
 });
 
-test("an earlier workspace's accounts of the same name, still to be deleted (hidden): never served, the source never asked to keep them, said", async () => {
+/** Bindings as `SourceAccounts.binding` gives them: a revision per account, moved by the test. */
+function bindings() {
+  const revisions = new Map<string, number>();
+  let workspace = 0;
+  return {
+    binding: (provider: { plugin: string; id: string }, house: string, secret: string, account: string) => `${house}@${workspace}/${provider.plugin}/${account}#${revisions.get(account) ?? 0}/${secret}`,
+    replace: (account: string) => revisions.set(account, (revisions.get(account) ?? 0) + 1),
+    remake: () => { workspace++; },
+  };
+}
+
+test("G1 v4.1: a source's secret's rules carry its binding; the gateway's keeper serves only that binding (a rule of another is ended); a literal rule never changes", async () => {
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }, { house: "work", name: "mine", value: "ghp_literal-0123456789", hosts: ["api.vault-fixture.com"] }]);
+  const plain = frame();
+  const literal = JSON.stringify(plain.apply(config).pets.flatMap((pet) => pet.credentials).filter((rule) => rule.secret === "secret.work.mine"));
+  const b = bindings();
+  const f = frame({ binding: b.binding });
+  const rules = f.apply(config).pets.flatMap((pet) => pet.credentials);
+  // The literal secret's rules: byte for byte what a frame without bindings makes.
+  expect(JSON.stringify(rules.filter((rule) => rule.secret === "secret.work.mine"))).toBe(literal);
+  expect(rules.filter((rule) => rule.secret === GH).map((rule) => rule.binding)).toEqual(["work@0/vault/acct-1#0/gh"]);
+  f.keeps[0]!.out.publish(REF, "vault-token-one-0123456789");
+  expect(f.values.outlook(GH, undefined, "work@0/vault/acct-1#0/gh")).toEqual({});
+  // A rule of another binding (none, or an earlier workspace's of that name): ended, never the file.
+  expect(f.values.outlook(GH)).toEqual({ ended: true });
+  expect(f.values.outlook(GH, undefined, "work@9/vault/acct-1#0/gh")).toEqual({ ended: true });
+});
+
+test("G1 v4.1: a request held for a renewal across a rebind (the secret moved to another account in one apply) is ended, never handed the new account's token", async () => {
+  const b = bindings();
+  const f = frame({ binding: b.binding });
   const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
-  const f = frame({ hidden: (source, house) => source === "vault" && house === "work" });
+  const old = f.apply(config).pets.flatMap((pet) => pet.credentials).find((rule) => rule.secret === GH)!.binding;
+  let finish!: () => void;
+  f.keeps[0]!.out.renewing(REF, new Promise<void>((resolve) => { finish = resolve; }));
+  const held = f.values.outlook(GH, new AbortController().signal, old) as { renewal?: Promise<void> };
+  expect(held.renewal).toBeDefined();
+  // The secret now names acct-2: the commit wakes the waiter, which asks again with its rule's binding.
+  const moved = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-2", hosts: ["api.vault-fixture.com"] }]);
+  f.apply(moved);
+  f.keeps.at(-1)!.out.publish({ ...REF, account: "acct-2" }, "vault-token-other-account-0123");
+  await held.renewal;
+  expect(f.values.outlook(GH, undefined, old)).toEqual({ ended: true });
+  finish();
+  // The new rule gets the new account's value.
+  const now = f.apply(moved).pets.flatMap((pet) => pet.credentials).find((rule) => rule.secret === GH)!.binding;
+  expect(now).not.toBe(old);
+  f.keeps.at(-1)!.out.publish({ ...REF, account: "acct-2" }, "vault-token-other-account-0123");
+  expect(f.values.outlook(GH, undefined, now)).toEqual({});
+});
+
+test("G1 v4.1: a value published for an earlier binding is never staged into a later apply, nor served; a workspace made again under its name gets nothing of its namesake's", async () => {
+  const b = bindings();
+  const f = frame({ binding: b.binding });
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
   f.apply(config);
-  expect(f.keeps[0]!.refs).toEqual([]);
+  f.keeps[0]!.out.publish(REF, "vault-token-namesake-0123456789");
+  expect(f.file(GH)).toBe("vault-token-namesake-0123456789");
+  // The workspace deleted and made again under its name, the same account id there: another binding.
+  b.remake();
+  const credentials = f.apply(config);
+  expect(credentials.secrets[GH]).toBeUndefined();
   expect(f.file(GH)).toBeUndefined();
-  expect(f.values.warnings()).toEqual(["secret work/gh: Vault still has to delete the accounts of an earlier workspace of this name: requests that carry it are refused"]);
-  // A check that throws hides too.
-  const g = frame({ hidden: () => { throw new Error("unreadable"); } });
-  g.apply(config);
-  expect(g.keeps[0]!.refs).toEqual([]);
+  const rule = credentials.pets.flatMap((pet) => pet.credentials).find((each) => each.secret === GH)!;
+  expect(f.values.outlook(GH, undefined, rule.binding)).toEqual({ none: true });
+});
+
+test("G1 v4.1: an account replaced (its key, its narrowing): a file of the earlier value is never served in place of a newer one whose write failed, though not expired", async () => {
+  const b = bindings();
+  const f = frame({ binding: b.binding, writeRetryMs: { base: 5, max: 20 } });
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const binding = f.apply(config).pets.flatMap((pet) => pet.credentials).find((rule) => rule.secret === GH)!.binding;
+  const out = f.keeps[0]!.out;
+  out.publish(REF, "vault-token-broad-0123456789", 1_000_000 + 3_600_000);
+  expect(f.file(GH)).toBe("vault-token-broad-0123456789");
+  const blocker = join(f.directory, `.${GH}.tmp`);
+  mkdirSync(blocker, { recursive: true });
+  try {
+    // A renewal whose write fails: the earlier file of this same account, still valid, is used meanwhile (M7).
+    out.publish(REF, "vault-token-broad-renewed-0123", 1_000_000 + 7_200_000);
+    expect(f.values.outlook(GH, undefined, binding)).toEqual({});
+    // The account narrowed (its form submitted again): its next value's write fails; the broader file is never served.
+    f.values.changing("vault", "vault", "work");
+    out.publish(REF, "vault-token-narrow-0123456789", 1_000_000 + 3_600_000);
+    expect(f.file(GH)).toBe("vault-token-broad-0123456789");
+    expect(f.values.outlook(GH, undefined, binding)).toEqual({ none: true });
+  } finally { rmSync(blocker, { recursive: true, force: true }); }
+  await Bun.sleep(60);
+  expect(f.file(GH)).toBe("vault-token-narrow-0123456789");
+  expect(f.values.outlook(GH, undefined, binding)).toEqual({});
+  f.values.stop();
+});
+
+test("m5: a file that leaves the rules in force keeps no record of the value it held; none at all once Household stops", async () => {
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const f = frame();
+  f.apply(config);
+  f.keeps[0]!.out.publish(REF, "vault-token-kept-0123456789");
+  const onDisk = (f.values as unknown as { onDisk: Map<string, unknown> }).onDisk;
+  expect([...onDisk.keys()]).toEqual([GH]);
+  f.apply(await household([]));
+  expect(onDisk.size).toBe(0);
+  f.apply(config);
+  f.keeps.at(-1)!.out.publish(REF, "vault-token-kept-again-0123456789");
+  expect(onDisk.size).toBe(1);
+  f.values.stop();
+  expect(onDisk.size).toBe(0);
 });
 
 test("a gateway file that could not be written after the commit is written again on its own once it can: no reload, no new value; said until then", async () => {

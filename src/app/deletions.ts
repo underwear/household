@@ -638,7 +638,8 @@ export interface RemovalDeps {
  * `intents`, to tell what became of each), and those removed from the config whose deletion waits for the owner's
  * confirmation (`unconfirmed`: the config change landed; the record that Household wrote it could not be kept).
  */
-export interface Removal { household: Household; deleting: string[]; intents?: { pet: string; id: string }[]; unconfirmed?: string[] }
+/** `deleted`: the workspace's own entry left household.yaml in this removal (never so for leftovers of one gone already). */
+export interface Removal { household: Household; deleting: string[]; intents?: { pet: string; id: string }[]; unconfirmed?: string[]; deleted?: true }
 
 const UNCONFIRMED = "the removal was saved in household.yaml, but Household could not record that it wrote it: confirm the deletion of its VM (Retry) or Forget";
 
@@ -647,12 +648,13 @@ const UNCONFIRMED = "the removal was saved in household.yaml, but Household coul
  * that Household wrote it failed (the edit landed), to undefined after keeping the proposals for the owner. Any other
  * failure drops the proposals (best effort: `settle` drops any left, the file being the text before) and throws.
  */
-async function editWithIntents(deps: RemovalDeps, items: RemovalItem[], edit: (options: { beforeWrite(evidence: ConfigEvidence): void; afterWrite(): void }) => Promise<Household>): Promise<{ household: Household; ids: string[] } | { unconfirmed: true }> {
+async function editWithIntents(deps: RemovalDeps, items: RemovalItem[], edit: (options: { beforeWrite(evidence: ConfigEvidence): void; afterWrite(): void }) => Promise<Household>, guard?: () => void): Promise<{ household: Household; ids: string[] } | { unconfirmed: true }> {
   let ids: string[] = [];
   let wrote = false;
   try {
     const household = await edit({
-      beforeWrite: (evidence) => { if (items.length) ids = deps.deletions.propose(items, evidence); },
+      // The caller's own check under the lock first (a refusal there proposes nothing, writes nothing).
+      beforeWrite: (evidence) => { guard?.(); if (items.length) ids = deps.deletions.propose(items, evidence); },
       afterWrite: () => { wrote = true; if (ids.length) deps.deletions.written(ids); },
     });
     return { household, ids };
@@ -760,7 +762,7 @@ export async function removeBot(deps: RemovalDeps, house: string, pet: string, f
  * it (its bots', its helpers', any kept) and every bot of it with no VM (its files go), inside the edit, then
  * confirmed. A workspace already gone from the config whose VMs are kept: those are deleted (the ones listed now).
  */
-export async function removeWorkspace(deps: RemovalDeps, house: string, files: FilesChoice): Promise<Removal> {
+export async function removeWorkspace(deps: RemovalDeps, house: string, files: FilesChoice, guard?: () => void): Promise<Removal> {
   return deps.exclusive(async () => {
     const configured = (await deps.config.load()).houses.find((each) => each.name === house);
     if (!configured) {
@@ -808,10 +810,10 @@ export async function removeWorkspace(deps: RemovalDeps, house: string, files: F
     // already, with this choice or another, gets a second one.
     for (const item of items) if (item.files) refuseSecond(deps, house, item.pet);
     await checkHomes(deps, house, items.filter((item) => item.files).map((item) => item.pet), files);
-    const edited = await editWithIntents(deps, items, (options) => deps.config.deleteHouse(house, options));
-    if ("unconfirmed" in edited) return { household: await deps.config.load(), deleting: [], unconfirmed: items.map((item) => item.pet) };
+    const edited = await editWithIntents(deps, items, (options) => deps.config.deleteHouse(house, options), guard);
+    if ("unconfirmed" in edited) return { household: await deps.config.load(), deleting: [], unconfirmed: items.map((item) => item.pet), deleted: true };
     deps.deletions.confirm(edited.ids);
-    return { household: edited.household, deleting: items.map((item) => item.pet), intents: items.map((item, index) => ({ pet: item.pet, id: edited.ids[index]! })) };
+    return { household: edited.household, deleting: items.map((item) => item.pet), intents: items.map((item, index) => ({ pet: item.pet, id: edited.ids[index]! })), deleted: true };
   });
 }
 

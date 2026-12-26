@@ -27,6 +27,7 @@ import { findHouse, petDisplay, type Household } from "../core/household";
 import { formatEndpoint } from "../core/network-policy";
 import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
+import { recordedSources } from "../infra/source-house-store";
 import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
 import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalLines, removeChannelLine, runMore } from "./commands";
@@ -179,6 +180,16 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
   if (open && !(await openInBrowser(link.url))) say("could not open a browser: open the link yourself");
 }
 
+/**
+ * A new workspace's name refused, offline (no daemon to ask), while the database's records say a workspace of that
+ * name was deleted keeping its credential source accounts; and when they can't be read: start Household first.
+ */
+function refuseOrphanedName(paths: Paths, name: string): void {
+  const recorded = recordedSources(paths.database, name);
+  if ("unknown" in recorded) throw new HouseholdError(`whether a workspace named ${name} left credential source accounts behind can't be told (${recorded.unknown}): start Household first (house start), then create it`);
+  if (recorded.sources.length) throw new HouseholdError(`a workspace named ${name} was deleted keeping its accounts of ${recorded.sources.join(", ")}: prune them first (start Household, then house secret source prune ${name}), or add the workspace back to household.yaml by hand to keep them`);
+}
+
 async function startOnboarding(paths: Paths, config: ConfigStore, registry: ChannelRegistry, withPlugins: () => Promise<BundledRead[]>, agents: HarnessMap): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
   const read = await withPlugins();
@@ -193,7 +204,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, registry: Chan
   const checks = () => new Map([...channelChecks(), ...registry.checks()]);
   const ref = (household: Household, house: string, index: number) => config.channelRef(household, house, index);
   await onboard({
-    terminal: consoleTerminal(), config, capacity: hostCapacity(),
+    terminal: consoleTerminal(), config, capacity: hostCapacity(), refuseName: (name) => refuseOrphanedName(paths, name),
     async checkBot(token, household, house, kind, chat) {
       // Whose bot it is and the workspace's other channels on it, from the config; then the daemon asks the messenger
       // (the bot, its Threaded Mode) and says its name.
@@ -536,7 +547,14 @@ async function main(argv: string[]): Promise<void> {
   if (command === "import" && values.abandon && args.length === 0) return abandon(paths, values.yes ?? false);
   if (command === "import" && args.length === 1 && !values.abandon) return restore(paths, args[0]!, values.force ?? false);
   if (command === "create" && args.length === 1) {
-    await config.createHouse(args[0]!);
+    // Through the daemon when it runs (refused there, under the config's lock, while orphans of the name exist); else
+    // offline, checked against its database read as it is (refused when that can't tell: start Household first).
+    if ((await callControl(paths.socket, "/status")) !== undefined) {
+      await api(paths, "POST", "/api/houses", { name: args[0] });
+      say(`workspace '${args[0]}' created`);
+      return;
+    }
+    await config.createHouse(args[0]!, { beforeWrite: () => refuseOrphanedName(paths, args[0]!) });
     say(`workspace '${args[0]}' created`);
     return notifyDaemon(paths);
   }

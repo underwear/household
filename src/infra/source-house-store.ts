@@ -1,42 +1,74 @@
-import type { Database } from "bun:sqlite";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import type { OwnerMigrations } from "./migration-registry";
 
 /*
- * Household's records of which workspaces each plugin's credential source has accounts in (G2), so a removed workspace's
- * accounts (a GitHub App's private keys among them) are deleted through their plugin, at once while it runs, else as soon
- * as it runs again; until then a workspace of the same name never sees them (`pending`). An optional owner of its own,
- * `source-host`: a Household that does not know it leaves its table alone, so a downgrade still opens the database.
- * Core's own version is never touched by it.
+ * Household's records for plugins' credential sources (G2, v4.1), an optional owner of its own, `source-host`: a
+ * Household that does not know it leaves its tables alone, so a downgrade still opens the database. Core's own version
+ * is never touched by it.
+ * - Tracking (`source_houses`): which workspace names each source has (or may have) accounts in, bound to the plugin
+ *   that keeps them (the storage owner) as well as the source's id. Written before the plugin's first possible write
+ *   for a name; cleared only after that same plugin listed no account there, whole and valid. A workspace is never
+ *   deleted while a record of it stands (but by the owner's "keep them"), and a name with one is never created.
+ * - Workspace revisions (`source_revisions`): per name, a random token replaced at every creation and deletion through
+ *   Household, so a request bound to one never lands on a workspace made again under its name. A name never created or
+ *   deleted through Household is at `INITIAL_REVISION` (nothing written for it); a row is never deleted, so no revision
+ *   is ever had twice.
+ * - Account revisions (`source_account_revisions`): per account, likewise, replaced each time the account is added,
+ *   replaced (its key, its narrowing) or removed, so consent and gateway bindings name the account as it was reviewed.
  */
 
 export const SOURCE_HOST_OWNER = "source-host";
 
-/** The owner's steps: append only. */
+/** The owner's steps: append only. Steps 2–5: the unreleased first table (with its queue of deletions) dropped, v4.1's made. */
 export const SOURCE_HOST_MIGRATIONS: readonly string[] = [
   `CREATE TABLE source_houses (
     source TEXT NOT NULL, house TEXT NOT NULL,
     pending INTEGER NOT NULL DEFAULT 0 CHECK (pending IN (0, 1)), created_at INTEGER NOT NULL,
     PRIMARY KEY (source, house));`,
+  "DROP TABLE source_houses",
+  `CREATE TABLE source_houses (
+    owner TEXT NOT NULL, source TEXT NOT NULL, house TEXT NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY (owner, source, house))`,
+  "CREATE TABLE source_revisions (house TEXT PRIMARY KEY, revision TEXT NOT NULL)",
+  `CREATE TABLE source_account_revisions (
+    owner TEXT NOT NULL, source TEXT NOT NULL, house TEXT NOT NULL, account TEXT NOT NULL, revision TEXT NOT NULL,
+    PRIMARY KEY (owner, source, house, account))`,
 ];
 
 export const sourceHostMigrations = (): OwnerMigrations => ({ owner: SOURCE_HOST_OWNER, migrations: SOURCE_HOST_MIGRATIONS });
 
-/** A workspace a source has (or had) accounts in; `pending`: the workspace was removed and they are still to be deleted. */
-export interface SourceHouse { source: string; house: string; pending: boolean; createdAt: number }
+/** A workspace name a source has (or may have) accounts in, and the plugin that keeps them. */
+export interface SourceTrack { owner: string; source: string; house: string; createdAt: number }
 
 export interface SourceHouseStore {
-  /** Whether its table is there at this Household's version (its migration ran, and no newer Household's left it). */
+  /** Whether its tables are there at this Household's version (its migrations ran, and no newer Household's left them). */
   readable(): boolean;
-  list(): SourceHouse[];
-  /** Source `source` has accounts in `house` (kept as it is when known). */
-  seen(source: string, house: string, at: number): void;
-  /** `house` was removed: its accounts of `source` are still to be deleted, and never shown meanwhile. */
-  markPending(source: string, house: string): void;
-  /** Its accounts of `source` deleted: nothing is kept of it. */
-  delete(source: string, house: string): void;
+  tracks(): SourceTrack[];
+  /** Plugin `owner`'s source `source` may have accounts in `house` from now on (kept as it is when known). */
+  track(owner: string, source: string, house: string, at: number): void;
+  /** Plugin `owner` listed no account of `source` in `house`, whole and valid: its record goes. */
+  untrack(owner: string, source: string, house: string): void;
+  /** Workspace name `house`'s revision now (`INITIAL_REVISION` while it never had one). Writes nothing. */
+  revision(house: string): string;
+  /** Every name's revision that is not `INITIAL_REVISION`, at once. */
+  revisions(): Map<string, string>;
+  /** A new revision for `house`, never one it had: resolves to it. */
+  bump(house: string): string;
+  /** Account `account`'s revision now (`INITIAL_REVISION` while it never had one). Writes nothing. */
+  accountRevision(owner: string, source: string, house: string, account: string): string;
+  /** The account was added, replaced or removed: a new revision. */
+  bumpAccount(owner: string, source: string, house: string, account: string): void;
 }
 
-interface Row { source: string; house: string; pending: number; created_at: number }
+/** The revision of a name or an account Household never created, deleted, added or removed: never one a bump makes. */
+export const INITIAL_REVISION = "0";
+
+/** A revision: random, never reused. */
+export const newRevision = (): string => randomBytes(12).toString("base64url");
+
+interface TrackRow { owner: string; source: string; house: string; created_at: number }
 
 /** The records in Household's database (owner `source-host`). */
 export class SqliteSourceHouseStore implements SourceHouseStore {
@@ -49,20 +81,78 @@ export class SqliteSourceHouseStore implements SourceHouseStore {
     return version === SOURCE_HOST_MIGRATIONS.length;
   }
 
-  list(): SourceHouse[] {
-    return this.db.query<Row, []>("SELECT source, house, pending, created_at FROM source_houses ORDER BY source, house").all()
-      .map((row) => ({ source: row.source, house: row.house, pending: row.pending === 1, createdAt: row.created_at }));
+  tracks(): SourceTrack[] {
+    return this.db.query<TrackRow, []>("SELECT owner, source, house, created_at FROM source_houses ORDER BY house, source, owner").all()
+      .map((row) => ({ owner: row.owner, source: row.source, house: row.house, createdAt: row.created_at }));
   }
 
-  seen(source: string, house: string, at: number): void {
-    this.db.run("INSERT INTO source_houses (source, house, pending, created_at) VALUES (?, ?, 0, ?) ON CONFLICT (source, house) DO NOTHING", [source, house, at]);
+  track(owner: string, source: string, house: string, at: number): void {
+    this.db.run("INSERT INTO source_houses (owner, source, house, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (owner, source, house) DO NOTHING", [owner, source, house, at]);
   }
 
-  markPending(source: string, house: string): void {
-    this.db.run("UPDATE source_houses SET pending = 1 WHERE source = ? AND house = ?", [source, house]);
+  untrack(owner: string, source: string, house: string): void {
+    this.db.run("DELETE FROM source_houses WHERE owner = ? AND source = ? AND house = ?", [owner, source, house]);
   }
 
-  delete(source: string, house: string): void {
-    this.db.run("DELETE FROM source_houses WHERE source = ? AND house = ?", [source, house]);
+  revision(house: string): string {
+    return this.db.query<{ revision: string }, [string]>("SELECT revision FROM source_revisions WHERE house = ?").get(house)?.revision ?? INITIAL_REVISION;
   }
+
+  revisions(): Map<string, string> {
+    return new Map(this.db.query<{ house: string; revision: string }, []>("SELECT house, revision FROM source_revisions").all().map((row) => [row.house, row.revision]));
+  }
+
+  bump(house: string): string {
+    const revision = newRevision();
+    this.db.run("INSERT INTO source_revisions (house, revision) VALUES (?, ?) ON CONFLICT (house) DO UPDATE SET revision = excluded.revision", [house, revision]);
+    return revision;
+  }
+
+  accountRevision(owner: string, source: string, house: string, account: string): string {
+    return this.db.query<{ revision: string }, [string, string, string, string]>("SELECT revision FROM source_account_revisions WHERE owner = ? AND source = ? AND house = ? AND account = ?").get(owner, source, house, account)?.revision ?? INITIAL_REVISION;
+  }
+
+  bumpAccount(owner: string, source: string, house: string, account: string): void {
+    this.db.run("INSERT INTO source_account_revisions (owner, source, house, account, revision) VALUES (?, ?, ?, ?, ?) ON CONFLICT (owner, source, house, account) DO UPDATE SET revision = excluded.revision", [owner, source, house, account, newRevision()]);
+  }
+}
+
+/** The same records held in memory (tests, and a Household with no database). */
+export class MemorySourceHouseStore implements SourceHouseStore {
+  private readonly rows = new Map<string, SourceTrack>();
+  private readonly names = new Map<string, string>();
+  private readonly accounts = new Map<string, string>();
+  readable(): boolean { return true; }
+  tracks(): SourceTrack[] { return [...this.rows.values()].sort((a, b) => a.house.localeCompare(b.house) || a.source.localeCompare(b.source) || a.owner.localeCompare(b.owner)); }
+  track(owner: string, source: string, house: string, at: number): void {
+    const key = `${owner}\n${source}\n${house}`;
+    if (!this.rows.has(key)) this.rows.set(key, { owner, source, house, createdAt: at });
+  }
+  untrack(owner: string, source: string, house: string): void { this.rows.delete(`${owner}\n${source}\n${house}`); }
+  revision(house: string): string { return this.names.get(house) ?? INITIAL_REVISION; }
+  revisions(): Map<string, string> { return new Map(this.names); }
+  bump(house: string): string { const revision = newRevision(); this.names.set(house, revision); return revision; }
+  accountRevision(owner: string, source: string, house: string, account: string): string { return this.accounts.get(`${owner}\n${source}\n${house}\n${account}`) ?? INITIAL_REVISION; }
+  bumpAccount(owner: string, source: string, house: string, account: string): void { this.accounts.set(`${owner}\n${source}\n${house}\n${account}`, newRevision()); }
+}
+
+/**
+ * The sources with a record of accounts in workspace name `house`, read from the database at `path` without writing
+ * (a command with no daemon to ask): none when there is no database yet, or its records are from before they were
+ * bound to plugins (those builds' accounts are deleted before their plugin next runs); `unknown` when it can't tell
+ * (it can't be opened or read, its log among it, or a newer Household's).
+ */
+export function recordedSources(path: string, house: string): { sources: string[] } | { unknown: string } {
+  if (!existsSync(path)) return { sources: [] };
+  let db: Database;
+  try { db = new Database(path, { readonly: true }); } catch { return { unknown: "its database can't be opened" }; }
+  try {
+    if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'owner_versions'").get()) return { sources: [] };
+    const version = db.query<{ version: number }, [string]>("SELECT version FROM owner_versions WHERE owner = ?").get(SOURCE_HOST_OWNER)?.version ?? 0;
+    if (version > SOURCE_HOST_MIGRATIONS.length) return { unknown: "its database is a newer Household's" };
+    if (version < 3) return { sources: [] };
+    return { sources: db.query<{ source: string }, [string]>("SELECT DISTINCT source FROM source_houses WHERE house = ? ORDER BY source").all(house).map((row) => row.source) };
+  } catch {
+    return { unknown: "its database can't be read" };
+  } finally { db.close(); }
 }

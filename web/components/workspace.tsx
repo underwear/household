@@ -14,12 +14,13 @@ import { SideworkerProfiles } from "./sideworker-profiles";
 import { SkillsPage } from "./skills";
 import { NETWORK_PRESETS, type NetworkPreset } from "../../src/core/network-presets";
 import { useEffect, useState } from "react";
-import { api, outOfDate, OUT_OF_DATE, type WorkspaceView, type KeyView, type MeView, type WriteView } from "../api";
+import { api, outOfDate, OUT_OF_DATE, type WorkspaceView, type KeyView, type MeView, type WriteView, type WorkspaceAccountsView } from "../api";
 import { workspacePath, navigate, type WorkspaceTab } from "../router";
 import { ChannelsPage } from "./channels";
 import { ChatPage } from "./chat";
 import { useDialog, type DialogSpec } from "./dialog";
-import { SelectField, TextField } from "./fields";
+import { ChoiceList, SelectField, TextField } from "./fields";
+import { accountsLine } from "../../src/core/secret-sources";
 import { Cluster, Page, Panel, Section, Stack } from "./layout";
 import { BotsPage, type Capacity } from "./bots";
 import { WorkspaceOverviewPage } from "./workspace-overview";
@@ -307,15 +308,39 @@ function DeleteSection({ house, refresh, notify }: DeleteProps) {
   );
 }
 
-/** Deleting a workspace: one choice for all its bots' files, keeping them (archived) preselected. */
+/**
+ * Deleting a workspace: one choice for all its bots' files, keeping them (archived) preselected; and while a credential
+ * source (a GitHub App) has accounts in it, what becomes of them: removed first (exactly those listed as the dialog
+ * opened), or kept as orphans (a workspace of its name can't be created until they are pruned). The deletion is bound
+ * to the workspace as the dialog read it.
+ */
 export function DeleteWorkspaceDialog({ house, onClose, onDeleted }: { house: WorkspaceView; onClose: () => void; onDeleted: (warning: string | undefined) => Promise<void> }) {
   const evicted = house.pets.map((pet) => pet.display);
+  const [view, setView] = useState<WorkspaceAccountsView | undefined>();
+  const [accounts, setAccounts] = useState<"remove" | "keep">("remove");
+  useEffect(() => { void api.workspaceAccounts(house.name).then(setView, () => setView(undefined)); }, [house.name]);
+  const held = view ? view.sources.filter((each) => each.accounts.length) : [];
+  const count = held.reduce((sum, each) => sum + each.accounts.length, 0);
+  const unknown = view?.unknown ?? [];
+  const choice = held.length || unknown.length ? (unknown.length ? "keep" : accounts) : undefined;
+  const more = view && choice ? (
+    <>
+      <p className="hint danger">Credential source accounts of this workspace: {accountsLine({ sources: held, unknown })}.</p>
+      {unknown.length > 0
+        ? <p className="hint">{unknown.map((each) => `${each.label}'s can't be listed now (${each.why})`).join("; ")}: turn {unknown.length === 1 ? "its plugin" : "their plugins"} on to remove them first, or delete the workspace keeping them as orphans.</p>
+        : <ChoiceList label="Its accounts" value={accounts} onChange={(value) => setAccounts(value as "remove" | "keep")} options={[
+          { value: "remove", label: `Remove its ${count} account${count === 1 ? "" : "s"}, then delete`, description: "What their plugins keep for them (a private key, say) is deleted first; the workspace goes only once none is left." },
+          { value: "keep", label: "Delete anyway, keep them as orphans", description: "They stay, listed under Plugins, until you delete them there; a workspace of this name can't be created meanwhile." },
+        ]} />}
+    </>
+  ) : undefined;
   return <DeleteWithFilesDialog
     plural
     title={`Delete workspace ${house.name}?`}
     body={`${evicted.length > 0 ? `Deletes ${evicted.join(", ")}: their` : "Its bots'"} VMs and Docker disks, memory, scheduled tasks, queued messages and pending approvals go, so bots added later under their names start empty.`}
     confirmLabel="Delete workspace"
+    more={more}
     onClose={onClose}
-    onConfirm={async (files) => onDeleted(await written(api.deleteWorkspace(house.name, files)))}
+    onConfirm={async (files) => onDeleted(await written(api.deleteWorkspace(house.name, files, view, choice)))}
   />;
 }

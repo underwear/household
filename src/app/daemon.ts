@@ -127,7 +127,7 @@ import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reserva
 import { SubscriptionKeys } from "./subscription-keys";
 import { SourceValues } from "./source-values";
 import { orphanLines, SourceAccounts } from "./source-accounts";
-import type { SourceHouseStore } from "../infra/source-house-store";
+import { INITIAL_REVISION, type SourceHouseStore } from "../infra/source-house-store";
 import { coalesced } from "./coalesced";
 import { configKeys, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { SourceSignins } from "./source-signins";
@@ -916,9 +916,6 @@ export async function startDaemon(deps: DaemonDeps) {
   let liveSubscriptionTokens: () => string[] = () => [];
   // The values plugins' credential sources keep for workspace secrets now (`SourceValues.values`), once it exists below.
   let liveSourceValues: () => string[] = () => [];
-  // Whether a source's accounts in a workspace are an earlier one's of that name still to be deleted, once its frame
-  // exists below (fail-closed until then: nothing is served before it).
-  let sourceAccountsHidden: (source: string, house: string) => boolean = () => true;
   /** The web chat's press key (`pressState`): this daemon's, made once at its start, never kept. */
   const chatStateKey = new Uint8Array(randomBytes(32));
   /** Starts a harness that stopped inside its running VM again (`HarnessWatch`); made once the services it asks are. */
@@ -1069,13 +1066,19 @@ export async function startDaemon(deps: DaemonDeps) {
   liveSubscriptionTokens = () => subscriptionKeys.tokens();
   // The values of workspace secrets plugins' credential sources keep (p4-design.md §5.2): staged for the gateway, each
   // redacted as it comes, withdrawn at once when its plugin's run ends.
+  // The binding of a source's secret (its workspace, account and secret as they are now: G1 v4.1), once the accounts'
+  // frame exists below; until then none can be told, and none is served.
+  let sourceBinding: (provider: { plugin: string; id: string }, house: string, secret: string, account: string) => string = () => { throw new HouseholdError("not ready"); };
+  // Every workspace name's revision as the config was last applied (`reconcile`): a secret of a workspace made again
+  // under its name is never merged into what its earlier namesake's bots still run with (`applySecrets`).
+  let appliedRevisions = new Map<string, string>();
   const sourceValues = new SourceValues({
     directory: paths.gatewaySecretsDir,
+    binding: (provider, house, secret, account) => sourceBinding(provider, house, secret, account),
     sources: () => plugins.credentialSources(),
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
     mark: (plugin, slot, value, expiresAt) => plugins.markFor(plugin, slot, value, expiresAt),
     seen: (value) => secretsSeen.remember([value]),
-    hidden: (source, house) => sourceAccountsHidden(source, house),
   });
   liveSourceValues = () => sourceValues.values();
   /** Ends every source's sign-ins under way. */
@@ -1307,7 +1310,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
-      ...(() => { const lines = orphanLines(sourceAccounts.orphans((appliedHousehold?.houses ?? []).map(({ name }) => name))); return lines.length ? { orphanedSourceAccounts: lines } : {}; })(),
+      ...(() => { const lines = appliedHousehold ? orphanLines(sourceAccounts.orphans(appliedHousehold.houses.map(({ name }) => name))) : []; return lines.length ? { orphanedSourceAccounts: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
       ...(() => { const lines = [...harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning), ...reservedVariableClashes(agents, appliedHousehold?.houses ?? []).map(reservedVariableWarning)]; return lines.length ? { variableClashes: lines } : {}; })(),
@@ -1443,7 +1446,7 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     // Plugins' credential sources (p4-design.md §5.2): their values count once each is on, and go the moment its run ends.
     // A removed workspace's accounts of its sources are deleted first, before they count as on (G2).
-    credentialSources: { register: async (plugin) => { await sourceAccounts.registered(plugin); sourceValues.register(plugin); }, ended: (plugin, how) => sourceValues.ended(plugin, how) },
+    credentialSources: { register: (plugin) => sourceValues.register(plugin), ended: (plugin, how) => sourceValues.ended(plugin, how) },
   });
   pluginConnectors = new PluginConnectors({
     kinds: () => plugins.connectorKinds(), bindings: connectorBindings, writes: connectorWrites, gate: revocations, files: connectorOptions.files, incarnation: incarnationOf,
@@ -1466,7 +1469,6 @@ export async function startDaemon(deps: DaemonDeps) {
   connectorWrites.describeOperations((provider, operation) => plugins.connectorKinds().find((each) => each.kind === provider)?.described?.operations.find((each) => each.id === operation)?.description);
   // The accounts of plugins' credential sources (G2, p4-design.md §5.3): added by a source's form, listed, removed; no
   // bots or access of their own (a secret names one, and its placeholder goes to whom the secret says).
-  sourceAccountsHidden = (source, house) => sourceAccounts.hidden(source, house);
   const sourceAccounts = new SourceAccounts({
     sources: () => plugins.credentialSources(),
     mark: (plugin, slot, value) => plugins.markFor(plugin, slot, value),
@@ -1476,9 +1478,11 @@ export async function startDaemon(deps: DaemonDeps) {
     log: (line) => events.info(line),
     ...(records.sourceHouses ? { houses: records.sourceHouses } : {}),
     ...(records.checkpoint ? { checkpoint: () => records.checkpoint?.() } : {}),
-    // Asked only to refuse an add to a workspace not in the config: never to delete anything.
-    houseExists: (house) => config.withCurrent((household) => household.houses.some(({ name }) => name === house)),
+    // Asked only to refuse an add to a workspace not in the config (or no longer the one asked of): never to delete anything.
+    houseExists: (house, guard) => config.withCurrent((household) => { guard?.(); return household.houses.some(({ name }) => name === house); }),
+    changing: (plugin, source, house) => sourceValues.changing(plugin, source, house),
   });
+  sourceBinding = (provider, house, secret, account) => sourceAccounts.binding(provider, house, secret, account);
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
@@ -1810,9 +1814,6 @@ export async function startDaemon(deps: DaemonDeps) {
     // connector meanwhile all the same (`revocations`).
     for (const connector of connectors) connector.setHouses(live);
     pluginConnectors?.setHouses(live);
-    // The accounts of workspaces deleted through Household whose deletion is still queued (their plugin failed to, or was
-    // off) tried again. Nothing here decides a workspace is gone: no config read ever deletes an account.
-    void sourceAccounts.follow().catch(() => undefined);
     // The tool providers that failed asked again: a connector made or working again since offers its tools at once.
     agentHandle?.retry();
   };
@@ -1870,11 +1871,19 @@ export async function startDaemon(deps: DaemonDeps) {
     const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
     const applied = (house: House) => (appliedHousehold?.houses.find(each => each.name === house.name)?.secrets ?? []).filter(secret => (house.secrets ?? []).some(each => same(each, secret)));
     const latest = { ...written, houses: written.houses.map(house => pausedReason(house, written) === undefined ? house : { ...house, secrets: applied(house) }) };
-    const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
+    // A workspace deleted and made again under its name since the config was last applied (its revision moved): its new
+    // secrets are never merged into its earlier namesake's bots, still placed. They get none until the full reload this
+    // queues places the new one's.
+    // Records that can't be read: no workspace is created or deleted through Household meanwhile (both refuse), so none moved.
+    let revisions: Map<string, string> | undefined;
+    try { revisions = sourceAccounts.revisions(); } catch { revisions = undefined; }
+    const remade = new Set(revisions ? appliedHousehold.houses.filter((house) => (revisions.get(house.name) ?? INITIAL_REVISION) !== (appliedRevisions.get(house.name) ?? INITIAL_REVISION)).map((house) => house.name) : []);
+    if (remade.size) void applyConfig().catch(() => undefined);
+    const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: remade.has(house.name) ? [] : latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
     // Each agent placed keeps what it runs on; only its secrets follow the config (none for one that left it).
     const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house)).placed;
     // One kept as it is (its harness not working) is not in `refreshed`: it keeps those of its secrets its config still has as they were.
-    const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? (keptNow.some((each) => same(each, pet)) ? keptSecrets(pet, latest.houses.find((house) => house.name === pet.house)) : []) }));
+    const wanted = placed.map(pet => ({ ...pet, secrets: remade.has(pet.house) ? [] : refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? (keptNow.some((each) => same(each, pet)) ? keptSecrets(pet, latest.houses.find((house) => house.name === pet.house)) : []) }));
     await applyPlacement(household, wanted);
     appliedHousehold = household;
     seeConfig(household);
@@ -2508,6 +2517,10 @@ export async function startDaemon(deps: DaemonDeps) {
       // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
       const before = new Set(deletions.active().map((intent) => intent.id));
       readCount++;
+      // Every workspace's revision taken before the config is read: one made again after this is never taken for the one
+      // this read applies (a later `applySecrets` sees it moved).
+      const revisionsBefore = (): Map<string, string> => { try { return sourceAccounts.revisions(); } catch { return new Map(); } };
+      let revisionsRead = revisionsBefore();
       let { household: written, digest } = await config.loadWithDigest();
       lastRead = written;
       seeConfig(written);
@@ -2518,6 +2531,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const pluginChanges = await plugins.reconcile(written.plugins);
       for (const line of pluginChanges) events.info(line);
       if (pluginChanges.length) {
+        revisionsRead = revisionsBefore();
         ({ household: written, digest } = await config.loadWithDigest());
         lastRead = written;
         seeConfig(written);
@@ -2749,6 +2763,7 @@ export async function startDaemon(deps: DaemonDeps) {
       crons?.setTimezone(timezone);
       plugins.timezoneChanged();
       appliedHousehold = household;
+      appliedRevisions = revisionsRead;
       seeConfig(household);
       heldHouses = holding;
       events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);
@@ -3345,7 +3360,7 @@ export async function startDaemon(deps: DaemonDeps) {
       }, {
         guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers),
         // A sign-in's key, or an owner's secret a plugin's credential source keeps: whether a value is coming.
-        tokenComing: (secret, signal) => { const key = keyOfSecret(secret); return key === undefined ? sourceValues.outlook(secret, signal) : subscriptionKeys.outlook(key, signal); },
+        tokenComing: (secret, signal, binding) => { const key = keyOfSecret(secret); return key === undefined ? sourceValues.outlook(secret, signal, binding) : subscriptionKeys.outlook(key, signal); },
       });
       // The core's servers are bound: from here plugins may listen (never on a core port).
       ports.coreBound();

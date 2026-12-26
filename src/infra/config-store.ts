@@ -294,9 +294,17 @@ export class ConfigStore {
   }
 
   /** `work` with the config as it is now, under its lock: for what must derive from the current config, never a snapshot. */
-  async withCurrent<T>(work: (household: Household) => T): Promise<T> {
+  /**
+   * `conclusive`: the read can tell a workspace is not there: the file is there, with a workspaces section (a missing or
+   * blank file, or a bare `houses:`, parses as none, and is no proof that any is gone).
+   */
+  async withCurrent<T>(work: (household: Household, read: { conclusive: boolean }) => T): Promise<T> {
     await mkdir(dirname(this.path), { recursive: true });
-    return withFileLock(this.canonicalPath(), async () => work((await this.read()).household));
+    return withFileLock(this.canonicalPath(), async () => {
+      const { doc, household, text } = await this.read();
+      const houses = text.trim() ? doc.get("houses", true) : undefined;
+      return work(household, { conclusive: isMap(houses) });
+    });
   }
 
   /**
@@ -633,12 +641,13 @@ export class ConfigStore {
     }, dryRun);
   }
 
-  async createHouse(name: string): Promise<Household> {
+  /** `options.beforeWrite`: run under the lock once the edit holds, before it is written (a refusal there writes nothing). */
+  async createHouse(name: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       assertCanCreateHouse(household, name);
       // Nothing beyond what its pets' agents need (the app adds those hosts); the owner extends `allow`.
       setIn(doc, ["houses", name], doc.createNode({ resources: DEFAULT_WORKSPACE_RESOURCES, network: { allow: [] } }));
-    });
+    }, false, options);
   }
 
   /** Removes the house with its pets from the config. Their VMs are deleted only when Household removes it (app/deletions.ts records that); after an edit alone they are stopped and kept. */
@@ -700,7 +709,7 @@ export class ConfigStore {
    * `TYPED_SOURCE_MARKER`), or comes from a source's account (`from`, checked by the caller against the accounts that
    * source has in this workspace): then the value is that account's marker, and none may be typed.
    */
-  async addSecret(houseName: string, name: string, fields: SecretFields, { from, dryRun = false, variableProblem }: { from?: { source: string; account: string }; dryRun?: boolean; variableProblem?: VariableProblem } = {}): Promise<Household> {
+  async addSecret(houseName: string, name: string, fields: SecretFields, { from, dryRun = false, variableProblem, edit }: { from?: { source: string; account: string }; dryRun?: boolean; variableProblem?: VariableProblem; edit?: EditOptions } = {}): Promise<Household> {
     return this.edit((doc, household) => {
       assertName("secret", name);
       // A variable a harness sets or keeps, said in its own words (naming the harness) before the config's check.
@@ -714,7 +723,7 @@ export class ConfigStore {
       if (!value || !fields.hosts?.length || !fields.env) throw new HouseholdError("a secret needs a value, at least one host and a variable");
       setIn(doc, ["houses", houseName, "secrets", name], doc.createNode({ value, hosts: fields.hosts.map((host) => host.trim()), env: fields.env.trim() }));
       setFields(doc, ["houses", houseName, "secrets", name], { header: fields.header?.trim().toLowerCase() === DEFAULT_SECRET_HEADER ? null : fields.header, note: fields.note, onlyForCapabilities: fields.onlyForCapabilities });
-    }, dryRun);
+    }, dryRun, edit);
   }
 
   /**

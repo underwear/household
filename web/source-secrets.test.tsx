@@ -18,7 +18,7 @@ const FIELDS = [
 const SOURCE: SourceSummary = {
   id: "github-app", label: "GitHub App", plugin: "github-app", pluginLabel: "GitHub App", hosts: ["api.github.com", "github.com"],
   flows: [{ kind: "form", label: "Add an installation of your GitHub App", fields: FIELDS }],
-  accounts: [{ id: "2000002", account: "acme (installation 2000002)", secrets: ["gh"] }, { id: "2000003", account: "beta (installation 2000003)", secrets: [], trouble: "GitHub refused a token: HTTP 500" }],
+  accounts: [{ id: "2000002", account: "acme (installation 2000002)", secrets: ["gh"] }, { id: "2000003", account: "beta (installation 2000003)", secrets: [], trouble: "GitHub refused a token: HTTP 500" }], revision: "r1",
 };
 
 test("Add from a source: the workspace's accounts to choose, or a new one by its form; the secret's name, variable and the source's hosts", () => {

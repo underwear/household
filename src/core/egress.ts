@@ -70,6 +70,12 @@ export interface CredentialRule {
    * missing is a 403.
    */
   managed?: true;
+  /**
+   * An owner's secret a credential source keeps: the binding its value was resolved for (its workspace, account and
+   * secret as they are now; G1 v4.1). Its keeper is asked with it, and a rule of another binding (a request held across
+   * a change) gets nothing. Only on such a rule: no other's bytes change.
+   */
+  binding?: string;
 }
 
 export interface SubjectRule {

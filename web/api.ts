@@ -9,10 +9,8 @@ import type { ConnectFlowView, FlowView, PluginConnectionView } from "../src/cor
 export type { ConnectFlowView, FlowView, PluginConnectionView };
 import type { FormField } from "../src/core/plugin";
 export type { FormField };
-import type { SecretSourceView, SourceAccountView, SourceSummary } from "../src/core/secret-sources";
-export type { SecretSourceView, SourceAccountView, SourceSummary };
-import type { OrphanedSourceAccounts } from "../src/app/source-accounts";
-export type { OrphanedSourceAccounts };
+import type { AccountsOutcome, SecretSourceView, SourceAccountView, SourceSummary, WorkspaceAccountsView } from "../src/core/secret-sources";
+export type { AccountsOutcome, SecretSourceView, SourceAccountView, SourceSummary, WorkspaceAccountsView };
 import type { HouseInbox as WorkspaceInbox, InboxView } from "../src/core/house-inboxes";
 export type { WorkspaceInbox, InboxView };
 export interface PreviewView { id: string; house: string; pet: string; port: number; title: string; status: "pending" | "opening" | "active"; url?: string; expires_at?: string; requested_at: string }
@@ -140,7 +138,7 @@ export interface SecretFields {
    * A new secret whose value comes from a plugin's credential source (no value then): one of its accounts the workspace
    * has, or a new one by its form (`fields`), added only once the secret checks.
    */
-  from?: { source: string; account: string } | { source: string; fields: Record<string, unknown> };
+  from?: { source: string; revision: string; account: string } | { source: string; revision: string; fields: Record<string, unknown> };
 }
 
 /** The session is gone (expired, signed out elsewhere, never was). */
@@ -298,8 +296,14 @@ export const api = {
   me: () => call<MeView>("GET", "/api/me"),
   houses: () => call<WorkspaceView[]>("GET", "/api/houses"),
   createWorkspace: (name: string) => call<WriteView>("POST", "/api/houses", { name }),
-  /** Deletes the workspace and its bots; `files`: what becomes of the bots' home folders (archived, or deleted). */
-  deleteWorkspace: (name: string, files: FilesChoice) => call<WriteView>("DELETE", `${housePath(name)}?files=${files}`),
+  /**
+   * Deletes the workspace and its bots; `files`: what becomes of the bots' home folders (archived, or deleted). Bound to
+   * its accounts' view (`view.revision`); `accounts`: its credential source accounts removed first (exactly those the
+   * view lists: its consent), or kept as orphans. Refused while it has some and neither is said.
+   */
+  deleteWorkspace: (name: string, files: FilesChoice, view?: WorkspaceAccountsView, accounts?: "remove" | "keep") => call<WriteView>("DELETE", `${housePath(name)}?${[`files=${files}`, ...(view ? [`revision=${encodeURIComponent(view.revision)}`] : []), ...(accounts ? [`accounts=${accounts}`] : []), ...(accounts === "remove" && view ? [`consent=${encodeURIComponent(view.consent)}`] : [])].join("&")}`),
+  /** A workspace's credential source accounts, read now: what deleting it concerns. */
+  workspaceAccounts: (name: string) => call<WorkspaceAccountsView>("GET", `${housePath(name)}/source-accounts`),
   /** Bots' VMs kept, stopped, since the bots left household.yaml by hand, and those being deleted. */
   keptVms: () => call<KeptVmView[]>("GET", "/api/kept-vms"),
   /** Deletes the kept VM listed (`vm`), never a bot of the config; refused when it is not that VM any more. */
@@ -373,8 +377,9 @@ export const api = {
   /** The plugins' credential sources, with their accounts in the workspace (a GitHub App's installations). */
   secretSources: (house: string) => call<SourceSummary[]>("GET", `/api/houses/${encodeURIComponent(house)}/sources`),
   /** The accounts of credential sources in workspaces no longer in household.yaml (removed by hand), and their deletion. */
-  sourceOrphans: () => call<OrphanedSourceAccounts[]>("GET", "/api/sources/orphans"),
-  pruneSourceOrphans: (house: string) => call<{ pruned: number }>("DELETE", `/api/sources/orphans/${encodeURIComponent(house)}`),
+  sourceOrphans: () => call<WorkspaceAccountsView[]>("GET", "/api/sources/orphans"),
+  /** Exactly the accounts `orphan` lists (its consent): refused once they changed. */
+  pruneSourceOrphans: (orphan: WorkspaceAccountsView) => call<AccountsOutcome>("DELETE", `/api/sources/orphans/${encodeURIComponent(orphan.house)}?consent=${encodeURIComponent(orphan.consent)}`),
   removeSourceAccount: (house: string, source: string, account: string) => call<{ removed: boolean }>("DELETE", `/api/houses/${encodeURIComponent(house)}/sources/${encodeURIComponent(source)}/accounts/${encodeURIComponent(account)}`),
   addSecret: (house: string, name: string, secret: SecretFields) => call<{ secrets: SecretView[]; paused?: string }>("POST", `/api/houses/${encodeURIComponent(house)}/secrets`, { name, ...secret }),
   updateSecret: (house: string, name: string, secret: Partial<SecretFields>) => call<{ secrets: SecretView[]; paused?: string }>("PATCH", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`, secret),

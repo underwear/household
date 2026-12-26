@@ -94,7 +94,7 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
             // One request: Household checks the secret before it adds or changes the account. If the account went in but
             // the secret did not, its words say so; the list is read again, so the secret alone can be added from it.
             try {
-              written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, fields: given } });
+              written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, revision: source.revision, fields: given } });
             } catch (error) {
               // The account went in but the secret did not: it is chosen now and the form (its key) cleared, so the next
               // try adds only the secret, from it, with no new token minted.
@@ -109,7 +109,7 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
             // The key is not kept here once it is sent.
             setFields(initialFields(form.fields));
           } else {
-            written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, account } });
+            written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, revision: source.revision, account } });
           }
           await saved(name.trim(), written.paused);
           onClose();

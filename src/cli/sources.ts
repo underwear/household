@@ -1,7 +1,7 @@
 import { HouseholdError } from "../core/errors";
 import { hostsOutside } from "../core/secrets";
 import type { FormField } from "../core/plugin";
-import type { SourceSummary } from "../core/secret-sources";
+import { accountsLine, type AccountsOutcome, type SourceSummary, type WorkspaceAccountsView } from "../core/secret-sources";
 import type { Paths } from "../infra/paths";
 import type { SecretView } from "../app/web-views";
 import { api } from "./commands";
@@ -31,8 +31,9 @@ export const SOURCE_USAGE = `  house secret add <workspace> <name> --from <sourc
                                  remove an account: what its plugin keeps for it (a private key) is deleted at once;
                                  refused while a secret uses it
   house secret source prune <workspace>
-                                 delete the accounts of a workspace that left household.yaml by hand (house doctor
-                                 lists them; deleting a workspace through Household deletes its accounts by itself)`;
+                                 delete the accounts of a workspace name that is not in household.yaml (deleted keeping
+                                 them, or removed by hand; house doctor lists them): exactly those listed now. A
+                                 workspace of that name can't be created through Household until they are pruned`;
 
 export interface SourceValues {
   from: string;
@@ -134,7 +135,7 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   const secret = { name, env: values.env, ...(hosts?.length ? { hosts } : {}), ...(values.header ? { header: values.header } : {}), ...(values.note ? { note: values.note } : {}) };
   if (values.account !== undefined) {
     if (values.set?.length) throw new UsageError("--set is for a new account's form: leave out --account to add one");
-    await api<{ secrets: SecretView[] }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, { ...secret, from: { source: source.id, account: values.account } });
+    await api<{ secrets: SecretView[] }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, { ...secret, from: { source: source.id, revision: source.revision, account: values.account } });
     return [`secret '${house}/${name}' added: its value from ${source.label} account ${values.account}; bots get a placeholder in ${values.env} from their next VM`, ...warning];
   }
   const form = source.flows[0];
@@ -143,12 +144,21 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   const fields = await formFields(form.fields, values.set ?? [], io);
   // One request: the daemon checks the secret before it adds or changes the account, and says so if the account went in
   // but the secret did not (with how to add only the secret).
-  const answer = await api<{ secrets: SecretView[]; account?: { account: string; label: string } }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, { ...secret, from: { source: source.id, fields } });
+  // Bound to the workspace as it was fetched, before anything was asked: one deleted or made again meanwhile refuses it.
+  const answer = await api<{ secrets: SecretView[]; account?: { account: string; label: string } }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, { ...secret, from: { source: source.id, revision: source.revision, fields } });
   const made = answer.account;
   return [
     ...(made ? [`${source.label} account ${made.account} (${made.label}) added to workspace '${house}'`] : []),
     `secret '${house}/${name}' added: its value from ${source.label}${made ? ` account ${made.account}` : ""}; bots get a placeholder in ${values.env} from their next VM`,
     ...warning,
+  ];
+}
+
+/** What a removal of accounts did, line by line, exactly. */
+export function outcomeLines(outcome: AccountsOutcome): string[] {
+  return [
+    outcome.removed.length ? `removed ${outcome.removed.map((one) => `${one.source} ${inline(one.account)}`).join(", ")}` : "no account was removed",
+    ...(outcome.left && (outcome.left.sources.some((each) => each.accounts.length) || outcome.left.unknown.length) ? [`left: ${inline(accountsLine(outcome.left))}`] : []),
   ];
 }
 
@@ -166,8 +176,11 @@ export async function runSecretSources(paths: Paths, args: readonly string[]): P
     return true;
   }
   if (verb === "prune" && house && args.length === 2) {
-    const { pruned } = await api<{ pruned: number }>(paths, "DELETE", `/api/sources/orphans/${enc(house)}`);
-    say(pruned ? `the source accounts of workspace '${house}' (no longer in the config) are deleted` : `workspace '${house}' had no source accounts left`);
+    // Exactly the accounts listed now (their consent): one added, replaced or removed meanwhile refuses the prune.
+    const orphan = (await api<WorkspaceAccountsView[]>(paths, "GET", "/api/sources/orphans")).find((each) => each.house === house);
+    if (!orphan) { say(`no credential source accounts of a workspace '${house}' that is not in the config`); return true; }
+    say(`pruning ${accountsLine(orphan)}`);
+    for (const line of outcomeLines(await api<AccountsOutcome>(paths, "DELETE", `/api/sources/orphans/${enc(house)}?consent=${enc(orphan.consent)}`))) say(line);
     return true;
   }
   if (verb === "rm" && house && source && account && args.length === 4) {

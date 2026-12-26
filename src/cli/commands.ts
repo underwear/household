@@ -9,6 +9,7 @@ import { keptVmLine, outcomeLine, type KeptVm } from "../app/deletions";
 import type { WriteView } from "../app/web-views";
 import { runOutcome, type CronJob, type CronRun } from "../core/cron";
 import { credentialDates } from "../core/credentials";
+import { accountsLine, type WorkspaceAccountsView } from "../core/secret-sources";
 import { HouseholdError } from "../core/errors";
 import type { MemoryEntry, MemoryPage } from "../plugins/memory/api-types.ts";
 import { storageRows, type MetricSample } from "../core/metrics";
@@ -27,9 +28,12 @@ import { createInterface } from "node:readline/promises";
  */
 
 export const MORE_USAGE = `  house workspace show <workspace>             a workspace: its bots and their state, channels, owners, allowlist and temporary access
-  house workspace delete <workspace> --keep-files|--delete-files
+  house workspace delete <workspace> --keep-files|--delete-files [--remove-accounts|--keep-accounts]
                                  delete a workspace and its bots, as \`house bot remove\` does each (one choice for
-                                 all their files); asked on a terminal when neither is given
+                                 all their files); asked on a terminal when neither is given. Refused while a credential
+                                 source (a GitHub App) has accounts in it: --remove-accounts removes exactly those listed
+                                 now, then deletes it; --keep-accounts deletes it and keeps them as orphans (house secret
+                                 source prune deletes them later; a workspace of that name can't be created meanwhile)
   house workspace revoke <workspace> <host[:port]>  end a bot's temporary access to a host
   house workspace budget <workspace> [--cpus <n>] [--memory <GiB>]
                                  its CPU and memory for all its VMs: what its bots reserve, what sideworkers and scouts
@@ -106,6 +110,8 @@ export interface MoreValues {
   problems?: boolean;
   "keep-files"?: boolean;
   "delete-files"?: boolean;
+  "remove-accounts"?: boolean;
+  "keep-accounts"?: boolean;
   cpus?: string;
   memory?: string;
   json?: boolean;
@@ -142,8 +148,10 @@ export async function filesChoice(flags: Pick<MoreValues, "keep-files" | "delete
  * What a removal's answer says, line by line, as it is: `done` first (what changed in the config, true either way),
  * then each VM's and disk's outcome; waiting behind a reload, only that.
  */
-export function removalLines(done: string, house: string, answer: Pick<WriteView, "queued" | "applying" | "outcomes" | "deleting" | "later" | "laterPlugins">): string[] {
+export function removalLines(done: string, house: string, answer: Pick<WriteView, "queued" | "applying" | "outcomes" | "deleting" | "later" | "laterPlugins" | "accounts">): string[] {
   if (answer.queued) return ["waiting for the reload under way: the removal runs right after it (`house kept` and `house logs` say how it went)"];
+  // Its credential source accounts removed first: exactly which.
+  if (answer.accounts?.removed.length) return [`credential source accounts removed: ${answer.accounts.removed.map((one) => `${one.source} ${one.account}`).join(", ")}`, ...removalLines(done, house, { ...answer, accounts: undefined })];
   const later = answer.laterPlugins?.length ? laterLines(answer.laterPlugins) : answer.later?.length ? [laterLine(answer.later.map((label) => ({ label })))] : [];
   if (answer.outcomes?.length) return [done, ...answer.outcomes.map((outcome) => outcomeLine(house, outcome)), ...later];
   if (answer.applying) return [done, "its VM and Docker disk are being deleted (`house kept` says how it goes)", ...later];
@@ -490,9 +498,24 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
   if (command === "show" && args.length === 1) return showHouse(paths, a!).then(() => true);
   if (command === "workspace" && a === "budget" && args.length === 2) return budget(paths, b!, values).then(() => true);
   if (command === "delete" && args.length === 1) {
+    if (values["remove-accounts"] && values["keep-accounts"]) throw new UsageError("--remove-accounts or --keep-accounts, not both");
+    // Its credential source accounts as they are now: the deletion is bound to this view (its revision), and removes
+    // exactly these (its consent), or keeps them, as the owner says.
+    const view = await api<WorkspaceAccountsView>(paths, "GET", `${housePath(a!)}/source-accounts`);
+    let accounts = values["remove-accounts"] ? "remove" : values["keep-accounts"] ? "keep" : undefined;
+    const held = view.sources.some((each) => each.accounts.length) || view.unknown.length > 0;
+    if (held && accounts === undefined && consoleAsking().interactive) {
+      say(`workspace '${a}' has credential source accounts: ${accountsLine(view)}`);
+      const answer = (await consoleAsking().ask("Remove them first, or keep them as orphans (deleted later with house secret source prune)? [r]emove/[k]eep/[c]ancel: ")).trim().toLowerCase();
+      if (answer === "r" || answer === "remove") accounts = "remove";
+      else if (answer === "k" || answer === "keep") accounts = "keep";
+      else throw new HouseholdError("nothing was deleted");
+    }
+    if (accounts === "remove" && view.sources.some((each) => each.accounts.length)) say(`removing ${accountsLine({ sources: view.sources.filter((each) => each.accounts.length), unknown: [] })}, then the workspace`);
     const files = await filesChoice(values, `its bots'`);
-    const answer = await api<WriteView>(paths, "DELETE", `${housePath(a!)}?files=${files}`);
-    for (const line of removalLines(`workspace '${a}' deleted`, a!, answer)) say(line);
+    const query = [`files=${files}`, `revision=${enc(view.revision)}`, ...(accounts ? [`accounts=${accounts}`] : []), ...(accounts === "remove" ? [`consent=${enc(view.consent)}`] : [])].join("&");
+    const answer = await api<WriteView>(paths, "DELETE", `${housePath(a!)}?${query}`);
+    for (const line of removalLines(`workspace '${a}' deleted${accounts === "keep" && held ? " (its credential source accounts kept as orphans: house secret source prune deletes them)" : ""}`, a!, answer)) say(line);
     return true;
   }
   if (command === "revoke" && args.length === 2) {

@@ -209,6 +209,10 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
               if (stranger) throw ctx.lib.userError(`installation ${installationId} is on ${login}, not ${stranger.slice(0, 40)}: its tokens reach only ${login}'s repositories`);
               const token = await mint(draft, signal);
               const account: Account = { ...draft, label: login ? `${login} (installation ${installationId})` : `installation ${installationId} of App ${appId}` };
+              // Past Household's deadline (the owner was told it may have been added): nothing is kept, so a form that came
+              // too late never replaces an installation, or adds one after the owner looked again.
+              if (signal?.aborted) throw ctx.lib.userError(`installation ${installationId} was not added: Household stopped waiting for it`);
+              // Kept at once, within this call (never later): Household's turn for the workspace ends when this resolves.
               accounts.put(account, new Date(clock.now()).toISOString());
               // A replaced key: the old one's slots let go (redacted an hour more); what is stored now always marked.
               if (before && before.privateKey !== privateKey) releaseKey(before);

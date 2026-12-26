@@ -401,6 +401,8 @@ export interface WriteView {
    * why. Its bots wait until that is fixed.
    */
   paused?: string;
+  /** A workspace deleted after its credential source accounts were removed: exactly which (`AccountsOutcome`). */
+  accounts?: import("../core/secret-sources").AccountsOutcome;
 }
 
 /** A device sign-in started, as the old routes answer it (TODO(v0.24): goes with them): where to go and the code to enter there. */

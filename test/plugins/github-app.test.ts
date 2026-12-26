@@ -10,7 +10,10 @@ import { archivedPlugins, secretHolders } from "../../src/app/export";
 import { bundledPlugins } from "../../src/app/plugins";
 import manifest from "../../src/plugins/github-app/package.json" with { type: "json" };
 import { JWT_BACKDATE_S, JWT_LIFETIME_S, keyParts, privateKeyProblem } from "../../src/plugins/github-app/jwt.ts";
-import { TABLE } from "../../src/plugins/github-app/store.ts";
+import { migrations as accountMigrations, TABLE } from "../../src/plugins/github-app/store.ts";
+import { githubAppSource } from "../../src/plugins/github-app/source.ts";
+import { HouseholdError } from "../../src/core/errors";
+import type { PluginContext } from "../../src/core/plugin";
 import { tempDir } from "../helpers";
 import { APP_ID, appKey, GitHubFake, githubKit, INSTALLATION, settle, type GitHubKit } from "./github-app-kit";
 
@@ -121,7 +124,7 @@ test("a form GitHub refuses keeps nothing, and says why in GitHub's words withou
   expect(kit.github.mints().length).toBe(mintsBefore);
   // The installation's own account, in any case: taken.
   expect((await kit.add("work", form(pem, { repositories: "ACME/web" }))).account).toBe(INSTALLATION);
-  await kit.accounts.remove("github-app", "work", INSTALLATION, []);
+  await kit.remove("work", INSTALLATION);
   const sent = kit.github.received.length;
   for (const [fields, words] of [
     [form(pem, { appId: "12a" }), "the App ID is a number GitHub shows (digits only)"],
@@ -156,7 +159,7 @@ test("tokens for the secrets that name an account: published at once, renewed at
   kit.github.gate = new Promise<void>((resolve) => { release = resolve; });
   await kit.clock.advance(1000);
   expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
-  expect(kit.values.outlook("secret.work.gh")).toEqual({});
+  expect(kit.outlook("secret.work.gh")).toEqual({});
   release();
   kit.github.gate = undefined;
   await settle();
@@ -181,7 +184,7 @@ test("renewing: with no token yet (Household started again), a request needing t
   kit.github.gate = new Promise<void>((resolve) => { release = resolve; });
   await kit.apply();
   // The first keep mints, and tells the gateway it is renewing: a request is held for it, not refused.
-  const outlook = kit.values.outlook("secret.work.gh", new AbortController().signal) as { none?: true; renewal?: Promise<void> };
+  const outlook = kit.outlook("secret.work.gh", new AbortController().signal) as { none?: true; renewal?: Promise<void> };
   expect(outlook.none).toBe(true);
   expect(outlook.renewal).toBeInstanceOf(Promise);
   let over = false;
@@ -193,7 +196,7 @@ test("renewing: with no token yet (Household started again), a request needing t
   await settle();
   expect(over).toBe(true);
   expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(2));
-  expect(kit.values.outlook("secret.work.gh")).toEqual({});
+  expect(kit.outlook("secret.work.gh")).toEqual({});
 });
 
 test("a failed renewal: said on the account, tried again every 5 minutes, the token it has kept until it expires; then a new one, the trouble gone", async () => {
@@ -234,7 +237,7 @@ test("removing an account deletes its key at once: no row, no key in a backup ma
   await secretFrom(kit, "work", "gh");
   await kit.apply();
   expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
-  await kit.accounts.remove("github-app", "work", INSTALLATION, []);
+  await kit.remove("work", INSTALLATION);
   expect(kit.file("secret.work.gh")).toBeUndefined();
   expect(kit.values.values()).toEqual([]);
   const db = new Database(kit.database, { readonly: true });
@@ -268,7 +271,7 @@ test("a backup of a Household that used it lists it as holding secrets (its data
   await kit.add("work", form(pem));
   const copy = join(tempDir(), "copy.db");
   snapshotDatabase(kit.database, copy);
-  expect(archivedPlugins(copy, bundledPlugins()).find((plugin) => plugin.id === "github-app")).toEqual({ id: "github-app", version: "1.0.0", source: "bundled", dataVersion: 1 });
+  expect(archivedPlugins(copy, bundledPlugins()).find((plugin) => plugin.id === "github-app")).toEqual({ id: "github-app", version: "1.0.0", source: "bundled", dataVersion: 2 });
   expect(secretHolders(archivedPlugins(copy, bundledPlugins()), bundledPlugins())).toEqual(["github-app"]);
   // Its key travels in the copy, as household.yaml's secrets travel in the archive.
   expect(readFileSync(copy).toString("latin1")).toContain(keyParts(pem)[2]!);
@@ -407,4 +410,78 @@ test("an account's key replaced, alone or by two forms at once: what is stored s
   await expect(kit.add("work", form(appKey().pem))).rejects.toThrow("HTTP 401");
   await kit.clock.advance(2 * 60 * 60_000);
   expect(kit.host.redactMarked(part(stored))).toBe("[redacted]");
+});
+
+test("v4.1 (3): its data's step 2 deletes the rows of the unreleased builds before Household kept its records: none is ever kept that Household doesn't know of", async () => {
+  kit = await githubKit({ enabled: false });
+  // As such a build left it: its table at step 1, an installation and its key in it.
+  const raw = new Database(kit.database);
+  raw.run("INSERT INTO owner_versions (owner, version) VALUES ('github-app', 1) ON CONFLICT (owner) DO UPDATE SET version = 1");
+  raw.run(`CREATE TABLE ${TABLE} (workspace TEXT NOT NULL, id TEXT NOT NULL, app_id TEXT NOT NULL, installation_id TEXT NOT NULL, private_key TEXT NOT NULL, repositories TEXT NOT NULL, permissions TEXT NOT NULL, label TEXT NOT NULL, added TEXT NOT NULL, PRIMARY KEY (workspace, id))`);
+  raw.run(`INSERT INTO ${TABLE} VALUES ('lab', '7', '1', '7', '-----BEGIN RSA PRIVATE KEY-----QA-ERA', '[]', '{}', 'qa', 'then')`);
+  raw.close();
+  await kit.host.reconcile({ "github-app": { enabled: true } });
+  const db = new Database(kit.database, { readonly: true });
+  try {
+    expect(db.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${TABLE}`).get()!.n).toBe(0);
+    expect(db.query<{ version: number }, []>("SELECT version FROM owner_versions WHERE owner = 'github-app'").get()!.version).toBe(2);
+  } finally { db.close(); }
+  expect(kit.accounts.summaries("lab", [])[0]!.accounts).toEqual([]);
+});
+
+test("v4 (5): a form past Household's deadline keeps nothing: its signal is checked right before the installation is kept, so a late one never replaces an installation in use", async () => {
+  // The plugin's own code over a stub `ctx`: its storage an in-memory table, GitHub a fetch that ignores the signal and
+  // answers the mint only once Household's deadline has passed (the signal fired).
+  const db = new Database(":memory:");
+  for (const step of accountMigrations) db.run(step as string);
+  const storage = {
+    run: (sql: string, params: unknown[] = []) => ({ changes: db.run(sql, params as never[]).changes }),
+    query: (sql: string) => { const statement = db.query(sql); return { get: (...params: unknown[]) => statement.get(...(params as never[])) as never, all: (...params: unknown[]) => statement.all(...(params as never[])) as never, run: (...params: unknown[]) => ({ changes: statement.run(...(params as never[])).changes }) }; },
+    transaction: <T>(fn: () => T) => db.transaction(fn)(),
+  };
+  const controller = new AbortController();
+  const ctx = {
+    storage, signal: new AbortController().signal,
+    lib: { userError: (message: string) => new HouseholdError(message) },
+    log: { info: () => {}, warn: () => {}, error: () => {} },
+    secrets: { mark: () => {}, release: () => {} },
+    timers: { timeout: () => () => {} },
+    net: { fetch: async (url: string, init: { method: string }) => {
+      if (init.method === "GET") return new Response(JSON.stringify({ account: { login: "acme" } }), { status: 200 });
+      controller.abort();
+      return new Response(JSON.stringify({ token: "ghs_late-token-0123456789", expires_at: new Date(Date.now() + 3_600_000).toISOString() }), { status: 201 });
+    } },
+  } as unknown as PluginContext;
+  const source = githubAppSource(ctx, { now: () => Date.now(), timeout: () => () => {} });
+  const { pem } = appKey();
+  await expect(source.flows.form!.submit!({ house: "work", fields: form(pem), signal: controller.signal })).rejects.toThrow(`installation ${INSTALLATION} was not added: Household stopped waiting for it`);
+  expect(source.accounts("work")).toEqual([]);
+  // Without the deadline passed: kept.
+  const fresh = new AbortController();
+  const ok = githubAppSource({ ...ctx, net: { fetch: async (url: string, init: { method: string }) => (init.method === "GET" ? new Response(JSON.stringify({ account: { login: "acme" } }), { status: 200 }) : new Response(JSON.stringify({ token: "ghs_token-0123456789", expires_at: new Date(Date.now() + 3_600_000).toISOString() }), { status: 201 })) } } as unknown as PluginContext, { now: () => Date.now(), timeout: () => () => {} });
+  expect((await ok.flows.form!.submit!({ house: "work", fields: form(pem), signal: fresh.signal })).connection).toBe(INSTALLATION);
+  db.close();
+});
+
+test("v4.1 (4): every write of its accounts is made within Household's call, before it resolves: none after (its storage written only while a submit or a disconnect runs)", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  const writes: string[] = [];
+  const rows = () => { const read = new Database(kit!.database, { readonly: true }); try { return read.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${TABLE}`).get()!.n; } finally { read.close(); } };
+  const added = kit.add("work", form(pem));
+  expect(rows()).toBe(0);
+  await added;
+  writes.push(`after add: ${rows()}`);
+  // Timers, renewals and reloads after it: no write.
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  await kit.clock.advance(RENEW_AFTER_MS + 1000);
+  await settle();
+  writes.push(`after renewal: ${rows()}`);
+  await kit.remove("work", INSTALLATION, []);
+  writes.push(`after remove: ${rows()}`);
+  await kit.clock.advance(RETRY_AFTER_MS * 2);
+  await settle();
+  writes.push(`later: ${rows()}`);
+  expect(writes).toEqual(["after add: 1", "after renewal: 1", "after remove: 0", "later: 0"]);
 });

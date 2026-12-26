@@ -62,7 +62,7 @@ export interface InterceptorOptions {
    * coming; an owner's secret a credential source keeps, before its file is read at all, whether its keeper has a value
    * for it now (what it holds in memory wins over a file left behind). None given: one may be (503).
    */
-  tokenComing?: (secret: string, signal: AbortSignal) => TokenOutlook;
+  tokenComing?: (secret: string, signal: AbortSignal, binding?: string) => TokenOutlook;
   /** The longest a request is held for a renewal under way (default 5 s). */
   holdMs?: number;
 }
@@ -209,13 +209,13 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             // one is under way (bounded), then asked and read once more; still none, 503 with when to try again. Never
             // sent with the placeholder, never with anything else in its place.
             const hold = new AbortController();
-            const outlook = options.tokenComing?.(credential.secret, hold.signal) ?? {};
+            const outlook = options.tokenComing?.(credential.secret, hold.signal, credential.binding) ?? {};
             const ended = (said: TokenOutlook) => refuse("elsewhere" in said && said.elsewhere ? SOURCE_NOT_FOR_HOST : SOURCE_UNAVAILABLE);
             if ("ended" in outlook) { hold.abort(); return ended(outlook); }
             value = outlook.none ? undefined : options.readSecret(credential.secret);
             if (value === undefined && outlook.renewal) {
               await held([outlook.renewal], hold);
-              const after = options.tokenComing?.(credential.secret, hold.signal) ?? {};
+              const after = options.tokenComing?.(credential.secret, hold.signal, credential.binding) ?? {};
               if ("ended" in after) return ended(after);
               value = after.none ? undefined : options.readSecret(credential.secret);
             }

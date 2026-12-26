@@ -375,6 +375,8 @@ interface Activation {
   connectorsRegistered?: true;
   /** Its credential sources are registered (`PluginHostDeps.credentialSources.register` called). */
   sourcesRegistered?: true;
+  /** Settles at its generation's finish (its storage closed): what core's frame holds a workspace's turn for at most. */
+  finished?: Promise<void>;
   /** Its harnesses as core runs them (`harnessAdapters`): one adapter per harness for the activation. */
   harnesses?: Map<string, AgentAdapter>;
   /**
@@ -2798,11 +2800,21 @@ export class PluginHost {
           ...(this.keptWords(entry.id) ? { keeps: this.keptWords(entry.id) } : {}),
           ...(described ? { described } : {}),
           active: on && contribution !== undefined && activation?.sourcesRegistered === true,
-          ...(activation && on ? { generation: activation.gen.id } : {}), ...(contribution ? { contribution } : {}),
+          ...(activation && on ? { generation: activation.gen.id, finished: this.finishedOf(activation) } : {}), ...(contribution ? { contribution } : {}),
           run: <T>(what: string, fn: () => T, ms?: number): T => this.runSource(entry, what, fn, ms),
         };
       });
     });
+  }
+
+  /** When `activation` has finished (its storage closed): one promise per activation. */
+  private finishedOf(activation: Activation): Promise<void> {
+    if (!activation.finished) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      activation.gen.onFinish(() => resolve());
+      activation.finished = promise;
+    }
+    return activation.finished;
   }
 
   /** `SourceProvider.run`: `fn` as the plugin's code under its activation now; a promise within `ms`; its failure degrading it. */

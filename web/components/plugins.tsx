@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, ApiError, type ConnectorPendingView, type OrphanedSourceAccounts, type PluginSettingsView, type PluginView } from "../api";
+import { api, ApiError, type ConnectorPendingView, type WorkspaceAccountsView, type PluginSettingsView, type PluginView } from "../api";
 import { checkSettings, issueWords, settingFromText, type SettingField } from "../../src/core/plugin-settings";
 import { outboundWords } from "../../src/core/plugin";
+import { accountsLine } from "../../src/core/secret-sources";
 import { useDialog } from "./dialog";
 import { Fold, SelectField, Switch, TextField } from "./fields";
 import { Section } from "./layout";
@@ -300,30 +301,36 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
 }
 
 /**
- * The accounts of credential sources (a GitHub App's) in workspaces that left household.yaml by hand: Household never
- * deletes them on a config read, so they are listed here, each to delete on the owner's word.
+ * The accounts of credential sources (a GitHub App's) in workspace names that are not in household.yaml (deleted
+ * keeping them, or removed by hand): Household never deletes them on a config read, so they are listed here, each
+ * name's to delete on the owner's word, exactly those listed. A workspace of that name can't be created meanwhile.
  */
 export function SourceOrphans({ notify, confirm }: { notify: (text: string, warning?: boolean) => void; confirm: ReturnType<typeof useDialog>["open"] }) {
-  const [orphans, setOrphans] = useState<OrphanedSourceAccounts[]>([]);
+  const [orphans, setOrphans] = useState<WorkspaceAccountsView[]>([]);
   const load = useCallback(() => api.sourceOrphans().then(setOrphans, () => setOrphans([])), []);
   useEffect(() => void load(), [load]);
   if (!orphans.length) return null;
-  const prune = (house: string) => confirm({
-    title: `Delete the accounts of workspace ${house}?`,
-    body: `Workspace ${house} is no longer in household.yaml. What its plugins keep for its accounts (a private key, say) is deleted at once.`,
+  const prune = (orphan: WorkspaceAccountsView) => confirm({
+    title: `Delete the accounts of workspace ${orphan.house}?`,
+    body: `Workspace ${orphan.house} is not in household.yaml. What its plugins keep for these accounts (a private key, say) is deleted at once: ${accountsLine(orphan)}.${orphan.unknown.length ? " Those that can't be listed now are left." : ""}`,
     confirmLabel: "Delete",
     danger: true,
-    onConfirm: async () => { await api.pruneSourceOrphans(house); notify(`The accounts of workspace ${house} were deleted`); await load(); },
+    onConfirm: async () => {
+      const outcome = await api.pruneSourceOrphans(orphan);
+      const left = outcome.left && (outcome.left.sources.some((each) => each.accounts.length) || outcome.left.unknown.length);
+      notify(`${outcome.removed.length ? `Deleted ${outcome.removed.map((one) => `${one.source} ${one.account}`).join(", ")}` : "No account was deleted"}${left ? `; left: ${accountsLine(outcome.left!)}` : ""}`, Boolean(left));
+      await load();
+    },
   });
   return (
     <div className="stack gap-2">
-      <p className="hint danger">Accounts of workspaces removed by hand, not through Household:</p>
+      <p className="hint danger">Accounts of workspaces that are not in household.yaml (deleted keeping them, or removed by hand):</p>
       <ul className="stack gap-2">
-        {[...new Set(orphans.map((each) => each.house))].map((house) => (
-          <li key={house}>
-            <span className="strong">{house}</span>{" "}
-            <span className="muted">{orphans.filter((each) => each.house === house).map((each) => `${each.label}${each.accounts ? `: ${each.accounts.join(", ")}` : ""}`).join("; ")}</span>{" "}
-            <button type="button" className="text-btn plain text-link danger" onClick={() => prune(house)}>Delete</button>
+        {orphans.map((orphan) => (
+          <li key={orphan.house}>
+            <span className="strong">{orphan.house}</span>{" "}
+            <span className="muted">{accountsLine(orphan)}</span>{" "}
+            <button type="button" className="text-btn plain text-link danger" onClick={() => prune(orphan)}>Delete</button>
           </li>
         ))}
       </ul>

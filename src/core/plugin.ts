@@ -500,7 +500,16 @@ export interface SourceOut {
   renewing(ref: SourceRef, underway: Promise<void> | undefined): void;
 }
 
-/** A credential source as `activate` gives it (grant `credential-source`): its accounts, its flows, and what it keeps. */
+/**
+ * A credential source as `activate` gives it (grant `credential-source`): its accounts, its flows, and what it keeps.
+ *
+ * Its accounts change only within the call that asks it (G2 v4.1): its form's `submit` and `disconnect` make every
+ * write of their accounts (what its storage keeps of them) before their promise settles, never from a timer, a renewal
+ * or a continuation after it. Household holds the workspace's turn until the call settles (or the plugin's activation
+ * finished, its storage closed), and keeps a record of the workspace before the call begins: a write after that would
+ * land on whatever runs next, unseen. A `submit` checks its `signal` right before it commits (it fires at Household's
+ * deadline, once the owner was told the account may have been added), and keeps nothing once it has fired.
+ */
 export interface CredentialSourceContribution {
   id: string;
   /** The handlers of the flows it described (`DescribedCredentialSource.connect`). */
