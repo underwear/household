@@ -80,6 +80,8 @@ export interface LedgerOptions {
   addVersion?: number;
   /** Its `entries.add` request differs on every call (a build that is not deterministic). */
   nondeterministic?: true;
+  /** Its `entries.add` request carries this clock's reading (`Date.now()`, say): the same twice within its tick. */
+  stamp?: () => number;
   /** Its activate fails while set (read at each activation). */
   failActivate?: boolean;
   /** Its recheck waits on this when set (a decision held in its check). */
@@ -106,7 +108,7 @@ function descriptors(lib: PluginLib, options: LedgerOptions = {}): ApprovalOpera
       preview: (content) => ({ kind: "change", where: "Ledger", action: "Add an entry", facts: [{ label: "Text", value: (content as { text: string }).text }], shown: ["text"] }),
       request: (content, seed) => ({
         method: "POST", url: "https://api.ledger-fixture.com/entries", body: JSON.stringify({ text: (content as { text: string }).text, idempotency: seed }),
-        ...(options.requestSalt ? { salt: options.requestSalt } : {}), ...(options.nondeterministic ? { call: ++calls } : {}),
+        ...(options.requestSalt ? { salt: options.requestSalt } : {}), ...(options.nondeterministic ? { call: ++calls } : {}), ...(options.stamp ? { at: options.stamp() } : {}),
       }),
     },
     {

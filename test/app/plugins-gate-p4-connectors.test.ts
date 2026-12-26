@@ -1,20 +1,21 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { cpSync, writeFileSync } from "node:fs";
+import { cpSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runConnectors } from "../../src/cli/connectors";
 import type { DashboardLink } from "../../src/app/daemon";
 import type { ConnectorBindingStore } from "../../src/infra/connector-binding-store";
 import { callControl } from "../../src/infra/control-socket";
 import type { PluginContext } from "../../src/core/plugin";
-import { waitFor } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 import { LedgerService, ledgerBundled, type LedgerOptions } from "../plugins/fixture-connector";
 import { FAKE_HARNESS, FIXTURE, FIXTURE_CONNECTION, householdFixture, type HouseholdFixture } from "./household-fixture";
-import { bundledFiles } from "../../src/app/plugins";
+import { bundledFiles, bundledPlugins } from "../../src/app/plugins";
+import { RELEASE_BUILD_ENV, releaseBuildArgv } from "../../scripts/release-build-flags";
 import { VERSION } from "../../src/app/version";
 import { pinOf } from "../../src/core/approval-records";
 import { pluginsDir } from "../../src/app/plugin-host";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
-import { localPlugin } from "./plugins-gate-fixture";
+import { localPlugin, thisMinor } from "./plugins-gate-fixture";
 import { CONNECTOR_MARK } from "../../src/core/connector-lists";
 import { connectorRecordFindings } from "../../src/app/doctor";
 import type { StatusReport } from "../../src/app/daemon";
@@ -31,6 +32,7 @@ import {
  */
 
 const WAIT = 5_000;
+const REPO = join(import.meta.dir, "..", "..");
 const at = `/api/houses/${FIXTURE.house}/connectors/ledger`;
 
 /** The daemon with Ledger on, and a browser signed in to its admin (`house dashboard`'s link). */
@@ -857,3 +859,183 @@ test("Narrowing (M3): a workspace removed with Google on has its accounts forgot
   expect(g.f.read((store) => store.connectorBindings.pending("google"))).toEqual([]);
   await daemon.stop();
 }, 90_000);
+
+/** The gate's daemon with the Ledger fixture plugin added to Household's own (`options` its build's quirks), on. */
+async function withLedger(g: ConnectorGate, service: LedgerService, options: LedgerOptions = {}) {
+  const seen = g.lines.length;
+  const daemon = await run(g, { bundled: [...bundledPlugins(), ledgerBundled(service, options)] });
+  await waitFor(() => g.lines.slice(seen).some((line) => line.includes("plugin Ledger plugin (ledger 1.0.0) is on")), GATE_WAIT);
+  return daemon;
+}
+/** A Ledger account (its form flow) for `pet`, with Ask me first: its connection. */
+async function ledgerFor(g: ConnectorGate, pet: string = A, writePolicy = "approval") {
+  const made = (await g.f.api("POST", `/api/houses/${FIXTURE.house}/connectors/ledger/flows`, { flow: "form", fields: { apiKey: "ledger-api-key-0123456789" }, pets: [pet], writePolicy }))!.body as { connection: string };
+  return made.connection;
+}
+const ledgerRecords = (g: ConnectorGate) => g.f.read((store) => store.approvals.list().filter((each) => each.provider === "connector:ledger"));
+
+test("Determinism heuristic: a request built with a counter is refused as it is asked, nothing waits, the plugin degraded; one built with the clock, asked within its tick, waits, and is caught as it is carried out (rebuilt otherwise): not done, nothing sent", async () => {
+  const g = await connectorGate();
+  const service = new LedgerService();
+  let daemon = await withLedger(g, service, { nondeterministic: true });
+  const connection = await ledgerFor(g);
+  const counted = await g.request(A, "ledger", connection, "entries.add", { text: "counted" }, "det-counter");
+  expect(counted.text).toContain("is not the same twice, so it can't be put to the owner. Nothing was done.");
+  // Nothing waits for the owner, and no card was ever made of it.
+  expect(ledgerRecords(g).map((each) => [each.state, each.cards.length])).toEqual([["cancelled", 0]]);
+  expect((await g.plugins()).find((each) => each.id === "ledger")).toMatchObject({ state: "degraded" });
+  await daemon.stop();
+  // The clock's reading: the same while the change is asked (within one tick), another by the time it is carried out.
+  let tick = 1_000;
+  daemon = await withLedger(g, service, { stamp: () => tick });
+  const asked = g.request(A, "ledger", connection, "entries.add", { text: "stamped" }, "det-clock");
+  await waitFor(() => ledgerRecords(g).some((each) => each.state === "pending"), GATE_WAIT);
+  const record = ledgerRecords(g).find((each) => each.state === "pending");
+  tick = 1_001;
+  expect((await approve(g, record!.id))!.status).toBe(200);
+  await waitFor(() => !["pending", "executing"].includes(recordOf(g.f, record!.id).state), GATE_WAIT);
+  // Its claim rebuilt the request: not what the owner was asked to send, so not done.
+  expect(recordOf(g.f, record!.id)).toMatchObject({ state: "cancelled", detail: "The Ledger plugin changed since you were asked; nothing was done; ask again." });
+  expect(service.sent).toEqual([]);
+  expect((await asked).text).not.toContain("\"done\":true");
+  await daemon.stop();
+}, 60_000);
+
+test("Lock keys: a plugin's lock key is stored prefixed with its kind and blocks a second card for it; Google's legacy key (gmail-draft:) from main is byte-equal and still blocks a second card for the same draft", async () => {
+  const g = await connectorGate();
+  const service = new LedgerService();
+  const daemon = await withLedger(g, service);
+  // B's (A has main's four changes waiting already).
+  const connection = await ledgerFor(g, B);
+  void g.request(B, "ledger", connection, "entries.add", { text: "once:x" }, "lock-1");
+  await waitFor(() => ledgerRecords(g).some((each) => each.state === "pending"), GATE_WAIT);
+  expect(ledgerRecords(g).map((each) => each.lockKey)).toEqual(["connector:ledger/once/once:x"]);
+  expect((await g.request(B, "ledger", connection, "entries.add", { text: "once:x" }, "lock-2")).text).toContain("That entry is already waiting for the owner.");
+  expect(ledgerRecords(g)).toHaveLength(1);
+  // Main's draft, carried over: its key as main wrote it; a second card for it refused.
+  expect(recordOf(g.f, WAITING.draft)).toMatchObject({ state: "pending", lockKey: DRAFT_LOCK });
+  const again = await g.request(A, "google", FIXTURE_CONNECTION, "gmail.drafts.send", { id: "draft-7" }, "lock-draft");
+  expect(again.text).toContain("A card to send this draft is already waiting for the owner's answer");
+  expect(g.f.read((store) => store.approvals.list().filter((each) => each.provider === "connector:google" && each.state === "pending"))).toHaveLength(4);
+  await daemon.stop();
+}, 60_000);
+
+test("Policy, binding, result cap: read only refuses a change before anything is asked of the provider; Ask me first waits; Full access goes at once; a bot not bound is refused; a read past the kind's result cap is refused with words; Gmail's recipient check refuses under Ask me first and Full access alike", async () => {
+  const g = await connectorGate();
+  const daemon = await run(g);
+  // Main's changes waiting refused first: A asks for more here.
+  for (const id of Object.values(WAITING)) expect((await g.f.api("POST", `/api/approvals/${id}/decision`, { decision: "deny", fingerprint: recordOf(g.f, id).fingerprint }))!.status).toBe(200);
+  const sends = () => g.providers.google.calls.filter((call) => call.url.includes("/messages/send")).length;
+  // Read only (To Do's, set so): refused, nothing asked of Microsoft.
+  expect((await g.access("microsoft", MICROSOFT_CONNECTION, [A], "disabled"))!.status).toBe(200);
+  const asked = g.providers.microsoft.calls.length;
+  expect((await g.request(A, "microsoft", MICROSOFT_CONNECTION, "todo.lists.create", { displayName: "Gate" })).text).toContain("isError");
+  expect(g.providers.microsoft.calls.length).toBe(asked);
+  // Full access: at once.
+  expect((await g.access("microsoft", MICROSOFT_CONNECTION, [A], "auto"))!.status).toBe(200);
+  g.providers.microsoft.api = () => Response.json({ id: "list-1", displayName: "Gate" });
+  expect((await g.request(A, "microsoft", MICROSOFT_CONNECTION, "todo.lists.create", { displayName: "Gate" })).text).not.toContain("isError");
+  expect(g.providers.microsoft.calls.some((call) => call.method === "POST" && call.url === "https://graph.microsoft.com/v1.0/me/todo/lists")).toBe(true);
+  // Not bound: B on To Do, A on Slack.
+  expect((await g.request(B, "microsoft", MICROSOFT_CONNECTION, "todo.lists.list")).text).toContain("unavailable");
+  // Ask me first (Google's): a change waits for the owner.
+  void g.request(A, "google", FIXTURE_CONNECTION, "gmail.messages.send", { to: ["ann@example.org"], text: "hi" }, "policy-wait");
+  await waitFor(() => g.f.read((store) => store.approvals.list().some((each) => each.provider === "connector:google" && each.state === "pending")), GATE_WAIT);
+  expect(sends()).toBe(0);
+  // A read larger than Google's cap (512 KiB): refused with words, nothing of it given.
+  g.providers.google.api = () => Response.json({ messages: [{ id: "x".repeat(600 * 1024) }] });
+  const big = await g.request(A, "google", FIXTURE_CONNECTION, "gmail.messages.list");
+  expect(big.text).toContain("isError");
+  expect(big.text).toMatch(/too large|larger than/);
+  expect(big.text).not.toContain("x".repeat(1024));
+  g.providers.google.api = () => Response.json({ messages: [] });
+  // Gmail's recipients it can't read: refused before any card, under Ask me first and Full access alike.
+  const cards = g.f.read((store) => store.approvals.list().length);
+  for (const policy of ["approval", "auto"]) {
+    expect((await g.access("google", FIXTURE_CONNECTION, [A], policy))!.status).toBe(200);
+    const refused = await g.request(A, "google", FIXTURE_CONNECTION, "gmail.messages.send", { to: ["Team: a@example.com;"], text: "hi" }, `policy-group-${policy}`);
+    expect([policy, refused.text]).toEqual([policy, expect.stringContaining("can't read")]);
+  }
+  expect(g.f.read((store) => store.approvals.list().length)).toBe(cards);
+  expect(sends()).toBe(0);
+  await daemon.stop();
+}, 60_000);
+
+test("Redaction over uptime: 20 000 token rotations across 50 connections, never refused, leave every current token redacted in a failure line", async () => {
+  const g = await connectorGate();
+  const daemon = await run(g);
+  const ctx = g.contexts.get("google")!.at(-1)!;
+  const token = (connection: number, round: number) => `ya29.gate-${connection}-${round}-${"x".repeat(20)}`;
+  for (let round = 0; round < 400; round++) for (let connection = 0; connection < 50; connection++) expect(() => ctx.secrets.mark(`google/${connection}/access`, token(connection, round), Date.now() + 3_600_000)).not.toThrow();
+  const seen = g.lines.length;
+  ctx.log.error(`refresh failed: ${Array.from({ length: 50 }, (_, connection) => token(connection, 399)).join(" ")}`);
+  await waitFor(() => g.lines.length > seen, GATE_WAIT);
+  const line = g.lines.slice(seen).find((each) => each.includes("refresh failed"))!;
+  expect(line).toBeDefined();
+  expect(line.includes("ya29.gate-")).toBe(false);
+  expect(line.match(/\[redacted\]/g)).toHaveLength(50);
+  for (const odd of [undefined, 5, "short"]) expect(() => ctx.secrets.mark("google/odd", odd as string)).not.toThrow();
+  await daemon.stop();
+}, 60_000);
+
+test("connector-host failed: its migration forced to fail, Household runs; every connector refuses its bots with doctor's words, plugin kinds and Email alike; reloads succeed; the start after the fix takes the lists in", async () => {
+  const g = await connectorGate();
+  const block = (on: boolean) => asOlder(g.f, (db) => {
+    if (on) { db.run("DROP TABLE connector_bindings"); db.run("DROP TABLE connector_pending"); db.run("DELETE FROM owner_versions WHERE owner = 'connector-host'"); db.run("CREATE TABLE connector_pending (x TEXT)"); }
+    else db.run("DROP TABLE connector_pending");
+  });
+  block(true);
+  let daemon = await run(g);
+  const words = "Household's connector records can't be read: no bot can use any connector";
+  const status = (await callControl<StatusReport>(g.f.paths.socket, "/status"))!;
+  expect(status.state).toBe("running");
+  expect(status.connectorRecords?.problem).toBe(words);
+  expect(connectorRecordFindings(status).map((finding) => finding.text)).toContainEqual(expect.stringContaining(words));
+  for (const [pet, kind, connection, operation, params] of [[A, "google", FIXTURE_CONNECTION, "gmail.messages.list", {}], [B, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" }], [A, "microsoft", MICROSOFT_CONNECTION, "todo.lists.list", {}]] as const) {
+    expect([kind, (await g.request(pet, kind, connection, operation, params)).text]).toEqual([kind, expect.stringContaining("isError")]);
+  }
+  expect((await g.call(B, "household_connectors_mail_accounts", {})).text).not.toContain(MAIL_CONNECTION);
+  expect(g.providers.google.calls.concat(g.providers.slack.calls, g.providers.microsoft.calls).filter((call) => !call.url.includes("token"))).toEqual([]);
+  // Reloads succeed (Email's among them), the lists left as 0.21 wrote them.
+  expect(await g.f.reload()).toBeDefined();
+  expect(listOf(g.f, "mail")[0]!.pets).toEqual([B]);
+  await daemon.stop();
+  block(false);
+  daemon = await run(g);
+  expect(bindingsOf(g.f, "mail")).toHaveLength(1);
+  expect((await g.request(A, "google", FIXTURE_CONNECTION, "gmail.messages.list")).text).toContain(READ);
+  await daemon.stop();
+}, 60_000);
+
+test("Release build: the compiled binary loads Household's bundled Google, Slack connector and Microsoft To Do and turns them on, their kinds registered, each one's build the files digest the build was given; local copies of them pass the import scan (no package import); an error from each one's code is attributed to it by its frame", async () => {
+  const out = tempDir();
+  const binary = join(out, "connectors");
+  const ids = ["google", "slack-connector", "microsoft"];
+  const pluginFiles = Object.fromEntries(ids.map((id) => [id, bundledFiles(id)]));
+  const argv = releaseBuildArgv({ target: "bun", googleSecret: "", outfile: binary, entry: "test/fixtures/plugin-release/connectors.ts", pluginFiles });
+  const built = Bun.spawnSync(argv, { cwd: REPO, env: { ...process.env, ...RELEASE_BUILD_ENV }, stdout: "pipe", stderr: "pipe" });
+  expect({ code: built.exitCode, stderr: built.exitCode === 0 ? "" : built.stderr.toString() }).toEqual({ code: 0, stderr: "" });
+  // Local copies, as an owner adds them with --override: the same files, their manifests saying which Household they run on.
+  const copy = (id: string) => {
+    const root = join(tempDir(), id);
+    cpSync(join(REPO, "src", "plugins", id), root, { recursive: true });
+    const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as Record<string, unknown>;
+    writeFileSync(join(root, "package.json"), JSON.stringify({ ...manifest, engines: { household: thisMinor() } }, null, 2));
+    return root;
+  };
+  const stateDir = tempDir(), report = join(out, "report.json");
+  const spawned = Bun.spawn([binary, stateDir, ...ids.map(copy), report], { cwd: tempDir(), env: { PATH: process.env.PATH ?? "", HOME: tempDir() }, stdout: "pipe", stderr: "pipe" });
+  try {
+    const killer = setTimeout(() => spawned.kill(), 30_000);
+    const code = await spawned.exited;
+    clearTimeout(killer);
+    expect({ code, stderr: code === 0 ? "" : await new Response(spawned.stderr).text() }).toEqual({ code: 0, stderr: "" });
+  } finally { spawned.kill(); }
+  const shown = JSON.parse(readFileSync(report, "utf8")) as { states: { id: string; state: string; source: string }[]; kinds: string[]; registered: string[]; files: Record<string, string>; copies: Record<string, { scan: unknown[]; preview?: string; refused?: string }>; attributed: Record<string, string> };
+  expect(shown.states.map(({ id, state, source }) => [id, state, source]).sort()).toEqual([["google", "active", "bundled"], ["microsoft", "active", "bundled"], ["slack-connector", "active", "bundled"]]);
+  expect(shown.kinds).toEqual(["google", "microsoft", "slack"]);
+  expect(shown.registered).toEqual(["google", "microsoft", "slack-connector"]);
+  expect(shown.files).toEqual(pluginFiles);
+  expect(shown.copies).toEqual(Object.fromEntries(ids.map((id) => [id, { scan: [], preview: expect.any(String) }])));
+  expect(shown.attributed).toEqual(Object.fromEntries(ids.map((id) => [id, id])));
+}, 180_000);
