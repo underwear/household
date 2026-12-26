@@ -1433,6 +1433,9 @@ export class PluginHost {
       if (provider) return `its harness ${harness.name} takes ${provider} keys, which the plugin it replaces does not: a plugin added in place of Household's own may take only that one's providers`;
       const host = harness.wire.find((each) => !original.wire.includes(each));
       if (host) return `its harness ${harness.name} sends keys to ${host}, which the plugin it replaces does not: a plugin added in place of Household's own may use only that one's hosts`;
+      // Its account connectors as that one has them: the same setting, the same hosts only they reach. Else a host the
+      // bundled one keeps for bots that turn them on could be one every bot's key goes to, a scout's too.
+      if (JSON.stringify(harness.accountConnectors ?? null) !== JSON.stringify(original.accountConnectors ?? null)) return `its harness ${harness.name} declares the account's connectors otherwise than the plugin it replaces (provides.harnesses[].accountConnectors): a plugin added in place of Household's own keeps that one's`;
       const prefix = (harness.reservedEnv ?? []).find((each) => !(original.reservedEnv ?? []).includes(each));
       if (prefix) return `its harness ${harness.name} keeps the variable names ${prefix}… for itself, which the plugin it replaces does not: a plugin added in place of Household's own keeps only that one's`;
       // It runs on the bundled one's image, so its layout and its variables are that one's: adding or removing it

@@ -214,6 +214,7 @@ export const ECHO_MANIFEST = {
     entry: { daemon: "./daemon.ts" }, grants: ["harness"],
     provides: { harnesses: [{
       name: "echo-harness", providers: ["echo", "anthropic"], wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], image: { context: "./image" }, reservedEnv: ["ECHO_"],
+      accountConnectors: { setting: "connectors", hosts: ["connectors.echo-fixture.net"] },
       envNames: ECHO_ENV_NAMES, files: { skills: ".echo/skills", workspaceSkills: ".echo/skills", instructions: "ECHO.md", session: ".echo-session" },
     }] },
   },

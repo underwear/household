@@ -14,7 +14,7 @@ import { echoDescribed, signinEcho } from "../plugins/fixture-harness";
  * `help` in a few plain words.
  */
 
-const MANIFEST: ManifestHarness = { name: "echo-harness", providers: ["echo", "anthropic"], wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], image: { context: "./image" }, reservedEnv: ["ECHO_"], envNames: [], files: {} };
+const MANIFEST: ManifestHarness = { name: "echo-harness", providers: ["echo", "anthropic"], wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], image: { context: "./image" }, reservedEnv: ["ECHO_"], accountConnectors: { setting: "connectors", hosts: ["connectors.echo-fixture.net"] }, envNames: [], files: {} };
 /** The sources by id, each with the harness its sign-ins reach: this test's Echo takes Claude's. */
 const SOURCES = new Map([["claude-signin", "echo-harness"], ["codex-chatgpt", "codex-app-server"]]);
 /** The built-ins' kinds and the sources' markers, as the daemon gives them. */

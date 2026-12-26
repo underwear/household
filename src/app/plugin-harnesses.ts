@@ -179,6 +179,8 @@ export function harnessFacts(described: DescribedHarness, manifest: ManifestHarn
     ...(described.expectedMisses === undefined ? {} : { expectedMisses: described.expectedMisses.map((miss) => ({ ...miss })) }),
     ...(described.dialogWaitMs === undefined ? {} : { dialogWaitMs: described.dialogWaitMs }),
     credentialHeaders: declared.credentialHeaders,
+    // Its account connectors are its manifest's (an override's equal the bundled one's): core places by them alone.
+    ...(manifest.accountConnectors ? { accountConnectors: { setting: manifest.accountConnectors.setting, hosts: manifest.accountConnectors.hosts.map(harnessTarget) } } : {}),
     envNames: [...manifest.envNames],
   };
 }
