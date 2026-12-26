@@ -94,8 +94,9 @@ Orphans are listed by `house doctor`, `house status` and the admin's Plugins sec
 refuses to create a workspace of that name (in the admin, setup, `house workspace create`), so a new workspace never
 starts with accounts it didn't add. To keep them on purpose, add the workspace back to household.yaml by hand.
 
-Every change Household makes to a workspace's accounts or secrets is bound to the workspace as you saw it: a form
-opened before a workspace of that name was deleted and made again is refused, never applied to the new one. If GitHub
+Every change Household makes to a workspace's accounts or secrets is bound to the workspace as you saw it: a form or
+a confirmation opened before a workspace of that name was deleted and made again, or before an account was added again
+or replaced, is refused, never applied to what is there now. Look again, and choose again. If GitHub
 is slow, the answer may say the account "may have been added or changed": look again before trying again.
 
 **What this does not cover.** Editing household.yaml by hand is deliberate: a workspace removed and added back under

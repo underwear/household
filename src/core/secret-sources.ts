@@ -124,6 +124,11 @@ export interface SourceAccountView {
   fields?: Record<string, unknown>;
   /** The workspace's secrets whose value comes from it. */
   secrets: string[];
+  /**
+   * It as it is now, opaque: what its removal carries back (with the workspace's revision), refused once it was added
+   * again, replaced or the workspace remade since, or Household restarted.
+   */
+  version: string;
 }
 
 /** A credential source as the admin and the CLI see it in one workspace (`GET /api/houses/<workspace>/sources`). */
@@ -186,6 +191,22 @@ export interface AccountsOutcome {
   left?: { sources: SourceAccountsListed[]; unknown: SourceAccountsUnknown[] };
   /** The workspace's secrets that name an account removed: broken while the workspace stays (its deletion failed). */
   broken?: string[];
+  /** Which secrets broke can't be told: household.yaml could not be read. */
+  configUnreadable?: true;
+}
+
+/**
+ * What a removal of accounts did, line by line, exactly (both clients say it): what was removed, what failed, what is
+ * left (a record with no accounts too: it still keeps the name from being created), the secrets that broke.
+ */
+export function outcomeLines(outcome: AccountsOutcome): string[] {
+  return [
+    outcome.removed.length ? `removed ${outcome.removed.map((one) => `${one.source} ${one.account}`).join(", ")}` : "no account was removed",
+    ...(outcome.failed ? [`${outcome.failed.source} ${outcome.failed.account} could not be removed: ${outcome.failed.why}`] : []),
+    ...(outcome.left && (outcome.left.sources.length || outcome.left.unknown.length) ? [`left: ${accountsLine(outcome.left)}`] : []),
+    ...(outcome.broken?.length ? [`secret${outcome.broken.length === 1 ? "" : "s"} ${outcome.broken.join(", ")} now name${outcome.broken.length === 1 ? "s" : ""} an account that is gone`] : []),
+    ...(outcome.configUnreadable ? ["which secrets name a removed account can't be told now: household.yaml could not be read"] : []),
+  ];
 }
 
 /** Where a secret whose value comes from a credential source gets it, as the Secrets list shows it ("from GitHub App"). */

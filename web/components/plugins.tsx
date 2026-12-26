@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, ApiError, type ConnectorPendingView, type WorkspaceAccountsView, type PluginSettingsView, type PluginView } from "../api";
 import { checkSettings, issueWords, settingFromText, type SettingField } from "../../src/core/plugin-settings";
 import { outboundWords } from "../../src/core/plugin";
-import { accountsLine } from "../../src/core/secret-sources";
+import { accountsLine, outcomeLines } from "../../src/core/secret-sources";
 import { useDialog } from "./dialog";
 import { Fold, SelectField, Switch, TextField } from "./fields";
 import { Section } from "./layout";
@@ -307,8 +307,11 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
  */
 export function SourceOrphans({ notify, confirm }: { notify: (text: string, warning?: boolean) => void; confirm: ReturnType<typeof useDialog>["open"] }) {
   const [orphans, setOrphans] = useState<WorkspaceAccountsView[]>([]);
-  const load = useCallback(() => api.sourceOrphans().then(setOrphans, () => setOrphans([])), []);
+  const [failed, setFailed] = useState<string>();
+  const load = useCallback(() => api.sourceOrphans().then((list) => { setOrphans(list); setFailed(undefined); }, (error: Error) => setFailed(error.message)), []);
   useEffect(() => void load(), [load]);
+  // Unavailable is said, never shown as none (a name with orphans can't be created meanwhile).
+  if (failed) return <p className="hint danger" role="alert">Orphaned credential source accounts can't be listed now: {failed}</p>;
   if (!orphans.length) return null;
   const prune = (orphan: WorkspaceAccountsView) => confirm({
     title: `Delete the accounts of workspace ${orphan.house}?`,
@@ -317,8 +320,9 @@ export function SourceOrphans({ notify, confirm }: { notify: (text: string, warn
     danger: true,
     onConfirm: async () => {
       const outcome = await api.pruneSourceOrphans(orphan);
-      const left = outcome.left && (outcome.left.sources.some((each) => each.accounts.length) || outcome.left.unknown.length);
-      notify(`${outcome.removed.length ? `Deleted ${outcome.removed.map((one) => `${one.source} ${one.account}`).join(", ")}` : "No account was deleted"}${left ? `; left: ${accountsLine(outcome.left!)}` : ""}`, Boolean(left));
+      // What is left, a record with no accounts too (it still keeps the name from being created): said.
+      const left = Boolean(outcome.left && (outcome.left.sources.length || outcome.left.unknown.length));
+      notify(`${outcomeLines(outcome).join("; ")}.`, left);
       await load();
     },
   });

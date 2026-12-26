@@ -453,8 +453,9 @@ export interface StatusReport {
   /** What the last reload found wrong with the workspace secrets plugins' credential sources keep, one line each (`house doctor`). */
   sourceSecrets?: string[];
   /**
-   * Accounts of plugins' credential sources in workspaces that left household.yaml by hand, one line each: kept (no
-   * config read deletes an account), pruned on the owner's word (`house secret source prune`).
+   * What the owner should know of plugins' credential source accounts, one line each: orphans (accounts, or records with
+   * none, of names not in household.yaml: kept, pruned on the owner's word), records that can't be read (so orphans can't
+   * be listed), and plugin calls past their deadline still holding a workspace's changes.
    */
   orphanedSourceAccounts?: string[];
   /** The hosts `HOUSEHOLD_OUTBOUND_ORIGINS` sends to local test servers (plugins' `ctx.net`): doctor and status warn while there are any. */
@@ -1319,7 +1320,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
-      ...(() => { const lines = appliedHousehold ? orphanLines(sourceAccounts.orphans(appliedHousehold.houses.map(({ name }) => name))) : []; return lines.length ? { orphanedSourceAccounts: lines } : {}; })(),
+      ...(() => { const lines = sourceAccountLines(); return lines.length ? { orphanedSourceAccounts: lines } : {}; })(),
       ...(() => { const lines = plugins.downgradeWarnings(); return lines.length ? { downgrade: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
@@ -1503,6 +1504,20 @@ export async function startDaemon(deps: DaemonDeps) {
     changing: (plugin, source, house) => sourceValues.changing(plugin, source, house),
   });
   sourceBinding = (provider, house, secret, account) => sourceAccounts.binding(provider, house, secret, account);
+  /**
+   * Status's lines on credential source accounts: orphans against household.yaml as it is now (never a config applied
+   * earlier), or why they can't be listed; and plugin calls holding a workspace's turn.
+   */
+  const sourceAccountLines = (): string[] => {
+    let orphans: string[];
+    try {
+      const names = config.loadSync().houses.map(({ name }) => name);
+      orphans = orphanLines(sourceAccounts.orphans(names));
+    } catch (error) {
+      orphans = [`credential source accounts of workspaces not in household.yaml can't be listed now (${error instanceof HouseholdError ? error.message : "it can't be read"}); a workspace can't be created or deleted through Household meanwhile`];
+    }
+    return [...orphans, ...sourceAccounts.held()];
+  };
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.

@@ -196,6 +196,8 @@ test("the daemon: a workspace removed from household.yaml by hand keeps its acco
     await ok("POST", "/api/houses", { name: "lab" });
     await add("lab");
     await householdConfig(f.paths.configFile).deleteHouse("lab");
+    // Status reads household.yaml as it is now (Opus 6): an orphan before any reload applied the edit.
+    expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.orphanedSourceAccounts).toEqual([expect.stringContaining("workspace lab is no longer in the config")]);
     await f.reload();
     expect(rows("lab")).toBe(1);
     const status = await callControl<StatusReport>(f.paths.socket, "/status");
@@ -231,6 +233,14 @@ test("the daemon: a workspace removed from household.yaml by hand keeps its acco
     expect(rows("lab")).toBe(0);
     expect(await ok("GET", "/api/sources/orphans")).toEqual([]);
     expect((await f.api("POST", "/api/houses", { name: "lab" }))!.status).toBe(201);
+    // M14: records that can't be read (a newer Household's): orphans unavailable, never none, and said in status.
+    const db = new Database(f.paths.database);
+    db.run("UPDATE owner_versions SET version = version + 1 WHERE owner = 'source-host'");
+    try {
+      const unavailable = (await f.api("GET", "/api/sources/orphans"))!;
+      expect([unavailable.status, JSON.stringify(unavailable.body)]).toEqual([400, expect.stringContaining("Household's records of credential sources' accounts can't be read now")]);
+      expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.orphanedSourceAccounts).toEqual([expect.stringContaining("credential source accounts of workspaces not in household.yaml can't be listed now")]);
+    } finally { db.run("UPDATE owner_versions SET version = version - 1 WHERE owner = 'source-host'"); db.close(); }
   } finally { await daemon.stop(); }
 }, 60_000);
 
@@ -306,6 +316,25 @@ test("the daemon: requests bound to the workspace as the owner saw it: a form op
       expect([refused.status, JSON.stringify(refused.body)]).toEqual([409, expect.stringContaining("workspace lab was deleted or made again since this was asked: nothing was done")]);
     }
     expect(github.mints().length).toBe(mints);
+    expect(rows("lab")).toBe(0);
+    // H10: a Remove confirmation open across a same-id replacement, and across a remade workspace: refused, nothing removed.
+    await add("lab");
+    const listed = ((await ok("GET", "/api/houses/lab/sources")) as SourceSummary[])[0]!;
+    const chosen = `?revision=${encodeURIComponent(listed.revision)}&version=${encodeURIComponent(listed.accounts[0]!.version)}`;
+    await add("lab");
+    const replaced = (await f.api("DELETE", `/api/houses/lab/sources/github-app/accounts/${INSTALLATION}${chosen}`))!;
+    expect([replaced.status, JSON.stringify(replaced.body)]).toEqual([409, expect.stringContaining("changed since you looked")]);
+    const current = ((await ok("GET", "/api/houses/lab/sources")) as SourceSummary[])[0]!;
+    const fresh = `?revision=${encodeURIComponent(current.revision)}&version=${encodeURIComponent(current.accounts[0]!.version)}`;
+    await ok("DELETE", "/api/houses/lab?files=keep&accounts=keep");
+    await householdConfig(f.paths.configFile).createHouse("lab");
+    await f.reload();
+    const remade = (await f.api("DELETE", `/api/houses/lab/sources/github-app/accounts/${INSTALLATION}${fresh}`))!;
+    expect([remade.status, JSON.stringify(remade.body)]).toEqual([409, expect.stringContaining("was deleted or made again since this was asked")]);
+    expect(rows("lab")).toBe(1);
+    // Cleared for what follows: the account removed as listed now, the workspace as it is.
+    const now = ((await ok("GET", "/api/houses/lab/sources")) as SourceSummary[])[0]!;
+    await ok("DELETE", `/api/houses/lab/sources/github-app/accounts/${INSTALLATION}?revision=${encodeURIComponent(now.revision)}&version=${encodeURIComponent(now.accounts[0]!.version)}`);
     expect(rows("lab")).toBe(0);
     // A DELETE bound to the earlier one: refused; the new one stays.
     expect((await f.api("DELETE", `/api/houses/lab?files=keep&revision=${encodeURIComponent(opened)}`))!.status).toBe(409);

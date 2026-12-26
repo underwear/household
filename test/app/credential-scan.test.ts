@@ -286,7 +286,8 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("POST", `${W}/secrets`, { name: "vaulted", from: { source: "vault", revision: "0", account: "acct-3" }, env: "VAULTED_TOKEN" }, 201);
   await scan("GET", `${W}/secrets`, undefined, 200);
   await scan("DELETE", `${W}/secrets/vaulted`, undefined, 200);
-  await scan("DELETE", `${W}/sources/vault/accounts/acct-3`, undefined, 200);
+  const listed = (await scan("GET", `${W}/sources`, undefined, 200)) as { revision: string; accounts: { id: string; version: string }[] }[];
+  await scan("DELETE", `${W}/sources/vault/accounts/acct-3?revision=${encodeURIComponent(listed[0]!.revision)}&version=${encodeURIComponent(listed[0]!.accounts.find((each) => each.id === "acct-3")!.version)}`, undefined, 200);
   // A workspace with an account, deleted keeping it (an orphan), the orphans listed and pruned on their consent.
   await scan("POST", "/api/houses", { name: "lab" }, 201);
   const lab = (await scan("GET", "/api/houses/lab/sources", undefined, 200)) as { revision: string }[];

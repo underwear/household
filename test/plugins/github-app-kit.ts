@@ -243,7 +243,7 @@ export async function githubKit(options: { enabled?: boolean; hostClock?: boolea
   /** An installation added to `house` by the source's form, as the admin and the CLI add it. */
   const add = (house: string, fields: Record<string, unknown>) => accounts!.connect("github-app", house, { flow: "form", fields }, accounts!.revision(house));
   /** An account removed by the owner, as the admin and the CLI remove it. */
-  const remove = (house: string, account: string, users: readonly string[] = []) => accounts!.remove("github-app", house, account, users, accounts!.revision(house));
+  const remove = (house: string, account: string, users: readonly string[] = []) => accounts!.remove("github-app", house, account, users, accounts!.revision(house), accounts!.summaries(house, [])[0]!.accounts.find((each) => each.id === account)?.version ?? "none");
   const stop = async () => { values!.stop(); await host.stopAll(); store.close(); };
   return { clock, github, host, values, accounts: accounts!, config, store, database, directory, lines, marks, contexts, apply, outlook, file, installation, add, remove, stop };
 }

@@ -1165,35 +1165,45 @@ removed; the accounts a consent names, removed before the workspace is deleted; 
 workspace deletion and no plugin's activation deletes anything. Safety across workspaces of one name comes from
 refusals:
 
-- **Records** (owner `source-host`, `infra/source-house-store.ts`): `source_houses (owner, source, house)` is written
-  before the plugin's first possible write for a name (before `submit`), bound to the plugin that keeps the accounts as
-  well as the source's id, and cleared only by that same plugin's whole, valid, empty list inside the workspace's turn
+- **Records** (owner `source-host`, `infra/source-house-store.ts`): `source_houses (owner, source, house, revision)` is
+  written before every call that may change a source's accounts in a name (`submit`, `disconnect`), its mutation
+  revision replaced each time (a write that fails refuses the call), bound to the plugin that keeps the accounts as well
+  as the source's id, and cleared only by that same plugin's whole, valid, empty list inside the workspace's turn
   (`SourceAccounts.strictly`: an invalid entry, a throw, an off plugin or another plugin claiming the id keeps it).
 - **Workspace deletion** (`DELETE /api/houses/<ws>`, `deleteWithAccounts` in `web-routes.ts`): refused while a source
   lists accounts there or a record's plugin can't list them. `accounts=remove&consent=…` removes exactly the accounts
   of `GET /api/houses/<ws>/source-accounts` (`WorkspaceAccountsView.consent`: a hash of this run's boot token, the
-  workspace's revision, each account's revision and the unknown sources), one by one, each checked gone, then deletes
-  only if none is left; a partial outcome is answered exactly (`SourceAccountsRefusal`, 409 with `AccountsOutcome`,
-  the secrets whose markers broke included). `accounts=keep` deletes it and keeps them as orphans. The config edit's
-  `beforeWrite` (`deleteGuard`) checks the revision and that no record is left (unless kept), then bumps the revision.
+  workspace's revision, each source's mutation revision and account ids, and the unknown sources), one by one, each
+  checked gone, then deletes only if none is left. Every exit once removal began is answered by one builder
+  (`deleteWithAccounts`' `refusal`: 409 with `AccountsOutcome`: what was removed, what failed, what is left, the secrets
+  whose markers broke, or that household.yaml couldn't be read to tell), said line by line by both clients
+  (`outcomeLines`). `accounts=keep` records every source listed with accounts (`keepRecords`), then deletes it and keeps
+  them as orphans. The config edit's `beforeWrite` (`deleteGuard`) checks the revision and that no record is left (unless
+  kept), then bumps the revision, taken back (`notWritten`, `restore`) when the edit is not written after all. The
+  web dialog can be confirmed only once its accounts' view was read for the page's revision (`HouseView.revision`), and
+  with accounts only after a deliberate choice; the CLI reads the view before its first question.
 - **Creation** (`POST /api/houses`, setup, the CLI through the daemon; `createGuard` under the config's lock): refused
   while any record of the name stands. With Household stopped, `house workspace create` and onboarding read household.db
-  without writing (`recordedSources`), and refuse when it can't tell ("start Household first").
+  with their queries only (`recordedSources`), and refuse when it can't tell ("start Household first"); they write no
+  revision (the deletion before them, through Household, moved it already).
 - **Revisions**: `source_revisions` per name, a random token bumped in the locked edit of every creation and deletion
-  through Household (never deleted, so never had twice; `INITIAL_REVISION` before the first). A request carries the
-  revision the owner saw (`SourceSummary.revision` for a form; the CLI fetches it before prompting) or takes it at route
-  entry before any await; it is checked in the turn (`locked.expect`) and again in the config edit it makes
-  (`stillGuard` on the marker's `addSecret`, `deleteGuard`). `source_account_revisions` likewise per account (bumped on
-  every add, replacement and removal).
-- **Orphans**: names not in the config with records, `GET /api/sources/orphans` (each a `WorkspaceAccountsView`), status,
-  doctor; `DELETE /api/sources/orphans/<ws>?consent=…` removes exactly those, refused for a name in the config and on a
+  through the daemon (`INITIAL_REVISION` before the first). A request carries the revision the owner saw
+  (`SourceSummary.revision` for a form, pinned when it opens: a list read again for another revision ends the form;
+  `HouseView.revision`; the CLI fetches it before prompting) or, for a deletion without one, takes it at route entry before
+  any await; it is checked in the turn (`locked.expect`) and again in the config edit it makes (`stillGuard` on the
+  marker's `addSecret`, `deleteGuard`). Removing one account requires its `SourceAccountView.version` (boot, workspace
+  revision, the source's mutation revision, the account) beside the revision, checked in the turn before `disconnect`.
+- **Orphans**: names not in the config with records, `GET /api/sources/orphans` (each a `WorkspaceAccountsView`; records
+  that can't be read are an error, never an empty list), status and doctor (against household.yaml as it is now, with a
+  line when they can't be listed); `DELETE /api/sources/orphans/<ws>?consent=…` removes exactly those, refused for a name in the config and on a
   read that can't tell (`ConfigStore.withCurrent`'s `conclusive`: a missing or blank file, or a bare `houses:`).
 - **Turns**: everything that changes a workspace's accounts, or adds a secret from one, runs alone for it
   (`SourceAccounts.exclusive`); a plugin call past its deadline is answered at once ("may have been added or changed"),
   its signal fired, never compensated, and the next turn waits until it settles or its activation finishes
-  (`SourceProvider.finished`, the host's `gen.onFinish`: its storage closed).
+  (`SourceProvider.finished`, the host's `gen.onFinish`: its storage closed); what it gives after that is ignored. A call
+  holding a turn for over a minute is said in status and doctor (`SourceAccounts.held`: turn the plugin off and on).
 - **Gateway bindings (G1)**: a managed rule carries `binding` (`SourceAccounts.binding`: the workspace's revision, the
-  plugin, the account and its revision, the secret). `SourceValues.outlook` ends a rule of another binding (a waiter
+  plugin, the account, the source's mutation revision, the secret). `SourceValues.outlook` ends a rule of another binding (a waiter
   held across a rebind or a remade workspace), a value staged for another binding is never taken by an apply or written,
   and the disk fallback serves an earlier file only of the same binding and epoch (`changing`, at each add or
   replacement, so a narrowing whose write failed never serves the broader file). `applySecrets` never merges the

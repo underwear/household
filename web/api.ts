@@ -383,7 +383,8 @@ export const api = {
   sourceOrphans: () => call<WorkspaceAccountsView[]>("GET", "/api/sources/orphans"),
   /** Exactly the accounts `orphan` lists (its consent): refused once they changed. */
   pruneSourceOrphans: (orphan: WorkspaceAccountsView) => call<AccountsOutcome>("DELETE", `/api/sources/orphans/${encodeURIComponent(orphan.house)}?consent=${encodeURIComponent(orphan.consent)}`),
-  removeSourceAccount: (house: string, source: string, account: string) => call<{ removed: boolean }>("DELETE", `/api/houses/${encodeURIComponent(house)}/sources/${encodeURIComponent(source)}/accounts/${encodeURIComponent(account)}`),
+  /** Removes the account the owner chose, as they saw it: the workspace's revision and the account's version, as listed. */
+  removeSourceAccount: (house: string, source: string, account: string, seen: { revision: string; version: string }) => call<{ removed: boolean }>("DELETE", `/api/houses/${encodeURIComponent(house)}/sources/${encodeURIComponent(source)}/accounts/${encodeURIComponent(account)}?revision=${encodeURIComponent(seen.revision)}&version=${encodeURIComponent(seen.version)}`),
   addSecret: (house: string, name: string, secret: SecretFields) => call<{ secrets: SecretView[]; paused?: string }>("POST", `/api/houses/${encodeURIComponent(house)}/secrets`, { name, ...secret }),
   updateSecret: (house: string, name: string, secret: Partial<SecretFields>) => call<{ secrets: SecretView[]; paused?: string }>("PATCH", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`, secret),
   removeSecret: (house: string, name: string) => call<{ secrets: SecretView[]; paused?: string }>("DELETE", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`),

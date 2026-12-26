@@ -94,7 +94,7 @@ test("an installation added by its form: a token minted as proof with an RS256 J
   const db = new Database(kit.database, { readonly: true });
   try { expect(db.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${TABLE} WHERE private_key LIKE '-----BEGIN RSA PRIVATE KEY-----%'`).get()!.n).toBe(1); } finally { db.close(); }
   const [summary] = kit.accounts.summaries("work", []) as SourceSummary[];
-  expect(summary!.accounts).toEqual([{ id: INSTALLATION, account: `acme (installation ${INSTALLATION})`, fields: { appId: APP_ID, installationId: INSTALLATION, repositories: "web, api", permissions: "contents:write, pull_requests:read" }, secrets: [] }]);
+  expect(summary!.accounts).toEqual([{ id: INSTALLATION, account: `acme (installation ${INSTALLATION})`, fields: { appId: APP_ID, installationId: INSTALLATION, repositories: "web, api", permissions: "contents:write, pull_requests:read" }, secrets: [], version: expect.any(String) }]);
   expect(summary!.flows[0]!.fields.find((field) => field.key === "privateKey")).toMatchObject({ type: "string", secret: true, multiline: true });
   for (const part of [pem, ...keyParts(pem)]) expect(JSON.stringify(summary)).not.toContain(part);
   // Redacted wherever Household writes: the key whole, each of its lines, its body on one line, the JWT, the token.
@@ -463,25 +463,35 @@ test("v4 (5): a form past Household's deadline keeps nothing: its signal is chec
   db.close();
 });
 
-test("v4.1 (4): every write of its accounts is made within Household's call, before it resolves: none after (its storage written only while a submit or a disconnect runs)", async () => {
+test("v4.1 (4), m7: every write of its accounts is made within Household's call, before it resolves: each one recorded as SQLite makes it, none after a call (renewals, reloads, timers), a same-id replacement an update within its add", async () => {
   kit = await githubKit();
   const { pem } = kit.installation();
-  const writes: string[] = [];
-  const rows = () => { const read = new Database(kit!.database, { readonly: true }); try { return read.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${TABLE}`).get()!.n; } finally { read.close(); } };
-  const added = kit.add("work", form(pem));
-  expect(rows()).toBe(0);
-  await added;
-  writes.push(`after add: ${rows()}`);
-  // Timers, renewals and reloads after it: no write.
-  await secretFrom(kit, "work", "gh");
-  await kit.apply();
-  await kit.clock.advance(RENEW_AFTER_MS + 1000);
-  await settle();
-  writes.push(`after renewal: ${rows()}`);
-  await kit.remove("work", INSTALLATION, []);
-  writes.push(`after remove: ${rows()}`);
-  await kit.clock.advance(RETRY_AFTER_MS * 2);
-  await settle();
-  writes.push(`later: ${rows()}`);
-  expect(writes).toEqual(["after add: 1", "after renewal: 1", "after remove: 0", "later: 0"]);
+  // Every change of its table, as SQLite makes it: the test's own triggers, into a table named as the plugin's (so its guard lets them run), in order.
+  const raw = new Database(kit.database);
+  raw.run("CREATE TABLE p_github_app__test_mutations (seq INTEGER PRIMARY KEY, what TEXT NOT NULL)");
+  for (const [event, row] of [["INSERT", "NEW"], ["UPDATE", "NEW"], ["DELETE", "OLD"]] as const) raw.run(`CREATE TRIGGER test_${event.toLowerCase()} AFTER ${event} ON ${TABLE} BEGIN INSERT INTO p_github_app__test_mutations (what) VALUES ('${event.toLowerCase()} ' || ${row}.workspace || '/' || ${row}.id); END`);
+  const log = () => raw.query<{ what: string }, []>("SELECT what FROM p_github_app__test_mutations ORDER BY seq").all().map((row) => row.what);
+  /** What `step` wrote, and nothing after it resolved while the clock and the frame went on (a renewal, a reload, timers). */
+  const during = async (step: () => Promise<unknown>) => {
+    const before = log().length;
+    await step();
+    const made = log().slice(before);
+    await kit!.apply();
+    await kit!.clock.advance(RENEW_AFTER_MS + 1000);
+    await settle();
+    await kit!.clock.advance(RETRY_AFTER_MS * 2);
+    await settle();
+    expect(log().slice(before)).toEqual(made);
+    return made;
+  };
+  try {
+    expect(await during(() => kit!.add("work", form(pem)))).toEqual([`insert work/${INSTALLATION}`]);
+    await secretFrom(kit, "work", "gh");
+    // Renewals of its token, its secret applied: no write.
+    expect(await during(async () => undefined)).toEqual([]);
+    // The same installation narrowed otherwise: one update, within its add.
+    expect(await during(() => kit!.add("work", form(pem, { repositories: "web" })))).toEqual([`update work/${INSTALLATION}`]);
+    await kit.config.removeSecret("work", "gh");
+    expect(await during(() => kit!.remove("work", INSTALLATION, []))).toEqual([`delete work/${INSTALLATION}`]);
+  } finally { raw.close(); }
 });

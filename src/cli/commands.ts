@@ -8,7 +8,7 @@ import type { ChatWatchStartView, ChatWatchView, HouseView, KeyView, SecretView 
 import { keptVmLine, outcomeLine, type KeptVm } from "../app/deletions";
 import type { WriteView } from "../app/web-views";
 import { credentialDates } from "../core/credentials";
-import { accountsLine, type WorkspaceAccountsView } from "../core/secret-sources";
+import { accountsLine, outcomeLines, type AccountsOutcome, type WorkspaceAccountsView } from "../core/secret-sources";
 import { HouseholdError } from "../core/errors";
 import type { MemoryEntry, MemoryPage } from "../plugins/memory/api-types.ts";
 import type { CronJob, CronView } from "../plugins/cron/api-types.ts";
@@ -508,6 +508,21 @@ async function channelChats(paths: Paths, house: string, chat: string | undefine
   }
 }
 
+/**
+ * A workspace's deletion through the daemon: its answer; refused, what was removed of its accounts said line by line
+ * first (`AccountsOutcome`), then its words.
+ */
+async function deletion(paths: Paths, path: string): Promise<WriteView> {
+  const answer = await callControl<ApiAnswer>(paths.socket, "/api", { method: "DELETE", path } satisfies ApiCall);
+  if (!answer) throw new HouseholdError("daemon not running; start it with `house start`");
+  const body = (answer.body ?? {}) as { error?: string; outcome?: AccountsOutcome };
+  if (answer.status >= 400) {
+    if (body.outcome && (body.outcome.removed.length || body.outcome.failed || body.outcome.broken?.length || body.outcome.configUnreadable)) for (const line of outcomeLines(body.outcome)) warn(line);
+    throw new HouseholdError(body.error ?? `daemon: HTTP ${answer.status}`);
+  }
+  return answer.body as WriteView;
+}
+
 /** Runs one of these commands; false when `command` and `args` are none of them. */
 export async function runMore(paths: Paths, command: string | undefined, args: string[], values: MoreValues, secret: SecretReader = stdinSecret, harnesses: () => Promise<HarnessMap> = async () => knownAgents()): Promise<boolean> {
   ({ command, args } = normalizeCommand(command, args));
@@ -535,11 +550,12 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
   if (command === "workspace" && a === "budget" && args.length === 2) return budget(paths, b!, values).then(() => true);
   if (command === "delete" && args.length === 1) {
     if (values["remove-accounts"] && values["keep-accounts"]) throw new UsageError("--remove-accounts or --keep-accounts, not both");
-    // Asked first: nothing is asked of the daemon until the owner said what becomes of the files.
-    const files = await filesChoice(values, `its bots'`);
-    // Its credential source accounts as they are now: the deletion is bound to this view (its revision), and removes
-    // exactly these (its consent), or keeps them, as the owner says.
+    // Not on a terminal and no choice of files given: refused before anything is asked of the daemon.
+    const given = values["keep-files"] || values["delete-files"] || !consoleAsking().interactive ? await filesChoice(values, `its bots'`) : undefined;
+    // Its credential source accounts as they are now, read before any question is asked: the deletion is bound to this
+    // view (its revision) however long the questions take, and removes exactly these (its consent), or keeps them.
     const view = await api<WorkspaceAccountsView>(paths, "GET", `${housePath(a!)}/source-accounts`);
+    const files = given ?? await filesChoice(values, `its bots'`);
     let accounts = values["remove-accounts"] ? "remove" : values["keep-accounts"] ? "keep" : undefined;
     const held = view.sources.some((each) => each.accounts.length) || view.unknown.length > 0;
     if (held && accounts === undefined && consoleAsking().interactive) {
@@ -551,7 +567,7 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
     }
     if (accounts === "remove" && view.sources.some((each) => each.accounts.length)) say(`removing ${accountsLine({ sources: view.sources.filter((each) => each.accounts.length), unknown: [] })}, then the workspace`);
     const query = [`files=${files}`, `revision=${enc(view.revision)}`, ...(accounts ? [`accounts=${accounts}`] : []), ...(accounts === "remove" ? [`consent=${enc(view.consent)}`] : [])].join("&");
-    const answer = await api<WriteView>(paths, "DELETE", `${housePath(a!)}?${query}`);
+    const answer = await deletion(paths, `${housePath(a!)}?${query}`);
     for (const line of removalLines(`workspace '${a}' deleted${accounts === "keep" && held ? " (its credential source accounts kept as orphans: house secret source prune deletes them)" : ""}`, a!, answer)) say(line);
     return true;
   }

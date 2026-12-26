@@ -32,7 +32,7 @@ import { findHouse, petDisplay, petTitle, type House, type Household } from "../
 import { PET_NAME_PATTERN, shownName } from "../core/names";
 import { formatAllowEntry, sameEndpoint } from "../core/network-policy";
 import { NOTE_MAX } from "../infra/config-schema";
-import { NotFoundError, type ConfigStore } from "../infra/config-store";
+import { NotFoundError, type ConfigStore, type EditOptions } from "../infra/config-store";
 import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
@@ -41,8 +41,8 @@ import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, harnessVariableWo
 import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
-import { SourceAccountsRefusal, StaleWorkspaceError, type LockedSourceAccounts, type SourceAccounts } from "./source-accounts";
-import { accountsLine, type AccountsOutcome, type WorkspaceAccountsView } from "../core/secret-sources";
+import { SourceAccountsRefusal, StaleWorkspaceError, type LockedSourceAccounts, type SourceAccounts, type WorkspaceGuard } from "./source-accounts";
+import { accountsLine, outcomeLines, type AccountsOutcome, type WorkspaceAccountsView } from "../core/secret-sources";
 import { channelScope, describeCredential, type CredentialTimes, type GeneratedTokens } from "./credentials";
 import { failureAnswer } from "../infra/failures";
 import type { RouteEntry } from "./route-table";
@@ -450,8 +450,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const houseView = (house: House, states: PetStatus[], keys: Household["keys"], idOf: (index: number) => string, ownerRefOf: (index: number) => string): HouseView => {
     const own = house.network.allow;
     const implied = agentHosts(deps.agents, house, keys).filter((host) => !own.some((entry) => sameEndpoint(entry, host)));
+    let revision: string | undefined;
+    try { revision = deps.sources?.revision(house.name); } catch { revision = undefined; }
     return {
       name: house.name,
+      ...(revision === undefined ? {} : { revision }),
       features: featureRegistry.switches(house),
       preview: previewSettings(house),
       resources: workspaceBudget(house, deps.resourceAllocations?.(house.name)),
@@ -640,25 +643,54 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     // Still that workspace in the config, read under its lock: a workspace gone already has only leftovers to delete, and
     // its accounts (orphans) are never touched here.
     const there = await config.withCurrent((household) => { sources.stillGuard(name, revision)(); return household.houses.some((house) => house.name === name); });
-    const outcome = there && choice.remove !== undefined ? await locked.removeAll(choice.remove) : undefined;
-    const left = locked.inventory();
+    // Once removal began, every exit says exactly what was removed, what failed, what is left and which secrets broke.
+    let removed: AccountsOutcome["removed"] = [];
+    const refusal = async (words: string, partial: Partial<AccountsOutcome>): Promise<SourceAccountsRefusal> => {
+      const outcome: AccountsOutcome = { ...partial, removed };
+      if (removed.length) {
+        const read = await config.load().then((household) => household.houses.find((each) => each.name === name), () => null);
+        if (read === null) outcome.configUnreadable = true;
+        const broken = (read?.secrets ?? []).filter((secret) => removed.some((one) => sources.usersOf([secret], one.source, one.account).length)).map((secret) => secret.name);
+        if (broken.length) outcome.broken = broken;
+      }
+      const said = outcomeLines(outcome).filter((line) => line !== "no account was removed" && !line.startsWith("left: "));
+      return new SourceAccountsRefusal(`${said.length ? `${said.join("; ")}; ` : ""}${words}`, outcome);
+    };
+    if (there && choice.remove !== undefined) {
+      try { removed = (await locked.removeAll(choice.remove)).removed; } catch (error) {
+        if (!(error instanceof SourceAccountsRefusal)) throw error;
+        removed = error.outcome.removed;
+        const { failed, left } = error.outcome;
+        throw await refusal(failed ? `workspace ${name} was not deleted` : error.message, { ...(failed ? { failed } : {}), ...(left ? { left } : {}) });
+      }
+    }
+    let left: WorkspaceAccountsView;
+    try { left = locked.inventory(); } catch (error) {
+      if (!removed.length) throw error;
+      throw await refusal(`its accounts can't be read again now: workspace ${name} was not deleted`, {});
+    }
     const holding = left.sources.filter((each) => each.accounts.length);
     if (there && !choice.keep && (holding.length || left.unknown.length)) {
-      const done = outcome?.removed.length ? `removed ${outcome.removed.map((one) => `${one.source} ${one.account}`).join(", ")}, but ` : "";
       const off = left.unknown.map((each) => `turn plugin ${each.plugin} on (${each.label}: ${each.why})`);
-      throw new SourceAccountsRefusal(`${done}workspace ${name} still has credential source accounts (${accountsLine(left)}): ${[...(holding.length ? [`remove them first (house workspace delete ${name} --remove-accounts, or the delete dialog)`] : []), ...off].join("; ")}, or delete it keeping them as orphans (--keep-accounts): nothing was deleted`, { removed: outcome?.removed ?? [], left: { sources: left.sources, unknown: left.unknown } });
+      throw await refusal(`workspace ${name} still has credential source accounts (${accountsLine(left)}): ${[...(holding.length ? [`remove them first (house workspace delete ${name} --remove-accounts, or the delete dialog)`] : []), ...off].join("; ")}, or delete it keeping them as orphans (--keep-accounts): nothing was deleted`, { left: { sources: left.sources, unknown: left.unknown } });
     }
-    if (!choice.keep) locked.clearEmpty(left);
+    // Kept: each source with accounts recorded, so they are orphans; else the records whose plugin lists none cleared.
+    if (choice.keep) locked.keepRecords(left); else locked.clearEmpty(left);
     try {
       const done = await removeWorkspace({ config, ...deps.removal }, name, files, sources.deleteGuard(name, revision, choice.keep === true));
-      return { ...done, ...(outcome ? { accounts: outcome } : {}) };
+      return { ...done, ...(choice.remove !== undefined ? { accounts: { removed } } : {}) };
     } catch (error) {
-      if (!outcome?.removed.length) throw error;
-      // Its accounts went, its deletion did not: said exactly, with the secrets that now name an account that is gone.
-      const house = (await config.load().catch(() => undefined))?.houses.find((each) => each.name === name);
-      const broken = (house?.secrets ?? []).filter((secret) => outcome.removed.some((one) => sources.usersOf([secret], one.source, one.account).length)).map((secret) => secret.name);
-      const why = error instanceof HouseholdError ? error.message : "it could not be saved";
-      throw new SourceAccountsRefusal(`removed ${outcome.removed.map((one) => `${one.source} ${one.account}`).join(", ")}; then workspace ${name} could not be deleted: ${why}${broken.length ? `; secret${broken.length === 1 ? "" : "s"} ${broken.join(", ")} now name${broken.length === 1 ? "s" : ""} an account that is gone` : ""}`, { ...outcome, ...(broken.length ? { broken } : {}) });
+      if (!removed.length) throw error;
+      throw await refusal(`then workspace ${name} could not be deleted: ${error instanceof HouseholdError ? error.message : "it could not be saved"}`, {});
+    }
+  };
+  /** A config edit guarded by `guard` (a workspace's creation or deletion): its revision taken back if it was not written. */
+  const guardedEdit = async <T,>(guard: WorkspaceGuard | undefined, edit: (options: EditOptions) => Promise<T>): Promise<T> => {
+    if (!guard) return edit({});
+    let wrote = false;
+    try { return await edit({ beforeWrite: () => guard.beforeWrite(), afterWrite: () => { wrote = true; } }); } catch (error) {
+      if (!wrote) guard.notWritten();
+      throw error;
     }
   };
   /**
@@ -819,7 +851,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         await config.addKey(keyName, { provider: newKey.provider, value: newKey.value.trim(), note: newKey.note ?? null });
         keyAdded = true;
       }
-      await config.createHouse(house, made ? { beforeWrite: made.beforeWrite } : {});
+      await guardedEdit(made, (options) => config.createHouse(house, options));
       houseMade = true;
       await config.setWorkspaceResources(house, budget);
       if (channel) await config.addChannel(house, channel.fields, channel.also, channel.owner);
@@ -829,7 +861,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       after = await config.setHouseFeatures(house, { features: { ...houseFeatures(written), ...SETUP_FEATURES }, preview: previewSettings(written) });
     } catch (error) {
       const revision = made?.revision();
-      if (houseMade) await config.deleteHouse(house, deps.sources && revision !== undefined ? { beforeWrite: deps.sources.deleteGuard(house, revision) } : {}).catch(() => undefined);
+      if (houseMade) await guardedEdit(deps.sources && revision !== undefined ? deps.sources.deleteGuard(house, revision) : undefined, (options) => config.deleteHouse(house, options)).catch(() => undefined);
       if (keyAdded) await config.removeKey(keyName).catch(() => undefined);
       throw error;
     }
@@ -1144,6 +1176,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     // The accounts of sources in workspace names that are not in household.yaml (a workspace deleted keeping them, or
     // removed by hand): kept, as no config read deletes anything; each name with its consent, which its pruning (on the
     // owner's word, exactly those accounts) carries back.
+    // Records that can't be read are refused (unavailable, never an empty list).
     ["GET", /^\/api\/sources\/orphans$/, async () => json((deps.sources?.orphans((await config.load()).houses.map(house => house.name)) ?? []) satisfies WorkspaceAccountsView[])],
     ["DELETE", /^\/api\/sources\/orphans\/([^/]+)$/, async ({ request, params: [houseName] }) => {
       if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
@@ -1177,14 +1210,17 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["DELETE", /^\/api\/houses\/([^/]+)\/sources\/([a-z0-9-]{1,40})\/accounts\/([^/]+)$/, async ({ request, params: [houseName, source, account] }) => {
       if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
       const sources = deps.sources;
-      // Bound to the workspace as the owner saw it (`?revision=`), else as it is as this request comes, before it waits.
-      const revision = new URL(request.url).searchParams.get("revision") ?? sources.revision(houseName!);
+      // Destructive: only with what the owner chose, as they saw it: the workspace's revision and the account's version
+      // (`SourceSummary.revision`, `SourceAccountView.version`), both checked in the turn before anything is removed.
+      const query = new URL(request.url).searchParams;
+      const revision = query.get("revision"), version = query.get("version");
+      if (!revision || !version) throw new HouseholdError("say which account, as you saw it: ?revision= and ?version= as the workspace's list of credential source accounts gives them");
       // In the workspace's turn: the secrets that name it read within it, so a secret saved meanwhile is counted.
       await sources.exclusive(houseName!, async (locked) => {
         locked.expect(revision);
         const house = (await config.load()).houses.find(each => each.name === houseName);
         if (!house) throw new NotFoundError(`unknown workspace '${houseName}'`);
-        await locked.remove(source!, account!, sources.usersOf(house.secrets ?? [], source!, account!));
+        await locked.remove(source!, account!, sources.usersOf(house.secrets ?? [], source!, account!), version);
       });
       events.info(`web: ${source} account ${account} removed from workspace ${houseName}`);
       return json({ removed: true });
@@ -1198,7 +1234,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["POST", /^\/api\/houses$/, async ({ request }) => {
       const { name } = await bodyOf(request, nameBody);
       // Refused while a workspace of that name deleted keeping its accounts has them (orphans), under the config's lock.
-      return written(await config.createHouse(name, deps.sources ? { beforeWrite: deps.sources.createGuard(name).beforeWrite } : {}), name, "created", 201);
+      return written(await guardedEdit(deps.sources?.createGuard(name), (options) => config.createHouse(name, options)), name, "created", 201);
     }],
     ["GET", /^\/api\/houses\/([^/]+)$/, async ({ params: [name] }) => {
       const view = await viewOf(await config.load(), name!);

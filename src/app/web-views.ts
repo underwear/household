@@ -320,6 +320,11 @@ export interface ChannelView {
 export type FeatureView = RegisteredFeature;
 
 export interface HouseView {
+  /**
+   * Its revision as this view was read (G2 v4.1): its deletion carries it, refused once the workspace was deleted or made
+   * again under its name since. None while Household's records can't be read.
+   */
+  revision?: string;
   resources?: import("../core/resources").WorkspaceBudget;
   /** Its switches: Household's own features, then those of the plugins on (`FeatureRegistry.switches`). */
   features?: FeatureSwitches;

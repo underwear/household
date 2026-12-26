@@ -41,6 +41,8 @@ export class VaultService {
   /** Its disconnect waits for this while set; each one asked, as `<workspace>/<account>`. */
   disconnectHold?: Promise<void>;
   readonly disconnects: string[] = [];
+  /** Its disconnect of this account (`<workspace>/<account>`) fails while set. */
+  failDisconnect?: string;
 
   /** A new token for `account`: long enough to be redacted, recognisable in a test. */
   token(account: string): string {
@@ -101,6 +103,7 @@ export function vaultPlugin(service: VaultService, options: VaultOptions = {}): 
           disconnect: async (house: string, account: string) => {
             service.disconnects.push(`${house}/${account}`);
             if (service.disconnectHold) await service.disconnectHold;
+            if (service.failDisconnect === `${house}/${account}`) throw new Error("the vault would not let it go");
             service.accounts.set(house, (service.accounts.get(house) ?? []).filter((id) => id !== account));
             service.kept.delete(`${house}/${account}`);
           },

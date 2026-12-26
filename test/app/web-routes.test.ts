@@ -1728,7 +1728,7 @@ test("setup (G2 v4.1): refused for a name with orphaned credential source accoun
   // A later step fails after someone deleted the workspace setup made and made it again: the new one stays.
   const addPet = store.addPet.bind(store);
   store.addPet = async () => {
-    await store.deleteHouse("lab", { beforeWrite: sources.deleteGuard("lab", sources.revision("lab")) });
+    await store.deleteHouse("lab", { beforeWrite: sources.deleteGuard("lab", sources.revision("lab")).beforeWrite });
     await store.createHouse("lab", { beforeWrite: sources.createGuard("lab").beforeWrite });
     throw new HouseholdError("the config refused the bot");
   };

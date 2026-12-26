@@ -14,6 +14,12 @@ import { FIXTURE, householdFixture } from "./household-fixture";
  * account removed only once no secret names it, while its plugin is on.
  */
 
+/** The query a removal of `account` carries: the workspace's revision and the account's version, as the list shows them now. */
+async function seen(f: Awaited<ReturnType<typeof householdFixture>>, account: string): Promise<string> {
+  const [source] = (await f.api("GET", `/api/houses/${FIXTURE.house}/sources`))!.body as SourceSummary[];
+  return `?revision=${encodeURIComponent(source!.revision)}&version=${encodeURIComponent(source!.accounts.find((each) => each.id === account)?.version ?? "none")}`;
+}
+
 const KEY = "-----BEGIN TEST KEY-----\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0MTIzNDU2Nzg5\n-----END TEST KEY-----";
 
 test("the API: a source's accounts added by its form and removed through it; secrets from them added by account, never typed; where each gets its value said", async () => {
@@ -53,11 +59,13 @@ test("the API: a source's accounts added by its form and removed through it; sec
     // Its hosts changed without a value: the marker is no typed value (its source's value goes only where both name).
     expect((await call("PATCH", `${at}/secrets/gh`, { hosts: ["api.vault-fixture.com", "github.com"] })).status).toBe(200);
     // Removing the account: refused while a secret names it, then through the plugin (what it kept deleted at once).
-    const used = await call("DELETE", `${at}/sources/vault/accounts/acct-3`);
+    // Without the owner's choice as seen (the workspace's revision, the account's version): refused, nothing removed.
+    expect((await call("DELETE", `${at}/sources/vault/accounts/acct-3`)).status).toBe(400);
+    const used = await call("DELETE", `${at}/sources/vault/accounts/acct-3${await seen(f, "acct-3")}`);
     expect([used.status, JSON.stringify(used.body)]).toEqual([400, expect.stringContaining("Vault account acct-3 is used by secret gh")]);
     expect(service.kept.has(`${FIXTURE.house}/acct-3`)).toBe(true);
     expect((await call("DELETE", `${at}/secrets/gh`)).status).toBe(200);
-    expect((await call("DELETE", `${at}/sources/vault/accounts/acct-3`)).status).toBe(200);
+    expect((await call("DELETE", `${at}/sources/vault/accounts/acct-3${await seen(f, "acct-3")}`)).status).toBe(200);
     expect(service.kept.has(`${FIXTURE.house}/acct-3`)).toBe(false);
     expect(((await call("GET", `${at}/sources`)).body as SourceSummary[])[0]!.accounts.map((each) => each.id)).toEqual(["acct-1", "acct-2"]);
     // Off: its accounts are kept (unread), can't be added or removed, and a secret from it says why it gets nothing.
@@ -66,7 +74,7 @@ test("the API: a source's accounts added by its form and removed through it; sec
     const off = (await call("GET", `${at}/sources`)).body as SourceSummary[];
     expect(off[0]).toMatchObject({ unavailable: "not available: needs plugin Vault plugin (off)", accounts: [] });
     expect(((await call("GET", `${at}/secrets`)).body as SecretView[]).find((each) => each.name === "gh2")!.source).toEqual({ source: "vault", label: "Vault plugin", account: "acct-1", unavailable: "not available: needs plugin Vault plugin (off)" });
-    expect((await call("DELETE", `${at}/sources/vault/accounts/acct-1`)).status).toBe(400);
+    expect((await call("DELETE", `${at}/sources/vault/accounts/acct-1?revision=0&version=x`)).status).toBe(400);
     expect((await call("POST", `${at}/sources/vault/accounts`, { revision: "0", fields: { name: "acct-4", secret: KEY } })).status).toBe(400);
     expect(service.accounts.get(FIXTURE.house)).toEqual(["acct-1", "acct-2"]);
     // The form's secret: in no answer, and in none of Household's lines.
@@ -103,13 +111,16 @@ test("the API: an account's removal and a secret from it run one after another, 
   const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
   const at = `/api/houses/${FIXTURE.house}`;
   try {
-    // The secret first (its account added in the same request, held in the plugin); the removal asked meanwhile waits,
-    // then finds the secret and refuses.
+    // The secret first (its account, chosen earlier, replaced in the same request, held in the plugin); the removal asked
+    // meanwhile waits, then finds the secret and refuses.
+    expect((await f.api("POST", `${at}/sources/vault/accounts`, { revision: "0", fields: { name: "acct-3", secret: KEY } }))!.status).toBe(201);
+    const chosen = await seen(f, "acct-3");
+    service.submitted.splice(0);
     let release!: () => void;
     service.hold = new Promise<void>((resolve) => { release = resolve; });
     const adding = f.api("POST", `${at}/secrets`, { name: "gh", from: { source: "vault", revision: "0", fields: { name: "acct-3", secret: KEY } }, env: "GH_TOKEN" });
     await waitFor(() => service.submitted.length === 1, 10_000);
-    const removing = f.api("DELETE", `${at}/sources/vault/accounts/acct-3`);
+    const removing = f.api("DELETE", `${at}/sources/vault/accounts/acct-3${chosen}`);
     await new Promise((resolve) => setTimeout(resolve, 100));
     release();
     service.hold = undefined;
@@ -120,7 +131,7 @@ test("the API: an account's removal and a secret from it run one after another, 
     // The removal first (its disconnect held); the secret asked meanwhile waits, then finds no account and refuses.
     let letGo!: () => void;
     service.disconnectHold = new Promise<void>((resolve) => { letGo = resolve; });
-    const removing2 = f.api("DELETE", `${at}/sources/vault/accounts/acct-2`);
+    const removing2 = f.api("DELETE", `${at}/sources/vault/accounts/acct-2${await seen(f, "acct-2")}`);
     await waitFor(() => service.disconnects.includes(`${FIXTURE.house}/acct-2`), 10_000);
     const naming = f.api("POST", `${at}/secrets`, { name: "gh2", from: { source: "vault", revision: "0", account: "acct-2" }, env: "GH2_TOKEN" });
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -175,4 +186,27 @@ test("G1 v4.1: a workspace deleted and made again under its name since the confi
     gateway.reconcile = reconcile;
     await daemon.stop();
   }
+}, 60_000);
+
+test("M13: a removal of a workspace's accounts that stops half-way says exactly what was removed, what failed, what is left and which live secrets broke; nothing is deleted", async () => {
+  const service = new VaultService();
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
+  const at = `/api/houses/${FIXTURE.house}`;
+  try {
+    expect((await f.api("POST", `${at}/secrets`, { name: "gh", from: { source: "vault", revision: "0", account: "acct-1" }, env: "GH_TOKEN" }))!.status).toBe(201);
+    service.failDisconnect = `${FIXTURE.house}/acct-2`;
+    const view = (await f.api("GET", `${at}/source-accounts`))!.body as { revision: string; consent: string };
+    const answer = (await f.api("DELETE", `${at}?files=keep&accounts=remove&revision=${encodeURIComponent(view.revision)}&consent=${encodeURIComponent(view.consent)}`))!;
+    expect(answer.status).toBe(409);
+    const body = answer.body as { error: string; outcome: unknown };
+    expect(body.outcome).toEqual({
+      removed: [{ source: "vault", account: "acct-1" }],
+      failed: { source: "vault", account: "acct-2", why: expect.stringContaining("its credential source's disconnect failed") },
+      left: { sources: [{ source: "vault", label: "Vault", plugin: "vault", accounts: [{ id: "acct-2", account: "Vault acct-2" }] }], unknown: [] },
+      broken: ["gh"],
+    });
+    expect(body.error).toMatch(/^removed vault acct-1; vault acct-2 could not be removed: plugin Vault plugin: its credential source's disconnect failed \(ref [0-9a-f]+\); secret gh now names an account that is gone; workspace work was not deleted$/);
+    expect(((await f.api("GET", "/api/houses"))!.body as { name: string }[]).map((each) => each.name)).toContain(FIXTURE.house);
+  } finally { await daemon.stop(); }
 }, 60_000);

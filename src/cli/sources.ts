@@ -1,7 +1,7 @@
 import { HouseholdError } from "../core/errors";
 import { hostsOutside } from "../core/secrets";
 import type { FormField } from "../core/plugin";
-import { accountsLine, type AccountsOutcome, type SourceSummary, type WorkspaceAccountsView } from "../core/secret-sources";
+import { accountsLine, outcomeLines, type AccountsOutcome, type SourceSummary, type WorkspaceAccountsView } from "../core/secret-sources";
 import type { Paths } from "../infra/paths";
 import type { SecretView } from "../app/web-views";
 import { api } from "./commands";
@@ -154,14 +154,6 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   ];
 }
 
-/** What a removal of accounts did, line by line, exactly. */
-export function outcomeLines(outcome: AccountsOutcome): string[] {
-  return [
-    outcome.removed.length ? `removed ${outcome.removed.map((one) => `${one.source} ${inline(one.account)}`).join(", ")}` : "no account was removed",
-    ...(outcome.left && (outcome.left.sources.some((each) => each.accounts.length) || outcome.left.unknown.length) ? [`left: ${inline(accountsLine(outcome.left))}`] : []),
-  ];
-}
-
 /** `house secret source ls|rm`; false when `args` is none of them. */
 export async function runSecretSources(paths: Paths, args: readonly string[]): Promise<boolean> {
   const [verb, house, source, account] = args;
@@ -180,11 +172,15 @@ export async function runSecretSources(paths: Paths, args: readonly string[]): P
     const orphan = (await api<WorkspaceAccountsView[]>(paths, "GET", "/api/sources/orphans")).find((each) => each.house === house);
     if (!orphan) { say(`no credential source accounts of a workspace '${house}' that is not in the config`); return true; }
     say(`pruning ${accountsLine(orphan)}`);
-    for (const line of outcomeLines(await api<AccountsOutcome>(paths, "DELETE", `/api/sources/orphans/${enc(house)}?consent=${enc(orphan.consent)}`))) say(line);
+    for (const line of outcomeLines(await api<AccountsOutcome>(paths, "DELETE", `/api/sources/orphans/${enc(house)}?consent=${enc(orphan.consent)}`))) say(inline(line));
     return true;
   }
   if (verb === "rm" && house && source && account && args.length === 4) {
-    await api(paths, "DELETE", `/api/houses/${enc(house)}/sources/${enc(source)}/accounts/${enc(account)}`);
+    // The account as the daemon lists it now (the workspace's revision, the account's version): its removal carries both.
+    const listed = (await api<SourceSummary[]>(paths, "GET", `/api/houses/${enc(house)}/sources`)).find((each) => each.id === source);
+    const chosen = listed?.accounts.find((each) => each.id === account);
+    if (!listed || !chosen) throw new HouseholdError(`no ${inline(source)} account ${inline(account)} in workspace '${inline(house)}' (house secret source ls ${house})`);
+    await api(paths, "DELETE", `/api/houses/${enc(house)}/sources/${enc(source)}/accounts/${enc(account)}?revision=${enc(listed.revision)}&version=${enc(chosen.version)}`);
     say(`account ${account} of ${source} removed from workspace '${house}': what it kept for it is deleted`);
     return true;
   }

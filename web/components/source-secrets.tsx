@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ArrowRightLeft, ChevronRight, TriangleAlert } from "lucide-react";
-import { api, ApiError, type AllowView, type SecretSourceView, type SourceSummary } from "../api";
+import { api, ApiError, NotApplied, type AllowView, type SecretSourceView, type SourceSummary } from "../api";
 import { DEFAULT_SECRET_HEADER, envProblem, hostsOutside, secretPlaceholder } from "../../src/core/secrets";
 import { Dialog } from "./dialog";
 import { FlowField, initialFields } from "./connect-flow";
@@ -45,9 +45,12 @@ const hostsOf = (text: string) => text.split(/[\s,]+/).map((host) => host.trim()
  * secret's name, variable, hosts (the source's unless fewer), note and header. A new account is added first; if the
  * secret then can't be saved, the account stays chosen.
  */
-export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, reservedEnv = [], onClose, reloadSources, saved }: {
+export function SourceSecretDialog({ house, source, opened, allow, taken = [], noteMax, reservedEnv = [], onClose, reloadSources, saved }: {
   house: string;
+  /** The source as its list reads now (read again after an account went in without its secret). */
   source: SourceSummary;
+  /** The workspace's revision as the form was opened (`SourceSummary.revision` then); `source`'s by default. */
+  opened?: string;
   allow?: AllowView[];
   taken?: string[];
   noteMax?: number;
@@ -59,6 +62,9 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
   saved: (name: string, warning?: string) => Promise<void>;
 }) {
   const form = source.flows[0];
+  // The workspace as the form opened on it: every request carries it, and a list read again for another one (the
+  // workspace deleted and made again under its name) ends this form rather than mix its choices with the new one's.
+  const [pinned] = useState(opened ?? source.revision);
   const [account, setAccount] = useState(source.accounts[0]?.id ?? NEW);
   const [fields, setFields] = useState<Record<string, unknown>>(() => initialFields(form?.fields ?? []));
   const [name, setName] = useState("");
@@ -71,6 +77,7 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
   const hostList = hostsOf(hosts);
   const outside = hostsOutside(hostList, source.hosts);
   const blocked = allow ? blockedHosts(hostList, allow) : [];
+  if (source.revision !== pinned) return <Dialog onClose={onClose} spec={{ title: `Add from ${source.label}`, body: `Workspace ${house} was deleted or made again since this form opened: nothing more is sent from it. Close it, and start again.`, confirmLabel: "Close", onConfirm: async () => onClose() }} />;
   if (source.unavailable) return <Dialog onClose={onClose} spec={{ title: `Add from ${source.label}`, body: `${source.label} can't be used now: ${source.unavailable}.`, confirmLabel: "Close", onConfirm: async () => onClose() }} />;
   return (
     <Dialog
@@ -88,28 +95,37 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
           if (envError) throw new Error(`Variable: ${envError}`);
           const secret = { hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null };
           let written: { paused?: string };
-          if (account === NEW) {
-            if (!form) throw new Error(`${source.label}'s accounts can't be added here.`);
-            const given = Object.fromEntries(Object.entries(fields).filter(([key, value]) => form.fields.some((field) => field.key === key) && value !== ""));
-            // One request: Household checks the secret before it adds or changes the account. If the account went in but
-            // the secret did not, its words say so; the list is read again, so the secret alone can be added from it.
-            try {
-              written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, revision: source.revision, fields: given } });
-            } catch (error) {
-              // The account went in but the secret did not: it is chosen now and the form (its key) cleared, so the next
-              // try adds only the secret, from it, with no new token minted.
-              const made = committedAccount(error);
-              if (made) {
-                await reloadSources?.();
-                setAccount(made);
-                setFields(initialFields(form.fields));
+          try {
+            if (account === NEW) {
+              if (!form) throw new Error(`${source.label}'s accounts can't be added here.`);
+              const given = Object.fromEntries(Object.entries(fields).filter(([key, value]) => form.fields.some((field) => field.key === key) && value !== ""));
+              // One request: Household checks the secret before it adds or changes the account. If the account went in but
+              // the secret did not, its words say so; the list is read again, so the secret alone can be added from it.
+              try {
+                written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, revision: pinned, fields: given } });
+              } catch (error) {
+                // The account went in but the secret did not: it is chosen now and the form (its key) cleared, so the next
+                // try adds only the secret, from it, with no new token minted.
+                const made = committedAccount(error);
+                if (made) {
+                  await reloadSources?.();
+                  setAccount(made);
+                  setFields(initialFields(form.fields));
+                }
+                throw error;
               }
-              throw error;
+              // The key is not kept here once it is sent.
+              setFields(initialFields(form.fields));
+            } else {
+              written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, revision: pinned, account } });
             }
-            // The key is not kept here once it is sent.
-            setFields(initialFields(form.fields));
-          } else {
-            written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, revision: source.revision, account } });
+          } catch (error) {
+            // Saved, but not applied: a done write, as any other's (the form cleared, the lists read again, the warning said).
+            if (!(error instanceof NotApplied)) throw error;
+            if (form) setFields(initialFields(form.fields));
+            await saved(name.trim(), error.message);
+            onClose();
+            return "stay";
           }
           await saved(name.trim(), written.paused);
           onClose();

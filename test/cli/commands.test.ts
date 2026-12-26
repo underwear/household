@@ -147,6 +147,19 @@ test("workspace commands use the existing API routes", async () => {
   expect(said).toEqual(["workspace 'work' deleted"]);
 });
 
+test("M13: a workspace deletion that removed some of its accounts and then stopped says exactly what was removed, what failed and what broke, then its words", async () => {
+  const outcome = { removed: [{ source: "github-app", account: "7" }], failed: { source: "github-app", account: "8", why: "GitHub could not be reached" }, broken: ["gh"] };
+  const { paths } = await daemon({
+    "GET /api/houses/work/source-accounts": { body: { house: "work", revision: "r1", consent: "c1", sources: [{ source: "github-app", label: "GitHub App", plugin: "github-app", accounts: [{ id: "7", account: "a" }, { id: "8", account: "b" }] }], unknown: [] } },
+    "DELETE /api/houses/work?files=keep&revision=r1&accounts=remove&consent=c1": { status: 409, body: { error: "removed github-app 7; …; workspace work was not deleted", outcome } },
+  });
+  const warned: string[] = [];
+  const spy = spyOn(console, "warn").mockImplementation((text: string) => void warned.push(text));
+  stops.push(async () => spy.mockRestore());
+  await expect(runMore(paths, "workspace", ["delete", "work"], { "keep-files": true, "remove-accounts": true })).rejects.toThrow("workspace work was not deleted");
+  expect(warned).toEqual(["removed github-app 7", "github-app 8 could not be removed: GitHub could not be reached", "secret gh now names an account that is gone"]);
+});
+
 test("house bot show: the home by its host size, age and estimated room, never a total; the disks used of their size", () => {
   const GiB = 1024 ** 3, at = Date.UTC(2026, 0, 1, 12, 0), now = at + 2 * 3_600_000;
   const sample: MetricSample = { ...metricGap(at, "unavailable"), status: "ok",
