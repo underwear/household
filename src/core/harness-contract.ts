@@ -296,7 +296,7 @@ function accountEnvProblem(given: unknown, account: string, names: ReadonlySet<s
  * that key's problem (`matchKey`), no one else's.
  */
 export function harnessKeys(harness: DescribedHarness, declared: DeclaredKeyEnv): HarnessKeys {
-  const keys = harness.keys.map((kind) => ({ provider: kind.provider, kind: kind.kind, match: { ...kind.match }, env: { ...kind.env }, wire: wireOf(kind.wire), ...(kind.help === undefined ? {} : { help: kind.help }) }));
+  const keys = harness.keys.map((kind) => ({ provider: kind.provider, kind: kind.kind, match: { ...kind.match }, env: { ...kind.env }, wire: wireOf(kind.wire), ...(kind.help === undefined ? {} : { help: kind.help.trim() }) }));
   const accepts = (harness.accepts ?? []).map((use) => ({
     source: use.source, kind: use.kind, withoutToken: use.withoutToken,
     env: (account: string) => {
