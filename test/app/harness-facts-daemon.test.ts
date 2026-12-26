@@ -183,12 +183,13 @@ if (process.argv.includes('--device-auth')) {
     if (packet.id === 1) console.log(JSON.stringify({id: 1, result: {}}));
     if (packet.id === 2) {
       if (packet.params?.refreshToken) {
-        appendFileSync(${JSON.stringify(counter)}, 'x');
         const auth = JSON.parse(readFileSync(store, 'utf8'));
         auth.tokens.access_token = token(Math.floor(Date.now() / 1000) + 10 * 86400);
         auth.tokens.refresh_token = 'refresh-rotated-' + Date.now();
         auth.last_refresh = new Date().toISOString();
         writeFileSync(store, JSON.stringify(auth));
+        // Counted once the store is written (a reader that waits on the count finds it whole).
+        appendFileSync(${JSON.stringify(counter)}, 'x');
       }
       console.log(JSON.stringify({id: 2, result: {account: {type: 'chatgpt'}}}));
     }
@@ -265,8 +266,12 @@ test("a renewal armed while Codex ran still renews once it has failed (its bot k
       expect((await f.api("GET", "/api/me"))!.body).toMatchObject({ agents: expect.not.arrayContaining([expect.objectContaining({ name: "codex-app-server" })]) });
       expect(codex.refreshes()).toBe(0);
       // Renewed when due, with Codex failed, by the host's Codex alone.
-      await until(async () => codex.refreshes() >= 1);
-      expect(JSON.parse(readFileSync(join(home, "auth.json"), "utf8")).tokens.refresh_token).toStartWith("refresh-rotated-");
+      // The outcome itself: the store, whole, holding the rotated token (its refresh is counted as it is written, and
+      // Household moves the store back after Codex answers).
+      const rotated = async () => { try { return String(JSON.parse(readFileSync(join(home, "auth.json"), "utf8")).tokens.refresh_token); } catch { return ""; } };
+      await until(async () => (await rotated()).startsWith("refresh-rotated-"));
+      expect(codex.refreshes()).toBeGreaterThanOrEqual(1);
+      expect(await rotated()).toStartWith("refresh-rotated-");
       expect(f.runtime.specs.filter((spec) => spec.labels?.["household.pet"] === "coder")).toHaveLength(1);
     } finally {
       await daemon.stop();
