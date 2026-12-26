@@ -7,6 +7,7 @@ import { knownAgents } from "../../src/app/agents";
 import { harnessImages } from "../../src/app/harness-images";
 import { bundledManifest, bundledPlugins } from "../../src/app/plugins";
 import { LOCK_ASSET } from "../../src/app/agent-images";
+import { releaseImageNames } from "../../scripts/release-build-flags";
 
 const WORKFLOWS = join(import.meta.dir, "../../.github/workflows");
 type Step = { name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, string>; if?: string; id?: string; "continue-on-error"?: boolean };
@@ -87,6 +88,8 @@ test("images.yml: an existing tag is adopted only through image-lock.ts; legs ke
   const images = harnesses.map((each) => each.image).sort();
   expect(images).toEqual(["household-agent-claude-code-tmux", "household-agent-codex-app-server"]);
   expect(yaml.env!.IMAGES!.split(/\s+/).sort()).toEqual(images);
+  // The release's lock is checked against the same list (scripts/build-release.ts).
+  expect(releaseImageNames().sort()).toEqual(yaml.env!.IMAGES!.split(/\s+/).sort());
   for (const job of [build!, merge!]) expect((job.strategy!.matrix!.agent as string[]).map((agent) => `household-agent-${agent}`).sort()).toEqual(images);
   const contexts = (build!.strategy!.matrix!.include as { agent: string; context: string }[]).map(({ agent, context }) => [`household-agent-${agent}`, context]);
   expect(Object.fromEntries(contexts)).toEqual(Object.fromEntries(harnesses.map((each) => [each.image, relative(join(import.meta.dir, "../.."), each.context!)])));

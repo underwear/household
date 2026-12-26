@@ -3,6 +3,9 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readPluginSkill } from "../src/infra/skill-copy";
+import { knownAgents } from "../src/app/agents";
+import { harnessImages } from "../src/app/harness-images";
+import { bundledManifest, bundledPlugins } from "../src/app/plugins";
 
 // `--production`, with NODE_ENV=production in the build's environment: minified, and packages resolve without the
 // `development` export condition. Without them `bun build` bundles packages' development builds (micromark's, for
@@ -81,3 +84,10 @@ export function copyPluginSkills(plugins: string, share: string): string[] {
   }
   return copied;
 }
+
+/**
+ * The images a release's lock must hold (scripts/build-release.ts): every harness's, core's adapters' and every bundled
+ * harness plugin's, on or off (a release's plugins have no folder, so their images come from the lock alone, by name).
+ * `images.yml` builds and locks exactly these (`IMAGES`; test/scripts/workflows.test.ts).
+ */
+export const releaseImageNames = (): string[] => harnessImages(knownAgents().values(), bundledPlugins(), bundledManifest).map((each) => each.image);

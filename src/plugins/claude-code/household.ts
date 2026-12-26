@@ -1,6 +1,6 @@
 /*
  * What Claude Code's driver knows of Household's own names and limits, copied: a plugin imports no value of Household's
- * (AGENTS.md, Layers). A test holds each copy equal to core's (test/plugins/claude-code.test.ts). A copy that drifted
+ * (AGENTS.md, Layers). A test holds each copy equal to core's (test/app/claude-code-plugin.test.ts). A copy that drifted
  * would only lose dialogs or tool names: core checks whatever a driver gives against its own limits (`dialogOf`,
  * `screenDialogOf`), so nothing widens.
  */

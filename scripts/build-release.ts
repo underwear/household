@@ -19,12 +19,9 @@ import { buildWebBundle, writeWebBundle } from "../src/infra/web-bundle";
 import pkg from "../package.json" with { type: "json" };
 import { MICROSANDBOX_VERSION } from "../src/infra/microsandbox-runtime";
 import { digestPluginFolder } from "../src/infra/plugin-sources";
-import { copyPluginSkills, packRelease, RELEASE_BUILD_ENV, releaseBuildArgv } from "./release-build-flags";
+import { copyPluginSkills, packRelease, RELEASE_BUILD_ENV, releaseBuildArgv, releaseImageNames } from "./release-build-flags";
 import { compileWithLock, releaseLock } from "./image-lock";
 import { IMAGE_REGISTRY } from "../src/app/agent-images";
-import { knownAgents } from "../src/app/agents";
-import { harnessImages } from "../src/app/harness-images";
-import { bundledManifest, bundledPlugins } from "../src/app/plugins";
 
 const TARGETS: Record<string, { bun: string; codex: string; msb: string; msbSha256: string }> = {
   "darwin-arm64": { bun: "bun-darwin-arm64", codex: "aarch64-apple-darwin", msb: "darwin-aarch64", msbSha256: "5eb53ca1d6beb36caa64d19602284b9ce37872eff340a8db0542ab91b5808c96" },
@@ -37,7 +34,7 @@ const target = TARGETS[platform];
 const usage = `usage: bun scripts/build-release.ts <${Object.keys(TARGETS).join("|")}> --image-lock <release-images.json>`;
 if (!target || process.argv[3] !== "--image-lock" || !process.argv[4]) throw new Error(usage);
 const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: join(import.meta.dir, ".."), stdout: "pipe" }).stdout.toString().trim();
-const imageLock = releaseLock(readFileSync(process.argv[4], "utf8"), { version: pkg.version, registry: IMAGE_REGISTRY, revision: head, images: harnessImages(knownAgents().values(), bundledPlugins(), bundledManifest).map((each) => each.image) });
+const imageLock = releaseLock(readFileSync(process.argv[4], "utf8"), { version: pkg.version, registry: IMAGE_REGISTRY, revision: head, images: releaseImageNames() });
 if (platform.startsWith("darwin") && process.platform !== "darwin") throw new Error("build darwin releases on macOS: it signs the binary");
 
 const root = join(import.meta.dir, "..");

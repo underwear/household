@@ -116,3 +116,35 @@ test("without the lock-first path a start whose bundled plugins have no folder (
     await daemon.stop();
   }
 }, 30_000);
+
+test("adoption (A.5): a start with a Claude bot running stops and relaunches nothing; its VM, spec and labels stay as they were", async () => {
+  const f = await householdFixture();
+  await f.config.addPet(FIXTURE.house, "claude", { title: "Claude", agent: "claude-code-tmux", key: "fake" });
+  f.runtime.output = () => "READY";
+  const container = `household.${FIXTURE.house}.claude`;
+  const first = await f.start();
+  let before: { spec: (typeof f.runtime.specs)[number]; labels: Record<string, string>; env: Record<string, string> | undefined };
+  try {
+    await waitFor(() => f.runtime.containers.get(container)?.state === "running", 10_000);
+    const spec = f.runtime.specs.filter((each) => each.name === container);
+    expect(spec).toHaveLength(1);
+    before = { spec: spec[0]!, labels: { ...f.runtime.containers.get(container)!.labels }, env: f.runtime.containers.get(container)!.env };
+  } finally {
+    await first.stop();
+  }
+  // Household started again (an upgrade's first start): the plugin is on before the first placement, which adopts the VM.
+  f.runtime.calls = [];
+  const again = await f.start();
+  try {
+    // The start has made its first placement by now (startDaemon resolves after it).
+    const plugin = ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "claude-code")!;
+    expect(plugin.state).toBe("active");
+    expect(f.runtime.containers.get(container)?.state).toBe("running");
+    expect(f.runtime.calls.filter((call) => call.endsWith(container))).toEqual([]);
+    expect(f.runtime.specs.filter((each) => each.name === container)).toEqual([before.spec]);
+    expect(f.runtime.containers.get(container)!.labels).toEqual(before.labels);
+    expect(f.runtime.containers.get(container)!.env).toEqual(before.env);
+  } finally {
+    await again.stop();
+  }
+}, 30_000);
