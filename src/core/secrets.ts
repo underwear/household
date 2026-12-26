@@ -33,6 +33,15 @@ export interface PlacedSecret {
 
 export const DEFAULT_SECRET_HEADER = "authorization";
 
+/**
+ * What the value of a secret a plugin's credential source keeps starts with (`household-source:<source>:<account>`,
+ * core/secret-sources.ts): such a value is a marker, never the credential itself.
+ */
+export const SOURCE_MARKER = "household-source:";
+
+/** Whether a secret's value is a credential source's marker (well formed or not): a literal value never is. */
+export const isSourceManaged = (value: string): boolean => value.startsWith(SOURCE_MARKER);
+
 /** What a pet holds in place of a secret: plain, so a person reading its environment knows it for one. */
 export const secretPlaceholder = (name: string) => `household-secret-${name}`;
 
@@ -52,9 +61,12 @@ export function scoutSecrets(secrets: readonly Secret[], keys: readonly (Capabil
   });
 }
 
-/** The value of a scout's key that sits inside its VM, if its secret is restricted to that capability in this house. */
+/**
+ * The value of a scout's key that sits inside its VM, if its secret is restricted to that capability in this house. Never
+ * a secret whose value a credential source gives (p4-design.md §5.2): that value reaches no VM, and its marker is no value.
+ */
 export function scoutVmSecret(secrets: readonly Secret[], key: CapabilityKey & { capability: string }): Secret | undefined {
-  return secrets.find(item => item.name === key.secret && item.onlyForCapabilities?.includes(key.capability));
+  return secrets.find(item => item.name === key.secret && item.onlyForCapabilities?.includes(key.capability) && !isSourceManaged(item.value));
 }
 
 export const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;

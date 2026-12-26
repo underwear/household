@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { flowSpecProblem, pasteRedirectOf } from "./connect-flows";
-import type { ConnectorContribution, DescribedConnector } from "./plugin";
+import type { ConnectFlowSpec, ConnectorContribution, DescribedConnector } from "./plugin";
 
 /*
  * The connector contract's static rules (p4-design.md §3.1): what a plugin's `describe` must say of each connector kind,
@@ -92,17 +92,8 @@ export function describedConnectorProblem(raw: unknown, connect: ConnectHosts, s
   if (connector.maxResultBytes !== undefined && (typeof connector.maxResultBytes !== "number" || !Number.isInteger(connector.maxResultBytes) || connector.maxResultBytes < 1024 || connector.maxResultBytes > MAX_RESULT_BYTES)) return `${of}'s maxResultBytes is from 1 KiB to 1 MiB`;
   // Its flows: at most one of each, each with what the manifest must name for it.
   if (!Array.isArray(connector.connect) || connector.connect.length === 0 || connector.connect.length > 4) return `${of} needs one to four ways to connect (connect)`;
-  const flows = new Set<string>();
-  for (const flow of connector.connect) {
-    const problem = flowSpecProblem(flow);
-    if (problem) return `${of}: ${problem}`;
-    if (flows.has(flow.kind)) return `${of} has two ${flow.kind} flows`;
-    flows.add(flow.kind);
-    if (flow.kind === "paste" && connect.pasteRedirects.length === 0) return `${of} connects by a pasted address without naming the page it comes from (household.connect.pasteRedirects)`;
-    if (flow.kind === "paste" && flow.redirect !== undefined && !connect.pasteRedirects.includes(flow.redirect)) return `${of}'s paste flow ends on a page its manifest does not name (household.connect.pasteRedirects)`;
-    if (flow.kind === "paste" && pasteRedirectOf(flow, connect.pasteRedirects) === undefined) return `${of}'s paste flow must say which of its manifest's pasteRedirects it ends on (redirect)`;
-    if ((flow.kind === "oauth" || flow.kind === "paste" || flow.kind === "device") && connect.browserHosts.length === 0) return `${of} sends the owner's browser to a sign-in page without naming its hosts (household.connect.browserHosts)`;
-  }
+  const flowProblem = connectFlowsProblem(of, connector.connect, connect);
+  if (flowProblem) return flowProblem;
   // Its operations: unique ids, strict schemas with no identity at any depth, a write's descriptor each.
   if (!Array.isArray(connector.operations) || connector.operations.length > MAX_OPERATIONS) return `${of} declares at most ${MAX_OPERATIONS} operations, in a list`;
   if (!Array.isArray(connector.approvals)) return `${of}'s approvals must be a list`;
@@ -140,6 +131,39 @@ export function describedConnectorProblem(raw: unknown, connect: ConnectHosts, s
   return undefined;
 }
 
+/**
+ * Why the flows `of` (a connector kind, a credential source) describes are refused, or undefined: each by its own rules,
+ * at most one of each kind, each with what the manifest must name for it (`connect`).
+ */
+export function connectFlowsProblem(of: string, list: readonly unknown[], connect: ConnectHosts): string | undefined {
+  const flows = new Set<string>();
+  for (const raw of list) {
+    const problem = flowSpecProblem(raw);
+    if (problem) return `${of}: ${problem}`;
+    const flow = raw as ConnectFlowSpec;
+    if (flows.has(flow.kind)) return `${of} has two ${flow.kind} flows`;
+    flows.add(flow.kind);
+    if (flow.kind === "paste" && connect.pasteRedirects.length === 0) return `${of} connects by a pasted address without naming the page it comes from (household.connect.pasteRedirects)`;
+    if (flow.kind === "paste" && flow.redirect !== undefined && !connect.pasteRedirects.includes(flow.redirect)) return `${of}'s paste flow ends on a page its manifest does not name (household.connect.pasteRedirects)`;
+    if (flow.kind === "paste" && pasteRedirectOf(flow, connect.pasteRedirects) === undefined) return `${of}'s paste flow must say which of its manifest's pasteRedirects it ends on (redirect)`;
+    if ((flow.kind === "oauth" || flow.kind === "paste" || flow.kind === "device") && connect.browserHosts.length === 0) return `${of} sends the owner's browser to a sign-in page without naming its hosts (household.connect.browserHosts)`;
+  }
+  return undefined;
+}
+
+/** Why the flows' handlers `given` (a contribution's `flows`) lack one a described flow needs (`ConnectHandlers`), or undefined. */
+export function flowHandlersProblem(of: string, given: unknown, described: readonly ConnectFlowSpec[]): string | undefined {
+  const flows = given && typeof given === "object" ? given : undefined;
+  if (!flows) return `${of} needs its flows' handlers`;
+  for (const flow of described) {
+    const handlers = (flows as Record<string, unknown>)[flow.kind];
+    for (const name of FLOW_HANDLERS[flow.kind] ?? []) {
+      if (!handlers || typeof handlers !== "object" || typeof (handlers as Record<string, unknown>)[name] !== "function") return `${of}'s ${flow.kind} flow needs ${name}()`;
+    }
+  }
+  return undefined;
+}
+
 /** The handlers each flow needs (`ConnectHandlers`). */
 const FLOW_HANDLERS: Readonly<Record<string, readonly string[]>> = { oauth: ["authorize", "exchange"], paste: ["authorize", "exchange"], device: ["start", "poll"], form: ["submit"] };
 
@@ -159,14 +183,8 @@ export function connectorContributionsProblem(raw: unknown, described: readonly 
     const write = each.write && typeof each.write === "object" ? each.write : undefined;
     if (!write || typeof write.execute !== "function") return `its connector ${kind} needs write.execute()`;
     for (const name of ["validate", "prepare", "recheck", "lockKey"] as const) if (write[name] !== undefined && typeof write[name] !== "function") return `its connector ${kind}'s write.${name} is not a function`;
-    const flows = each.flows && typeof each.flows === "object" ? each.flows : undefined;
-    if (!flows) return `its connector ${kind} needs its flows' handlers`;
-    for (const flow of spec.connect) {
-      const handlers = (flows as Record<string, unknown>)[flow.kind];
-      for (const name of FLOW_HANDLERS[flow.kind] ?? []) {
-        if (!handlers || typeof handlers !== "object" || typeof (handlers as Record<string, unknown>)[name] !== "function") return `its connector ${kind}'s ${flow.kind} flow needs ${name}()`;
-      }
-    }
+    const flowProblem = flowHandlersProblem(`its connector ${kind}`, each.flows, spec.connect);
+    if (flowProblem) return flowProblem;
   }
   for (const spec of described) if (!kinds.has(spec.kind)) return `it describes its connector ${spec.kind} but does not contribute it`;
   return undefined;
