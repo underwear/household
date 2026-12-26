@@ -4,6 +4,8 @@ import type { SourceProvider } from "../../src/app/source-values";
 import { HouseholdError } from "../../src/core/errors";
 import type { CredentialSourceContribution, DescribedCredentialSource, PluginContext, PluginLib, PluginState } from "../../src/core/plugin";
 import { VAULT_HOSTS, vaultPlugin, VaultService } from "../plugins/fixture-source";
+import type { SourceHouseStore } from "../../src/infra/source-house-store";
+import { SqliteStore } from "../../src/infra/sqlite-store";
 
 /*
  * Core's frame around the accounts of plugins' credential sources (G2, app/source-accounts.ts), over the Vault fixture's
@@ -14,7 +16,7 @@ import { VAULT_HOSTS, vaultPlugin, VaultService } from "../plugins/fixture-sourc
 
 const SECRET = "-----BEGIN TEST KEY-----\nAAAABBBBCCCCDDDDEEEEFFFF0123456789\n-----END TEST KEY-----";
 
-function kit(options: { state?: PluginState; active?: boolean; noDisconnect?: boolean } = {}) {
+function kit(options: { state?: PluginState; active?: boolean; noDisconnect?: boolean; houses?: SourceHouseStore } = {}) {
   const service = new VaultService();
   service.noDisconnect = options.noDisconnect ?? false;
   const plugin = vaultPlugin(service);
@@ -39,6 +41,7 @@ function kit(options: { state?: PluginState; active?: boolean; noDisconnect?: bo
     // What the daemon's redactor does with the marks: every value marked now taken out.
     redact: (text) => [...marks.values()].reduce((out, value) => out.split(value).join("[redacted]"), text),
     log: (line) => lines.push(line),
+    ...(options.houses ? { houses: options.houses } : {}),
   });
   return { service, accounts, marks, released, troubles, lines, off: (how: PluginState = "disabled") => { on = false; state = how; }, on: () => { on = true; state = "active"; } };
 }
@@ -136,4 +139,72 @@ test("where a secret from a source gets its value, in the owner's words: from it
   // Off: its accounts aren't listed (kept, unread), and why is said.
   expect(k.accounts.summaries("work", [])).toEqual([{ id: "vault", label: "Vault plugin", plugin: "vault", pluginLabel: "Vault plugin", hosts: VAULT_HOSTS, unavailable: "not available: needs plugin Vault plugin (off)", flows: [], accounts: [] }]);
   expect(sourceUnavailable(undefined, "x")).toBe("not available: no plugin installed provides x");
+});
+
+test("a removed workspace's accounts, its plugin on: deleted through it at the reload that finds it gone; a workspace made again under its name starts with none", async () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const k = kit({ houses: store.sourceHouses });
+    await k.accounts.connect("vault", "work", { fields: { name: "acct-3", secret: SECRET } });
+    expect(store.sourceHouses.list()).toEqual([{ source: "vault", house: "work", pending: false, createdAt: expect.any(Number) }]);
+    // Still there: nothing happens.
+    await k.accounts.follow(["work", "play"]);
+    expect(k.service.kept.get("work/acct-3")).toBe(SECRET);
+    // Gone: every account it had there deleted through the plugin (its secret with it), the record with them.
+    await k.accounts.follow(["play"]);
+    expect(k.service.accounts.get("work")).toEqual([]);
+    expect(k.service.kept.has("work/acct-3")).toBe(false);
+    expect(store.sourceHouses.list()).toEqual([]);
+    expect(k.lines).toContain("credential source Vault: the accounts of removed workspace work were deleted");
+    // Made again: none of the earlier one's.
+    await k.accounts.follow(["work", "play"]);
+    expect(k.accounts.summaries("work", [])[0]!.accounts).toEqual([]);
+    expect((await k.accounts.connect("vault", "work", { fields: { name: "acct-4" } })).account).toBe("acct-4");
+  } finally { store.close(); }
+});
+
+test("a removed workspace's accounts, its plugin off: kept to delete, never shown, added to or used for a workspace made again under its name, deleted as it is next turned on (before it counts as on)", async () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const k = kit({ houses: store.sourceHouses });
+    await k.accounts.connect("vault", "work", { fields: { name: "acct-3", secret: SECRET } });
+    k.off();
+    await k.accounts.follow(["play"]);
+    expect(store.sourceHouses.list()).toEqual([{ source: "vault", house: "work", pending: true, createdAt: expect.any(Number) }]);
+    expect(k.service.kept.get("work/acct-3")).toBe(SECRET);
+    // Made again while it is off, then it runs again but its sources are not registered yet: hidden all the same.
+    await k.accounts.follow(["work", "play"]);
+    expect(store.sourceHouses.list()[0]!.pending).toBe(true);
+    k.on();
+    expect(k.accounts.hidden("vault", "work")).toBe(true);
+    expect(k.accounts.summaries("work", [])[0]!.accounts).toEqual([]);
+    expect(() => k.accounts.check("vault", "work", "acct-3")).toThrow("no Vault account acct-3 in workspace work");
+    expect(k.accounts.secretSource("work", "household-source:vault:acct-3")).toMatchObject({ unavailable: "not available: Vault has no account acct-3 in this workspace" });
+    await expect(k.accounts.connect("vault", "work", { fields: { name: "acct-5" } })).rejects.toThrow("Vault still has to delete the accounts of an earlier workspace named work");
+    await expect(k.accounts.remove("vault", "work", "acct-3", [])).rejects.toThrow("no Vault account acct-3 in workspace work");
+    // Another workspace is not hidden.
+    expect(k.accounts.summaries("play", [])[0]!.accounts.map((each) => each.id)).toEqual(["acct-9"]);
+    // Its sources registering: the earlier workspace's accounts deleted first.
+    await k.accounts.registered("vault");
+    expect(k.service.kept.has("work/acct-3")).toBe(false);
+    expect(k.service.accounts.get("work")).toEqual([]);
+    expect(store.sourceHouses.list()).toEqual([]);
+    expect(k.accounts.hidden("vault", "work")).toBe(false);
+    expect((await k.accounts.connect("vault", "work", { fields: { name: "acct-5" } })).account).toBe("acct-5");
+  } finally { store.close(); }
+});
+
+test("a removed workspace's accounts that can't be deleted stay hidden and are tried again at the next reload; records that can't be read hide every workspace", async () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const k = kit({ houses: store.sourceHouses, noDisconnect: true });
+    store.sourceHouses.seen("vault", "work", 1);
+    await k.accounts.follow(["play"]);
+    expect(store.sourceHouses.list()[0]!.pending).toBe(true);
+    expect(k.lines.at(-1)).toBe("credential source Vault: the accounts of removed workspace work could not be deleted (plugin Vault plugin can't remove its accounts): tried again at the next reload; a workspace of that name never sees them meanwhile");
+    expect(k.accounts.hidden("vault", "work")).toBe(true);
+    const broken = kit({ houses: { readable: () => false, list: () => [], seen: () => {}, markPending: () => {}, delete: () => {} } });
+    expect(broken.accounts.hidden("vault", "play")).toBe(true);
+    expect(broken.accounts.summaries("play", [])[0]!.accounts).toEqual([]);
+  } finally { store.close(); }
 });

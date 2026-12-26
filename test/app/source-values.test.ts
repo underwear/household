@@ -42,7 +42,7 @@ async function household(secrets: { house: string; name: string; value: string; 
 }
 
 /** A source "vault" of plugin "vault" (its accounts by workspace), and the frame over it. */
-function frame(options: { accounts?: Map<string, string[]> } = {}) {
+function frame(options: { accounts?: Map<string, string[]>; hidden?: (source: string, house: string) => boolean } = {}) {
   const directory = tempDir();
   const lines: string[] = [];
   const marks: { plugin: string; slot: string; value: string; expiresAt?: number }[] = [];
@@ -60,6 +60,7 @@ function frame(options: { accounts?: Map<string, string[]> } = {}) {
     log: { info: (text) => lines.push(`info: ${text}`), warn: (text) => lines.push(`warn: ${text}`) },
     mark: (plugin, slot, value, expiresAt) => marks.push({ plugin, slot, value, ...(expiresAt === undefined ? {} : { expiresAt }) }),
     now: () => now,
+    ...(options.hidden ? { hidden: options.hidden } : {}),
   });
   /** One apply as the daemon does it: prepare, the credentials, the gateway's files written and pruned, then the commit. */
   const apply = (config: Household, between?: () => void) => {
@@ -369,4 +370,17 @@ test("a source is told to keep only the secrets some agent about to be placed ho
   expect(stage.of("work", "gh")).toEqual({ hosts: [{ host: "api.vault-fixture.com", port: 443 }] });
   stage.commit({ pets: [], secrets: {} });
   expect(f.values.warnings()).toEqual(["secret play/gh: it names an account of Vault that is not this workspace's: requests that carry it are refused"]);
+});
+
+test("an earlier workspace's accounts of the same name, still to be deleted (hidden): never served, the source never asked to keep them, said", async () => {
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const f = frame({ hidden: (source, house) => source === "vault" && house === "work" });
+  f.apply(config);
+  expect(f.keeps[0]!.refs).toEqual([]);
+  expect(f.file(GH)).toBeUndefined();
+  expect(f.values.warnings()).toEqual(["secret work/gh: Vault still has to delete the accounts of an earlier workspace of this name: requests that carry it are refused"]);
+  // A check that throws hides too.
+  const g = frame({ hidden: () => { throw new Error("unreadable"); } });
+  g.apply(config);
+  expect(g.keeps[0]!.refs).toEqual([]);
 });

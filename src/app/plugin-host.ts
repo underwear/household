@@ -658,7 +658,8 @@ export interface PluginHostDeps {
    * with credential sources fails as it is turned on.
    */
   credentialSources?: {
-    register(plugin: string): void;
+    /** May resolve later (a removed workspace's accounts deleted first): its sources count as on once it has. */
+    register(plugin: string): void | Promise<void>;
     ended(plugin: string, how: "off" | "failed" | "stop"): void;
   };
 }
@@ -1966,7 +1967,8 @@ export class PluginHost {
     if (copy.credentialSources?.length) {
       const sources = this.deps.credentialSources;
       if (!sources) { this.failRun(entry, "this Household runs no credential sources"); return; }
-      try { sources.register(entry.id); } catch (error) { this.failRun(entry, reasonOf(error)); return; }
+      try { await timed(Promise.resolve(sources.register(entry.id)), this.timeout("activate"), "its credential sources could not be registered within its time"); } catch (error) { this.failRun(entry, reasonOf(error)); return; }
+      if (!gen.alive) return;
       activation.sourcesRegistered = true;
     }
     entry.state = "active";

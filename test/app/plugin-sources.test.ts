@@ -22,7 +22,7 @@ function host(bundled: BundledPlugin[], extra: Partial<PluginHostDeps> = {}) {
     log: { info: (line) => lines.push(line), warn: (line) => lines.push(line), error: (line) => lines.push(line) }, redact: (text) => text,
     reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], credentialSources: ["claude-signin", "codex-chatgpt"] }), houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: async () => ({}),
     timeouts: { describe: 500, activate: 500, deactivate: 500, inFlight: 600 },
-    credentialSources: { register: (plugin) => told.push(`register ${plugin}`), ended: (plugin, how) => told.push(`ended ${plugin} ${how}`) },
+    credentialSources: { register: (plugin) => void told.push(`register ${plugin}`), ended: (plugin, how) => told.push(`ended ${plugin} ${how}`) },
     ...extra,
   });
   const start = async (enabled = true) => {

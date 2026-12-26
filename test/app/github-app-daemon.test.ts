@@ -118,3 +118,50 @@ test("the daemon: the GitHub App off by default, then a secret from one of its i
   const written = [answers.join("\n"), f.lines.join("\n"), existsSync(f.paths.eventLog) ? readFileSync(f.paths.eventLog, "utf8") : ""];
   for (const part of [pem, ...keyParts(pem), ...jwts, ...tokens]) for (const text of written) expect(text).not.toContain(part);
 }, 90_000);
+
+test("the daemon: a removed workspace's App accounts and keys are deleted (at once while the plugin is on, else when it is next on), and a workspace made again under its name never sees them", async () => {
+  const github = new GitHubFake();
+  const { pem } = appKey();
+  github.installations.set(INSTALLATION, { appId: APP_ID, publicKey: createPublicKey(pem), login: "acme" });
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [githubAppBundled()] }, outbound: github.outbound() });
+  const ok = async (method: "GET" | "POST" | "DELETE", path: string, body?: unknown) => {
+    const answer = (await f.api(method, path, body ?? (method === "POST" ? {} : undefined)))!;
+    if (answer.status >= 300) throw new Error(`${method} ${path}: ${answer.status} ${JSON.stringify(answer.body)}`);
+    return answer.body;
+  };
+  const rows = (house: string) => {
+    const db = new Database(f.paths.database, { readonly: true });
+    try { return db.query<{ n: number }, [string]>(`SELECT count(*) AS n FROM ${TABLE} WHERE workspace = ?`).get(house)!.n; } finally { db.close(); }
+  };
+  const accounts = async (house: string) => ((await ok("GET", `/api/houses/${house}/sources`)) as SourceSummary[])[0]!.accounts.map((each) => each.id);
+  const form = { appId: APP_ID, installationId: INSTALLATION, privateKey: pem };
+  try {
+    await ok("POST", "/api/plugins/github-app/enable");
+    await waitFor(() => f.lines.some((line) => line.includes(`plugin ${PLUGIN} (github-app 1.0.0) is on`)), 10_000);
+    // On: removed, its account deleted at once (its key with it); made again, it has none.
+    await ok("POST", "/api/houses", { name: "lab" });
+    await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
+    expect(rows("lab")).toBe(1);
+    await ok("DELETE", "/api/houses/lab?files=keep");
+    await waitFor(() => rows("lab") === 0, 10_000);
+    await ok("POST", "/api/houses", { name: "lab" });
+    expect(await accounts("lab")).toEqual([]);
+    // Off: removed, kept to delete; made again meanwhile, it sees none of them; on again, they are deleted first.
+    await ok("POST", "/api/houses", { name: "den" });
+    await ok("POST", "/api/houses/den/sources/github-app/accounts", { fields: form });
+    await ok("POST", "/api/plugins/github-app/disable");
+    await ok("DELETE", "/api/houses/den?files=keep");
+    await ok("POST", "/api/houses", { name: "den" });
+    expect(rows("den")).toBe(1);
+    await ok("POST", "/api/plugins/github-app/enable");
+    await waitFor(() => rows("den") === 0, 10_000);
+    expect(await accounts("den")).toEqual([]);
+    // A secret naming the old account in the new workspace (written by hand) gets nothing.
+    await f.config.addSecret("den", "gh", { hosts: ["api.github.com"], env: "GH_TOKEN" }, { from: { source: "github-app", account: INSTALLATION } });
+    await f.reload();
+    expect(existsSync(join(f.paths.gatewaySecretsDir, "secret.den.gh"))).toBe(false);
+    const db = new Database(f.paths.database, { readonly: true });
+    try { expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM source_houses").get()!.n).toBe(0); } finally { db.close(); }
+  } finally { await daemon.stop(); }
+}, 90_000);

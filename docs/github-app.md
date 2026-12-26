@@ -72,8 +72,9 @@ treats the secrets it already holds:
 - **In backups, on purpose.** `house export` and `house import` say that the backup holds the App's private keys and is
   to be kept as safely as the secrets it already holds. A Household restored without the plugin keeps the keys unread.
 - **Removed with its account.** Removing an account (in the Secrets list, or `house secret source rm`) deletes its key
-  at once; an account a secret still uses can't be removed. Turning the plugin off keeps the keys, as any plugin's data
-  is kept.
+  at once; an account a secret still uses can't be removed. Removing a workspace removes its accounts too: at once, or,
+  if the plugin is off then, as soon as it is on again; a new workspace of the same name never sees them. Turning the
+  plugin off keeps the keys, as any plugin's data is kept.
 
 Keep your own copy of the key where you keep other secrets: GitHub won't show it again either, and you can always
 generate a new one for the App and add the installation again.

@@ -17,6 +17,7 @@ import { coreMigrations, factsColumn, floorKey, migrate, mint } from "./sqlite-s
 import { MigrationRegistry, type OwnerProblem } from "./migration-registry";
 import { pluginHostMigrations, SqlitePluginRecords } from "./plugin-store";
 import { connectorHostMigrations, SqliteConnectorBindingStore } from "./connector-binding-store";
+import { SqliteSourceHouseStore, sourceHostMigrations } from "./source-house-store";
 import { SqlitePluginStorage } from "./plugin-sql";
 import { MessageStatusListeners } from "./message-status";
 import { HouseholdError } from "../core/errors";
@@ -337,10 +338,12 @@ export function privateFiles(path: string, chmod: (path: string, mode: number) =
 /**
  * The owners of Household's database, in the order they migrate: its core (required), then the plugin host's records
  * (optional: when they fail, local plugins are unknown that start, and nothing else stops), then the connectors' bindings
- * (optional: when they fail, no bot uses any connector that run, `ConnectorBindings` answering fail-closed). Both
- * optional owners are unknown to Household 0.21 and 0.20, which leave their tables alone: a downgrade still opens it.
+ * (optional: when they fail, no bot uses any connector that run, `ConnectorBindings` answering fail-closed), then the
+ * workspaces credential sources have accounts in (optional, G2: when it fails, no source's account is shown, added or
+ * used, `SourceAccounts.hidden`). The optional owners are unknown to older Households (`source-host` to 0.23 and before),
+ * which leave their tables alone: a downgrade still opens it.
  */
-export const householdRegistry = () => new MigrationRegistry([coreMigrations(), pluginHostMigrations(), connectorHostMigrations()]);
+export const householdRegistry = () => new MigrationRegistry([coreMigrations(), pluginHostMigrations(), connectorHostMigrations(), sourceHostMigrations()]);
 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
 export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
@@ -357,6 +360,8 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   readonly plugins: SqlitePluginRecords;
   /** The connectors' bindings (owner `connector-host`): unreadable when its tables could not be made. */
   readonly connectorBindings: SqliteConnectorBindingStore;
+  /** Which workspaces plugins' credential sources have accounts in (owner `source-host`): unreadable when its table could not be made. */
+  readonly sourceHouses: SqliteSourceHouseStore;
   /** Its files that could not be made its owner's alone as it opened, one line each (`privateFiles`). */
   readonly fileWarnings: readonly string[];
   /** The owners' data its schema migration left behind as it opened (newer than this Household knows, or failed). */
@@ -378,6 +383,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     try {
       this.walMode();
       this.durable();
+      this.secureDelete();
       this.dataProblems = migrate(this.db, registry);
     } finally {
       this.db.run(`PRAGMA busy_timeout = ${timeout}`);
@@ -390,6 +396,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.approvals = new SqliteApprovalStore(this.db);
     this.plugins = new SqlitePluginRecords(this.db);
     this.connectorBindings = new SqliteConnectorBindingStore(this.db);
+    this.sourceHouses = new SqliteSourceHouseStore(this.db);
   }
 
   /**
@@ -411,6 +418,17 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     const synchronous = this.db.query<{ synchronous: number }, []>("PRAGMA synchronous").get()?.synchronous;
     const checkpoint = this.db.query<{ checkpoint_fullfsync: number }, []>("PRAGMA checkpoint_fullfsync").get()?.checkpoint_fullfsync;
     if (synchronous !== 2 || checkpoint !== 1) throw new HouseholdError(`the database ${this.db.filename} does not keep its writes safe on disk (synchronous ${synchronous ?? "unknown"}, checkpoint_fullfsync ${checkpoint ?? "unknown"}): Household won't start on it`);
+  }
+
+  /**
+   * What is deleted is overwritten with zeros (`secure_delete`), not left in the file's free space: a GitHub App's private
+   * key deleted with its account, a secret's row, leave no copy in household.db for whoever reads the file later. Read
+   * back: a database that does not take it is refused.
+   */
+  private secureDelete(): void {
+    this.db.run("PRAGMA secure_delete = ON");
+    const on = this.db.query<{ secure_delete: number }, []>("PRAGMA secure_delete").get()?.secure_delete;
+    if (on !== 1) throw new HouseholdError(`the database ${this.db.filename} does not overwrite what is deleted (secure_delete ${on ?? "unknown"}): Household won't start on it`);
   }
 
   /**

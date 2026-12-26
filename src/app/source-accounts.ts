@@ -7,6 +7,7 @@ import type { ConnectFlowSpec, FormField } from "../core/plugin";
 import { sourceMarker, type SecretSourceView, type SourceAccountView, type SourceSummary } from "../core/secret-sources";
 import type { Secret } from "../core/secrets";
 import type { SourceProvider } from "./source-values";
+import type { SourceHouseStore } from "../infra/source-house-store";
 
 /*
  * Core's frame around the accounts of plugins' credential sources (p4-design.md §5.2, §5.3; G2), binding-free: an
@@ -39,6 +40,13 @@ export interface SourceAccountsDeps {
   log(line: string): void;
   /** Shorter deadlines of calls into plugins (tests). */
   deadlineMs?: number;
+  /**
+   * Which workspaces each source has accounts in (owner `source-host`): a removed workspace's accounts are deleted through
+   * their plugin, and never shown or used for a workspace of that name until they are. None: no workspace is ever hidden
+   * (tests of other things).
+   */
+  houses?: SourceHouseStore;
+  now?: () => number;
 }
 
 /** Strings of a plugin's as core shows them: one line, cut short. */
@@ -88,6 +96,8 @@ export class SourceAccounts {
    */
   private accountsOf(provider: SourceProvider, house: string): Omit<SourceAccountView, "secrets">[] | undefined {
     if (!provider.active || !provider.contribution) return undefined;
+    // An earlier workspace of this name's accounts, still to be deleted: never this one's.
+    if (this.hidden(provider.id, house)) return [];
     let given: unknown;
     try { given = provider.run("accounts", () => provider.contribution!.accounts(house)); } catch { return undefined; }
     if (!Array.isArray(given)) return undefined;
@@ -143,6 +153,7 @@ export class SourceAccounts {
     const fields = flowFieldsSchema(spec.fields).safeParse(flowFieldsWithDefaults(spec.fields, given as Record<string, unknown>));
     // What is wrong is said by key, never with the value given (a secret field's included).
     if (!fields.success) throw new HouseholdError(`Check the ${label} form: ${fields.error.issues.map((issue) => `${issue.path.join(".") || "its fields"}: ${issue.message}`).join("; ").slice(0, 500)}`);
+    if (this.hidden(source, house)) throw new HouseholdError(`${label} still has to delete the accounts of an earlier workspace named ${house}: try again in a moment (house doctor says if it can't)`);
     if ((this.underway.get(source) ?? 0) >= SOURCE_FLOWS_MAX) throw new HouseholdError(`Too many ${label} accounts being added at once; try again in a moment`);
     this.underway.set(source, (this.underway.get(source) ?? 0) + 1);
     // A form's secrets are redacted from the moment they arrive: before the plugin is handed them; let go once it is over
@@ -166,6 +177,8 @@ export class SourceAccounts {
         this.deps.trouble(provider.plugin, `its account's result was refused: ${checked.refused}`);
         throw new HouseholdError(`${label}'s account was refused: plugin ${provider.pluginLabel}'s ${checked.refused}`);
       }
+      // Known from now on: when the workspace goes, its accounts go with it (`follow`).
+      try { this.deps.houses?.seen(source, house, this.now()); } catch { /* hidden() reads it fail-closed */ }
       this.deps.log(`credential source ${label}: an account was added in workspace ${house}`);
       return { account: checked.connection, label: checked.account };
     } catch (error) {
@@ -215,6 +228,80 @@ export class SourceAccounts {
     if (!listed) throw new HouseholdError(`${provider.label}'s accounts can't be read now: plugin ${provider.pluginLabel} isn't working`);
     if (!listed.some((each) => each.id === account)) throw new HouseholdError(`no ${provider.label} account ${account} in workspace ${house}: add it first (its form), then the secret`);
     return { hosts: provider.hosts, label: provider.label };
+  }
+
+  private now(): number { return this.deps.now?.() ?? Date.now(); }
+
+  /**
+   * Whether source `source`'s accounts in `house` are an earlier workspace's of that name, still to be deleted (pending):
+   * never shown, added to or used then. Fail-closed: when the records can't be read, every workspace is.
+   */
+  hidden(source: string, house: string): boolean {
+    const store = this.deps.houses;
+    if (!store) return false;
+    try { return !store.readable() || store.list().some((row) => row.source === source && row.house === house && row.pending); } catch { return true; }
+  }
+
+  /**
+   * A reload: the workspaces configured now. A workspace a source had accounts in that is gone has them deleted through
+   * its plugin: at once while it runs; else they wait (hidden) until it runs again (`registered`). Pending ones of a
+   * source running now are deleted too. Resolves once those it tried are done (a failure waits for the next reload).
+   */
+  async follow(houses: readonly string[]): Promise<void> {
+    const store = this.deps.houses;
+    if (!store) return;
+    let rows: ReturnType<SourceHouseStore["list"]>;
+    try { if (!store.readable()) return; rows = store.list(); } catch { return; }
+    const providers = this.providers();
+    const work: Promise<void>[] = [];
+    for (const row of rows) {
+      if (!row.pending && houses.includes(row.house)) continue;
+      // Hidden first, synchronously: from this moment a workspace of that name never sees them.
+      if (!row.pending) { try { store.markPending(row.source, row.house); } catch { continue; } }
+      const provider = providers.find((each) => each.id === row.source);
+      if (provider?.active && provider.contribution) work.push(this.forgetHouse(provider, row.house));
+    }
+    await Promise.all(work);
+  }
+
+  /**
+   * Plugin `plugin`'s sources are being turned on (before they count as on): the accounts of removed workspaces they
+   * still have are deleted first. A failure is said and waits for the next reload (they stay hidden).
+   */
+  async registered(plugin: string): Promise<void> {
+    const store = this.deps.houses;
+    if (!store) return;
+    let rows: ReturnType<SourceHouseStore["list"]>;
+    try { if (!store.readable()) return; rows = store.list().filter((row) => row.pending); } catch { return; }
+    for (const provider of this.providers().filter((each) => each.plugin === plugin && each.contribution)) {
+      for (const row of rows.filter((each) => each.source === provider.id)) await this.forgetHouse(provider, row.house);
+    }
+  }
+
+  /** Every account of `provider` in removed workspace `house` deleted through its plugin, then its record; said either way. */
+  private async forgetHouse(provider: SourceProvider, house: string): Promise<void> {
+    const contribution = provider.contribution!;
+    const label = provider.label;
+    try {
+      const listed = (): string[] => {
+        const given: unknown = provider.run("accounts", () => contribution.accounts(house));
+        return Array.isArray(given) ? given.flatMap((each: unknown) => (each && typeof each === "object" && typeof (each as { id?: unknown }).id === "string" ? [(each as { id: string }).id] : [])) : [];
+      };
+      const ids = listed();
+      if (ids.length) {
+        const disconnect = contribution.disconnect;
+        if (typeof disconnect !== "function") throw new HouseholdError(`plugin ${provider.pluginLabel} can't remove its accounts`);
+        for (const id of ids) {
+          const controller = new AbortController();
+          try { await provider.run("disconnect", () => disconnect(house, id, controller.signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect); } finally { controller.abort(); }
+        }
+        if (listed().length) throw new HouseholdError(`plugin ${provider.pluginLabel} still lists them`);
+      }
+      this.deps.houses?.delete(provider.id, house);
+      if (ids.length) this.deps.log(`credential source ${label}: the accounts of removed workspace ${house} were deleted`);
+    } catch (error) {
+      this.deps.log(`credential source ${label}: the accounts of removed workspace ${house} could not be deleted (${error instanceof HouseholdError ? this.deps.redact(error.message).slice(0, 300) : "an error"}): tried again at the next reload; a workspace of that name never sees them meanwhile`);
+    }
   }
 
   /** Where a secret of `house` whose value is `value` gets it (Secrets: "from …"), or undefined for a literal value. */
