@@ -36,6 +36,9 @@ test("v0.23.1's scheduled tasks run over the plugin's data: tasks there, fired b
   const old = new V0231CronStore(db, statuses);
   const view = old.view(HOUSE, "b");
   expect(view.jobs.map((job) => [job.id, job.name, job.cron, job.state])).toEqual([[daily.id, DAILY.name, DAILY.cron, "scheduled"]]);
+  // Its answers (`SELECT *`, its tools' and routes') carry the column it does not know: the opaque target id, or null
+  // for a task it made itself (review m3; said in docs/plugins.md). No tool of it takes that id as anything.
+  expect((view.jobs[0] as unknown as { target: string | null }).target).toMatch(/^tt_/);
   expect(old.view(HOUSE, "a").runs.map((run) => [run.job, run.message, run.status])).toEqual([[once.id, queued.id, "received"]]);
   // The turn the plugin queued is still received: v0.23.1's delivery restores and delivers it as its own.
   expect(db.query<{ status: string; origin: string }, [number]>("SELECT status, origin FROM messages WHERE id = ?").get(queued.id)).toEqual({ status: "received", origin: "cron" });
@@ -67,3 +70,37 @@ test("v0.23.1's scheduled tasks run over the plugin's data: tasks there, fired b
   again.store.setStatus(message.id, "answered");
   expect((await again.api("GET", tasksAt("b"))).body.runs[0]).toMatchObject({ message: message.id, status: "answered" });
 });
+
+for (const how of ["turned off", "Household stopping"] as const) {
+  test(`a run whose message ended unheard is brought in line as the plugin is ${how}: v0.23.1 then fires the next two deadlines, none skipped (P5.4 review M7)`, async () => {
+    const path = join(tempDir(), "household.db");
+    const kit = cronKit({ path });
+    await kit.start();
+    await kit.call("cron_create", "a", { name: "Poll", body: "Look at the queue.", cron: "* * * * *" });
+    kit.tick(90_000);
+    const turn = kit.admitted[0]!.message;
+    kit.store.setStatus(turn.id, "delivered");
+    // Its message ends without the run hearing it (a listener that failed, say): the run still says delivered.
+    (kit.store as unknown as { db: Database }).db.run("UPDATE messages SET status = 'answered' WHERE id = ?", [turn.id]);
+    const runStatus = () => (kit.store as unknown as { db: Database }).db.query<{ status: string }, [number]>("SELECT status FROM cron_runs WHERE message = ?").get(turn.id)!.status;
+    expect(runStatus()).toBe("delivered");
+    if (how === "turned off") await kit.set(false);
+    else await kit.host.stopAll();
+    expect(runStatus()).toBe("answered");
+    await kit.host.stopAll();
+    kit.store.close();
+    // v0.23.1 on the database: each deadline fires (its active-run check finds nothing running).
+    const db = new Database(path);
+    const old = new V0231CronStore(db, new V0231Listeners());
+    const fired: number[] = [];
+    for (const at of [Date.parse("2026-11-05T12:03:30Z"), Date.parse("2026-11-05T12:04:30Z")]) {
+      for (const job of old.due(at)) {
+        const message = old.fire(job, at);
+        if (message) { fired.push(message.id); db.run("UPDATE messages SET status = 'answered' WHERE id = ?", [message.id]); db.run("UPDATE cron_runs SET status = 'answered' WHERE message = ?", [message.id]); }
+      }
+    }
+    expect(fired).toHaveLength(2);
+    expect(old.view(HOUSE, "a").events.filter((event) => event.kind === "skipped")).toEqual([]);
+    db.close();
+  });
+}

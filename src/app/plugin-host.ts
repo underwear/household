@@ -897,7 +897,7 @@ function copyContributions(raw: unknown): Contributions {
     else if (key === "connectors") out.connectors = Array.isArray(value) ? [...value].map(copyConnector) : value;
     else if (key === "harnesses") out.harnesses = Array.isArray(value) ? [...value].map(copyDriver) : value;
     else if (key === "credentialSources") out.credentialSources = Array.isArray(value) ? [...value].map(copySource) : value;
-    else if (key === "turns") out.turns = value && typeof value === "object" ? Object.freeze({ afterDrain: bound(value, "afterDrain"), ...((value as { adopt?: unknown }).adopt !== undefined ? { adopt: bound(value, "adopt") } : {}) }) : value;
+    else if (key === "turns") out.turns = value && typeof value === "object" ? Object.freeze({ afterDrain: bound(value, "afterDrain"), ...((value as { adopt?: unknown }).adopt !== undefined ? { adopt: bound(value, "adopt") } : {}), ...((value as { beforeOff?: unknown }).beforeOff !== undefined ? { beforeOff: bound(value, "beforeOff") } : {}) }) : value;
     else out[key] = value;
   }
   return out as Contributions;
@@ -2183,6 +2183,7 @@ export class PluginHost {
     if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
     if (given.turns !== undefined && typeof given.turns?.afterDrain !== "function") return "its turns contribution has no afterDrain()";
     if (given.turns?.adopt !== undefined && typeof given.turns.adopt !== "function") return "its turns contribution's adopt is not a function";
+    if (given.turns?.beforeOff !== undefined && typeof given.turns.beforeOff !== "function") return "its turns contribution's beforeOff is not a function";
     // Its scheduled turns' part needs core's side of them (`ctx.turns`): a Household that runs none, or an origin the
     // registry does not give it as one of messages', has nothing for it to adopt, reconcile or schedule.
     if (given.turns !== undefined && (!this.deps.turns || !this.turnOriginOf(entry))) return "it contributes turns, and this Household runs no scheduled turns for it";
@@ -3912,6 +3913,14 @@ export class PluginHost {
     // What waits on its connector kinds follows the lifecycle (p4-design.md §3.7), before anything of it is let go: the
     // owner's turning off cancels it (one being decided by its decision's own check), a failure leaves it waiting.
     // Its credential sources' values are withdrawn first, at once: a value has no work in flight to drain (N3).
+    // Its scheduled turns' part first, while everything of it still works (turned off or a stop, never a failure): what
+    // an older Household reads of its rows brought in line (P5.4 review, M7). Its failure is said; the disable goes on.
+    const beforeOff = own.activation?.gen.alive && how !== "failed" ? own.activation.contributions.turns?.beforeOff : undefined;
+    if (beforeOff && own.activation) {
+      const gen = own.activation.gen;
+      try { await timed(Promise.resolve().then(() => this.call(own.id, gen, "turns.beforeOff", () => beforeOff())), this.timeout("deactivate"), "turns.beforeOff did not finish within its time"); }
+      catch (error) { this.deps.log.warn(`plugin ${own.label}: ${this.failureWords(own, "bringing its rows in line as it is turned off", error)}`); }
+    }
     if (own.activation?.gen.alive) { own.activation.gen.endedHow ??= how; this.sourcesEnded(own, how); this.connectorsEnded(own, how); }
     // A failure (an error nothing handled) ends it at once: nothing drains, nothing is exempt, no window (§2.6 is for
     // the owner's turning off). A daemon stop drains within its bound, but exempts nothing and leaves no window.

@@ -1039,6 +1039,13 @@ export interface Contributions {
      * now (a bot put back in household.yaml, say). There too, as in `afterDrain`, it may `ctx.turns.adopt`.
      */
     adopt?(): void | Promise<void>;
+    /**
+     * Called as it is turned off and as Household stops (never as it fails), before anything of it ends, within the
+     * deactivate time: it brings what an older Household reads of its rows in line with core's messages (cron: its
+     * unfinished runs' statuses), so a downgrade meanwhile finds no run still running whose message has ended (P5.4
+     * review, M7).
+     */
+    beforeOff?(): void | Promise<void>;
   };
 }
 

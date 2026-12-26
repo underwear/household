@@ -76,6 +76,9 @@ export function activateWith(ctx: PluginContext, clock: CronClock = { now: () =>
     turns: {
       // Household's adoption pass at a reload: tasks from before targets of a bot configured since (put back, revived).
       adopt: () => adoptAll(),
+      // As it is turned off and as Household stops: its unfinished runs caught up with their messages, so an older
+      // Household reading the tables meanwhile never sees a run still running whose message has ended (review M7).
+      beforeOff: () => { store.reconcile(undefined, clock.now()); },
       // As it comes on, after Household cleared the deleted bots' tasks (its drain): the tasks from before turn targets
       // taken over for each bot still configured, the plan made again if the household's timezone changed meanwhile, the
       // runs caught up with their messages, and the scheduler started. Its first tick is the catch-up: each task that fell
