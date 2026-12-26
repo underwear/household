@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
 import { keyUse, placedKeyUse } from "../../src/core/agent";
 import { HouseholdError } from "../../src/core/errors";
 import {

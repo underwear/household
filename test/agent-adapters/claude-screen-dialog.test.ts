@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { chooseOnScreen, claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { chooseOnScreen, claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
 import type { Exec, ScreenDialog } from "../../src/core/agent";
-import { sameAsked, sameScreenDialog, screenDialogComplete, screenDialogOf, unnumberedKeys } from "../../src/agent-adapters/claude-code-tmux/screen-dialog";
+import { sameAsked, sameScreenDialog, screenDialogComplete, screenDialogOf, unnumberedKeys } from "../../src/plugins/claude-code/screen-dialog";
 
 const screen = (name: string) => readFileSync(join(import.meta.dir, "screens", `${name}.txt`), "utf8");
 const plainOf = (raw: string) => raw.replace(/\x1b\[[0-9;]*m/g, "");

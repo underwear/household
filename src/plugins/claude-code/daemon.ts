@@ -1,6 +1,6 @@
 import { keyProblemOf, withEnvNames, type AgentAdapter, type CommitGuard, type Exec, type KeyKindSpec, type ScreenChoice, type ScreenDialog, type SendResult, type SourceUse, type SubmissionWait } from "../../core/agent";
 import { HOME } from "./actions";
-import { SIGNIN_MARKER, SIGNIN_SCOPES } from "./signin";
+import { SIGNIN_MARKER, SIGNIN_SCOPES } from "../../agent-adapters/claude-code-tmux/signin";
 import { readAnthropicAllowance } from "./allowance";
 import { answerFor, askOf } from "./dialogs";
 import { translateHook } from "./translate";
@@ -466,7 +466,7 @@ export const claudeCodeTmux: AgentAdapter = withEnvNames<Omit<AgentAdapter, "env
       },
     ],
   }],
-  imageContext: import.meta.dir,
+  imageContext: `${import.meta.dir}/image`,
   // Claude Code reads AGENTS.md too (2.1.323 and later), so a project with only AGENTS.md works; the bot keeps
   // CLAUDE.md, where its link already is, rather than moving it again.
   workspaceInstructionsFile: "CLAUDE.md",

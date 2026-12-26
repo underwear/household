@@ -5,7 +5,7 @@ import { setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { systemPrompt, type ContributedSection, type PromptRole } from "../core/prompts";
 import { codexAppServer } from "../agent-adapters/codex-app-server";
 import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
-import { claudeCodeTmux } from "../agent-adapters/claude-code-tmux";
+import { claudeCodeTmux } from "../plugins/claude-code/daemon";
 import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
 import { DEFAULT_HARNESS, keyUse, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
 import { namesSource, type CredentialSource } from "../core/credential-source";

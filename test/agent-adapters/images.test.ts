@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
 import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
 
 // What every pet image is built from, read from its Dockerfile: no image is built here.

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
 
 test("workspace trust follows Git's main checkout, including linked subdirectories and separate git dirs", () => {
   const temp = realpathSync(mkdtempSync(join(tmpdir(), "household-trust-")));

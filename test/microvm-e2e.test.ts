@@ -12,7 +12,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { claudeCodeTmux } from "../src/agent-adapters/claude-code-tmux";
+import { claudeCodeTmux } from "../src/plugins/claude-code/daemon";
 import { backupRuntime } from "../src/app/backup-runtime";
 import { startDaemon, type DaemonDeps } from "../src/app/daemon";
 import { exportHousehold } from "../src/app/export";

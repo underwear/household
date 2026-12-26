@@ -26,7 +26,7 @@ const KEYS: AgentKey[] = [
   { name: "signin", provider: "anthropic", value: "claude-signin:org-fixture" },
 ];
 const pet = (fields: Partial<Pet>): Pet => ({ title: "Bot", agent: "claude-code-tmux", key: "api", ...fields } as Pet);
-const NETWORK = { any: false, allow: [] };
+const NETWORK = { kind: "allowlist" as const, allow: [] };
 
 /** Every way a Claude bot's launch differs, as bots of one workspace (a scout and a sideworker among them). */
 const PETS = (base: string): Pet[] => [

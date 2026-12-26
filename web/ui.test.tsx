@@ -1,5 +1,5 @@
 import { ConnectorSetup } from "./components/workspace-connectors";
-import { claudeCodeTmux } from "../src/agent-adapters/claude-code-tmux";
+import { claudeCodeTmux } from "../src/plugins/claude-code/daemon";
 import { NETWORK_PRESETS } from "../src/core/network-presets";
 import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";

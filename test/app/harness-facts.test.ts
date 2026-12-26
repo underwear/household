@@ -16,7 +16,7 @@ import { PluginHost, PortBook, pluginsDir } from "../../src/app/plugin-host";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import { bundledHarnesses, bundledManifest, LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
-import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { utilityProblem } from "../../src/core/credential-source";
 import type { AgentAdapter, HarnessFacts } from "../../src/core/agent";

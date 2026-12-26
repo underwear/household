@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
 import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
 import { knownAgents, knownCredentialSources } from "../../src/app/agents";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";

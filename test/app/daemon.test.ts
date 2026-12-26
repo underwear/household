@@ -13,7 +13,7 @@ import { Database } from "bun:sqlite";
 import { channelLines, signedOutLines } from "../../src/cli/status";
 import { launchWords, notReady, restartsAtOnce, startDaemon, type ApiAnswer, type DaemonDeps, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
-import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { Clock } from "../../src/core/clock";
 import type { KeeperOptions } from "../../src/app/subscription-keys";

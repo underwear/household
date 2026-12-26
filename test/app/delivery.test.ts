@@ -8,7 +8,7 @@ import type { MessageRef } from "../../src/core/channel";
 import type { Header } from "../../src/core/header";
 import type { Message } from "../../src/core/message";
 import type { DialogAnswer, DialogQuestion } from "../../src/core/dialog";
-import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
 import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
 import { Delivery, PAUSED_FENCE, type AskPerson, type DeliveryUpdate } from "../../src/app/delivery";
 import type { AttachmentFetcher } from "../../src/app/attachments";
