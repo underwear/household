@@ -1151,17 +1151,30 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
 - **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Source kinds are
   declared in `core/house-inboxes.ts`; `infra/inbox-pollers.ts` has an exhaustive registry, so a new kind without a
   poller does not compile. Progress is saved before any chat or VM work.
-- **Scheduled tasks** (`app/crons.ts`, `infra/cron-store.ts`): a host scheduler in the household timezone, on
-  scheduled turns' core side (below), as the `cron` plugin will be (p5-design.md §4.2). Firing a job writes its run
-  and asks `ScheduledTurns.schedule` for its message in the same transaction; the turn is admitted to its mailbox after
-  commit. A dispatched task is never re-run automatically. A run follows its message's status and its agent's events
-  through `ScheduledTurns.on`, after commit and at most once, and `CronStore.reconcile` catches a run up with
-  `status()` once a minute and before the one-unfinished-run check: a listener that failed never wedges a job. No
-  trigger and no in-transaction listener couples the tables (core's step 2 dropped `cron_message_status`).
-  Schedules are read by `infra/schedule.ts` only (cron-parser, pinned exactly): `CronStore`, `Lifecycles` and plugins'
-  `lib.schedule` (p5-design.md §3.5). cron-parser asks for its zone maths, `luxon`, under a range (`^3.7.2`); the
-  root `package.json` holds it to one exact version with `overrides` (in `bun.lock` too), so `lib.schedule`'s answers
-  change only with a deliberate bump of either.
+- **Scheduled tasks** are the bundled plugin `src/plugins/cron/` (P5.4, p5-design.md §4.2), on by default: its store
+  over `ctx.storage` (`cron_jobs`, `cron_runs`, `cron_events`, adopted in place by its step 1 with the exact DDL of core's
+  history, the dropped trigger never made again; step 2 adds `cron_jobs.target`), its scheduler on `ctx.timers` (a tick a
+  second, started in `turns.afterDrain`, never `activate`), its tools (`cron_*`, `for: "bot"`), its prompt section, its
+  skill (`household-schedule`, a legacy name), its owner routes (`…/pets/:p/plugins/cron/tasks`, each run with its
+  `outcome` in words; the old `…/crons` paths aliased for one release, `LegacyGrant.botRoutes`) and its `botData` (a
+  deleted bot's tasks purged there; core's `forgetBot` no longer touches them). `LEGACY_GRANTS.cron` gives it the
+  tables and their indexes, the key `cron.timezone` (the zone last planned in), the skill name, the origin `cron`, the
+  registry grant `bot-turns` and `adoptFrom`. A task stores the turn target core issued for its bot (`ctx.turns.target`
+  of the caller handle, or of the route bot handle for a task the owner makes); in `turns.afterDrain` it takes over each
+  bot's rows without one (`adopt`, after the drain of deleted bots' data), re-plans if the zone changed, reconciles its
+  runs and starts the scheduler, whose first tick is the catch-up. Each tick reconciles once a minute, then asks
+  `ready(target)` of each task due: `waiting` leaves it due (fired once, late, when it may), `gone` leaves it too, said
+  once. Firing is one `ctx.storage.transaction`: the run row, `ctx.turns.schedule` (joined, admitted after commit), the
+  job's update; at most one unfinished run of a recurring task, missed occurrences coalesced, a dispatched task never
+  rerun. Its queries are scoped to the caller's bot or the route's (the honest-plugin line, T26). The workspace switch
+  `cron` (the plugin's own) gates its tools and section, and core's `turnBot` reads the switch of the plugin that owns
+  origin `cron` (`PluginHost.originSwitchOn`): off, that workspace's tasks are `waiting`. What a firing task's block
+  means is core's line (`TASK_FRAME_MEANING`), said while that plugin runs (`PluginHost.originActive`,
+  `PromptContext.scheduledTasks`). Schedules are read by `infra/schedule.ts` only (cron-parser, pinned exactly): the
+  plugin through `lib.schedule`, `Lifecycles` directly (p5-design.md §3.5). cron-parser asks for its zone maths, `luxon`,
+  under a range (`^3.7.2`); the root `package.json` holds it to one exact version with `overrides` (in `bun.lock` too),
+  so `lib.schedule`'s answers change only with a deliberate bump of either. `lib.carriesHouseholdTag` and
+  `lib.tagFreeJson` give it core's tag guard for a task's name and body and for what a bot reads back.
 - **Scheduled turns** (`app/turns.ts`, `infra/scheduled-turns.ts`, `infra/turn-targets.ts`, `infra/after-commit.ts`;
   p5-design.md §3.4): what core keeps of a scheduled turn whoever schedules it. `AfterCommit` is the connection's queue
   of work that waits for a commit: status changes, deletions, scheduled turns and every plugin's
