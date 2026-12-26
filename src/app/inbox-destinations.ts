@@ -96,6 +96,15 @@ export class InboxDestinations {
     return one.destination.resource === other.destination.resource && one.destination.host === other.destination.host && one.destination.port === other.destination.port && one.scheme === other.scheme;
   }
 
+  /** The inboxes (by workspace and id) with a record kept. */
+  recorded(): { house: string; name: string }[] {
+    return this.deps.owner.resources().flatMap((resource) => {
+      if (!resource.startsWith("inbox:")) return [];
+      const rest = resource.slice("inbox:".length), at = rest.indexOf("/");
+      return at > 0 ? [{ house: rest.slice(0, at), name: rest.slice(at + 1) }] : [];
+    });
+  }
+
   /** An inbox removed: its record goes. */
   forget(house: string, name: string): void {
     this.deps.owner.forget(inboxResource(house, name));

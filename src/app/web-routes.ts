@@ -1395,11 +1395,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return deps.houseInboxes.edit(house!, inbox.name, async () => {
         // Its address classified first (§3.6); its class kept inside the config's locked edit, once every check of it
         // passed and just before the config is written (`beforeWrite`): a refused write keeps nothing, a record that
-        // can't be kept refuses the save. The answer shows how it is reached.
+        // can't be kept refuses the save. The answer shows how it is reached. Its new incarnation first: whatever was
+        // kept under its id before (an inbox of that id removed, by hand or not yet applied) is not its.
         const staged = await deps.inboxDestinations?.stage(house!, inbox);
         const household = await config.putInbox(house!, inbox, true, { beforeWrite: () => {
-          // Inside the locked edit: an id whose removal is written and not yet applied is not made again until it is.
-          if (deps.houseInboxes!.removingNow(house!, inbox.name)) throw new HouseholdError(`inbox ${inbox.name} is still being removed: try again in a moment`);
+          deps.houseInboxes!.created(house!, inbox.name);
           staged?.commit();
         } });
         return withDestination(await written(household, house!, `added inbox ${inbox.name}`, 201), staged?.view);
@@ -1459,11 +1459,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["DELETE", at("/inboxes/([^/]+)"), async ({ params: [house, name] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
       return deps.houseInboxes.edit(house!, name!, async () => {
+        // Once written (under the config's lock): its incarnation retired, its state and destination's record with it.
         const household = await config.removeInbox(house!, name!, { afterWrite: () => deps.houseInboxes!.removed(house!, name!) });
-        const answer = await written(household, house!, `removed inbox ${name}`);
-        deps.inboxDestinations?.forget(house!, name!);
-        return answer;
-      }, true);
+        return written(household, house!, `removed inbox ${name}`);
+      });
     }],
     ["POST", at("/inboxes/([^/]+)/poll"), async ({ params: [house, name] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");

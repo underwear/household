@@ -155,7 +155,7 @@ const registryOf = (core: readonly OwnerMigration[], ...owners: { owner: string;
  * Core's own tables after the frozen history: the agents' records (B15), the stored approvals and their request ids
  * (P2.2); and the plugin host's (P3.4, its turn targets P5.3b, the turn events it keeps P5.4) and the connectors' bindings (P4.4), optional owners'.
  */
-const CORE_TABLES = ["agents", "approvals", "approval_keys", "plugins", "plugin_pending", "turn_targets", "turn_events_kept", "connector_bindings", "connector_pending", "source_houses"];
+const CORE_TABLES = ["agents", "approvals", "approval_keys", "plugins", "plugin_pending", "turn_targets", "turn_events_kept", "connector_bindings", "connector_pending", "source_houses", "inbox_incarnations"];
 
 test("a database v0.15 left (user_version 24, with data) upgrades: nothing changes but owner_versions and core's own steps (B15: the agents' records, none here; P2.2: the approvals, none here)", () => {
   const path = join(tempDir(), "household.db");
@@ -176,9 +176,12 @@ test("a database v0.15 left (user_version 24, with data) upgrades: nothing chang
   const upgraded = new Database(path);
   expect(upgraded.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
   expect(schemaOf(upgraded).filter((row) => row.tbl_name !== "owner_versions" && !CORE_TABLES.includes(row.tbl_name))).toEqual(schema);
-  const { owner_versions: versions, agents, approvals, approval_keys: keys, plugins, plugin_pending: pending, turn_targets: targets, turn_events_kept: kept, connector_bindings: bindings, connector_pending: forgets, source_houses: sourceHouses, ...rest } = contents(upgraded);
+  const { owner_versions: versions, agents, approvals, approval_keys: keys, plugins, plugin_pending: pending, turn_targets: targets, turn_events_kept: kept, connector_bindings: bindings, connector_pending: forgets, source_houses: sourceHouses, inbox_incarnations: inboxes, ...rest } = contents(upgraded);
+  // Core's sixth step's AUTOINCREMENT counter (none handed out: 0) is the one new row of `sqlite_sequence`.
+  expect(rest.sqlite_sequence).toContain(JSON.stringify({ name: "inbox_incarnations", seq: 0 }));
+  rest.sqlite_sequence = rest.sqlite_sequence!.filter((row) => row !== JSON.stringify({ name: "inbox_incarnations", seq: 0 }));
   expect(rest).toEqual(data);
-  expect([agents, approvals, keys, plugins, pending, targets, kept, bindings, forgets, sourceHouses]).toEqual([[], [], [], [], [], [], [], [], [], []]);
+  expect([agents, approvals, keys, plugins, pending, targets, kept, bindings, forgets, sourceHouses, inboxes]).toEqual([[], [], [], [], [], [], [], [], [], [], []]);
   expect(versions).toEqual([JSON.stringify({ owner: "connector-host", version: CONNECTOR_HOST_MIGRATIONS.length }), JSON.stringify({ owner: "core", version: CORE_MIGRATIONS.length }), JSON.stringify({ owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length }), JSON.stringify({ owner: "source-host", version: SOURCE_HOST_MIGRATIONS.length })]);
   upgraded.close();
 });
@@ -205,8 +208,9 @@ test("a fresh database's schema is v0.15's plus owner_versions and core's own st
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "connector_bindings" || row.tbl_name === "connector_pending").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_connector_bindings_1"], ["index", "sqlite_autoindex_connector_pending_1"], ["table", "connector_bindings"], ["table", "connector_pending"]]);
   // The bridge: core starts at 0 where the history ends; its first step (B15) made the agents' records, its second (F4)
   // dropped the cron trigger, its third (P2.2) made the stored approvals, its fourth (P2.5) their end's reason, its
-  // fifth (P2.7) moved the emails sent into them.
-  expect(CORE_MIGRATIONS.length).toBe(5);
+  // fifth (P2.7) moved the emails sent into them, its sixth (P5.5) made inboxes' incarnations.
+  expect(schemaOf(fresh).filter((row) => row.tbl_name === "inbox_incarnations").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_inbox_incarnations_1"], ["table", "inbox_incarnations"]]);
+  expect(CORE_MIGRATIONS.length).toBe(6);
   fresh.close();
   old.close();
 });

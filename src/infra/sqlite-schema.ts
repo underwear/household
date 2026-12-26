@@ -859,7 +859,19 @@ function mailSendsFromRecords(db: StepDatabase): undefined {
   return undefined;
 }
 
-export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords, approvalEndReason, mailSendsFromRecords];
+/**
+ * Core's step 6 (P5.5): each inbox's incarnation. What Household keeps for an inbox (its polling state: cursor, failures,
+ * backoff) belongs to one incarnation of its id: a generation handed out once, never again (AUTOINCREMENT), when the
+ * inbox is made through Household or first seen in a config with none live. Its state is written only while that very
+ * generation is live, and goes with it. Every inbox with a polling state kept gets one now, in key order.
+ */
+const inboxIncarnations = `CREATE TABLE inbox_incarnations (generation INTEGER PRIMARY KEY AUTOINCREMENT, house TEXT NOT NULL, inbox TEXT NOT NULL, UNIQUE (house, inbox));
+  INSERT OR IGNORE INTO inbox_incarnations (house, inbox)
+    SELECT substr(rest, 1, instr(rest, '/') - 1), substr(rest, instr(rest, '/') + 1)
+    FROM (SELECT substr(key, 18) AS rest FROM state WHERE substr(key, 1, 17) = 'house.inboxes.v1.' ORDER BY key)
+    WHERE instr(rest, '/') > 1 AND length(rest) > instr(rest, '/');`;
+
+export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords, approvalEndReason, mailSendsFromRecords, inboxIncarnations];
 
 /** Household's own owner: required (no database opens without it). */
 export const coreMigrations = (): OwnerMigrations => ({ owner: CORE_OWNER, migrations: CORE_MIGRATIONS, required: true });

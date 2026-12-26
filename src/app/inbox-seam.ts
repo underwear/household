@@ -114,6 +114,11 @@ export class InboxSeam {
     this.subscribed = new Map(houses.flatMap((house) => (house.inboxes ?? []).flatMap((inbox) => inbox.pets.map((pet) => [`${house.name}/${pet}`, this.deps.incarnations?.of(house.name, pet)] as const))));
   }
 
+  /** The inboxes with a destination's record kept (none without destinations). */
+  recorded(): { house: string; name: string }[] {
+    try { return this.deps.destinations?.recorded() ?? []; } catch { return []; }
+  }
+
   /** An inbox retired (its deletion applied): its destination's record goes too. */
   retired(house: string, name: string): void {
     try { this.deps.destinations?.forget(house, name); } catch { /* removed at its next save, or void by the match rule */ }

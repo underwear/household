@@ -1199,6 +1199,14 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
     only its own kinds' enabled inboxes' destinations, and a "Test connection" draft's only within that call (carried in
     `CallRecord.ownedDraft`). Mail's helper is screened before it runs but still connects by name until `ctx.process`
     (P5.8) pins it.
+  - **Incarnations** (`inbox_incarnations`, core's SQLite step 6; `InboxIncarnationStore`): an inbox's polling state
+    (cursor, failures, backoff, queue) belongs to one generation of its id, handed out once (AUTOINCREMENT) when the
+    owner makes it (`HouseInboxes.created`, inside the locked edit) or when a config read names it with none live. A
+    check saves only to the generation it started with (`saveInboxState`, one conditional statement), so nothing an
+    older inbox still does reaches a newer one of the same id. A removal through Household retires it at once (under the
+    config's lock); every completed reload, the first after a restart too, retires the generations its config no longer
+    names, but only those handed out before it read the config (`generationMark`), with their state and destination
+    record. Nothing of it is kept in memory, and no create is ever refused for a removal still applying.
 - **Scheduled tasks** are the bundled plugin `src/plugins/cron/` (P5.4, p5-design.md §4.2), on by default: its store
   over `ctx.storage` (`cron_jobs`, `cron_runs`, `cron_events`, adopted in place by its step 1 with the exact DDL of core's
   history, the dropped trigger never made again; step 2 adds `cron_jobs.target`), its scheduler on `ctx.timers` (a tick a

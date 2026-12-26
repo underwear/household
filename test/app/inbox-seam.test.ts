@@ -12,7 +12,7 @@ import { coreInboxKind } from "../../src/core/inbox-kinds";
 import type { Poller } from "../../src/infra/inbox-pollers";
 import type { OutboundDialer } from "../../src/infra/outbound";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import { fakeClock } from "../helpers";
+import { fakeClock, tempDir } from "../helpers";
 
 /*
  * The inbox seams (p5-design.md §3.7, §9 rows "Inbox trust and audience", "Consumer's view", N3, against core-side
@@ -404,44 +404,137 @@ test("a draft's test: a mailbox at one of Household's ports refused before its h
   expect(hooks).toBe(0);
 });
 
-test("a check the old running inbox makes between its removal's answer and its reload leaves nothing to an inbox made again under its id (GPT re-check 5)", async () => {
+/** As a completed reload applies `inboxes` (the generations marked before its read). */
+const reloaded = (service: HouseInboxes, inboxes: HouseInbox[], mark = service.generationMark()) => service.applied([work(inboxes)], [work(inboxes)], mark);
+
+test("once an inbox's removal is written, its old running config checks nothing more and keeps nothing; made again, it starts clean (GPT re-check 5, round 7)", async () => {
   const store = new SqliteStore(":memory:");
-  let now = 1_000_000;
   let polls = 0;
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
-  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { polls++; throw new InboxPollError("Source returned HTTP 503"); }, () => now, undefined, KEY);
-  service.applied([work([feed])]);
-  // Removed (the route's edit drops its state), its reload pending: the running config still has it, and a tick checks it.
-  await service.edit("work", "feed", async () => {}, true);
+  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { polls++; throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
+  reloaded(service, [feed]);
+  await service.run("work", "feed");
+  expect(JSON.parse(store.get("house.inboxes.v1.work/feed")!)).toMatchObject({ failures: 1 });
+  // Removed (as the route does, under the config's lock): its incarnation and state gone at once, its reload pending.
+  await service.edit("work", "feed", async () => service.removed("work", "feed"));
+  expect([store.inboxGeneration("work", "feed"), store.get("house.inboxes.v1.work/feed")]).toEqual([undefined, undefined]);
+  // The running config still has it: a tick checks it no more, and a manual check is refused.
   service.tick();
   await Bun.sleep(20);
   expect(polls).toBe(1);
-  expect(JSON.parse(store.get("house.inboxes.v1.work/feed")!)).toMatchObject({ failures: 1, error: "Source returned HTTP 503" });
-  // The reload applies the removal: what that check kept goes with the old inbox.
-  service.applied([work([])]);
-  await Bun.sleep(20);
+  await expect(service.run("work", "feed")).rejects.toThrow("Inbox not found");
   expect(store.get("house.inboxes.v1.work/feed")).toBeUndefined();
-  // Made again under its id: it starts clean, checked at once.
-  service.applied([work([feed])]);
+  // Made again under its id, then applied: it starts clean, checked at once.
+  service.created("work", "feed");
+  reloaded(service, [feed]);
   const status = service.list("work")[0]!.status;
   expect([status.failures, status.error, status.nextCheck, status.initialized]).toEqual([0, undefined, 0, false]);
-  now += 1;
   await service.stop();
 });
 
-test("a check under way when its inbox is retired saves nothing after (GPT re-check 6)", async () => {
+test("a check under way when its inbox is retired, or made again, saves nothing after (GPT re-check 6, round 7)", async () => {
+  for (const how of ["retired", "made again"] as const) {
+    const store = new SqliteStore(":memory:");
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+    const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { await gate; throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
+    reloaded(service, [feed]);
+    const running = service.run("work", "feed").catch(() => undefined);
+    await Bun.sleep(10);
+    // Its generation ends while it runs, without the abort a route's edit gives it (a reload's retirement races it).
+    if (how === "retired") store.retireInbox("work", "feed", Number.MAX_SAFE_INTEGER);
+    else store.newInboxGeneration("work", "feed");
+    open();
+    await running;
+    expect(store.get("house.inboxes.v1.work/feed")).toBeUndefined();
+    await service.stop();
+  }
+});
+
+test("an inbox made through Household starts clean whatever was kept under its id: a hand deletion no reload applied yet (round 7)", async () => {
   const store = new SqliteStore(":memory:");
-  let open!: () => void;
-  const gate = new Promise<void>((resolve) => { open = resolve; });
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
-  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { await gate; throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
-  service.applied([work([feed])]);
-  const running = service.run("work", "feed").catch(() => undefined);
-  await Bun.sleep(10);
-  service.applied([work([])]);
+  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
+  reloaded(service, [feed]);
+  await service.run("work", "feed");
+  const before = store.inboxGeneration("work", "feed")!;
+  // Deleted by hand (no reload yet), then made through Household: a new generation, nothing of the old state.
+  service.created("work", "feed");
+  expect(store.inboxGeneration("work", "feed")).toBeGreaterThan(before);
   expect(store.get("house.inboxes.v1.work/feed")).toBeUndefined();
-  open();
-  await running;
-  expect(store.get("house.inboxes.v1.work/feed")).toBeUndefined();
+  const status = service.list("work")[0]!.status;
+  expect([status.failures, status.nextCheck]).toEqual([0, 0]);
   await service.stop();
+});
+
+test("the first reload after a restart retires what the config no longer has, from what is stored alone; never a generation handed out after its read (round 7)", async () => {
+  const path = `${tempDir()}/household.sqlite`;
+  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+  const other = { ...feed, name: "other", title: "Other" };
+  const failing = async () => { throw new InboxPollError("Source returned HTTP 503"); };
+  const first = new SqliteStore(path);
+  const owner = new OwnerDestinations({ kv: first, resolve: async () => ["93.184.215.14"], own: () => [], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: {} as OutboundDialer });
+  const before = new HouseInboxes(first, { post: async () => {}, pet: () => {} }, failing, () => 1_000_000, undefined, KEY, undefined, undefined, { destinations });
+  reloaded(before, [feed, other]);
+  await before.run("work", "feed");
+  await destinations.save("work", feed);
+  // And a record for an inbox no incarnation stands for (removed by hand before they were kept).
+  await destinations.save("work", { ...feed, name: "gone" });
+  expect(first.inboxGeneration("work", "gone")).toBeUndefined();
+  expect(JSON.parse(first.get("house.inboxes.v1.work/feed")!)).toMatchObject({ failures: 1 });
+  // Deleted by hand; Household stops before any reload applies it.
+  await before.stop();
+  first.close();
+  const second = new SqliteStore(path);
+  const ownerAgain = new OwnerDestinations({ kv: second, resolve: async () => ["93.184.215.14"], own: () => [], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const after = new HouseInboxes(second, { post: async () => {}, pet: () => {} }, failing, () => 1_000_000, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: ownerAgain, kind: coreInboxKind, dialer: {} as OutboundDialer }) });
+  // Its first reload marks, reads the config without it; "other" is made again through Household before it applies.
+  const mark = after.generationMark();
+  after.created("work", "other");
+  reloaded(after, [], mark);
+  expect([second.inboxGeneration("work", "feed"), second.get("house.inboxes.v1.work/feed"), second.get("destinations.v1.inbox:work/feed")]).toEqual([undefined, undefined, undefined]);
+  expect(second.get("destinations.v1.inbox:work/gone")).toBeUndefined();
+  expect(second.inboxGeneration("work", "other")).toBeGreaterThan(mark);
+  // Made again later, it starts clean.
+  after.created("work", "feed");
+  reloaded(after, [feed, other]);
+  const status = after.list("work").find((view) => view.inbox.name === "feed")!.status;
+  expect([status.failures, status.error, status.nextCheck]).toEqual([0, undefined, 0]);
+  await after.stop();
+  second.close();
+});
+
+test("removed through Household, an old check fails, the reload fails, Household restarts and applies the config without it, then it is made again: nothing inherited (GPT round 7)", async () => {
+  const path = `${tempDir()}/household.sqlite`;
+  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let calls = 0;
+  const poll = async () => { if (++calls > 1) await gate; throw new InboxPollError("Source returned HTTP 503"); };
+  const first = new SqliteStore(path);
+  const before = new HouseInboxes(first, { post: async () => {}, pet: () => {} }, poll, () => 1_000_000, undefined, KEY);
+  reloaded(before, [feed]);
+  await before.run("work", "feed");
+  // An old check under way as the removal is written: it ends after (its generation retired meanwhile).
+  const old = before.run("work", "feed").catch(() => undefined);
+  await Bun.sleep(10);
+  before.removed("work", "feed");
+  release();
+  await old;
+  before.tick();
+  await Bun.sleep(20);
+  // Its reload fails (nothing applied); Household restarts on the same database and applies the config without it.
+  await before.stop();
+  first.close();
+  const second = new SqliteStore(path);
+  const after = new HouseInboxes(second, { post: async () => {}, pet: () => {} }, poll, () => 1_000_000, undefined, KEY);
+  reloaded(after, []);
+  after.created("work", "feed");
+  reloaded(after, [feed]);
+  const status = after.list("work")[0]!.status;
+  expect([status.failures, status.error, status.nextCheck, status.problemSince]).toEqual([0, undefined, 0, undefined]);
+  await after.stop();
+  second.close();
 });

@@ -99,7 +99,7 @@ import type { OutboundDialer } from "../infra/outbound";
 import { outboundOverridesLine, parseOutboundOrigins, type OutboundOrigin } from "../core/outbound";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
 import { installKey, installKeyFile } from "../infra/secrets";
-import { householdRegistry, SqliteStore, type BotRecords, type ChatIds, type ChatRecords, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
+import { householdRegistry, SqliteStore, type BotRecords, type ChatIds, type ChatRecords, type InboxIncarnationStore, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
 import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { ConnectorBindingStore } from "../infra/connector-binding-store";
@@ -218,7 +218,7 @@ export interface DaemonDeps {
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   /** The houses' chats under Household's message ids, and where each pet was last written to. */
-  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore; readonly approvals: ApprovalStore; readonly connectorBindings: ConnectorBindingStore; readonly sourceHouses?: SourceHouseStore; checkpoint?(): void };
+  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxIncarnationStore & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore; readonly approvals: ApprovalStore; readonly connectorBindings: ConnectorBindingStore; readonly sourceHouses?: SourceHouseStore; checkpoint?(): void };
   /** Where deleted bots' homes are archived or deleted (the homes' folder's, `HomeArchive`, unless given: tests make it fail). */
   homeArchive?: HomeArchive;
   /** Where the pets' history searches run, off the daemon's connection. */
@@ -2580,8 +2580,8 @@ export async function startDaemon(deps: DaemonDeps) {
       const before = new Set(deletions.active().map((intent) => intent.id));
       readCount++;
       const readAt = sourceAccounts.readMark();
-      // Inbox removals written before this read are in what it reads (`HouseInboxes.applied`' readAt).
-      const inboxRemovalsRead = houseInboxes.readMark();
+      // Every inbox incarnation handed out by now is one this read can see: only those its end may retire (`applied`).
+      const inboxGenerationsRead = houseInboxes.generationMark();
       let { household: written, digest } = await config.loadWithDigest();
       // The workspaces as read now: one gone since the last look marks its sources' accounts gone (an account added
       // since the read began is judged at the next look).
@@ -2928,7 +2928,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // Complete: nothing of this reload is awaited from here. Its inboxes run as configured, a recovered workspace's
       // too, and what its config no longer has for a bot is withdrawn, before anything is flushed to them (`resume`).
       // Applied: the inboxes it no longer has retired, with what was kept for them meanwhile (`HouseInboxes.applied`).
-      houseInboxes.applied(running(houses), inboxRemovalsRead);
+      houseInboxes.applied(running(houses), written.houses, inboxGenerationsRead);
       houseInboxes.setPaused(pausedInboxes(holding));
       withdrawInboxEvents(running(houses));
       // Their owner destinations, each one no record stands for classified as if saved now (§3.6: at the upgrade, after a

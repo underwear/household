@@ -193,6 +193,28 @@ export interface KeyValueStore {
   delete(key: string): void;
 }
 
+/**
+ * Inboxes' incarnations (core's step 6): what Household keeps for an inbox (its polling state under
+ * `house.inboxes.v1.<house>/<name>`) belongs to one generation of its id, handed out once and never again. The state is
+ * written only while that generation is live, and goes with it: nothing an older incarnation does reaches a newer one.
+ */
+export interface InboxIncarnationStore {
+  /** The live generation of inbox `inbox` of `house`, if it has one. */
+  inboxGeneration(house: string, inbox: string): number | undefined;
+  /** A generation for an inbox with none live (its state as kept, if any, stays its); the live one otherwise. */
+  ensureInboxGeneration(house: string, inbox: string): number;
+  /** A new generation, in one transaction: the live one (if any) ended and the state kept for it gone. */
+  newInboxGeneration(house: string, inbox: string): number;
+  /** Writes the inbox's state only while `generation` is live, in one statement; false when it is not (nothing written). */
+  saveInboxState(house: string, inbox: string, generation: number, value: string): boolean;
+  /** Ends the inbox's live generation if it is at most `atMost`, its state with it, in one transaction; whether it did. */
+  retireInbox(house: string, inbox: string, atMost: number): boolean;
+  /** Every live generation. */
+  inboxGenerations(): { house: string; inbox: string; generation: number }[];
+  /** The highest generation ever handed out (0: none): any handed out after this read is higher. */
+  inboxGenerationMark(): number;
+}
+
 /** Moves what Household keeps of an inbox to a new name (`SqliteStore.renameInbox`); suppresses what it kept (`suppressInbox`). */
 export interface InboxRenaming {
   renameInbox(house: string, from: string, to: string): void;
@@ -353,7 +375,7 @@ export function privateFiles(path: string, chmod: (path: string, mode: number) =
 export const householdRegistry = () => new MigrationRegistry([coreMigrations(), pluginHostMigrations(), connectorHostMigrations(), sourceHostMigrations()]);
 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
-export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
+export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxIncarnationStore, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
   private readonly db: Database;
   readonly inboxEvents: InboxEventStore;
   readonly whatsapp: WhatsAppStore;
@@ -737,6 +759,47 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.db.run("DELETE FROM state WHERE key = ?", [key]);
   }
 
+  inboxGeneration(house: string, inbox: string): number | undefined {
+    return this.db.query<{ generation: number }, [string, string]>("SELECT generation FROM inbox_incarnations WHERE house = ? AND inbox = ?").get(house, inbox)?.generation;
+  }
+
+  ensureInboxGeneration(house: string, inbox: string): number {
+    this.db.run("INSERT OR IGNORE INTO inbox_incarnations (house, inbox) VALUES (?, ?)", [house, inbox]);
+    return this.inboxGeneration(house, inbox)!;
+  }
+
+  newInboxGeneration(house: string, inbox: string): number {
+    return this.db.transaction(() => {
+      this.db.run("DELETE FROM inbox_incarnations WHERE house = ? AND inbox = ?", [house, inbox]);
+      this.delete(`house.inboxes.v1.${house}/${inbox}`);
+      return this.ensureInboxGeneration(house, inbox);
+    })();
+  }
+
+  saveInboxState(house: string, inbox: string, generation: number, value: string): boolean {
+    return this.db.run(
+      `INSERT INTO state (key, value) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM inbox_incarnations WHERE house = ?3 AND inbox = ?4 AND generation = ?5)
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      [`house.inboxes.v1.${house}/${inbox}`, value, house, inbox, generation],
+    ).changes > 0;
+  }
+
+  retireInbox(house: string, inbox: string, atMost: number): boolean {
+    return this.db.transaction(() => {
+      if (this.db.run("DELETE FROM inbox_incarnations WHERE house = ? AND inbox = ? AND generation <= ?", [house, inbox, atMost]).changes === 0) return false;
+      this.delete(`house.inboxes.v1.${house}/${inbox}`);
+      return true;
+    })();
+  }
+
+  inboxGenerations(): { house: string; inbox: string; generation: number }[] {
+    return this.db.query<{ house: string; inbox: string; generation: number }, []>("SELECT house, inbox, generation FROM inbox_incarnations ORDER BY generation").all();
+  }
+
+  inboxGenerationMark(): number {
+    return this.db.query<{ seq: number }, []>("SELECT seq FROM sqlite_sequence WHERE name = 'inbox_incarnations'").get()?.seq ?? 0;
+  }
+
   /**
    * Moves everything Household keeps of inbox `from` of `house` to the name `to`, in one transaction: its polling
    * state (`house.inboxes.v1.<house>/<name>`, kept as it is when `to` has one already), its event history, the refs
@@ -752,6 +815,9 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
         if (this.get(`house.inboxes.v1.${house}/${to}`) === undefined) this.set(`house.inboxes.v1.${house}/${to}`, state);
         this.delete(`house.inboxes.v1.${house}/${from}`);
       }
+      // Its incarnation goes with its state: `to`'s own when it has one already, `from`'s moved to `to` otherwise.
+      if (this.inboxGeneration(house, to) === undefined) this.db.run("UPDATE inbox_incarnations SET inbox = ? WHERE house = ? AND inbox = ?", [to, house, from]);
+      else this.db.run("DELETE FROM inbox_incarnations WHERE house = ? AND inbox = ?", [house, from]);
       this.db.run("UPDATE inbox_events SET inbox = ? WHERE house = ? AND inbox = ?", [to, house, from]);
       for (const table of ["messages", "chat_refs", "chat_messages"]) {
         this.db.run(`UPDATE ${table} SET ref = ? || substr(ref, ?) WHERE house = ? AND substr(ref, 1, ?) = ?`, [prefix(to), prefix(from).length + 1, house, prefix(from).length, prefix(from)]);

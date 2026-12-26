@@ -2297,44 +2297,53 @@ test("a write's apply is asked whatever its log line does: a log that refuses it
   } finally { refusing.mockRestore(); }
 });
 
-test("an inbox id whose removal is not applied yet is not made again until it is; then it starts clean with its address kept; a hand re-add ends the wait (GPT re-check 6)", async () => {
+test("a reload that read a hand deletion and applies after the same id was made again through Household leaves the new inbox's saved address alone, through adoption (GPT round 7)", async () => {
   const { InboxDestinations } = await import("../../src/app/inbox-destinations");
   const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
   const { PortBook } = await import("../../src/app/plugin-host");
   const { coreInboxKind } = await import("../../src/core/inbox-kinds");
   const kv = new SqliteStore(":memory:");
-  const owner = new OwnerDestinations({ kv, resolve: async () => ["93.184.215.14"], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
-  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
-  let hold: Promise<void> = Promise.resolve();
-  let s!: ReturnType<typeof setup>;
-  s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, (_api, store) => ({
-    inboxDestinations, applyWaitMs: 50,
-    // As the daemon applies a reload: its read marked, then the running workspaces applied (retiring what is gone).
-    apply: async () => { await hold; const readAt = s.houseInboxes.readMark(); s.houseInboxes.applied((await store.load()).houses, readAt); },
+  const table: Record<string, string[]> = { "grafana.lan": ["192.168.1.30"] };
+  const owner = new OwnerDestinations({ kv, resolve: async (host) => table[host] ?? [], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
+  let config!: ConfigStore;
+  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } }, current: (work) => config.withCurrent((household) => work(household.houses)) });
+  // As the daemon has it: the inboxes' retirement forgets their destination's record.
+  const inboxes = new HouseInboxes(kv, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { destinations: inboxDestinations });
+  // As the daemon reloads, one at a time: the generations handed out marked, the config read, then (once let go)
+  // applied, retiring what it no longer has, and its destinations adopted.
+  let queue: Promise<void> = Promise.resolve();
+  const reload = (gate: Promise<void> = Promise.resolve()) => (queue = queue.then(async () => {
+    const mark = inboxes.generationMark();
+    const { houses } = await config.load();
+    await gate;
+    inboxes.applied(houses, houses, mark);
+    await inboxDestinations.adopt(houses);
   }));
+  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, (_api, store) => {
+    config = store;
+    return { inboxDestinations, houseInboxes: inboxes, applyWaitMs: 50, apply: () => reload() };
+  });
   await s.signIn();
   const path = "/api/houses/work/inboxes";
-  const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } };
+  const body = { name: "graf", title: "Graf", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "http://grafana.lan:3000/feed" } };
   expect((await s.call("POST", path, body)).status).toBe(201);
+  await queue;
+  // Deleted by hand; a reload reads that and is held before it applies it.
+  await config.removeInbox("work", "graf");
   let release!: () => void;
-  hold = new Promise<void>((resolve) => { release = resolve; });
-  expect((await s.call("DELETE", `${path}/feed`)).status).toBe(200);
-  // Its removal written, not applied: the same id is refused.
-  const refused = await s.call("POST", path, body);
-  expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([400, "inbox feed is still being removed: try again in a moment"]);
-  expect(kv.get("destinations.v1.inbox:work/feed")).toBeUndefined();
+  const stale = reload(new Promise<void>((resolve) => { release = resolve; }));
+  await Bun.sleep(20);
+  // Made again through Household meanwhile, at .30; then the name moves to .31 and the held reload goes on.
+  const made = await s.call("POST", path, body);
+  expect([made.status, ((await made.json()) as { destination?: unknown }).destination]).toEqual([201, { state: "classified", class: "local", addresses: ["192.168.1.30"] }]);
+  table["grafana.lan"] = ["192.168.1.31"];
   release();
-  await waitFor(() => !s.houseInboxes.removingNow("work", "feed"));
-  hold = Promise.resolve();
-  // Applied: made again, it starts clean and keeps the address its save classified.
-  expect((await s.call("POST", path, body)).status).toBe(201);
+  await stale;
+  await reload();
+  // The address its save classified stands: never forgotten by the reload that could not see it, never adopted anew.
+  expect(JSON.parse(kv.get("destinations.v1.inbox:work/graf")!)).toMatchObject({ class: "local", addresses: ["192.168.1.30"] });
+  expect(JSON.parse(kv.get("destinations.v1.inbox:work/graf")!).adopted).toBeUndefined();
   const view = (await (await s.call("GET", path)).json())[0];
-  expect([view.status.failures, view.status.error, view.destination]).toEqual([0, undefined, { state: "classified", class: "public", addresses: ["93.184.215.14"] }]);
-  // Removed again, then added back by hand before its reload read the config: the wait ends when that reload reads it.
-  hold = new Promise<void>((resolve) => { release = resolve; });
-  expect((await s.call("DELETE", `${path}/feed`)).status).toBe(200);
-  await s.store.putInbox("work", houseInboxSchema.parse(body), true);
-  release();
-  await waitFor(() => !s.houseInboxes.removingNow("work", "feed"));
-  expect((await (await s.call("GET", path)).json()).map(({ inbox }: { inbox: { name: string } }) => inbox.name)).toEqual(["feed"]);
+  expect([view.status.failures, view.destination]).toEqual([0, { state: "classified", class: "local", addresses: ["192.168.1.30"] }]);
+  await inboxes.stop();
 });
