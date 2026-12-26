@@ -45,6 +45,15 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
   if (!net) throw ctx.lib.userError("it can't reach GitHub: Household gives it no outbound network");
   const accounts = new Accounts(storage);
   const live = new Map<string, Live>();
+  /** By account, the form under way for it: the next waits for it (`serially`). */
+  const forms = new Map<string, Promise<unknown>>();
+  const serially = <T>(key: string, work: () => Promise<T>): Promise<T> => {
+    const next = (forms.get(key) ?? Promise.resolve()).then(work, work);
+    const settled = next.then(() => undefined, () => undefined);
+    forms.set(key, settled);
+    void settled.then(() => { if (forms.get(key) === settled) forms.delete(key); });
+    return next;
+  };
   /** What the latest `keep` handed over, and where to publish for it. */
   let latest: { refs: readonly SourceRef[]; out: SourceOut } | undefined;
 
@@ -167,35 +176,47 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
           const problem = privateKeyProblem(fields.privateKey);
           if (problem) throw ctx.lib.userError(problem);
           const privateKey = keyText(fields.privateKey as string);
-          const narrowing = narrowingOf(fields.repositories, fields.permissions);
-          if ("problem" in narrowing) throw ctx.lib.userError(narrowing.problem);
-          const id = installationId;
-          const before = accounts.get(house, id);
-          const draft: Account = { house, id, appId, installationId, privateKey, narrowing: narrowing as Narrowing, label: before?.label ?? `installation ${installationId}` };
-          markKey(draft);
-          try {
-            const token = await mint(draft, signal);
-            const about = await asApp(draft, "GET", `/app/installations/${installationId}`, undefined, signal).catch(() => undefined);
-            const login = about?.status === 200 ? oneLine((about.answer as { account?: { login?: unknown } } | undefined)?.account?.login, 100) : "";
-            const account: Account = { ...draft, label: login ? `${login} (installation ${installationId})` : `installation ${installationId} of App ${appId}` };
-            accounts.put(account, new Date(clock.now()).toISOString());
-            // A replaced key: the old one's slots let go (redacted an hour more), the new one's kept.
-            if (before && before.privateKey !== privateKey) { releaseKey(before); markKey(account); }
-            forget(house, id);
-            const state: Live = { token };
-            live.set(keyOf(house, id), state);
-            if (refsOf(house, id).length) {
-              publish(house, id, token);
-              schedule(house, id, Math.min(RENEW_AFTER_MS, token.expiresAt - clock.now() - MARGIN_MS));
+          const narrowed = narrowingOf(fields.repositories, fields.permissions);
+          if ("problem" in narrowed) throw ctx.lib.userError(narrowed.problem);
+          const { owners, ...narrowing } = narrowed;
+          // One at a time per account: two forms for the same installation never leave the key's slots another's.
+          return serially(keyOf(house, installationId), async () => {
+            const id = installationId;
+            const before = accounts.get(house, id);
+            const draft: Account = { house, id, appId, installationId, privateKey, narrowing: narrowing as Narrowing, label: before?.label ?? `installation ${installationId}` };
+            markKey(draft);
+            try {
+              // Who the installation is on, as GitHub says: its label, and the owner a repository named owner/name must be.
+              const about = await asApp(draft, "GET", `/app/installations/${installationId}`, undefined, signal).catch(() => undefined);
+              // The key or the installation refused: said in GitHub's words, nothing kept (a mint would be refused too).
+              if (about && [401, 403, 404].includes(about.status)) throw refusal(`installation ${installationId}`, about.status, about.answer);
+              const login = about?.status === 200 ? oneLine((about.answer as { account?: { login?: unknown } } | undefined)?.account?.login, 100) : "";
+              if (owners.length && !login) throw ctx.lib.userError(`GitHub did not say whom installation ${installationId} is on, so repositories named owner/name can't be checked: name them without their owner`);
+              const stranger = owners.find((owner) => owner.toLowerCase() !== login.toLowerCase());
+              if (stranger) throw ctx.lib.userError(`installation ${installationId} is on ${login}, not ${stranger.slice(0, 40)}: its tokens reach only ${login}'s repositories`);
+              const token = await mint(draft, signal);
+              const account: Account = { ...draft, label: login ? `${login} (installation ${installationId})` : `installation ${installationId} of App ${appId}` };
+              accounts.put(account, new Date(clock.now()).toISOString());
+              // A replaced key: the old one's slots let go (redacted an hour more); what is stored now always marked.
+              if (before && before.privateKey !== privateKey) releaseKey(before);
+              markKey(account);
+              forget(house, id);
+              const state: Live = { token };
+              live.set(keyOf(house, id), state);
+              if (refsOf(house, id).length) {
+                publish(house, id, token);
+                schedule(house, id, Math.min(RENEW_AFTER_MS, token.expiresAt - clock.now() - MARGIN_MS));
+              }
+              ctx.log.info(`installation ${installationId} added in workspace ${house}`);
+              return { connection: id, account: account.label, accountId: id };
+            } catch (error) {
+              // Nothing kept: a key GitHub refused is let go (redacted an hour more), and whatever is stored now marked.
+              const stored = accounts.get(house, id);
+              if (!stored || stored.privateKey !== privateKey) releaseKey(draft);
+              if (stored) markKey(stored);
+              throw error;
             }
-            ctx.log.info(`installation ${installationId} added in workspace ${house}`);
-            return { connection: id, account: account.label, accountId: id };
-          } catch (error) {
-            // Nothing kept: a key GitHub refused is let go (redacted an hour more), unless it is the one kept already.
-            if (!before || before.privateKey !== privateKey) releaseKey(draft);
-            if (before) markKey(before);
-            throw error;
-          }
+          });
         },
       },
     },
@@ -220,7 +241,7 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
         if (token && token.expiresAt - clock.now() > MARGIN_MS) {
           publish(house, id, token);
           if (!state.timer && !state.minting) schedule(house, id, Math.min(RENEW_AFTER_MS, token.expiresAt - clock.now() - MARGIN_MS));
-        } else renew(house, id);
+        } else if (!(state.trouble && state.timer)) renew(house, id); // a broken account waits for its 5-minute retry, not every reload
         if (state.minting) for (const ref of refsOf(house, id)) out.renewing(ref, state.minting);
       }
     },

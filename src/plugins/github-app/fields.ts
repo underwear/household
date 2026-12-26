@@ -38,12 +38,15 @@ export function idOf(text: unknown, what: string): string | { problem: string } 
 }
 
 /** The narrowing the form gives, or what is wrong with it. */
-export function narrowingOf(repositories: unknown, permissions: unknown): Narrowing | { problem: string } {
+export function narrowingOf(repositories: unknown, permissions: unknown): (Narrowing & { owners: string[] }) | { problem: string } {
   const repos: string[] = [];
+  /** The owners named (`owner/name`): each must be the installation's account, checked against GitHub's word. */
+  const owners: string[] = [];
   for (const entry of listOf(repositories)) {
     const [owner, name] = entry.includes("/") ? entry.split("/", 2) : [undefined, entry];
     if ((owner !== undefined && !OWNER.test(owner)) || !name || !REPOSITORY.test(name) || entry.split("/").length > 2) return { problem: `a repository is named as on GitHub (name, or owner/name): ${entry.slice(0, 120)} is not` };
     if (!repos.includes(name)) repos.push(name);
+    if (owner !== undefined && !owners.some((each) => each.toLowerCase() === owner.toLowerCase())) owners.push(owner);
   }
   if (repos.length > REPOSITORIES_MAX) return { problem: `at most ${REPOSITORIES_MAX} repositories` };
   const granted: Narrowing["permissions"] = {};
@@ -52,7 +55,7 @@ export function narrowingOf(repositories: unknown, permissions: unknown): Narrow
     if (!name || !PERMISSION.test(name) || !LEVELS.includes(level as never) || entry.split(":").length !== 2) return { problem: `a permission is name:read, name:write or name:admin: ${entry.slice(0, 120)} is not` };
     granted[name] = level as Narrowing["permissions"][string];
   }
-  return { repositories: repos, permissions: granted };
+  return { repositories: repos, permissions: granted, owners };
 }
 
 /** The narrowing as the form shows it again (a reconnect starts from it). */

@@ -85,12 +85,14 @@ export class GitHubFake {
   readonly received: GitHubRequest[] = [];
   readonly jwts: SeenJwt[] = [];
   /** By installation, its App and that App's public key. */
-  readonly installations = new Map<string, { appId: string; publicKey: KeyObject; login: string }>();
+  readonly installations = new Map<string, { appId: string; publicKey: KeyObject; login: string; alsoKeys?: KeyObject[] }>();
   minted = 0;
   /** Answers the next mints with this status (and a message) while set. */
   refuse?: { status: number; message: string };
   /** How long its tokens last (ms). */
   lifetime = 60 * 60_000;
+  /** How many requests reached it (counted before `gate`). */
+  dialed = 0;
   /** Its answers wait for this while set (a mint under way, as long as the test likes). */
   gate?: Promise<void>;
 
@@ -105,7 +107,8 @@ export class GitHubFake {
     if (!h || !p || !s) return undefined;
     const payload = JSON.parse(Buffer.from(p, "base64url").toString()) as SeenJwt["payload"];
     const app = [...this.installations.values()].find((each) => each.appId === payload.iss);
-    const verified = !!app && verify("sha256", Buffer.from(`${h}.${p}`), app.publicKey, Buffer.from(s, "base64url"));
+    // An App may have several keys at once (GitHub lets it): a JWT signed by any of them is its own.
+    const verified = !!app && [app.publicKey, ...(app.alsoKeys ?? [])].some((key) => verify("sha256", Buffer.from(`${h}.${p}`), key, Buffer.from(s, "base64url")));
     const seen = { header: JSON.parse(Buffer.from(h, "base64url").toString()) as Record<string, unknown>, payload, verified };
     this.jwts.push(seen);
     return seen;
@@ -141,6 +144,7 @@ export class GitHubFake {
         const body = request.body === null ? "" : request.body instanceof ReadableStream ? await new Response(request.body).text() : new TextDecoder().decode(request.body);
         const headers = Object.fromEntries([...request.headers].map(([name, value]) => [name.toLowerCase(), value]));
         request.signal.throwIfAborted();
+        this.dialed++;
         if (this.gate) await this.gate;
         return this.handle({ method: request.method, url: `https://${target.authority}${request.path}`, headers, body });
       },
@@ -172,7 +176,7 @@ const CONFIG = `version: 4\nkeys:\n  claude: {provider: anthropic, value: ${KEY}
  * The plugin in a plugin host over one database (on disk), with core's frame for its source, GitHub faked, the test's
  * clock; workspaces `work` and `play`. `apply` is one reload's apply as the daemon does it. Stopped by `stop`.
  */
-export async function githubKit(options: { enabled?: boolean } = {}) {
+export async function githubKit(options: { enabled?: boolean; hostClock?: boolean } = {}) {
   const clock = new FakeClock();
   const github = new GitHubFake(clock);
   const dir = tempDir();
@@ -190,7 +194,7 @@ export async function githubKit(options: { enabled?: boolean } = {}) {
     coreNames: () => ({ kinds: [], platforms: [], connectors: ["mail", "whatsapp"], credentialSources: [] }),
     kv: store, connectorLists: new Map([...LEGACY_CONNECTOR_LISTS].map(([kind, shape]) => [legacyConnectorKey(kind), shape])),
     storage: store.pluginStorage(() => join(dir, "aside.db")),
-    outbound: github.outbound(), timeouts: { refreshWindow: 0 },
+    outbound: github.outbound(), timeouts: { refreshWindow: 0 }, ...(options.hostClock ? { now: clock.now } : {}),
     credentialSources: { register: (plugin) => values!.register(plugin), ended: (plugin, how) => values!.ended(plugin, how) },
   });
   const marks: { slot: string; value: string; expiresAt?: number }[] = [];
