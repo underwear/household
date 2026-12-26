@@ -414,16 +414,6 @@ export class ConfigStore {
     });
   }
 
-  /** Deletes plugin `id`'s section (`plugins.<id>`), comments elsewhere kept; nothing when it has none. */
-  async removePlugin(id: string): Promise<Household> {
-    if (!/^[a-z][a-z0-9-]{1,38}[a-z0-9]$/.test(id)) throw new HouseholdError(`${JSON.stringify(id.slice(0, 40))} is not a plugin's id`);
-    return this.edit((doc) => {
-      if (!isMap(doc.getIn(["plugins"], true)) || !doc.hasIn(["plugins", id])) return [];
-      doc.deleteIn(["plugins", id]);
-      return [["plugins"]];
-    });
-  }
-
   async setTimezone(timezone: string): Promise<Household> {
     return this.edit((doc) => { setIn(doc, ["timezone"], doc.createNode(timezone)); });
   }

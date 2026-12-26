@@ -1,4 +1,5 @@
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
 import type { OwnerMigrations } from "./migration-registry";
 
@@ -35,6 +36,21 @@ export const PLUGIN_HOST_MIGRATIONS: readonly string[] = [
 ];
 
 export const pluginHostMigrations = (): OwnerMigrations => ({ owner: PLUGIN_HOST_OWNER, migrations: PLUGIN_HOST_MIGRATIONS });
+
+/**
+ * Whether the database at `path` has a local plugin `id` installed that was not added in place of a bundled one, read
+ * read-only for what has no daemon to ask: never migrated, never written. No database, or none with the records' table:
+ * none installed. Undefined when it can't be read.
+ */
+export function installedLocalCopy(path: string, id: string): boolean | undefined {
+  if (!existsSync(path)) return false;
+  let db: Database;
+  try { db = new Database(path, { readonly: true }); } catch { return undefined; }
+  try {
+    if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugins'").get()) return false;
+    return db.query<{ found: number }, [string]>("SELECT 1 AS found FROM plugins WHERE id = ? AND removed_at IS NULL AND override = 0").get(id) !== null;
+  } catch { return undefined; } finally { db.close(); }
+}
 
 /** A local plugin as added: what the owner approved. */
 export interface PluginRecord {

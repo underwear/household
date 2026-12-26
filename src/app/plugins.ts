@@ -66,9 +66,8 @@ export interface BundledPlugin {
    */
   guestRoot?: () => string;
   /**
-   * The release it first shipped in, when its id was free for local plugins before (Claude Code's: 0.25.0): a
-   * `plugins.<id>` section from an older Household was a local plugin's, never a choice about this one, so it doesn't
-   * apply to it (app/plugin-inherited.ts).
+   * The release it first shipped in, when its id was free for local plugins before (Claude Code's: 0.25.0): while a local
+   * plugin of its id from an older Household is still installed, it can't start (app/plugin-inherited.ts).
    */
   since?: string;
 }
@@ -182,7 +181,3 @@ export function bundledManifest(each: BundledPlugin): PluginManifest | undefined
   const legacy = typeof id === "string" && Object.hasOwn(LEGACY_GRANTS, id) ? LEGACY_GRANTS[id] : undefined;
   try { return validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) }); } catch { return undefined; }
 }
-
-/** The bundled plugins' ids, labels and the release each first shipped in (`since`), as their manifests say. */
-export const bundledIds = (bundled: readonly BundledPlugin[] = bundledPlugins()): { id: string; label: string; since?: string }[] =>
-  bundled.flatMap((plugin) => { const manifest = bundledManifest(plugin); return manifest ? [{ id: manifest.id, label: manifest.label, ...(plugin.since ? { since: plugin.since } : {}) }] : []; });

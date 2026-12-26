@@ -56,7 +56,7 @@ import type { HarnessDriver } from "../core/plugin";
 import type { InstalledHarness } from "./agents";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
 import { harnessImageOf } from "./harness-images";
-import { legacyBlock, localCopyOf } from "./plugin-inherited";
+import { legacyBlock } from "./plugin-inherited";
 import { ownAddresses, systemResolve } from "../infra/public-resolve";
 
 /*
@@ -249,11 +249,6 @@ export interface PluginView {
   ports: number[];
   /** Words its section in household.yaml holds that Household does not read (`sectionWarning`): it works on. */
   warning?: string;
-  /**
-   * A bundled plugin with a `since` whose section is an older Household's local plugin's (app/plugin-inherited.ts): that
-   * it is not read or written while that copy is installed (the way out), or that it was deleted at this start.
-   */
-  inherited?: string;
   /** A local plugin that replaces a bundled one of its id. */
   override?: true;
   /** Kept off by the crash-loop breaker: turning it on tries again. */
@@ -358,10 +353,8 @@ interface Entry {
   sectionProblem?: true;
   /** Words its section holds that Household does not read (`sectionWarning`): said, the plugin working on. */
   sectionWarning?: string;
-  /** Its section is an older Household's local plugin's (`PluginView.inherited`): why it is not read now. */
-  inherited?: string;
-  /** Its section, a removed local plugin's, was deleted at this start (said in its view for this run). */
-  sectionRemoved?: string;
+  /** Why it can't start (`legacyBlocked`), as last said in the log. */
+  blocked?: string;
   /** Its connector operations' parameters as JSON Schema, by kind and operation, made as `describe`'s copy was. */
   connectorSchemas?: Map<string, Map<string, unknown>>;
   /** Each harness's key env (its names, its source uses' literals) as its describe's check found it (a source use's `env` is asked once, there). */
@@ -427,8 +420,7 @@ export class PortBook {
 }
 
 /** What `house status` and `house doctor` say of a plugin not working, or listening on ports (`StatusReport.plugins`). */
-export function pluginLine(plugin: { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; warning?: string; inherited?: string }): string {
-  if (plugin.inherited) return `plugin ${plugin.label}: ${plugin.inherited}`;
+export function pluginLine(plugin: { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; warning?: string }): string {
   const ports = plugin.ports?.length ? `; listens on port${plugin.ports.length === 1 ? "" : "s"} ${plugin.ports.join(", ")}` : "";
   const warning = plugin.warning ? `; ${plugin.warning}` : "";
   if (plugin.state === "failed" || plugin.state === "degraded") return `plugin ${plugin.label}: ${plugin.state}: ${plugin.reason ?? "see the log"}${plugin.breaker ? " (`house plugin enable " + plugin.id + "` tries it again)" : ""}${ports}${warning}`;
@@ -1615,12 +1607,13 @@ export class PluginHost {
   /** Whether the config's sections want `entry` on: `plugins.<id>.enabled`, else its manifest's default (bundled only). */
   private wants(entry: Entry, sections: Readonly<Record<string, unknown>> | undefined): { on: boolean; settings?: unknown; problem?: string } {
     const raw = sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined;
-    // A bundled plugin whose id an older Household left to local plugins, with such a copy installed (or no telling):
-    // at its default, its section (that copy's) never read.
-    const blocked = this.legacyBlocked(entry.id);
-    if (blocked !== undefined && blocked !== entry.inherited) this.deps.log.warn(`plugin ${entry.label}: ${blocked}`);
-    if (blocked === undefined) delete entry.inherited;
-    else { entry.inherited = blocked; this.noteSection(entry, undefined); return { on: entry.manifest?.defaultEnabled ?? false }; }
+    // A bundled plugin whose id an older Household left to local plugins, with such a copy installed (or no telling): not
+    // started, as a section problem is (tried again at the reload that finds the copy gone), its section not read. One
+    // running goes on: no copy can be added meanwhile (only in place of it), so only a read that failed would say so.
+    const blocked = entry.describeGen?.alive ? undefined : this.legacyBlocked(entry.id);
+    if (blocked !== undefined && blocked !== entry.blocked) this.deps.log.warn(`plugin ${entry.label}: ${blocked}`);
+    if (blocked === undefined) delete entry.blocked;
+    else { entry.blocked = blocked; this.noteSection(entry, undefined); return { on: false, problem: blocked }; }
     this.noteSection(entry, sectionWarning(raw));
     try {
       const section = pluginSection(raw);
@@ -3980,7 +3973,7 @@ export class PluginHost {
         grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, manifest ? grantNamesOf(manifest) : {}) })),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
-        ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.inherited ?? entry.sectionRemoved ? { inherited: entry.inherited ?? entry.sectionRemoved } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
+        ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(manifest?.grants.includes("outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),
@@ -4038,19 +4031,15 @@ export class PluginHost {
   isWanted(id: string): boolean { return !!this.entries.get(id)?.wanted; }
 
   /**
-   * Why every write to bundled plugin `id`'s section is refused and the section not read (p6-design.md, SIMPLIFIED): its
-   * id was local plugins' before it shipped (`since`), and such a copy is installed, or the records can't tell. That
-   * section is the copy's, which an older Household would read after a rollback. Undefined when nothing stands in the way.
+   * Why bundled plugin `id` can't start and every write to its section is refused (p6-design.md, "legacy section,
+   * FINAL"): its id was local plugins' before it shipped (`since`), and such a copy is installed, or the records can't
+   * tell (app/plugin-inherited.ts). Undefined when nothing stands in the way.
    */
   legacyBlocked(id: string): string | undefined {
     if (!this.deps.bundled.some((each) => PluginHost.idOf(each.manifest) === id && each.since !== undefined)) return undefined;
-    return legacyBlock(id, localCopyOf(id, () => this.deps.records.list()));
-  }
-
-  /** Bundled plugin `id`'s section, a removed local plugin's, was deleted from household.yaml at this start: said in its view. */
-  sectionRemoved(id: string, words: string): void {
-    const entry = this.entries.get(id);
-    if (entry) entry.sectionRemoved = words;
+    let copy: boolean | undefined;
+    try { copy = this.deps.records.list().some((record) => record.id === id && !record.override); } catch { copy = undefined; }
+    return legacyBlock(id, this.label(id), copy);
   }
 
   /** Whether `id` is a bundled plugin. */

@@ -10,6 +10,8 @@ import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
 import { attachBundled, describedHarnesses, HarnessHolder, offBundled, type BundledRead } from "../app/bundled-kinds";
+import { legacyBlocks } from "../app/plugin-inherited";
+import { bundledManifest, bundledPlugins } from "../app/plugins";
 import { channelChecks, checkFields } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
 import { imageSources } from "../app/agent-images";
@@ -427,7 +429,8 @@ async function main(argv: string[]): Promise<void> {
   const harnesses = new HarnessHolder();
   // The one read of the config's `plugins` sections per process: the channel registry and the harnesses from it.
   let read: Promise<BundledRead[]> | undefined;
-  const withPlugins = () => (read ??= attachBundled(registry, async () => (await householdConfig(paths.configFile).load()).plugins).then((bundled) => {
+  // One an older Household's local copy of its id keeps from starting is not working, as the daemon decides (read-only).
+  const withPlugins = () => (read ??= attachBundled(registry, async () => (await householdConfig(paths.configFile).load()).plugins, undefined, () => legacyBlocks(paths.database, bundledPlugins(), bundledManifest)).then((bundled) => {
     harnesses.fill(describedHarnesses(bundled));
     return bundled;
   }));

@@ -1,51 +1,62 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseDocument } from "yaml";
+import { placePets } from "../../src/app/agents";
+import { describedHarnesses, readBundled } from "../../src/app/bundled-kinds";
 import type { StatusReport } from "../../src/app/daemon";
-import { pluginFindings } from "../../src/app/doctor";
+import { doctor, pluginFindings } from "../../src/app/doctor";
 import { harnessImages, pluginWantedOn } from "../../src/app/harness-images";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { pluginLine, pluginsDir, type PluginView } from "../../src/app/plugin-host";
-import { BUNDLED_SEEN_KEY, sectionIgnored } from "../../src/app/plugin-inherited";
-import { bundledIds, bundledManifest, bundledPlugins } from "../../src/app/plugins";
+import { legacyBlocks } from "../../src/app/plugin-inherited";
+import { bundledManifest, bundledPlugins } from "../../src/app/plugins";
 import { runPlugins } from "../../src/cli/plugins";
+import { CONFIG_VERSION } from "../../src/infra/config-migrations";
+import { ConfigStore } from "../../src/infra/config-store";
 import { callControl } from "../../src/infra/control-socket";
+import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import { waitFor } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
+import { withBundledKinds } from "../plugins/http-channel-kit";
 import { fixtureDatabase, FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 /*
- * Upgrading from v0.23.1, where `claude-code` was an id free for local plugins (p6-design.md, "legacy section of a newly
- * bundled id, SIMPLIFIED"). With such a copy installed (or no telling), Claude Code runs at its default and its section,
- * the copy's, is neither read nor written. With none, the first start deletes a section there (a removed local
- * plugin's) and marks the id seen; from then on the section is the owner's. Nothing real: a fake runtime, no VM booted.
+ * Upgrading from v0.24.0, where `claude-code` was an id free for local plugins (p6-design.md, "legacy section, FINAL").
+ * With such a copy still installed (or records that can't be read), Household's own Claude Code is not started and
+ * every write to its section is refused, nothing written or cleared; otherwise its section is its own, read as any
+ * plugin's. The daemon, the offline CLI, `house doctor` and `house images` decide alike. Nothing real: a fake runtime,
+ * no VM booted, no messenger asked.
  */
+
+const WORDS = "Household's own Claude Code can't start while a local plugin named claude-code from an older Household is installed: remove it (`house plugin remove claude-code`)";
+const UNREADABLE = "Household's own Claude Code can't start while Household can't read its local plugins' records to tell whether a local plugin named claude-code from an older Household is installed";
 
 /** A section as an older Household may have left it: any shape. */
 type Section = Record<string, unknown>;
 
-/** Writes `section` as plugins.claude-code, as it is (none: deleted), the rest of household.yaml kept. */
+/** Writes `section` as plugins.claude-code, as it is (none: none), the rest of household.yaml kept. */
 function writeSection(file: string, section: Section | undefined) {
+  if (section === undefined) return;
   const doc = parseDocument(readFileSync(file, "utf8"));
-  if (section === undefined) { if (doc.hasIn(["plugins", "claude-code"])) doc.deleteIn(["plugins", "claude-code"]); }
-  else doc.setIn(["plugins", "claude-code"], section);
+  doc.setIn(["plugins", "claude-code"], section);
   writeFileSync(file, doc.toString());
 }
 
-/** A v0.23.1 local plugin `claude-code`: its real folder, digest and record (`removed`: its code removed since). */
-function localCopy(stateDir: string, store: SqliteStore, removed: boolean, addedAt = 1) {
+/** A v0.24.0 local plugin `claude-code`: its real folder, digest and record (`removed`: its code removed since). */
+function localCopy(stateDir: string, store: SqliteStore, removed: boolean) {
   const folder = join(pluginsDir(stateDir), "claude-code");
   mkdirSync(folder, { recursive: true });
-  writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-claude-code", version: "0.1.0", type: "module", engines: { household: ">=0.23.0 <0.24.0" }, household: { id: "claude-code", label: "My notes", description: "Notes.", entry: { daemon: "./daemon.ts" }, grants: [], settings: { type: "object", properties: { theme: { type: "string", title: "Theme" } } } } }));
+  writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-claude-code", version: "0.1.0", type: "module", engines: { household: ">=0.24.0 <0.25.0" }, household: { id: "claude-code", label: "My notes", description: "Notes.", entry: { daemon: "./daemon.ts" }, grants: [] } }));
   writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined;\n");
-  store.plugins.put({ id: "claude-code", version: "0.1.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt });
-  if (removed) store.plugins.markRemoved("claude-code", addedAt + 1);
+  store.plugins.put({ id: "claude-code", version: "0.1.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt: 1 });
+  if (removed) store.plugins.markRemoved("claude-code", 2);
 }
 
-/** A Household as v0.23.1 left it: a Claude bot, a local `claude-code` (`record`), and its section (`section`; none: none). */
-async function v0231(record: "installed" | "removed" | "none", section: Section | undefined) {
+/** A Household as v0.24.0 left it: a Claude bot, a local `claude-code` (`record`), and its section (none: none). */
+async function v0240(record: "installed" | "removed" | "none", section: Section | undefined) {
   const f = await householdFixture();
   await f.config.addPet(FIXTURE.house, "claude", { title: "Claude", agent: "claude-code-tmux", key: "fake" });
   writeSection(f.paths.configFile, section);
@@ -59,156 +70,176 @@ async function v0231(record: "installed" | "removed" | "none", section: Section 
 const claudeView = async (f: HouseholdFixture) => ((await f.api("GET", "/api/plugins"))!.body as { plugins: PluginView[] }).plugins.find((each) => each.id === "claude-code")!;
 const sectionNow = async (f: HouseholdFixture) => (await f.config.load()).plugins?.["claude-code"];
 const launched = (f: HouseholdFixture) => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "claude");
-const seen = (f: HouseholdFixture) => f.read((store) => store.get(BUNDLED_SEEN_KEY));
-const BLOCKED = "a local plugin of this id from an older Household is still installed: remove it first (`house plugin remove claude-code`); until then its section in household.yaml is that copy's, not read or written";
+const status = async (f: HouseholdFixture) => (await callControl<StatusReport>(f.paths.socket, "/status"))!;
+/** Why the daemon has the Claude bot not running, kept as it was or stopped (none: it runs). */
+const botProblem = (report: StatusReport) => [...(report.keptBots ?? []), ...(report.unavailable ?? [])].find((each) => each.pet === "claude")?.reason;
 
-test("a local copy still installed: Claude Code runs, its section (the copy's) neither read nor written: enable, disable and settings writes refused, said in status, doctor and the admin", async () => {
-  const section = { enabled: false, settings: { theme: "blue" } };
-  const f = await v0231("installed", section);
+/**
+ * What has no daemon to ask makes of it (Household stopped): the words of what can't start (`house plugin` and
+ * `house images` read them so), Claude Code's harness, the Claude bot's problem (none: placed) as `house doctor` judges
+ * it, and the image list's label. Reads its database read-only: never migrated, byte for byte as it was.
+ */
+async function offline(paths: Pick<Paths, "database">, config: Pick<ConfigStore, "load">) {
+  const before = readFileSync(paths.database);
+  const bundled = bundledPlugins();
+  const blocked = legacyBlocks(paths.database, bundled, bundledManifest);
+  const household = await config.load();
+  const read = await readBundled(household.plugins, bundled, blocked);
+  const facts = describedHarnesses(read, bundled);
+  const bot = placePets(facts, household).unavailable.find((each) => each.pet === "claude")?.state.reason;
+  const image = harnessImages([], bundled, bundledManifest, pluginWantedOn(household.plugins, bundled, bundledManifest, new Set(blocked.keys()))).find((each) => each.image === "household-agent-claude-code-tmux")!.harness;
+  expect(readFileSync(paths.database).equals(before)).toBe(true);
+  return { blocked: blocked.get("claude-code"), harness: facts.has("claude-code-tmux"), bot, image };
+}
+
+test("a local copy still installed: Claude Code not started, said in status, doctor, the admin and the log; every write refused with the same words, nothing written; removed, it starts at once", async () => {
+  const section = { enabled: true };
+  const f = await v0240("installed", section);
   const daemon = await f.start();
   try {
-    const view = await claudeView(f);
-    expect({ state: view.state, inherited: view.inherited }).toEqual({ state: "active", inherited: BLOCKED });
-    await waitFor(() => launched(f), 10_000);
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason: WORDS });
+    expect(launched(f)).toBe(false);
+    expect(f.lines.some((line) => line.includes(`plugin Claude Code: ${WORDS}`))).toBe(true);
     for (const [method, path, body] of [["POST", "enable", {}], ["POST", "disable", {}], ["PUT", "settings", { settings: { unused: null }, merge: true }], ["PUT", "settings", { settings: {} }]] as const) {
       const refused = (await f.api(method, `/api/plugins/claude-code/${path}`, body))!;
-      expect({ path, status: refused.status, error: (refused.body as { error: string }).error }).toEqual({ path, status: 409, error: `plugin Claude Code: nothing was changed: ${BLOCKED}` });
+      expect({ path, status: refused.status, error: (refused.body as { error: string }).error }).toEqual({ path, status: 409, error: WORDS });
     }
-    // Its settings view reads nothing of the copy's section.
-    expect(((await f.api("GET", "/api/plugins/claude-code/settings"))!.body as { written: unknown }).written).toEqual({});
     expect(await sectionNow(f)).toEqual(section);
-    expect(seen(f)).toBeUndefined();
-    const status = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
-    expect(pluginLine(status.plugins!.find((each) => each.id === "claude-code")!)).toBe(`plugin Claude Code: ${BLOCKED}`);
-    expect(pluginFindings(status)).toContainEqual({ ok: true, warning: true, text: `plugin Claude Code: ${BLOCKED}` });
-    // The image diagnostics decide as the daemon did: no "(plugin off)".
-    const sections = (await f.config.load()).plugins;
-    expect(harnessImages([], bundledPlugins(), bundledManifest, pluginWantedOn(sections, bundledPlugins(), bundledManifest, sectionIgnored(f.paths.database, bundledIds(), sections))).map((each) => each.harness)).toEqual(["claude-code-tmux"]);
-    // Removed: the next start deletes the copy's section, and the owner may then turn Claude Code off.
+    const report = await status(f);
+    expect(pluginLine(report.plugins!.find((each) => each.id === "claude-code")!)).toBe(`plugin Claude Code: failed: ${WORDS}`);
+    expect(pluginFindings(report)).toContainEqual({ ok: false, text: `plugin Claude Code: failed: ${WORDS}` });
+    expect(botProblem(report)).toContain(WORDS);
+    // Removing the copy is the way out: Claude Code is tried at once, its section read as its own.
     expect((await f.api("DELETE", "/api/plugins/claude-code"))!.status).toBe(200);
+    expect((await claudeView(f)).state).toBe("active");
+    await waitFor(() => launched(f), 10_000);
   } finally {
     await daemon.stop();
   }
-  const again = await f.start();
-  try {
-    expect(await sectionNow(f)).toBeUndefined();
-    expect((await claudeView(f)).inherited).toContain("was deleted at this start");
-    expect((await f.api("POST", "/api/plugins/claude-code/disable", {}))!.status).toBe(200);
-    expect((await claudeView(f)).state).toBe("disabled");
-  } finally {
-    await again.stop();
-  }
 }, 30_000);
 
-test("records of the local plugins that can't be read: Claude Code runs at its default, its section not read, every write refused", async () => {
-  const f = await v0231("installed", { enabled: false });
+test("offline, a local copy still installed: the CLI's harnesses, doctor's placement, house images and an offline disable decide as the daemon does, read-only", async () => {
+  const f = await v0240("installed", { enabled: true });
+  const daemon = await f.start();
+  let daemonBot: string | undefined;
+  try { daemonBot = botProblem(await status(f)); } finally { await daemon.stop(); }
+  const seen = await offline(f.paths, f.config);
+  expect(seen).toEqual({ blocked: WORDS, harness: false, bot: daemonBot, image: "claude-code-tmux (plugin off)" });
+  await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow(WORDS);
+  expect(await sectionNow(f)).toEqual({ enabled: true });
+});
+
+test("house doctor with Household stopped says Claude Code can't start, in the daemon's words, and leaves the database as it was", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nkeys: {}\nplugins:\n  claude-code: {enabled: true, colour: red}\n`);
+  const store = new SqliteStore(paths.database);
+  try { localCopy(paths.stateDir, store, false); } finally { store.close(); }
+  const before = readFileSync(paths.database);
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  const findings = await doctor({ paths, config: new ConfigStore(paths.configFile, withBundledKinds, []), run: healthy, msb: healthy });
+  expect(findings).toContainEqual({ ok: false, text: `plugin Claude Code: failed: ${WORDS}` });
+  // Its section not read, as the daemon has it: nothing said of what it holds.
+  expect(findings.filter(({ text }) => text.includes("colour"))).toEqual([]);
+  expect(findings.map(({ text }) => text).find((text) => text.startsWith("images built here"))).toContain("claude-code-tmux (plugin off)");
+  expect(readFileSync(paths.database).equals(before)).toBe(true);
+});
+
+test("records of the local plugins that can't be read: not started, every write refused; read again, it starts at the next reload. Offline, a database that can't be opened: the same", async () => {
+  const f = await v0240("none", undefined);
   const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
   let failing = true;
   const records = new Proxy(store.plugins, { get: (target, name, receiver) => (name === "list" ? () => { if (failing) throw new Error("database is locked"); return target.list(); } : Reflect.get(target, name, receiver)) });
   const daemon = await f.start({ plugins: { records } });
   try {
-    expect((await claudeView(f)).state).toBe("active");
-    expect((await claudeView(f)).inherited).toContain("Household can't read its local plugins' records now");
-    for (const path of ["enable", "disable"]) expect((await f.api("POST", `/api/plugins/claude-code/${path}`, {}))!.status).toBe(409);
-    expect(await sectionNow(f)).toEqual({ enabled: false });
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason: UNREADABLE });
+    for (const path of ["enable", "disable"]) expect((await f.api("POST", `/api/plugins/claude-code/${path}`, {}))!).toMatchObject({ status: 409, body: { error: UNREADABLE } });
+    expect(await sectionNow(f)).toBeUndefined();
     failing = false;
+    await f.reload();
+    expect((await claudeView(f)).state).toBe("active");
+    await waitFor(() => launched(f), 10_000);
+    // Running, a read that fails stops nothing.
+    failing = true;
+    await f.reload();
+    expect((await claudeView(f)).state).toBe("active");
   } finally {
     await daemon.stop();
     store.close();
   }
+  const folder = join(f.paths.stateDir, "not-a-database");
+  mkdirSync(folder);
+  expect(legacyBlocks(folder, bundledPlugins(), bundledManifest).get("claude-code")).toBe(UNREADABLE);
+  await expect(runPlugins({ ...f.paths, database: folder }, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow(UNREADABLE);
 }, 30_000);
 
-test("a removed copy with its section left: deleted at the first start, said once, the id marked; then the owner turns Claude Code off and on", async () => {
-  const f = await v0231("removed", { enabled: false, settings: { theme: "blue" } });
-  let daemon = await f.start();
-  try {
-    expect(await sectionNow(f)).toBeUndefined();
-    const view = await claudeView(f);
-    expect({ state: view.state, inherited: view.inherited }).toEqual({ state: "active", inherited: "household.yaml's plugins.claude-code section, a removed local plugin's of the same id from an older Household, was deleted at this start: Claude Code is Household's own from now on, and its section yours" });
-    expect(f.lines.some((line) => line.includes("plugins.claude-code section, a removed local plugin's") && line.includes("was deleted at this start"))).toBe(true);
-    await waitFor(() => launched(f), 10_000);
-    expect(JSON.parse(seen(f)!)).toEqual({ ids: ["claude-code"] });
-    expect((await f.api("POST", "/api/plugins/claude-code/disable", {}))!.status).toBe(200);
-    expect(await sectionNow(f)).toEqual({ enabled: false });
-  } finally { await daemon.stop(); }
-  // The owner's off is theirs: read as it says, nothing deleted or said.
-  daemon = await f.start();
+test("a removed copy's `enabled: false` left behind: Claude Code off with the usual notice, daemon and offline alike; the owner turns it on", async () => {
+  const f = await v0240("removed", { enabled: false });
+  const daemon = await f.start();
   try {
     expect(await claudeView(f)).toMatchObject({ state: "disabled" });
-    expect((await claudeView(f)).inherited).toBeUndefined();
-    expect(await sectionNow(f)).toEqual({ enabled: false });
+    const daemonBot = botProblem(await status(f));
+    expect(daemonBot).toContain("off");
+    expect(launched(f)).toBe(false);
+    expect(await offline(f.paths, f.config)).toEqual({ blocked: undefined, harness: false, bot: daemonBot, image: "claude-code-tmux (plugin off)" });
     expect((await f.api("POST", "/api/plugins/claude-code/enable", {}))!.status).toBe(200);
     expect((await claudeView(f)).state).toBe("active");
-  } finally { await daemon.stop(); }
-}, 30_000);
-
-test("no section at all: Claude Code runs, nothing deleted or said, the id marked", async () => {
-  const f = await v0231("none", undefined);
-  const daemon = await f.start();
-  try {
-    const view = await claudeView(f);
-    expect({ state: view.state, inherited: view.inherited }).toEqual({ state: "active", inherited: undefined });
-    expect(await sectionNow(f)).toBeUndefined();
-    expect(JSON.parse(seen(f)!)).toEqual({ ids: ["claude-code"] });
-  } finally { await daemon.stop(); }
-}, 30_000);
-
-test("an offline write before this release's first start is refused (start Household first); after it, allowed; with a copy installed, refused", async () => {
-  const f = await v0231("none", undefined);
-  await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow("this release hasn't started yet, so plugin claude-code's section in household.yaml may still be an older Household's: start Household first (`house start`), then `house plugin disable claude-code`");
-  expect(await sectionNow(f)).toBeUndefined();
-  // Its database can't be opened: the same.
-  const blocked = join(f.paths.stateDir, "blocked.db");
-  mkdirSync(blocked);
-  await expect(runPlugins({ ...f.paths, database: blocked }, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow("start Household first");
-  // After the first start: the owner's, written.
-  const daemon = await f.start();
-  await daemon.stop();
+    await waitFor(() => launched(f), 10_000);
+    expect(await sectionNow(f)).toEqual({ enabled: true });
+  } finally {
+    await daemon.stop();
+  }
+  // With no copy, an offline write is the owner's as any plugin's.
   expect(await runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).toBe(true);
   expect(await sectionNow(f)).toEqual({ enabled: false });
-  // A copy installed meanwhile (a downgrade that added one): refused, nothing written.
-  f.read((store) => localCopy(f.paths.stateDir, store, false, 7));
-  writeSection(f.paths.configFile, { enabled: true });
-  await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow(`plugin claude-code: nothing was changed: ${BLOCKED}`);
-  expect(await sectionNow(f)).toEqual({ enabled: true });
 }, 30_000);
 
-test("the local plugin's crash history under the same id is cleared at the first sight: Claude Code runs; its own failures still count afterwards", async () => {
-  const f = await v0231("removed", undefined);
-  const marker = new StartMarker(markerPath(f.paths.stateDir));
-  marker.died("claude-code");
-  marker.died("claude-code");
-  marker.died("telegram");
-  marker.died("telegram");
-  let daemon = await f.start();
+test("words its section holds that Claude Code doesn't read, left by the removed copy: warned, never fatal, daemon and offline alike", async () => {
+  const f = await v0240("removed", { colour: "red" });
+  const daemon = await f.start();
   try {
+    expect(await claudeView(f)).toMatchObject({ state: "active", warning: "its section in household.yaml has 'colour', which Household does not read: only enabled and settings" });
+    await waitFor(() => launched(f), 10_000);
+  } finally {
+    await daemon.stop();
+  }
+  expect(await offline(f.paths, f.config)).toEqual({ blocked: undefined, harness: true, bot: undefined, image: "claude-code-tmux" });
+}, 30_000);
+
+test("a setting Claude Code doesn't have, left by the removed copy: the generic rule (its settings refused, said why), and the owner's settings write is the way out", async () => {
+  const f = await v0240("removed", { settings: { theme: "blue" } });
+  const daemon = await f.start();
+  try {
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason: "its settings in household.yaml: it has no setting \"theme\"" });
+    expect((await f.api("PUT", "/api/plugins/claude-code/settings", { settings: {} }))!.status).toBe(200);
     expect((await claudeView(f)).state).toBe("active");
     await waitFor(() => launched(f), 10_000);
-    // Another id's history is left as it was.
-    expect(marker.stopped("telegram")).toBeDefined();
-  } finally { await daemon.stop(); }
-  marker.died("claude-code");
-  marker.died("claude-code");
-  daemon = await f.start();
-  try { expect(await claudeView(f)).toMatchObject({ state: "failed", breaker: true }); } finally { await daemon.stop(); }
+  } finally {
+    await daemon.stop();
+  }
 }, 30_000);
 
-test("a marker that can't be read counts as lacking the ids it can't vouch for, never stopping a start", async () => {
-  for (const marker of ["null", "[1,2", "{\"ids\": 5}", "{\"ids\": [7, \"telegram\"]}"]) {
-    const f = await v0231("removed", { enabled: false });
-    f.read((store) => store.set(BUNDLED_SEEN_KEY, marker));
-    const daemon = await f.start();
-    try {
-      // Taken as a first sight of claude-code: the removed copy's section deleted, the marker written again.
-      expect({ marker, state: (await claudeView(f)).state, section: await sectionNow(f) }).toEqual({ marker, state: "active", section: undefined });
-      expect(JSON.parse(seen(f)!).ids).toContain("claude-code");
-    } finally {
-      await daemon.stop();
-    }
-  }
-  // An id it does vouch for is kept.
-  const f = await v0231("none", { enabled: false });
-  f.read((store) => store.set(BUNDLED_SEEN_KEY, JSON.stringify({ ids: ["claude-code", 7] })));
+test("the breaker is untouched: crash history under the id is left as it was while the copy blocks, another id's too", async () => {
+  const f = await v0240("installed", undefined);
+  const marker = new StartMarker(markerPath(f.paths.stateDir));
+  for (const id of ["claude-code", "claude-code", "telegram", "telegram"]) marker.died(id);
   const daemon = await f.start();
-  try { expect({ state: (await claudeView(f)).state, section: await sectionNow(f) }).toEqual({ state: "disabled", section: { enabled: false } }); } finally { await daemon.stop(); }
-}, 60_000);
+  try { expect(await claudeView(f)).toMatchObject({ state: "failed", reason: WORDS }); } finally { await daemon.stop(); }
+  expect(marker.stopped("claude-code")).toBeDefined();
+  expect(marker.stopped("telegram")).toBeDefined();
+}, 30_000);
+
+test("the offline check never migrates: an empty database, one of an older schema with no records' table, and none at all", () => {
+  const dir = tempDir();
+  const empty = join(dir, "empty.db");
+  new Database(empty).close();
+  const old = join(dir, "old.db");
+  const db = new Database(old);
+  db.run("PRAGMA user_version = 3; CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT)");
+  db.close();
+  for (const path of [empty, old]) {
+    const before = readFileSync(path);
+    expect(legacyBlocks(path, bundledPlugins(), bundledManifest).size).toBe(0);
+    expect(readFileSync(path).equals(before)).toBe(true);
+  }
+  expect(legacyBlocks(join(dir, "none.db"), bundledPlugins(), bundledManifest).size).toBe(0);
+});
