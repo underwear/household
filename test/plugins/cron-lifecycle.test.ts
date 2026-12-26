@@ -1,0 +1,169 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+
+import { tempDir } from "../helpers";
+import { cronKit, HOUSE, tasksAt, type CronKit } from "./cron-kit";
+
+/*
+ * Scheduled tasks as a plugin across its life (P5.4, p5-design.md §3.4, §4.2, §9): targets core issues and checks (a
+ * bot made again never gets its predecessor's tasks; the owner's task gets the target of the bot on whose path it was
+ * made), each bot's tasks its own (n6), the plugin turned off and on (its origin held, nothing fired, the catch-up once,
+ * late), the workspace's switch (tasks wait), and the re-enable order (N2): a deleted bot's rows purged before the
+ * plugin takes the rest over.
+ */
+
+const ONCE = { name: "Check build", body: "Inspect yesterday's build.", at: "2026-11-05T12:01:00" };
+const EVERY_MINUTE = { name: "Poll", body: "Look at the queue.", cron: "* * * * *" };
+
+const create = async (kit: CronKit, pet: string, fields: object) => JSON.parse(await kit.call("cron_create", pet, fields as Record<string, unknown>));
+const fired = (kit: CronKit, body: string) => kit.admitted.filter((each) => each.message.text.includes(body));
+const header = (text: string) => JSON.parse(text.split("\n")[2]!).task as { late?: true };
+const raw = (kit: CronKit) => (kit.store as unknown as { db: Database }).db;
+
+describe("targets (M1)", () => {
+  test("a bot's task stores the target Household issued for it; its tool and the owner's route give the same one; the target is never shown", async () => {
+    const kit = cronKit();
+    await kit.start();
+    const mine = await create(kit, "a", ONCE);
+    const owners = (await kit.api("POST", tasksAt("a"), { ...ONCE, name: "The owner's" })).body;
+    const targets = raw(kit).query<{ id: string; target: string }, []>("SELECT id, target FROM cron_jobs ORDER BY created, id").all();
+    expect(new Set(targets.map((row) => row.target)).size).toBe(1);
+    expect(targets[0]!.target).toMatch(/^tt_/);
+    expect(kit.store.turnTargets.get(targets[0]!.target)).toMatchObject({ plugin: "cron", house: HOUSE, bot: "a", incarnation: "inc-a-1" });
+    expect([mine.target, owners.target]).toEqual([undefined, undefined]);
+  });
+
+  test("a bot deleted and made again under its name: its predecessor's task never fires for it, said once; the owner's task of another bot fires for that bot", async () => {
+    const kit = cronKit();
+    await kit.start();
+    await create(kit, "a", ONCE);
+    expect((await kit.api("POST", tasksAt("b"), { ...ONCE, name: "B's", body: "For b only." })).status).toBe(201);
+    kit.world.remade("a");
+    kit.tick(60_000);
+    kit.tick(1000);
+    expect(fired(kit, ONCE.body)).toHaveLength(0);
+    expect(kit.lines.filter((line) => line.includes("its bot is gone"))).toHaveLength(1);
+    expect(fired(kit, "For b only.").map((each) => each.bot)).toEqual(["b"]);
+  });
+
+  test("a sideworker has no scheduled tasks: its call of cron_create is refused, nothing written", async () => {
+    const kit = cronKit();
+    await kit.start();
+    await expect(kit.call("cron_create", "sw", ONCE)).rejects.toThrow();
+    expect(raw(kit).query<{ n: number }, []>("SELECT count(*) AS n FROM cron_jobs").get()!.n).toBe(0);
+  });
+});
+
+test("job ownership (n6): no bot reaches another's tasks through its tools, nor a route on another bot's path", async () => {
+  const kit = cronKit();
+  await kit.start();
+  const of_a = await create(kit, "a", ONCE);
+  for (const [name, args] of [["cron_get", { id: of_a.id }], ["cron_update", { id: of_a.id, revision: 1, ...ONCE }], ["cron_delete", { id: of_a.id, revision: 1 }]] as const) {
+    await expect(kit.call(name, "b", args)).rejects.toThrow("not found");
+  }
+  expect(JSON.parse(await kit.call("cron_list", "b")).jobs).toEqual([]);
+  expect(await kit.api("PUT", tasksAt("b", `/${of_a.id}`), { ...ONCE, revision: 1 })).toMatchObject({ status: 404 });
+  expect(await kit.api("DELETE", tasksAt("b", `/${of_a.id}`), { revision: 1 })).toMatchObject({ status: 404 });
+  expect((await kit.api("GET", tasksAt("b"))).body.jobs).toEqual([]);
+  expect((await kit.api("GET", tasksAt("a"))).body.jobs.map((job: { id: string }) => job.id)).toEqual([of_a.id]);
+});
+
+describe("off, then on", () => {
+  test("off: its origin held, tools and routes gone (the tasks kept, said so), nothing fires; on: released after its afterDrain, each task due fires once, late (the catch-up)", async () => {
+    const path = join(tempDir(), "household.db");
+    const kit = cronKit({ path });
+    await kit.start();
+    expect(kit.world.held.has("cron")).toBe(false);
+    await create(kit, "a", ONCE);
+    await create(kit, "b", EVERY_MINUTE);
+    await kit.set(false);
+    expect(kit.world.held.has("cron")).toBe(true);
+    expect(kit.toolOf("cron_list")).toBeUndefined();
+    expect(await kit.api("GET", tasksAt("a"))).toEqual({ status: 409, body: { error: "plugin Scheduled tasks is off: each bot's list of scheduled tasks is kept; turn it on first (Settings → Plugins, or `house plugin enable cron`)" } });
+    expect(await kit.api("GET", `/api/houses/${HOUSE}/pets/a/crons`)).toMatchObject({ status: 409 });
+    // Across the one-off's due time and three minutes of the recurring task: nothing fires (no scheduler runs).
+    kit.clock.now += 4 * 60_000;
+    expect(kit.admitted).toHaveLength(0);
+    await kit.set(true);
+    expect(kit.world.held.has("cron")).toBe(false);
+    kit.tick();
+    expect(fired(kit, ONCE.body)).toHaveLength(1);
+    expect(fired(kit, EVERY_MINUTE.body)).toHaveLength(1);
+    for (const each of kit.admitted) expect(header(each.message.text).late).toBe(true);
+    kit.tick(1000);
+    expect(kit.admitted).toHaveLength(2);
+    // A restart: no duplicate.
+    await kit.host.stopAll();
+    kit.store.close();
+    const again = cronKit({ path });
+    again.clock.now = kit.clock.now + 2000;
+    await again.start();
+    again.tick();
+    expect(again.admitted).toHaveLength(0);
+  });
+
+  test("a task's turn queued while it is turned off stays held (never rejected) and goes once it is on again", async () => {
+    const kit = cronKit();
+    await kit.start();
+    await create(kit, "a", ONCE);
+    kit.tick(60_000);
+    const queued = kit.admitted[0]!.message;
+    await kit.set(false);
+    expect(kit.world.held.has("cron")).toBe(true);
+    expect(kit.store.unfinished(HOUSE, "a").map((each) => [each.id, each.status])).toEqual([[queued.id, "received"]]);
+    await kit.set(true);
+    expect(kit.world.held.has("cron")).toBe(false);
+    expect(kit.store.unfinished(HOUSE, "a").map((each) => [each.id, each.status])).toEqual([[queued.id, "received"]]);
+    kit.tick(60_000);
+    expect(kit.admitted).toHaveLength(1);
+  });
+
+  test("the workspace's switch off: its bots lose the tools, their tasks wait unfired; on again, each one due fires once, late", async () => {
+    const kit = cronKit();
+    await kit.start();
+    await create(kit, "a", ONCE);
+    kit.world.features.set(HOUSE, { cron: false });
+    kit.tick(200_000);
+    kit.tick(1000);
+    expect(kit.admitted).toHaveLength(0);
+    // The owner still sees and edits them.
+    expect((await kit.api("GET", tasksAt("a"))).body.jobs).toHaveLength(1);
+    kit.world.features.set(HOUSE, { cron: true });
+    kit.tick(1000);
+    expect(fired(kit, ONCE.body).map((each) => each.bot)).toEqual(["a"]);
+    expect(header(kit.admitted[0]!.message.text).late).toBe(true);
+  });
+});
+
+test("the re-enable order (N2): a bot deleted while it is off and made again; on, its predecessor's rows are purged by the drain before afterDrain takes the rest over: the new bot gets no target and no turn", async () => {
+  const path = join(tempDir(), "household.db");
+  const first = cronKit({ path });
+  await first.start();
+  await create(first, "b", ONCE);
+  await first.host.stopAll();
+  first.store.close();
+  // Rows from before targets: a's (deleted meanwhile) and b's.
+  const db = new Database(path);
+  db.run("UPDATE cron_jobs SET target = NULL");
+  db.run("INSERT INTO cron_jobs (id,house,pet,name,body,at,cron,localAt,revision,state,created,updated) VALUES ('old-a',?,?,?,?,?,NULL,?,1,'scheduled',?,?)",
+    [HOUSE, "a", "Old a's", "For the old a.", "2026-11-05T12:01:00.000Z", ONCE.at, "2026-11-05T12:00:00.000Z", "2026-11-05T12:00:00.000Z"]);
+  db.close();
+  const order: string[] = [];
+  const kit = cronKit({
+    path,
+    drain: async (plugin, hook) => {
+      order.push(`drain ${plugin}`);
+      await (hook as { purge(house: string, pet: string): unknown }).purge(HOUSE, "a");
+    },
+  });
+  kit.world.remade("a");
+  await kit.start();
+  expect(order).toEqual(["drain cron"]);
+  expect(kit.lines.filter((line) => line.includes("are taken over"))).toEqual([`info plugin Scheduled tasks: the scheduled tasks of ${HOUSE}/b are taken over (a turn target issued)`]);
+  expect(raw(kit).query<{ id: string }, []>("SELECT id FROM cron_jobs WHERE pet = 'a'").all()).toEqual([]);
+  kit.tick(60_000);
+  expect(kit.admitted.map((each) => each.bot)).toEqual(["b"]);
+  // adopt only inside afterDrain: from a tool, or the plugin's own later code, it throws.
+  expect(() => kit.ctx!.turns!.adopt(HOUSE, "b")).toThrow("only for turns.afterDrain");
+});
