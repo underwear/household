@@ -56,7 +56,7 @@ import type { HarnessDriver } from "../core/plugin";
 import type { InstalledHarness } from "./agents";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
 import { harnessImageOf } from "./harness-images";
-import { readablePart, type InheritedNow } from "./plugin-inherited";
+import { legacyBlock, localCopyOf } from "./plugin-inherited";
 import { ownAddresses, systemResolve } from "../infra/public-resolve";
 
 /*
@@ -250,8 +250,8 @@ export interface PluginView {
   /** Words its section in household.yaml holds that Household does not read (`sectionWarning`): it works on. */
   warning?: string;
   /**
-   * A bundled plugin whose section an older Household left for a local plugin of its id: that it no longer applies, is
-   * kept for that Household, and how to turn this one off (app/plugin-inherited.ts).
+   * A bundled plugin with a `since` whose section is an older Household's local plugin's (app/plugin-inherited.ts): that
+   * it is not read or written while that copy is installed (the way out), or that it was deleted at this start.
    */
   inherited?: string;
   /** A local plugin that replaces a bundled one of its id. */
@@ -358,10 +358,10 @@ interface Entry {
   sectionProblem?: true;
   /** Words its section holds that Household does not read (`sectionWarning`): said, the plugin working on. */
   sectionWarning?: string;
-  /** Its section an older Household left for a local plugin of its id (`PluginView.inherited`). */
+  /** Its section is an older Household's local plugin's (`PluginView.inherited`): why it is not read now. */
   inherited?: string;
-  /** Its section's settings that were there before this Household first ran it: kept, never read, returned or erased. */
-  legacySettings?: "whole" | readonly string[];
+  /** Its section, a removed local plugin's, was deleted at this start (said in its view for this run). */
+  sectionRemoved?: string;
   /** Its connector operations' parameters as JSON Schema, by kind and operation, made as `describe`'s copy was. */
   connectorSchemas?: Map<string, Map<string, unknown>>;
   /** Each harness's key env (its names, its source uses' literals) as its describe's check found it (a source use's `env` is asked once, there). */
@@ -566,12 +566,6 @@ export interface PluginHostDeps {
   bundled: readonly BundledPlugin[];
   /** A release (a compiled Household): its harness images are its lock's, by name, never a folder's. `COMPILED` unless a test says. */
   compiled?: boolean;
-  /**
-   * What an older Household left in bundled plugin `id`'s section (`sections`) for a local plugin of its id
-   * (app/plugin-inherited.ts): a notice, and which parts (its `enabled`, its settings) are that plugin's, not read.
-   * None: nothing.
-   */
-  inherited?: { of(id: string, label: string, sections: Readonly<Record<string, unknown>> | undefined, installed: boolean): InheritedNow };
   legacy?: Readonly<Record<string, LegacyGrant>>;
   /** The local plugins' records; refusing (its tables could not be made) leaves local plugins unknown this start. */
   records: PluginRecords;
@@ -1620,16 +1614,13 @@ export class PluginHost {
 
   /** Whether the config's sections want `entry` on: `plugins.<id>.enabled`, else its manifest's default (bundled only). */
   private wants(entry: Entry, sections: Readonly<Record<string, unknown>> | undefined): { on: boolean; settings?: unknown; problem?: string } {
-    const given = sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined;
-    const none: InheritedNow = { ignoreEnabled: false, ignoreSettings: [] };
-    const legacy: InheritedNow = entry.source === "bundled" ? this.deps.inherited?.of(entry.id, entry.label, sections, this.localCopy(entry.id) === true) ?? none : none;
-    if (legacy.words !== undefined && legacy.words !== entry.inherited) this.deps.log.warn(`plugin ${entry.label}: ${legacy.words}`);
-    if (legacy.words === undefined) delete entry.inherited;
-    else entry.inherited = legacy.words;
-    entry.legacySettings = legacy.ignoreSettings;
-    // What of it was there before this Household first ran this plugin (its `enabled`, its settings, whatever their
-    // shape) is kept in the file and never read: only the rest is checked and read.
-    const raw = readablePart(given, legacy);
+    const raw = sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined;
+    // A bundled plugin whose id an older Household left to local plugins, with such a copy installed (or no telling):
+    // at its default, its section (that copy's) never read.
+    const blocked = this.legacyBlocked(entry.id);
+    if (blocked !== undefined && blocked !== entry.inherited) this.deps.log.warn(`plugin ${entry.label}: ${blocked}`);
+    if (blocked === undefined) delete entry.inherited;
+    else { entry.inherited = blocked; this.noteSection(entry, undefined); return { on: entry.manifest?.defaultEnabled ?? false }; }
     this.noteSection(entry, sectionWarning(raw));
     try {
       const section = pluginSection(raw);
@@ -3989,7 +3980,7 @@ export class PluginHost {
         grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, manifest ? grantNamesOf(manifest) : {}) })),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
-        ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.inherited ? { inherited: entry.inherited } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
+        ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.inherited ?? entry.sectionRemoved ? { inherited: entry.inherited ?? entry.sectionRemoved } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(manifest?.grants.includes("outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),
@@ -4047,30 +4038,20 @@ export class PluginHost {
   isWanted(id: string): boolean { return !!this.entries.get(id)?.wanted; }
 
   /**
-   * Why bundled plugin `id` may not be turned on now: a local plugin of its id is still installed, not in place of it
-   * (an older Household's). Turning this one on would write `plugins.<id>.enabled: true`, which that older Household,
-   * after a rollback, would read as that local copy's and run it. Undefined when nothing stands in the way.
+   * Why every write to bundled plugin `id`'s section is refused and the section not read (p6-design.md, SIMPLIFIED): its
+   * id was local plugins' before it shipped (`since`), and such a copy is installed, or the records can't tell. That
+   * section is the copy's, which an older Household would read after a rollback. Undefined when nothing stands in the way.
    */
-  shadowedBy(id: string): string | undefined {
+  legacyBlocked(id: string): string | undefined {
+    if (!this.deps.bundled.some((each) => PluginHost.idOf(each.manifest) === id && each.since !== undefined)) return undefined;
+    return legacyBlock(id, localCopyOf(id, () => this.deps.records.list()));
+  }
+
+  /** Bundled plugin `id`'s section, a removed local plugin's, was deleted from household.yaml at this start: said in its view. */
+  sectionRemoved(id: string, words: string): void {
     const entry = this.entries.get(id);
-    if (entry?.source !== "bundled") return undefined;
-    const copy = this.localCopy(id);
-    // Fail closed: for a plugin whose id local plugins had before it shipped, records it can't read are no proof of none.
-    if (copy === undefined && this.deps.bundled.some((each) => PluginHost.idOf(each.manifest) === id && each.since !== undefined)) return `Household can't read its local plugins' records now, so it can't tell whether a local plugin of the same id is installed (which an older Household would then run after a rollback): try again once they can be read (\`house doctor\` says why); nothing was changed`;
-    if (!copy) return undefined;
-    return `a local plugin of the same id is still installed (an older Household's, not added in place of Household's own ${entry.label}): turning ${entry.label} on would turn that copy on too for an older Household after a rollback. Remove the local copy first (\`house plugin remove ${id}\`), then turn it on; nothing was changed`;
+    if (entry) entry.sectionRemoved = words;
   }
-
-  /**
-   * Whether a local plugin of bundled `id`'s id is installed, not in place of it (an older Household's); undefined when
-   * the records can't be read.
-   */
-  private localCopy(id: string): boolean | undefined {
-    try { return this.deps.records.list().some((record) => record.id === id && !record.override); } catch { return undefined; }
-  }
-
-  /** Its section's settings that were there before this Household first ran bundled plugin `id`: never read, returned or erased. */
-  legacySettings(id: string): "whole" | readonly string[] { return this.entries.get(id)?.legacySettings ?? []; }
 
   /** Whether `id` is a bundled plugin. */
   isBundled(id: string): boolean { return this.deps.bundled.some((each) => PluginHost.idOf(each.manifest) === id); }

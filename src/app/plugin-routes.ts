@@ -118,7 +118,7 @@ const settingsBody = z.strictObject({ settings: z.record(z.string().max(100), z.
 const finishBody = z.strictObject({ withoutArchive: z.literal(true), rows: z.array(z.number().int().positive()).min(1).max(1000) });
 
 export interface PluginRoutesDeps {
-  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn"> & Partial<Pick<PluginHost, "shadowedBy" | "legacySettings">>;
+  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn"> & Partial<Pick<PluginHost, "legacyBlocked">>;
   installs: Pick<PluginInstalls, "preview" | "confirm" | "remove">;
   /** A plugin's connector kinds' connections of removed workspaces still to forget (none: it has none). */
   connectorPending?(plugin: string): ConnectorPendingView[];
@@ -128,8 +128,6 @@ export interface PluginRoutesDeps {
   queued?<T>(job: () => Promise<T>): Promise<T>;
   now?: () => number;
   config: Pick<ConfigStore, "setPlugin" | "load">;
-  /** The owner turned plugin `id` on or off themselves: a section an older Household left for it is decided (app/plugin-inherited.ts). */
-  settled?(id: string): void;
   /** The reload that applies a change (on the queue); waited for `applyWaitMs` at most. */
   apply(): Promise<unknown>;
   applyWaitMs?: number;
@@ -208,17 +206,18 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const state = await applied();
         return json({ plugin: viewOf(id)!, recorded, pending: deps.host.pending(id), ...(unclearable ? { forgotten: true as const } : {}), ...state } satisfies PluginFinishView);
       }
+      // A bundled plugin whose section is an older Household's local copy's (still installed, or no telling): that section
+      // is neither read nor written here (p6-design.md, SIMPLIFIED).
+      const blocked = deps.host.legacyBlocked?.(id);
+      if (blocked && (action === "enable" || action === "disable" || (action === "settings" && request.method !== "GET"))) {
+        return json({ error: `plugin ${deps.host.label(id)}: nothing was changed: ${blocked}` }, 409);
+      }
       if (action === "settings") {
         const manifest: PluginManifest | undefined = deps.host.manifestOf(id);
         if (!manifest) return json({ error: `plugin ${deps.host.label(id)} cannot be read: see why in \`house plugin ls\`` }, 409);
         const fields = settingFields(manifest);
-        // Settings that were there before this Household first ran it (an older one's local plugin of its id): never
-        // read, returned or erased here; a save writes only its own.
-        const legacy = deps.host.legacySettings?.(id) ?? [];
-        const legacyName = (name: string) => legacy === "whole" || legacy.includes(name);
-        const own = (written: unknown) => (legacy === "whole" ? {} : Object.fromEntries(Object.entries(plainMap(written)).filter(([name]) => !legacyName(name))));
         if (request.method === "GET") {
-          const raw = own(writtenSettings((await deps.config.load()).plugins?.[id]));
+          const raw = blocked ? {} : writtenSettings((await deps.config.load()).plugins?.[id]);
           return json({ plugin: viewOf(id)!, fields, ...shownSettings(fields, raw), written: plainMap(raw) } satisfies PluginSettingsView);
         }
         const body = settingsBody.safeParse(await request.json().catch(() => undefined));
@@ -232,17 +231,14 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         let wanted: Record<string, unknown> = {};
         let values: Record<string, unknown> = {};
         try {
-          if (legacy === "whole" && Object.keys(given).length) return json({ error: `plugin ${manifest.label}: the settings under plugins.${id} in household.yaml were there before this Household first ran it, and are kept as they are: change them in household.yaml if you mean to` } satisfies PluginSettingsRefusal, 409);
           await deps.config.setPlugin(id, {
             settings: (raw) => {
-              const kept = legacy === "whole" ? {} : Object.fromEntries(Object.entries(plainMap(raw)).filter(([name]) => legacyName(name)));
-              const written = own(raw);
+              const written = plainMap(raw);
               // Merging, a name written there that the plugin does not take (any more) is dropped, and said so.
               dropped = body.data.merge ? Object.keys(written).filter((name) => !declared.has(name) && !Object.hasOwn(given, name)) : [];
               // Built as a map: a name like __proto__ stays a name, never the object's prototype.
               const next = new Map(body.data.merge ? Object.entries(written).filter(([name]) => declared.has(name)) : []);
               for (const [name, value] of Object.entries(given)) {
-                if (legacyName(name)) continue;
                 if (value === null) next.delete(name);
                 else next.set(name, value);
               }
@@ -250,8 +246,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
               const checked = checkSettings(fields, wanted);
               if ("issue" in checked) throw new SettingsRefused(checked.issue);
               values = checked.values;
-              // Its own settings, and the earlier ones as they were.
-              return { ...kept, ...wanted };
+              return wanted;
             },
           });
         } catch (error) {
@@ -266,16 +261,10 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         return json({ plugin: viewOf(id)!, fields, values, written: wanted, ...(dropped.length ? { dropped: dropped.map((name) => name.slice(0, 40)) } : {}), ...state } satisfies PluginSettingsView);
       }
       if (action === "enable") {
-        // A bundled plugin with a local copy of its id still installed (an older Household's): refused, nothing written.
-        const shadow = deps.host.shadowedBy?.(id);
-        // Already on (its default): nothing to write, and nothing written.
-        if (shadow && deps.host.isOn(id)) return json({ plugin: viewOf(id)!, done: "turned on" } satisfies PluginToggleView);
-        if (shadow) return json({ error: `plugin ${deps.host.label(id)} is not turned on: ${shadow}` }, 409);
         // On a plugin that failed (the breaker's, or its start's), turning it on means trying it again.
         const failed = viewOf(id)?.state === "failed";
         const breaker = deps.host.retry(id);
         await deps.config.setPlugin(id, { enabled: true });
-        deps.settled?.(id);
         const state = await applied();
         deps.log(`plugin ${id}: turned on${failed ? " (tried again)" : ""}`);
         const now = viewOf(id)!;
@@ -288,7 +277,6 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         return json({ plugin: now, done, ...state } satisfies PluginToggleView);
       }
       await deps.config.setPlugin(id, { enabled: false });
-      deps.settled?.(id);
       const state = await applied();
       deps.log(`plugin ${id}: turned off`);
       return json({ plugin: viewOf(id)!, done: "turned off", ...state } satisfies PluginToggleView);

@@ -13,7 +13,7 @@ import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { knownAgents, placePets, reservedEnvOf, signedOutLine, type Agents, type PlacedPet } from "./agents";
 import { harnessImages, pluginWantedOn } from "./harness-images";
-import { inheritedEnabled } from "./plugin-inherited";
+import { sectionIgnored } from "./plugin-inherited";
 import type { HarnessFacts } from "../core/agent";
 import { unavailableWords } from "./channels";
 import { ChannelRegistry, configWarnings, workspaceOwnerProblems } from "./kinds";
@@ -128,7 +128,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   // Every harness's image, a bundled plugin's on or off (one the config has off marked so: a config that can't be read
   // marks none, and says why below).
   const sections = await config.load().then((household) => household.plugins, () => undefined);
-  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest, inheritedEnabled(paths.database, bundledIds(bundled), sections))), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
+  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest, sectionIgnored(paths.database, bundledIds(bundled), sections))), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
   findings.push(...statuses.filter((status) => status.source.kind !== "build").map(imageStatusLine));
   const built = statuses.filter((status) => status.source.kind === "build").map((status) => status.harness);
   if (built.length) {
@@ -372,7 +372,7 @@ export const destinationFindings = (status: Pick<StatusReport, "destinations">):
 export const pluginFindings = (status: Pick<StatusReport, "plugins">): Finding[] =>
   // A section's unread words are said from the config itself (above), not twice.
   [...(status.plugins ?? []).filter((plugin) => plugin.state === "failed" || plugin.state === "degraded").map(({ warning: _warning, inherited: _inherited, ...plugin }): Finding => (plugin.state === "failed" ? { ok: false, text: pluginLine(plugin) } : { ok: true, warning: true, text: pluginLine(plugin) })),
-    // One whose section an older Household left for a local plugin of its id: no longer applies, said with how to turn it off.
+    // One whose section is an older Household's local plugin's: not read while that copy is installed, or deleted at this start.
     ...(status.plugins ?? []).filter((plugin) => plugin.inherited).map((plugin): Finding => ({ ok: true, warning: true, text: `plugin ${plugin.label}: ${plugin.inherited}` }))];
 
 export function degradedFindings(status: Pick<StatusReport, "degraded">): Finding[] {

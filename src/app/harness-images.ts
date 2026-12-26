@@ -86,8 +86,8 @@ export interface HarnessImage { harness: string; image: string; context?: string
 /**
  * Whether the config (`sections`: its `plugins`) has bundled plugin `id` on: its section's `enabled`, else its
  * manifest's default; one whose section can't be read is not on. No sections (no config to read): every one is.
- * `inherited`: the plugins whose section's `enabled` the daemon doesn't read (there before it first ran them,
- * app/plugin-inherited.ts): their default, as the daemon decides.
+ * `inherited`: the plugins whose section the daemon doesn't read now or deletes at its next start (an older Household's
+ * local plugin's, app/plugin-inherited.ts): their default, as the daemon decides.
  */
 export function pluginWantedOn(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, inherited: ReadonlySet<string> = new Set()): (id: string) => boolean {
   return (id) => {

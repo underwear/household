@@ -439,17 +439,14 @@ host joins a bot's wire, and so its network and credential rules, only when that
 one found in an ordinary wire is stripped). A kept placement (its harness failed, the bot placed as it last was) has them withdrawn at once
 when the bot's settings no longer turn them on (`withdrawnKeyUse`, from the same manifest facts, no driver asked); a
 widening waits for a working harness. The grant's words name those hosts apart, with the setting that turns them on.
-A bundled plugin whose id an older Household left to local plugins declares the
-release it shipped in (`BundledPlugin.since`); `InheritedSections` (`app/plugin-inherited.ts`) notes what that
-Household left in its section (its `enabled`, its settings): it no longer applies (the plugin runs as its default says,
-the settings unread), stays in the file as it was, and is said, until the owner turns the plugin on or off or edits the
-section (reconciled at every read). Turning it on is refused while a local copy of its id is
-still installed, or while the records can't tell (`PluginHost.shadowedBy`, fail closed): the shared `enabled: true` would
-run that copy after a rollback. Notes hold digests (bounded, any shape) per part and per setting, never values; the
-host reads the section without those parts (`readablePart`), the settings route never reads, returns or erases them,
-first sight forgets the old plugin's crash history (`StartMarker.forget`), an offline `house plugin disable` records
-the owner's choice in the same records (or is refused), and `house images`/`house doctor` decide as the daemon does
-(`inheritedEnabled`). The plugin host checks both (`core/harness-contract.ts`:
+A bundled plugin whose id an older Household left to local plugins declares the release it shipped in
+(`BundledPlugin.since`; p6-design.md, "legacy section of a newly bundled id, SIMPLIFIED", `app/plugin-inherited.ts`).
+While a non-override local record of its id is installed, or the records can't be read, it runs at its default, its
+section is never read and every write to it is refused (`PluginHost.legacyBlocked`). Otherwise, the first start that
+doesn't find its id in the marker (`plugins.bundled-seen.v1`) deletes a section there (a removed local plugin's), clears
+that id's crash history (`StartMarker.forget`) and writes the marker; from then on the section is the owner's. An
+offline `house plugin disable` before that is refused; `house images` and `house doctor` decide as the daemon does
+(`sectionIgnored`). The plugin host checks both (`core/harness-contract.ts`:
 every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
 that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one
 placeholder per kind and use, a source use's literal the same for every account; no key-env name that says where
