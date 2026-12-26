@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { bundledFolder, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
@@ -7,7 +7,6 @@ import { harnessImageOf } from "../../src/app/harness-images";
 import { DIALOG_LIMITS as CORE_DIALOG_LIMITS } from "../../src/core/dialog";
 import { declaredKeyEnv, describedHarnessProblem } from "../../src/core/harness-contract";
 import { validateManifest } from "../../src/core/plugin-manifest";
-import { legacyContext } from "../../src/app/plugin-host";
 import { VERSION } from "../../src/app/version";
 import { MCP_SERVER as CORE_MCP_SERVER } from "../../src/core/instructions";
 import { SOURCE_MARKER } from "../../src/core/secrets";
@@ -27,9 +26,9 @@ import { DIALOG_LIMITS, MCP_SERVER } from "../../src/plugins/codex/household";
 import { waitFor } from "../helpers";
 import { CODEX_MANIFEST, codexAppServer, codexBundled, codexRun } from "../plugins/codex-kit";
 import { fixtureDatabase, FIXTURE, householdFixture } from "./household-fixture";
-import { INHERITED_OFF_KEY } from "../../src/app/plugin-inherited";
-import type { PluginView } from "../../src/app/plugin-host";
+import { legacyContext, pluginsDir, type PluginView } from "../../src/app/plugin-host";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { digestPluginFolder } from "../../src/infra/plugin-sources";
 
 /*
  * Codex as a bundled harness plugin (p6-design.md §3.3, A.6, P6.7): what it copies of Household's is held equal to
@@ -176,34 +175,47 @@ test("adoption: a start with a Codex bot running stops and relaunches nothing; i
   }
 }, 30_000);
 
-test("upgrade from v0.23.1 with a local codex turned off or removed: Household's own Codex stays off, said with the way out, never silently; turning it on settles it", async () => {
-  for (const record of ["removed", "installed", "none"] as const) {
-    const f = await householdFixture();
-    await f.config.addKey("openai", { provider: "openai", value: "sk-proj-fixture-0123456789" });
-    await f.config.addPet(FIXTURE.house, "coder", { title: "Coder", agent: "codex-app-server", key: "openai" });
-    // As v0.23.1's `house plugin disable codex` left it, when `codex` was free for a local plugin.
-    await f.config.setPlugin("codex", { enabled: false });
-    const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
-    try {
-      if (record !== "none") store.plugins.put({ id: "codex", version: "0.1.0", digest: "f".repeat(64), grants: [], override: false, addedAt: 1 });
-      if (record === "removed") store.plugins.markRemoved("codex", 2);
-    } finally { store.close(); }
-    f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
-    const view = async () => ((await f.api("GET", "/api/plugins"))!.body as { plugins: PluginView[] }).plugins.find((each) => each.id === "codex")!;
-    const daemon = await f.start();
-    try {
-      expect({ record, state: (await view()).state }).toEqual({ record, state: "disabled" });
-      expect((await view()).inherited).toContain("Turn it on with `house plugin enable codex` (Settings → Plugins), or keep it off with `house plugin disable codex`");
-      expect(f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder")).toBe(false);
-      if (record !== "removed") continue;
-      expect((await f.api("POST", "/api/plugins/codex/enable", {}))!.status).toBe(200);
-      expect(await view()).toMatchObject({ state: "active" });
-      expect((await view()).inherited).toBeUndefined();
-      expect(f.read((store) => JSON.parse(store.get(INHERITED_OFF_KEY) ?? "{}") as unknown)).toEqual({});
-      await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
-    } finally {
-      await daemon.stop();
-    }
+test("upgrade from v0.23.1 with a real local `codex` plugin turned off: Codex runs, the section kept as it was with a notice; its enable refused while the copy is installed, so a rollback never runs the copy; removed, enabled", async () => {
+  const f = await householdFixture();
+  await f.config.addKey("openai", { provider: "openai", value: "sk-proj-fixture-0123456789" });
+  await f.config.addPet(FIXTURE.house, "coder", { title: "Coder", agent: "codex-app-server", key: "openai" });
+  // As v0.23.1 left it: `codex` was an id free for local plugins; its copy installed, then turned off.
+  const section = { enabled: false, settings: { theme: "blue" } };
+  await f.config.setPlugin("codex", section);
+  const folder = join(pluginsDir(f.paths.stateDir), "codex");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-codex", version: "0.1.0", type: "module", engines: { household: ">=0.23.0 <0.24.0" }, household: { id: "codex", label: "My codex notes", description: "Notes.", entry: { daemon: "./daemon.ts" }, grants: [], settings: { type: "object", properties: { theme: { type: "string", title: "Theme" } } } } }));
+  writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined;\n");
+  const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  try { store.plugins.put({ id: "codex", version: "0.1.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt: 1 }); } finally { store.close(); }
+  f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
+  const view = async () => ((await f.api("GET", "/api/plugins"))!.body as { plugins: PluginView[] }).plugins.find((each) => each.id === "codex")!;
+  const record = () => f.read((each) => [...each.plugins.list(), ...(each.plugins.removedRecords?.() ?? [])].find((one) => one.id === "codex"));
+  const daemon = await f.start();
+  try {
+    // Upgrade: Codex on, its bot launched; the section exactly as v0.23.1 left it; a neutral notice with the way out.
+    expect((await view()).state).toBe("active");
+    expect((await view()).inherited).toStartWith("household.yaml's plugins.codex section is a local plugin's of the same id that an older Household ran: it no longer applies, and is kept as it is for an older Household; Codex runs as Household's own. Turn it off with `house plugin disable codex` (Settings → Plugins)");
+    expect((await view()).inherited).toEndWith("That local copy is still installed: to turn Codex on again once it is off, remove the copy first (`house plugin remove codex`)");
+    await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
+    expect((await f.config.load()).plugins?.codex).toEqual(section);
+    // Off: fine. On again: refused while the copy is installed, nothing written. A rollback to v0.23.1 reads the same
+    // section (enabled: false) and the same installed record: its copy stays off.
+    expect((await f.api("POST", "/api/plugins/codex/disable", {}))!.status).toBe(200);
+    const refused = (await f.api("POST", "/api/plugins/codex/enable", {}))!;
+    expect(refused.status).toBe(409);
+    expect((refused.body as { error: string }).error).toContain("a local plugin of the same id is still installed");
+    expect((await f.config.load()).plugins?.codex).toEqual(section);
+    expect(record()).toMatchObject({ id: "codex", override: false });
+    expect(record()!.removedAt).toBeUndefined();
+    // The copy removed (its record kept, removed: an older Household runs no removed copy), then Codex turned on.
+    expect((await f.api("DELETE", "/api/plugins/codex"))!.status).toBe(200);
+    expect(record()!.removedAt).toBeDefined();
+    expect((await f.api("POST", "/api/plugins/codex/enable", {}))!.status).toBe(200);
+    expect((await view()).state).toBe("active");
+    expect((await f.config.load()).plugins?.codex).toEqual({ enabled: true, settings: { theme: "blue" } });
+  } finally {
+    await daemon.stop();
   }
 }, 60_000);
 

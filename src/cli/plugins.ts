@@ -11,6 +11,8 @@ import { api } from "./commands";
 import { inline, say, sayJson, write } from "./print";
 import { noSuchForm, UsageError } from "./usage";
 import { hiddenLine } from "./terminal";
+import { InheritedSections } from "../app/plugin-inherited";
+import { SqliteStore } from "../infra/sqlite-store";
 
 /*
  * `house plugin …` (p3-design.md §8): through the daemon's own routes (`/api/plugins…`, over the control socket). Adding
@@ -217,6 +219,8 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
     if (verb === "disable" && (await callControl(paths.socket, "/status").catch(() => undefined)) === undefined) {
       // Household is stopped (maybe this plugin keeps it from starting): the config itself, under its lock.
       await config.setPlugin(id, { enabled: false });
+      // The owner's own choice now: what an older Household left in that section is settled (said no more).
+      try { const store = new SqliteStore(paths.database); try { new InheritedSections(store).settle(id); } finally { store.close(); } } catch { /* its database can't be opened: said again at the start, until settled there */ }
       say(`Household is not running: household.yaml now says plugins.${id}.enabled: false, so the plugin stays off when Household starts`);
       return true;
     }

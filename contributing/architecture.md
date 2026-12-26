@@ -453,8 +453,16 @@ and the hosts of its `wire` only they reach, Claude Code's `mcp-proxy.anthropic.
 the bundled one has them. The describe check holds describe to it (only that setting flags `needsAccountConnectors`;
 those hosts only in a source use's `connectorWire`), and core places by the manifest alone (`placedKeyUse`: a connector
 host joins a bot's wire, and so its network and credential rules, only when that setting is on and the bot is no scout;
-one found in an ordinary wire is stripped). A harness may also declare the variable that tells its
-guest whether they are on (`accountConnectors.env`): core sets it (`connectorEnv`: "true" only for a bot that turned the
+one found in an ordinary wire is stripped). A kept placement (its harness failed, the bot placed as it last was) has them withdrawn at once
+when the bot's settings no longer turn them on (`withdrawnKeyUse`, from the same manifest facts, no driver asked); a
+widening waits for a working harness. The grant's words name those hosts apart, with the setting that turns them on.
+A bundled plugin whose id an older Household left to local plugins declares the
+release it shipped in (`BundledPlugin.since`); `InheritedSections` (`app/plugin-inherited.ts`) notes what that
+Household left in its section (its `enabled`, its settings): it no longer applies (the plugin runs as its default says,
+the settings unread), stays in the file as it was, and is said, until the owner turns the plugin on or off or edits the
+section (reconciled at every read). Turning it on is refused while a local copy of its id is
+still installed (`PluginHost.shadowedBy`): the shared `enabled: true` would run that copy after a rollback.
+A harness may also declare the variable that tells its guest whether they are on (`accountConnectors.env`): core sets it (`connectorEnv`: "true" only for a bot that turned the
 setting on, on a key whose account brings its connectors, never a scout; "false" otherwise), and it is never among
 `envNames`, so a driver, a replacement's included, that sets it is refused. Codex declares its ChatGPT apps that way
 (`chatgptApps`, `HOUSEHOLD_CODEX_APPS`) with no hosts of their own: they go to `chatgpt.com`, its sign-in's own wire.

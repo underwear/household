@@ -68,8 +68,8 @@ export interface BundledPlugin {
   guestRoot?: () => string;
   /**
    * The release it first shipped in, when its id was free for local plugins before (Claude Code's: 0.24.0): a
-   * `plugins.<id>` section from an older Household was a local plugin's, never a choice about this one
-   * (app/plugin-inherited.ts).
+   * `plugins.<id>` section from an older Household was a local plugin's, never a choice about this one, so it doesn't
+   * apply to it (app/plugin-inherited.ts).
    */
   since?: string;
 }

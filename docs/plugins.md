@@ -93,9 +93,13 @@ their settings.
   before keeps them as they were configured, with nothing to change: the same keys and sign-ins, models, modes,
   settings, homes and sessions, and what Claude Code is started with in them is the same. A bot's VM may still be made
   anew at the update, as at any update that changes its image or what is mounted in it (this one mounts the built-in
-  skills from a new place): its home and its Docker disk are kept across that. If an older Household's
-  household.yaml turned off a local plugin that had the id `claude-code`, Claude Code stays off, and status, `house
-  doctor` and **Settings → Plugins** say why until you turn it on or off yourself. Its
+  skills from a new place): its home and its Docker disk are kept across that. A `plugins.claude-code`
+  section an older Household wrote was a local plugin's of that id (Claude Code ran whatever it said), so it no longer
+  applies: Claude Code is on, the section stays in the file as it was (settings included) for the older Household, and
+  status, `house doctor` and **Settings → Plugins** say so, with how to turn Claude Code off. Once you turn it on or off
+  yourself, or edit that section, it is yours again. While such a local copy is still installed, Claude Code can't be
+  turned on again once off (the older Household would then run that copy after you went back to it): remove it first
+  with `house plugin remove claude-code`. Its
   bots' keys go only to Anthropic's hosts (`api.anthropic.com`, and `mcp-proxy.anthropic.com` for the account's
   claude.ai connectors). Turned off, its bots, their sideworkers and scout runs stop and are kept (see
   [Turning a plugin off](#turning-a-plugin-off)); your Claude keys and sign-ins stay listed, and you can still sign in,
@@ -108,8 +112,9 @@ their settings.
   API key. Like Claude Code it is on by default, so a household whose bots ran Codex before keeps them as they were
   configured: the same keys and sign-ins, models, reasoning efforts, modes, ChatGPT apps setting, homes and threads, and
   what Codex is started with in them is the same (a VM may still be made anew at the update, its home and Docker disk
-  kept, as for Claude Code). If an older Household's household.yaml turned off a local plugin that had the id `codex`,
-  Codex stays off, and status, `house doctor` and **Settings → Plugins** say why until you turn it on or off yourself.
+  kept, as for Claude Code). A `plugins.codex` section an older Household wrote was a local plugin's of that id, so,
+  as for Claude Code, it no longer applies: Codex is on, the section stays as it was, a notice says so, and while such a
+  local copy is still installed Codex can't be turned on again once off (remove it with `house plugin remove codex`).
   Its bots' keys go only to OpenAI's hosts (`chatgpt.com` for a ChatGPT sign-in, `api.openai.com` for an API key).
   Turned off, its bots, their sideworkers and scout runs stop and are kept; your OpenAI keys and ChatGPT sign-ins stay
   listed, and you can still sign in to ChatGPT, since Household's own Codex on this computer does that whether the

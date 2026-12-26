@@ -557,6 +557,19 @@ export function connectorEnv(agent: Pick<AgentAdapter, "accountConnectors">, set
   return { [declared.env]: !scout && keyUse.accountConnectors === true && settings?.[declared.setting] === "true" ? "true" : "false" };
 }
 
+/**
+ * A kept placement's key use (its harness not working, the bot placed as it last was): the account connectors' hosts
+ * withdrawn at once when the bot's current settings no longer turn them on (or it is a scout), from what its harness
+ * declares (`accountConnectors`, its manifest's: no driver asked). Never widened: one turned on meanwhile waits for a
+ * placement of a working harness. A harness that declares none: its use as it was.
+ */
+export function withdrawnKeyUse(use: KeyUse, agent: Pick<AgentAdapter, "accountConnectors">, settings: Record<string, string> | undefined, scout: boolean): KeyUse {
+  const declared = agent.accountConnectors;
+  if (!declared || (!scout && settings?.[declared.setting] === "true")) return use;
+  const connector = (target: Endpoint) => declared.hosts.some((host) => host.host === target.host && host.port === target.port);
+  return { ...use, wire: use.wire.filter((each) => !connector(each.target)) };
+}
+
 export type SendResult =
   | { status: "sent" }
   /** Nothing was typed: the caller may try again later. */

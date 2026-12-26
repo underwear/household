@@ -32,6 +32,9 @@ describe("a harness plugin's manifest", () => {
     expect(valid.unstable).toBe(true);
     expect(grantWords("harness", grantNamesOf(valid))).toBe("runs bots on echo-harness in VMs from image household-agent-echo-harness; their keys go to: api.echo-fixture.net, files.echo-fixture.net:8443");
     expect(grantWords("harness")).toBe("runs bots in VMs");
+    // Hosts only the account's connectors reach are said apart, with the setting that turns them on.
+    const connectors = validateManifest(manifest({ provides: { harnesses: [harness({ wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], accountConnectors: { setting: "connectors", hosts: ["connectors.echo-fixture.net"] } })] } }), bundled);
+    expect(grantWords("harness", grantNamesOf(connectors))).toBe("runs bots on echo-harness in VMs from image household-agent-echo-harness; their keys go to: api.echo-fixture.net, and connectors.echo-fixture.net only for bots whose owner turns on the account's connectors (setting connectors), never a scout");
   });
 
   test.each([

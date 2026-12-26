@@ -761,7 +761,7 @@ export const harnessImageWords = (harness: Pick<ManifestHarness, "name" | "image
 
 /** What a manifest names that its grants' words show (`grantWords`). */
 export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect" | "guest" | "ownerRequests">): GrantNames => ({
-  harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire, envNames: harness.envNames, files: harnessFilesWords(harness.files) })),
+  harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire, ...(harness.accountConnectors ? { accountConnectors: harness.accountConnectors } : {}), envNames: harness.envNames, files: harnessFilesWords(harness.files) })),
   outbound: (manifest.outbound ?? []).map(formatOutboundEntry),
   connectors: manifest.provides.connectors ?? [],
   sourceHosts: [...new Set((manifest.provides.credentialSources ?? []).flatMap((source) => source.hosts))],
