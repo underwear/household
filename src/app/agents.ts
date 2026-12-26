@@ -7,10 +7,9 @@ import { codexAppServer } from "../agent-adapters/codex-app-server";
 import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
 import { claudeCodeTmux } from "../agent-adapters/claude-code-tmux";
 import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
-import { DEFAULT_HARNESS, keyUse, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type KeyUse, type SubscriptionMarker } from "../core/agent";
-import type { CredentialSource } from "../core/credential-source";
+import { DEFAULT_HARNESS, keyUse, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
+import { namesSource, type CredentialSource } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
-import type { PetContext } from "../core/agent";
 import { HouseholdError } from "../core/errors";
 import { html } from "../core/card";
 import type { House, Household, Pet } from "../core/household";
@@ -20,7 +19,7 @@ import { sameEndpoint, type Endpoint } from "../core/network-policy";
 import { houseSecrets, type PlacedSecret } from "../core/secrets";
 import { volumesOf, type Volume } from "../core/volumes";
 import { kept as keptState, unavailable as unavailableState, type Kept, type ResourceNeed, type Unavailable } from "../core/resource-state";
-import { notWorking } from "../core/plugin-manifest";
+import { notWorking, type HarnessFiles } from "../core/plugin-manifest";
 import { bundledHarnesses } from "./plugins";
 
 /**
@@ -38,15 +37,22 @@ export interface InstalledHarness {
   problem?: string;
   providers: readonly string[];
   reservedEnv: readonly string[];
+  /** Every variable its driver sets (its manifest's `envNames`): a workspace secret's variable is checked against them, on or off. */
+  envNames: readonly string[];
+  /** Where it keeps its files in the guest (its manifest's `files`): skill and instruction links are made for them, on or off. */
+  files: HarnessFiles;
 }
 
 /**
  * The harnesses a placement may run, by name: core's adapters and the harnesses of the plugins on (`HarnessRegistry`'s
- * live map). `installed`: every installed plugin's harnesses, on or off; a plain map (core's alone, a test's) has none.
+ * live map), or, for daemonless code, their facts (`describedHarnesses`: no driver, so it can't launch). `installed`:
+ * every installed plugin's harnesses, on or off; a plain map (core's alone, a test's) has none.
  */
-export interface Agents extends ReadonlyMap<string, AgentAdapter> {
+export interface HarnessMap<A extends HarnessFacts = HarnessFacts> extends ReadonlyMap<string, A> {
   readonly installed?: () => readonly InstalledHarness[];
 }
+/** The live harnesses a daemon places and launches on: their drivers too. */
+export type Agents = HarnessMap<AgentAdapter>;
 
 /**
  * The harness names bots and agents run on (p6-design.md §2.1): the config's `agent` fields (bots, scouts, workspaces'
@@ -66,10 +72,34 @@ export function keptHarnessNames(houses: readonly House[], records: readonly { s
 }
 
 /** The installed plugin harness `name` is, when its plugin is not on now (its bots need that plugin). */
-export const offHarness = (agents: Agents, name: string): InstalledHarness | undefined => (agents.has(name) ? undefined : agents.installed?.().find((each) => each.name === name && !each.on));
+export const offHarness = (agents: HarnessMap, name: string): InstalledHarness | undefined => (agents.has(name) ? undefined : agents.installed?.().find((each) => each.name === name && !each.on));
 
 /** The providers some harness takes, installed on or off: a key of any other is said to be of none. */
-export const takenProviders = (agents: Agents): string[] => [...new Set([...[...agents.values()].flatMap((agent) => agent.providers), ...(agents.installed?.() ?? []).flatMap((each) => each.providers)])];
+export const takenProviders = (agents: HarnessMap): string[] => [...new Set([...[...agents.values()].flatMap((agent) => agent.providers), ...(agents.installed?.() ?? []).flatMap((each) => each.providers)])];
+
+export { layoutOfFiles, type HarnessLayout } from "../core/agent";
+
+
+const byName = (layouts: Iterable<HarnessLayout>) => [...layouts].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+/**
+ * The layouts every bot's skill and instruction links are made for (p6-design.md A.2.6): core's adapters (the harnesses
+ * of `agents` no installed plugin provides) and every bundled plugin's harness from its manifest (`bundled`), on or off,
+ * each once, sorted by name. Never a local plugin's: its files (an override's equal the bundled one's) apply only to its
+ * own bots (`withOwnLayout`). So turning a harness's plugin off or on, or adding, removing or failing a local one,
+ * changes no other bot's launch.
+ */
+export function harnessLayouts(agents: HarnessMap, bundled: readonly Pick<InstalledHarness, "name" | "files">[] = bundledHarnesses()): HarnessLayout[] {
+  const out = new Map<string, HarnessLayout>();
+  for (const each of bundled) out.set(each.name, layoutOfFiles(each.name, each.files));
+  const plugins = new Set((agents.installed?.() ?? []).map((each) => each.name));
+  for (const agent of agents.values()) if (!plugins.has(agent.name) && !out.has(agent.name)) out.set(agent.name, agent);
+  return byName(out.values());
+}
+
+/** `layouts` with a bot's own harness's (`agent`), when it is none of them: its own folders are linked for it alone. */
+export const withOwnLayout = (layouts: readonly HarnessLayout[], agent: HarnessLayout): HarnessLayout[] =>
+  layouts.some((each) => each.name === agent.name) ? [...layouts] : byName([...layouts, agent]);
 
 /** The agent of a pet whose config does not name one. */
 export const DEFAULT_AGENT = DEFAULT_HARNESS;
@@ -84,14 +114,18 @@ export function knownAgents(): Agents {
 }
 
 /**
- * The credential sources this build knows, each its harness's own (the sign-ins its marker names, `SourceUse`), of the
- * harnesses in `agents`, in this order. A harness with sign-ins declares its use of its source; the source is one more
- * entry here. A sign-in key no source here keeps never gets a token: its hosts stay closed.
+ * The credential sources this build knows, in this order, whatever harnesses run (p6-design.md A.2.5): a harness's use
+ * of one names it by id (`SourceUse.source`), and core resolves its marker from here. A source keeps tokens only for
+ * the keys placed bots run on, so listing one whose harness is off starts nothing for it. A sign-in key no source here
+ * keeps never gets a token: its hosts stay closed.
  */
-export function knownCredentialSources(agents: Agents = knownAgents()): CredentialSource[] {
-  // Temporary until P6.2/P6.5a: a source is its harness's use by its id and the very marker object both name.
-  return [claudeSignin, codexSubscription].filter((source) => agents.get(source.harness)?.accepts?.some((use) => use.source === source.id && use.marker === source.marker));
+export function knownCredentialSources(): CredentialSource[] {
+  return [claudeSignin, codexSubscription];
 }
+
+/** The credential source whose sign-in `value` is (it starts with the source's marker), from the sources' table alone. */
+export const markerSource = (value: string, sources: readonly CredentialSource[] = knownCredentialSources()): CredentialSource | undefined =>
+  sources.find((source) => value.startsWith(source.marker.prefix));
 
 /**
  * The words of the sign-in commands and routes before sign-ins were found by source id, kept as aliases for one
@@ -100,20 +134,25 @@ export function knownCredentialSources(agents: Agents = knownAgents()): Credenti
  */
 export const LEGACY_SIGNIN_WORDS: ReadonlyMap<string, string> = new Map([["claude", claudeSignin.id], ["codex", codexSubscription.id]]);
 
-/** What setup offers for a model (the admin's setup and Keys, `house onboard`), from the declarations of `agents` and their sources. */
-export const setupCatalogOf = (agents: Agents = knownAgents()): SetupCatalog => setupCatalog(agents.values(), knownCredentialSources(agents));
+/**
+ * What setup offers for a model (the admin's setup and Keys, `house onboard`): the key kinds of the harnesses of
+ * `agents`, and every source's sign-in whatever harness is on (p6-design.md A.2.5), under its provider; a sign-in whose
+ * harness is not among them is offered as its installed harness's (its plugin's label).
+ */
+export const setupCatalogOf = (agents: HarnessMap = knownAgents()): SetupCatalog =>
+  setupCatalog(agents.values(), knownCredentialSources(), (harness) => agents.get(harness)?.label ?? agents.installed?.().find((each) => each.name === harness)?.pluginLabel ?? harness);
 
 /** The environment variable name prefixes the harnesses of `agents` keep for themselves (`AgentAdapter.reservedEnv`), each once. */
-export const reservedEnvOf = (agents: Agents = knownAgents()): string[] => [...new Set([...[...agents.values()].flatMap((agent) => agent.reservedEnv ?? []), ...(agents.installed?.() ?? []).flatMap((each) => each.reservedEnv)])];
+export const reservedEnvOf = (agents: HarnessMap = knownAgents()): string[] => [...new Set([...[...agents.values()].flatMap((agent) => agent.reservedEnv ?? []), ...(agents.installed?.() ?? []).flatMap((each) => each.reservedEnv)])];
 
 /** The answers the harnesses of `agents` take in their stride (`AgentAdapter.expectedMisses`). */
-export const expectedMissesOf = (agents: Agents = knownAgents()): ExpectedMiss[] => [...agents.values()].flatMap((agent) => agent.expectedMisses ?? []);
+export const expectedMissesOf = (agents: HarnessMap = knownAgents()): ExpectedMiss[] => [...agents.values()].flatMap((agent) => agent.expectedMisses ?? []);
 
 /**
  * A pet from the config together with the adapter that runs it, the model it runs (one of the adapter's) and the
  * key it runs on: its name and how the agent uses it (never its value).
  */
-export interface PlacedPet {
+export interface PlacedPet<A extends HarnessFacts = AgentAdapter> {
   /** Household's system prompt for its role (pet, sideworker or scout), in its house; none in tests that need none. */
   instructions?: string;
   sideworker?: Pet["sideworker"];
@@ -125,7 +164,7 @@ export interface PlacedPet {
   pet: string;
   /** Config-owned script, independent of the VM identity and agent launch settings. */
   environment?: PetEnvironment;
-  agent: AgentAdapter;
+  agent: A;
   model: string;
   /** Explicit effort only; absent preserves the native agent default. */
   reasoningEffort?: string;
@@ -149,8 +188,8 @@ export interface UnplacedPet {
 }
 
 /** The bots of the config as placed: those that can run, and each one that cannot, with what it needs. */
-export interface Placement {
-  placed: PlacedPet[];
+export interface Placement<A extends HarnessFacts = AgentAdapter> {
+  placed: PlacedPet<A>[];
   unavailable: UnplacedPet[];
 }
 
@@ -158,7 +197,7 @@ export interface Placement {
  * Resolves every pet's agent, model and key. A pet whose agent or model is unknown, or whose key is missing,
  * ambiguous or not the agent's, is not placed: it is listed unavailable, with what it needs, every such pet at once.
  */
-export function placePets(agents: Agents, { houses, keys }: Pick<Household, "houses" | "keys">, kinds: ChannelKinds = new Map(), sections: PromptSections = NO_SECTIONS): Placement {
+export function placePets<A extends HarnessFacts>(agents: HarnessMap<A>, { houses, keys }: Pick<Household, "houses" | "keys">, kinds: ChannelKinds = new Map(), sections: PromptSections = NO_SECTIONS): Placement<A> {
   const unavailable: UnplacedPet[] = [];
   const placed = houses.flatMap((house) =>
     house.pets.flatMap((pet) => {
@@ -178,7 +217,7 @@ export type PromptSections = (house: House) => readonly ContributedSection[];
 const NO_SECTIONS: PromptSections = () => [];
 
 /** A pet as placed on what `agentOf` resolved for it; everything else (its folders, secrets, prompt, size) as configured. */
-function placedOf(house: House, pet: Pet, found: Resolved, kinds: ChannelKinds, sections: PromptSections): PlacedPet {
+function placedOf<A extends HarnessFacts>(house: House, pet: Pet, found: Resolved<A>, kinds: ChannelKinds, sections: PromptSections): PlacedPet<A> {
   const secrets = house.secrets ?? [];
   const mode = found.mode === undefined ? {} : { mode: found.mode };
   const role: PromptRole = pet.scout ? { kind: "scout", name: pet.scout.definition, parent: pet.scout.parent, house: house.name, instructions: pet.scout.instructions }
@@ -290,7 +329,7 @@ function lastWorking(agents: Agents, pet: Pet, keys: AgentKey[], house: string, 
  * `placed` without the sideworkers and scout runs whose bot is among `held` (by name, in its workspace): those are
  * unavailable too (`needs: "bot"`), whatever their own harness and key, so no helper acts for a bot that cannot run.
  */
-export function withoutHelpersOf(placed: readonly PlacedPet[], held: readonly { house: string; pet: string }[]): Placement {
+export function withoutHelpersOf<A extends HarnessFacts>(placed: readonly PlacedPet<A>[], held: readonly { house: string; pet: string }[]): Placement<A> {
   const names = new Set(held.map(({ house, pet }) => `${house}/${pet}`));
   const unavailable: UnplacedPet[] = [];
   let kept = [...placed];
@@ -419,10 +458,10 @@ export const keptFence = (reason: string) => `The bot isn't answering: ${reason}
 export const keptNotice = (title: string, label: string) => `${html(title)} isn't answering: its harness, <b>${html(label)}</b>, is not working. Messages to it wait.`;
 
 /** A pet's agent, model, mode and key as they resolve, the defaults resolved. */
-export interface Resolved { agent: AgentAdapter; model: string; reasoningEffort?: string; mode?: string; settings?: Record<string, string>; key: AgentKey; use: KeyUse }
+export interface Resolved<A extends HarnessFacts = AgentAdapter> { agent: A; model: string; reasoningEffort?: string; mode?: string; settings?: Record<string, string>; key: AgentKey; use: KeyUse }
 
 /** A pet's agent, model, mode and key, the defaults resolved; or what is wrong with them (naming what would do). */
-export function agentOf(agents: Agents, pet: Pet, keys: AgentKey[], house?: string): Resolved | AgentProblem {
+export function agentOf<A extends HarnessFacts>(agents: HarnessMap<A>, pet: Pet, keys: AgentKey[], house?: string): Resolved<A> | AgentProblem {
   const name = pet.agent ?? DEFAULT_AGENT;
   const agent = agents.get(name);
   if (!agent) {
@@ -467,7 +506,7 @@ export function agentOf(agents: Agents, pet: Pet, keys: AgentKey[], house?: stri
  * The agent's own settings the config sets, each one the agent has, with one of its options; or what is wrong
  * with them (naming what would do). `{}`: none set.
  */
-function settingsOf(agent: AgentAdapter, given: Pet["settings"]): { settings?: Record<string, string> } | AgentProblem {
+function settingsOf(agent: HarnessFacts, given: Pet["settings"]): { settings?: Record<string, string> } | AgentProblem {
   const entries = Object.entries(given ?? {});
   if (entries.length === 0) return {};
   const known = agent.settings ?? [];
@@ -484,10 +523,10 @@ function settingsOf(agent: AgentAdapter, given: Pet["settings"]): { settings?: R
  * A config problem of what `agentOf` found, or none: an agent on a harness of a plugin not on is no config problem (its
  * fields are opaque until the plugin is on: p6-design.md §2.7), so an edit elsewhere is never refused for it.
  */
-const judged = (found: Resolved | AgentProblem): string | undefined => ("problem" in found && found.needs !== "plugin" ? found.problem : undefined);
+const judged = (found: Resolved<HarnessFacts> | AgentProblem): string | undefined => ("problem" in found && found.needs !== "plugin" ? found.problem : undefined);
 
 /** What the config check that needs the agents finds (a pet's agent, model or key wrong), one line each: for the ConfigStore. */
-export const agentCheck = (agents: Agents) => (household: Household) =>
+export const agentCheck = (agents: HarnessMap) => (household: Household) =>
   household.houses.flatMap((house) => [
     ...house.pets.flatMap((pet) => {
       const problem = judged(agentOf(agents, pet, household.keys, house.name));
@@ -501,7 +540,7 @@ export const agentCheck = (agents: Agents) => (household: Household) =>
   ]);
 
 /** Profiles are validated through precisely the same adapter and credential contract as pets. */
-export const sideworkerProfileProblems = (agents: Agents, house: House, keys: AgentKey[]): string[] =>
+export const sideworkerProfileProblems = (agents: HarnessMap, house: House, keys: AgentKey[]): string[] =>
   (house.sideworkerProfiles ?? []).flatMap(profile => {
     const problem = judged(agentOf(agents, profile, keys, house.name));
     return problem ? [`sideworker profile ${house.name}/${profile.name}: ${problem}`] : [];
@@ -511,7 +550,7 @@ export const sideworkerProfileProblems = (agents: Agents, house: House, keys: Ag
  * The hosts a house's pets send their keys to (their keys' wire: the daemon adds them to its policy, so they are
  * reachable whatever its allowlist says), each once; a pet whose agent, model or key is wrong adds none.
  */
-export function agentHosts(agents: Agents, house: House, keys: AgentKey[]): Endpoint[] {
+export function agentHosts(agents: HarnessMap, house: House, keys: AgentKey[]): Endpoint[] {
   const hosts: Endpoint[] = [];
   for (const pet of house.pets) {
     const found = agentOf(agents, pet, keys, house.name);
@@ -522,21 +561,26 @@ export function agentHosts(agents: Agents, house: House, keys: AgentKey[]): Endp
   return hosts;
 }
 
-/** What kind of key a value is (`subscription`, `API key`), as the first agent of its provider tells; undefined when none can. */
-export function keyKind(agents: Agents, key: AgentKey): string | undefined {
+/**
+ * What kind of key a value is (`subscription`, `API key`), as the first harness of its provider tells; for a sign-in no
+ * harness of `agents` accepts (its harness off, say), its source's label (`Claude sign-in`), from the sources' table
+ * (p6-design.md A.2.5). Undefined when none can tell.
+ */
+export function keyKind(agents: HarnessMap, key: AgentKey, sources: readonly CredentialSource[] = knownCredentialSources()): string | undefined {
   for (const agent of agents.values()) {
     if (!agent.providers.includes(key.provider)) continue;
     const use = keyUse(agent, key.provider, key.value);
     if (!("problem" in use)) return use.kind;
   }
-  return undefined;
+  const source = sources.find((each) => namesSource(each, key));
+  return source?.marker.label;
 }
 
 /**
- * The agent whose subscription marker `key`'s value is (it starts with the marker's prefix), the marker and the
+ * The harness whose subscription marker `key`'s value is (it starts with the marker's prefix), the marker and the
  * account it names (undefined when malformed); undefined for a value that is a credential.
  */
-export function subscriptionOf(agents: Agents, key: Pick<AgentKey, "value"> & Partial<Pick<AgentKey, "provider">>): { agent: AgentAdapter; marker: SubscriptionMarker; account: string | undefined } | undefined {
+export function subscriptionOf<A extends HarnessFacts>(agents: HarnessMap<A>, key: Pick<AgentKey, "value"> & Partial<Pick<AgentKey, "provider">>): { agent: A; marker: SubscriptionMarker; account: string | undefined } | undefined {
   for (const agent of agents.values()) {
     // A key of a provider the harness does not take is never its sign-in (one no harness takes is nobody's).
     if (key.provider !== undefined && !agent.providers.includes(key.provider)) continue;
@@ -548,13 +592,14 @@ export function subscriptionOf(agents: Agents, key: Pick<AgentKey, "value"> & Pa
 
 /**
  * Why a key's value the owner typed (`house key add`, the admin's Keys page, onboarding) is not one, or nothing: a
- * reference Household writes itself for a sign-in it keeps (the marker of a source its harness accepts, `SourceUse`), which only that
- * sign-in may write; or the placeholder a bot holds in place of a key. Either is refused as it is typed, never left to
- * fail once a bot runs on it.
+ * reference Household writes itself for a sign-in it keeps (the marker of any source it has, from the sources' table,
+ * whatever harness runs: p6-design.md A.2.5), which only that sign-in may write; or the placeholder a bot holds in
+ * place of a key (as the harnesses of `agents` say: one whose plugin is off says nothing). Either is refused as it is
+ * typed, never left to fail once a bot runs on it.
  */
-export function typedKeyProblem(agents: Agents, value: string): string | undefined {
+export function typedKeyProblem(agents: HarnessMap, value: string, sources: readonly CredentialSource[] = knownCredentialSources()): string | undefined {
   const typed = value.trim();
-  const marked = subscriptionOf(agents, { value: typed });
+  const marked = markerSource(typed, sources);
   if (marked) return `that value is how Household refers to a ${marked.marker.label} it keeps itself, not a key: sign in through Household instead (on the Keys page of the admin, or with the sign-in command \`house help\` lists)`;
   const placeholder = "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself";
   for (const agent of agents.values()) {
@@ -585,46 +630,67 @@ export function agentSubjects(pets: PlacedPet[], settingUp: (house: string, pet:
     return [{ subject: { kind: "agent" as const, house: pet.house, pet: pet.pet, role }, policy: { kind: "allowlist" as const, allow: [...own, ...setup, ...pet.keyUse.wire.map(wire => wire.target)] }, intercept }];
   });
 }
-/** The contexts a harness's environment is asked with to find the variables it sets: every way a launch differs. */
-export function probeContexts(agent: Pick<AgentAdapter, "defaultModel" | "home" | "settings" | "modelOptions" | "modes">): PetContext[] {
-  const base: PetContext = { caCertPath: "/ca", eventsUrl: "http://relay/events", mcpUrl: "http://relay/mcp", instructions: "", model: agent.defaultModel };
-  const settings = (agent.settings ?? []).flatMap((setting) => setting.options.map((option) => ({ [setting.key]: option.id })));
-  const efforts = agent.modelOptions?.(agent.defaultModel).supportedReasoningEfforts?.map(({ reasoningEffort }) => reasoningEffort) ?? [];
-  return [
-    base,
-    { ...base, scout: true, home: agent.home, workspace: "/work" },
-    { ...base, home: `${agent.home}/sideworker`, workspace: "/work/repo" },
-    ...settings.map((each) => ({ ...base, settings: each })),
-    ...(agent.modes?.options ?? []).map((option) => ({ ...base, mode: option.id })),
-    ...efforts.map((reasoningEffort) => ({ ...base, reasoningEffort })),
-  ];
-}
+export { probeContexts } from "../core/agent";
 
-/** The variables harness `agent` sets in its bots' VMs: as it declares them (`envNames`), else as its `env` gives them. */
-export function harnessVariables(agent: AgentAdapter): string[] {
-  if (agent.envNames) return [...agent.envNames];
-  const names = new Set<string>();
-  for (const context of probeContexts(agent)) {
-    try { for (const name of Object.keys(agent.env(context))) names.add(name); } catch { /* one context it can't make: the others say */ }
-  }
-  return [...names];
-}
+/** The variables harness `agent` sets in its bots' VMs: as it declares them (`envNames`). */
+export const harnessVariables = (agent: Pick<HarnessFacts, "envNames">): string[] => [...agent.envNames];
 
 /** A workspace secret's or capability key's variable that a harness sets too (`harnessVariableClashes`). */
 export interface VariableClash { house: string; what: string; variable: string; harness: string }
 
 /**
- * The secrets' and capability keys' variables (`env`) of `houses` that a harness of `agents` sets in its bots' VMs too:
+ * The secrets' and capability keys' variables (`env`) of `houses` that a harness of `agents`, or an installed one whose
+ * plugin is off (by its plugin's label), sets in its bots' VMs too:
  * the harness's value is what its bots get (as it always was), never the placeholder. A new one is refused at write
  * (`configCheck`); one already there is said (`configWarnings`, status), never refused at launch.
  */
-export function harnessVariableClashes(agents: Agents, houses: readonly House[]): VariableClash[] {
+export function harnessVariableClashes(agents: HarnessMap, houses: readonly House[]): VariableClash[] {
   const setters = new Map<string, string[]>();
-  for (const agent of agents.values()) for (const name of harnessVariables(agent)) setters.set(name, [...(setters.get(name) ?? []), agent.label]);
+  const set = (name: string, label: string) => { if (!setters.get(name)?.includes(label)) setters.set(name, [...(setters.get(name) ?? []), label]); };
+  for (const agent of agents.values()) for (const name of harnessVariables(agent)) set(name, agent.label);
+  // An installed harness whose plugin is off sets them all the same once on (its manifest's envNames): a secret is never
+  // given a variable a harness would quietly take, on or off (p6-design.md A.2.4).
+  for (const each of agents.installed?.() ?? []) if (!agents.has(each.name)) for (const name of each.envNames) set(name, each.pluginLabel);
   return houses.flatMap((house) => [
     ...(house.secrets ?? []).map((secret) => ({ what: `secret ${secret.name}`, variable: secret.env })),
     ...(house.capabilities ?? []).flatMap((capability) => capability.keys.flatMap((key) => (key.via === "vm" ? [{ what: `capability ${capability.name}'s key ${key.secret}`, variable: key.env }] : []))),
   ].flatMap(({ what, variable }) => (setters.get(variable) ?? []).map((harness) => ({ house: house.name, what, variable, harness }))));
+}
+
+/**
+ * The secrets' and capability keys' variables of `houses` under a prefix an installed harness keeps for itself
+ * (`reservedEnv`: core's adapters', and every installed plugin's from its manifest, on or off), with the harness. A new
+ * one is refused at write (`configCheck`), so turning a plugin on never hides a secret behind its harness's names; one
+ * already there (saved before that plugin was installed) is said (`configWarnings`, status), never refused at launch.
+ */
+export function reservedVariableClashes(agents: HarnessMap, houses: readonly House[]): (VariableClash & { prefix: string })[] {
+  const owners = new Map<string, string>();
+  for (const agent of agents.values()) for (const prefix of agent.reservedEnv ?? []) if (!owners.has(prefix)) owners.set(prefix, agent.label);
+  for (const each of agents.installed?.() ?? []) for (const prefix of each.reservedEnv) if (!owners.has(prefix)) owners.set(prefix, each.pluginLabel);
+  return houses.flatMap((house) => [
+    ...(house.secrets ?? []).map((secret) => ({ what: `secret ${secret.name}`, variable: secret.env })),
+    ...(house.capabilities ?? []).flatMap((capability) => capability.keys.flatMap((key) => (key.via === "vm" ? [{ what: `capability ${capability.name}'s key ${key.secret}`, variable: key.env }] : []))),
+  ].flatMap(({ what, variable }) => [...owners].filter(([prefix]) => variable.startsWith(prefix)).slice(0, 1).map(([prefix, harness]) => ({ house: house.name, what, variable, prefix, harness }))));
+}
+
+/** What an edit that adds a variable under a harness's prefix is refused with (`configCheck`), naming the harness. */
+export const reservedVariableProblem = ({ house, what, variable, prefix, harness }: VariableClash & { prefix: string }) =>
+  `workspace ${house}: ${what}: its variable ${variable} starts with ${prefix}, which harness ${harness} keeps for itself: give it another variable`;
+
+/** What status and `house doctor` say of one already there: kept as it is, and why it should move. */
+export const reservedVariableWarning = ({ house, what, variable, prefix, harness }: VariableClash & { prefix: string }) =>
+  `workspace ${house}: ${what}: its variable ${variable} starts with ${prefix}, which harness ${harness} keeps for itself, so its bots may set it over the secret's placeholder: give it another variable`;
+
+/**
+ * Why a workspace secret may not take variable `env` because of a harness of `agents` or an installed one, in plain
+ * words (one it sets itself, or one under a prefix it keeps), or undefined: what `configCheck` would refuse at write.
+ */
+export function harnessVariableWords(agents: HarnessMap, env: string): string | undefined {
+  const probe = [{ name: "", secrets: [{ name: "", env }] }] as unknown as House[];
+  const set = harnessVariableClashes(agents, probe)[0];
+  if (set) return `${env} is one harness ${set.harness} sets itself`;
+  const kept = reservedVariableClashes(agents, probe)[0];
+  return kept ? `${env} starts with ${kept.prefix}, which harness ${kept.harness} keeps for itself` : undefined;
 }
 
 /** What an edit that adds such a variable is refused with (`configCheck`), naming the harness, never a value. */

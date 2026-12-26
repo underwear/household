@@ -13,7 +13,7 @@ import { FakeRuntime } from "./fake-runtime";
 
 const TRANSPORT = { host: "host.microsandbox.internal", proxyPort: 3128, relayPort: 8080, tokenFor: ({ pet }: { pet: string }) => `token-${pet}` };
 
-const harness = (env: Record<string, string>): AgentAdapter => ({
+const harness = (env: Record<string, string>): AgentAdapter => ({ envNames: Object.keys(env),
   name: "bare", label: "Bare", imageContext: "/adapters/bare", home: "/home/agent", env: () => env,
   models: ["m"], defaultModel: "m", providers: ["anthropic"],
   keys: [{ provider: "anthropic", kind: "API key", match: { prefix: "sk-" }, env: { BARE_KEY: "household-bare-key" }, wire: [] }],

@@ -28,7 +28,7 @@ const refusal = (raw: unknown, own: ManifestContext = bundled) => {
 describe("a harness plugin's manifest", () => {
   test("a bundled one passes: its harness canonical, shown to the owner by its names, its image and where its keys go", () => {
     const valid = validateManifest(manifest({ provides: { harnesses: [harness({ wire: ["API.Echo-Fixture.net", "api.echo-fixture.net:443", "files.echo-fixture.net:8443"] })] } }), bundled);
-    expect(valid.provides.harnesses).toEqual([{ name: "echo-harness", providers: ["echo"], wire: ["api.echo-fixture.net", "files.echo-fixture.net:8443"], image: { context: "./image", shared: ["models.ts"] }, reservedEnv: ["ECHO_"] }]);
+    expect(valid.provides.harnesses).toEqual([{ name: "echo-harness", providers: ["echo"], wire: ["api.echo-fixture.net", "files.echo-fixture.net:8443"], image: { context: "./image", shared: ["models.ts"] }, reservedEnv: ["ECHO_"], envNames: [], files: {} }]);
     expect(valid.unstable).toBe(true);
     expect(grantWords("harness", grantNamesOf(valid))).toBe("runs bots on echo-harness in VMs from image household-agent-echo-harness; their keys go to: api.echo-fixture.net, files.echo-fixture.net:8443");
     expect(grantWords("harness")).toBe("runs bots in VMs");
@@ -78,9 +78,40 @@ describe("a harness plugin's manifest", () => {
     expect(refusal(manifest(), over)).toContain("a plugin in place of Household's own runs on that one's image, and declares none");
     const noImage = manifest({ provides: { harnesses: [harness({ image: undefined })] } });
     const valid = validateManifest(noImage, over);
-    expect(valid.provides.harnesses?.[0]).toEqual({ name: "echo-harness", providers: ["echo"], wire: ["api.echo-fixture.net"], reservedEnv: ["ECHO_"] });
+    expect(valid.provides.harnesses?.[0]).toEqual({ name: "echo-harness", providers: ["echo"], wire: ["api.echo-fixture.net"], reservedEnv: ["ECHO_"], envNames: [], files: {} });
     expect(grantWords("harness", grantNamesOf(valid))).toContain("from image household-agent-echo-harness (the one Household ships)");
     expect(refusal(manifest({ provides: { harnesses: [harness({ image: undefined })] } }, { engines: { household: ">=0.24.0 <0.26.0" } }), over)).toContain("a harness is not frozen yet");
     expect(refusal(manifest({ provides: { harnesses: [harness({ image: { ref: `ghcr.io/someone/echo@sha256:${DIGEST}` } })] } }), over)).toContain("other plugins' images wait for a later Household");
+  });
+
+  test("its envNames and files are kept canonical: what core reads of its harness with the plugin off (p6-design.md A.2.1)", () => {
+    const files = { skills: ".echo/skills", workspaceSkills: ".echo/skills", instructions: "ECHO.md", instructionOverrides: ["CLAUDE.md"], formerInstructions: [".echo/ECHO.md"], session: ".echo-session" };
+    const valid = validateManifest(manifest({ provides: { harnesses: [harness({ envNames: ["ECHO_MODE", "HOME", "ECHO_MODE"], files })] } }), bundled);
+    expect(valid.provides.harnesses?.[0]).toMatchObject({ envNames: ["ECHO_MODE", "HOME"], files });
+    // Shown before it is added (`house plugin add`, the admin's preview): what it sets in its bots and where it keeps its files.
+    expect(grantWords("harness", grantNamesOf(valid))).toBe("runs bots on echo-harness in VMs from image household-agent-echo-harness; their keys go to: api.echo-fixture.net; it sets in them: ECHO_MODE, HOME; it keeps in them: user skills in ~/.echo/skills, project skills in ~/work/.echo/skills, instructions in ~/work/ECHO.md, a file that would hide its instructions in ~/work/CLAUDE.md, an old instructions link it retires in ~/.echo/ECHO.md, its session in ~/.echo-session");
+  });
+
+  test.each([
+    ["files.skills: .", { files: { skills: "." } }, "provides.harnesses[0].files.skills is a relative path that stays inside"],
+    ["files.skills: work/x", { files: { skills: "work/x" } }, "provides.harnesses[0].files.skills is under work, the working directory"],
+    ["files.skills: work", { files: { skills: "work" } }, "provides.harnesses[0].files.skills is under work, the working directory"],
+    ["files.workspaceSkills: .household/x", { files: { workspaceSkills: ".household/x" } }, "provides.harnesses[0].files.workspaceSkills is under .household, Household's own folder"],
+    ["files.skills: .household/skills", { files: { skills: ".household/skills" } }, "provides.harnesses[0].files.skills is under .household"],
+    ["files.instructions climbing out", { files: { instructions: "../ECHO.md" } }, "provides.harnesses[0].files.instructions is a relative path that stays inside"],
+    ["files.session absolute", { files: { session: "/etc/passwd" } }, "provides.harnesses[0].files.session is a relative path that stays inside"],
+    ["files.skills with a . part", { files: { skills: "a/./b" } }, "provides.harnesses[0].files.skills is a relative path that stays inside"],
+    ["files.formerInstructions climbing out", { files: { formerInstructions: ["ok.md", "../x"] } }, "provides.harnesses[0].files.formerInstructions is a list of relative paths that stay inside"],
+    ["files.instructionOverrides of 9", { files: { instructionOverrides: Array.from({ length: 9 }, (_, i) => `f${i}.md`) } }, "at most 8 paths"],
+    ["files with an unknown field", { files: { home: "x" } }, "provides"],
+    ["envNames of 65", { envNames: Array.from({ length: 65 }, (_, i) => `ECHO_V${i}`) }, "at most 64 variables"],
+    ["envNames: a name that is none", { envNames: ["1BAD"] }, "provides.harnesses[0].envNames: \"1BAD\" is not a variable's name"],
+    ["envNames: a proxy", { envNames: ["HTTPS_PROXY"] }, "provides.harnesses[0].envNames: HTTPS_PROXY is one Household sets itself"],
+    ["envNames: core's skill links", { envNames: ["HOUSEHOLD_SKILLS_LINKS"] }, "provides.harnesses[0].envNames: HOUSEHOLD_SKILLS_LINKS is one Household sets itself"],
+    ["envNames: the relay's token", { envNames: ["HOUSEHOLD_PET_TOKEN"] }, "is one Household sets itself"],
+    ["envNames: a credential name", { envNames: ["ECHO_API_KEY"] }, "provides.harnesses[0].envNames: ECHO_API_KEY reads as a key, a token or where requests go"],
+    ["envNames: a base URL", { envNames: ["ECHO_BASE_URL"] }, "reads as a key, a token or where requests go"],
+  ])("%s is refused at validation", (_name, fields, words) => {
+    expect(refusal(manifest({ provides: { harnesses: [harness(fields)] } }))).toContain(words);
   });
 });

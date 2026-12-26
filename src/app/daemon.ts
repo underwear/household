@@ -115,7 +115,7 @@ import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, too
 import { cronTools } from "./cron-tools";
 import { sourceUseOf, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
-import { DEFAULT_AGENT, harnessVariableClashes, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -125,7 +125,7 @@ import { SourceValues } from "./source-values";
 import { coalesced } from "./coalesced";
 import { configKeys, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { SourceSignins } from "./source-signins";
-import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
+import { namesSource, utilityProblem, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
 import { ChannelRegistry, channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, liveMap, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
@@ -156,7 +156,8 @@ import { PluginHost, PortBook } from "./plugin-host";
 import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
-import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
+import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
+import { bundledHarnessImage, type UtilityImage } from "./harness-images";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
 import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
@@ -994,13 +995,29 @@ export async function startDaemon(deps: DaemonDeps) {
   };}});
   const histories = new History((house, pet) => chat.conversation(house, pet), records, history);
   // The credential sources (each harness's sign-ins), started once. A source that signs in or renews in a throwaway VM
-  // boots one of its harness's, reaching that source's sign-in hosts alone.
+  // boots one of its harness's image, reaching that source's sign-in hosts alone.
   const utilities = new Map<string, SubjectSpec & { subject: AgentSubject }>();
+  const bundledHere = deps.plugins?.bundled ?? bundledPlugins();
+  /**
+   * The image a source's sign-in VM boots (its `utility`, checked): the bundled plugin's whose manifest provides its
+   * harness (its folder, contained), else core's built-in adapter's (until its harness moves); never the live registry.
+   */
+  const utilityImageOf = (source: CredentialSource): UtilityImage => {
+    const utility = source.utility;
+    if (!utility) throw new HouseholdError(`this Household boots no VMs for ${source.service} sign-ins`);
+    const problem = utilityProblem(utility);
+    if (problem) throw new HouseholdError(`${source.service} sign-ins: ${problem}`);
+    const bundledOne = bundledHarnesses(bundledHere).some((harness) => harness.name === utility.image) ? bundledHarnessImage(utility.image, bundledHere, bundledManifest) : undefined;
+    const context = typeof bundledOne === "string" ? bundledOne : bundledOne === undefined ? deps.agents.get(utility.image)?.imageContext : undefined;
+    if (context === undefined) throw new HouseholdError(`this Household has no image for ${source.service} sign-ins${bundledOne && typeof bundledOne !== "string" ? ` (${bundledOne.problem})` : ""}`);
+    return { name: utility.image, context, home: utility.home };
+  };
   const launchSigninVm = (source: CredentialSource) => async (mode: SigninVmMode, progress?: (phase: SigninPhase) => void): Promise<SigninVm> => {
     if (!appliedHousehold) throw new HouseholdError("Household is still starting: try again in a moment");
     if (appliedHousehold.houses.some((house) => house.name === UTILITY_SUBJECT)) throw new HouseholdError(`a workspace is named '${UTILITY_SUBJECT}', which Household keeps for its own sign-in VMs: rename it to sign in to ${source.service}`);
-    const adapter = agents.get(source.harness);
-    if (!adapter) throw new HouseholdError(`this Household has no harness for ${source.service} sign-ins`);
+    // Its VM's image is the bundled, locked one of its source's `utility`, whatever that harness's plugin's state: never
+    // read from the live registry (p6-design.md A.3, D21).
+    const image = utilityImageOf(source);
     const pet = `u-${randomBytes(5).toString("hex")}`;
     utilities.set(pet, utilitySubject(pet, source.vmHosts ?? []));
     const network = () => enqueue(async () => { if (appliedHousehold) await applyPlacement(appliedHousehold, placed); });
@@ -1009,7 +1026,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await network();
       // A renewal's commands outlast a stop's cancel: once it has handed the refresh token in, its new tokens are the
       // only live ones until saved, and the stop waits for it (`stop`, below), whichever harness's source it is.
-      const vm = await pets.runUtility(adapter, { house: UTILITY_SUBJECT, pet }, { HOUSEHOLD_UTILITY: mode }, { ...(progress ? { progress } : {}), lasting: mode === "renew" });
+      const vm = await pets.runUtility(image, { house: UTILITY_SUBJECT, pet }, source.utility!.env, { utility: mode, ...(progress ? { progress } : {}), lasting: mode === "renew" });
       return { exec: vm.exec, close: async () => { await vm.close().catch(() => {}); await release(); } };
     } catch (error) {
       await pets.removeUtility(pet).catch(() => {}); // this one only: another key's may be mid-renewal
@@ -1018,7 +1035,7 @@ export async function startDaemon(deps: DaemonDeps) {
     }
   };
   const credentialKeys = configKeys(config);
-  const sources = startCredentialSources(knownCredentialSources(agents), paths.configFile, (source) => ({
+  const sources = startCredentialSources(knownCredentialSources(), paths.configFile, (source) => ({
     keys: credentialKeys,
     ...(source.vmHosts ? { launch: launchSigninVm(source) } : {}),
     // A key a sign-in saved takes effect.
@@ -1249,7 +1266,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
-      ...(() => { const lines = harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning); return lines.length ? { variableClashes: lines } : {}; })(),
+      ...(() => { const lines = [...harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning), ...reservedVariableClashes(agents, appliedHousehold?.houses ?? []).map(reservedVariableWarning)]; return lines.length ? { variableClashes: lines } : {}; })(),
       ...(() => {
         const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
         const unreadable = records.approvals.unreadable().length + unreadableApprovalCount(records);
@@ -1319,8 +1336,9 @@ export async function startDaemon(deps: DaemonDeps) {
     // The harness names bots and agents run on (the config's, the live agent records'): each stays its provider's.
     keptHarnessNames: () => keptHarnessNames((appliedHousehold ?? lastRead ?? startRead)?.houses ?? [], records.agentRecords.list()),
     // The sign-ins a plugin harness may run on: core's sources, each with its keys' marker.
-    harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source.marker])),
+    harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source])),
     // Core's harnesses' key shapes: a plugin harness's fixed key-env literals look like none of them.
+    coreLayouts: () => harnessLayouts(deps.agents, []),
     coreKeyShapes: () => [...deps.agents.values()].flatMap((agent) => agent.keys.map((kind) => kind.match)),
     // What Household keeps of a connector kind, as the plugins start: its waiting changes and its accounts' list (D15).
     keptConnectorKinds: () => keptConnectorKinds(records.approvals.providers?.() ?? [], records.keysWithPrefix("house.connectors.")),
@@ -1406,6 +1424,10 @@ export async function startDaemon(deps: DaemonDeps) {
   channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind), needs: (kind) => plugins.offOwner("kind", kind), checks: () => plugins.activeChecks() });
   // The plugins' harnesses known from now on: those on run bots, every installed one's names count (p6-design.md §2.7).
   harnessRegistry.attach({ adapters: () => plugins.harnessAdapters(), installed: () => plugins.installedHarnesses() });
+  // Skill and instruction links for every installed harness, on or off (their manifests' files): a bot's launch never
+  // changes because another harness's plugin was turned off or on.
+  const bundledLayouts = bundledHarnesses(bundledHere);
+  pets.useLayouts(() => harnessLayouts(agents, bundledLayouts));
   // Adding a local plugin (from the CLI only): never from a folder a bot can write, bots' homes or Household's own.
   const pluginInstalls = new PluginInstalls({
     stateDir: paths.stateDir, host: plugins, records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
@@ -1791,7 +1813,7 @@ export async function startDaemon(deps: DaemonDeps) {
     seeConfig(household);
   });
   const { networkRequests, secretRequests, volumeRequests, scoutSecretRequests, previews } = wireRequests({
-    deps, chat, delivery, scouts, active, botErrors: botError, paused: (house, household) => pausedReason(house, household),
+    deps, chat, delivery, scouts, active, agents, botErrors: botError, paused: (house, household) => pausedReason(house, household),
     network: {
       policy: (house, pet) => {
         // A paused workspace's bots get no grant: an approval decided meanwhile, temporary or permanent, finds none.
@@ -2842,9 +2864,9 @@ export async function startDaemon(deps: DaemonDeps) {
       const handle = webRoutes({
         ...(deps.host ? { host: deps.host } : {}),
         parked: {
-          list: () => listParked(paths.stateDir, backupContributors(knownCredentialSources(deps.agents))),
+          list: () => listParked(paths.stateDir, backupContributors(knownCredentialSources())),
           restore: async (id) => {
-            const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, backupContributors(knownCredentialSources(deps.agents)));
+            const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, backupContributors(knownCredentialSources()));
             askReload(); // the source takes up what it keeps again
             return written;
           },

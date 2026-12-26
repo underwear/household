@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { knownAgents, subscriptionOf, type PlacedPet } from "../../src/app/agents";
-import { namesSource } from "../../src/core/credential-source";
+import { namesSource, type CredentialSource } from "../../src/core/credential-source";
 import { keyViews, petKeys } from "../../src/app/keys";
 import { SubscriptionKeys, type Keeper } from "../../src/app/subscription-keys";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
@@ -47,7 +47,9 @@ test("a sign-in belongs to the source whose marker it is: another harness's mark
 test("the key list shows a sign-in only for a key that names one", () => {
   const household: Household = { daemon: {}, keys, houses: [] };
   const signin = { email: "owner@example.com", expiresAt: 1 };
-  const views = keyViews(agents, household, undefined, () => signin);
+  // The sources' table, as the daemon has it: these harnesses' own (a key's source is found there by its marker).
+  const sources = [waits, refuses, third].map((agent) => ({ id: agent.accepts![0]!.source, harness: agent.name, provider: "anthropic", marker: agent.accepts![0]!.marker }) as unknown as CredentialSource);
+  const views = keyViews(agents, household, undefined, () => signin, undefined, sources);
   expect(views.map(({ name, signin }) => [name, signin?.email ?? null])).toEqual([["wait", "owner@example.com"], ["refuse", "owner@example.com"], ["third", "owner@example.com"], ["pasted", null]]);
   // Its source, by the marker its value names: what the admin signs it in again through (never a vendor's name).
   expect(views.map(({ name, source }) => [name, source])).toEqual([["wait", "waits"], ["refuse", "refuses"], ["third", "third"], ["pasted", null]]);

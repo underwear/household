@@ -166,6 +166,8 @@ export class ConfigStore {
     readonly reservedEnv: readonly string[],
     private readonly check: (household: Household) => string[] = () => [],
     private readonly allocations?: (house: string) => ResourceAllocation[],
+    /** Awaited before every edit, before `check` runs: what the check reads is ready then (the CLI's one plugin read). */
+    private readonly prepare?: () => Promise<unknown>,
   ) { this.schemas = configSchemas(reservedEnv); }
 
   /** The schemas it checks a config and a capability with, for its `reservedEnv`. */
@@ -1094,6 +1096,7 @@ export class ConfigStore {
    * lock) is then the edit's own (`ConfigInvalid` stage "edit"), and names them.
    */
   private async edit(change: (doc: Document, household: Household) => void | PropertyKey[][], dryRun = false, options: EditOptions = {}): Promise<Household> {
+    await this.prepare?.();
     await mkdir(dirname(this.path), { recursive: true });
     const fresh = !existsSync(this.path);
     return withFileLock(this.canonicalPath(), async () => {

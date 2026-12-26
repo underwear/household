@@ -5,7 +5,7 @@ import type { DescribedHarness, HarnessKeyKind, HarnessSourceUse } from "../../s
 import type { ManifestHarness } from "../../src/core/plugin-manifest";
 import { keyHelp } from "../../src/core/setup-text";
 import { pluginLib } from "../../src/app/plugin-host";
-import { echoDescribed } from "../plugins/fixture-harness";
+import { echoDescribed, signinEcho } from "../plugins/fixture-harness";
 
 /*
  * A harness's key env, as core checks it at describe and for each real account (p6-design.md A.1, D17), and its key
@@ -14,11 +14,13 @@ import { echoDescribed } from "../plugins/fixture-harness";
  * `help` in a few plain words.
  */
 
-const MANIFEST: ManifestHarness = { name: "echo-harness", providers: ["echo", "anthropic"], wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], image: { context: "./image" }, reservedEnv: ["ECHO_"] };
-const SOURCES = new Set(["claude-signin", "codex-chatgpt"]);
+const MANIFEST: ManifestHarness = { name: "echo-harness", providers: ["echo", "anthropic"], wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], image: { context: "./image" }, reservedEnv: ["ECHO_"], envNames: [], files: {} };
+/** The sources by id, each with the harness its sign-ins reach: this test's Echo takes Claude's. */
+const SOURCES = new Map([["claude-signin", "echo-harness"], ["codex-chatgpt", "codex-app-server"]]);
 /** The built-ins' kinds and the sources' markers, as the daemon gives them. */
 const KNOWN: KnownKeys = { kinds: [{ prefix: "sk-ant-oat" }, { prefix: "sk-ant-api" }, { prefix: "sk-", minLength: 11 }], markers: ["claude-signin:", "codex-chatgpt:"] };
-const base = echoDescribed(pluginLib());
+/** Echo, running on Claude sign-ins too (the source use of the fixture's sign-in variant). */
+const base: DescribedHarness = { ...(signinEcho().describe!(echoDescribed(pluginLib())) as DescribedHarness), name: "echo-harness" };
 const kind = (fields: Partial<HarnessKeyKind>): DescribedHarness => ({ ...base, keys: [{ ...base.keys[0]!, ...fields }] });
 const use = (fields: Partial<HarnessSourceUse>): DescribedHarness => ({ ...base, accepts: [{ ...base.accepts![0]!, ...fields }] });
 const problem = (described: DescribedHarness) => describedHarnessProblem(described, MANIFEST, SOURCES, declaredKeyEnv(), KNOWN);

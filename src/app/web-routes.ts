@@ -38,7 +38,7 @@ import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
-import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, LEGACY_SIGNIN_WORDS, typedKeyProblem, type Agents } from "./agents";
+import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, LEGACY_SIGNIN_WORDS, reservedEnvOf, typedKeyProblem, type Agents } from "./agents";
 import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
@@ -986,7 +986,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { files } = await petSkills(house!, pet!); const b = await bodyOf(request, z.strictObject({path:z.string(), revision:z.string()}));
       return json(await files.delete(b.path, b.revision));
     }],
-    ["GET", /^\/api\/me$/, async () => { const setup = setupNow(); return json({ version: deps.version, state: deps.state(), agents: agentViews(setup), channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, setup, reservedEnv: deps.config.reservedEnv, noteMax: NOTE_MAX, host } satisfies MeView); }],
+    ["GET", /^\/api\/me$/, async () => { const setup = setupNow(); return json({ version: deps.version, state: deps.state(), agents: agentViews(setup), channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, setup, reservedEnv: reservedEnvOf(deps.agents), noteMax: NOTE_MAX, host } satisfies MeView); }],
     ["GET", /^\/api\/agents\/([^/]+)\/models$/, async ({ request, params: [agent] }) => {
       const key = new URL(request.url).searchParams.get("key");
       if (!key) throw new HouseholdError("choose a key before loading native models");

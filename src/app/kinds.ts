@@ -7,7 +7,7 @@ import type { House, Household, Owner } from "../core/household";
 import { beyondHost, petResources, type HostCapacity, type ResourceAllocation } from "../core/resources";
 import { ConfigStore } from "../infra/config-store";
 import { hostCapacity } from "../infra/host";
-import { agentCheck, harnessVariableClashes, reservedEnvOf, takenProviders, variableClashProblem, variableClashWarning, type Agents } from "./agents";
+import { agentCheck, harnessVariableClashes, reservedEnvOf, reservedVariableClashes, reservedVariableProblem, reservedVariableWarning, takenProviders, variableClashProblem, variableClashWarning, type HarnessMap } from "./agents";
 import { notWorking } from "../core/plugin-manifest";
 
 export type { ChannelKinds };
@@ -137,7 +137,7 @@ export class ChannelRegistry {
  * `allocations`: what runs besides the configured bots (`agentAllocations`), for an edit's budget and name checks.
  * No secret or capability key may take a variable name the harnesses of this build keep (`reservedEnvOf`).
  */
-export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[], kinds: () => ChannelKinds = knownChannelKinds) => new ConfigStore(path, kinds, reservedEnvOf(), check, allocations);
+export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[], kinds: () => ChannelKinds = knownChannelKinds, prepare?: () => Promise<unknown>) => new ConfigStore(path, kinds, reservedEnvOf(), check, allocations, prepare);
 
 /**
  * What tells bots apart now: the kinds and platforms known (a running Household's registry, with the plugins' on, whose
@@ -297,7 +297,7 @@ export const workspaceOwnerProblems = (platforms: Platforms, house: House): stri
  * workspace's: reserved for plugins, read by nothing here). None of it pauses anything. Each is named by its
  * place or its own name, never by what the file holds there, unless that is a plain name (`shownName`).
  */
-export function configWarnings(platforms: Pick<Platforms, "has"> & Partial<Pick<Platforms, "get">>, agents: Agents, household: Pick<Household, "houses" | "keys" | "pluginSections">, features: FeatureNames = {}): string[] {
+export function configWarnings(platforms: Pick<Platforms, "has"> & Partial<Pick<Platforms, "get">>, agents: HarnessMap, household: Pick<Household, "houses" | "keys" | "pluginSections">, features: FeatureNames = {}): string[] {
   const featureLine = (house: string, feature: string) => {
     const owner = features.switchOf?.(feature);
     return owner
@@ -310,6 +310,7 @@ export function configWarnings(platforms: Pick<Platforms, "has"> & Partial<Pick<
   return [
     ...plugins(household.pluginSections).map((line) => `Household-wide ${line}`),
     ...harnessVariableClashes(agents, household.houses).map(variableClashWarning),
+    ...reservedVariableClashes(agents, household.houses).map(reservedVariableWarning),
     ...household.keys.filter((key) => !taken.has(key.provider)).map((key) => `key ${key.name}: no harness of this Household takes its provider '${shownName(key.provider, "provider")}' (one removed, or the config is from a newer Household): it is kept as written, and no bot runs on it`),
     ...household.houses.flatMap((house) => house.people.owners.flatMap((owner, index) => {
       const spec = platforms.get?.(owner.platform);
@@ -350,11 +351,14 @@ export const hostProblems = (host: HostCapacity, houses: House[]) =>
  * What an edit through Household must not add. `platforms` and `kinds`: those known now (a running Household's registry, with the
  * plugins' on: an owner on an enabled plugin's platform is no problem); core's when not given.
  */
-export const configCheck = (agents: Agents, host: HostCapacity = hostCapacity(), platforms: () => Platforms = knownPlatforms, kinds: () => ChannelKinds = knownChannelKinds) => (household: Household) => [
+export const configCheck = (agents: HarnessMap, host: HostCapacity = hostCapacity(), platforms: () => Platforms = knownPlatforms, kinds: () => ChannelKinds = knownChannelKinds) => (household: Household) => [
   ...agentCheck(agents)(household),
   // A secret's or capability key's variable a harness sets itself: refused when an edit adds one (one already there,
   // typed in or from before this check, is said by `configWarnings` and never holds up an edit).
   ...harnessVariableClashes(agents, household.houses).map(variableClashProblem),
+  // One under a prefix an installed harness keeps, on or off: refused when added, as the store's static check refuses
+  // core's own prefixes (a plugin installed later only warns of one already there).
+  ...reservedVariableClashes(agents, household.houses).map(reservedVariableProblem),
   ...hostProblems(host, household.houses),
   ...ownerProblems(platforms(), household.houses),
   ...botKeyProblems(household.houses, { kinds, platforms }),

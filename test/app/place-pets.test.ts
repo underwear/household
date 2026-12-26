@@ -210,7 +210,7 @@ test("a key of a provider no harness takes: its bots are unavailable, needing a 
 describe("kept as it is (p6-design.md §2.10)", () => {
   // A harness of a plugin that failed: installed, not on, failed (its breaker tripped).
   const failed: Agents = Object.assign(new Map([[fake.name, fake]]), {
-    installed: () => [{ name: "plug", plugin: "plug", pluginLabel: "Plug", on: false, failed: true, problem: "5 errors nothing handled came from its code", providers: ["anthropic"], reservedEnv: [] }],
+    installed: () => [{ name: "plug", plugin: "plug", pluginLabel: "Plug", on: false, failed: true, problem: "5 errors nothing handled came from its code", providers: ["anthropic"], reservedEnv: [], envNames: [], files: {} }],
   });
   const onPlug: Pet = { name: "plugged", agent: "plug", key: "claude", model: "anything" };
 
@@ -221,7 +221,7 @@ describe("kept as it is (p6-design.md §2.10)", () => {
     expect(effective.unavailable).toEqual([]);
     expect(effective.kept).toEqual([{ house: "work", pet: "plugged", label: "Plug", state: { kind: "kept", reason: "its harness, Plug, is not working (5 errors nothing handled came from its code)" } }]);
     // Turned off instead: unavailable, needing the plugin (its VM stopped), as before.
-    const off: Agents = Object.assign(new Map([[fake.name, fake]]), { installed: () => [{ name: "plug", plugin: "plug", pluginLabel: "Plug", on: false, providers: ["anthropic"], reservedEnv: [] }] });
+    const off: Agents = Object.assign(new Map([[fake.name, fake]]), { installed: () => [{ name: "plug", plugin: "plug", pluginLabel: "Plug", on: false, providers: ["anthropic"], reservedEnv: [], envNames: [], files: {} }] });
     const unplaced = placeEffective(off, household(good, onPlug));
     expect(unplaced.kept).toEqual([]);
     expect(unplaced.unavailable.map(({ pet, state }) => `${pet}: ${state.needs}`)).toEqual(["plugged: plugin"]);

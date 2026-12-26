@@ -10,7 +10,6 @@ import type { CodeSignin, CredentialSource, CredentialSourceDeps, LiveCredential
 import { namesSource } from "../../core/credential-source";
 import { MAX_TIMER_MS } from "../../core/clock";
 import { HouseholdError } from "../../core/errors";
-import { claudeCodeTmux } from ".";
 
 /*
  * Household's Claude sign-ins (`claude-signin:` keys): made by Claude Code in a throwaway VM, kept here, renewed by
@@ -379,13 +378,18 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
 /** Household's Claude sign-ins, as their harness declares them. */
 export const claudeSignin: CredentialSource = {
   id: "claude-signin",
-  harness: claudeCodeTmux.name,
+  // Its harness, as a literal: its keepers are found by it, and only it may use this source until P6.2; the image its
+  // VMs boot is `utility`'s, from the bundled manifest and the lock, whatever that harness's state (until P6.8 moves
+  // this declaration into the source's own manifest).
+  harness: "claude-code-tmux",
   marker: SIGNIN_MARKER,
   provider: "anthropic",
   service: "Claude",
   // One folder per key (`<key>/credentials.json`, `<key>/account.json`).
   folder: "claude-auth",
   vmHosts: SIGNIN_HOSTS,
+  // Only what the work needs goes out: no telemetry, no update checks.
+  utility: { image: "claude-code-tmux", home: "/home/agent", env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" } },
   connect: "code",
   about: [
     "Your bots can use this Claude account's connectors (Drive, Jira…), as that account.",

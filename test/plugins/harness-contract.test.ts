@@ -98,7 +98,7 @@ async function echoHost(behaviour: EchoBehaviour = {}): Promise<{ agent: AgentAd
     stateDir, version: "0.24.0", bundled: [echoBundled(behaviour)], legacy: LEGACY_GRANTS, records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (value) => value,
     reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], harnesses: knownAgents().keys() }), houses: () => [], ports: new PortBook(),
     marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
-    harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source.marker])),
+    harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source])),
   });
   host.discover();
   await host.prepare({});
