@@ -301,15 +301,75 @@ test("a broken account is not minted for at every reload: only its 5-minute retr
 test("a token close to its end is never handed out: a new one is minted first", async () => {
   kit = await githubKit();
   const { pem } = kit.installation();
-  // GitHub gives tokens that run out within the minute.
-  kit.github.lifetime = 30_000;
   await kit.add("work", form(pem));
+  // No secret names it until 30 seconds before its proof token runs out (no timer runs for it meanwhile).
+  await kit.clock.advance(59.5 * 60_000);
   await secretFrom(kit, "work", "gh");
-  kit.github.lifetime = 60 * 60_000;
   await kit.apply();
   expect(kit.github.mints()).toHaveLength(2);
   expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(2));
   expect(kit.marks.some((each) => each.slot.startsWith("source/") && each.value === GitHubFake.token(1))).toBe(false);
+});
+
+test("renewal is due 50 minutes after a token is minted, however late its first secret comes: added at minute 0, named at 15, renewed at 50", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  await kit.clock.advance(15 * 60_000);
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
+  expect(kit.clock.pending()).toEqual([35 * 60_000]);
+  await kit.clock.advance(35 * 60_000);
+  expect(kit.github.mints()).toHaveLength(2);
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(2));
+});
+
+test("a token GitHub gives too short, or expired already, is a failed mint: refused at the form; at renewal said, retried every 5 minutes (never each second), the good token kept while it lasts", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  // At the form: refused, nothing kept.
+  kit.github.lifetime = 30_000;
+  await expect(kit.add("work", form(pem))).rejects.toThrow(`GitHub gave installation ${INSTALLATION} a token that runs out in 30 s`);
+  kit.github.lifetime = -60_000;
+  await expect(kit.add("work", form(pem))).rejects.toThrow(`GitHub gave installation ${INSTALLATION} a token that had expired already`);
+  expect(kit.accounts.summaries("work", [])[0]!.accounts).toEqual([]);
+  // A good one, then short ones at renewal while it is live.
+  kit.github.lifetime = 60 * 60_000;
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  const good = kit.file("secret.work.gh");
+  kit.github.lifetime = 30_000;
+  const before = kit.github.mints().length;
+  await kit.clock.advance(RENEW_AFTER_MS);
+  expect(kit.github.mints().length).toBe(before + 1);
+  expect(kit.file("secret.work.gh")).toBe(good);
+  expect(kit.accounts.summaries("work", [])[0]!.accounts[0]!.trouble).toBe(`GitHub gave installation ${INSTALLATION} a token that runs out in 30 s; trying again every 5 minutes, using the token it has until it expires`);
+  // A minute later: no mint (never one a second); then expired ones, at the 5-minute retry only.
+  await kit.clock.advance(60_000);
+  expect(kit.github.mints().length).toBe(before + 1);
+  kit.github.lifetime = -60_000;
+  await kit.clock.advance(4 * 60_000);
+  expect(kit.github.mints().length).toBe(before + 2);
+  expect(kit.file("secret.work.gh")).toBe(good);
+  expect(kit.accounts.summaries("work", [])[0]!.accounts[0]!.trouble).toStartWith(`GitHub gave installation ${INSTALLATION} a token that had expired already`);
+});
+
+test("an account's trouble says the token it has is in use only while it has not run out", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  kit.github.refuse = { status: 500, message: "Server Error" };
+  // Failing at 50 and 55 minutes; just before the token's end (60 minutes), then just after, with no answer from GitHub between.
+  await kit.clock.advance(RENEW_AFTER_MS + RETRY_AFTER_MS + 4 * 60_000);
+  const trouble = () => kit!.accounts.summaries("work", [])[0]!.accounts[0]!.trouble;
+  expect(trouble()).toBe(`GitHub refused a token for installation ${INSTALLATION}: HTTP 500 (Server Error); trying again every 5 minutes, using the token it has until it expires`);
+  kit.github.gate = new Promise<void>(() => {});
+  await kit.clock.advance(60_000 + 1);
+  expect(trouble()).toBe(`GitHub refused a token for installation ${INSTALLATION}: HTTP 500 (Server Error); trying again every 5 minutes`);
 });
 
 test("an account's key replaced, alone or by two forms at once: what is stored stays redacted, the key it replaced lapses an hour later", async () => {

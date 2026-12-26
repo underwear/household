@@ -21,6 +21,11 @@ export const RETRY_AFTER_MS = 5 * 60_000;
 export const API = "https://api.github.com";
 /** A token this close to its end is not handed out: a new one is minted first. */
 const MARGIN_MS = 60_000;
+/**
+ * The least a new token must have left to be taken (GitHub's last an hour): one shorter, or expired already, is a failed
+ * mint (trouble, the 5-minute retry), never one taken and renewed within a second.
+ */
+export const MIN_LIFETIME_MS = RETRY_AFTER_MS + 2 * MARGIN_MS;
 /** GitHub's API version, as it asks callers to say. */
 const HEADERS = { accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "household-github-app" };
 
@@ -30,8 +35,9 @@ export interface Clock {
   timeout(fn: () => void, ms: number): Cancel;
 }
 
-interface Token { value: string; expiresAt: number }
-/** What is live for one account: its token, the mint under way, the next mint's timer, what went wrong last. */
+/** A token, when it runs out, and when it is to be renewed: fixed as it is minted (50 minutes on, or a minute before its end). */
+interface Token { value: string; expiresAt: number; renewAt: number }
+/** What is live for one account: its token, the mint under way, the next mint's timer, what went wrong last (its words). */
 interface Live { token?: Token; minting?: Promise<void>; timer?: Cancel; trouble?: string }
 
 const keyOf = (house: string, id: string) => `${house}\n${id}`;
@@ -98,8 +104,11 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
     const given = answer && typeof answer === "object" ? (answer as { token?: unknown; expires_at?: unknown }) : {};
     const expiresAt = typeof given.expires_at === "string" ? Date.parse(given.expires_at) : Number.NaN;
     if (typeof given.token !== "string" || !/^[\x21-\x7e]{8,16384}$/.test(given.token) || !Number.isFinite(expiresAt)) throw ctx.lib.userError(`GitHub gave installation ${account.installationId} a token Household can't use`);
-    ctx.secrets.mark(`token/${account.house}/${account.id}`, given.token, expiresAt);
-    return { value: given.token, expiresAt };
+    // Redacted whatever its lifetime; taken only with enough of it left.
+    ctx.secrets.mark(`token/${account.house}/${account.id}`, given.token, Math.max(expiresAt, clock.now() + 60 * 60_000));
+    const now = clock.now();
+    if (expiresAt - now < MIN_LIFETIME_MS) throw ctx.lib.userError(`GitHub gave installation ${account.installationId} a token that ${expiresAt <= now ? "had expired already" : `runs out in ${Math.max(1, Math.round((expiresAt - now) / 1000))} s`}`);
+    return { value: given.token, expiresAt, renewAt: Math.min(now + RENEW_AFTER_MS, expiresAt - MARGIN_MS) };
   };
 
   /** The refs the latest `keep` handed over that name `house`'s account `id`. */
@@ -108,13 +117,17 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
     for (const ref of refsOf(house, id)) latest!.out.publish(ref, token.value, token.expiresAt);
   };
 
-  /** The next mint of `house`'s account `id`, in `ms`. */
+  /** The next mint of `house`'s account `id`, in `ms` (at once when that is past). */
   const schedule = (house: string, id: string, ms: number) => {
     const state = live.get(keyOf(house, id));
     if (!state) return;
     state.timer?.();
-    state.timer = clock.timeout(() => { delete state.timer; renew(house, id); }, Math.max(1000, ms));
+    state.timer = clock.timeout(() => { delete state.timer; renew(house, id); }, Math.max(0, ms));
   };
+  /** How long until `token` is due for renewal, as fixed when it was minted (none left: now). */
+  const untilRenewal = (token: Token) => Math.max(0, token.renewAt - clock.now());
+  /** An account's trouble as it reads now: whether the token it has is still in use is the clock's to say. */
+  const troubleNow = (state: Live) => (state.trouble ? `${state.trouble}; trying again every 5 minutes${state.token && state.token.expiresAt > clock.now() ? ", using the token it has until it expires" : ""}` : undefined);
 
   /**
    * A new token for `house`'s account `id`, unless one is under way: the gateway told while it is; on success published
@@ -133,11 +146,11 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
         state.token = token;
         delete state.trouble;
         publish(house, id, token);
-        schedule(house, id, Math.min(RENEW_AFTER_MS, token.expiresAt - clock.now() - MARGIN_MS));
+        schedule(house, id, untilRenewal(token));
       } catch (error) {
         if (live.get(key) !== state) return;
         const words = error instanceof Error && error.message ? error.message : "a new token could not be had";
-        state.trouble = `${oneLine(words, 300)}; trying again every 5 minutes${state.token ? ", using the token it has until it expires" : ""}`;
+        state.trouble = oneLine(words, 300);
         ctx.log.warn(`installation ${account.installationId} in workspace ${house}: no new token: ${oneLine(words, 300)}`);
         schedule(house, id, RETRY_AFTER_MS);
       } finally {
@@ -205,7 +218,7 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
               live.set(keyOf(house, id), state);
               if (refsOf(house, id).length) {
                 publish(house, id, token);
-                schedule(house, id, Math.min(RENEW_AFTER_MS, token.expiresAt - clock.now() - MARGIN_MS));
+                schedule(house, id, untilRenewal(token));
               }
               ctx.log.info(`installation ${installationId} added in workspace ${house}`);
               return { connection: id, account: account.label, accountId: id };
@@ -221,7 +234,8 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
       },
     },
     accounts: (house) => accounts.list(house).map((account): ConnectionView => {
-      const trouble = live.get(keyOf(house, account.id))?.trouble;
+      const state = live.get(keyOf(house, account.id));
+      const trouble = state && troubleNow(state);
       return {
         id: account.id, account: account.label, accountId: account.id, services: [], writable: [],
         ...(trouble ? { trouble } : {}),
@@ -240,7 +254,8 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
         const token = state.token;
         if (token && token.expiresAt - clock.now() > MARGIN_MS) {
           publish(house, id, token);
-          if (!state.timer && !state.minting) schedule(house, id, Math.min(RENEW_AFTER_MS, token.expiresAt - clock.now() - MARGIN_MS));
+          // Renewed when it was due as it was minted (50 minutes on), however late its first secret came: at once if overdue.
+          if (!state.timer && !state.minting) schedule(house, id, untilRenewal(token));
         } else if (!(state.trouble && state.timer)) renew(house, id); // a broken account waits for its 5-minute retry, not every reload
         if (state.minting) for (const ref of refsOf(house, id)) out.renewing(ref, state.minting);
       }
@@ -256,4 +271,3 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
     },
   };
 }
-
