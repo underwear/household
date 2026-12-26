@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import type { StatusReport } from "../../src/app/daemon";
 import { sourceSecretFindings } from "../../src/app/doctor";
+import type { Meter } from "../../src/app/host-network-plane";
 import { callControl } from "../../src/infra/control-socket";
 import { waitFor } from "../helpers";
 import { vaultBundled, VaultService } from "../plugins/fixture-source";
@@ -100,4 +101,47 @@ test("the daemon: a source's secret filled from its plugin, withdrawn when it is
     const status = await callControl<StatusReport>(f.paths.socket, "/status");
     expect(status!.sourceSecrets).toContain("secret work/gh: it comes from credential source vault, which no plugin installed provides: requests that carry it are refused");
   } finally { await without.stop(); }
+}, 60_000);
+
+test("the daemon: the sources' files follow the gateway from the moment it applies, so a failure after that never strands a value a withdrawal can't find", async () => {
+  const service = new VaultService();
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
+  const dir = f.paths.gatewaySecretsDir;
+  const file = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : undefined);
+  const secret = (name: string) => f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name, value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"], env: `${name.toUpperCase()}_TOKEN` });
+  const gateway = f.gateway;
+  const reconcile = gateway.reconcile.bind(gateway);
+  try {
+    expect((await secret("gh"))!.status).toBe(201);
+    await waitFor(() => file(GH)?.startsWith("vault-token-acct-1-") === true, 10_000);
+    // The next reload's gateway applies (its rules and files, a new secret's value among them), then the daemon fails
+    // before the end of its publication; every reload after that fails before the gateway changes anything (no prune
+    // takes the file away for the withdrawal).
+    let applied = false;
+    gateway.reconcile = async (...args: Parameters<typeof reconcile>) => {
+      if (applied) throw new Error("the gateway is not reachable");
+      const result = await reconcile(...args);
+      applied = true;
+      return { tokens: result.tokens, get subjects(): never { throw new Error("a failure after the gateway applied"); } };
+    };
+    await secret("gh2");
+    await waitFor(() => applied && file("secret.work.gh2")?.startsWith("vault-token-acct-1-") === true, 10_000);
+    const meter = (gateway as unknown as { meter: Meter }).meter;
+    const outlook = (name: string) => meter.tokenComing!(name, new AbortController().signal);
+    // Its source withdraws it: the file the gateway has goes at once.
+    const ref = service.refs.find((each) => each.secret === "gh2")!;
+    service.out.withdraw(ref);
+    expect(file("secret.work.gh2")).toBeUndefined();
+    // A new value, then the plugin turned off: withdrawn at once, and the gateway told its source isn't available.
+    service.out.publish(ref, "vault-token-acct-1-again-0123456789");
+    expect(file("secret.work.gh2")).toBe("vault-token-acct-1-again-0123456789");
+    await f.api("POST", "/api/plugins/vault/disable", {});
+    expect(file("secret.work.gh2")).toBeUndefined();
+    expect(file(GH)).toBeUndefined();
+    expect(outlook("secret.work.gh2")).toEqual({ ended: true });
+  } finally {
+    gateway.reconcile = reconcile;
+    await daemon.stop();
+  }
 }, 60_000);

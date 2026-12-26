@@ -1509,6 +1509,9 @@ export async function startDaemon(deps: DaemonDeps) {
       ] };
       seePetTokens(); // those this publication may replace
       const result = await network.reconcile([...specsOf(household, wanted, options.paused), ...own], credentials, access);
+      // First, before anything else may throw: the gateway's rules and files are these now, so the sources' secrets'
+      // files follow what is staged now (N4) and a withdrawal finds every file the gateway has (N3).
+      sourcedNow?.commit(credentials);
       seePetTokens();
       for (const pet of wanted) freshTokens.delete(`${pet.house}/${pet.pet}`);
       // The same agents the gateway now has tokens for, at the same step, with those tokens: a pet the relay lets through
@@ -1518,8 +1521,6 @@ export async function startDaemon(deps: DaemonDeps) {
       notePlacements(wanted);
       subjects = result.subjects;
       staged.commit();
-      // The gateway's files of the sources' secrets as staged now (N4): a value published meanwhile is the one kept.
-      sourcedNow?.commit(credentials);
       allowances.follow(wanted, household.keys, household.timezone);
     } catch (error) {
       staged?.cancel();
