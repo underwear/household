@@ -9,6 +9,7 @@ import { harnessFacts } from "./plugin-harnesses";
 import { channelName, channelSecrets, type ChannelKinds } from "../core/channels";
 import type { House } from "../core/household";
 import { redactValues, sanitizeDescription } from "../core/redact";
+import { SOURCE_MARKER } from "../core/secrets";
 import type { ChannelRegistry } from "./kinds";
 import { legacyContext, pluginLib } from "./plugin-host";
 import { bundledHarnesses, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
@@ -163,7 +164,8 @@ export function describedHarnesses(read: readonly BundledRead[], bundled: readon
   const facts = new Map<string, HarnessFacts>(core);
   const failed = new Map<string, string>();
   const on = read.filter((plugin) => plugin.on && !plugin.failed);
-  // What a plugin's literals may not look like: every installed harness's key kinds (core's, and the others described here).
+  // What a plugin's literals may not look like, as the daemon has it: every installed harness's key kinds (core's, and the
+  // others described here), the sources' markers and plugin sources' (`household-source:`).
   const kindsOf = (plugin: BundledRead) => (plugin.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness?.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : []));
   for (const plugin of on) {
     const described: unknown = plugin.described?.harnesses;
@@ -172,7 +174,7 @@ export function describedHarnesses(read: readonly BundledRead[], bundled: readon
     const list = Array.isArray(described) ? described as DescribedHarness[] : [];
     const names = list.map((harness) => harness?.name);
     if (names.length !== provided.length || !provided.every((harness) => names.filter((name) => name === harness.name).length === 1)) { failed.set(plugin.id, "the harnesses it describes are not the ones its manifest provides"); continue; }
-    const known = { kinds: [...[...core.values()].flatMap((agent) => agent.keys.map((kind) => kind.match)), ...on.filter((other) => other !== plugin).flatMap(kindsOf)], markers: sources.map((source) => source.marker.prefix) };
+    const known = { kinds: [...[...core.values()].flatMap((agent) => agent.keys.map((kind) => kind.match)), ...on.filter((other) => other !== plugin).flatMap(kindsOf)], markers: [...sources.map((source) => source.marker.prefix), SOURCE_MARKER] };
     const made = new Map<string, HarnessFacts>();
     let problem: string | undefined;
     for (const harness of list) {
