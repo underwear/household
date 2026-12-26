@@ -91,7 +91,7 @@ interface Resolved {
   hosts: readonly Endpoint[];
 }
 
-interface Staged { value: string; plugin: string; label: string; at: string; timer?: unknown }
+interface Staged { value: string; plugin: string; label: string; at: string; timer?: unknown; until?: number }
 
 /** What a request on a secret a source keeps is told once that value has gone, fixed (never the value). */
 export const sourceValueWithdrawn = (at: string, label: string) => `secret ${at}: its value from ${label} was withdrawn: requests that carry it are answered without it until a new one comes`;
@@ -297,7 +297,7 @@ export class SourceValues {
   private stage(key: string, staged: Staged, until?: number): void {
     const before = this.staged.get(key);
     this.clearTimer(before?.timer);
-    const entry: Staged = { ...staged };
+    const entry: Staged = { ...staged, ...(until === undefined ? {} : { until }) };
     if (until !== undefined) this.watchExpiry(key, entry, until);
     this.staged.set(key, entry);
     this.settle(key, false);
@@ -325,9 +325,14 @@ export class SourceValues {
    */
   private follow(entry: Resolved): void {
     const value = entry.key !== undefined && entry.plugin !== undefined && !this.withdrawn.has(entry.plugin) ? this.staged.get(entry.key)?.value : undefined;
+    const until = entry.key === undefined ? undefined : this.staged.get(entry.key)?.until;
     try {
       if (value === undefined) removeSecret(this.deps.directory, entry.file);
       else writeSecrets(this.deps.directory, { [entry.file]: value });
+      // What reached disk, and until when: the gateway reads the file only while it is the staged value or a value of
+      // its own that has not expired (`outlook`).
+      if (value === undefined) this.onDisk.delete(entry.file);
+      else this.onDisk.set(entry.file, { value, ...(until === undefined ? {} : { until }) });
       this.written(entry.file);
     } catch {
       const line = `secret ${entry.at}: the gateway's copy of its value could not be ${value === undefined ? "removed" : "written"}: tried again until it can`;
@@ -337,6 +342,8 @@ export class SourceValues {
     }
   }
 
+  /** By gateway file, the value its last successful write put there, and when that value runs out. */
+  private readonly onDisk = new Map<string, { value: string; until?: number }>();
   /** By gateway file, its write tried again later (a timer while one waits), and how many times so far. */
   private readonly writeRetries = new Map<string, { handle?: unknown; attempt: number }>();
   /** By gateway file, what is wrong with it on disk now (`warnings`). */
@@ -435,7 +442,11 @@ export class SourceValues {
     // A managed file the rules in force don't name as a source's: nothing staged for it, so no file of it is used.
     if (!entry) return { none: true };
     if (entry.key === undefined || entry.plugin === undefined || this.withdrawn.has(entry.plugin)) return { ended: true };
-    if (this.staged.has(entry.key)) return {};
+    // A value is staged: the file is used while it holds that value, or an earlier one of its own not expired yet (a
+    // write of the new one failing meanwhile). An expired file is never read: as if none, while the write is retried.
+    const staged = this.staged.get(entry.key);
+    const disk = this.onDisk.get(file);
+    if (staged && disk && (disk.value === staged.value || disk.until === undefined || disk.until > this.now())) return {};
     const renewal = this.renewals.get(entry.key);
     if (!renewal || signal?.aborted) return { none: true };
     return {

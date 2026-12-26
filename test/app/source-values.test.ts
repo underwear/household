@@ -402,7 +402,8 @@ test("a gateway file that could not be written after the commit is written again
     // The value comes after the commit (an asynchronous mint): staged, but its file can't be written now.
     out.publish(REF, "vault-token-late-0123456789");
     expect(f.file(GH)).toBeUndefined();
-    expect(f.values.outlook(GH)).toEqual({});
+    // No file of it on disk: the gateway is told there is none (a 503 to try again), never to read one.
+    expect(f.values.outlook(GH)).toEqual({ none: true });
     expect(f.values.warnings()).toContain("secret work/gh: the gateway's copy of its value could not be written: tried again until it can");
     await Bun.sleep(30);
     expect(f.file(GH)).toBeUndefined();
@@ -410,6 +411,7 @@ test("a gateway file that could not be written after the commit is written again
   // The disk takes it again: written on its own, the warning gone, nothing asked of the source.
   await Bun.sleep(60);
   expect(f.file(GH)).toBe("vault-token-late-0123456789");
+  expect(f.values.outlook(GH)).toEqual({});
   expect(f.values.warnings()).toEqual([]);
   expect(f.keeps.length).toBe(keeps);
   // A retry for a file no longer live is let go (its secret gone).
@@ -443,4 +445,32 @@ test("a value published for longer than a timer can wait stays in use until its 
   fired.shift()!.fn();
   expect(f.file(GH)).toBeUndefined();
   expect(f.lines.at(-1)).toBe("warn: secret work/gh: its value from Vault expired: requests that carry it are answered without it until a new one comes");
+});
+
+test("a failed rotation never serves an expired file: the old one is used only while it is valid, then none until the new one is written", async () => {
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const f = frame({ writeRetryMs: { base: 5, max: 20 } });
+  f.apply(config);
+  const out = f.keeps[0]!.out;
+  out.publish(REF, "vault-token-first-0123456789", 1_000_000 + 60_000);
+  expect(f.file(GH)).toBe("vault-token-first-0123456789");
+  const blocker = join(f.directory, `.${GH}.tmp`);
+  mkdirSync(blocker, { recursive: true });
+  try {
+    // The next value can't be written: the old file, still valid, is what the gateway uses meanwhile.
+    out.publish(REF, "vault-token-second-0123456789", 1_000_000 + 120_000);
+    expect(f.file(GH)).toBe("vault-token-first-0123456789");
+    expect(f.values.outlook(GH)).toEqual({});
+    // Past the old one's expiry: never read again.
+    f.tick(61_000);
+    expect(f.values.outlook(GH)).toEqual({ none: true });
+  } finally { rmSync(blocker, { recursive: true, force: true }); }
+  // The write goes through: the new value, used.
+  await Bun.sleep(60);
+  expect(f.file(GH)).toBe("vault-token-second-0123456789");
+  expect(f.values.outlook(GH)).toEqual({});
+  // Withdrawn: none.
+  out.withdraw(REF);
+  expect(f.values.outlook(GH)).toEqual({ none: true });
+  f.values.stop();
 });
