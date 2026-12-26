@@ -6,7 +6,7 @@ import { MARK } from "../../src/app/inbox-masking";
 import { alertScope, coreProviders, InboxSeam, type SourceProvider } from "../../src/app/inbox-seam";
 import { householdPorts, OwnerDestinations } from "../../src/app/owner-destinations";
 import { PortBook } from "../../src/app/plugin-host";
-import { houseInboxSchema, type HouseInbox, type InboxItem } from "../../src/core/house-inboxes";
+import { houseInboxSchema, InboxPollError, type HouseInbox, type InboxItem } from "../../src/core/house-inboxes";
 import type { House } from "../../src/core/household";
 import { coreInboxKind } from "../../src/core/inbox-kinds";
 import type { Poller } from "../../src/infra/inbox-pollers";
@@ -301,4 +301,34 @@ test("a health check's budget covers its first classification; a wait on a mailb
   const cut = Date.now();
   await expect(seamed.poll("work", "mail", undefined, abort.signal)).rejects.toThrow("Poll cancelled");
   expect(Date.now() - cut).toBeLessThan(500);
+});
+
+test("a plugin kind's poll failure is counted with its masks: a rejected poll, and a provider stopping while it polls (GPT re-check minor 4)", async () => {
+  const store = new SqliteStore(":memory:");
+  let gate: (() => void) | undefined;
+  const provider: SourceProvider = {
+    owner: "fixture",
+    described: { kind: "notes", label: "Notes", schema: z.strictObject({ server: z.string(), token: z.string() }), credentials: ["token"], identity: { omit: ["token"] } },
+    poll: async () => {
+      if (gate) await new Promise<void>((resolve) => { gate = resolve; });
+      throw new InboxPollError("the server said notes-token-55 is wrong");
+    },
+  };
+  const providers = new Map<string, SourceProvider>([["notes", provider]]);
+  let now = 1_000_000;
+  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => now, undefined, KEY, undefined, undefined, { plugins: () => providers });
+  service.setHouses([work([notes])]);
+  const failed = await service.run("work", "notes");
+  expect(failed.status.failures).toBe(1);
+  expect(failed.status.error).toBe("the server said [redacted credential] is wrong");
+  // Its provider stops while it polls: still counted, with the masks taken for the run.
+  gate = () => {};
+  now += 10 ** 9;
+  const running = service.run("work", "notes");
+  await Bun.sleep(10);
+  providers.clear();
+  gate!();
+  await running;
+  expect(JSON.parse(store.get("house.inboxes.v1.work/notes")!)).toMatchObject({ failures: 2, error: "the server said [redacted credential] is wrong" });
+  await service.stop();
 });

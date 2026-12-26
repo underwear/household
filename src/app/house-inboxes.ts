@@ -3,7 +3,7 @@ import { HouseholdError } from "../core/errors";
 import { createHash, randomUUID } from "node:crypto";
 import { InboxPollError, inboxTarget, inboxUrlView, houseInboxSchema, pollResultSchema, sourceCredentials, withoutCredentials, type HouseInbox, type InboxItem, type PollSource, type InboxState, type InboxView } from "../core/house-inboxes";
 import { describeCredential } from "./credentials";
-import { inboxMasks, ingestItem, type Maskers } from "./inbox-masking";
+import { inboxMasks, ingestItem, type InboxMasks, type Maskers } from "./inbox-masking";
 
 import type { House } from "../core/household";
 import { houseFeatures } from "../core/house-features";
@@ -300,7 +300,7 @@ export class HouseInboxes {
     const inbox = houseInboxSchema.parse(input);
     let result;
     try { result = await this.seam.test(house, inbox, AbortSignal.timeout(65_000)); }
-    catch (error) { throw new HouseholdError(redact(inbox, { id: "error", title: "", text: error instanceof InboxPollError ? error.message : "Connection failed. Check the endpoint, TLS, credentials and expected source format." }).text); }
+    catch (error) { throw new HouseholdError(this.errorWords(inbox, error, "Connection failed. Check the endpoint, TLS, credentials and expected source format.")); }
     // What the source said went through the same masking as anything it says when polled (the seam's).
     const title = result.items[0] ? result.items[0].title : "Endpoint checked";
     return { count: result.items.length, message: inbox.source.kind === "health" ? `${title}. No events delivered; monitoring state unchanged.` : "Connection works. No events posted, no bot notified, and no polling cursor changed." };
@@ -348,6 +348,8 @@ export class HouseInboxes {
     if (this.active.size >= 4) throw new HouseholdError("Other inboxes are being checked; try again shortly");
     if (!this.mayRead(key, inbox.source)) throw new HouseholdError(this.waiting(key).waiting ? `This inbox is ${this.waiting(key).waiting}` : "This inbox waits for its bot, which another part of this Household still reads");
     const state = this.state(house, inbox);
+    // What masks its failure's words, taken while its kind is described (its provider may stop while this runs).
+    const masks = this.masksOf(inbox);
     const controller = new AbortController();
     this.active.set(key, controller);
     this.reading.set(key, JSON.stringify(inbox.source));
@@ -411,7 +413,7 @@ export class HouseInboxes {
     } catch (error) {
       // Do not persist provider/transport exceptions (they can include credentials).
       if (!controller.signal.aborted) {
-        state.error = redact(inbox, { id: "error", title: "", text: error instanceof InboxPollError ? error.message : "Check or delivery failed. Verify credentials, source format, channel and bot placement; pending events will retry." }).text;
+        state.error = this.errorWords(inbox, error, "Check or delivery failed. Verify credentials, source format, channel and bot placement; pending events will retry.", masks);
         state.problemSince ??= new Date(this.now()).toISOString();
         state.failures += 1;
         if (state.failures >= 3 && !state.incident) {
@@ -441,6 +443,20 @@ export class HouseInboxes {
     }
     return this.list(house).find(v => v.inbox.name === name)!;
   }
+  /** What masks an inbox's texts, by its kind's description now; none when no one describes it (its provider off). */
+  private masksOf(inbox: HouseInbox): InboxMasks | undefined {
+    try { return this.seam.masks(inbox); } catch { return undefined; }
+  }
+
+  /**
+   * A failure's words as the owner reads them: an inbox source's own (`InboxPollError`) masked with its kind's masks
+   * (`masks`, those taken for the run), else `generic`; with no masks to be had, `generic` alone (it names nothing).
+   */
+  private errorWords(inbox: HouseInbox, error: unknown, generic: string, masks = this.masksOf(inbox)): string {
+    if (!(error instanceof InboxPollError) || !masks) return generic;
+    return ingestItem({ id: "error", title: "", text: error.message }, masks).text;
+  }
+
   private notifyProblem(house: string, inbox: HouseInbox, state: InboxState, status: "failed" | "recovered", botError = state.error) {
     const at = new Date(this.now()).toISOString();
     const item: InboxItem = {
@@ -500,14 +516,6 @@ export function inboxRedactor(inbox: Pick<HouseInbox, "source">): (text: string)
 
 /** The renames a state migration planned (`renameUrlInboxes`), kept: a crash finds the same plan again, and an old name stays an alias bots may still use. */
 export const INBOX_RENAMES_KEY = "inboxes.renames.v1";
-
-/**
- * Prevent a source that echoes its authentication material or its own address from forwarding it into a chat or VM,
- * or into what is kept and shown: titles, errors, the event itself.
- */
-function redact(inbox: HouseInbox, item: InboxItem): InboxItem {
-  return ingestItem(item, inboxMasks(inbox.source));
-}
 
 /** What masks what `inbox` sent, as it is kept (`inbox-masking.ts`): its texts and its links. */
 export function inboxMaskers(inbox: Pick<HouseInbox, "source">): Maskers {
