@@ -1806,7 +1806,7 @@ export async function startDaemon(deps: DaemonDeps) {
     seeConfig(household);
   });
   const { networkRequests, secretRequests, volumeRequests, scoutSecretRequests, previews } = wireRequests({
-    deps, chat, delivery, scouts, active, botErrors: botError, paused: (house, household) => pausedReason(house, household),
+    deps, chat, delivery, scouts, active, agents, botErrors: botError, paused: (house, household) => pausedReason(house, household),
     network: {
       policy: (house, pet) => {
         // A paused workspace's bots get no grant: an approval decided meanwhile, temporary or permanent, finds none.

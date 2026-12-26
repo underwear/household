@@ -165,7 +165,8 @@ export function describedHarnesses(read: readonly BundledRead[], bundled: readon
   const failed = new Map<string, string>();
   const on = read.filter((plugin) => plugin.on && !plugin.failed);
   // What a plugin's literals may not look like, as the daemon has it: every installed harness's key kinds (core's, and the
-  // others described here), the sources' markers and plugin sources' (`household-source:`).
+  // others described here), the sources' markers and plugin sources' (`household-source:`: a value starting with it holds
+  // `household` and so reads as a placeholder, never a literal; listed so this check stays the daemon's, word for word).
   const kindsOf = (plugin: BundledRead) => (plugin.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness?.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : []));
   for (const plugin of on) {
     const described: unknown = plugin.described?.harnesses;

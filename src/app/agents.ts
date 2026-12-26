@@ -681,6 +681,18 @@ export const reservedVariableProblem = ({ house, what, variable, prefix, harness
 export const reservedVariableWarning = ({ house, what, variable, prefix, harness }: VariableClash & { prefix: string }) =>
   `workspace ${house}: ${what}: its variable ${variable} starts with ${prefix}, which harness ${harness} keeps for itself, so its bots may set it over the secret's placeholder: give it another variable`;
 
+/**
+ * Why a workspace secret may not take variable `env` because of a harness of `agents` or an installed one, in plain
+ * words (one it sets itself, or one under a prefix it keeps), or undefined: what `configCheck` would refuse at write.
+ */
+export function harnessVariableWords(agents: HarnessMap, env: string): string | undefined {
+  const probe = [{ name: "", secrets: [{ name: "", env }] }] as unknown as House[];
+  const set = harnessVariableClashes(agents, probe)[0];
+  if (set) return `${env} is one harness ${set.harness} sets itself`;
+  const kept = reservedVariableClashes(agents, probe)[0];
+  return kept ? `${env} starts with ${kept.prefix}, which harness ${kept.harness} keeps for itself` : undefined;
+}
+
 /** What an edit that adds such a variable is refused with (`configCheck`), naming the harness, never a value. */
 export const variableClashProblem = ({ house, what, variable, harness }: VariableClash) =>
   `workspace ${house}: ${what}: its variable ${variable} is one harness ${harness} sets itself: give it another variable`;
