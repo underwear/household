@@ -345,6 +345,21 @@ test("compare and set: a forget made while an adoption resolved wins; no record 
   expect(held.asked).toEqual(["grafana.lan", "grafana.lan"]);
 });
 
+test("compare and set: a forget made while an adoption resolved wins when there was no record before, too", async () => {
+  const held = heldResolver({ "grafana.lan": ["192.168.1.20"] });
+  const kv = memoryKv();
+  const { destinations } = setup({}, { kv, resolve: held.resolve });
+  const adopting = destinations.adopt(feed("grafana.lan"));
+  await Bun.sleep(0);
+  expect(kv.rows.size).toBe(0);
+  // The inbox is removed while its address resolves: nothing before, nothing after, and the adoption keeps nothing.
+  destinations.forget(inboxResource("home", "feed"));
+  held.release();
+  expect(await adopting).toEqual({ state: "unclassified" });
+  expect(kv.rows.size).toBe(0);
+  expect(held.asked).toEqual(["grafana.lan"]);
+});
+
 test("what no record can hold becomes words, never a schema error: a port 0, a host over 255 characters, more than 64 answers", async () => {
   const many = Array.from({ length: 65 }, (_, index) => `93.184.215.${index + 1}`);
   const { kv, destinations } = setup({ "many.example.com": many });

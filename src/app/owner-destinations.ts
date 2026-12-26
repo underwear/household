@@ -70,6 +70,11 @@ function unkeepable({ resource, host, port }: Destination): string | undefined {
 export class OwnerDestinations {
   /** Destinations whose `local` name answered outside its pinned addresses at the last request (doctor says so), with the words. */
   private readonly moved = new Map<string, string>();
+  /**
+   * How many times the owner's side changed each destination's record (a save, a forget): an adoption that resolved
+   * across one writes nothing. The record's value alone cannot tell a forget from nothing when there was no record.
+   */
+  private readonly generations = new Map<string, number>();
 
   constructor(private readonly deps: OwnerDestinationsDeps) {}
 
@@ -96,6 +101,7 @@ export class OwnerDestinations {
     if ("refused" in classified) throw new HouseholdError(`${destination.host}: ${classified.refused}`);
     if ("unresolved" in classified) throw new HouseholdError(classified.unresolved);
     if (!this.write({ ...destination, class: classified.class, addresses: classified.addresses, savedAt: this.now() })) throw new HouseholdError(`${destination.host}: its class could not be kept`);
+    this.bump(destination.resource);
     this.moved.delete(destination.resource);
     return classified;
   }
@@ -114,12 +120,13 @@ export class OwnerDestinations {
     if (unkept) return { state: "unavailable", reason: unkept };
     const key = destinationKey(destination.resource);
     const before = this.deps.kv.get(key);
+    const generation = this.generation(destination.resource);
     const standing = this.state(destination);
     if (standing.state !== "unclassified") return standing;
     const classified = await this.classify(destination.host, destination.port);
-    // Compare and set: whatever changed the record while this resolved (a save, for any host; a forget) wins, never
-    // overwritten by what the owner did not see.
-    if (this.deps.kv.get(key) !== before) return this.state(destination);
+    // Compare and set: whatever changed the record while this resolved (a save, for any host; a forget, with or without
+    // a record before) wins, never overwritten by what the owner did not see.
+    if (this.deps.kv.get(key) !== before || this.generation(destination.resource) !== generation) return this.state(destination);
     if ("unresolved" in classified) return { state: "unclassified" };
     const base = { ...destination, savedAt: this.now(), adopted: true as const };
     if ("refused" in classified) {
@@ -165,7 +172,16 @@ export class OwnerDestinations {
   /** A destination's user removed it (an inbox or a connection deleted): its record goes. */
   forget(resource: string): void {
     this.deps.kv.delete(destinationKey(resource));
+    this.bump(resource);
     this.moved.delete(resource);
+  }
+
+  private generation(resource: string): number {
+    return this.generations.get(resource) ?? 0;
+  }
+
+  private bump(resource: string): void {
+    this.generations.set(resource, this.generation(resource) + 1);
   }
 
   /**
