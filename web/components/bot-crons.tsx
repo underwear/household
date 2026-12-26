@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
-import { CRON_BODY_MAX, CRON_NAME_MAX, runOutcome } from "../../src/core/cron";
+import { CRON_BODY_MAX, CRON_NAME_MAX } from "../../src/core/cron";
 import { CalendarClock, Repeat } from "lucide-react";
-import { api, type CronJob, type CronView } from "../api";
+import { api, ApiError, type CronJob, type CronView } from "../api";
 import { Dialog, useDialog } from "./dialog";
 import { Link } from "./link";
 import { Field, TextField } from "./fields";
@@ -60,6 +60,19 @@ export function cronInWords(expression: string): string | null {
 }
 
 
+/**
+ * The view a poll leaves: its answer; or, refused because the scheduled tasks plugin is off (409), none (the last one no
+ * longer stands: nothing to act on until it answers again); any other failure keeps the last one.
+ */
+export const cronsAfter = (view: CronView | undefined, failure: unknown): CronView | undefined => (failure instanceof ApiError && failure.status === 409 ? undefined : view);
+
+/**
+ * The dialogs a bot's Tasks section keeps open as its view changes: none once the view is unavailable (refused: the
+ * plugin off), the editor's task and a cancel's confirmation alike, so neither acts on, or reopens from, an old snapshot.
+ */
+export const dialogsAfter = <E,>(view: CronView | undefined, dialogs: { editing: E | undefined; confirming: boolean }): { editing: E | undefined; confirming: boolean } =>
+  view ? dialogs : { editing: undefined, confirming: false };
+
 /** A bot's scheduler state, polled every 5 s while its page is open (its Tasks tab and the tab's count share it). */
 export function useBotCrons(house: string, pet: string, enabled = true) {
   const [view, setView] = useState<CronView>();
@@ -71,6 +84,7 @@ export function useBotCrons(house: string, pet: string, enabled = true) {
       setError("");
       setNow(Date.now());
     } catch (e) {
+      setView((last) => cronsAfter(last, e));
       setError((e as Error).message);
     }
   };
@@ -86,7 +100,7 @@ export function useBotCrons(house: string, pet: string, enabled = true) {
           setNow(Date.now());
         }
       } catch (e) {
-        if (alive) setError((e as Error).message);
+        if (alive) { setView((last) => cronsAfter(last, e)); setError((e as Error).message); }
       }
     };
     void poll();
@@ -109,6 +123,13 @@ export const scheduledCount = (view: CronView | undefined) => view?.jobs.filter(
 export function BotCrons({ house, pet, crons: { view, error, now, refresh } }: { house: string; pet: string; crons: ReturnType<typeof useBotCrons> }) {
   const [editing, setEditing] = useState<CronJob | "new">();
   const dialog = useDialog();
+  const { close } = dialog;
+  // The view gone unavailable (refused): both dialogs close, their state cleared (re-review m1).
+  useEffect(() => {
+    const kept = dialogsAfter(view, { editing: "any", confirming: true });
+    if (kept.editing === undefined && error) setEditing(undefined);
+    if (!kept.confirming && error) close();
+  }, [view, error, close]);
   const timezone = view?.timezone ?? "UTC";
   const cancel = (job: CronJob) =>
     dialog.open({
@@ -145,7 +166,13 @@ export function BotCrons({ house, pet, crons: { view, error, now, refresh } }: {
             {error}
           </p>
         )}
-        <List columns="minmax(0, 1fr) auto" empty={view ? "Nothing scheduled." : "Loading…"}>
+        {view?.paused === "switch" && (
+          <p className="hint" role="status">
+            Scheduled tasks are off in this workspace: these tasks wait, and each one due fires once, late, when it is on again.
+          </p>
+        )}
+        {/* Not loaded and refused (the scheduled tasks plugin off: the bot's tasks are kept): the refusal says it, nothing to wait for. */}
+        <List columns="minmax(0, 1fr) auto" empty={view ? "Nothing scheduled." : error ? "" : "Loading…"}>
           {jobs.map((job) => {
             const words = job.cron ? cronInWords(job.cron) : null;
             const due = Date.parse(job.at) <= now;
@@ -189,7 +216,7 @@ export function BotCrons({ house, pet, crons: { view, error, now, refresh } }: {
         <Section title="Recent runs" hint="Failed runs are not retried.">
           <div className="runs">
             {view.runs.map((run) => {
-              const state = runOutcome(run);
+              const state = run.outcome;
               return (
                 <details key={run.id} className="run">
                   <summary>
@@ -246,7 +273,7 @@ export function BotCrons({ house, pet, crons: { view, error, now, refresh } }: {
           )}
         </Section>
       )}
-      {editing && <TaskDialog house={house} pet={pet} job={editing === "new" ? undefined : editing} timezone={timezone} onClose={() => setEditing(undefined)} saved={refresh} />}
+      {editing && view && <TaskDialog house={house} pet={pet} job={editing === "new" ? undefined : editing} timezone={timezone} onClose={() => setEditing(undefined)} saved={refresh} />}
       {dialog.element}
     </>
   );

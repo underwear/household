@@ -1279,128 +1279,6 @@
    }
   },
   {
-   "name": "cron_list",
-   "description": "List your own Household scheduled tasks, recent runs and audit history. One Household timezone applies to all tasks; listed timestamps are UTC instants. A received run is queued, delivered means submitted, answered means the turn ended (not a guarantee the task succeeded), failed means delivery/session interrupted. No other bot's tasks are accessible.",
-   "inputSchema": {
-    "type": "object",
-    "properties": {},
-    "additionalProperties": false
-   }
-  },
-  {
-   "name": "cron_get",
-   "description": "Read one of your Household scheduled tasks.",
-   "inputSchema": {
-    "type": "object",
-    "properties": {
-     "id": {
-      "type": "string",
-      "description": "Task id returned by cron_create or cron_list"
-     }
-    },
-    "required": [
-     "id"
-    ],
-    "additionalProperties": false
-   }
-  },
-  {
-   "name": "cron_create",
-   "description": "Schedule a one-time or repeating message to your own session, persisted by Household across restarts. The clock runs on the host: overdue tasks run once when it returns. No Telegram post or progress message is created. Write body as prose for your future self. Use these tools instead of native cron/loop or shell timers. Use either at, or cron. Missed occurrences coalesce into one catch-up; occurrences while a previous run is unfinished are skipped.",
-   "inputSchema": {
-    "type": "object",
-    "properties": {
-     "name": {
-      "type": "string",
-      "description": "Short task title, at most 100 characters",
-      "maxLength": 100
-     },
-     "at": {
-      "type": "string",
-      "description": "Future local datetime in the Household timezone, e.g. 2026-11-06T09:00. Read the timezone from cron_list or the session clock."
-     },
-     "cron": {
-      "type": "string",
-      "description": "Repeating five-field cron, e.g. 0 9 * * 1-5. Use instead of at; minimum granularity one minute."
-     },
-     "body": {
-      "type": "string",
-      "description": "Instructions to your future self, in prose, at most 4000 characters: what to do and whom to tell. It arrives in your session as a household-task block when due; no shell commands are executed by the scheduler. Keep long material (lists, drafts, data) in a file or a memory note and name it here.",
-      "maxLength": 4000
-     }
-    },
-    "required": [
-     "name",
-     "body"
-    ],
-    "additionalProperties": false
-   }
-  },
-  {
-   "name": "cron_update",
-   "description": "Replace all fields (name, body and either at or cron) of your pending task. One-time tasks already dispatched cannot be edited.",
-   "inputSchema": {
-    "type": "object",
-    "properties": {
-     "id": {
-      "type": "string",
-      "description": "Task id returned by cron_create or cron_list"
-     },
-     "revision": {
-      "type": "integer",
-      "description": "Current revision from cron_get/list; stale edits are refused"
-     },
-     "name": {
-      "type": "string",
-      "description": "Short task title, at most 100 characters",
-      "maxLength": 100
-     },
-     "at": {
-      "type": "string",
-      "description": "Future local datetime in the Household timezone, e.g. 2026-11-06T09:00. Read the timezone from cron_list or the session clock."
-     },
-     "cron": {
-      "type": "string",
-      "description": "Repeating five-field cron, e.g. 0 9 * * 1-5. Use instead of at; minimum granularity one minute."
-     },
-     "body": {
-      "type": "string",
-      "description": "Instructions to your future self, in prose, at most 4000 characters: what to do and whom to tell. It arrives in your session as a household-task block when due; no shell commands are executed by the scheduler. Keep long material (lists, drafts, data) in a file or a memory note and name it here.",
-      "maxLength": 4000
-     }
-    },
-    "required": [
-     "id",
-     "revision",
-     "name",
-     "body"
-    ],
-    "additionalProperties": false
-   }
-  },
-  {
-   "name": "cron_delete",
-   "description": "Cancel your pending task. Audit history is retained. Already dispatched runs cannot be recalled; cancelling a repeating task stops future runs.",
-   "inputSchema": {
-    "type": "object",
-    "properties": {
-     "id": {
-      "type": "string",
-      "description": "Task id returned by cron_create or cron_list"
-     },
-     "revision": {
-      "type": "integer",
-      "description": "Current revision from cron_get/list; stale edits are refused"
-     }
-    },
-    "required": [
-     "id",
-     "revision"
-    ],
-    "additionalProperties": false
-   }
-  },
-  {
    "name": "network_list",
    "description": "List the network domains and TCP ports you may currently reach (your workspace's, and your own temporary grants with their addresses and expiry times).",
    "inputSchema": {
@@ -1634,6 +1512,128 @@
       "description": "Parameters matching the operation's schema from operations."
      }
     }
+   }
+  },
+  {
+   "name": "cron_list",
+   "description": "List your own Household scheduled tasks, recent runs and audit history. One Household timezone applies to all tasks; listed timestamps are UTC instants. A received run is queued, delivered means submitted, answered means the turn ended (not a guarantee the task succeeded), failed means delivery/session interrupted. No other bot's tasks are accessible.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "cron_get",
+   "description": "Read one of your Household scheduled tasks.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "Task id returned by cron_create or cron_list"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "cron_create",
+   "description": "Schedule a one-time or repeating message to your own session, persisted by Household across restarts. The clock runs on the host: overdue tasks run once when it returns. No Telegram post or progress message is created. Write body as prose for your future self. Use these tools instead of native cron/loop or shell timers. Use either at, or cron. Missed occurrences coalesce into one catch-up; occurrences while a previous run is unfinished are skipped.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "Short task title, at most 100 characters",
+      "maxLength": 100
+     },
+     "at": {
+      "type": "string",
+      "description": "Future local datetime in the Household timezone, e.g. 2026-11-06T09:00. Read the timezone from cron_list or the session clock."
+     },
+     "cron": {
+      "type": "string",
+      "description": "Repeating five-field cron, e.g. 0 9 * * 1-5. Use instead of at; minimum granularity one minute."
+     },
+     "body": {
+      "type": "string",
+      "description": "Instructions to your future self, in prose, at most 4000 characters: what to do and whom to tell. It arrives in your session as a household-task block when due; no shell commands are executed by the scheduler. Keep long material (lists, drafts, data) in a file or a memory note and name it here.",
+      "maxLength": 4000
+     }
+    },
+    "required": [
+     "name",
+     "body"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "cron_update",
+   "description": "Replace all fields (name, body and either at or cron) of your pending task. One-time tasks already dispatched cannot be edited.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "Task id returned by cron_create or cron_list"
+     },
+     "revision": {
+      "type": "integer",
+      "description": "Current revision from cron_get/list; stale edits are refused"
+     },
+     "name": {
+      "type": "string",
+      "description": "Short task title, at most 100 characters",
+      "maxLength": 100
+     },
+     "at": {
+      "type": "string",
+      "description": "Future local datetime in the Household timezone, e.g. 2026-11-06T09:00. Read the timezone from cron_list or the session clock."
+     },
+     "cron": {
+      "type": "string",
+      "description": "Repeating five-field cron, e.g. 0 9 * * 1-5. Use instead of at; minimum granularity one minute."
+     },
+     "body": {
+      "type": "string",
+      "description": "Instructions to your future self, in prose, at most 4000 characters: what to do and whom to tell. It arrives in your session as a household-task block when due; no shell commands are executed by the scheduler. Keep long material (lists, drafts, data) in a file or a memory note and name it here.",
+      "maxLength": 4000
+     }
+    },
+    "required": [
+     "id",
+     "revision",
+     "name",
+     "body"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "cron_delete",
+   "description": "Cancel your pending task. Audit history is retained. Already dispatched runs cannot be recalled; cancelling a repeating task stops future runs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "Task id returned by cron_create or cron_list"
+     },
+     "revision": {
+      "type": "integer",
+      "description": "Current revision from cron_get/list; stale edits are refused"
+     }
+    },
+    "required": [
+     "id",
+     "revision"
+    ],
+    "additionalProperties": false
    }
   },
   {

@@ -46,6 +46,7 @@ export function v22Database(path: string): ChatRecord[] {
   db.run("DROP TABLE plugins"); // the plugin host's own (P3.4), an optional owner
   db.run("DROP TABLE plugin_pending");
   db.run("DROP TABLE turn_targets"); // the plugin host's turn targets (P5.3b), with their indexes
+  db.run("DROP TABLE turn_events_kept"); // and the turn events it keeps while no one listens (P5.4), with its index
   db.run("DROP TABLE connector_bindings"); // the connectors' bindings (P4.4), an optional owner
   db.run("DROP TABLE connector_pending");
   db.run("DROP TABLE source_houses"); // the credential sources' workspaces (G2), an optional owner
