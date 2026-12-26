@@ -270,7 +270,7 @@ export interface DaemonDeps {
    */
   outbound?: { resolve?: Resolve; dialer?: OutboundDialer; ownAddresses?: () => string[]; origins?: ReadonlyMap<string, OutboundOrigin> };
   plugins?: {
-    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; devicePoll?: number };
+    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; executeDrain?: number; devicePoll?: number };
     /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
     hostEnv?: Readonly<Record<string, string>>;
   };
@@ -1645,6 +1645,7 @@ export async function startDaemon(deps: DaemonDeps) {
         const report = connectorBindings.adopt(records, legacyLists, houses);
         const label = (provider: string) => kinds.find((kind) => kind.provider === provider)?.label ?? provider;
         for (const each of report.adopted) events.info(adoptedLine(label(each.provider), each.account));
+        for (const each of report.left) events.info(`connector ${label(each.provider)}: bot ${each.house}/${each.name} was bound to account ${each.account} in an older Household, but no bot of that name is here now: it is left out`);
         for (const each of report.removed) events.info(`connector ${label(each.provider)}: a connection gone from its list (disconnected in an older Household) has no bots now`);
         for (const each of report.unreadable) events.error(`connector ${label(each.provider)}: its list of connections can't be read (${each.why}): its connections and their bots are left as they were (house doctor)`);
       } catch (error) {

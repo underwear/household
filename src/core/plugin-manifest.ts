@@ -435,6 +435,11 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   // Its id may be the name of one of Household's own tags only when its legacy grant gives it that very tag.
   const keepsTag = context.legacyTag === `household-${id}` && CORE_TAG_NAMES.includes(id) && !RESERVED_NAMES.has(id);
   if ((RESERVED_PLUGIN_IDS.includes(id) && !keepsTag) || context.reservedIds.has(id)) throw new ManifestError(`the id ${id} is reserved for Household`);
+  // A local plugin's tools are `<id>_…`: an id under Household's own names (`household-connectors-google`) would give
+  // them names that pass for Household's. Only these two words: others (a core tool's first word) stay free, so a
+  // plugin loading today never fails after an update adds a tool.
+  const under = context.bundled ? undefined : ["household", "house"].find((prefix) => id.startsWith(`${prefix}-`));
+  if (under !== undefined) throw new ManifestError(`the id ${id} would name its tools as Household's own (${under}_…); choose an id that does not start with ${under}-`);
   // A bundled plugin ships inside Household, so it is always exactly this version: its `engines` (if any) is not
   // checked, and a release never has to move it. A local one says which Household it is made for, and is checked.
   const range = context.bundled ? undefined : engines?.household;

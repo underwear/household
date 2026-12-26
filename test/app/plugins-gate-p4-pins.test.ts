@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { builtDigest, PINNED_WORDS } from "../../src/app/plugin-connectors";
 import { RESTART_DETAIL, pinOf } from "../../src/core/approval-records";
 import { VERSION } from "../../src/app/version";
+import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import type { PluginPendingView } from "../../src/app/plugin-routes";
 import { runPlugins } from "../../src/cli/plugins";
 import { waitFor } from "../helpers";
@@ -241,6 +242,43 @@ test("Lifecycle: the plugin fails to start after a restart: its change can't be 
     await waitFor(() => f.lines.some((line) => line.includes("plugin Ledger plugin (ledger 1.0.0) is on")), WAIT);
     // A fresh card where its last one was, now that it can be decided.
     await waitFor(() => recordOf(f, record.id).cards.some((card) => card.run !== record.run), WAIT);
+    let decided = await decide(f, record.id, record.fingerprint);
+    for (let tries = 0; decided!.status === 409 && tries < 50; tries++) { await Bun.sleep(100); decided = await decide(f, record.id, record.fingerprint); }
+    expect(decided!.status).toBe(200);
+    await waitFor(() => recordOf(f, record.id).state === "done", WAIT);
+    expect(service.sent).toHaveLength(1);
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("Lifecycle: the breaker keeps the plugin failed across starts: its change can't be decided at either (409, its words), no fresh card, never cancelled; turned on again, it is carried over and decided", async () => {
+  const service = new LedgerService();
+  const f = await householdFixture();
+  let daemon = await start(f, service);
+  try {
+    const connection = await connect(f);
+    const { record } = await ask(f, connection, "kept off");
+    await waitFor(() => recordOf(f, record.id).cards.length === 1, WAIT);
+    await daemon.stop();
+    // Household stopped twice soon after starting, each time in the plugin's code: the breaker keeps it off.
+    const marker = new StartMarker(markerPath(f.paths.stateDir));
+    marker.died("ledger");
+    marker.died("ledger");
+    for (const round of [1, 2]) {
+      const seen = f.lines.length;
+      daemon = await start(f, service, {}, "ledger-files-1", true);
+      await waitFor(() => f.lines.slice(seen).some((line) => line.includes("ready, control socket")), WAIT);
+      const plugins = (await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; breaker?: true }[] };
+      expect([round, plugins.plugins.find((each) => each.id === "ledger")]).toEqual([round, expect.objectContaining({ state: "failed", breaker: true })]);
+      const answer = await decide(f, record.id, record.fingerprint);
+      expect([round, answer!.status, JSON.stringify(answer!.body).includes(PINNED_WORDS.notWorking("Ledger"))]).toEqual([round, 409, true]);
+      expect([round, recordOf(f, record.id).state]).toEqual([round, "pending"]);
+      expect(recordOf(f, record.id).cards.filter((card) => card.run !== record.run)).toEqual([]);
+      await daemon.stop();
+    }
+    // Turned on again by the owner: carried over, a fresh card, decided, sent once.
+    daemon = await start(f, service, {}, "ledger-files-1", true);
+    await f.api("POST", "/api/plugins/ledger/enable");
+    await waitFor(() => f.lines.some((line) => line.includes("plugin Ledger plugin (ledger 1.0.0) is on")), WAIT);
     let decided = await decide(f, record.id, record.fingerprint);
     for (let tries = 0; decided!.status === 409 && tries < 50; tries++) { await Bun.sleep(100); decided = await decide(f, record.id, record.fingerprint); }
     expect(decided!.status).toBe(200);
