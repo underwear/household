@@ -65,6 +65,8 @@ export interface AgentView {
   accountSignin: { service: string; connectors: string | null } | null;
   /** Whether its running pet offers a read-only terminal snapshot. */
   terminal?: boolean;
+  /** The fixed command `house bot attach` puts a person into its session with; absent: it has none. */
+  attach?: readonly string[];
   models: readonly string[];
   defaultModel: string;
   dynamicModels?: boolean;

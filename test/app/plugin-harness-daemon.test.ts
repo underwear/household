@@ -90,3 +90,26 @@ test("a plugin harness whose environment sets what it may not is degraded, and n
     await daemon.stop();
   }
 }, 30_000);
+
+test("with its plugin off, a bot added on the harness, or another switched to it, leaves the off bot's lines in household.yaml as they were", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false, input: "", screen: "READY" });
+  echoKey(f.paths.configFile);
+  await f.config.addPet(FIXTURE.house, COUSIN, { title: "Cousin", agent: "echo-harness", key: "echo", model: "echo-2", mode: "free", settings: { voice: "loud" } });
+  await f.config.setPlugin("echo", { enabled: false });
+  /** The cousin's block in household.yaml, as written. */
+  const block = () => /\n( +)cousin:\n(?:\1 +.*\n)+/.exec(readFileSync(f.paths.configFile, "utf8"))![0];
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), echoBundled()] } });
+  try {
+    const before = block();
+    expect(before).toContain("model: echo-2");
+    expect((await f.api("POST", `/api/houses/${FIXTURE.house}/pets`, { name: "newcomer", title: "Newcomer", agent: "echo-harness", key: "echo" }))!.status).toBe(201);
+    expect((await f.api("PATCH", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}`, { agent: "echo-harness", key: "echo" }))!.status).toBe(200);
+    await f.reload();
+    expect(block()).toBe(before);
+    const status = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
+    expect((status.unavailable ?? []).map(({ pet, needs }) => `${pet}: ${needs}`).sort()).toEqual([`${COUSIN}: plugin`, "newcomer: plugin", `${FIXTURE.bot}: plugin`, `${FIXTURE.worker}: plugin`].sort());
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);

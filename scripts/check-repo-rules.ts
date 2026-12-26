@@ -68,6 +68,7 @@
 //     plugin-imports has it) and any `node:` module: it runs in the daemon and in the guest alike;
 //   - in a guest-only file (in the context, not shared), an import of a repository file outside the context, and a
 //     computed `import()` (plugin-imports, which it is not under, would count that);
+//   - a link (symlink) anywhere in the context, or the context itself one;
 //   - in the context's Dockerfiles, a `FROM` without a digest (`@sha256:`; a stage of its own and `scratch` aside) and a
 //     download piped into a shell (`curl … | sh`).
 //
@@ -89,7 +90,7 @@
 //   A call on a parameter or local of the same name doesn't count; the scope walk treats a `var` as scoped to its
 //   block, which only matters for a function-level `var` shadowing a module collection.
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { parseSync } from "oxc-parser";
 import { checkRatchet, runRatchet, type Hit as RatchetHit, type Ratchet, type RatchetRun } from "./ratchet";
@@ -899,14 +900,20 @@ export function collectHits(root: string): Hit[] {
       return [];
     }
   });
-  // The bundled harness plugins' Dockerfiles (plugin-image).
+  // The bundled harness plugins' image folders (plugin-image): no link anywhere in one (it could lead the image's build,
+  // or the daemon's import of a shared file, out of the folder), and their Dockerfiles.
   for (const image of [...(plugins.images?.values() ?? [])].flat()) {
     if (!existsSync(join(root, image.context))) continue;
-    for (const entry of readdirSync(join(root, image.context))) {
-      if (!/^Dockerfile/.test(entry)) continue;
-      const file = `${image.context}/${entry}`;
-      hits.push(...dockerfileHits(file, readFileSync(join(root, file), "utf8")));
-    }
+    if (lstatSync(join(root, image.context)).isSymbolicLink()) { hits.push({ rule: "plugin-image", file: image.context, line: 1, detail: "the image folder is a link" }); continue; }
+    const walk = (rel: string) => {
+      for (const entry of readdirSync(join(root, rel), { withFileTypes: true })) {
+        const path = `${rel}/${entry.name}`;
+        if (entry.isSymbolicLink()) hits.push({ rule: "plugin-image", file: path, line: 1, detail: "a link in the image folder" });
+        else if (entry.isDirectory()) walk(path);
+        else if (rel === image.context && /^Dockerfile/.test(entry.name)) hits.push(...dockerfileHits(path, readFileSync(join(root, path), "utf8")));
+      }
+    };
+    walk(image.context);
   }
   if (errors.length) throw new Error(errors.join("\n"));
   return hits;

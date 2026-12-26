@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { BASELINE_FILE, checkFile, dockerfileHits, NO_PLUGIN_NAMES, pluginNames, runCli, type Hit, type PluginNames } from "../../scripts/check-repo-rules";
 import { tempDir } from "../helpers";
@@ -752,6 +752,9 @@ describe("plugin-image", () => {
     expect(output).toContain("src/plugins/codex/daemon.ts:2  ./image/entrypoint.ts: guest code");
     expect(output).toContain("src/plugins/codex/image/Dockerfile:1  FROM without a digest");
     expect(output).not.toContain("src/plugins/codex/image/entrypoint.ts:");
+    // A link anywhere in the image folder counts: it could lead the build, or the daemon's import, out of it.
+    symlinkSync("/etc", join(root, "src/plugins/codex/image/etc"));
+    expect(runCli([], root).output).toContain("src/plugins/codex/image/etc:1  a link in the image folder");
     const outside = tree({ "src/plugins/codex/package.json": JSON.stringify({ ...manifest, household: { ...manifest.household, provides: { harnesses: [{ name: "x", image: { context: "../elsewhere" } }] } } }) });
     expect(() => pluginNames(outside)).toThrow("a harness's image.context is not a folder inside the plugin");
   });

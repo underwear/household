@@ -392,12 +392,13 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     return input?.kind === "signin" ? { service: input.service, connectors: input.connectors ?? null } : undefined;
   };
   /** The harnesses as the admin shows them, as they are now (a harness plugin turned on or off brings or takes its own). */
-  const agentViews = (setup: SetupCatalog): AgentView[] => [...deps.agents.values()].map(({ name, label, description, accepts, models, defaultModel, modes, settings, providers, listModels, modelOptions, terminalSnapshot }) => ({
+  const agentViews = (setup: SetupCatalog): AgentView[] => [...deps.agents.values()].map(({ name, label, description, accepts, models, defaultModel, modes, settings, providers, listModels, modelOptions, terminalSnapshot, attach }) => ({
     name,
     label,
     description: description ?? null,
     accountSignin: accepts?.flatMap((use) => (use.accountConnectors ? signinOf(setup, use.source) ?? [] : []))[0] ?? null,
     terminal: !!terminalSnapshot,
+    ...(attach ? { attach: [...attach] } : {}),
     models,
     defaultModel,
     dynamicModels: !!listModels,
