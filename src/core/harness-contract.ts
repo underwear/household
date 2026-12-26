@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { AgentModel, KeyKindSpec, ScreenChoice, ScreenDialog, SendResult, SourceUse, Wire } from "./agent";
+import type { AgentModel, CallRecord, KeyKindSpec, ScreenChoice, ScreenDialog, SendResult, SourceUse, Wire } from "./agent";
 import type { AgentEvent } from "./agent-events";
 import type { Allowance } from "./allowance";
 import { DIALOG_LIMITS, type DialogQuestion } from "./dialog";
@@ -315,6 +315,53 @@ export function screenDialogOf(value: unknown): ScreenDialog | undefined {
 
 /** What `screenDialog.choose` gave: anything else `not-taken` (a key may have gone; never pressed again). */
 export const screenChoiceOf = (value: unknown): ScreenChoice => (["taken", "gone", "not-pressed", "not-taken", "fenced"].includes(value as string) ? value as ScreenChoice : "not-taken");
+
+/*
+ * What came of a plugin driver's `send`, `interrupt` or screen-dialog `choose`, decided by core from the call's record of
+ * its commands (`CallRecord`, p6-design.md §2.8, N1): which ones its driver marked as writing to the agent's input, which
+ * were spawned, which were refused (a fence, the activation's end, a backup's freeze). Its own word stands, unless the
+ * record says otherwise:
+ * - a command of it was refused and none that writes was spawned (before the refusal or after it): nothing was typed or
+ *   pressed, whatever it says (but `sent`): `refused` (the messages stay queued), `fenced`;
+ * - one that writes was spawned: what it typed may sit in the agent's input, so it is never typed again: a `refused`
+ *   after a refused command is `stuck`, and a `fenced` is `failed` (`interrupt`) or unknown (`choose`: a throw).
+ * A call cut off (its activation ended, its driver gave no answer in time) or that threw is decided the same way.
+ */
+
+/** Nothing of the call was typed or pressed, and a command of it was refused: how (`frozen`, `fenced`). */
+const untyped = (record: CallRecord) => (record.typed() ? undefined : record.refusedAny());
+
+/** What a plugin's `send` comes to: its result as shaped (`undefined`: it threw), its record. */
+export function sendDecided(result: SendResult | undefined, record: CallRecord): SendResult {
+  // A `sent` stands even then: taken back, a message typed by a command its driver forgot to mark would be typed twice.
+  const refused = result?.status === "sent" ? undefined : untyped(record);
+  if (refused) return { status: "refused", reason: refused === "frozen" ? "its VM is paused for a backup; nothing was typed" : "sending was stopped before anything was typed" };
+  if (result === undefined) return record.typed() ? { status: "stuck", reason: "its harness failed once typing had begun" } : { status: "refused", reason: "its harness failed before anything was typed" };
+  if (result.status === "refused" && record.typed() && record.refusedAny()) return { status: "stuck", reason: `${result.reason} (once typing had begun)` };
+  return result;
+}
+
+/** What a plugin's `send` cut off comes to: refused while nothing was typed; else `stuck`. */
+export const sendCut = (record: CallRecord, why: string): SendResult =>
+  record.typed() ? { status: "stuck", reason: `${why} once typing had begun` } : { status: "refused", reason: `${why} before anything was typed` };
+
+/** What a plugin's `interrupt` comes to (`undefined`: it threw). */
+export function interruptDecided(result: ReturnType<typeof interruptOf> | undefined, record: CallRecord): ReturnType<typeof interruptOf> {
+  if (untyped(record)) return { status: "fenced" };
+  if (result === undefined) return { status: "failed" };
+  if (result.status === "fenced" && record.typed()) return { status: "failed" };
+  return result;
+}
+
+/** What a plugin's `interrupt` cut off comes to: `fenced` while nothing was pressed; else it could not tell (`failed`). */
+export const interruptCut = (record: CallRecord): ReturnType<typeof interruptOf> => (record.typed() ? { status: "failed" } : { status: "fenced" });
+
+/** What a plugin's `choose` comes to (`undefined`: it threw, or was cut off): `fenced` while nothing was pressed; unknown (a throw) once something was. */
+export function choiceDecided(result: ScreenChoice | undefined, record: CallRecord): ScreenChoice {
+  if (untyped(record) || (result === undefined && !record.typed())) return "fenced";
+  if (result === undefined || (result === "fenced" && record.typed())) throw new HouseholdError("its harness stopped while answering the dialog: whether its key was pressed is unknown");
+  return result;
+}
 
 const QUESTION = z.strictObject({ text: z.string().min(1).max(DIALOG_LIMITS.text), options: z.array(z.strictObject({ label: z.string().min(1).max(DIALOG_LIMITS.label), description: z.string().max(DIALOG_LIMITS.description).optional() })).max(DIALOG_LIMITS.options), multiSelect: z.boolean() });
 const DIALOG = z.union([

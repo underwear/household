@@ -44,7 +44,7 @@ import type { AgentAdapter, SubscriptionMarker } from "../core/agent";
 import { describedHarnessProblem } from "../core/harness-contract";
 import type { HarnessDriver } from "../core/plugin";
 import type { InstalledHarness } from "./agents";
-import { composeHarness } from "./plugin-harnesses";
+import { composeHarness, type DriverBounds } from "./plugin-harnesses";
 import { ownAddresses, systemResolve } from "../infra/public-resolve";
 
 /*
@@ -62,6 +62,12 @@ export const DEACTIVATE_TIMEOUT_MS = 5_000;
 export const IN_FLIGHT_WAIT_MS = 5_000;
 /** How long a claimed change's `execute` may still start requests after its plugin is turned off (p4-design.md §2.6). */
 export const EXECUTE_DRAIN_MS = 30_000;
+/**
+ * A harness plugin's errors nothing handled (stray promises) this often within `STRAY_WINDOW_MS` fail it, its bots kept
+ * as they are; fewer only degrade it (p6-design.md §2.10, the breaker).
+ */
+export const STRAY_FAILURES = 5;
+export const STRAY_WINDOW_MS = 10 * 60_000;
 /** Timer callbacks failing this often within `TIMER_WINDOW_MS` make the plugin degraded. */
 const TIMER_FAILURES = 3;
 const TIMER_WINDOW_MS = 10 * 60_000;
@@ -309,6 +315,8 @@ interface Entry {
   activation?: Activation;
   settings: Record<string, unknown>;
   timerFailures: number[];
+  /** A harness plugin's errors nothing handled, when each came (the breaker's window, p6-design.md §2.10); since its activation. */
+  strays?: number[];
   /** Its messenger as core holds it (`messengerOf`): one object for the plugin, across its activations. */
   messenger?: MessengerContribution;
   /**
@@ -494,6 +502,8 @@ export interface PluginHostDeps {
   keptHarnessNames?(): Iterable<string>;
   /** The credential sources a harness may run on the sign-ins of, by id, each with its keys' marker (core's today). */
   harnessSources?(): ReadonlyMap<string, SubscriptionMarker>;
+  /** How long a harness driver's call may go on with none of its commands running (`DRIVER_BOUNDS` by default; tests shorten it). */
+  harnessBounds?: Partial<DriverBounds>;
   /**
    * The connector kinds Household keeps something of, read once at the host's start: a `connector:<kind>` approval, or
    * a `house.connectors.<kind>.v1` list (D15). Each stays reserved for the plugin that provides it (a bundled one, else
@@ -1814,6 +1824,7 @@ export class PluginHost {
     delete entry.reason;
     delete entry.drainFailed;
     delete entry.drainFailing;
+    delete entry.strays;
     this.registered(entry.id);
     this.deps.log.info(`plugin ${entry.label} (${entry.id} ${entry.manifest!.version}) is on`);
     if (activation.connectorsRegistered) { try { this.deps.connectors?.active?.(entry.id); } catch { /* what waits is carried over at its next activation */ } }
@@ -2791,6 +2802,9 @@ export class PluginHost {
           alive: () => gen.alive,
           // Said once per new reason (a launch refused for it comes again at every reload until the plugin changes).
           degrade: (reason) => { if (!gen.alive) return; if (entry.reason !== reason) this.deps.log.warn(`plugin ${entry.label}: harness ${described.name}: ${reason}`); this.degrade(entry, reason); },
+          onEnd: (fn) => gen.onEnd(fn),
+          generation: gen.id,
+          ...(this.deps.harnessBounds ? { bounds: this.deps.harnessBounds } : {}),
         }, context, (source) => markers.get(source), keyNames));
       } catch (error) {
         return { problem: error instanceof HouseholdError ? error.message : this.failureWords(entry, `making its harness ${described.name}`, error) };
@@ -3318,14 +3332,30 @@ export class PluginHost {
 
   /**
    * An error nothing handled that `id`'s frames name, after the start (§3.5), logged by the guard under `ref`
-   * (app/stray-errors.ts): the plugin is failed and turned off; Household runs on.
+   * (app/stray-errors.ts): the plugin is failed and turned off; Household runs on. A harness plugin's only degrades it
+   * (p6-design.md §2.10): its bots work on, since one stray promise (which a bot's payload may provoke) must not stop
+   * them all; the breaker fails it at `STRAY_FAILURES` within `STRAY_WINDOW_MS`, and its bots are kept as they are
+   * (placement's part). Resolves to what it made of the plugin.
    */
-  async strayError(id: string, ref: string | undefined): Promise<void> {
+  async strayError(id: string, ref: string | undefined): Promise<"degraded" | "failed" | undefined> {
     const entry = this.entries.get(id);
-    if (!entry) return;
+    if (!entry) return undefined;
+    const came = `an error nothing handled came from its code${ref ? ` (ref ${ref})` : ""}`;
+    let reason = `${came}; turn it on again to try it once more`;
+    if (entry.manifest?.grants.includes("harness") && (entry.state === "active" || entry.state === "degraded")) {
+      const now = this.now();
+      entry.strays = [...(entry.strays ?? []).filter((at) => now - at < STRAY_WINDOW_MS), now];
+      if (entry.strays.length < STRAY_FAILURES) {
+        this.deps.log.warn(`plugin ${entry.label}: ${came}; it works on, with errors (${STRAY_FAILURES} within ${STRAY_WINDOW_MS / 60_000} minutes turn it off as not working)`);
+        this.degrade(entry, came);
+        return "degraded";
+      }
+      reason = `${STRAY_FAILURES} errors nothing handled came from its code within ${STRAY_WINDOW_MS / 60_000} minutes${ref ? ` (the last: ref ${ref})` : ""}; turn it on again to try it once more`;
+    }
     await this.disable(entry, "failed");
     entry.state = "failed";
-    entry.reason = `an error nothing handled came from its code${ref ? ` (ref ${ref})` : ""}; turn it on again to try it once more`;
+    entry.reason = reason;
+    return "failed";
   }
 
   /**

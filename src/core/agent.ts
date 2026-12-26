@@ -28,10 +28,11 @@ export interface ExecMark { writes?: true }
  * stands (a retry could type twice what may sit in the input). Fail-safe: a refusal of an unmarked command never
  * counts, so a driver that marks nothing keeps its own `stuck`.
  */
-export function sendRecord(exec: Exec): { exec: Exec; retrySafe(): "frozen" | "fenced" | undefined } {
+export function sendRecord(exec: Exec): CallRecord {
   let refused: "frozen" | "fenced" | undefined;
   let typed = false;
   let writing = 0;
+  let cut: "frozen" | "fenced" | undefined;
   const recorded: Exec = async (command, stdin, still, mark) => {
     const writes = mark?.writes === true;
     if (writes) writing++;
@@ -42,22 +43,43 @@ export function sendRecord(exec: Exec): { exec: Exec; retrySafe(): "frozen" | "f
       throw error;
     }
     const unrun = result.fenced === true || result.unrun === true;
+    if (unrun || result.frozen === true) cut ??= result.frozen === true ? "frozen" : "fenced";
     if (writes) { writing--; if (!unrun) typed = true; }
     if (writes && unrun) refused ??= result.unrun ? "frozen" : "fenced";
     return result;
   };
-  return { exec: recorded, retrySafe: () => (typed || writing > 0 ? undefined : refused) };
+  const spawned = () => typed || writing > 0;
+  return { exec: recorded, retrySafe: () => (spawned() ? undefined : refused), typed: spawned, refusedAny: () => cut };
+}
+
+/**
+ * One call's commands as `sendRecord` keeps them: `retrySafe`, as there; `typed`, a command its driver marks as writing
+ * input was spawned (one in flight, or that threw, counting); `refusedAny`, how its first refused command was refused,
+ * whatever its mark: `fenced`, or `frozen` for a backup (before it ran or while it ran).
+ */
+export interface CallRecord {
+  exec: Exec;
+  retrySafe(): "frozen" | "fenced" | undefined;
+  typed(): boolean;
+  refusedAny(): "frozen" | "fenced" | undefined;
 }
 
 /**
  * What a send's outcome is, its commands as `record` kept them: a `stuck` that `retrySafe` allows becomes `refused`
  * (kept, retried), every other result stays as the driver said.
  */
-export function sendOutcome(result: SendResult, record: Pick<ReturnType<typeof sendRecord>, "retrySafe"> | undefined): SendResult {
+export function sendOutcome(result: SendResult, record: Pick<CallRecord, "retrySafe"> | undefined): SendResult {
   const unrun = result.status === "stuck" ? record?.retrySafe() : undefined;
   if (!unrun) return result;
   return { status: "refused", reason: unrun === "frozen" ? "its VM is paused for a backup; nothing was typed" : "sending was stopped before anything was typed" };
 }
+
+/**
+ * Whether two adapters drive an agent the same way: the same harness of the same run of its plugin's code (p6-design.md
+ * §2.8: delivery's box keys its driver by harness and generation); core's own adapters by identity.
+ */
+export const sameDriver = (a: AgentAdapter, b: AgentAdapter): boolean =>
+  a === b || (a.generation !== undefined && a.name === b.name && a.generation === b.generation);
 
 /** A public model picker entry, with the exact id passed back to the agent. */
 export interface AgentModel {
@@ -290,6 +312,11 @@ export interface AgentAdapter {
   readonly name: string;
   /** What people call it: «Claude Code». */
   readonly label: string;
+  /**
+   * A plugin's harness: the run of its plugin's code (its activation's generation) this adapter calls into; another
+   * run's is another driver (`sameDriver`). Absent for core's own.
+   */
+  readonly generation?: number;
   /** What it is in a line, beside its name where a harness is chosen: whose agent, the keys it runs on. */
   readonly description?: string;
   /** The providers setup offers for it, each with its keys pasted in (`core/onboarding.ts`); absent: setup offers none. */

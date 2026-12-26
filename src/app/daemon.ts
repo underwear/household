@@ -3243,8 +3243,13 @@ export async function startDaemon(deps: DaemonDeps) {
     plugins: {
       knows: (id: string) => plugins.knowsFrame(id),
       activeLocal: () => plugins.activeLocal(),
-      /** An error nothing handled that `id`'s code threw: that plugin failed and turned off, on the reload queue. */
-      strayError: (id: string, ref: string | undefined) => { void enqueue(() => plugins.strayError(id, ref)).catch(() => {}); },
+      /**
+       * An error nothing handled that `id`'s code threw: that plugin failed and turned off, on the reload queue (a harness
+       * plugin's only degraded until its breaker trips). A harness plugin failed: a reload, which keeps its bots as they are.
+       */
+      strayError: (id: string, ref: string | undefined) => {
+        void enqueue(() => plugins.strayError(id, ref)).then((made) => { if (made === "failed" && plugins.installedHarnesses().some((each) => each.plugin === id)) retryReload(); }).catch(() => {});
+      },
     },
     async stop() {
       // No sign-in renewal starts from here: the wait below is for those already under way, and nothing would wait for

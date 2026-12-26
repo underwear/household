@@ -10,8 +10,9 @@ import { LEGACY_GRANTS } from "../../src/app/plugins";
 import type { AgentAdapter, Exec } from "../../src/core/agent";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
-import { echoBundled, EchoVm } from "./fixture-harness";
-import { harnessContract, type FakeAgent } from "./harness-contract";
+import { expect, test } from "bun:test";
+import { echoBundled, EchoVm, type EchoBehaviour } from "./fixture-harness";
+import { harnessContract, unmarkedWriters, type FakeAgent } from "./harness-contract";
 
 /* The harness contract suite (./harness-contract.ts) on Claude Code, Codex and the fixture plugin harness Echo. */
 
@@ -85,11 +86,16 @@ function echoAgent(vm: EchoVm): FakeAgent {
 }
 
 /** The Echo harness as core runs it: the fixture plugin turned on in a plugin host, its composed adapter. */
-async function echoHarness(): Promise<AgentAdapter> {
+async function echoHarness(behaviour: EchoBehaviour = {}): Promise<AgentAdapter> {
+  return (await echoHost(behaviour)).agent;
+}
+
+/** The fixture plugin turned on in a plugin host: its harness's composed adapter, and the host (to turn it off). */
+async function echoHost(behaviour: EchoBehaviour = {}): Promise<{ agent: AgentAdapter; host: PluginHost }> {
   const stateDir = tempDir();
   const store = new SqliteStore(":memory:");
   const host = new PluginHost({
-    stateDir, version: "0.24.0", bundled: [echoBundled()], legacy: LEGACY_GRANTS, records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (value) => value,
+    stateDir, version: "0.24.0", bundled: [echoBundled(behaviour)], legacy: LEGACY_GRANTS, records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (value) => value,
     reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], harnesses: knownAgents().keys() }), houses: () => [], ports: new PortBook(),
     marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source.marker])),
@@ -98,8 +104,11 @@ async function echoHarness(): Promise<AgentAdapter> {
   await host.prepare({});
   host.parsed();
   await host.activateAll();
-  return host.harnessAdapters().get("echo-harness")!;
+  return { agent: host.harnessAdapters().get("echo-harness")!, host };
 }
+
+/** An Echo screen with a dialog it answers from the chat. */
+const echoDialog = (fake: FakeAgent) => { const vm = (fake as FakeAgent & { vm: EchoVm }).vm; vm.dialog = { question: "Go on?", options: [{ key: "1", label: "Yes" }, { key: "2", label: "No" }] }; return vm.dialog; };
 
 harnessContract("Claude Code", {
   agent: () => claudeCodeTmux, fake: claudePane, typesThenSubmits: true,
@@ -116,4 +125,13 @@ harnessContract("Echo (a plugin's harness)", {
   agent: echoHarness, fake: () => { const vm = new EchoVm(); return Object.assign(echoAgent(vm), { vm }); }, typesThenSubmits: true,
   models: { own: { provider: "echo", kind: "sign-in", account: "acct-1" }, other: { provider: "echo", kind: "sign-in", account: "acct-2" }, answering: (fake) => { (fake as FakeAgent & { vm: EchoVm }).vm.account = "acct-1"; } },
   payloads: [{ type: "said", text: "hi" }, { type: "started" }],
+  decided: true, choosing: echoDialog,
+  ending: async () => { const { agent, host } = await echoHost(); return { agent, end: () => host.reconcile({ echo: { enabled: false } }) }; },
+});
+
+test("the suite finds a harness that writes without marking it: an Echo whose send marks nothing", async () => {
+  const unmarking = await echoHarness({ driver: (driver) => ({ ...driver, send: (exec: Exec, text: string, canSubmit: () => boolean) => driver.send((command, stdin, still) => exec(command, stdin, still), text, canSubmit) }) });
+  const fake = () => { const vm = new EchoVm(); return Object.assign(echoAgent(vm), { vm }); };
+  expect(await unmarkedWriters(unmarking, fake)).toEqual([["echo", "type"], ["echo", "enter"]]);
+  expect(await unmarkedWriters(await echoHarness(), fake, echoDialog)).toEqual([]);
 });

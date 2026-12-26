@@ -3,7 +3,7 @@ import { parsePlaceKey } from "../core/channels";
 import { effectivePetHome } from "../core/household";
 import { fetched } from "../core/attachment";
 import { block, CLOCK_TAG, tagFreeJson } from "../core/tags";
-import { dialogLimit, sameSubmission, sendOutcome, sendRecord, type Exec, type ScreenDialog, type SendResult } from "../core/agent";
+import { dialogLimit, sameDriver, sameSubmission, sendOutcome, sendRecord, type Exec, type ScreenDialog, type SendResult } from "../core/agent";
 import type { AgentEvent, DialogKind, TurnProgress } from "../core/agent-events";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -706,7 +706,7 @@ export class Delivery {
     try { idle = await agent.isIdle?.(this.execIn(house, pet)) ?? false; } catch { /* unknown: keep waiting */ }
     // Any event while the agent was looked at invalidates that look.
     if (!current()) return;
-    if (blocked() || box.agent !== agent) return this.watchResumed(house, pet, box);
+    if (blocked() || !sameDriver(box.agent, agent)) return this.watchResumed(house, pet, box);
     if (!idle) {
       // Counted from its last sign of life: one that works visibly (its tools' events) is never said to be late.
       if (this.clock.now() - Math.max(box.resumedAt, box.lastEventAt) < RESUMED_SILENT_MS) return this.watchResumed(house, pet, box);
@@ -1226,7 +1226,7 @@ export class Delivery {
     try { idle = await agent.isIdle?.(this.execIn(house, pet)) ?? false; } catch { /* unknown: keep waiting */ }
     // Any event while the terminal was being inspected invalidates that observation.
     if (!current()) return;
-    if (!idle || blocked() || box.agent !== agent) return this.watchCron(house, pet, box);
+    if (!idle || blocked() || !sameDriver(box.agent, agent)) return this.watchCron(house, pet, box);
     const stale = box.awaiting.filter(message => message.origin === "cron");
     const error = "Scheduled turn accounting lost: agent is idle without a correlated completion; task will not be replayed";
     for (const message of stale) {
@@ -1359,7 +1359,7 @@ export class Delivery {
           const agent = box.agent;
           const sessionEpoch = box.sessionEpoch;
           const needsIdle = scheduled.length > 0 || messages.some(m => m.origin === "inbox");
-          const active = () => this.boxes.get(key(house, pet)) === box && box.agent === agent && box.sessionEpoch === sessionEpoch &&
+          const active = () => this.boxes.get(key(house, pet)) === box && sameDriver(box.agent, agent) && box.sessionEpoch === sessionEpoch &&
             !this.paused(key(house, pet)) && !this.restarting.has(key(house, pet)) && !this.heldForRelaunch(key(house, pet)) && !this.deliveryPolicy?.(house, pet).blocked;
           const canWait = () => active() && box.inbox.activity !== "dialog";
           record = sendRecord(this.execIn(house, pet));

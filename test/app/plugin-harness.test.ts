@@ -7,7 +7,8 @@ import { bundledHarnesses } from "../../src/app/plugins";
 import { agentCheck, agentOf, knownAgents, knownCredentialSources, reservedEnvOf, takenProviders } from "../../src/app/agents";
 import { HarnessRegistry } from "../../src/app/harness-registry";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
-import { PluginHost, PortBook } from "../../src/app/plugin-host";
+import { PluginHost, PortBook, STRAY_FAILURES, STRAY_WINDOW_MS } from "../../src/app/plugin-host";
+import type { DriverBounds } from "../../src/app/plugin-harnesses";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import { LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
 import { placedKeyUse, type AgentAdapter, type Exec, type PetContext } from "../../src/core/agent";
@@ -15,7 +16,7 @@ import { PROBE_ACCOUNT } from "../../src/core/harness-contract";
 import type { Household, House, Pet } from "../../src/core/household";
 import type { AgentKey } from "../../src/core/keys";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 import { ECHO_MANIFEST, EchoVm, echoBundled, type EchoBehaviour } from "../plugins/fixture-harness";
 
 /*
@@ -27,9 +28,9 @@ import { ECHO_MANIFEST, EchoVm, echoBundled, type EchoBehaviour } from "../plugi
 const stops: (() => unknown)[] = [];
 afterEach(async () => { for (const stop of stops.splice(0).reverse()) await stop(); });
 
-interface Setup { kept?: string[]; sections?: Record<string, unknown>; bundled?: BundledPlugin[]; local?: (stateDir: string, store: SqliteStore) => void }
+interface Setup { kept?: string[]; sections?: Record<string, unknown>; bundled?: BundledPlugin[]; local?: (stateDir: string, store: SqliteStore) => void; bounds?: Partial<DriverBounds>; now?: () => number; inFlight?: number }
 
-async function harnessHost(behaviour: EchoBehaviour = {}, { kept = [], sections = {}, bundled = [echoBundled(behaviour)], local }: Setup = {}) {
+async function harnessHost(behaviour: EchoBehaviour = {}, { kept = [], sections = {}, bundled = [echoBundled(behaviour)], local, bounds, now, inFlight }: Setup = {}) {
   const stateDir = tempDir();
   const store = new SqliteStore(":memory:");
   stops.push(() => store.close());
@@ -42,6 +43,7 @@ async function harnessHost(behaviour: EchoBehaviour = {}, { kept = [], sections 
     marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     keptHarnessNames: () => kept,
     harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source.marker])),
+    ...(bounds ? { harnessBounds: bounds } : {}), ...(now ? { now } : {}), ...(inFlight === undefined ? {} : { timeouts: { inFlight } }),
   });
   const registry = new HarnessRegistry(knownAgents(), bundled);
   registry.attach({ adapters: () => host.harnessAdapters(), installed: () => host.installedHarnesses() });
@@ -403,4 +405,81 @@ test("its environment is read once: a getter or Proxy that answers otherwise on 
     expect(JSON.stringify(env)).toBe(JSON.stringify({ ...env }));
     expect(host.list()[0]!.state).toBe("active");
   }
+});
+
+// ---- P6.5b: failure semantics (p6-design.md §2.8, §2.10) ------------------------------------------------------------
+
+/** A send whose driver, after `typing` (or not), never settles in its own code. */
+const hanging = (typing: boolean): EchoBehaviour => ({ driver: (driver) => ({ ...driver, send: async (exec: Exec, text: string) => {
+  if (typing) await exec(["echo", "type"], text, undefined, { writes: true });
+  return new Promise(() => {});
+} }) });
+
+test("a driver's send that never settles in its own code is given up after its bound with nothing running: refused when nothing was typed, stuck once something was; the plugin degraded", async () => {
+  for (const typing of [false, true]) {
+    // (A hung call holds its plugin's drain open, within its bound: short here.)
+    const { host, registry } = await harnessHost(hanging(typing), { bounds: { writes: 50 }, inFlight: 20 });
+    const vm = new EchoVm();
+    const result = await registry.agents.get("echo-harness")!.send(vm.exec, "hello", () => true);
+    expect(result).toEqual(typing
+      ? { status: "stuck", reason: "its harness gave no answer in time once typing had begun" }
+      : { status: "refused", reason: "its harness gave no answer in time before anything was typed" });
+    expect(host.list().find((each) => each.id === "echo")).toMatchObject({ state: "degraded", reason: "its send went on for 0 s with nothing running, and was given up" });
+    // Its exec handle is closed: nothing it runs later reaches the VM.
+    expect(vm.calls.map(({ command }) => command.join(" "))).toEqual(typing ? ["echo type"] : []);
+  }
+});
+
+test("its plugin turned off while a driver's send hangs: the send settles at once, decided from what it typed; a stop the same", async () => {
+  for (const typing of [false, true]) {
+    // (Its turning off waits for the hung call within the drain's bound, short here: the send does not wait for that.)
+    const { host, registry } = await harnessHost(hanging(typing), { inFlight: 20 });
+    const vm = new EchoVm();
+    const agent = registry.agents.get("echo-harness")!;
+    const sending = agent.send(vm.exec, "hello", () => true);
+    await waitFor(() => vm.calls.length === (typing ? 1 : 0), 2000);
+    const off = host.reconcile({ echo: { enabled: false } });
+    expect((await sending).status).toBe(typing ? "stuck" : "refused");
+    await off;
+  }
+  const { host, registry } = await harnessHost({ driver: (driver) => ({ ...driver, interrupt: () => new Promise(() => {}) }) }, { inFlight: 20 });
+  const stopping = registry.agents.get("echo-harness")!.interrupt!(new EchoVm().exec, () => true);
+  const off = host.reconcile({ echo: { enabled: false } });
+  expect(await stopping).toEqual({ status: "fenced" });
+  await off;
+});
+
+test("the breaker: a harness plugin's stray errors degrade it and its harness works on; the fifth within ten minutes fails it; turned on again, a new run works", async () => {
+  let clock = 1_000_000;
+  const { host, registry, lines } = await harnessHost({}, { now: () => clock });
+  const vm = new EchoVm();
+  const old = registry.agents.get("echo-harness")!;
+  for (let stray = 1; stray < STRAY_FAILURES; stray++) {
+    expect(await host.strayError("echo", `r${stray}`)).toBe("degraded");
+    clock += 60_000;
+  }
+  expect(host.list().find((each) => each.id === "echo")).toMatchObject({ state: "degraded", reason: "an error nothing handled came from its code (ref r4)" });
+  expect(lines.filter((line) => line.includes("it works on, with errors"))).toHaveLength(STRAY_FAILURES - 1);
+  // Degraded is working: the same adapter, and it sends.
+  expect(registry.agents.get("echo-harness")).toBe(old);
+  expect(await old.send(vm.exec, "still there?", () => true)).toEqual({ status: "sent" });
+  // The oldest leaves the window: four within it still.
+  clock += STRAY_WINDOW_MS - 4 * 60_000 + 30_000;
+  expect(await host.strayError("echo", "r5")).toBe("degraded");
+  expect(await host.strayError("echo", "r6")).toBe("failed");
+  expect(host.list().find((each) => each.id === "echo")).toMatchObject({ state: "failed", reason: `${STRAY_FAILURES} errors nothing handled came from its code within 10 minutes (the last: ref r6); turn it on again to try it once more` });
+  expect(registry.installed()).toEqual([expect.objectContaining({ name: "echo-harness", on: false, failed: true })]);
+  // Its old run refuses: nothing reaches the VM.
+  const before = vm.calls.length;
+  expect((await old.send(vm.exec, "anyone?", () => true)).status).toBe("refused");
+  expect(vm.calls.length).toBe(before);
+  // Turned on again (`house plugin enable`): a new run, its count from nought.
+  host.retry("echo");
+  await host.reconcile({ echo: { enabled: true } });
+  const again = registry.agents.get("echo-harness")!;
+  expect(again).not.toBe(old);
+  expect(again.generation).not.toBe(old.generation);
+  expect(host.list().find((each) => each.id === "echo")?.state).toBe("active");
+  expect(await again.send(vm.exec, "back?", () => true)).toEqual({ status: "sent" });
+  expect(await host.strayError("echo", "r7")).toBe("degraded");
 });
