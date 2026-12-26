@@ -345,3 +345,36 @@ test("an add to a workspace the config doesn't have, or can't be read for, adds 
     expect(k.service.accounts.get("work")).toEqual(["acct-1", "acct-2"]);
   } finally { store.close(); }
 });
+
+test("work asked for a workspace before its deletion and run after it is bound to the instance it was asked for: refused, never applied to what the name is now", async () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const k = kit({ houses: store.sourceHouses });
+    store.sourceHouses.seen("vault", "work", 1);
+    // An add holds the workspace; a deletion, then a removal, are asked behind it.
+    let release!: () => void;
+    k.service.hold = new Promise<void>((resolve) => { release = resolve; });
+    const adding = k.accounts.connect("vault", "work", { fields: { name: "acct-3" } });
+    await Bun.sleep(5);
+    const deleting = k.accounts.exclusive("work", (locked) => locked.deleteWorkspace());
+    const removing = k.accounts.remove("vault", "work", "acct-1", []).catch((error: Error) => error);
+    release();
+    k.service.hold = undefined;
+    await adding;
+    await deleting;
+    expect(((await removing) as Error).message).toBe("workspace work was deleted meanwhile: nothing was done");
+  } finally { store.close(); }
+});
+
+test("an add that outlives its deadline: what it made late is let go before its refusal is answered", async () => {
+  const k = kit({ deadlineMs: 20 });
+  let release!: () => void;
+  k.service.hold = new Promise<void>((resolve) => { release = resolve; });
+  const adding = k.accounts.connect("vault", "work", { fields: { name: "acct-3", secret: SECRET } }).catch((error: Error) => error);
+  await Bun.sleep(40);
+  release();
+  k.service.hold = undefined;
+  expect(((await adding) as Error).message).toBe("did not finish in time");
+  expect(k.service.disconnects).toEqual(["work/acct-3"]);
+  expect(k.service.accounts.get("work")).toEqual(["acct-1", "acct-2"]);
+});
