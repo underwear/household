@@ -287,3 +287,23 @@ test("the deadline covers the body too: one that ignores the abort is cancelled 
   expect(cancelled).toBe(true);
 });
 
+test("an older snapshot's adoption never replaces what a save kept for the config as it is now (GPT re-check 4)", async () => {
+  const s = setup({ "a.example.com": ["93.184.215.10"], "b.example.com": ["93.184.215.30"] });
+  let current = [house(rss("https://b.example.com/rss", "feed"))];
+  const destinations = new InboxDestinations({ owner: s.owner, kind: coreInboxKind, dialer: s.dialer, current: async (work) => work(current) });
+  // A reload's snapshot still holds host A; the owner saves host B meanwhile (classified .30).
+  const stale = [house(rss("https://a.example.com/rss", "feed"))];
+  await destinations.save("home", rss("https://b.example.com/rss", "feed"));
+  // The older snapshot's adoption runs after the save: B's record stands, nothing written for A.
+  s.table["b.example.com"] = ["93.184.215.31"];
+  await destinations.adopt(stale);
+  expect(JSON.parse(s.kv.get("destinations.v1.inbox:home/feed")!)).toMatchObject({ host: "b.example.com", addresses: ["93.184.215.30"] });
+  expect(destinations.view("home", rss("https://b.example.com/rss", "feed"))).toEqual({ state: "classified", class: "public", addresses: ["93.184.215.30"] });
+  // The current snapshot's adoption: B stands as saved, no reclassification without the owner.
+  await destinations.adopt(current);
+  expect(destinations.view("home", rss("https://b.example.com/rss", "feed"))).toEqual({ state: "classified", class: "public", addresses: ["93.184.215.30"] });
+  // And a destination the current config does hold is adopted as before.
+  current = [house(rss("https://a.example.com/rss", "other"))];
+  await destinations.adopt(current);
+  expect(destinations.view("home", rss("https://a.example.com/rss", "other"))).toEqual({ state: "classified", class: "public", addresses: ["93.184.215.10"], adopted: true });
+});

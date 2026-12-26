@@ -2220,80 +2220,21 @@ test("pausing an inbox changes only that and asks nothing of its address: it wor
 });
 
 
-test("a pause acknowledged while its reload waits behind another holds at once: no check starts; the answer says it is still applying (P5.5 re-check)", async () => {
-  let requests = 0;
-  const source = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { requests++; return Response.json({ version: 1, items: [] }); } });
-  try {
-    let s!: ReturnType<typeof setup>;
-    s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ applyWaitMs: 50, inboxesWritten: (house, household, inbox) => s.houseInboxes.written(household.houses.find((each) => each.name === house)!, inbox) }));
-    await s.signIn();
-    const path = "/api/houses/work/inboxes";
-    expect((await s.call("PUT", "/api/houses/work/features", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
-    expect((await s.call("POST", path, { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "http", url: `http://127.0.0.1:${source.port}/events` } })).status).toBe(201);
-    s.houseInboxes.setHouses((await s.store.load()).houses);
-    let release!: () => void;
-    s.holdApply(new Promise<void>((resolve) => { release = resolve; }));
-    const paused = await s.call("PUT", `${path}/feed/enabled`, { enabled: false });
-    expect(paused.status).toBe(200);
-    expect((await paused.json() as WriteView).applying).toBe(true);
-    // The running config still says enabled: no check starts, a manual one is refused.
-    s.houseInboxes.tick();
-    await Bun.sleep(50);
-    expect(requests).toBe(0);
-    expect((await s.call("POST", `${path}/feed/poll`)).status).toBe(400);
-    expect(requests).toBe(0);
-    release();
-  } finally { source.stop(true); }
+test("a pause answered while its reload waits behind another says so (still applying); it takes effect once applied (P5.5)", async () => {
+  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ applyWaitMs: 50 }));
+  await s.signIn();
+  const path = "/api/houses/work/inboxes";
+  expect((await s.call("POST", path, { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } })).status).toBe(201);
+  let release!: () => void;
+  s.holdApply(new Promise<void>((resolve) => { release = resolve; }));
+  const paused = await s.call("PUT", `${path}/feed/enabled`, { enabled: false });
+  expect(paused.status).toBe(200);
+  expect((await paused.json() as WriteView).applying).toBe(true);
+  expect((await s.store.load()).houses.find((house) => house.name === "work")!.inboxes![0]!.enabled).toBe(false);
+  release();
 });
 
-test("one rule for an inbox's hold, whichever write sets enabled; a pause withdraws its queued events at once (P5.5 re-check 2)", async () => {
-  const { inboxStillFor } = await import("../../src/core/house-inboxes");
-  let requests = 0;
-  const source = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { requests++; return Response.json({ version: 1, items: [] }); } });
-  // A bot's queue as Delivery holds it: an event of this inbox, and a chat message; withdrawn by the written config.
-  let queue = [{ origin: "inbox", ref: "house-inbox:feed:e1:sibling" }, { origin: "chat", ref: "chat-1" }];
-  let s!: ReturnType<typeof setup>;
-  try {
-    s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({
-      applyWaitMs: 50,
-      inboxesWritten: (house, household, inbox) => {
-        const written = household.houses.find((each) => each.name === house)!;
-        s.houseInboxes.written(written, inbox);
-        queue = queue.filter((message) => message.origin !== "inbox" || inboxStillFor(written, "sibling", message.ref));
-      },
-    }));
-    await s.signIn();
-    const path = "/api/houses/work/inboxes";
-    expect((await s.call("PUT", "/api/houses/work/features", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
-    const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "http", url: `http://127.0.0.1:${source.port}/events` } };
-    expect((await s.call("POST", path, body)).status).toBe(201);
-    s.houseInboxes.setHouses((await s.store.load()).houses);
-    let release!: () => void;
-    s.holdApply(new Promise<void>((resolve) => { release = resolve; }));
-    // A pause behind a held reload: its queued event withdrawn at once, the chat message kept.
-    expect((await s.call("PUT", `${path}/feed/enabled`, { enabled: false })).status).toBe(200);
-    expect(queue).toEqual([{ origin: "chat", ref: "chat-1" }]);
-    // Then a full edit enabling it, before any reload took the pause: let go; once applied, it runs.
-    const shown = (await (await s.call("GET", path)).json())[0].inbox;
-    expect((await s.call("PUT", `${path}/feed`, { ...shown, enabled: true })).status).toBe(200);
-    release();
-    await waitFor(() => s.applied.length >= 4);
-    s.houseInboxes.setHouses((await s.store.load()).houses);
-    expect((await s.call("POST", `${path}/feed/poll`)).status).toBe(200);
-    expect(requests).toBe(1);
-    // A full edit pausing it, behind a held reload: no tick starts a check while it applies.
-    s.holdApply(new Promise<void>((resolve) => { release = resolve; }));
-    expect((await s.call("PUT", `${path}/feed`, { ...shown, enabled: false })).status).toBe(200);
-    s.houseInboxes.tick();
-    await Bun.sleep(50);
-    expect((await s.call("POST", `${path}/feed/poll`)).status).toBe(400);
-    expect(requests).toBe(1);
-    release();
-  } finally { source.stop(true); }
-});
-
-
-test("an inbox's destination record is written before its config: a record that can't be written refuses the save with nothing changed; a config write failing after leaves it safe, across a restart (P5.5 re-check 3)", async () => {
+test("an inbox's destination record is written inside the config's locked edit, just before the file: a record that can't be written refuses the save with nothing changed; a file write failing after leaves it safe, across a restart (P5.5)", async () => {
   const { InboxDestinations } = await import("../../src/app/inbox-destinations");
   const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
   const { PortBook } = await import("../../src/app/plugin-host");
@@ -2323,13 +2264,18 @@ test("an inbox's destination record is written before its config: a record that 
   expect((await inboxNow()).intervalSeconds).toBe(300);
   expect(store.get("destinations.v1.inbox:work/graf")).toBe(record);
   failing = false;
-  // The config write failing after the record, the same host: the record holds the address just classified.
-  const putInbox = spyOn(s.store, "putInbox").mockRejectedValueOnce(new Error("disk full"));
+  // The config's file write failing after the record (inside the locked edit, every check passed): the same host, the
+  // record holds the address just classified.
+  const failingWrite = (async (_house: string, _input: unknown, _create?: boolean, options?: { beforeWrite?(evidence: { before: string; after: string }): void }) => {
+    options?.beforeWrite?.({ before: "", after: "" });
+    throw new Error("disk full");
+  }) as typeof s.store.putInbox;
+  const putInbox = spyOn(s.store, "putInbox").mockImplementationOnce(failingWrite);
   expect((await s.call("PUT", `${path}/graf`, { ...body, intervalSeconds: 600 })).status).toBe(500);
   expect((await inboxNow()).intervalSeconds).toBe(300);
   expect(JSON.parse(store.get("destinations.v1.inbox:work/graf")!)).toMatchObject({ host: "grafana.lan", addresses: ["192.168.1.21"] });
   // A changed host the same way: the record no longer matches the config, so the inbox waits; across a restart too.
-  putInbox.mockRejectedValueOnce(new Error("disk full"));
+  putInbox.mockImplementationOnce(failingWrite);
   expect((await s.call("PUT", `${path}/graf`, { ...body, source: { kind: "rss", url: "http://grafana2.lan:3000/feed" } })).status).toBe(500);
   expect((await inboxNow()).source).toMatchObject({ url: "http://grafana.lan:3000/feed" });
   expect(inboxDestinations.view("work", await inboxNow())).toEqual({ state: "waiting" });
@@ -2337,43 +2283,18 @@ test("an inbox's destination record is written before its config: a record that 
   putInbox.mockRestore();
 });
 
-test("the inbox hook's failure after the commit never interrupts the route: the save answered, its reload requested (P5.5 re-check 3)", async () => {
-  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxesWritten: () => { throw new Error("a status write failed"); } }));
+test("a write's apply is asked whatever its log line does: a log that refuses it never leaves the change unapplied (GPT re-check 4)", async () => {
+  const s = setup();
   await s.signIn();
-  const path = "/api/houses/work/inboxes";
+  expect((await s.call("POST", "/api/houses/work/inboxes", { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } })).status).toBe(201);
   const before = s.applied.length;
-  expect((await s.call("POST", path, { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } })).status).toBe(201);
-  expect((await s.call("PUT", `${path}/feed/enabled`, { enabled: false })).status).toBe(200);
-  expect(s.applied.length).toBe(before + 2);
-  expect(s.logged.some((line) => line.includes("what holds at once could not be applied"))).toBe(true);
-});
-
-test("a paused inbox removed, or a bot unsubscribed, behind a held reload: nothing of it is checked until the running config takes it (P5.5 re-check 3)", async () => {
-  let requests = 0;
-  const source = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { requests++; return Response.json({ version: 1, items: [] }); } });
+  const info = EventLog.prototype.info;
+  const refusing = spyOn(EventLog.prototype, "info").mockImplementation(function (this: EventLog, line: string) {
+    if (line.startsWith("web: workspace")) throw new Error("disk full");
+    return info.call(this, line);
+  });
   try {
-    let s!: ReturnType<typeof setup>;
-    s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ applyWaitMs: 50, inboxesWritten: (house, household, inbox) => s.houseInboxes.written(household.houses.find((each) => each.name === house)!, inbox) }));
-    await s.signIn();
-    const path = "/api/houses/work/inboxes";
-    expect((await s.call("PUT", "/api/houses/work/features", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
-    for (const name of ["feed", "news"]) expect((await s.call("POST", path, { name, title: name, channel: "100200300", pets: ["sibling"], source: { kind: "http", url: `http://127.0.0.1:${source.port}/${name}` } })).status).toBe(201);
-    s.houseInboxes.setHouses((await s.store.load()).houses);
-    let release!: () => void;
-    s.holdApply(new Promise<void>((resolve) => { release = resolve; }));
-    // feed paused, then removed; news's bot unsubscribed: neither checked by a tick nor by hand while the reload waits.
-    expect((await s.call("PUT", `${path}/feed/enabled`, { enabled: false })).status).toBe(200);
-    expect((await s.call("DELETE", `${path}/feed`)).status).toBe(200);
-    expect((await s.call("PUT", `${path}/news/subscribers/sibling`, { subscribed: false, quiet: false })).status).toBe(200);
-    s.houseInboxes.tick();
-    await Bun.sleep(50);
-    expect((await s.call("POST", `${path}/news/poll`)).status).toBe(400);
-    expect(requests).toBe(0);
-    release();
-    await waitFor(() => s.applied.length >= 6);
-    s.houseInboxes.setHouses((await s.store.load()).houses);
-    // Taken: news runs again, with its written (empty) bots.
-    expect((await s.call("POST", `${path}/news/poll`)).status).toBe(200);
-    expect(requests).toBe(1);
-  } finally { source.stop(true); }
+    expect((await s.call("PUT", "/api/houses/work/inboxes/feed/enabled", { enabled: false })).status).toBe(200);
+    expect(s.applied.length).toBe(before + 1);
+  } finally { refusing.mockRestore(); }
 });

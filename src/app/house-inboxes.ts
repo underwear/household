@@ -15,8 +15,6 @@ import type { InboxDestinations } from "./inbox-destinations";
 export { alertScope, inboxFingerprint } from "./inbox-seam";
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-/** What decides who gets an inbox's events: enabled, its bots and quiet ones ("removed": none of that name). */
-const deliverySignature = (inbox: Pick<HouseInbox, "enabled" | "pets" | "quiet"> | undefined): string => (inbox ? JSON.stringify({ enabled: inbox.enabled, pets: [...inbox.pets].sort(), quiet: [...inbox.quiet].sort() }) : "removed");
 const empty = (fingerprint: string): InboxState => ({ fingerprint, initialized: false, seen: [], pending: [], recent: [], nextCheck: 0, failures: 0 });
 const stateKey = (house: string, name: string) => `house.inboxes.v1.${house}/${name}`;
 
@@ -45,14 +43,6 @@ export class HouseInboxes {
   private readonly noBot = new Map<string, string>();
   /** Set first by `stop`: nothing is checked, admitted or locked any more. */
   private stopped = false;
-  /**
-   * Inboxes written (by the owner's API) in a way the running config may not show yet (its reload still under way),
-   * by what decides who gets their events (`deliverySignature`: enabled, bots, quiet ones; "removed"): each such inbox
-   * neither checked nor delivered from the moment it was written (`written`) until a config taken matches it.
-   */
-  private readonly writtenAs = new Map<string, { signature: string; seq: number }>();
-  /** How many inbox writes were told (`written`): what a reload's read of the config is marked with (`writeMark`). */
-  private writes = 0;
 
   constructor(
     private readonly store: KeyValueStore,
@@ -124,36 +114,8 @@ export class HouseInboxes {
   pausedReason(house: string): string | undefined {
     return this.houses.some(h => h.name === house) ? undefined : this.pausedHouses.get(house)?.reason;
   }
-  /**
-   * Inbox `name` of workspace `house` as written (`house` as written: none of that name when it was removed). Until the
-   * running config takes it, it holds at once whenever its delivery differs from the running config's (paused,
-   * removed, other bots or quiet ones: anything checking it now is stopped); a write the running config already
-   * matches (a title, a resume of an inbox running) holds nothing. Only that inbox: no other is decided by it.
-   */
-  written(house: { name: string; inboxes?: readonly HouseInbox[] }, name: string): void {
-    const key = stateKey(house.name, name);
-    const signature = deliverySignature((house.inboxes ?? []).find((each) => each.name === name));
-    const running = deliverySignature(this.houses.find((each) => each.name === house.name)?.inboxes?.find((each) => each.name === name));
-    const seq = ++this.writes;
-    if (signature === running) { this.writtenAs.delete(key); return; }
-    this.writtenAs.set(key, { signature, seq });
-    this.active.get(key)?.abort();
-  }
-  /** Inbox writes told so far: a reload marks its read of the config with it (`setHouses`' `readAt`). */
-  writeMark(): number { return this.writes; }
-  /** Whether inbox `key` is held as written (`written`): checked and delivered from again once the running config takes it. */
-  private heldAsWritten(key: string): boolean { return this.writtenAs.has(key); }
-  /**
-   * `readAt`: the write mark (`writeMark`) as the config these come from was read: every write told before then is in
-   * it (a hand edit since included), so none holds any more; one told after holds until a config matches or includes it.
-   */
-  setHouses(houses: House[], readAt?: number) {
+  setHouses(houses: House[]) {
     this.houses = houses;
-    // What was written, now in the running config (or in the config it was read from): no longer held here.
-    for (const [key, { signature, seq }] of this.writtenAs) {
-      const found = houses.flatMap((h) => (h.inboxes ?? []).map((i) => ({ key: stateKey(h.name, i.name), inbox: i }))).find((each) => each.key === key);
-      if (deliverySignature(found?.inbox) === signature || (readAt !== undefined && seq <= readAt)) this.writtenAs.delete(key);
-    }
     // Bound to who they are now. A bot held back (its name's earlier deletion still under way) has no incarnation yet:
     // what is polled meanwhile is not delivered to it (it gets the events that come after it is placed).
     this.seam.setHouses(houses);
@@ -352,7 +314,7 @@ export class HouseInboxes {
       if (this.active.size >= 4) return;
       // One waiting for its bot (another reader holds it) is not checked meanwhile: no error, no backoff.
       // One whose kind's provider is off is not checked meanwhile either: its state and pending events wait for it.
-      if (!this.blocked.has(stateKey(house.name, inbox.name)) && inbox.enabled && !this.heldAsWritten(stateKey(house.name, inbox.name)) && this.seam.available(inbox) && this.mayRead(stateKey(house.name, inbox.name), inbox.source) && this.state(house.name, inbox).nextCheck <= this.now() && !this.active.has(stateKey(house.name, inbox.name))) void this.run(house.name, inbox.name).catch(() => {});
+      if (!this.blocked.has(stateKey(house.name, inbox.name)) && inbox.enabled && this.seam.available(inbox) && this.mayRead(stateKey(house.name, inbox.name), inbox.source) && this.state(house.name, inbox).nextCheck <= this.now() && !this.active.has(stateKey(house.name, inbox.name))) void this.run(house.name, inbox.name).catch(() => {});
     }
   }
   async run(house: string, name: string) {
@@ -362,7 +324,6 @@ export class HouseInboxes {
     const inbox = this.config(house, name);
     if (!houseFeatures(this.houses.find(h => h.name === house)!).inboxes) throw new HouseholdError("Inboxes are off in this workspace. Turn them on in Settings.");
     if (!inbox.enabled) throw new HouseholdError("Resume this inbox before polling");
-    if (this.heldAsWritten(stateKey(house, name))) throw new HouseholdError("This inbox's latest settings are still being applied: try again in a moment");
     if (!this.seam.available(inbox)) throw new HouseholdError(`This inbox's source (${inbox.source.kind}) is unavailable now: its settings and events are kept`);
     const key = stateKey(house, name);
     if (this.blocked.has(key)) throw new HouseholdError("Inbox settings are being saved");

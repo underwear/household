@@ -1209,7 +1209,11 @@ export async function startDaemon(deps: DaemonDeps) {
     clock: CLOCK,
   });
   // A kind's description: core's, or the plugin's on that provides it (its destination field, for its inboxes).
-  const inboxDestinations = new InboxDestinations({ owner: ownerDestinations, kind: (kind) => coreInboxKind(kind) ?? plugins.inboxProviders().get(kind)?.described, dialer: deps.outbound?.dialer ?? pinnedDialer(), log: (line) => events.info(line) });
+  const inboxDestinations = new InboxDestinations({
+    owner: ownerDestinations, kind: (kind) => coreInboxKind(kind) ?? plugins.inboxProviders().get(kind)?.described, dialer: deps.outbound?.dialer ?? pinnedDialer(), log: (line) => events.info(line),
+    // An adoption keeps a class only while the config as it is now holds that destination (under its lock, as saves).
+    current: (work) => config.withCurrent((household) => work(household.houses)),
+  });
   const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
@@ -2564,8 +2568,6 @@ export async function startDaemon(deps: DaemonDeps) {
       const before = new Set(deletions.active().map((intent) => intent.id));
       readCount++;
       const readAt = sourceAccounts.readMark();
-      // Inbox writes told before this read are in what it reads (`HouseInboxes.setHouses`' readAt).
-      const inboxWritesRead = houseInboxes.writeMark();
       let { household: written, digest } = await config.loadWithDigest();
       // The workspaces as read now: one gone since the last look marks its sources' accounts gone (an account added
       // since the read began is judged at the next look).
@@ -2909,7 +2911,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const ready = [...await announceStarted(started.filter(still)), ...await pets.awaitReady(resuming)];
       // Complete: nothing of this reload is awaited from here. Its inboxes run as configured, a recovered workspace's
       // too, and what its config no longer has for a bot is withdrawn, before anything is flushed to them (`resume`).
-      houseInboxes.setHouses(running(houses), inboxWritesRead);
+      houseInboxes.setHouses(running(houses));
       houseInboxes.setPaused(pausedInboxes(holding));
       withdrawInboxEvents(running(houses));
       // Their owner destinations, each one no record stands for classified as if saved now (§3.6: at the upgrade, after a
@@ -3082,20 +3084,6 @@ export async function startDaemon(deps: DaemonDeps) {
         crons,
         houseInboxes,
         inboxDestinations,
-        // An inbox write holds at once (p5-design.md §3.4, as reload would apply it): that inbox, written paused,
-        // removed or with other bots, neither checked nor delivered until the running config takes it, and its events
-        // queued for a bot the written config no longer gives them withdrawn. Only that inbox's; and none at all while
-        // its workspace is paused or recovering (its queue is kept until it runs, as its reload keeps it). The hold
-        // first: a withdrawal that fails (a status write) is the reload's to finish, never the route's to fail.
-        inboxesWritten: (house, household, inbox) => {
-          const written = household.houses.find((each) => each.name === house) ?? { name: house, pets: [], inboxes: [] };
-          houseInboxes.written(written, inbox);
-          if (houseInboxes.pausedReason(house) !== undefined || !appliedHousehold?.houses.some((each) => each.name === house)) return;
-          for (const pet of written.pets) {
-            const withdrawn = delivery.withdraw(house, pet.name, (message) => message.origin === "inbox" && message.ref?.split(":")[1] === inbox && !inboxStillFor(written, pet.name, message.ref));
-            if (withdrawn) { try { events.info(`bot ${house}/${pet.name}: ${withdrawn} queued event(s) of inbox ${inbox} withdrawn: no longer for it`); } catch { /* the log refused: withdrawn all the same */ } }
-          }
-        },
         instructions: adminHomes.instructions,
         // Its writes under each workspace's skills lock, which a backup's copy of them takes.
         skills: new HouseSkills(houseSkillsRoot(paths.stateDir), (house, work) => skillLocks.run(house, SKILLS_LOCK, work)),

@@ -21,7 +21,7 @@ export const INBOX_USAGE = `  house inbox ls <workspace>     its inboxes: id, na
   house inbox set <workspace> <id> [<file>]
                                  change it from JSON (as show prints it); a password, token or header value left
                                  empty stays as saved
-  house inbox pause <workspace> <id>   stop checking it; its settings and waiting events stay
+  house inbox pause <workspace> <id>   stop checking and delivering it, once applied; its settings stay
   house inbox resume <workspace> <id>  check it again (its address is checked again first)
   house inbox rm <workspace> <id>   remove it; its history stays
   house inbox run <workspace> <id>  check it now`;
@@ -87,7 +87,7 @@ export async function runInboxes(paths: Paths, command: string | undefined, args
   if ((verb === "pause" || verb === "resume") && house && id && args.length === 3) {
     const answer = await api<WriteView>(paths, "PUT", `${inboxes(house)}/${enc(id)}/enabled`, { enabled: verb === "resume" });
     const pending = answer.applying ? " (saved; Household is still applying it: house status shows when it is done)" : "";
-    if (verb === "pause") say(`inbox ${id} of workspace '${house}' paused: nothing is checked or delivered until it is resumed${pending}`);
+    if (verb === "pause") say(`inbox ${id} of workspace '${house}' paused: once applied, nothing is checked or delivered until it is resumed${pending}`);
     else say(`inbox ${id} of workspace '${house}' resumed${answer.destination ? `; ${destinationWords(answer.destination)}` : ""}${pending}`);
     return true;
   }

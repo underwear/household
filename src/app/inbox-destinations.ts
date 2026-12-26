@@ -7,7 +7,7 @@ import type { DescribedInboxSource } from "../core/plugin";
 import type { SourceFetch } from "../infra/inbox-pollers";
 import type { OutboundDialer } from "../infra/outbound";
 import { ownedFetch, type OwnedTarget } from "./owned-fetch";
-import type { Destination, OwnerDestinations } from "./owner-destinations";
+import type { Destination, DestinationState, OwnerDestinations } from "./owner-destinations";
 
 /*
  * Inboxes' owner destinations (p5-design.md §3.6, P5.5): where each inbox's source reaches, from its kind's described
@@ -30,6 +30,11 @@ export interface InboxDestinationsDeps {
   kind(kind: string): DescribedInboxSource | undefined;
   dialer: OutboundDialer;
   log?(line: string): void;
+  /**
+   * `work` with the workspaces as the config is now, under its lock (`ConfigStore.withCurrent`): what an adoption checks
+   * before it keeps a class, so an older snapshot never replaces what a save kept. None: the snapshot it was given.
+   */
+  current?<T>(work: (houses: readonly House[]) => T): Promise<T>;
 }
 
 export class InboxDestinations {
@@ -107,9 +112,24 @@ export class InboxDestinations {
     }));
     await Promise.all(destinations.map(async (destination) => {
       try {
-        const state = await this.deps.owner.adopt(destination);
+        const state = await this.adoptOne(destination);
         if (state.state === "classified" && state.record.adopted && state.record.class === "local") this.deps.log?.(`${resourceLabel(destination.resource)}: pinned to ${state.record.addresses.join(", ")} (classified at the upgrade)`);
       } catch (error) { this.deps.log?.(`${resourceLabel(destination.resource)}: its address could not be classified (${error instanceof Error ? error.message : "error"})`); }
+    }));
+  }
+
+  /**
+   * `OwnerDestinations.adopt` for one destination, its class kept only while the config as it is now still holds that
+   * very destination (its inbox's host and port): checked under the config's lock, where saves keep theirs.
+   */
+  private adoptOne(destination: Destination): Promise<DestinationState> {
+    const current = this.deps.current;
+    if (!current) return this.deps.owner.adopt(destination);
+    const [house, name] = destination.resource.slice("inbox:".length).split("/") as [string, string];
+    return this.deps.owner.adopt(destination, (write) => current((houses) => {
+      const inbox = houses.find((each) => each.name === house)?.inboxes?.find((each) => each.name === name);
+      const now = inbox && this.reach(house, inbox);
+      if (now && "destination" in now && now.destination.host === destination.host && now.destination.port === destination.port) write();
     }));
   }
 
@@ -148,7 +168,7 @@ export class InboxDestinations {
     return [{
       scheme: scheme ?? "https:", host: destination.host, port: destination.port,
       screen: async (): Promise<Screen> => {
-        if (this.deps.owner.state(destination).state === "unclassified") await this.deps.owner.adopt(destination);
+        if (this.deps.owner.state(destination).state === "unclassified") await this.adoptOne(destination);
         return this.deps.owner.screen(destination);
       },
     }];
@@ -170,7 +190,7 @@ export class InboxDestinations {
     // A URL's still waiting: classified at its request (`targets`' screen), within its deadline and its health
     // check's time, a name that does not resolve then kept waiting. A mailbox's (its helper connects by itself) now.
     if (state.state === "unclassified" && reach.scheme !== undefined) return undefined;
-    if (state.state === "unclassified") state = await this.deps.owner.adopt(destination);
+    if (state.state === "unclassified") state = await this.adoptOne(destination);
     if (state.state === "unclassified") return `${destination.host}: waiting for its address`;
     if (state.state === "unavailable") return `unavailable: ${state.reason}`;
     if (reach.scheme === undefined) {

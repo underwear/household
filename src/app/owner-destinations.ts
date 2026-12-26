@@ -129,7 +129,7 @@ export class OwnerDestinations {
    * - refused by the rule: kept `unavailable`, with the save's words, until the owner saves it again;
    * - a name that does not resolve now: left unclassified, nothing kept; a later call where it resolves classifies it.
    */
-  async adopt(destination: Destination): Promise<DestinationState> {
+  async adopt(destination: Destination, publish: (write: () => void) => void | Promise<void> = (write) => write()): Promise<DestinationState> {
     // Nothing to key a record by (a port or host no record can hold): unavailable, with the same words at every call.
     const unkept = unkeepable(destination);
     if (unkept) return { state: "unavailable", reason: unkept };
@@ -139,18 +139,23 @@ export class OwnerDestinations {
     if (standing.state !== "unclassified") return standing;
     const before = this.deps.kv.get(key);
     const classified = await this.classify(destination.host, destination.port);
-    // Compare and set: whatever changed the record while this resolved (a save, for any host; a forget, with or without
-    // a record before) wins, never overwritten by what the owner did not see.
-    if (this.deps.kv.get(key) !== before || this.generation(destination.resource) !== generation) return this.state(destination);
-    if ("unresolved" in classified) return { state: "unclassified" };
-    const base = { ...destination, savedAt: this.now(), adopted: true as const };
-    if ("refused" in classified) {
-      this.write({ ...base, class: "unavailable", reason: classified.refused });
-      return { state: "unavailable", reason: classified.refused };
-    }
-    const record: ClassifiedRecord = { ...base, class: classified.class, addresses: classified.addresses };
-    if (!this.write(record)) return { state: "unavailable", reason: "its class could not be kept" };
-    return { state: "classified", record };
+    if ("unresolved" in classified) return this.state(destination);
+    // Published through `publish` (the caller's check that the config as it is now still holds this destination, under
+    // the config's lock, which saves write under too: a stale snapshot never replaces what a save kept), and only when
+    // nothing changed the record while this resolved (a save, for any host; a forget, with or without a record before).
+    let outcome: DestinationState | undefined;
+    await publish(() => {
+      if (this.deps.kv.get(key) !== before || this.generation(destination.resource) !== generation) return;
+      const base = { ...destination, savedAt: this.now(), adopted: true as const };
+      if ("refused" in classified) {
+        this.write({ ...base, class: "unavailable", reason: classified.refused });
+        outcome = { state: "unavailable", reason: classified.refused };
+        return;
+      }
+      const record: ClassifiedRecord = { ...base, class: classified.class, addresses: classified.addresses };
+      outcome = this.write(record) ? { state: "classified", record } : { state: "unavailable", reason: "its class could not be kept" };
+    });
+    return outcome ?? this.state(destination);
   }
 
   /** Where a destination stands for the config as it is (no resolving): a record that does not match it, or cannot be read, is void. */
