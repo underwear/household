@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { ConnectorBindings } from "../../src/app/connector-host";
+import { BINDINGS_UNAVAILABLE, ConnectorBindings } from "../../src/app/connector-host";
 import { connectionGone, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS } from "../../src/app/connectors";
 import { mayUse, workspacePets } from "../../src/core/connector-bindings";
 import { CONNECTOR_MARK, legacyConnectorKey } from "../../src/core/connector-lists";
@@ -155,9 +155,13 @@ test("the bindings' owner fails to migrate: Household runs, no bot uses any conn
     } finally { db.close(); }
   };
   block(true);
-  /** The Google accounts the bot may use: none when the tool is not offered at all (its connector refusing every caller). */
+  /**
+   * The Google accounts the bot may use: none when the tool is not offered at all (its connector refusing every caller),
+   * or when it refuses, saying why (Household's records can't be read).
+   */
   const accounts = async () => {
     const answer = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "household_connectors_google_accounts", arguments: {} } });
+    if (answer.result?.isError) return (expect(answer.result.content[0].text).toContain(BINDINGS_UNAVAILABLE), []);
     return answer.result ? JSON.parse(answer.result.content[0].text) as unknown[] : (expect(answer.error?.message).toBe("unknown tool household_connectors_google_accounts"), []);
   };
   let daemon = await f.start();

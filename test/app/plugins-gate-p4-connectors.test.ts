@@ -18,6 +18,7 @@ import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { localPlugin, thisMinor } from "./plugins-gate-fixture";
 import { CONNECTOR_MARK } from "../../src/core/connector-lists";
 import { connectorRecordFindings } from "../../src/app/doctor";
+import { BINDINGS_UNAVAILABLE } from "../../src/app/connector-host";
 import type { StatusReport } from "../../src/app/daemon";
 import { expectOlderReadersBindNoBot, unmarked } from "./connector-list-fixtures";
 import {
@@ -899,8 +900,13 @@ test("Narrowing (M3): a workspace removed with Google on has its accounts forgot
   expect(listOf(g.f, "google").filter((entry) => entry.house === "idle")).toHaveLength(1);
   const seen = g.lines.length;
   expect((await g.f.api("POST", "/api/plugins/google/enable", {}))!.status).toBe(200);
-  // As it is registered (said on), the account is forgotten already.
-  await waitFor(() => g.lines.slice(seen).some((line) => line.includes("plugin Google (google") && line.includes("is on")), GATE_WAIT);
+  // Forgotten as it is registered, before it is said on (a reload's own forgetting would come only after).
+  const on = (line: string) => line.includes("plugin Google (google") && line.includes("is on");
+  const forgotten = (line: string) => line.includes("connector Google: a removed workspace's account was forgotten");
+  await waitFor(() => g.lines.slice(seen).some(on), GATE_WAIT);
+  const after = g.lines.slice(seen);
+  expect(after.findIndex(forgotten)).toBeGreaterThanOrEqual(0);
+  expect(after.findIndex(forgotten)).toBeLessThan(after.findIndex(on));
   expect(listOf(g.f, "google").filter((entry) => entry.house === "idle")).toEqual([]);
   expect(g.f.read((store) => store.connectorBindings.pending("google"))).toEqual([]);
   await daemon.stop();
@@ -1043,13 +1049,22 @@ test("connector-host failed: its migration forced to fail, Household runs; every
   expect(status.state).toBe("running");
   expect(status.connectorRecords?.problem).toBe(words);
   expect(connectorRecordFindings(status).map((finding) => finding.text)).toContainEqual(expect.stringContaining(words));
+  // Each connector's bots are told why, in doctor's words (never as if they were not bound): the plugins' kinds, Email's and
+  // WhatsApp's alike; nothing is asked of any provider.
   for (const [pet, kind, connection, operation, params] of [[A, "google", FIXTURE_CONNECTION, "gmail.messages.list", {}], [B, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" }], [A, "microsoft", MICROSOFT_CONNECTION, "todo.lists.list", {}]] as const) {
-    expect([kind, (await g.request(pet, kind, connection, operation, params)).text]).toEqual([kind, expect.stringContaining("isError")]);
+    expect([kind, (await g.request(pet, kind, connection, operation, params)).text]).toEqual([kind, expect.stringContaining(BINDINGS_UNAVAILABLE)]);
+    expect([kind, (await g.call(pet, `household_connectors_${kind}_accounts`, {})).text]).toEqual([kind, expect.stringContaining(BINDINGS_UNAVAILABLE)]);
   }
-  expect((await g.call(B, "household_connectors_mail_accounts", {})).text).not.toContain(MAIL_CONNECTION);
+  expect((await g.call(B, "household_connectors_mail_accounts", {})).text).toContain(BINDINGS_UNAVAILABLE);
+  expect((await g.call(B, "household_connectors_mail_send_message", { connection: MAIL_CONNECTION, clientRequestId: "records-down", to: ["ann@example.test"], subject: "x", text: "x" })).text).toContain(BINDINGS_UNAVAILABLE);
+  expect((await g.call(A, "household_connectors_whatsapp_accounts", {})).text).toContain(BINDINGS_UNAVAILABLE);
+  expect(g.mail.asked).toEqual([]);
   expect(g.providers.google.calls.concat(g.providers.slack.calls, g.providers.microsoft.calls).filter((call) => !call.url.includes("token"))).toEqual([]);
-  // Reloads succeed (Email's among them), the lists left as 0.21 wrote them.
+  // Reloads succeed (Email's and WhatsApp's among them, none of them failing on a list it may not write), the lists
+  // left as 0.21 wrote them.
   expect(await g.f.reload()).toBeDefined();
+  expect(g.lines.filter((line) => line.includes("is not working"))).toEqual([]);
+  expect(listOf(g.f, "whatsapp")[0]!.pets).toEqual([A]);
   expect(listOf(g.f, "mail")[0]!.pets).toEqual([B]);
   await daemon.stop();
   block(false);

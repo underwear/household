@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import QRCode from "qrcode";
 import type { ConnectorWritePolicy } from "../core/connector-write-policy";
 import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
-import type { ConnectorBindings } from "./connector-host";
+import { BINDINGS_UNAVAILABLE, type ConnectorBindings } from "./connector-host";
 import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import { inboxFileName } from "../core/attachment";
@@ -144,7 +144,9 @@ export class WhatsAppConnectors {
     // A workspace removed takes its accounts along: unlinked from the phone, keys and kept chats deleted.
     for (const c of saved) if (!kept.includes(c)) { this.abort(c.id); void this.forget(c); }
     for (const c of lost) this.abort(c.id);
-    this.write(kept);
+    // Until Household's records can be read and took the older Households' lists in, the list is theirs (its entries may
+    // name bots): left as it is, never written (the guard would refuse it, and the reload with it).
+    if (this.bindings.usable()) this.write(kept);
     for (const [id, p] of this.pairings) if (!houses.some(h => h.name === p.house)) this.drop(id);
     if (!this.started && !this.stopped) {
       this.started = true;
@@ -342,7 +344,10 @@ export class WhatsAppConnectors {
   available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
   private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), this.bots(c), caller.pet); }
+  /** Household's records of who uses each connection read and taken in: else every bot's call is refused, saying why. */
+  private recordsReadable() { if (!this.bindings.usable()) throw new HouseholdError(BINDINGS_UNAVAILABLE); }
   accounts(caller: PetIdentity) {
+    this.recordsReadable();
     return this.read().filter(c => this.usable(caller, c)).map(c => {
       const v = this.view(c);
       return { id: v.id, name: v.name, phone: v.phone, writePolicy: v.writePolicy, link: v.link, needsReconnect: v.needsReconnect, chats: v.chats, messages: v.messages };
@@ -350,6 +355,7 @@ export class WhatsAppConnectors {
   }
   catalog(caller: PetIdentity) { const accounts = this.accounts(caller); return accounts.length ? whatsappCatalog(accounts.some(c => c.writePolicy !== "disabled")) : []; }
   private allowed(caller: PetIdentity, id: string, write = false) {
+    this.recordsReadable();
     const c = this.read().find(c => c.id === id && this.usable(caller, c));
     if (!c) throw new HouseholdError("WhatsApp connection unavailable to this bot");
     if (write && this.policy(c) === "disabled") throw new HouseholdError("This WhatsApp account is read only; the owner can choose Ask me first or Full access in Connectors");
