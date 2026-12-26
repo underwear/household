@@ -164,3 +164,30 @@ test("HouseInboxes reads through the seam: a destination refused stops the poll 
   expect(notices.at(-1)?.text).toContain("can't be reached as it was saved");
   await service.stop();
 });
+
+test("a connection that fails is the source's own failure, said without the address; a rebinding between the screen and the request is the destination's", async () => {
+  const { pollInbox } = await import("../../src/infra/inbox-pollers");
+  const store = new SqliteStore(":memory:");
+  const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"] };
+  let answers = 0;
+  const owner = new OwnerDestinations({ kv: store, resolve: async (host) => { answers++; return table[host]!; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const dialer: OutboundDialer = { fetch: async () => { throw Object.assign(new Error("connect ECONNREFUSED feeds.example.com"), { code: "ECONNREFUSED" }); }, socket: () => { throw new Error("no"); } };
+  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
+  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+  await destinations.save("work", feed);
+  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, pollInbox, () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
+  service.setHouses([work([feed])]);
+  const failed = await service.run("work", "feed");
+  expect(failed.status.error).toBe("Poll failed. Check connection, credentials and source format.");
+  // The name answers public at the screen, then this computer at the request: refused with the owner's words.
+  const rebinding = { before: ["93.184.215.14"], after: ["127.0.0.1"] };
+  answers = 0;
+  table["feeds.example.com"] = rebinding.before;
+  const rebound = new OwnerDestinations({ kv: store, resolve: async () => (answers++ === 0 ? rebinding.before : rebinding.after), own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const again = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, pollInbox, () => Date.now() + 10 ** 9, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: rebound, kind: coreInboxKind, dialer }) });
+  again.setHouses([work([feed])]);
+  const view = await again.run("work", "feed");
+  expect(view.status.error).toBe("feeds.example.com now resolves to an address outside the internet: save the inbox again to check it");
+  await service.stop();
+  await again.stop();
+});

@@ -27,6 +27,9 @@ export interface OwnedLedger {
   refused(): void;
 }
 
+/** A request refused by a rule before anything was dialed (as against a connection that failed): its words name the host. */
+export class OwnedRefused extends HouseholdError {}
+
 /** Headers about the connection rather than the request: never the caller's to set. */
 const HOP_HEADERS = ["host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "trailer"];
 const METHOD = /^[A-Za-z]{1,20}$/;
@@ -42,7 +45,7 @@ const bracketed = (host: string) => (host.includes(":") && !host.startsWith("[")
  * host's redaction of every secret Household knows); its words name the host alone.
  */
 export async function ownedFetch(dialer: OutboundDialer, targets: readonly OwnedTarget[], input: string | URL, init: PluginFetchInit = {}, ledger?: OwnedLedger): Promise<Response> {
-  const refuse = (words: string): never => { ledger?.refused(); throw new HouseholdError(words); };
+  const refuse = (words: string): never => { ledger?.refused(); throw new OwnedRefused(words); };
   const text = typeof input === "string" ? input : input instanceof URL ? input.href : refuse("may reach a URL only (a string or a URL)");
   let url: URL;
   try { url = new URL(text); } catch { return refuse("that is not a URL"); }

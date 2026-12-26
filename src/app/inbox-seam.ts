@@ -7,6 +7,7 @@ import { CORE_INBOX_KINDS, fingerprintInput, parseKindFields, type SourceFields 
 import type { DescribedInboxSource, InboxEnvelope } from "../core/plugin";
 import type { Poller, SourceFetch } from "../infra/inbox-pollers";
 import type { InboxDestinations } from "./inbox-destinations";
+import { OwnedRefused, type OwnedTarget } from "./owned-fetch";
 import { inboxMasks, ingestItem, remaskItem, type InboxMasks } from "./inbox-masking";
 
 /*
@@ -30,7 +31,8 @@ export interface SourceProvider {
   owner: string;
   described: DescribedInboxSource;
   poll(source: SourceFields, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name: string, scope: string, get?: SourceFetch): Promise<unknown>;
-  test?(source: SourceFields, signal: AbortSignal, name: string, get?: SourceFetch): Promise<unknown>;
+  /** `draft`: a plugin provider's draft destination for this call alone (its `fetchOwned` reaches it while the call runs). */
+  test?(source: SourceFields, signal: AbortSignal, name: string, get?: SourceFetch, draft?: readonly OwnedTarget[]): Promise<unknown>;
   lease?(source: SourceFields, signal: AbortSignal, waiting: (holder: string) => void): Promise<(() => void) | undefined> | null;
 }
 
@@ -201,11 +203,13 @@ export class InboxSeam {
     const screened = await targets[0]!.screen();
     if ("refused" in screened) throw new InboxDestinationError(screened.refused);
     const get = destinations.fetchFor(targets);
-    // Its words reach the owner as they are (they name the host only); a source's own errors stay its own.
+    // A refusal by the screen reaches the owner in its words (they name the host only, which bots never get: their
+    // notice says only that it can't be reached as saved). A connection that failed stays the source's own failure,
+    // said as the pollers always said it, without the address.
     return async (url, init) => {
       try { return await get(url, init); } catch (error) {
-        if (init.signal.aborted) throw error;
-        throw new InboxDestinationError(error instanceof Error ? error.message : "the inbox's address can't be reached");
+        if (error instanceof OwnedRefused && !init.signal.aborted) throw new InboxDestinationError(error.message);
+        throw error;
       }
     };
   }
@@ -225,6 +229,21 @@ export class InboxSeam {
     return { ...result, items: result.items.map((item) => ingestItem(item, masks)) };
   }
 
+  /**
+   * The owner destinations a provider of `kinds` may reach (its `ctx.net.fetchOwned`, p5-design.md §3.6 step 2): the
+   * addresses of the enabled inboxes of those kinds in running workspaces whose inboxes are on, each screened by its
+   * class at each request. None without destinations.
+   */
+  ownedTargets(kinds: readonly string[]): OwnedTarget[] {
+    const destinations = this.deps.destinations;
+    if (!destinations) return [];
+    return this.houses.filter((house) => inboxesSwitch(house)).flatMap((house) => (house.inboxes ?? []).flatMap((inbox) => {
+      if (!inbox.enabled || !kinds.includes(inbox.source.kind)) return [];
+      const targets = destinations.targets(house.name, inbox);
+      return "refused" in targets ? [] : targets;
+    }));
+  }
+
   /** The consumer's poll of an inbox by its name (`ctx.inbox.poll`): the one configured now, enabled, its workspace's inboxes on. */
   async poll(house: string, name: string, cursor: string | undefined, signal: AbortSignal): Promise<PollResult> {
     const inbox = this.readable(house, name);
@@ -239,7 +258,14 @@ export class InboxSeam {
     const masks = this.masks(draft);
     if (this.deps.destinations && house === undefined) throw new HouseholdError("A test names its workspace");
     const get = provider.owner === "core" && house !== undefined ? await this.fetchOf(house, draft, true) : undefined;
-    const raw = provider.test ? await provider.test(source, signal, draft.title, get) : await provider.poll(source, undefined, "new", signal, draft.title, "", get);
+    // A plugin's kind: its draft's destination classified for this call alone, carried in the call (its fetchOwned's).
+    let targets: readonly OwnedTarget[] | undefined;
+    if (provider.owner !== "core" && house !== undefined && this.deps.destinations) {
+      const classified = await this.deps.destinations.draft(house, draft);
+      if ("refused" in classified) throw new InboxDestinationError(classified.refused);
+      targets = classified;
+    }
+    const raw = provider.test ? await provider.test(source, signal, draft.title, get, targets) : await provider.poll(source, undefined, "new", signal, draft.title, "", get);
     const result = pollResultSchema.parse(raw);
     return { ...result, items: result.items.map((item) => ingestItem(item, masks)) };
   }

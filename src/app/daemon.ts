@@ -1195,7 +1195,8 @@ export async function startDaemon(deps: DaemonDeps) {
     ports: () => householdPorts(ports, () => [...(deps.network.interceptorPorts?.() ?? []), ...previews.ports()])(),
     clock: CLOCK,
   });
-  const inboxDestinations = new InboxDestinations({ owner: ownerDestinations, kind: coreInboxKind, dialer: deps.outbound?.dialer ?? pinnedDialer(), log: (line) => events.info(line) });
+  // A kind's description: core's, or the plugin's on that provides it (its destination field, for its inboxes).
+  const inboxDestinations = new InboxDestinations({ owner: ownerDestinations, kind: (kind) => coreInboxKind(kind) ?? plugins.inboxProviders().get(kind)?.described, dialer: deps.outbound?.dialer ?? pinnedDialer(), log: (line) => events.info(line) });
   const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
@@ -1207,6 +1208,8 @@ export async function startDaemon(deps: DaemonDeps) {
   }, {
     // Core's own kinds reach their owner destinations screened and pinned (p5-design.md §3.6, PB2).
     destinations: inboxDestinations,
+    // The kinds the plugins on provide (p5-design.md §3.7 b): their sources read through the same seam.
+    plugins: () => plugins.inboxProviders(),
   });
   const crons = deps.crons ? new Crons(deps.crons, delivery,
     // Its tasks are its own while it is configured, unavailable too; they fire only while it is placed (they wait).
@@ -1373,6 +1376,9 @@ export async function startDaemon(deps: DaemonDeps) {
     ports, marker: pluginMarker, loader: deps.plugins?.loader ?? loadLocalPlugin,
     // The one lock per messenger bot, shared with core's readers (an inbox on the same bot): plugins' `ctx.messenger`.
     reservations,
+    // Core's inbox seams (p5-design.md §3.7): the consumer side for `ctx.inbox` (registry grant inbox-delivery), and the
+    // owner destinations of a provider's kinds for its `ctx.net.fetchOwned` (grant owner-outbound).
+    inboxes: houseInboxes.seam,
     ...(deps.plugins?.storage ? { storage: deps.plugins.storage } : {}),
     // A plugin's deleted bots' data, drained through its hook as it is turned on and at each reload while it is on:
     // into the archive each row names (a new one of the name when that was moved or deleted since its deletion ended).
