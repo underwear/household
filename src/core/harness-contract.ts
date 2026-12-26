@@ -4,12 +4,12 @@ import type { AgentEvent } from "./agent-events";
 import type { Allowance } from "./allowance";
 import { DIALOG_LIMITS, type DialogQuestion } from "./dialog";
 import { HouseholdError } from "./errors";
-import { coreVariable, credentialOrEndpointName, HARNESS_ENV_NAME } from "./harness-env";
+import { coreVariable, credentialOrEndpointName, envSnapshot, HARNESS_ENV_NAME } from "./harness-env";
 import type { Endpoint } from "./network-policy";
 import { parseOutboundEntry } from "./outbound";
 import type { DescribedHarness, HarnessWire } from "./plugin";
 import type { ManifestHarness } from "./plugin-manifest";
-import { keyHelp, providerSetups } from "./setup-text";
+import { hostLike, keyHelp, plainWordsProblem, providerSetups } from "./setup-text";
 
 /*
  * The harness contract's checks (p6-design.md §2.2–§2.4): what a plugin's `describe` gives of a harness, against its
@@ -17,8 +17,11 @@ import { keyHelp, providerSetups } from "./setup-text";
  * answer of which came through the bot's VM (untrusted), shaped before core uses it. Pure.
  */
 
-/** The account a source use's `env` is asked with at describe, to see its placeholders' names and shapes. */
-export const PROBE_ACCOUNT = "household-probe-account";
+/**
+ * The account a source use's `env` is asked with at describe, to see its placeholders' names and shapes. It holds no
+ * `household`, so a use whose only placeholder is the account is refused there (it would hold none for a real account).
+ */
+export const PROBE_ACCOUNT = "probe-acct-7f3c";
 
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 const isText = (value: unknown, max: number): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= max && !UNPRINTABLE.test(value);
@@ -52,6 +55,12 @@ const HOUSEHOLD_PREFIX = "HOUSEHOLD_";
 const LITERAL = /^[\x20-\x7e]{1,256}$/;
 /** A run that reads as a token or an encoded secret: a fixed literal holds none. */
 const TOKEN_RUN = /[A-Za-z0-9_+/=-]{24,}/;
+/**
+ * Names that say where requests go (`…_BASE_URL`, `…_ENDPOINT`, `…_URL`, `…_HOST`, `…_BASE`): no key env sets one, as a
+ * placeholder or a literal. A value merely holding `household` is a placeholder to these checks, so only the name can
+ * keep a key's env from pointing its bot elsewhere.
+ */
+const ENDPOINT_NAME = /(?:^|_)(?:BASE_URL|API_BASE|API_URL|ENDPOINT|URL|HOST|BASE)$/i;
 
 /**
  * What a key's env is checked against beyond its names' syntax (p6-design.md A.1): where its names may start, and what
@@ -85,12 +94,14 @@ export function keyEnvProblem(env: unknown, rules: KeyEnvRules, account?: string
     if (coreVariable(name)) return `its env names ${name}, which Household sets itself (or which steers its bots' traffic)`;
     // Key env is merged after a workspace's secrets: a name a secret could take would quietly replace its placeholder.
     if (!name.startsWith(HOUSEHOLD_PREFIX) && !rules.prefixes.some((prefix) => name.startsWith(prefix))) return `its env names ${name}, which starts with none of its manifest's reservedEnv prefixes${rules.prefixes.length ? ` (${rules.prefixes.join(", ")})` : ""} nor ${HOUSEHOLD_PREFIX}: a workspace secret could take that name`;
+    if (ENDPOINT_NAME.test(name)) return `its env names ${name}, which says where requests go: a key's env never does, placeholder or not`;
     if (typeof value !== "string" || value.length === 0 || value.length > 4096 || UNPRINTABLE.test(value)) return `its env's ${name} is not printable text of at most 4096 characters`;
     if (isPlaceholder(value, account)) continue;
     // A fixed literal, then: it says which kind of key the placeholder beside it stands for.
     if (credentialOrEndpointName(name)) return `its env's ${name} reads as a key, a token or where requests go, so it holds a placeholder (the word household): a key's value never goes into a bot`;
     if (!LITERAL.test(value)) return `its env's ${name} is a fixed literal, so short printable ASCII (at most 256 characters)`;
     if (rules.kinds.some((kind) => fitsKeyShape(kind, value)) || rules.markers.some((prefix) => value.startsWith(prefix)) || TOKEN_RUN.test(value)) return `its env's ${name} looks like a key or a token, which a fixed literal may not`;
+    if (value.includes("://") || hostLike(value)) return `its env's ${name} names an address or a host, which a fixed literal may not`;
     literals?.set(name, value);
   }
   if (!entries.some(([, value]) => typeof value === "string" && /household/i.test(value))) return "its env holds no placeholder (a value with the word household), so the key would go nowhere";
@@ -141,6 +152,9 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
   const harness = value as unknown as DescribedHarness;
   const hosts = new Set(manifest.wire);
   if (!isText(harness.label, 60)) return say("its label is printable text of at most 60 characters");
+  // Its label and its kinds' names go into a key's problem (`keyProblemOf`), which can reach a chat as text.
+  const labelWords = plainWordsProblem(harness.label, { code: false });
+  if (labelWords) return say(`its label ${labelWords}`);
   if (!isOptionalText(harness.description, 400)) return say("its description is printable text of at most 400 characters");
   if (!absolutePath(harness.home)) return say("its home is an absolute path in the guest, without ..");
   const files: unknown = harness.files;
@@ -181,8 +195,13 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
     if (!isRecord(kind)) return say(`${at} is not one`);
     if (typeof kind.provider !== "string" || !manifest.providers.includes(kind.provider)) return say(`${at} is of a provider its manifest does not take`);
     if (!isText(kind.kind, 40)) return say(`${at}'s kind is what people call it, at most 40 characters`);
+    const kindWords = plainWordsProblem(kind.kind, { code: false });
+    if (kindWords) return say(`${at}'s kind ${kindWords}`);
     const match: unknown = kind.match;
     if (!isRecord(match) || typeof match.prefix !== "string" || match.prefix.length < 3 || match.prefix.length > 40 || !/^[\x21-\x7e]+$/.test(match.prefix)) return say(`${at} matches values by a prefix of 3 to 40 printable characters`);
+    // A key's opening characters, shown as they are in its problem: never markup, an address, a mention or a host.
+    const prefixWords = plainWordsProblem(match.prefix, { code: false });
+    if (prefixWords) return say(`${at}'s prefix ${prefixWords}`);
     for (const bound of ["minLength", "maxLength"] as const) if (match[bound] !== undefined && (!Number.isInteger(match[bound]) || (match[bound] as number) < 1 || (match[bound] as number) > 10_000)) return say(`${at}'s ${bound} is a whole number from 1 to 10000`);
     if (kind.help !== undefined) {
       const help = keyHelp(kind.help, `${where}: ${at}'s help`);
@@ -202,12 +221,16 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
       const at = `its use of credential source ${use.source.slice(0, 40)}`;
       if (!sources.has(use.source)) return say(`${at}: this Household has no such credential source`);
       if (!isText(use.kind, 40)) return say(`${at}: its kind is what people call it, at most 40 characters`);
+      const useWords = plainWordsProblem(use.kind, { code: false });
+      if (useWords) return say(`${at}: its kind ${useWords}`);
       if (use.withoutToken !== "empty" && use.withoutToken !== "refuse") return say(`${at}: its withoutToken is empty or refuse`);
       if (use.accountConnectors !== undefined && typeof use.accountConnectors !== "boolean") return say(`${at}: its accountConnectors is true or false`);
       if (!isFn(use.env)) return say(`${at}: its env is a function of the account`);
       // Asked once, here (a throw is the caller's to catch): its names and literals are kept from this answer, never
       // asked again.
-      const probed: unknown = (use.env as (account: string) => unknown)(PROBE_ACCOUNT);
+      // Read once into a plain copy: what is checked is what its names and literals are kept from.
+      const given: unknown = (use.env as (account: string) => unknown)(PROBE_ACCOUNT);
+      const probed = envSnapshot(given);
       const literals = new Map<string, string>();
       const problem = keyEnvProblem(probed, rules, PROBE_ACCOUNT, literals) ?? wireProblem(use.wire, hosts) ?? wireProblem(use.connectorWire, hosts, true);
       if (problem) return say(`${at}: ${problem}`);
@@ -268,8 +291,8 @@ export interface HarnessKeys {
  * Why a source use's env for a real account does not hold, against what its check saw (`literals`: the probe's fixed
  * literals, by name), as the rest of a sentence about its placeholders (its separator included); undefined when it holds.
  */
-function accountEnvProblem(given: unknown, account: string, names: ReadonlySet<string>, literals: ReadonlyMap<string, string>): string | undefined {
-  if (!isRecord(given)) return ": its env is not a map of variables";
+function accountEnvProblem(given: Record<string, unknown> | undefined, account: string, names: ReadonlySet<string>, literals: ReadonlyMap<string, string>): string | undefined {
+  if (!given) return ": its env is not a map of variables";
   const entries = Object.entries(given);
   if (entries.length === 0 || entries.length > 8) return ": its env names 1 to 8 variables";
   for (const [name, value] of entries) {
@@ -300,10 +323,11 @@ export function harnessKeys(harness: DescribedHarness, declared: DeclaredKeyEnv)
   const accepts = (harness.accepts ?? []).map((use) => ({
     source: use.source, kind: use.kind, withoutToken: use.withoutToken,
     env: (account: string) => {
-      const given: unknown = use.env(account);
+      // Read once into a plain copy (a getter or a Proxy gets no second say): what is checked is what is returned.
+      const given = envSnapshot(use.env(account));
       const problem = accountEnvProblem(given, account, declared.names, declared.literals.get(use.source) ?? new Map());
       if (problem) throw new HouseholdError(`${harness.label}'s placeholders for this sign-in${problem}`);
-      return Object.fromEntries(Object.entries(given as Record<string, string>));
+      return given as Record<string, string>;
     },
     wire: wireOf(use.wire), ...(use.connectorWire ? { connectorWire: wireOf(use.connectorWire) } : {}),
     ...(use.accountConnectors === undefined ? {} : { accountConnectors: use.accountConnectors }),

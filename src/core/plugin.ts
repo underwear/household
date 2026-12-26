@@ -183,7 +183,8 @@ export interface HarnessWire { target: string; header: "authorization" | "x-api-
  * A literal credential a harness runs on, told by the shape of its value (core matches it): what people call it, the
  * placeholders its bot holds instead (each containing `household`) and fixed literals beside them, and where the
  * gateway puts the real value. Every name of its `env` starts with one of its manifest's `reservedEnv` prefixes or with
- * `HOUSEHOLD_`; a literal never under a name that reads as a key, a token or an endpoint, and never looking like a key.
+ * `HOUSEHOLD_`, and none says where requests go (`…_URL`, `…_HOST`, `…_BASE`); a literal never under a name that reads
+ * as a key or a token, and never looking like a key, a token, an address or a host.
  */
 export interface HarnessKeyKind {
   /** One of its manifest's `providers`. */

@@ -390,7 +390,13 @@ value, and a few words of `help` on where such a key comes from) and its uses of
 source's marker, the placeholders for an account, the wire, what its bots do without a token). Beside its placeholders a
 kind or a use may hold fixed literals that say which kind of key the placeholder stands for (Claude's sign-in scopes,
 Codex's `HOUSEHOLD_CODEX_AUTH=apiKey`). A key's problem is always core's words (`keyProblemOf`): each source it accepts
-with `house key signin <source> <name>`, each kind with its prefix and help. Core's `matchKey` turns a key into its `KeyUse` from these; no harness code sees a
+with `house key signin <source> <name>`, each kind with its prefix and help.
+
+Threat note (T4, key env): the literal guards (no key-, token- or host-like literal) catch mistakes, not a plugin
+written to evade them: any value holding the word `household` counts as a placeholder and skips them. What holds
+regardless is that a key's value never reaches harness code (D4), that the gateway swaps a value only on the declared
+wire targets, and that no key-env name may say where requests go, placeholder or not, so key env can't point a bot
+elsewhere. Core's `matchKey` turns a key into its `KeyUse` from these; no harness code sees a
 key's value, and model discovery (`listModels`) is told only the key's provider, kind and account. Other harness
 specifics are declared the same way rather than branched on in core: the environment variable prefixes it keeps for
 itself (`reservedEnv`, which no workspace secret may take), its own transport envelope around an accepted prompt
@@ -405,10 +411,12 @@ A bundled plugin may provide harnesses too (grant `harness`, p6-design.md §2; P
 its `reservedEnv`); `describe` gives the static half (`DescribedHarness`, `core/plugin.ts`: what the config check and
 placement read), `activate` the driver (`HarnessDriver`). The plugin host checks both (`core/harness-contract.ts`:
 every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
-that reads as no key, token or endpoint, short ASCII and shaped like no key, marker or token, at least one placeholder
-per kind and use, a source use's literal the same for every account; every key-env name under the harness's own
-`reservedEnv` prefixes or `HOUSEHOLD_`; setup prefixes of 3 characters at least overlapping a kind's; `help` plain words
-with inline code and no host outside it; setup words printable with https links only) and
+that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one
+placeholder per kind and use, a source use's literal the same for every account; no key-env name that says where
+requests go (`…_URL`, `…_HOST`, `…_BASE`, `…_ENDPOINT`), placeholder or not; every key-env name under the harness's own
+`reservedEnv` prefixes or `HOUSEHOLD_`; setup prefixes of 3 characters at least overlapping a kind's; its label, kinds'
+names and prefixes plain words, and `help` plain words with inline code, no host or mention outside it; setup words
+printable with https links only) and
 composes them into an `AgentAdapter` (`app/plugin-harnesses.ts`): each call runs as the plugin's code under its
 activation, every `Exec` it is given is bound to that activation (fenced once it ends), what it gives back is shaped
 before core reads it, and its `env` is checked (`core/harness-env.ts`: no proxy variable, no name core sets, no key

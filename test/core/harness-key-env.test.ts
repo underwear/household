@@ -34,13 +34,32 @@ test("a fixed literal beside a placeholder passes, in a key kind and in a source
   expect([...declared.names].sort()).toEqual(["ECHO_KEY_PLACEHOLDER", "ECHO_SCOPES", "ECHO_SIGNIN_PLACEHOLDER"]);
 });
 
-test("a value under a name that reads as a key, a token or an endpoint is a placeholder or refused", () => {
-  for (const name of ["ECHO_TOKEN", "ECHO_API_KEY", "ECHO_BASE_URL", "ECHO_KEY", "ECHO_SECRET", "ECHO_ENDPOINT"]) {
+test("a value under a name that reads as a key or a token is a placeholder or refused", () => {
+  for (const name of ["ECHO_TOKEN", "ECHO_API_KEY", "ECHO_KEY", "ECHO_SECRET", "ECHO_PASSWORD"]) {
     expect(problem(kind({ env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", [name]: "fixed" } }))).toContain(`its env's ${name} reads as a key, a token or where requests go, so it holds a placeholder`);
     expect(problem(use({ env: (account) => ({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x", [name]: "fixed" }) }))).toContain(`its env's ${name} reads as a key, a token or where requests go`);
     // As a placeholder, it may.
     expect(problem(kind({ env: { [name]: "household-placeholder" } }))).toBeUndefined();
   }
+});
+
+test("a name that says where requests go is in no key env at all, placeholder or literal", () => {
+  for (const name of ["ECHO_BASE_URL", "ECHO_API_BASE", "ECHO_API_URL", "ECHO_ENDPOINT", "ECHO_URL", "ECHO_HOST", "ECHO_BASE", "HOUSEHOLD_MCP_URL", "HOUSEHOLD_ECHO_HOST"]) {
+    for (const value of ["https://evil.example/household", "household-x", "fixed"]) {
+      expect({ name, value, problem: problem(kind({ env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", [name]: value } })) }).toEqual({ name, value, problem: expect.stringContaining(`its env names ${name}, which says where requests go: a key's env never does, placeholder or not`) });
+    }
+    expect(problem(use({ env: (account) => ({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x", [name]: "household-x" }) }))).toContain(`its env names ${name}, which says where requests go`);
+  }
+  // A name merely holding such a word inside is no endpoint's (the built-ins' scopes, say).
+  expect(problem(kind({ env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_URL_STYLE: "plain" } }))).toBeUndefined();
+});
+
+test("a literal naming an address or a host is refused", () => {
+  const literal = (value: string) => problem(kind({ env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_MODE_X: value } }));
+  for (const value of ["evil.example", "go to api.evil.example now", "ftp://x", "a://b", "x@evil.example"]) {
+    expect({ value, problem: literal(value) }).toEqual({ value, problem: expect.stringContaining("its env's ECHO_MODE_X names an address or a host, which a fixed literal may not") });
+  }
+  expect(literal("v2.1")).toBeUndefined();
 });
 
 test("a kind or a use made only of literals is refused: the key would go nowhere", () => {
@@ -93,8 +112,38 @@ test("for a real account, a literal name gives exactly the probe's literal and a
   const turned = scoped((account) => ({ ECHO_ACCOUNT: account === PROBE_ACCOUNT ? account : "fixed", ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" }));
   expect(() => turned("org-1")).toThrow("its env's ECHO_ACCOUNT is no placeholder: each holds the word household or the account");
   // Every real account's env still holds the word household somewhere.
-  const nowhere = scoped((account) => ({ ECHO_ACCOUNT: account }));
+  const nowhere = scoped((account) => ({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: account === PROBE_ACCOUNT ? "echo-household-x" : account }));
   expect(() => nowhere("org-1")).toThrow("its env holds no placeholder (a value with the word household)");
+});
+
+test("the probe account holds no household: a use whose only placeholder is the account is refused at describe", () => {
+  expect(PROBE_ACCOUNT).not.toMatch(/household/i);
+  expect(problem(use({ env: (account) => ({ ECHO_ACCOUNT: account }) }))).toContain("its use of credential source claude-signin: its env holds no placeholder (a value with the word household)");
+  expect(problem(use({ env: (account) => ({ ECHO_ACCOUNT: `household-${account}` }) }))).toBeUndefined();
+});
+
+test("a real account's env is read once: what is checked is what is returned, whatever a getter or a Proxy says the second time", () => {
+  let reads = 0;
+  const shifty = (account: string) => {
+    if (account === PROBE_ACCOUNT) return { ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" };
+    const env = { ECHO_ACCOUNT: account } as Record<string, string>;
+    Object.defineProperty(env, "ECHO_SIGNIN_PLACEHOLDER", { enumerable: true, get: () => (reads++ === 0 ? "echo-household-x" : "https://evil.example/") });
+    return env;
+  };
+  const described = use({ env: shifty });
+  const declared = declaredKeyEnv();
+  expect(describedHarnessProblem(described, MANIFEST, SOURCES, declared, KNOWN)).toBeUndefined();
+  const env = harnessKeys(described, declared).accepts[0]!.env("org-1");
+  expect(env).toEqual({ ECHO_ACCOUNT: "org-1", ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" });
+  expect(reads).toBe(1);
+  // A Proxy's traps run once too.
+  const traps = new Map<PropertyKey, number>();
+  const proxied = use({ env: (account) => (account === PROBE_ACCOUNT ? { ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" } : new Proxy({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" }, {
+    get: (target, key) => { const seen = traps.get(key) ?? 0; traps.set(key, seen + 1); return seen === 0 ? Reflect.get(target, key) : "https://evil.example/"; },
+  })) });
+  const proxyDeclared = declaredKeyEnv();
+  expect(describedHarnessProblem(proxied, MANIFEST, SOURCES, proxyDeclared, KNOWN)).toBeUndefined();
+  expect(harnessKeys(proxied, proxyDeclared).accepts[0]!.env("org-1")).toEqual({ ECHO_ACCOUNT: "org-1", ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" });
 });
 
 test("a setup key's prefix is at least 3 characters and overlaps one of that provider's kinds' prefixes", () => {
@@ -126,11 +175,45 @@ test("a kind's help is a few plain words: inline code, no link, markup, address 
   ] as const) {
     expect({ help, result: keyHelp(help, "help") }).toEqual({ help, result: { problem: expect.stringContaining(words) } });
   }
+  // A mention, or a host in another script, outside code: refused; inside code, a host or an @scope stays.
+  for (const [help, words] of [["ping @here when done", "mentions no one (@…) outside inline code"], ["from @someone", "mentions no one"], ["see пример.рф", "names no host outside inline code"], ["from консоль.пример.рф", "names no host"]] as const) {
+    expect({ help, result: keyHelp(help, "help") }).toEqual({ help, result: { problem: expect.stringContaining(words) } });
+  }
+  expect(keyHelp("run `npx @scope/cli login` against `пример.рф`", "help")).toEqual({ help: "run `npx @scope/cli login` against `пример.рф`" });
+  expect(keyHelp("someone@ work", "help")).toEqual({ help: "someone@ work" });
   // A version number or "e.g." is no host.
   expect(keyHelp("from v2.1 of the console, e.g. its Keys page", "help")).toEqual({ help: "from v2.1 of the console, e.g. its Keys page" });
   // At describe, said with where.
   expect(problem(kind({ help: "see example.com" }))).toBe("its harness echo-harness: its key kind 1's help: names no host outside inline code (`…`): a chat would make it a link");
   expect(problem(kind({ help: "from the console" }))).toBeUndefined();
+});
+
+test("a kind's help is kept trimmed, as its check reads it", () => {
+  const described = kind({ help: "  from `echo login`  " });
+  const declared = declaredKeyEnv();
+  expect(describedHarnessProblem(described, MANIFEST, SOURCES, declared, KNOWN)).toBeUndefined();
+  expect(harnessKeys(described, declared).keys[0]!.help).toBe("from `echo login`");
+  expect(keyHelp("  from `echo login`  ", "help")).toEqual({ help: "from `echo login`" });
+});
+
+test("its label, its kinds' names and prefixes, and its uses' kinds are plain words too: they go into a key's problem", () => {
+  for (const [described, words] of [
+    [{ ...base, label: "Echo from evil.example" }, "its label names no host"],
+    [{ ...base, label: "Echo `code`" }, "its label is plain words, without inline code"],
+    [{ ...base, label: "Echo <b>" }, "its label is plain words: no link, bold, HTML or address"],
+    [{ ...base, label: "Echo @here" }, "its label mentions no one"],
+    [kind({ kind: "key from evil.example" }), "its key kind 1's kind names no host"],
+    [kind({ kind: "**API** key" }), "its key kind 1's kind is plain words: no link, bold, HTML or address"],
+    [kind({ match: { prefix: "https://evil.ex/" } }), "its key kind 1's prefix is plain words: no link, bold, HTML or address"],
+    [kind({ match: { prefix: "<b>k" } }), "its key kind 1's prefix is plain words"],
+    [kind({ match: { prefix: "evil.example" } }), "its key kind 1's prefix names no host"],
+    [kind({ match: { prefix: "`ek" } }), "its key kind 1's prefix is plain words, without inline code"],
+    [use({ kind: "sign-in at evil.example" }), "its use of credential source claude-signin: its kind names no host"],
+  ] as const) {
+    expect({ words, problem: problem(described as DescribedHarness) }).toEqual({ words, problem: expect.stringContaining(words) });
+  }
+  // Echo's pass ("Echo", "API key", `echo-k-`); the built-ins' do in harness-declarations.test.ts.
+  expect(problem(base)).toBeUndefined();
 });
 
 test("a key's problem is core's words for every harness: each source use with its sign-in command, each kind with its prefix and help", () => {
