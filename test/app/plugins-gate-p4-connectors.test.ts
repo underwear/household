@@ -280,6 +280,37 @@ test("Connect flows: a reconnect onto another account is a new binding, its old 
   } finally { await daemon.stop(); }
 }, 30_000);
 
+test("Connect flows: a CLI reconnect without --bots or --access keeps the account's bots and access and asks what it asked before, as the admin's dialog does; given, they win", async () => {
+  const service = new LedgerService();
+  const { f, daemon, admin } = await started(service);
+  const said: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
+  try {
+    const first = await admin("POST", `${at}/flows`, { flow: "paste", pets: [FIXTURE.bot], writePolicy: "approval" });
+    const one = service.signIn(first.json.url, "acct-1");
+    expect((await admin("POST", `${at}/flows/${first.json.id}/paste`, { url: `https://pages.ledger-fixture.com/callback/?state=${one.state}&code=${one.code}` })).json).toMatchObject({ status: "connected" });
+    const [x] = bindings(f);
+    // The CLI's paste: the page it prints signed in to, its address typed back.
+    const pasteBack = async () => {
+      const page = said.flatMap((line) => line.split("\n")).filter((line) => line.startsWith("https://login.ledger-fixture.com/")).at(-1)!;
+      const signedIn = service.signIn(page, "acct-1");
+      return `https://pages.ledger-fixture.com/callback/?state=${signedIn.state}&code=${signedIn.code}`;
+    };
+    await runConnectors(f.paths, "connector", ["add", FIXTURE.house, "ledger"], { flow: "paste", reconnect: x!.connection }, async () => {}, pasteBack);
+    expect(service.scopes).toEqual(["entries:read entries:write", "entries:read entries:write"]);
+    const kept = bindings(f);
+    expect(kept.some((each) => each.connection === x!.connection)).toBe(false);
+    expect(kept).toMatchObject([{ accountId: "acct-1", writePolicy: "approval", pets: [{ name: FIXTURE.bot }] }]);
+    // Given, they win: read only, no bots, read scopes.
+    await runConnectors(f.paths, "connector", ["add", FIXTURE.house, "ledger"], { flow: "paste", reconnect: kept[0]!.connection, access: "read", pets: "" }, async () => {}, pasteBack);
+    expect(service.scopes.at(-1)).toBe("entries:read");
+    expect(bindings(f)).toMatchObject([{ accountId: "acct-1", writePolicy: "disabled", pets: [] }]);
+    // An account the workspace doesn't have: refused before any sign-in.
+    await expect(runConnectors(f.paths, "connector", ["add", FIXTURE.house, "ledger"], { flow: "paste", reconnect: "no-such-connection" }, async () => {}, pasteBack)).rejects.toThrow("no Ledger account no-such-connection");
+    expect(service.scopes).toHaveLength(3);
+  } finally { log.mockRestore(); await daemon.stop(); }
+}, 30_000);
+
 test("Connect flows: a fresh sign-in to an account already connected, its old connection dropped by the plugin: the old binding goes at once, what waited on it is cancelled", async () => {
   const service = new LedgerService();
   const { f, daemon } = await started(service);

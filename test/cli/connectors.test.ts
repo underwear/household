@@ -153,6 +153,23 @@ test("a plugin's kind: a pasted address asked at the terminal; a form's secret f
   await expect(runConnectors(paths, "connector", ["add", "work", "ledger"], { flow: "device", reconnect: "c1" }, async () => {})).rejects.toThrow("say how with --flow: oauth (Sign in on Ledger)");
 });
 
+test("a reconnect without --bots or --access starts from the account's own, as the admin's dialog does; given, they win; an account the workspace lacks is refused", async () => {
+  const ledger: ConnectorSummary = { ...LEDGER, accounts: [{ id: "c1", account: "Ann's ledger", bots: ["owl", "hawk"], access: "approval", needsReconnect: false }] };
+  const { paths, calls } = await daemon({
+    "GET /api/houses/work/connectors": [[ledger]],
+    "POST /api/houses/work/connectors/ledger/flows": [{ id: "f1", flow: "oauth", status: "connected", expiresAt: soon(), connection: "c2" }],
+  });
+  await runConnectors(paths, "connector", ["add", "work", "ledger"], { flow: "oauth", reconnect: "c1" }, async () => {});
+  expect(calls.filter((call) => call.method === "POST").at(-1)!.body).toEqual({ flow: "oauth", fields: {}, pets: ["owl", "hawk"], writePolicy: "approval", reconnects: "c1" });
+  await runConnectors(paths, "connector", ["add", "work", "ledger"], { flow: "oauth", reconnect: "c1", pets: "owl", access: "full" }, async () => {});
+  expect(calls.filter((call) => call.method === "POST").at(-1)!.body).toEqual({ flow: "oauth", fields: {}, pets: ["owl"], writePolicy: "auto", reconnects: "c1" });
+  await runConnectors(paths, "connector", ["add", "work", "ledger"], { flow: "oauth" }, async () => {});
+  expect(calls.filter((call) => call.method === "POST").at(-1)!.body).toEqual({ flow: "oauth", fields: {}, pets: [], writePolicy: "disabled" });
+  const posts = calls.filter((call) => call.method === "POST").length;
+  await expect(runConnectors(paths, "connector", ["add", "work", "ledger"], { flow: "oauth", reconnect: "c9" }, async () => {})).rejects.toThrow("no Ledger account c9 in workspace 'work'");
+  expect(calls.filter((call) => call.method === "POST")).toHaveLength(posts);
+});
+
 test("a plugin's kind whose plugin is off: listed with what it needs, not connected", async () => {
   const off: ConnectorSummary = { ...LEDGER, ready: false, flows: [], needsPlugin: "Ledger needs plugin Ledger, which is off: turn it on first (house plugin enable ledger)", accounts: [{ id: "c1", account: "Ann's ledger", bots: ["owl"], access: "auto", needsReconnect: false }] };
   const { paths, said } = await daemon({ "GET /api/houses/work/connectors": [[off]] });
