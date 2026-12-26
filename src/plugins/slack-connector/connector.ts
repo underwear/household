@@ -20,6 +20,12 @@ import { connectionList, MARK, type Connection } from "./store.ts";
 export const slackClientId = (env: Readonly<Record<string, string | undefined>> = {}) => env.HOUSEHOLD_SLACK_CLIENT_ID ?? "12549799067478.12553676041489";
 /** What Slack answers when a connection's token no longer works: it needs connecting again. */
 const RECONNECT = ["invalid_grant", "invalid_refresh_token", "invalid_auth", "token_revoked", "token_expired", "account_inactive", "not_authed"];
+/**
+ * The one service of a Slack connection (`ConnectionView.services`): every operation is its, and it is writable only
+ * when the token can change anything (`writable`), so Household refuses a change through a read-only token itself, at a
+ * call and at an approval's claim, and the admin says such an account can change nothing.
+ */
+export const SERVICE = "conversations";
 /** What a rotated token's lifetime is taken as when Slack's answer gives none (or none of its shape): an hour. */
 const ROTATED_LIFETIME_S = 3600;
 /** Every scope a connection's token may have: the documented ones (and `identify`, which every sign-in carries). */
@@ -190,7 +196,9 @@ export function slackConnector(ctx: PluginContext): ConnectorContribution {
   return {
     kind: "slack",
     connections: (house): ConnectionView[] => list.read().filter((c) => c.house === house).map((c) => ({
-      id: c.id, account: accountOf(c), accountId: accountIdOf(c), services: [], writable: [], ...(c.needsReconnect ? { needsReconnect: true } : {}),
+      // One service, its conversations: changeable only when the token has a scope that changes anything (a sign-in with
+      // Read only asks for none), whatever access the owner chose. Household refuses a change through one that isn't.
+      id: c.id, account: accountOf(c), accountId: accountIdOf(c), services: [SERVICE], writable: writable(c.scopes) ? [SERVICE] : [], ...(c.needsReconnect ? { needsReconnect: true } : {}),
     })),
     flows: {
       // Signed in through Household's Slack app: Slack sends the owner to Household's page, which shows the address to

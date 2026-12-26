@@ -42,6 +42,8 @@ export interface ConnectorValues {
 
 
 const enc = encodeURIComponent;
+/** What an account whose sign-in allows no changes needs, though its access allows them. */
+const SIGN_IN_READ_ONLY = "connect it again allowing changes";
 const ACCESS: Record<string, ConnectorWritePolicy> = { read: "disabled", ask: "approval", full: "auto" };
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -103,7 +105,7 @@ export async function runConnectors(paths: Paths, command: string | undefined, a
       const how = each.trouble ? `not working: ${each.trouble}` : each.needsPlugin ? `not available: ${each.needsPlugin}` : !each.ready ? "not set up on this computer" : each.connect === "admin" ? "connect in the admin" : `connect: house connector add ${house} ${each.kind}`;
       say(`${each.label} (${each.kind})  ${how}`);
       if (each.accounts.length === 0 && !each.trouble) say("  no accounts");
-      for (const account of each.accounts) say(`  ${account.id}  ${account.account}  bots: ${account.bots.join(", ") || "-"}  ${connectorAccessWords(account.access)}${account.needsReconnect ? "  ! connect again" : ""}`);
+      for (const account of each.accounts) say(`  ${account.id}  ${account.account}  bots: ${account.bots.join(", ") || "-"}  ${connectorAccessWords(account.access)}${account.signInReadOnly && account.access !== "disabled" ? ` (its sign-in allows no changes: ${SIGN_IN_READ_ONLY})` : ""}${account.needsReconnect ? "  ! connect again" : ""}`);
     }
     return true;
   }

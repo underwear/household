@@ -106,6 +106,9 @@ and bots.
 - **What Slack lets it change** depends on the access you choose: **Read only** asks Slack for reading alone; **Ask me
   first** and **Full access** ask to post, react, upload and mark conversations read too. A change needs its own
   permission on the account: one the account lacks is refused before anyone is asked; reconnect the account to grant it.
+  An account whose sign-in allows no changes at all (one connected **Read only**, or a token without those permissions)
+  says so in the admin and in `house connector ls` whatever access you give it: its bots change nothing through it until
+  you reconnect it allowing changes.
 - **A file shared** is read once from the bot's outbox when it asks: the card shows its size and checksum, and those
   exact bytes are what Slack receives, even if the file changes before you answer.
 - **Sign-ins through Household's app renew themselves.** Slack hands out a new pair of keys from time to time; Household

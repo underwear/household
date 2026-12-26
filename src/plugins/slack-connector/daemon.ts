@@ -1,5 +1,5 @@
 import type { Contributions, Described, DescribedConnector, PluginContext, PluginLib } from "../../plugin-api/index.ts";
-import { slackConnector } from "./connector.ts";
+import { SERVICE, slackConnector } from "./connector.ts";
 import { slackOperations } from "./operations.ts";
 
 /*
@@ -31,7 +31,7 @@ export function describe(lib: PluginLib): Described {
         fields: [{ key: "token", label: "User OAuth token", hint: "xoxp-…, from your own Slack app's OAuth & Permissions page, with the user token scopes the docs list and token rotation off.", type: "string", secret: true, maxLength: 4096 }],
       },
     ],
-    operations: Object.entries(SLACK_OPERATIONS).map(([id, op]) => ({ id, access: op.write ? "write" : "read", description: op.description, params: op.schema, ...(id === "files.download" ? { files: "download" as const } : id === "files.upload" ? { files: "upload" as const } : {}) })),
+    operations: Object.entries(SLACK_OPERATIONS).map(([id, op]) => ({ id, access: op.write ? "write" : "read", service: SERVICE, description: op.description, params: op.schema, ...(id === "files.download" ? { files: "download" as const } : id === "files.upload" ? { files: "upload" as const } : {}) })),
     approvals: [...SLACK_APPROVAL_OPERATIONS],
     // As before it was a plugin: a request a second, in bursts of ten (now per bot, as every kind's).
     callsPerMinute: 60,

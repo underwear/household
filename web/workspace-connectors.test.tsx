@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ConnectorSetup, ConnectorTrouble, WorkspaceConnectors } from "./components/workspace-connectors";
+import { ConnectorSetup, ConnectorTrouble, pluginAccountLine, WorkspaceConnectors } from "./components/workspace-connectors";
 import type { ConnectorSummary, WorkspaceView } from "./api";
 
 const house = { name: "work", pets: [{ name: "sibling", title: "Пупс" }], channels: [], owners: [] } as unknown as WorkspaceView;
@@ -19,6 +19,15 @@ test("Slack is offered as its plugin's kind, through the one connect dialog: no 
   expect(html).toContain("Sign in with Slack · Use a user token of your own Slack app");
   // Without its plugin on, Slack is not offered at all.
   expect(renderToStaticMarkup(<ConnectorSetup onClose={() => {}} onMicrosoft={() => {}} onMail={() => {}} onWhatsApp={() => {}} />)).not.toContain(">Slack<");
+});
+
+test("an account whose sign-in allows no changes says so under an access that would allow them, never under read only", () => {
+  const slack = { label: "Slack" };
+  expect(pluginAccountLine(slack, { access: "auto", signInReadOnly: true })).toBe("Slack · full access · its sign-in allows no changes: reconnect it allowing them");
+  expect(pluginAccountLine(slack, { access: "approval", signInReadOnly: true })).toBe("Slack · ask me first · its sign-in allows no changes: reconnect it allowing them");
+  expect(pluginAccountLine(slack, { access: "disabled", signInReadOnly: true })).toBe("Slack · read only");
+  expect(pluginAccountLine(slack, { access: "auto" })).toBe("Slack · full access");
+  expect(pluginAccountLine({ ...slack, needsPlugin: "needs plugin Slack connector" }, { access: "auto" })).toBe("Slack · full access · needs plugin Slack connector");
 });
 
 test("a kind of connector that isn't working is said with why; the others say nothing", () => {

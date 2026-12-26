@@ -31,6 +31,16 @@ function ConnectorMark({ type, mark }: { type?: ConnectorType; mark?: string }) 
   );
 }
 
+/**
+ * What an account says when its access allows changes but its sign-in at the provider allows none (a token without a
+ * scope that changes anything): bots change nothing through it until it is connected again.
+ */
+export const SIGN_IN_READ_ONLY = "its sign-in allows no changes: reconnect it allowing them";
+
+/** A plugin's kind's account under its name: the kind, its access (and that its sign-in allows no changes), what it needs. */
+export const pluginAccountLine = (kind: Pick<ConnectorSummary, "label" | "needsPlugin">, account: Pick<ConnectorAccount, "access" | "signInReadOnly">) =>
+  `${kind.label} · ${connectorAccessWords(account.access)}${account.signInReadOnly && account.access !== "disabled" ? ` · ${SIGN_IN_READ_ONLY}` : ""}${kind.needsPlugin ? ` · ${kind.needsPlugin}` : ""}`;
+
 /** A plugin's kind's mark: its label's first letter. */
 const pluginMark = (kind: Pick<ConnectorSummary, "label" | "kind">) => (kind.label.trim()[0] ?? kind.kind[0] ?? "?").toUpperCase();
 
@@ -151,7 +161,7 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
           ))}
           {plugins.flatMap((kind) => kind.accounts.map((account) => (
             <ConnectionRow key={`${kind.kind}/${account.id}`} house={house} mark={pluginMark(kind)} title={<span className="strong connector-email">{account.account}</span>}
-              sub={`${kind.label} · ${connectorAccessWords(account.access)}${kind.needsPlugin ? ` · ${kind.needsPlugin}` : ""}`} connection={{ pets: account.bots, needsReconnect: account.needsReconnect }}
+              sub={pluginAccountLine(kind, account)} connection={{ pets: account.bots, needsReconnect: account.needsReconnect }}
               state={kind.needsPlugin ? { text: "Needs its plugin", tone: "wait" } : undefined}
               onAccess={() => setPluginAccess({ kind, account })} onEdit={() => setFlowSetup({ kind, existing: account })} onDisconnect={() => disconnectPlugin(kind, account)} />
           )))}

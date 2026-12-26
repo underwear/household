@@ -451,13 +451,38 @@ test("read only refuses every change before anything is asked of Slack; under fu
   await k2.request(caller, one, "reactions.add", writeCases[3]![1]);
   const count = k2.slack.calls.length;
   await expect(k2.request(caller, one, "chat.delete", writeCases[2]![1])).rejects.toThrow("scope");
-  // A token with no write scope at all changes nothing, under any access.
+  // A token with no write scope at all changes nothing, under any access: its one service isn't writable, so Household
+  // itself refuses.
   const k3 = await setup();
   k3.slack.scopes = [...SLACK_READ_SCOPES];
   const none = await k3.connect("auto");
-  await expect(k3.request(caller, none, "chat.postMessage", { channel: "D123", text: "test" })).rejects.toThrow("scope");
+  await expect(k3.request(caller, none, "chat.postMessage", { channel: "D123", text: "test" })).rejects.toThrow("This Slack account's conversations can't be changed; the owner can reconnect it allowing changes");
   expect(k2.slack.calls).toHaveLength(count);
   expect(sends(k3)).toEqual([]);
+});
+
+test("a token that can't change anything is said so: its access may be Ask me first or Full access, but the admin, the CLI and its bots are told its sign-in allows no changes; one that can write is not", async () => {
+  const k = await setup();
+  k.slack.scopes = [...SLACK_READ_SCOPES];
+  const reading = await k.connect("auto", "home", ["alice"], "xoxp-reading-token");
+  k.slack.identity = { ok: true, team_id: "T123", team: "Personal", user_id: "U456", user: "writer" };
+  k.slack.scopes = [...ALL_SCOPES];
+  const writing = await k.connect("approval", "home", ["alice"], "xoxp-writing-token");
+  const summary = k.frame.summary("slack", "home");
+  expect(summary.accounts.map(({ id, access, signInReadOnly }) => ({ id, access, signInReadOnly }))).toEqual([
+    { id: reading, access: "auto", signInReadOnly: true },
+    { id: writing, access: "approval", signInReadOnly: undefined },
+  ]);
+  expect(k.frame.connectionsIn("slack", "home").map(({ services, writable }) => ({ services, writable }))).toEqual([{ services: ["conversations"], writable: [] }, { services: ["conversations"], writable: ["conversations"] }]);
+  // Its bots see it too: what they may change through each account.
+  expect((await accounts(k) as unknown as { id: string; writable: string[] }[]).map(({ id, writable }) => ({ id, writable }))).toEqual([{ id: reading, writable: [] }, { id: writing, writable: ["conversations"] }]);
+  // A sign-in with Read only asks Slack for reading alone: such a connection, too.
+  k.slack.scopes = [...SLACK_READ_SCOPES];
+  k.slack.identity = { ok: true, team_id: "T123", team: "Personal", user_id: "U789", user: "reader" };
+  k.slack.oauth = () => Response.json({ ok: true, team: { id: "T123" }, authed_user: { id: "U789", token_type: "user", access_token: "xoxp-oauth-reader", refresh_token: "xoxe-oauth-reader", expires_in: 3600 } });
+  const signed = await k.signIn("disabled");
+  k.share(signed, ["alice"], "auto");
+  expect(k.frame.summary("slack", "home").accounts.find((each) => each.id === signed)).toMatchObject({ access: "auto", signInReadOnly: true });
 });
 
 test("posting: its exact body (link previews off), only through a bound bot, and an uncertain outcome said so, never retried", async () => {
