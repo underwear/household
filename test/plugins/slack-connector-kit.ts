@@ -90,8 +90,16 @@ export class SlackFake {
         const headers = Object.fromEntries([...request.headers].map(([name, value]) => [name.toLowerCase(), value]));
         request.signal.throwIfAborted();
         this.signals.push(request.signal);
-        // Answered whatever happens to the request meanwhile (as a server that took it does): Household's side decides what it reads.
-        return this.handle({ url: `https://${target.authority}${request.path}`, method: request.method, headers, body, text: new TextDecoder().decode(body) });
+        // An answer still to come when the request is aborted never arrives (its connection closed, as a real one's is): so
+        // a request made on a signal that ends too soon (a call's, for a refresh that must outlive it) loses its answer here
+        // as it would on the wire. One answered already stays answered: Household's side decides what it reads.
+        const { signal } = request;
+        const answer = Promise.resolve(this.handle({ url: `https://${target.authority}${request.path}`, method: request.method, headers, body, text: new TextDecoder().decode(body) }));
+        return new Promise<Response>((resolve, reject) => {
+          const abort = () => reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+          signal.addEventListener("abort", abort, { once: true });
+          answer.then((response) => { signal.removeEventListener("abort", abort); resolve(response); }, (error: unknown) => { signal.removeEventListener("abort", abort); reject(error); });
+        });
       },
       socket: () => { throw new Error("Slack's fake opens no socket"); },
     };

@@ -844,10 +844,13 @@ test("draining: a refresh shared by calls, started by one that ended first, stil
   k.slack.api = () => new Promise((resolve) => { release = () => resolve(Response.json({ ok: true, messages: [] })); });
   const second = k.request({ ...caller, pet: "bob" }, id, "search.messages", { query: "b" }).catch((error: Error) => error);
   await Bun.sleep(20);
-  // Alice's call ends (her bot stopped it): the refresh it started goes on, in a call that has settled.
+  // Alice's call ends (her bot stopped it): the refresh it started goes on, in a call that has settled. It was made on the
+  // plugin's own signal, never the call's: its request is still open.
+  const refreshing = k.slack.calls.findIndex((call) => call.url === "https://slack.com/api/oauth.v2.access" && new URLSearchParams(call.text).get("grant_type") === "refresh_token");
   stop.abort();
   expect(await first).toBeInstanceOf(Error);
   expect(k.slack.refreshes).toBe(0);
+  expect(k.slack.signals[refreshing]!.aborted).toBe(false);
   // Turned off while Bob's call drains; then Slack answers the refresh: written from the settled call's continuation.
   const off = k.host.reconcile({ "slack-connector": { enabled: false } });
   await Bun.sleep(50);
