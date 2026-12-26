@@ -72,7 +72,8 @@ their settings.
   memory tools and notes; turned off altogether, every bot does. Either way the notes are kept as they are: with the
   switch off you can still read and edit them, and with the plugin off the admin and `house bot memory` say it is off
   and that the memory is kept. A bot deleted while it is off has its memory saved as `memory.md` in its archive and
-  cleared when the plugin is next on, as for any plugin.
+  cleared when the plugin is next on, as for any plugin. Its built-in skill, `household-memory`, comes with it: with the
+  plugin off, bots stop getting it from their next start.
 - **Microsoft To Do** brings the [Microsoft To Do connector](../connectors/#microsoft-to-do): lists, tasks and
   checklists for the bots you choose. It is on by default, so a household that connected Microsoft accounts before
   keeps them with nothing to change: the same sign-ins, the same bots and access, the same tool names for its bots, and
@@ -134,6 +135,26 @@ variables named for it, `HOUSEHOLD_P_<ID>__<NAME>` (its id in capitals, dashes a
 manifest lists: set one for a plugin that asks for, say, a client secret of your own. Household keeps those values, and
 every token a plugin tells it it holds, out of its log, a token it renewed included. As above, this guards what plugins are *given*; a local plugin's own code
 could still reach the network by itself, which is why you add only code you trust.
+
+### A plugin that gives bots skills
+
+A plugin may come with skills for bots ("gives bots skills (instructions they read): household-notes"): built-in
+`household-…` skills, read-only, that every bot with skills gets while the plugin is on, in every workspace, scouts
+included. A skill is text a bot reads, so it gives a bot no access of its own; what Household guards is that it says
+nothing in Household's name and exposes nothing else of your computer:
+
+- Household copies the skills into a folder of its own and gives bots that copy, never the plugin's folder. It copies
+  plain files only: a link, or a file that is another file's second name, leaves that plugin's skills out, and
+  `house status` says so.
+- A skill holds its `SKILL.md` and, in an `assets` folder, text (`.md`, `.txt`, `.json`, `.svg`) and images (`.png`,
+  `.jpg`): at most 64 files and 2 MiB, and a plugin at most 8 skills. Text that carries one of Household's tags is
+  refused, so a skill can't pass for a note from Household.
+- A skill is named after its plugin (`household-<id>`, or `household-<id>-<word>`). Household's own skills' names are
+  never a plugin's, and a name stays its plugin's while that plugin is installed, on or off.
+
+A plugin turned on brings its skills to each bot at the bot's next start; turned off, they are gone from then on. When
+Household can't copy the skills at all (a full disk, say), bots keep getting Household's own skills and Household
+starts as usual; `house status` says what is missing. The copy is made again at every start, so backups leave it out.
 
 Household never adds a plugin from a folder a bot can write to (a shared folder a bot has write access to), from bots'
 own homes, or from Household's own folders.

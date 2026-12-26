@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { RELEASE_BUILD_ENV, releaseBuildArgv } from "../../scripts/release-build-flags";
+import { dirname, join } from "node:path";
+import { copyPluginSkills, RELEASE_BUILD_ENV, releaseBuildArgv } from "../../scripts/release-build-flags";
+import { bundledGuestRoot } from "../../src/app/plugins";
 import { missingFromBinary } from "../../scripts/image-lock";
 import { formatImageLock, parseImageLock } from "../../src/core/image-lock";
 import { tempDir } from "../helpers";
@@ -135,4 +136,19 @@ test("the release archive's modes are the same under a strict umask: directories
     [`${name}/share/builtin-skills`]: "drwxr-xr-x",
     [`${name}/share/builtin-skills/SKILL.md`]: "-rw-r--r--",
   });
+});
+
+test("the release copies each bundled plugin's skills into share/plugins/<id>/, by the rules they are copied by at run time; one that breaks them stops the build", () => {
+  const share = tempDir();
+  expect(copyPluginSkills(join(REPO, "src", "plugins"), share)).toEqual(["memory/skills/household-memory"]);
+  expect(readFileSync(join(share, "plugins", "memory", "skills", "household-memory", "SKILL.md"), "utf8")).toBe(readFileSync(join(REPO, "src", "plugins", "memory", "skills", "household-memory", "SKILL.md"), "utf8"));
+  // A compiled house reads them there (app/plugins.ts `bundledGuestRoot`).
+  expect(bundledGuestRoot("memory", true)).toBe(join(dirname(process.execPath), "..", "share", "plugins", "memory"));
+  // A skill holding a link is refused: the build stops.
+  const plugins = tempDir();
+  mkdirSync(join(plugins, "notes", "skills", "household-notes"), { recursive: true });
+  writeFileSync(join(plugins, "notes", "package.json"), JSON.stringify({ household: { id: "notes", guest: { skills: ["./skills/household-notes"] } } }));
+  writeFileSync(join(plugins, "notes", "skills", "household-notes", "SKILL.md"), "---\nname: household-notes\n---\n");
+  symlinkSync("/etc/hosts", join(plugins, "notes", "skills", "household-notes", "hosts.md"));
+  expect(() => copyPluginSkills(plugins, tempDir())).toThrow("a link");
 });

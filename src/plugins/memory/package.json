@@ -10,7 +10,7 @@
     "description": "Each bot keeps durable notes across sessions: a core note it is given at every start, and topic notes it looks up.",
     "defaultEnabled": true,
     "entry": { "daemon": "./daemon.ts" },
-    "grants": ["storage", "bot-tools", "bot-context", "owner-api"],
+    "grants": ["storage", "bot-tools", "bot-context", "owner-api", "guest-skills"],
     "provides": {
       "switch": {
         "label": "Memory",
@@ -20,6 +20,7 @@
       "contextTag": "household-memory",
       "botData": true
     },
+    "guest": { "skills": ["./skills/household-memory"] },
     "data": { "tables": ["pet_memory", "pet_memory_history", "pet_memory_search"], "backup": { "kind": "database" }, "keeps": "the bots' memory" }
   }
 }
