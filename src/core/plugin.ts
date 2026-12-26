@@ -16,7 +16,7 @@ import type { ProviderSetup } from "./onboarding";
  */
 
 /** What a plugin may ask for in its manifest (`household.grants`), each shown to the owner in their words. */
-export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source", "harness"] as const;
+export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source", "harness", "guest-skills"] as const;
 export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
 
 /** A grant as the owner reads it (§7.2): an intent, never a boundary against the plugin itself. */
@@ -31,6 +31,7 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   connector: "connects accounts bots can use",
   "credential-source": "provides secret values for bots' requests",
   harness: "runs bots in VMs",
+  "guest-skills": "gives bots skills (instructions they read)",
 };
 
 /**
@@ -49,6 +50,8 @@ export interface GrantNames {
   pasteRedirects?: readonly string[];
   /** Its harnesses (`provides.harnesses`): their names, the image each runs from, the hosts their keys go to. */
   harnesses?: readonly { name: string; image: string; wire: readonly string[] }[];
+  /** The skills it gives bots (`household.guest.skills`), by name. */
+  skills?: readonly string[];
 }
 
 /**
@@ -63,6 +66,7 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
     return `connects accounts bots can use (${names.connectors.join(", ")})${browser}${pasted}`;
   }
   if (grant === "credential-source" && names.sourceHosts?.length) return `provides secret values for bots' requests to: ${names.sourceHosts.join(", ")}`;
+  if (grant === "guest-skills" && names.skills?.length) return `gives bots skills (instructions they read): ${names.skills.join(", ")}`;
   if (grant === "harness" && names.harnesses?.length) {
     return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${harness.wire.join(", ")}`).join("; ");
   }

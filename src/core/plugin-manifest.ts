@@ -5,6 +5,7 @@ import { formatOutboundEntry, OUTBOUND_MAX_HOSTS, parseOutboundEntry, type Outbo
 import { secretHost } from "./secrets";
 import { PLUGIN_GRANTS, type GrantNames, type PluginGrant } from "./plugin";
 import { settingZod } from "./plugin-settings";
+import { GUEST_SKILLS_MAX, pluginSkillNameProblem } from "./skill-rules";
 import { CORE_TAGS } from "./tags";
 
 /*
@@ -34,7 +35,7 @@ export const RESERVED_PLUGIN_IDS: readonly string[] = ["core", "household", "hou
 const RESERVED_NAMES = new Set(RESERVED_PLUGIN_IDS.filter((id) => !CORE_TAG_NAMES.includes(id)));
 
 /** Fields a later Household reads: refused here, so no plugin believes it got them. */
-const FUTURE_FIELDS = ["hosts", "mounts", "env", "guest"] as const;
+const FUTURE_FIELDS = ["hosts", "mounts", "env"] as const;
 
 /** Printable text on one line, capped: what the admin and the CLI show of a manifest. */
 const text = (max: number) => z.string().trim().min(1).max(max).refine((value) => !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(value), "must be printable text on one line");
@@ -227,6 +228,8 @@ const householdSchema = z.strictObject({
   hostEnv: z.array(z.string().max(120)).max(32).optional(),
   // `keeps`: what it keeps, in the owner's words, as "<keeps> is kept" reads ("the bots' memory"): said while it is off.
   data: z.strictObject({ tables: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/)).max(50).optional(), backup: backupSchema.optional(), keeps: text(80).optional() }).optional(),
+  // What it gives bots' VMs (grant `guest-skills`): its skills' folders, which core copies into its own (p5-design.md §3.1).
+  guest: z.strictObject({ skills: z.array(z.string().max(200)).min(1).max(GUEST_SKILLS_MAX, `at most ${GUEST_SKILLS_MAX} skills`) }).optional(),
 });
 
 /** The keys a plugin's package.json may have (H2): no `imports`, `exports`, `main`, dependencies or scripts. */
@@ -267,11 +270,19 @@ export interface PluginManifest {
   connect?: { browserHosts: string[]; pasteRedirects: string[] };
   /** The daemon's environment variables it may read (`household.hostEnv`). */
   hostEnv?: string[];
+  /** The skills it gives bots (`household.guest.skills`, grant `guest-skills`): each by its name (its folder's) and its folder (`./…`). */
+  guest?: { skills: GuestSkill[] };
   /**
    * It may use what is not frozen yet: a messenger whose channels offer tools for bots (`Channel.tools`, @unstable), which
    * are taken only from a plugin made for one minor version (its `engines` range within it; a bundled one always).
    */
   unstable: boolean;
+}
+
+/** A skill a plugin gives bots: its name (its folder's last part) and its folder, relative to the plugin's (`./skills/household-notes`). */
+export interface GuestSkill {
+  name: string;
+  path: string;
 }
 
 /** What a manifest is checked against: this Household, and the names taken. */
@@ -292,6 +303,8 @@ export interface ManifestContext {
   legacyEnv?: readonly string[];
   /** A local plugin added in place of a bundled one of its id (`--override`): it may be a harness, on that one's image. */
   override?: boolean;
+  /** The skill names this id keeps from before it was a plugin (cron's `household-schedule`): its skills may be named so. */
+  legacySkills?: readonly string[];
 }
 
 /** The start of every environment variable of `id`'s own (`household.hostEnv`): its id upper-cased, dashes as underscores, then two. */
@@ -537,6 +550,7 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
       throw new ManifestError(`household.hostEnv: ${JSON.stringify(name.slice(0, 80))} is not one of its own: its variables are named ${ownEnvPrefix(id)}… (upper-case letters, digits and _)`);
     }
   }
+  const guest = guestOf(own.guest, grants, id, context);
   // The messenger contract is frozen (`messenger@1`): any range. Only its channels' tools are not (`Channel.tools`,
   // @unstable): taken from a plugin made for one minor version (a bundled one ships with Household, so always).
   const unstable = (grants.includes("messenger") || grants.includes("harness")) && (range === undefined || withinOneMinor(range));
@@ -544,8 +558,34 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
     name, version, ...(range === undefined ? {} : { engines: { household: range } }), id, label: own.label, description: own.description,
     defaultEnabled: context.bundled ? own.defaultEnabled ?? false : false,
     entry: own.entry, grants, provides: { ...withoutHarnesses(provides), ...(credentialSources.length ? { credentialSources } : {}), ...(harnesses.length ? { harnesses } : {}) }, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), ...(outbound ? { outbound } : {}),
-    ...(connect ? { connect } : {}), ...(hostEnv.length ? { hostEnv } : {}), unstable,
+    ...(connect ? { connect } : {}), ...(hostEnv.length ? { hostEnv } : {}), ...(guest ? { guest } : {}), unstable,
   };
+}
+
+/**
+ * Its skills (`household.guest.skills`), checked as far as a manifest alone can tell: with the grant `guest-skills` (and
+ * that grant with skills), each a folder inside the plugin's, named for the plugin, once each. What the folders hold is
+ * checked on the files (infra/skill-copy.ts); who else holds a name is the host's to say.
+ */
+function guestOf(given: z.infer<typeof householdSchema>["guest"], grants: readonly PluginGrant[], id: string, context: ManifestContext): PluginManifest["guest"] {
+  if (!given) {
+    if (grants.includes("guest-skills")) throw new ManifestError("it asks for the grant guest-skills without naming its skills (household.guest.skills)");
+    return undefined;
+  }
+  if (!grants.includes("guest-skills")) throw new ManifestError("it gives bots skills (household.guest.skills) without the grant guest-skills");
+  const names = new Set<string>();
+  const skills = given.skills.map((path) => {
+    const shown = JSON.stringify(path.slice(0, 80));
+    const problem = relativeProblem(path, true);
+    if (problem) throw new ManifestError(`household.guest.skills: ${shown} ${problem}`);
+    const name = path.split("/").at(-1)!;
+    const nameProblem = pluginSkillNameProblem(name, id, context.legacySkills);
+    if (nameProblem) throw new ManifestError(`household.guest.skills: ${shown}: ${nameProblem}`);
+    if (names.has(name)) throw new ManifestError(`household.guest.skills names the skill ${name} twice`);
+    names.add(name);
+    return { name, path };
+  });
+  return { skills };
 }
 
 /** The image a harness runs from, as the owner is shown it: built from the plugin's folder (pinned by the release), or Household's own. */
@@ -553,13 +593,14 @@ export const harnessImageWords = (harness: Pick<ManifestHarness, "name" | "image
   !harness.image ? `household-agent-${harness.name} (the one Household ships)` : "ref" in harness.image ? harness.image.ref : `household-agent-${harness.name}`;
 
 /** What a manifest names that its grants' words show (`grantWords`). */
-export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect">): GrantNames => ({
+export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect" | "guest">): GrantNames => ({
   harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire })),
   outbound: (manifest.outbound ?? []).map(formatOutboundEntry),
   connectors: manifest.provides.connectors ?? [],
   sourceHosts: [...new Set((manifest.provides.credentialSources ?? []).flatMap((source) => source.hosts))],
   browserHosts: manifest.connect?.browserHosts ?? [],
   pasteRedirects: manifest.connect?.pasteRedirects ?? [],
+  skills: (manifest.guest?.skills ?? []).map((skill) => skill.name),
 });
 
 /**
