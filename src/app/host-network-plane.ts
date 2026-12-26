@@ -94,6 +94,11 @@ export class HostNetworkPlane {
     return address.port;
   }
 
+  /** The ports the credential interceptor listens on (the live one's, and those still draining): no owner destination may reach one. */
+  interceptorPorts(): number[] {
+    return [this.snapshot.interceptor, ...this.draining].flatMap((interceptor) => (interceptor?.port ? [interceptor.port] : []));
+  }
+
   get relayPort(): number {
     if (!this.relay?.port) throw new Error("the host relay is not listening");
     return this.relay.port;

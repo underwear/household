@@ -1,6 +1,6 @@
 import type { WriteView } from "../app/web-views";
 import { HouseholdError } from "../core/errors";
-import type { InboxView } from "../core/house-inboxes";
+import { destinationWords, type InboxView } from "../core/house-inboxes";
 import type { Paths } from "../infra/paths";
 import { api, textFrom } from "./commands";
 import { UsageError } from "./usage";
@@ -53,8 +53,10 @@ export async function runInboxes(paths: Paths, command: string | undefined, args
   if (verb === "ls" && house && args.length === 2) {
     const views = await api<InboxView[]>(paths, "GET", inboxes(house));
     if (views.length === 0) say("no inboxes");
-    for (const { inbox, target, status } of views) {
-      say(`${inbox.name}  "${inbox.title}"  ${inbox.source.kind}${target ? ` ${target}` : ""}  ${inbox.enabled ? `every ${inbox.intervalSeconds} s` : "paused"}  bots: ${inbox.pets.join(", ") || "-"}  ${health(status)}${status.pendingCount ? `  ${status.pendingCount} waiting` : ""}`);
+    for (const { inbox, target, status, destination } of views) {
+      // Where it is reached, when the owner has something to look at: unavailable, waiting for its address, or pinned to a local address.
+      const reach = destination && (destination.state !== "classified" || destination.class === "local") ? `  ${destinationWords(destination)}` : "";
+      say(`${inbox.name}  "${inbox.title}"  ${inbox.source.kind}${target ? ` ${target}` : ""}  ${inbox.enabled ? `every ${inbox.intervalSeconds} s` : "paused"}  bots: ${inbox.pets.join(", ") || "-"}  ${health(status)}${status.pendingCount ? `  ${status.pendingCount} waiting` : ""}${reach}`);
     }
     return true;
   }
@@ -67,17 +69,17 @@ export async function runInboxes(paths: Paths, command: string | undefined, args
   if (verb === "add" && house && args.length <= 3) {
     const fields = await form(id);
     const before = new Set((await api<InboxView[]>(paths, "GET", inboxes(house))).map((view) => view.inbox.name));
-    await api<WriteView>(paths, "POST", inboxes(house), sent(fields));
+    const answer = await api<WriteView>(paths, "POST", inboxes(house), sent(fields));
     // Its name and id as made, when none were given (by its kind): read back as the admin shows them.
     const added = (await api<InboxView[]>(paths, "GET", inboxes(house))).find((view) => !before.has(view.inbox.name))?.inbox;
-    say(`inbox ${added ? `${added.name} ("${added.title}") ` : ""}added to workspace '${house}'`);
+    say(`inbox ${added ? `${added.name} ("${added.title}") ` : ""}added to workspace '${house}'${answer.destination ? `; ${destinationWords(answer.destination)}` : ""}`);
     return true;
   }
   if (verb === "set" && house && id && args.length <= 4) {
     const fields = await form(file);
     if (fields.name !== undefined && fields.name !== id) throw new UsageError("an inbox's id cannot be changed: leave name out, or give its own");
-    await api<WriteView>(paths, "PUT", `${inboxes(house)}/${enc(id)}`, sent({ ...fields, name: id }));
-    say(`inbox ${id} of workspace '${house}' changed`);
+    const answer = await api<WriteView>(paths, "PUT", `${inboxes(house)}/${enc(id)}`, sent({ ...fields, name: id }));
+    say(`inbox ${id} of workspace '${house}' changed${answer.destination ? `; ${destinationWords(answer.destination)}` : ""}`);
     return true;
   }
   if (verb === "rm" && house && id && args.length === 3) {

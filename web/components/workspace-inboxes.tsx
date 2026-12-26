@@ -8,7 +8,7 @@ import { Link } from "./link";
 import { relative } from "./bot-crons";
 import { written } from "./section";
 import { workspacePath, botPath } from "../router";
-import { defaultInboxTitle } from "../../src/core/house-inboxes";
+import { defaultInboxTitle, destinationWords, type InboxDestinationView } from "../../src/core/house-inboxes";
 import { credentialWords } from "../../src/core/credentials";
 
 type Kind = WorkspaceInbox["source"]["kind"];
@@ -234,6 +234,11 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                         <span className="faint">{status.waiting}: it reads the moment that stops.</span>
                       </span>
                     )}
+                    {view.destination && (view.destination.state !== "classified" || view.destination.class === "local") && (
+                      <span className="inbox-problem">
+                        <span className={view.destination.state === "unavailable" ? "error" : "faint"}>{destinationWords(view.destination)}{view.destination.state === "unavailable" ? ": not checked until you save it with an address Household can reach." : view.destination.state === "waiting" ? ": its name did not resolve yet; it is checked once it does." : "."}</span>
+                      </span>
+                    )}
                     {status.error && inbox.enabled && (
                       <span className="inbox-problem">
                         <span className="error">{status.error}</span>
@@ -298,9 +303,12 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
           taken={(items ?? []).map(({ inbox }) => inbox.title)}
           onClose={() => setEditing(undefined)}
           save={async (inbox) => {
-            const warning = await written(editing === "new" ? api.addInbox(house.name, inbox) : api.updateInbox(house.name, inbox));
+            let destination: InboxDestinationView | undefined;
+            const saving = (editing === "new" ? api.addInbox(house.name, inbox) : api.updateInbox(house.name, inbox)).then((answer) => { destination = answer.destination; return answer; });
+            const warning = await written(saving);
             await refresh();
-            notify(warning ?? `${inbox.title} saved`, warning !== undefined);
+            // How its address is reached now, as this save classified it (p5-design.md §3.6).
+            notify(warning ?? `${inbox.title} saved${destination ? `: ${destinationWords(destination)}` : ""}`, warning !== undefined);
           }}
         />
       )}

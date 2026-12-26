@@ -46,6 +46,13 @@ export class Previews {
     this.clock = deps.clock ?? CLOCK;
     this.botErrors = deps.botErrors ?? botErrors(failureLog((text, failure) => deps.log({ house: failure.house, pet: failure.pet }, text)));
   }
+  /** The ports of this computer its open previews listen on: no owner destination may reach one (p5-design.md §3.6). */
+  ports(): number[] {
+    return [...this.entries.values()].flatMap((entry) => {
+      if (entry.done || !entry.listener) return [];
+      try { const port = Number(new URL(entry.listener.url).port); return port ? [port] : []; } catch { return []; }
+    });
+  }
   list(caller: PetIdentity): PreviewView[] { return [...this.entries.values()].filter(e => !e.done && same(e.view, caller)).map(e => ({ ...e.view })); }
   private allowed(caller: PetIdentity) {
     const house = this.deps.house(caller.house);

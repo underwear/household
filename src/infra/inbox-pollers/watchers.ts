@@ -1,6 +1,6 @@
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { InboxPollError, type InboxItem, type PollResult, type PollSource } from "../../core/house-inboxes";
-import { canonical, digest, jsonGet, readText } from "./common";
+import { canonical, digest, directFetch, jsonGet, readText, type SourceFetch } from "./common";
 
 type Source<K extends PollSource["kind"]> = Extract<PollSource, { kind: K }>;
 type Initial = "new" | "latest";
@@ -15,8 +15,8 @@ function select(value: unknown, pointer: string): { present: boolean; value?: un
   }
   return { present: true, value: node };
 }
-export async function pollJsonWatch(source: Source<"json-watch">, cursor: string | undefined, initial: Initial, signal: AbortSignal, name?: string): Promise<PollResult> {
-  const body = await jsonGet(new URL(source.url), source.headers, signal);
+export async function pollJsonWatch(source: Source<"json-watch">, cursor: string | undefined, initial: Initial, signal: AbortSignal, name?: string, _scope?: string, get: SourceFetch = directFetch): Promise<PollResult> {
+  const body = await jsonGet(new URL(source.url), source.headers, signal, get);
   const values = source.pointers.length ? source.pointers.map(path => ({ path, ...select(body, path) })) : [{ path: "", present: true, value: body }];
   const hashes = values.map(value => digest(value));
   const old = cursor ? JSON.parse(cursor) as { hashes: string[]; generation: number } : undefined;
@@ -31,12 +31,12 @@ export async function pollJsonWatch(source: Source<"json-watch">, cursor: string
   return { cursor: next, items: [{ id: digest([hashes, generation]), title: `${old ? "JSON changed" : "Current JSON snapshot"}${which}`.slice(0, 300), metadata: { mode: source.pointers.length ? "fields" : "whole", changedPaths: changed.map(v => v.path), generation }, text: text.length > 16000 ? text.slice(0, 15960) + "\n[Preview truncated]" : text }] };
 }
 
-export async function pollHealth(source: Source<"health">, cursor: string | undefined, initial: Initial, signal: AbortSignal, name?: string): Promise<PollResult> {
+export async function pollHealth(source: Source<"health">, cursor: string | undefined, initial: Initial, signal: AbortSignal, name?: string, _scope?: string, get: SourceFetch = directFetch): Promise<PollResult> {
   let httpStatus: number | null = null;
   let healthy = false, detail = "Request failed or timed out";
   const start = Date.now();
   try {
-    const response = await fetch(source.url, { headers: source.headers, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(source.timeoutMs)]) });
+    const response = await get(source.url, { headers: source.headers, signal: AbortSignal.any([signal, AbortSignal.timeout(source.timeoutMs)]) });
     httpStatus = response.status;
     healthy = response.status === source.expectedStatus;
     detail = `HTTP ${response.status}; expected ${source.expectedStatus}; ${Date.now() - start} ms`;
@@ -72,8 +72,8 @@ const absolute = (value: unknown, base?: string): string | undefined => {
 /** A feed cursor's version: 2 marks every entry of the feed seen on its first check. */
 const CURSOR_VERSION = 2;
 
-export async function pollFeed(source: Source<"rss">, cursor: string | undefined, initial: Initial, signal: AbortSignal): Promise<PollResult> {
-  const response = await fetch(source.url, { headers: source.headers, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]) });
+export async function pollFeed(source: Source<"rss">, cursor: string | undefined, initial: Initial, signal: AbortSignal, _name?: string, _scope?: string, get: SourceFetch = directFetch): Promise<PollResult> {
+  const response = await get(source.url, { headers: source.headers, signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]) });
   if (!response.ok) { await response.body?.cancel(); throw new InboxPollError(`Source returned HTTP ${response.status}`); }
   const xml = await readText(response);
   if (/<!DOCTYPE|<!ENTITY/i.test(xml) || XMLValidator.validate(xml) !== true) throw new InboxPollError("Expected valid RSS or Atom XML without a DTD");

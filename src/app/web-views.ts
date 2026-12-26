@@ -401,6 +401,8 @@ export interface WriteView {
    * why. Its bots wait until that is fixed.
    */
   paused?: string;
+  /** An inbox saved: where its source is reached, as classified by this save (p5-design.md §3.6). */
+  destination?: import("../core/house-inboxes").InboxDestinationView;
 }
 
 /** A device sign-in started, as the old routes answer it (TODO(v0.24): goes with them): where to go and the code to enter there. */

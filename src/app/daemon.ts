@@ -88,7 +88,11 @@ import type { ProxyLogEntry } from "../infra/proxy-server";
 import { HistoryRunner } from "../infra/history-runner";
 import type { HistorySearch } from "../infra/history-store";
 import type { Paths } from "../infra/paths";
-import type { Resolve } from "../infra/public-resolve";
+import { ownAddresses, systemResolve, type Resolve } from "../infra/public-resolve";
+import { pinnedDialer } from "../infra/outbound";
+import { householdPorts, OwnerDestinations } from "./owner-destinations";
+import { InboxDestinations } from "./inbox-destinations";
+import { coreInboxKind } from "../core/inbox-kinds";
 import type { OutboundDialer } from "../infra/outbound";
 import { outboundOverridesLine, parseOutboundOrigins, type OutboundOrigin } from "../core/outbound";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
@@ -179,7 +183,7 @@ export interface DaemonDeps {
    * to bring one back (`SIGNIN_GRACE_MS` unless given: tests make it short).
    */
   signinGraceMs?: number;
-  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke" | "cut" | "gate">;
+  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke" | "cut" | "gate"> & Partial<Pick<HostNetworkPlane, "interceptorPorts">>;
   /**
    * Who has lost access now, the one the gateway checks (`HostNetworkPlaneOptions.gate`): every point that admits an
    * agent's request checks it.
@@ -1181,6 +1185,17 @@ export async function startDaemon(deps: DaemonDeps) {
     everyConnector(allConnectors(), (connector) => { bound.push(...connector.boundBots(house)); });
     return bound;
   };
+  // Owner destinations (p5-design.md §3.6): the class of each address the owner typed for an inbox, fixed as it is saved,
+  // and the screen every request to one goes through. On this computer, never Household's own ports, plugins' held ones,
+  // nor the interceptor's or open previews' (`householdPorts`).
+  const ownerDestinations = new OwnerDestinations({
+    kv: records,
+    resolve: deps.outbound?.resolve ?? systemResolve,
+    own: deps.outbound?.ownAddresses ?? ownAddresses,
+    ports: () => householdPorts(ports, () => [...(deps.network.interceptorPorts?.() ?? []), ...previews.ports()])(),
+    clock: CLOCK,
+  });
+  const inboxDestinations = new InboxDestinations({ owner: ownerDestinations, kind: coreInboxKind, dialer: deps.outbound?.dialer ?? pinnedDialer(), log: (line) => events.info(line) });
   const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
@@ -1272,6 +1287,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
+      ...(() => { const lines = inboxDestinations.notes(appliedHousehold?.houses ?? []); return lines.length ? { destinations: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
       ...(() => { const lines = [...harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning), ...reservedVariableClashes(agents, appliedHousehold?.houses ?? []).map(reservedVariableWarning)]; return lines.length ? { variableClashes: lines } : {}; })(),
@@ -2814,6 +2830,9 @@ export async function startDaemon(deps: DaemonDeps) {
       houseInboxes.setHouses(running(houses));
       houseInboxes.setPaused(pausedInboxes(holding));
       withdrawInboxEvents(running(houses));
+      // Their owner destinations, each one no record stands for classified as if saved now (§3.6: at the upgrade, after a
+      // hand edit): in the background, never in the reload's way; one whose name does not resolve waits.
+      void inboxDestinations.adopt(running(houses));
       for (const pet of wanted) {
         if (pet.enabled === false || !still(pet)) continue;
         if (!delivery.isSuspended(pet.house, pet.pet) || ready.some((start) => start.house === pet.house && start.pet === pet.pet && start.ready)) delivery.resume(pet.house, pet.pet);
@@ -2967,6 +2986,7 @@ export async function startDaemon(deps: DaemonDeps) {
         previews,
         crons,
         houseInboxes,
+        inboxDestinations,
         instructions: adminHomes.instructions,
         // Its writes under each workspace's skills lock, which a backup's copy of them takes.
         skills: new HouseSkills(houseSkillsRoot(paths.stateDir), (house, work) => skillLocks.run(house, SKILLS_LOCK, work)),

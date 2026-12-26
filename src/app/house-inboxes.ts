@@ -265,7 +265,7 @@ export class HouseInboxes {
     if ((this.state(house, old).pending.length || this.state(house, old).notifications?.length) && (input.channel !== old.channel || sourceIdentity(input.source) !== sourceIdentity(old.source)))
       throw new HouseholdError("Deliver pending events before changing the source or channel, or remove this inbox to discard its pending events.");
   }
-  async test(input: HouseInbox): Promise<{ count: number; message: string }> {
+  async test(input: HouseInbox, _house?: string): Promise<{ count: number; message: string }> {
     const inbox = houseInboxSchema.parse(input);
     let result;
     try { result = pollResultSchema.parse(await (this.poll.test ?? this.poll)(inbox.source.kind === "health" ? { ...inbox.source, failures: 1 } : inbox.source, undefined, inbox.source.kind === "health" ? "latest" : "new", AbortSignal.timeout(65_000), inbox.title)); }

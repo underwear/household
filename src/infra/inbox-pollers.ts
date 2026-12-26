@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { createHmac } from "node:crypto";
 import { telegramBotReader } from "./inbox-pollers/telegram";
-import { digest, jsonGet } from "./inbox-pollers/common";
+import { digest, directFetch, jsonGet, type SourceFetch } from "./inbox-pollers/common";
 import { pollFeed, pollHealth, pollJsonWatch } from "./inbox-pollers/watchers";
 import { InboxPollError, pollResultSchema, type PollResult, type PollSource, type InboxItem } from "../core/house-inboxes";
 import { runPython } from "./host-python";
@@ -11,7 +11,8 @@ import mailHelper from "./inbox-mail.py" with { type: "text" };
  * `name`: the inbox's name, which an event may say (`Health check «name» is down`); never its address. `scope`: the
  * inbox's own secret (the app's, from its install key: `alertScope`) that keys what a cursor keeps of an alert.
  */
-export type Poller = ((source: PollSource, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string) => Promise<PollResult>) & { test?: Poller };
+export type Poller = ((source: PollSource, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string, get?: SourceFetch) => Promise<PollResult>) & { test?: Poller };
+export type { SourceFetch } from "./inbox-pollers/common";
 
 const mailErrors: Record<string, string> = {
   mail: "Mail polling failed. Check server, port, connection security, credentials and folder; stable UIDs are required.",
@@ -115,7 +116,7 @@ export function transitions(current: Snapshot, cursor: string | undefined, scope
   }
   return { items, cursor: snapshotCursor(kept, generation, scope) };
 }
-const pollLegacy = async (source: Exclude<PollSource, { kind: "rss" | "health" | "json-watch" | "telegram-bot" }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, _name?: string, scope = ""): Promise<PollResult> => {
+const pollLegacy = async (source: Exclude<PollSource, { kind: "rss" | "health" | "json-watch" | "telegram-bot" }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, _name?: string, scope = "", get: SourceFetch = directFetch): Promise<PollResult> => {
   try {
     if (source.kind === "imap" || source.kind === "pop3") {
       const result = await runPython(["-c", mailHelper], { stdin: JSON.stringify({ source, cursor, initial }), timeoutMs: 60_000, signal });
@@ -130,14 +131,14 @@ const pollLegacy = async (source: Exclude<PollSource, { kind: "rss" | "health" |
     if (source.kind === "http") {
       if (cursor !== undefined) url.searchParams.set("cursor", cursor);
       url.searchParams.set("limit", "50");
-      const parsed = httpResult.safeParse(await jsonGet(url, source.headers, signal));
+      const parsed = httpResult.safeParse(await jsonGet(url, source.headers, signal, get));
       if (!parsed.success) throw new InboxPollError("Invalid inbox response: expected version: 1, items (up to 50), and optional nextCursor. See the HTTP poller contract.");
       return { items: parsed.data.items, cursor: parsed.data.nextCursor ?? cursor };
     }
     if (source.kind === "grafana") {
       url.pathname = url.pathname.replace(/\/$/, "") + "/api/alertmanager/grafana/api/v2/alerts";
       url.search = "";
-      const parsed = z.array(alert).max(1000).safeParse(await jsonGet(url, source.headers, signal));
+      const parsed = z.array(alert).max(1000).safeParse(await jsonGet(url, source.headers, signal, get));
       if (!parsed.success) throw new InboxPollError("Invalid Grafana alert snapshot (maximum 1,000 alerts)");
       const snapshot = Object.fromEntries(parsed.data.map(a => [a.fingerprint + ":" + a.startsAt, { metadata: { fingerprint: a.fingerprint, startsAt: a.startsAt, labels: Object.fromEntries(Object.entries(a.labels).slice(0,30).map(([k,v]) => [k.slice(0,100),v.slice(0,200)])) }, state: a.status.state, title: a.labels.alertname ?? "Grafana alert", text: [a.annotations.summary, a.annotations.description, JSON.stringify(a.labels)].filter(Boolean).join("\n").slice(0, 16000) }]));
       // A first baseline must consume the whole snapshot, not backfill remaining pages later.
@@ -146,7 +147,7 @@ const pollLegacy = async (source: Exclude<PollSource, { kind: "rss" | "health" |
     }
     url.pathname = url.pathname.replace(/\/$/, "") + "/api/v1/monitor/" + source.monitor;
     url.search = "";
-    const parsed = monitor.safeParse(await jsonGet(url, source.headers, signal));
+    const parsed = monitor.safeParse(await jsonGet(url, source.headers, signal, get));
     if (!parsed.success) throw new InboxPollError("Invalid Datadog monitor response");
     const m = parsed.data;
     const snapshot = { [String(m.id)]: { metadata: { monitorId: m.id }, state: m.overall_state, title: m.name, text: m.message ?? m.overall_state } };
@@ -160,16 +161,16 @@ const pollLegacy = async (source: Exclude<PollSource, { kind: "rss" | "health" |
 };
 
 /** Exhaustive registry: adding a source kind requires a handler at compile time. */
-type Registry = { [K in PollSource["kind"]]: (source: Extract<PollSource, { kind: K }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string) => Promise<PollResult> };
+type Registry = { [K in PollSource["kind"]]: (source: Extract<PollSource, { kind: K }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string, get?: SourceFetch) => Promise<PollResult> };
 const registry: Registry = {
   "telegram-bot": telegramBotReader.poll,
   rss: pollFeed, health: pollHealth, "json-watch": pollJsonWatch,
   http: pollLegacy, grafana: pollLegacy, datadog: pollLegacy, imap: pollLegacy, pop3: pollLegacy,
 };
-export const pollInbox: Poller = async (source, cursor, initial, signal, name, scope) => {
+export const pollInbox: Poller = async (source, cursor, initial, signal, name, scope, get) => {
   try {
     // The discriminant selects the matching handler; the cast bridges TS's union-of-functions limitation.
-    return pollResultSchema.parse(await (registry[source.kind] as Poller)(source, cursor, initial, signal, name, scope));
+    return pollResultSchema.parse(await (registry[source.kind] as Poller)(source, cursor, initial, signal, name, scope, get));
   } catch (error) {
     if (signal.aborted) throw new InboxPollError("Poll cancelled");
     if (error instanceof InboxPollError) throw error;
@@ -178,6 +179,6 @@ export const pollInbox: Poller = async (source, cursor, initial, signal, name, s
 };
 
 // Connection probes may differ from polling: Telegram must not acknowledge or compete for updates.
-pollInbox.test = async (source, cursor, initial, signal, name, scope) => source.kind === "telegram-bot"
+pollInbox.test = async (source, cursor, initial, signal, name, scope, get) => source.kind === "telegram-bot"
   ? telegramBotReader.test(source, signal)
-  : pollInbox(source, cursor, initial, signal, name, scope);
+  : pollInbox(source, cursor, initial, signal, name, scope, get);

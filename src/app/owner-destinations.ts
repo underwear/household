@@ -154,16 +154,30 @@ export class OwnerDestinations {
     const standing = this.state(destination);
     if (standing.state === "unclassified") return { refused: `${destination.host}: ${WAITING}` };
     if (standing.state === "unavailable") return { refused: `unavailable: ${standing.reason}` };
-    const { record } = standing;
+    return this.screenRecord(standing.record);
+  }
+
+  /**
+   * `screen` for a destination classified for one call alone (the owner's "Test connection" of an unsaved draft,
+   * p5-design.md §3.6 step 2): by that class, screened as a saved one is, nothing kept or noted.
+   */
+  async screenDraft(destination: Destination, classified: Classified): Promise<Screen> {
+    const unkept = unkeepable(destination);
+    if (unkept) return { refused: unkept };
+    return this.screenRecord({ ...destination, ...classified, savedAt: this.now() }, false);
+  }
+
+  private async screenRecord(record: ClassifiedRecord, note = true): Promise<Screen> {
     let answers: string[] | undefined;
     if (record.class === "public" || record.class === "local") {
       const name = ownerHost(record.host);
-      if (!("name" in name)) return { refused: `${destination.host}: ${WAITING}` };
+      if (!("name" in name)) return { refused: `${record.host}: ${WAITING}` };
       const resolved = await resolveWithin(name.name, this.deps.resolve, this.deps.resolveTimeoutMs);
       if ("failed" in resolved) return { refused: resolved.failed };
       answers = resolved.addresses;
     }
     const screened = screenClassified(record, answers, this.deps.own(), this.deps.ports());
+    if (!note) return screened;
     if (record.class === "local" && "refused" in screened && answers) this.moved.set(record.resource, screened.refused);
     else if (!("refused" in screened)) this.moved.delete(record.resource);
     return screened;

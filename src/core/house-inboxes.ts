@@ -80,8 +80,28 @@ export interface InboxState {
  * every header's value) and its URL is cut to what is safe to show (`inboxUrlView`); `credentials` describes the ones set, by where they are (`token`, `password`,
  * `header <name>`); and a form that leaves one empty keeps it (`keepInboxCredentials`).
  */
+/**
+ * How an inbox's owner destination stands (p5-design.md §3.6), as its page and `house inbox ls` show it: the class fixed
+ * when it was saved (`adopted`: classified at the upgrade or after a hand edit, without the owner seeing it), unavailable
+ * with the words of a save that would refuse it, or waiting for its address (its name did not resolve yet).
+ */
+export type InboxDestinationView =
+  | { state: "classified"; class: "exact" | "loopback" | "public" | "local"; addresses: string[]; adopted?: true }
+  | { state: "unavailable"; reason: string }
+  | { state: "waiting" };
+
+/** An inbox's destination in a line, in the owner's words. */
+export function destinationWords(view: InboxDestinationView): string {
+  if (view.state === "unavailable") return `unavailable: ${view.reason}`;
+  if (view.state === "waiting") return "waiting for its address";
+  const words = { exact: "that address only", loopback: "this computer only", public: "public addresses only", local: `your network, pinned to ${view.addresses.join(", ")}` }[view.class];
+  return `reached at ${words}${view.adopted && view.class === "local" ? " (pinned at the upgrade: save it again if it moves)" : ""}`;
+}
+
 export interface InboxView {
   inbox: HouseInbox;
+  /** Where its source is reached, as fixed when it was saved; none for a source that reaches no address the owner typed. */
+  destination?: InboxDestinationView;
   /** What it watches, safe to show (`inboxTarget` of the saved source: a Telegram bot by its id too). */
   target: string | null;
   /** Its URL had parts that may be credentials (a token-like path segment, a query), shown as `…` (`inboxUrlView`). */
