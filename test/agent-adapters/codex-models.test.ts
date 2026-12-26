@@ -2,10 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
+import { codexAppServer } from "../../src/plugins/codex/daemon";
 import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
-import { runBridge } from "../../src/agent-adapters/codex-app-server/entrypoint";
-import { acceptsCodexModel, codexModelOptions } from "../../src/agent-adapters/codex-app-server/models";
+import { runBridge } from "../../src/plugins/codex/image/entrypoint";
+import { acceptsCodexModel, codexModelOptions } from "../../src/plugins/codex/image/models";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { codexAuthEnvironment, CodexRefresher, readLocalCodexAuth, startCodexRefresh, type LocalCodexAuth, type RefreshFailures, type RefreshReservations } from "./host-auth";
 import { hostCodex } from "./host-codex";
 import { parseSubscriptionMarker, SUBSCRIPTION_MARKER, SUBSCRIPTION_PREFIX } from "./auth";
-import { codexAppServer } from ".";
+import { codexAppServer } from "../../plugins/codex/daemon";
 import type { CredentialKeys, CredentialSource, CredentialSourceDeps, DeviceLogin, Keeper, LiveCredentialSource, SigninInfo } from "../../core/credential-source";
 import { HouseholdError } from "../../core/errors";
 import { assertName } from "../../core/names";

@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { keyProblemOf, withEnvNames, type AgentAdapter, type Exec, type ExecMark, type KeyKindSpec, type SourceUse } from "../../core/agent";
-import { acceptsCodexModel, acceptsCodexReasoningEffort, codexFallbackModel } from "./models";
-import { createPlaceholderJwt, isPlaceholderJwt, SUBSCRIPTION_MARKER } from "./auth";
+import { acceptsCodexModel, acceptsCodexReasoningEffort, codexFallbackModel } from "./image/models";
+import { createPlaceholderJwt, isPlaceholderJwt, SUBSCRIPTION_MARKER } from "../../agent-adapters/codex-app-server/auth";
 import { answerFor, askOf } from "./dialogs";
 import { translatePacket } from "./translate";
-import { CODEX_MODES } from "./modes";
+import { CODEX_MODES } from "./image/modes";
 
 const CHATGPT = { host: "chatgpt.com", port: 443 };
 const OPENAI_API = { host: "api.openai.com", port: 443 };
@@ -56,7 +56,7 @@ export const codexAppServer: AgentAdapter = withEnvNames<Omit<AgentAdapter, "env
       field: "API key", placeholder: "sk-proj-…", prefix: "sk-", wrong: "That does not look like an OpenAI API key (sk-…).",
     }],
   }],
-  imageContext: import.meta.dir,
+  imageContext: `${import.meta.dir}/image`,
   workspaceInstructionsFile: "AGENTS.md",
   instructionOverrides: ["AGENTS.override.md"],
   formerInstructionsFiles: [".codex/AGENTS.md"],

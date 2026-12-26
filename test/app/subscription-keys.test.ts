@@ -3,7 +3,7 @@ import { keyUse } from "../../src/core/agent";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { SubscriptionKeys } from "../../src/app/subscription-keys";
-import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
+import { codexAppServer } from "../../src/plugins/codex/daemon";
 import { codexKeeper, codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { CodexRefresher } from "../../src/agent-adapters/codex-app-server/host-auth";

@@ -3,7 +3,7 @@ import type { ChannelKinds } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
 import { setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { systemPrompt, type ContributedSection, type PromptRole } from "../core/prompts";
-import { codexAppServer } from "../agent-adapters/codex-app-server";
+import { codexAppServer } from "../plugins/codex/daemon";
 import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
 import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
 import { DEFAULT_HARNESS, keyUse, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
