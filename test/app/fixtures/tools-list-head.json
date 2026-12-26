@@ -888,56 +888,6 @@
    }
   },
   {
-   "name": "preview_open",
-   "description": "Request owner approval for an HTTP/WebSocket preview of a port in your own VM, for up to 15 minutes. Returns pending; Household sends the result internally. Does not extend an existing preview. See skill household-preview.",
-   "inputSchema": {
-    "type": "object",
-    "properties": {
-     "port": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 65535
-     },
-     "title": {
-      "type": "string"
-     },
-     "reason": {
-      "type": "string"
-     }
-    },
-    "required": [
-     "port",
-     "title",
-     "reason"
-    ],
-    "additionalProperties": false
-   }
-  },
-  {
-   "name": "preview_list",
-   "description": "List your pending and active HTTP previews, URLs and deadlines.",
-   "inputSchema": {
-    "type": "object",
-    "additionalProperties": false
-   }
-  },
-  {
-   "name": "preview_close",
-   "description": "Close your preview (including active connections), or cancel its pending approval. The app keeps running.",
-   "inputSchema": {
-    "type": "object",
-    "properties": {
-     "id": {
-      "type": "string"
-     }
-    },
-    "required": [
-     "id"
-    ],
-    "additionalProperties": false
-   }
-  },
-  {
    "name": "secret_request",
    "description": "Ask your human to create, update or delete a workspace secret, always with owner approval. action defaults to create (requires env and domains); header defaults to authorization. update changes header, domains and/or env without exposing or replacing the value. delete removes an existing secret. No values in arguments. One active request per workspace; returns promptly and sends an internal notification on completion. Network access requires network_request separately.",
    "inputSchema": {
@@ -1837,6 +1787,56 @@
     ],
     "additionalProperties": false
    }
+  },
+  {
+   "name": "preview_open",
+   "description": "Request owner approval for an HTTP/WebSocket preview of a port in your own VM, for up to 15 minutes. Returns pending; Household sends the result internally. Does not extend an existing preview. See skill household-preview.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+     },
+     "title": {
+      "type": "string"
+     },
+     "reason": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "port",
+     "title",
+     "reason"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "preview_list",
+   "description": "List your pending and active HTTP previews, URLs and deadlines.",
+   "inputSchema": {
+    "type": "object",
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "preview_close",
+   "description": "Close your preview (including active connections), or cancel its pending approval. The app keeps running.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "additionalProperties": false
+   }
   }
  ],
  "sideworker": [
@@ -2239,56 +2239,6 @@
     "required": [
      "connection",
      "operation"
-    ],
-    "additionalProperties": false
-   }
-  },
-  {
-   "name": "preview_open",
-   "description": "Request owner approval for an HTTP/WebSocket preview of a port in your own VM, for up to 15 minutes. Returns pending; Household sends the result internally. Does not extend an existing preview. See skill household-preview.",
-   "inputSchema": {
-    "type": "object",
-    "properties": {
-     "port": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 65535
-     },
-     "title": {
-      "type": "string"
-     },
-     "reason": {
-      "type": "string"
-     }
-    },
-    "required": [
-     "port",
-     "title",
-     "reason"
-    ],
-    "additionalProperties": false
-   }
-  },
-  {
-   "name": "preview_list",
-   "description": "List your pending and active HTTP previews, URLs and deadlines.",
-   "inputSchema": {
-    "type": "object",
-    "additionalProperties": false
-   }
-  },
-  {
-   "name": "preview_close",
-   "description": "Close your preview (including active connections), or cancel its pending approval. The app keeps running.",
-   "inputSchema": {
-    "type": "object",
-    "properties": {
-     "id": {
-      "type": "string"
-     }
-    },
-    "required": [
-     "id"
     ],
     "additionalProperties": false
    }
@@ -2872,6 +2822,56 @@
     },
     "required": [
      "key"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "preview_open",
+   "description": "Request owner approval for an HTTP/WebSocket preview of a port in your own VM, for up to 15 minutes. Returns pending; Household sends the result internally. Does not extend an existing preview. See skill household-preview.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+     },
+     "title": {
+      "type": "string"
+     },
+     "reason": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "port",
+     "title",
+     "reason"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "preview_list",
+   "description": "List your pending and active HTTP previews, URLs and deadlines.",
+   "inputSchema": {
+    "type": "object",
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "preview_close",
+   "description": "Close your preview (including active connections), or cancel its pending approval. The app keeps running.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id"
     ],
     "additionalProperties": false
    }

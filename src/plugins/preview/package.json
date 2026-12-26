@@ -1,0 +1,18 @@
+{
+  "name": "household-plugin-preview",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "preview",
+    "label": "HTTP previews",
+    "description": "A bot shows you a web app from its VM by a link, once you approve it on a card in the chat, each time for 15 minutes at most.",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["bot-tools", "bot-context", "owner-requests", "guest-skills"],
+    "ownerRequests": ["preview"],
+    "provides": { "features": ["preview"] },
+    "guest": { "skills": ["./skills/household-preview"] }
+  }
+}

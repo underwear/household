@@ -33,7 +33,7 @@ import { agentSubjects } from "./agents";
 import { keptConnectorKinds, legacyConnectorKey } from "../core/connector-lists";
 import { FeatureRegistry } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
-import { previewTools } from "./previews";
+import { endedWords } from "./owner-requests";
 import type { FolderIdentities } from "../infra/microsandbox-paths";
 import type { MsbReach } from "../infra/microsandbox-isolation";
 import { secretRequestTool } from "./secret-requests";
@@ -119,7 +119,7 @@ import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, too
 import { cronTools } from "./cron-tools";
 import { sourceUseOf, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
-import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type PromptSections, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -170,7 +170,7 @@ import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from 
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
-import { HOUSE_FEATURES } from "../core/house-features";
+import { HOUSE_FEATURES, KEPT_SWITCHES, type KeptSwitch } from "../core/house-features";
 
 export interface DaemonDeps {
   paths: Paths;
@@ -1358,7 +1358,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // Core tools' prefixes, and Household's own switches' names: a plugin's id may be one of those only when its legacy
     // grant gives it that switch (`featureNames`, p5-design.md §3.2), and never while a core tool has its prefix.
     reservedIds: () => coreToolPrefixes,
-    featureNames: () => Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()),
+    featureNames: () => [...Object.keys(HOUSE_FEATURES), ...Object.keys(KEPT_SWITCHES)].map((name) => name.toLowerCase()),
     coreNames: () => ({
       kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys(),
       // The connector kinds core runs, and its sign-ins (their ids and their markers' names): no plugin may provide one.
@@ -1440,6 +1440,17 @@ export async function startDaemon(deps: DaemonDeps) {
     // Plugins' credential sources (p4-design.md §5.2): their values count once each is on, and go the moment its run ends.
     // A removed workspace's accounts of its sources are deleted first, before they count as on (G2).
     credentialSources: { register: async (plugin) => { await sourceAccounts.registered(plugin); sourceValues.register(plugin); }, ended: (plugin, how) => sourceValues.ended(plugin, how) },
+    // Core's owner-request kinds (p5-design.md §3.9): previews and folder requests, whole, wired below (`wireRequests`);
+    // reached only once a plugin is on. A plugin's run ending cancels what it asked for and closes its previews.
+    ownerRequests: {
+      preview: { request: (caller, args, by) => previews.request(caller, args, by), list: (caller) => previews.list(caller), close: (caller, id) => previews.close(caller, id) },
+      folder: { request: (house, pet, args, by) => volumeRequests.request(house, pet, args, by) },
+      ended: async (plugin, label, how) => {
+        const words = endedWords(label, how);
+        volumeRequests.endPlugin(plugin, words.pending);
+        await previews.endPlugin(plugin, words);
+      },
+    },
   });
   pluginConnectors = new PluginConnectors({
     kinds: () => plugins.connectorKinds(), bindings: connectorBindings, writes: connectorWrites, gate: revocations, files: connectorOptions.files, incarnation: incarnationOf,
@@ -1480,7 +1491,13 @@ export async function startDaemon(deps: DaemonDeps) {
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
-  const features = new FeatureRegistry(() => plugins.switches());
+  // What the plugins on add to agents' instructions; and the switches core keeps reading whose plugin is not on now, of
+  // which agents are told nothing (not even "off": turning the switch on would not bring them back).
+  const promptSections: PromptSections = Object.assign((house: House) => plugins.promptSections(house), {
+    unavailable: () => (Object.keys(KEPT_SWITCHES) as KeptSwitch[]).filter((name) => !plugins.switches().some((feature) => feature.name === name)),
+  });
+  // The switches core keeps reading while their plugin is off say so, naming it (`offOwner`).
+  const features = new FeatureRegistry(() => plugins.switches(), (name) => plugins.offOwner("switch", name));
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
   // their kinds' channels (`openChannels`, through this registry).
   channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind), needs: (kind) => plugins.offOwner("kind", kind), checks: () => plugins.activeChecks() });
@@ -1871,7 +1888,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const latest = { ...written, houses: written.houses.map(house => pausedReason(house, written) === undefined ? house : { ...house, secrets: applied(house) }) };
     const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
     // Each agent placed keeps what it runs on; only its secrets follow the config (none for one that left it).
-    const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house)).placed;
+    const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf, promptSections).placed;
     // One kept as it is (its harness not working) is not in `refreshed`: it keeps those of its secrets its config still has as they were.
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? (keptNow.some((each) => same(each, pet)) ? keptSecrets(pet, latest.houses.find((house) => house.name === pet.house)) : []) }));
     await applyPlacement(household, wanted);
@@ -2482,11 +2499,21 @@ export async function startDaemon(deps: DaemonDeps) {
    * workspace): skipped when the config is the one the last reload failed on or stopped early for, so a failure never
    * loops; any reload asked by the owner runs.
    */
-  const reload = async (options: { unlessFailed?: boolean } = {}) => {
+  /**
+   * The previews the reload job running now closed, by workspace (`Previews.reconcile`'s count, each preview once): the
+   * job's own, set as it starts and read as it ends (jobs run one at a time on the queue). None outside a job.
+   */
+  let jobPreviewsClosed: Map<string, number> | undefined;
+  const reload = async (options: { unlessFailed?: boolean } = {}) => (await reloadReporting(options)).warnings;
+  /** A reload, and what its own job did to previews: per workspace, how many it closed (none for a job skipped). */
+  const reloadReporting = async (options: { unlessFailed?: boolean } = {}): Promise<{ warnings: string[]; previewsClosed: ReadonlyMap<string, number> }> => {
     await refreshWritten();
-    const warnings = await enqueue(async () => {
-      if (options.unlessFailed && failedOn !== undefined && failedOn === await config.digest()) return [];
-      return refreshWritten().then(() => reloadJob()).finally(releaseGateHolds);
+    const { warnings, previewsClosed } = await enqueue(async () => {
+      const closed = jobPreviewsClosed = new Map<string, number>();
+      try {
+        if (options.unlessFailed && failedOn !== undefined && failedOn === await config.digest()) return { warnings: [] as string[], previewsClosed: closed };
+        return { warnings: await refreshWritten().then(() => reloadJob()).finally(releaseGateHolds), previewsClosed: closed };
+      } finally { jobPreviewsClosed = undefined; }
     });
     // What is kept of admissions goes for the agents no longer anyone's (a bot deleted, a scout run ended, a sideworker
     // closed): one made under the name later starts on a fresh admission, and nothing admitted before goes on.
@@ -2496,7 +2523,7 @@ export async function startDaemon(deps: DaemonDeps) {
       || records.incarnations.current(house, pet) !== undefined);
     // A sideworker's start that waited for its bot goes on once a reload placed them again.
     sideworkers.resumeStarts();
-    return warnings;
+    return { warnings, previewsClosed };
   };
   const reloadJob = async () => {
       // microsandbox's storage moved since the start (or had no baseline then): nothing of this reload runs, no deletion
@@ -2674,7 +2701,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // once (its mailbox kept, its queue with it), its VM stopped below and kept, its session never reset.
       // A workspace held runs none of its agents: each unavailable, needing its workspace.
       // Each agent's prompt with the sections of the plugins on, their switch on in its workspace (as reconciled above).
-      const effective = withHeldWorkspaces(placeEffective(agents, household, channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house)), holding);
+      const effective = withHeldWorkspaces(placeEffective(agents, household, channelRegistry.kinds(), lastOf, promptSections), holding);
       // Kept as they are, what they run on not working (§2.10): on their last committed placement, their delivery held
       // from this moment (what was being typed settles as ever), no lifecycle call (the launch gate asks the hold).
       // One its owner disabled meanwhile is disabled (stopped as any disabled bot is), not kept.
@@ -2734,7 +2761,7 @@ export async function startDaemon(deps: DaemonDeps) {
         try { scoutDrafts.prune(configured, frozen); } catch (error) { events.error(`scout drafts not pruned: ${(error as Error).message}`); }
         secretRequests.setPets(keep, frozen);
         volumeRequests.setPets(keep, frozen);
-        await previews.reconcile(houses);
+        countPreviewsClosed(await previews.reconcile(houses));
       } catch (error) {
         rollBack(pausing, effective.unavailable, [], (each) => wasPlaced.has(`${each.house}/${each.pet}`));
         await Promise.all(pausing.holds);
@@ -2752,6 +2779,9 @@ export async function startDaemon(deps: DaemonDeps) {
       crons?.setTimezone(timezone);
       plugins.timezoneChanged();
       appliedHousehold = household;
+      // Published: a preview asked or approved while it was being placed, on the settings in force then, is held to the
+      // config now in force, so none on old settings outlives this reload (turned off, or its address changed).
+      countPreviewsClosed(await previews.reconcile(houses));
       seeConfig(household);
       heldHouses = holding;
       events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);
@@ -2862,6 +2892,19 @@ export async function startDaemon(deps: DaemonDeps) {
       return warnings;
   };
   /** A reload asked for (CLI, web UI): one that fails is logged. */
+  /** Adds what one of the reload job's passes closed of previews to the job's own count (`jobPreviewsClosed`). */
+  const countPreviewsClosed = (closed: ReadonlyMap<string, number>) => {
+    for (const [house, n] of closed) jobPreviewsClosed?.set(house, (jobPreviewsClosed.get(house) ?? 0) + n);
+  };
+  /** `applyConfig`, and what the reload's own job closed of previews (the web routes' features save reports it). */
+  const applyReporting = async (): Promise<{ previewsClosed: ReadonlyMap<string, number> }> => {
+    try {
+      return { previewsClosed: (await reloadReporting()).previewsClosed };
+    } catch (error) {
+      logFailure(() => `reload failed: ${loggable(error)}`);
+      throw error;
+    }
+  };
   const applyConfig = async (): Promise<string[]> => {
     try {
       return await reload();
@@ -3025,7 +3068,7 @@ export async function startDaemon(deps: DaemonDeps) {
         platformPlugin: (platform) => plugins.offOwner("platform", platform),
         resolveChat: memberChats({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),
         platforms: channelRegistry.livePlatforms,
-        apply: applyConfig,
+        apply: applyReporting,
         removal,
         laterKeepers: () => plugins.laterKeepers(),
         applySecrets,
@@ -3259,7 +3302,6 @@ export async function startDaemon(deps: DaemonDeps) {
         { id: "scout-drafts", tools: () => scoutDraftTools(scoutDrafts, drafting) },
         { id: "scouts", feature: "scouts", tools: () => scoutTools(scouts) },
         { id: "scout-runs", tools: () => scoutRunTools(scouts) },
-        { id: "previews", tools: () => previewTools(previews) },
         { id: "secret-requests", tools: () => [secretRequestTool(secretRequests)] },
         { id: "volume-requests", tools: () => [volumeRequestTool(volumeRequests)] },
         { id: "sideworkers", tools: () => sideworkerTools(sideworkers) },

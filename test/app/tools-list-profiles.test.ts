@@ -25,7 +25,7 @@ const WORKER_VM = `household.${FIXTURE.house}.${FIXTURE.worker}`;
  * The fixture's own switches: scouts, sideworkers, inboxes and previews on, HTTP channels off (their default; the HTTP
  * channel plugin's switch, kept from before it was a plugin).
  */
-const FIXTURE_FEATURES: HouseFeatures & { httpChannels: boolean } = { scouts: true, sideworkers: true, inboxes: true, preview: true, httpChannels: false };
+const FIXTURE_FEATURES: HouseFeatures & { preview: boolean; httpChannels: boolean } = { scouts: true, sideworkers: true, inboxes: true, preview: true, httpChannels: false };
 const featuresOf = (features: Record<string, boolean>) => ({ features, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
 
 /** The lists of the callers the scenario has, its daemon started on the fixture as `prepare` left it. */
@@ -72,6 +72,8 @@ const scenarios: Record<string, { before?: (f: HouseholdFixture) => Promise<void
   "memory off": { before: async (f) => { await f.config.setHouseFeatures(FIXTURE.house, { features: { ...FIXTURE_FEATURES, memory: false }, preview: featuresOf(FIXTURE_FEATURES).preview }, [...Object.keys(FIXTURE_FEATURES), "memory"]); } },
   // The memory plugin itself off: the same.
   "memory plugin off": { before: async (f) => { await f.config.setPlugin("memory", { enabled: false }); } },
+  // The HTTP previews plugin off: the bot and its sideworker alike lose preview_* (its switch on in the fixture); the rest as ever.
+  "preview plugin off": { before: async (f) => { await f.config.setPlugin("preview", { enabled: false }); } },
   "bot revoked": { prepare: async (f) => { f.revocations.revoke([{ house: FIXTURE.house, pet: FIXTURE.bot }]); } },
   "bot disabled": { prepare: async (f) => { await f.config.updatePet(FIXTURE.house, FIXTURE.bot, { enabled: false }); await f.reload(); } },
   "harness gone": { before: async (f) => { f.agents.delete(FAKE_HARNESS); } },

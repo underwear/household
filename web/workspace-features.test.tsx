@@ -117,3 +117,11 @@ test("with inboxes off, the workspace's Inboxes page says so, with the way back 
   expect(html).toContain("Household checks no sources");
   expect(html).toContain('href="/workspaces/work/settings"');
 });
+
+test("workspace features: HTTP previews with its plugin off is still listed and yours to set, and says its plugin is off", () => {
+  const known = new FeatureRegistry(() => [{ ...httpChannelsFeature, plugin: "http-channel", botsOnly: true }], (name) => (name === "preview" ? { id: "preview", label: "HTTP previews" } : undefined)).list();
+  const html = renderToStaticMarkup(<WorkspaceFeatureSettings known={known} house={{ ...house, features: { scouts: false, preview: true, sideworkers: true, inboxes: false, httpChannels: false } }} refresh={async () => {}} notify={() => {}} />);
+  expect(html).toContain(">HTTP previews<");
+  expect(html).toContain("(plugin HTTP previews is off.)");
+  expect(html.match(/role="switch"/g)).toHaveLength(5);
+});

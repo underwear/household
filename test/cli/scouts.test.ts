@@ -41,10 +41,10 @@ async function daemon(answers: Record<string, { status?: number; body: unknown }
 
 const capability = { name: "media", description: "yt-dlp", install: "pip install yt-dlp", network: { any: true, allow: [] }, keys: [{ secret: "s", via: "gateway" }], kind: "tool", usedBy: [], keyVariables: [], lastTest: null, testing: false, revisions: 1 };
 
-test("features: one changes, the others and the preview settings stay", async () => {
+test("features: one changes, only it is sent (the route keeps the others as written), the preview settings stay", async () => {
   const { paths, calls, said } = await daemon({ "GET /api/houses/work": { body: { features: { scouts: false, preview: false, sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } } });
   await runScouts(paths, "features", ["work", "scouts=on"], {});
-  expect(calls.at(-1)).toEqual({ method: "PUT", path: "/api/houses/work/features", body: { features: { scouts: true, preview: false, sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } });
+  expect(calls.at(-1)).toEqual({ method: "PUT", path: "/api/houses/work/features", body: { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } });
   expect(said.at(-1)).toBe("workspace 'work': scouts on, preview off, sideworkers on");
   await expect(runScouts(paths, "features", ["work", "scouts=yes"], {})).rejects.toThrow("a feature change is <feature>=on|off, the features: scouts, preview, sideworkers");
   // What was typed is not said back: it may be anything.
@@ -261,4 +261,70 @@ test("--json prints what the daemon answered", async () => {
   await runScouts(paths, "scout", ["runs", "work"], { json: true });
   expect(JSON.parse(said.join("\n"))).toEqual(runs);
   expect(await runScouts(paths, "pet", ["ls"], {})).toBe(false); // not ours
+});
+
+test("features listed: a switch Household keeps reading while its plugin is off says so, and stays one to set", async () => {
+  const { paths, calls, said } = await daemon({
+    "GET /api/houses/work": { body: { features: { scouts: false, sideworkers: true, preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } },
+    "GET /api/features": { body: [{ name: "scouts" }, { name: "sideworkers" }, { name: "preview", plugin: "preview", off: "plugin HTTP previews is off" }] },
+  });
+  await runScouts(paths, "features", ["work"], {});
+  expect(said).toEqual(["scouts       off", "sideworkers  on", "preview      on  (plugin HTTP previews is off)", "preview links: listen on 127.0.0.1, links use 127.0.0.1"]);
+  await runScouts(paths, "features", ["work", "preview=off"], {});
+  expect(calls.at(-1)).toEqual({ method: "PUT", path: "/api/houses/work/features", body: { features: { preview: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } });
+});
+
+test("features: the preview switch is said as what it is: told like Household's own while its plugin is on, nothing for the bots while it is off; a gating plugin's switch, its tools", async () => {
+  const view = { features: { scouts: false, preview: false, notes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, pets: [{ state: "running" }] };
+  const list = (previewOff: boolean) => [{ name: "scouts" }, { name: "notes", plugin: "notes" }, { name: "preview", plugin: "preview", kept: true, ...(previewOff ? { off: "plugin HTTP previews is off" } : {}) }];
+  for (const previewOff of [false, true]) {
+    const { paths, said } = await daemon({ "GET /api/houses/work": { body: view }, "GET /api/features": { body: list(previewOff) } });
+    await runScouts(paths, "features", ["work", "preview=on"], {});
+    expect(said.slice(1)).toEqual(previewOff
+      ? ["preview: plugin HTTP previews is off; the switch is saved and applies once it is on again"]
+      : ["its running bots (1) restart to be told, each once it is next idle (within 10 minutes)"]);
+    said.length = 0;
+    await runScouts(paths, "features", ["work", "notes=off"], {});
+    expect(said.slice(1)).toEqual(["a plugin's tools come and go at once; its running bots (1) restart, each once it is next idle, only if the plugin adds to their instructions"]);
+  }
+});
+
+test("features: who can open preview links is set with --preview-listen and --preview-host, sending no switch; only what the daemon reports of open previews is said", async () => {
+  const before = { features: { scouts: true, preview: true, sideworkers: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } };
+  const answered = (preview: { bindAddress: string; publicHost: string }, more: Record<string, unknown> = {}) => ({ body: { house: { ...before, preview }, ...more } });
+  const { paths, calls, said } = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": () => answered({ bindAddress: "0.0.0.0", publicHost: "mac-mini.local" }, { previews: { closed: 1 } }) });
+  await runScouts(paths, "features", ["work"], { "preview-listen": "0.0.0.0", "preview-host": "mac-mini.local" });
+  expect(calls.at(-1)).toEqual({ method: "PUT", path: "/api/houses/work/features", body: { features: {}, preview: { bindAddress: "0.0.0.0", publicHost: "mac-mini.local" } } });
+  expect(said).toEqual(["workspace 'work': preview links listen on 0.0.0.0, links use mac-mini.local", "1 preview closed"]);
+  // Applied, the reload closing none (the running address restored, say): what was saved, nothing more.
+  const kept = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": () => answered(before.preview, { previews: { closed: 0 } }) });
+  await runScouts(kept.paths, "features", ["work"], { "preview-host": "127.0.0.1" });
+  expect(kept.said).toEqual(["workspace 'work': preview links listen on 127.0.0.1, links use 127.0.0.1"]);
+  // Several: plural.
+  const many = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": () => answered(before.preview, { previews: { closed: 3 } }) });
+  await runScouts(many.paths, "features", ["work", "preview=off"], {});
+  expect(many.said).toContain("3 previews closed");
+  // Still being applied: said so, and nothing of the links.
+  const later = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": () => answered({ bindAddress: "127.0.0.1", publicHost: "192.168.1.5" }, { applying: true }) });
+  await runScouts(later.paths, "features", ["work", "sideworkers=on"], { "preview-host": "192.168.1.5" });
+  expect(later.calls.at(-1)!.body).toEqual({ features: { sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "192.168.1.5" } });
+  expect(later.said).toContain("saved; Household is still applying its changes, and goes on by itself");
+  expect(later.said.join("\n")).not.toMatch(/closed|stay open/);
+  // Nothing reported (no previews, or an older daemon): what was saved, nothing more.
+  const quiet = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": () => answered({ bindAddress: "127.0.0.1", publicHost: "localhost" }) });
+  await runScouts(quiet.paths, "features", ["work"], { "preview-host": "localhost" });
+  expect(quiet.said).toEqual(["workspace 'work': preview links listen on 127.0.0.1, links use localhost"]);
+});
+
+test("features: the switches said, human and --json, are those the daemon saved: one this command did not touch, changed meanwhile, as it is now", async () => {
+  const before = { features: { scouts: false, preview: true, inboxes: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } };
+  // Between the read and the write, someone turned preview off: the answer has it off.
+  const after = { ...before, features: { scouts: false, preview: false, inboxes: true } };
+  const { paths, calls, said } = await daemon({ "GET /api/houses/work": { body: before }, "PUT /api/houses/work/features": { body: { house: after } } });
+  await runScouts(paths, "features", ["work", "inboxes=on"], {});
+  expect(calls.at(-1)!.body).toEqual({ features: { inboxes: true }, preview: before.preview });
+  expect(said[0]).toBe("workspace 'work': scouts off, preview off, inboxes on");
+  said.length = 0;
+  await runScouts(paths, "features", ["work", "inboxes=on"], { json: true });
+  expect(JSON.parse(said.join("\n"))).toEqual(after.features);
 });

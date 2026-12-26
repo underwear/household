@@ -139,7 +139,7 @@ export function wireRequests(wiring: RequestWiring) {
   const scoutSecretRequests = new ScoutSecretRequests(scouts,async(c,text)=>{if(!await chat.liveNotice(c.house,c.pet,text,"relay",chat.privateAdmission(c.house,c.pet)))throw new Error("The scout has no private chat to ask in");},text=>events.info(text));
   chat.setSecretRequests({handle:async input=>await scoutSecretRequests.handle(input)||await secretRequests.handle(input)});
   // A preview dials into its VM with msb exec, started through every check a launch passes (fence, pin, isolation).
-  const previewGateway = new PreviewGateway((machine, port) => dialPreviewVm(machine, port, (args) => pets.msbStream(args, machine)));
+  const previewGateway = new PreviewGateway((machine, port, signal) => dialPreviewVm(machine, port, (args) => pets.msbStream(args, machine), signal));
   const previews = new Previews({
     house: name => applied()?.houses.find(h => h.name === name),
     ready: async caller => (await pets.status(placed())).some(p => p.house === caller.house && p.pet === caller.pet && p.state === "running"),

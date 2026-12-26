@@ -1,5 +1,5 @@
 import { INBOX_DAYS, INBOX_DIR } from "./attachment";
-import { HOUSE_FEATURES, type HouseFeatures } from "./house-features";
+import { HOUSE_FEATURES, KEPT_SWITCHES, type HouseFeatures, type KeptSwitch } from "./house-features";
 import { describeLifecycle, type PetLifecycle } from "./lifecycle";
 import {
   ENVIRONMENT_GET_TOOL, ENVIRONMENT_SETUP_TOOL, ENVIRONMENT_UPDATE_TOOL, HISTORY_TOOL, MCP_SERVER, NETWORK_LIST_TOOL,
@@ -28,8 +28,16 @@ export type PromptRole =
 
 export interface PromptContext {
   role: PromptRole;
-  /** The house's features, on or off. */
-  features: HouseFeatures;
+  /**
+   * The house's features, on or off: Household's own, and those it keeps reading though a plugin brings them
+   * (`KEPT_SWITCHES`: `preview`, whose section is its plugin's, but which "Off in this workspace" still names).
+   */
+  features: PromptFeatures;
+  /**
+   * The switches core keeps reading whose plugin is not on now (`KEPT_SWITCHES`): nothing is said of them, not even that
+   * they are off ("your human can turn them on" would not bring them back), as of any plugin off.
+   */
+  unavailable?: readonly KeptSwitch[];
   /**
    * A pet's scheduled restarts. Their time zone is not named here: each message's household-clock says it, so a new
    * zone reaches the pet without changing its instructions (which would restart it).
@@ -63,7 +71,7 @@ interface Section {
   /** Who gets it. */
   for: readonly Kind[];
   /** Only while this house feature is on (and the role can use it). */
-  feature?: keyof HouseFeatures;
+  feature?: keyof PromptFeatures;
   /** Only when this holds. */
   when?: (context: PromptContext) => boolean;
   /** The sections the plugins contribute come right after this one (whether or not it is in the prompt itself). */
@@ -74,8 +82,11 @@ interface Section {
 const ALL: readonly Kind[] = ["pet", "sideworker", "scout"];
 const PET_AND_WORKER: readonly Kind[] = ["pet", "sideworker"];
 
+/** The switches a prompt depends on: Household's own features, and those it keeps reading though a plugin brings them. */
+export type PromptFeatures = HouseFeatures & Record<KeptSwitch, boolean>;
+
 /** Which features each role can use: a sideworker only shares previews; a scout uses none. */
-const ROLE_FEATURES: Record<Kind, readonly (keyof HouseFeatures)[]> = { pet: ["scouts", "preview", "sideworkers", "inboxes"], sideworker: ["preview"], scout: [] };
+const ROLE_FEATURES: Record<Kind, readonly (keyof PromptFeatures)[]> = { pet: ["scouts", "preview", "sideworkers", "inboxes"], sideworker: ["preview"], scout: [] };
 
 const SECTIONS: readonly Section[] = [
   {
@@ -216,12 +227,6 @@ const SECTIONS: readonly Section[] = [
     text: () => "- To delegate work to another bot in its own VM, with your access, see skill household-sideworkers. Close the ones you no longer need.\n- A sideworker starts in any directory of your home except `~/work`, which holds your own instructions and skills. Keep projects you hand to sideworkers elsewhere, such as `~/projects/<name>`.",
   },
   {
-    title: "HTTP previews",
-    for: PET_AND_WORKER,
-    feature: "preview",
-    text: () => "- To show your human an HTTP app running in your VM, use `preview_open`: your human approves it and gets a temporary URL. How: skill household-preview.",
-  },
-  {
     title: "Schedules",
     for: PET_AND_WORKER,
     text: ({ role }) => role.kind === "sideworker"
@@ -308,8 +313,8 @@ const SECTIONS: readonly Section[] = [
   {
     title: "Off in this workspace",
     for: ALL,
-    when: ({ role, features }) => offFeatures(role.kind, features).length > 0,
-    text: ({ role, features }) => `- ${offFeatures(role.kind, features).map(key => HOUSE_FEATURES[key].label).join(", ")}: your human can turn them on in Workspace Settings. Their skills remain for reference.`,
+    when: ({ role, features, unavailable }) => offFeatures(role.kind, features, unavailable).length > 0,
+    text: ({ role, features, unavailable }) => `- ${offFeatures(role.kind, features, unavailable).map(key => FEATURE_LABELS[key]).join(", ")}: your human can turn them on in Workspace Settings. Their skills remain for reference.`,
   },
   {
     title: "Your instructions",
@@ -324,8 +329,11 @@ export const CORE_SECTION_TITLES: readonly string[] = [...new Set(SECTIONS.flatM
 
 const DOCKER = "- Docker Engine and Docker Compose are preinstalled and running: use `docker` and `docker compose` as your normal user, without sudo, the host's socket or `--network=host`. Builds and containers get a credential-free proxy inside the VM: keep it, and never copy HTTPS_PROXY (it carries your VM's credentials) into a Dockerfile, build argument, Compose file or image. Images, containers and named volumes live on your own Docker disk, which survives VM recreation but not your removal and is not exported: keep Compose files, source and durable data under your home. Docker's log is /var/log/household-docker.log.";
 
+/** Each switch a prompt depends on, in the owner's words. */
+const FEATURE_LABELS: Readonly<Record<keyof PromptFeatures, string>> = { ...Object.fromEntries(Object.entries(HOUSE_FEATURES).map(([name, feature]) => [name, feature.label])), ...Object.fromEntries(Object.entries(KEPT_SWITCHES).map(([name, feature]) => [name, feature.label])) } as Record<keyof PromptFeatures, string>;
+
 /** The features a role could use that are off in its house. */
-const offFeatures = (kind: Kind, features: HouseFeatures) => ROLE_FEATURES[kind].filter(key => !features[key]);
+const offFeatures = (kind: Kind, features: PromptFeatures, unavailable: readonly KeptSwitch[] = []) => ROLE_FEATURES[kind].filter(key => !features[key] && !(unavailable as readonly string[]).includes(key));
 
 /** Whether a section is in this agent's prompt. */
 function included(section: Section, context: PromptContext): boolean {
