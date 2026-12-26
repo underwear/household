@@ -107,7 +107,7 @@ export async function ownedFetch(dialer: OutboundDialer, targets: readonly Owned
       const code = (error as { code?: unknown } | null)?.code;
       throw new HouseholdError(`could not reach ${authority}${typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code) ? ` (${code})` : ""}`);
     }
-    return bounded(response, maxBytes, authority, done, controller);
+    return bounded(response, maxBytes, authority, done, controller, () => (init.signal?.aborted ? init.signal.reason : tooLong(authority)));
   } catch (error) {
     done();
     throw error;
@@ -126,7 +126,7 @@ function cutShort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | type
 }
 
 /** The response with its body read through a bound: past `maxBytes` (decompressed) it fails, naming the host alone. */
-function bounded(response: Response, maxBytes: number, authority: string, done: () => void, controller: AbortController): Response {
+function bounded(response: Response, maxBytes: number, authority: string, done: () => void, controller: AbortController, stopped: () => unknown): Response {
   const init = { status: response.status, statusText: response.statusText, headers: response.headers };
   const source = response.body;
   if (!source || NULL_BODY.has(response.status)) {
@@ -139,7 +139,10 @@ function bounded(response: Response, maxBytes: number, authority: string, done: 
   const stream = new ReadableStream<Uint8Array>({
     async pull(sink) {
       try {
-        const { done: finished, value } = await reader.read();
+        // Within the deadline whatever the transport does: a body that ignores the abort is cancelled at it.
+        const next = await cutShort(reader.read(), controller.signal);
+        if (next === CUT) { done(); void reader.cancel().catch(() => {}); sink.error(stopped()); return; }
+        const { done: finished, value } = next;
         if (finished) { done(); sink.close(); return; }
         read += value.byteLength;
         if (read > maxBytes) {

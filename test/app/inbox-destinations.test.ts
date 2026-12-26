@@ -271,3 +271,18 @@ test("the connection's own headers are never the caller's: host, connection, upg
   await ownedFetch(s.dialer, targets, "https://feeds.example.com/rss", { headers: { Host: "evil.example.com", Connection: "upgrade", Upgrade: "websocket", "Transfer-Encoding": "chunked", "Proxy-Connection": "keep-alive", Accept: "text/xml" } });
   expect(s.dialed[0]!.headers).toEqual({ accept: "text/xml" });
 });
+
+test("the deadline covers the body too: one that ignores the abort is cancelled at the deadline (GPT re-check note)", async () => {
+  let cancelled = false;
+  const dribbling = new ReadableStream<Uint8Array>({
+    async pull(sink) { await Bun.sleep(40); sink.enqueue(new TextEncoder().encode("x")); },
+    cancel() { cancelled = true; },
+  });
+  const dialer: OutboundDialer = { fetch: async () => new Response(dribbling), socket: () => { throw new Error("no"); } };
+  const target = [{ scheme: "https:" as const, host: "slow.example.com", port: 443, screen: async () => ({ address: "93.184.215.14", addresses: ["93.184.215.14"] }) }];
+  const started = Date.now();
+  const response = await ownedFetch(dialer, target, "https://slow.example.com/x", { timeoutMs: 100 });
+  await expect(Promise.race([response.text(), Bun.sleep(1000).then(() => "still reading past its deadline")])).rejects.toThrow("could not reach slow.example.com: the request took longer than 0.1 s");
+  expect(Date.now() - started).toBeLessThan(400);
+  expect(cancelled).toBe(true);
+});
