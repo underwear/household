@@ -644,6 +644,19 @@ test("a fixed literal of a key kind goes into its bots' env with the placeholder
   expect(unlisted.host.list().find((each) => each.id === "echo")!.state).toBe("degraded");
 });
 
+test("the check again once every plugin has described runs no plugin code: a source use's env asked once; one that throws fails its plugin alone, the other harness activates", async () => {
+  for (const throwsOn of [1, 2]) {
+    let calls = 0;
+    const counting: EchoBehaviour = { describe: (described) => ({ ...described, accepts: described.accepts!.map((use) => ({ ...use, env: (account: string) => { calls++; if (calls >= throwsOn) throw new Error(`env call ${calls}`); return use.env(account); } })) }) };
+    const { host, registry } = await harnessHost({}, { core: CODEX_ONLY, bundled: [signinEchoBundled(counting), codexBundled()] });
+    const states = Object.fromEntries(host.list().map((each) => [each.id, each.state]));
+    if (throwsOn === 1) expect({ throwsOn, states }).toEqual({ throwsOn, states: { "claude-code": "failed", codex: "active" } });
+    // Asked once at describe, never again by the check that follows every plugin's describe: it can't throw there.
+    else expect({ throwsOn, calls, states }).toEqual({ throwsOn, calls: 1, states: { "claude-code": "active", codex: "active" } });
+    expect(registry.agents.has("codex-app-server")).toBe(true);
+  }
+});
+
 test("a fixed literal that looks like a key of any installed harness is refused at describe: a built-in's, or another plugin's described now", async () => {
   // Household's own harnesses are plugins now: Claude Code's kinds, described beside it.
   const literal = { describe: (described: DescribedHarness) => ({ ...described, keys: [{ ...described.keys[0]!, env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_MODE_X: "sk-ant-oat01-abc" } }] }) };

@@ -51,8 +51,8 @@ import type { BotReservations } from "./bot-reservations";
 import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
 import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec, type SubscriptionMarker } from "../core/agent";
-import { declaredKeyEnv, describedHarnessProblem, type DeclaredKeyEnv } from "../core/harness-contract";
-import type { HarnessDriver } from "../core/plugin";
+import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type DeclaredKeyEnv, type HarnessLiterals } from "../core/harness-contract";
+import type { DescribedHarness, HarnessDriver } from "../core/plugin";
 import type { InstalledHarness } from "./agents";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
 import { harnessImageOf } from "./harness-images";
@@ -364,6 +364,8 @@ interface Entry {
   connectorSchemas?: Map<string, Map<string, unknown>>;
   /** Each harness's key env (its names, its source uses' literals) as its describe's check found it (a source use's `env` is asked once, there). */
   harnessKeyEnv?: Map<string, DeclaredKeyEnv>;
+  /** Its harnesses' fixed literals and placeholder suffixes as their check found them (`recheckHarnesses`). */
+  harnessLiterals?: HarnessLiterals[];
 }
 
 interface Activation {
@@ -1862,33 +1864,50 @@ export class PluginHost {
    * is kept (`harnessKeyEnv`).
    */
   private harnessesProblem(entry: Entry, harnessList: readonly unknown[]): string | undefined {
-      const markers = this.deps.harnessSources?.() ?? new Map<string, SourceOfHarness>();
-      const sources = new Map([...markers].map(([id, source]) => [id, source.harness]));
-      // What its literals may not look like: every installed harness's key kinds (core's, and the plugins' described now),
-      // and the sources' markers (core's, and the plugins' sources' `household-source:`).
-      const otherKinds = [...this.entries.values()].filter((other) => other.id !== entry.id).flatMap((other) => (other.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : [])));
-      const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...otherKinds], markers: [...[...markers.values()].map((source) => source.marker.prefix), SOURCE_MARKER] };
-      const keyEnv = new Map<string, DeclaredKeyEnv>();
-      for (const harness of harnessList) {
-        const declared = entry.manifest!.provides.harnesses!.find((each) => each.name === (harness as { name: string }).name)!;
-        const found = declaredKeyEnv();
-        const problem = describedHarnessProblem(harness, declared, sources, found, known);
-        if (problem) return problem;
-        keyEnv.set(declared.name, found);
-      }
-      entry.harnessKeyEnv = keyEnv;
-      return undefined;
+    const markers = this.deps.harnessSources?.() ?? new Map<string, SourceOfHarness>();
+    const sources = new Map([...markers].map(([id, source]) => [id, source.harness]));
+    // What its literals may not look like: every installed harness's key kinds (core's, and the plugins' described now),
+    // and the sources' markers (core's, and the plugins' sources' `household-source:`).
+    const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...this.otherKinds(entry)], markers: [...[...markers.values()].map((source) => source.marker.prefix), SOURCE_MARKER] };
+    const keyEnv = new Map<string, DeclaredKeyEnv>();
+    const literals: HarnessLiterals[] = [];
+    for (const harness of harnessList) {
+      const declared = entry.manifest!.provides.harnesses!.find((each) => each.name === (harness as { name: string }).name)!;
+      const found = declaredKeyEnv();
+      const problem = describedHarnessProblem(harness, declared, sources, found, known);
+      if (problem) return problem;
+      keyEnv.set(declared.name, found);
+      // Its literals as found (its kinds' env is data; its uses' were asked once, above), and its suffix: for the
+      // check again once every plugin has described (`recheckHarnesses`), which runs none of its code.
+      const kinds = (harness as DescribedHarness).keys.flatMap((kind) => Object.entries(kind.env).filter(([, value]) => !/household/i.test(value)));
+      const uses = [...found.literals.values()].flatMap((each) => [...each.entries()]);
+      literals.push({ harness: declared.name, literals: [...kinds, ...uses], ...(declared.placeholders?.suffix === undefined ? {} : { suffix: declared.placeholders.suffix }) });
+    }
+    entry.harnessKeyEnv = keyEnv;
+    entry.harnessLiterals = literals;
+    return undefined;
+  }
+
+  /** The key kinds of every plugin described now but `entry`'s (read from what core kept of their describe: data). */
+  private otherKinds(entry: Entry): KeyKindSpec["match"][] {
+    return [...this.entries.values()].filter((other) => other.id !== entry.id).flatMap((other) => (other.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : [])));
   }
 
   /**
-   * Every plugin described this start, its harnesses checked again once all have described: whether a literal looks
-   * like another plugin's key kind may not depend on which of them described first. One that now fails, fails.
+   * Every plugin described this start, its harnesses' literals and placeholder suffix checked again once all have
+   * described, from what its first check recorded (`harnessLiterals`), running no plugin code: whether a literal looks
+   * like another plugin's key kind may not depend on which of them described first. One that now fails, fails alone.
    */
   private recheckHarnesses(): void {
     for (const entry of this.sorted()) {
-      const harnesses = entry.described?.harnesses;
-      if (!entry.describeGen?.alive || !harnesses?.length) continue;
-      const problem = this.harnessesProblem(entry, harnesses);
+      if (!entry.describeGen?.alive || !entry.harnessLiterals?.length) continue;
+      let problem: string | undefined;
+      try {
+        const kinds = this.otherKinds(entry);
+        for (const facts of entry.harnessLiterals) { problem = literalsProblem(facts, kinds); if (problem) break; }
+      } catch (error) {
+        problem = this.failureWords(entry, "checking its harnesses again", error);
+      }
       if (problem) this.failRun(entry, problem);
     }
   }

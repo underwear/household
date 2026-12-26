@@ -133,6 +133,21 @@ function wireProblem(wire: unknown, hosts: ReadonlySet<string>, optional = false
 }
 
 /**
+ * A harness's fixed literals (its key kinds' and its source uses' at the probe) and its placeholder suffix, as its
+ * describe check found them: kept, so whether they look like another plugin's key kind can be asked again once every
+ * plugin has described, with no plugin code run twice.
+ */
+export interface HarnessLiterals { harness: string; literals: readonly (readonly [string, string])[]; suffix?: string }
+
+/** Why one of `facts`' literals or its suffix fits a key kind of `kinds` (other plugins'), or undefined. Pure. */
+export function literalsProblem(facts: HarnessLiterals, kinds: readonly KeyKindSpec["match"][]): string | undefined {
+  for (const [name, value] of facts.literals) if (kinds.some((kind) => fitsKeyShape(kind, value))) return `its harness ${facts.harness}: its env's ${name} looks like a key or a token, which a fixed literal may not`;
+  const suffix = facts.suffix;
+  if (suffix !== undefined && kinds.some((kind) => fitsKeyShape(kind, suffix))) return `its harness ${facts.harness}: its manifest's placeholders.suffix looks like a key or a sign-in's reference, so it could refuse a real one`;
+  return undefined;
+}
+
+/**
  * What a harness's key env declares, as its check found it: every placeholder's and literal's name (which its driver's
  * `env` may never set), and each source use's fixed literals by source id (what it must give for every real account).
  */
