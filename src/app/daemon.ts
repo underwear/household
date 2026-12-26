@@ -3369,7 +3369,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await volumeRequests.stop();
     await previews.stop();
     subscriptionKeys.stop();
-    sourceValues.stop();
+    sourceValues.stop(); sourceAccounts.stop();
     stopLapses();
     await stopSignins();
     await network.stop();
@@ -3525,7 +3525,7 @@ export async function startDaemon(deps: DaemonDeps) {
       sourceSignins.stopAll();
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
       subscriptionKeys.stop();
-      sourceValues.stop();
+      sourceValues.stop(); sourceAccounts.stop();
       stopLapses();
       await stopSignins();
       await chat.stop();

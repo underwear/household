@@ -48,6 +48,11 @@ export interface SourceAccountsDeps {
    */
   houseExists?(house: string): Promise<boolean>;
   /**
+   * How long to wait before each locked read of a just-added account's workspace (`houseExists`) once a read could not
+   * be had, and between later checks (doubling, at most `max`): tests make them short.
+   */
+  confirmMs?: { reads: readonly number[]; base: number; max: number };
+  /**
    * Which workspaces each source has accounts in (owner `source-host`): a removed workspace's accounts are deleted through
    * their plugin, and never shown or used for a workspace of that name until they are. None: no workspace is ever hidden
    * (tests of other things).
@@ -188,17 +193,18 @@ export class SourceAccounts {
         this.deps.trouble(provider.plugin, `its account's result was refused: ${checked.refused}`);
         throw new HouseholdError(`${label}'s account was refused: plugin ${provider.pluginLabel}'s ${checked.refused}`);
       }
-      // Its workspace still there (under the config's lock), and not an earlier one's of its name being deleted: else the
-      // account is let go at once, and the add fails. A removal while the plugin kept it can't leave it behind.
-      let there = true;
-      try { there = (await this.deps.houseExists?.(house)) ?? true; } catch { there = false; }
-      if (!there || this.hidden(source, house)) {
-        const disconnect = provider.contribution.disconnect;
-        try { if (typeof disconnect === "function") await provider.run("disconnect", () => disconnect(house, checked.connection, controller.signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect); } catch { /* the workspace's record still has it deleted */ }
-        try { this.deps.houses?.markPending(source, house); } catch { /* hidden() reads it fail-closed */ }
-        this.checkpoint();
-        void this.follow();
+      // Its workspace still there (under the config's lock), and not an earlier one's of its name being deleted. Only a
+      // confirmed removal lets anything go (the new account, then the workspace's); a read that can't be had decides
+      // nothing: the new account is kept, checked again later, and the add says so. Existing accounts are never touched.
+      const verdict = await this.confirmHouse(house);
+      const pending = this.pendingState(source, house);
+      if (verdict === "removed" || pending === "pending") {
+        await this.letGo(source, house, checked.connection, controller.signal);
         throw new HouseholdError(`workspace ${house} was removed while the ${label} account was being added: nothing was kept`);
+      }
+      if (verdict === "unknown" || pending === "unknown") {
+        this.recheckLater(source, house, checked.connection, 0);
+        throw new HouseholdError(`Household couldn't confirm that workspace ${house} is still in its config (it can't be read now): ${label} account ${checked.connection} is kept and checked again, and deleted only if the workspace turns out to be gone. Fix the config, then add the secret with --account ${checked.connection}`);
       }
       this.deps.log(`credential source ${label}: an account was added in workspace ${house}`);
       return { account: checked.connection, label: checked.account };
@@ -253,6 +259,76 @@ export class SourceAccounts {
   }
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
+
+  /** By `<source>\n<workspace>\n<account>`, the next check of a just-added account whose workspace could not be confirmed. */
+  private readonly unconfirmed = new Map<string, ReturnType<typeof setTimeout>>();
+  private stopped = false;
+
+  /**
+   * Whether workspace `house` is in the config now, by its locked read: `present`, `removed` (confirmed), or `unknown`
+   * when no read could be had (each tried after its wait): never taken as gone.
+   */
+  private async confirmHouse(house: string): Promise<"present" | "removed" | "unknown"> {
+    const ask = this.deps.houseExists;
+    if (!ask) return "present";
+    for (const wait of this.deps.confirmMs?.reads ?? [0, 250, 1000]) {
+      if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+      try { return (await ask(house)) ? "present" : "removed"; } catch { /* inconclusive: read again */ }
+    }
+    return "unknown";
+  }
+
+  /** Whether source `source`'s accounts in `house` are pending deletion (`pending`), not (`clear`), or can't be told (`unknown`). */
+  private pendingState(source: string, house: string): "pending" | "clear" | "unknown" {
+    const store = this.deps.houses;
+    if (!store) return "clear";
+    try { return !store.readable() ? "unknown" : store.list().some((row) => row.source === source && row.house === house && row.pending) ? "pending" : "clear"; } catch { return "unknown"; }
+  }
+
+  /** A just-added account of a workspace confirmed gone let go through its plugin, and the workspace's others with it (`follow`). */
+  private async letGo(source: string, house: string, account: string, signal: AbortSignal): Promise<void> {
+    const provider = this.provider(source);
+    const disconnect = provider?.contribution?.disconnect;
+    try { if (provider && typeof disconnect === "function") await provider.run("disconnect", () => disconnect(house, account, signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect); } catch { /* the workspace's record still has it deleted */ }
+    try { this.deps.houses?.markPending(source, house); } catch { /* hidden() reads it fail-closed */ }
+    this.checkpoint();
+    void this.follow();
+  }
+
+  /**
+   * A just-added account whose workspace could not be confirmed, checked again (doubling waits, at most five minutes):
+   * kept once the workspace is confirmed there; let go once it is confirmed gone; nothing done while it can't be told.
+   */
+  private recheckLater(source: string, house: string, account: string, attempt: number): void {
+    if (this.stopped) return;
+    const key = `${source}\n${house}\n${account}`;
+    const timing = this.deps.confirmMs ?? { reads: [0, 250, 1000], base: 5000, max: 300_000 };
+    clearTimeout(this.unconfirmed.get(key));
+    const timer = setTimeout(() => {
+      void (async () => {
+        if (this.stopped) return;
+        const verdict = await this.confirmHouse(house);
+        const pending = this.pendingState(source, house);
+        if (verdict === "removed" || pending === "pending") {
+          this.unconfirmed.delete(key);
+          await this.letGo(source, house, account, AbortSignal.timeout(this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect));
+          this.deps.log(`credential source ${source}: workspace ${house} is gone: account ${account}, added as it went, was deleted`);
+        } else if (verdict === "present" && pending === "clear") {
+          this.unconfirmed.delete(key);
+          this.deps.log(`credential source ${source}: workspace ${house} is in the config: account ${account} is kept`);
+        } else this.recheckLater(source, house, account, attempt + 1);
+      })();
+    }, Math.min(timing.max, timing.base * 2 ** attempt));
+    timer.unref?.();
+    this.unconfirmed.set(key, timer);
+  }
+
+  /** Household stops: no check of an unconfirmed account runs any more. */
+  stop(): void {
+    this.stopped = true;
+    for (const timer of this.unconfirmed.values()) clearTimeout(timer);
+    this.unconfirmed.clear();
+  }
 
   private checkpoint(): void {
     try { this.deps.checkpoint?.(); } catch { /* the next checkpoint moves it; never the deletion's failure */ }

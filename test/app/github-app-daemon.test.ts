@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createPublicKey } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SecretView } from "../../src/app/web-views";
 import type { SourceSummary } from "../../src/core/secret-sources";
@@ -291,5 +291,33 @@ test("the daemon: an account whose workspace is removed while it is being added 
     await waitFor(() => rows("lab") === 0, 10_000);
     const db = new Database(f.paths.database, { readonly: true });
     try { expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM source_houses").get()!.n).toBe(0); } finally { db.close(); }
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("the daemon: a config that can't be read while an account is being added deletes nothing: the workspace's accounts stay, the new one with them once the config reads again", async () => {
+  const { f, daemon, ok, rows, form, github } = await appOn();
+  try {
+    await ok("POST", "/api/houses", { name: "lab" });
+    await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
+    // A second installation of the same App.
+    github.installations.set("2000003", { ...github.installations.get(INSTALLATION)!, login: "acme" });
+    let release!: () => void;
+    github.gate = new Promise<void>((resolve) => { release = resolve; });
+    const dialed = github.dialed;
+    const adding = f.api("POST", "/api/houses/lab/sources/github-app/accounts", { fields: { ...form, installationId: "2000003" } });
+    await waitFor(() => github.dialed > dialed, 10_000);
+    // The owner's half-saved edit: the config can't be read.
+    const good = readFileSync(f.paths.configFile, "utf8");
+    writeFileSync(f.paths.configFile, `${good}\n  broken: [`);
+    release();
+    github.gate = undefined;
+    const answer = (await adding)!;
+    expect([answer.status, JSON.stringify(answer.body)]).toEqual([400, expect.stringContaining("Household couldn't confirm that workspace lab is still in its config")]);
+    expect(rows("lab")).toBe(2);
+    // Fixed: checked again, and kept.
+    writeFileSync(f.paths.configFile, good);
+    await waitFor(() => f.lines.some((line) => line.includes("workspace lab is in the config: account 2000003 is kept")), 20_000);
+    expect(rows("lab")).toBe(2);
+    expect(f.lines.some((line) => line.includes("removed workspace lab"))).toBe(false);
   } finally { await daemon.stop(); }
 }, 60_000);

@@ -43,7 +43,7 @@ function kit(options: { state?: PluginState; active?: boolean; noDisconnect?: bo
     log: (line) => lines.push(line),
     ...(options.houses ? { houses: options.houses } : {}),
     ...(options.checkpoint ? { checkpoint: options.checkpoint } : {}),
-    ...(options.houseExists ? { houseExists: options.houseExists } : {}),
+    ...(options.houseExists ? { houseExists: options.houseExists, confirmMs: { reads: [0, 1, 1], base: 5, max: 20 } } : {}),
   });
   return { service, accounts, marks, released, troubles, lines, off: (how: PluginState = "disabled") => { on = false; state = how; }, on: () => { on = true; state = "active"; } };
 }
@@ -303,4 +303,49 @@ test("deletions run one after another: a registration's waits for a follow under
     expect(k.service.disconnects).toEqual(["gone/acct-5"]);
     expect(store.sourceHouses.list()).toEqual([]);
   } finally { store.close(); }
+});
+
+test("a config that can't be read as an account is added decides nothing: no account is let go (the new one kept and checked again, the others untouched) until a read confirms; then kept, or let go if the workspace is gone", async () => {
+  for (const after of ["there", "gone"] as const) {
+    const store = new SqliteStore(":memory:");
+    try {
+      // The workspace has two accounts already; the config can't be read when the third is added.
+      let reading: "fails" | "there" | "gone" = "fails";
+      const k = kit({ houses: store.sourceHouses, houseExists: async () => { if (reading === "fails") throw new Error("invalid YAML"); return reading === "there"; } });
+      store.sourceHouses.seen("vault", "work", 1);
+      await expect(k.accounts.connect("vault", "work", { fields: { name: "acct-3", secret: SECRET } })).rejects.toThrow("Household couldn't confirm that workspace work is still in its config (it can't be read now): Vault account acct-3 is kept and checked again, and deleted only if the workspace turns out to be gone. Fix the config, then add the secret with --account acct-3");
+      // A replacement of an existing one, the same: kept.
+      await expect(k.accounts.connect("vault", "work", { fields: { name: "acct-1", secret: SECRET } })).rejects.toThrow("couldn't confirm");
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(k.service.disconnects).toEqual([]);
+      expect(k.service.accounts.get("work")).toEqual(["acct-1", "acct-2", "acct-3"]);
+      expect(store.sourceHouses.list()).toEqual([{ source: "vault", house: "work", pending: false, createdAt: 1 }]);
+      // The read comes back.
+      reading = after;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await k.accounts.follow();
+      if (after === "there") {
+        expect(k.service.disconnects).toEqual([]);
+        expect(k.service.accounts.get("work")).toEqual(["acct-1", "acct-2", "acct-3"]);
+        expect(k.lines).toContain("credential source vault: workspace work is in the config: account acct-3 is kept");
+      } else {
+        // Confirmed gone: the new account let go, then the workspace's others with it.
+        expect(k.service.disconnects).toContain("work/acct-3");
+        expect(k.service.accounts.get("work")).toEqual([]);
+        expect(store.sourceHouses.list()).toEqual([]);
+      }
+      k.accounts.stop();
+    } finally { store.close(); }
+  }
+});
+
+test("records that can't be read as an account is added decide nothing either: nothing is let go", async () => {
+  let readable = true;
+  const rows: { source: string; house: string; pending: boolean; createdAt: number }[] = [];
+  const store = { readable: () => readable, list: () => rows, seen: (source: string, house: string, at: number) => { if (!rows.some((row) => row.house === house)) rows.push({ source, house, pending: false, createdAt: at }); }, markPending: () => {}, delete: () => {} };
+  const k = kit({ houses: store, houseExists: async () => { readable = false; return true; } });
+  await expect(k.accounts.connect("vault", "work", { fields: { name: "acct-3", secret: SECRET } })).rejects.toThrow("couldn't confirm");
+  expect(k.service.disconnects).toEqual([]);
+  expect(k.service.accounts.get("work")).toEqual(["acct-1", "acct-2", "acct-3"]);
+  k.accounts.stop();
 });
