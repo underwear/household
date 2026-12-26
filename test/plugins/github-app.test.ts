@@ -10,7 +10,6 @@ import { archivedPlugins } from "../../src/app/export";
 import { bundledPlugins } from "../../src/app/plugins";
 import manifest from "../../src/plugins/github-app/package.json" with { type: "json" };
 import { JWT_BACKDATE_S, JWT_LIFETIME_S, keyParts, privateKeyProblem } from "../../src/plugins/github-app/jwt.ts";
-import { RENEW_AFTER_MS, RETRY_AFTER_MS } from "../../src/plugins/github-app/source.ts";
 import { TABLE } from "../../src/plugins/github-app/store.ts";
 import { tempDir } from "../helpers";
 import { APP_ID, appKey, GitHubFake, githubKit, INSTALLATION, settle, type GitHubKit } from "./github-app-kit";
@@ -23,6 +22,10 @@ import { APP_ID, appKey, GitHubFake, githubKit, INSTALLATION, settle, type GitHu
  * token kept until it expires), and an account removed with its key. The key, every JWT and every token redacted, and
  * never in what the frame shows.
  */
+
+/** As p4-design.md §5.3 decides them, not read from the plugin: renewed at 50 minutes, retried every 5. */
+const RENEW_AFTER_MS = 50 * 60_000;
+const RETRY_AFTER_MS = 5 * 60_000;
 
 let kit: GitHubKit | undefined;
 afterEach(async () => { await kit?.stop(); kit = undefined; });
