@@ -1,5 +1,5 @@
 import { knownAgents, typedKeyProblem, type HarnessMap } from "../app/agents";
-import { describedHarnesses, readBundled } from "../app/bundled-kinds";
+import { describedHarnesses, harnessWantedIn, readBundled } from "../app/bundled-kinds";
 import { bundledPlugins, type BundledPlugin } from "../app/plugins";
 import { roleOf } from "../core/agent-profile";
 import { shownKind } from "../core/channels";
@@ -36,7 +36,7 @@ export interface OnboardDeps {
    * Whether harness `name` runs bots now, asked afresh right before the workspace and the bot are made (`runnableNow`:
    * the running daemon's registry, else a fresh read of household.yaml): a plugin turned off meanwhile makes no bot.
    */
-  runnable?: (name: string) => Promise<boolean>;
+  runnable?: (name: string, locked?: Household) => Promise<boolean>;
   /** Key `name` signed in through source `source`, by the daemon (it makes every sign-in), at `terminal`. */
   signin(source: string, name: string, terminal: Terminal): Promise<void>;
   capacity: HostCapacity;
@@ -465,10 +465,13 @@ async function botOf(deps: OnboardDeps, house: string, provider: Provider, key: 
   const offered = deps.setup.providers.find((each) => each.id === provider);
   if (offered === undefined) throw new HouseholdError(`no harness of this Household runs keys of ${shownName(provider, "provider")}`);
   const agent = offered.harness;
-  // Checked again as the bot is made: its harness runs bots now (asked afresh).
+  // Checked again as the bot is made: its harness runs bots now, asked afresh under the config's lock with the config
+  // the bot is written into (`addPet`'s precondition): an off committed first counts.
   if (!offered.runnable || (deps.agents && !deps.agents.has(agent))) throw new HouseholdError(offHarnessWords(offered));
-  await ensureRunnable(deps, provider);
-  await config.addPet(house, pet, { agent, key, title: DEFAULT_BOT.title, ...defaultBotSize(free), lifecycle: DEFAULT_LIFECYCLE }, chat ? [chat] : []);
+  const runnable = deps.runnable;
+  await config.addPet(house, pet, { agent, key, title: DEFAULT_BOT.title, ...defaultBotSize(free), lifecycle: DEFAULT_LIFECYCLE }, chat ? [chat] : [], {
+    precondition: async (locked) => (!runnable || (await runnable(agent, locked)) ? undefined : offHarnessWords(offered)),
+  });
   outcome.added.push(`bot ${pet}`);
   return pet;
 }
@@ -484,11 +487,13 @@ async function ensureRunnable(deps: OnboardDeps, provider: Provider): Promise<vo
  * harnesses: a plugin off or failed there runs none); otherwise household.yaml read again and the bundled plugins it
  * wants on described (`describedHarnesses`).
  */
-export function runnableNow(given: { daemonUp(): Promise<boolean>; liveHarnesses(): Promise<readonly string[]>; sections(): Promise<Readonly<Record<string, unknown>> | undefined>; bundled?: readonly BundledPlugin[] }): (name: string) => Promise<boolean> {
-  return async (name) => {
-    if (await given.daemonUp()) return (await given.liveHarnesses()).includes(name);
+export function runnableNow(given: { daemonUp(): Promise<boolean>; liveHarnesses(): Promise<readonly string[]>; sections(): Promise<Readonly<Record<string, unknown>> | undefined>; bundled?: readonly BundledPlugin[] }): (name: string, locked?: Household) => Promise<boolean> {
+  return async (name, locked) => {
     const bundled = given.bundled ?? bundledPlugins();
-    return describedHarnesses(await readBundled(await given.sections(), bundled), bundled).has(name);
+    // `locked`: the config an edit is about to write, read under its lock; its plugins' sections are the ones that count.
+    const sections = locked ? locked.plugins : await given.sections();
+    if (await given.daemonUp()) return (await given.liveHarnesses()).includes(name) && harnessWantedIn(sections, name, bundled);
+    return describedHarnesses(await readBundled(sections, bundled), bundled).has(name);
   };
 }
 

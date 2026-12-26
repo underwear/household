@@ -419,3 +419,19 @@ test("an override of Codex whose copy is missing at the start: Codex fails, its 
     await daemon.stop();
   }
 }, 30_000);
+
+test("a credential source used twice by one harness is refused at describe, whichever use comes first (none of its env asked twice)", () => {
+  const sources = knownCredentialSources();
+  const markers = [...sources.map((source) => source.marker.prefix), SOURCE_MARKER];
+  const reaches = new Map(sources.map((source) => [source.id, source.harness]));
+  const use = CODEX.accepts![0]!;
+  // A use whose literal would fit only a key kind another plugin describes later (what the recheck reads by source),
+  // and the plain one: in either order, refused as declared twice, so neither is lost.
+  let asked = 0;
+  const conflicting = { ...use, env: (account: string) => { asked++; return { ...use.env(account), HOUSEHOLD_CODEX_MODE: "echo-two-0123456789" }; } };
+  const words = "its harness codex-app-server: its use of credential source codex-chatgpt: it is declared twice (one use per credential source)";
+  for (const accepts of [[use, conflicting], [conflicting, use], [use, use]]) {
+    expect(describedHarnessProblem({ ...CODEX, accepts }, CODEX_MANIFEST, reaches, declaredKeyEnv(), { kinds: [], markers })).toBe(words);
+  }
+  expect(asked).toBe(1);
+});

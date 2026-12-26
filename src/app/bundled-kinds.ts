@@ -12,7 +12,8 @@ import { redactValues, sanitizeDescription } from "../core/redact";
 import { SOURCE_MARKER } from "../core/secrets";
 import type { ChannelRegistry } from "./kinds";
 import { legacyContext, pluginLib } from "./plugin-host";
-import { bundledHarnesses, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
+import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
+import { pluginWantedOn } from "./harness-images";
 import { VERSION } from "./version";
 
 /*
@@ -219,4 +220,14 @@ export class HarnessHolder {
 
   /** The facts as a live map: every read goes to what the one read filled. */
   readonly agents: HarnessMap<HarnessFacts> = Object.assign(liveMap(() => this.current()), { installed: () => this.current().installed?.() ?? [] });
+}
+
+/**
+ * Whether household.yaml's `sections` want the plugin that provides harness `name` on (one no bundled plugin provides:
+ * nothing to say, so yes). Setup's check of the very config it edits (`EditOptions.precondition`): an off written there
+ * by an edit that committed first counts at once, before any registry hears of it.
+ */
+export function harnessWantedIn(sections: Readonly<Record<string, unknown>> | undefined, name: string, bundled: readonly BundledPlugin[] = bundledPlugins()): boolean {
+  const plugin = bundledHarnesses(bundled).find((each) => each.name === name)?.plugin;
+  return plugin === undefined || pluginWantedOn(sections, bundled, bundledManifest)(plugin);
 }

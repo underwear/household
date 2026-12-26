@@ -346,6 +346,15 @@ test("Codex turned off in household.yaml while onboarding asks for the workspace
   } });
   await expect(run(["", ...FIRST.slice(3)], { runnable }, later)).rejects.toThrow("Codex does not run bots now");
   expect((await config.load()).houses.map((house) => [house.name, house.pets.length])).toEqual([["home", 0]]);
+  // A disable another editor (a second config store on the file) commits just before the bot is written: refused under
+  // the lock, from the config the bot would be written into; the workspace stays, no bot.
+  await config.setPlugin("codex", { enabled: true });
+  const other = new ConfigStore(paths.configFile, withBundledKinds, []);
+  const addPet = config.addPet.bind(config);
+  config.addPet = async (...args: Parameters<ConfigStore["addPet"]>) => { await other.setPlugin("codex", { enabled: false }); return addPet(...args); };
+  await expect(run(["", "", ...FIRST.slice(3)], { runnable })).rejects.toThrow("Codex does not run bots now");
+  config.addPet = addPet;
+  expect((await config.load()).houses.flatMap((house) => house.pets)).toEqual([]);
   // With the daemon up: what its registry runs now, not the config.
   const live = runnableNow({ daemonUp: async () => true, liveHarnesses: async () => ["claude-code-tmux"], sections: async () => ({}) });
   expect([await live("codex-app-server"), await live("claude-code-tmux")]).toEqual([false, true]);

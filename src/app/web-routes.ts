@@ -58,6 +58,7 @@ import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
 import { DEFAULT_BOT, SETUP_FEATURES, defaultBotSize, offHarnessWords, setupCatalog, type SetupCatalog } from "../core/onboarding";
+import { harnessWantedIn } from "./bundled-kinds";
 import { assertName } from "../core/names";
 import type { AlsoChannel } from "../infra/config-store";
 import type { Allowance } from "../core/allowance";
@@ -766,8 +767,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { own, also, found, platform } = await memberChat(household, house, kind, { token, appToken }, member);
       channel = { fields: { kind, ...own, chat: found.chat }, also, owner: { platform, id: found.owner } };
     }
-    // Its harness asked again right before the bot is written, the messenger's checks done (a plugin may have gone off
-    // meanwhile), inside setup's rollback: what was written of it goes.
+    // Its harness asked again as the bot is written (under the config's lock, `addPet`'s precondition), the messenger's
+    // checks done (a plugin may have gone off meanwhile), inside setup's rollback: what was written of it goes.
     const runsNow = () => deps.agents.has(agent) && setupNow().providers.some((each) => each.id === provider && each.harness === agent && each.runnable);
     let keyAdded = false;
     let houseMade = false;
@@ -782,8 +783,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       houseMade = true;
       await config.setWorkspaceResources(house, budget);
       if (channel) await config.addChannel(house, channel.fields, channel.also, channel.owner);
-      if (!runsNow()) throw new HouseholdError(offHarnessWords(offered));
-      await config.addPet(house, pet, { agent, key: keyName, title: DEFAULT_BOT.title, ...defaultBotSize(budget), lifecycle: DEFAULT_LIFECYCLE }, channel ? [channel.fields.chat] : []);
+      await config.addPet(house, pet, { agent, key: keyName, title: DEFAULT_BOT.title, ...defaultBotSize(budget), lifecycle: DEFAULT_LIFECYCLE }, channel ? [channel.fields.chat] : [], {
+        // Under the config's lock, with the config this edit writes: an off committed first counts before the registry hears of it.
+        precondition: (locked) => (runsNow() && harnessWantedIn(locked.plugins, agent) ? undefined : offHarnessWords(offered)),
+      });
       // Setup's helpers on (scouts going on seed the workspace's General scout).
       const made = findHouse(await config.load(), house)!;
       after = await config.setHouseFeatures(house, { features: { ...houseFeatures(made), ...SETUP_FEATURES }, preview: previewSettings(made) });

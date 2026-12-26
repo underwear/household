@@ -49,7 +49,14 @@ export const configDigest = (text: string) => createHash("sha256").update(text).
  * it); `afterWrite` once that text is written for good, still under the config's lock (throwing fails the call, though
  * the edit is written: the caller tells the two apart).
  */
-export interface EditOptions { beforeWrite?(evidence: ConfigEvidence): void; afterWrite?(): void }
+export interface EditOptions {
+  beforeWrite?(evidence: ConfigEvidence): void; afterWrite?(): void;
+  /**
+   * Asked under the file's lock with the config as it is now (after any edit that committed first), before the change:
+   * a problem refuses the edit, nothing written. What a caller's stronger rule needs of the very config it edits.
+   */
+  precondition?(household: Household): Promise<string | undefined> | string | undefined;
+}
 export class ScoutRevisionError extends HouseholdError {}
 
 /** A pet's settings as an edit gives them: a field left out stays as it is; null, "" or no aliases removes it. */
@@ -770,7 +777,7 @@ export class ConfigStore {
    * chat of the one channel this build reads there: `findChannel`) in the same edit (each keeps its default: core's
    * `joining`), so the reload that starts it already has it in them; else it is in none.
    */
-  async addPet(house: string, pet: string, fields: PetFields = {}, chats: string[] = []): Promise<Household> {
+  async addPet(house: string, pet: string, fields: PetFields = {}, chats: string[] = [], options: Pick<EditOptions, "precondition"> = {}): Promise<Household> {
     return this.edit((doc, household) => {
       assertCanAddPet(household, house, pet);
       // A sideworker's or scout's name while it runs or is being removed: a bot under it would take over its VM's
@@ -790,7 +797,7 @@ export class ConfigStore {
         if (channel.unavailable) throw new HouseholdError(`channel ${index + 1} of workspace '${house}' is unavailable (${channel.unavailable.cause === "plugin" ? `plugin ${channel.unavailable.plugin} couldn't read its settings` : "its kind is none this Household has, or its settings are not ones its kind takes"}): a bot can't join it here`);
         setFields(doc, ["houses", house, "channels", index], joining(knownHouse(household, house).channels[index]!, pet));
       }
-    });
+    }, false, options);
   }
 
   /** Changes a pet's settings (on reload, another agent recreates its VM; model, reasoning effort or mode restart it). */
@@ -1116,6 +1123,8 @@ export class ConfigStore {
     return withFileLock(this.canonicalPath(), async () => {
       const { doc, household } = await this.read();
       if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
+      const refused = await options.precondition?.(household);
+      if (refused) throw new HouseholdError(refused);
       if (fresh) setConfigVersion(doc, CONFIG_VERSION); // a new config is written at the latest: nothing to migrate
       const before = new Set(this.check(household));
       // What already keeps a workspace from applying (typed in by hand: the daemon pauses it) holds up no edit, and can be fixed here.

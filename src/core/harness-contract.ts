@@ -247,9 +247,13 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
   }
   if (harness.accepts !== undefined) {
     if (!isList(harness.accepts, 4)) return say("it accepts the sign-ins of at most 4 credential sources");
+    const used = new Set<string>();
     for (const use of harness.accepts as unknown[]) {
       if (!isRecord(use) || typeof use.source !== "string") return say("a source use of it names no credential source");
       const at = `its use of credential source ${use.source.slice(0, 40)}`;
+      // One use per source: a key matches the first, and what was found of each is kept by source.
+      if (used.has(use.source)) return say(`${at}: it is declared twice (one use per credential source)`);
+      used.add(use.source);
       if (!sources.has(use.source)) return say(`${at}: this Household has no such credential source`);
       // Its sign-ins' tokens are kept by harness until P6.2 (`SubscriptionKeys`): a bot on any other would get none.
       const reaches = sources.get(use.source);

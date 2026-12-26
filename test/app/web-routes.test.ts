@@ -1724,6 +1724,23 @@ test("setup asks again whether the harness runs: Codex going off during the mess
   }
 });
 
+test("setup's check is bound to the bot's write: a disable another editor commits first (two config stores on one file) refuses the bot, setup rolled back", async () => {
+  const agents = withClaudeCode() as unknown as Agents & Map<string, unknown>;
+  const { call, signIn, store, configFile } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, () => ({ agents, setup: () => setupCatalogOf(agents) }));
+  await signIn();
+  await store.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
+  // Another editor (the CLI, say) on the same file: its disable is queued just as setup writes the bot, and commits first.
+  const other = new ConfigStore(configFile, withHttpKinds, []);
+  const addPet = store.addPet.bind(store);
+  store.addPet = async (...args: Parameters<ConfigStore["addPet"]>) => { await other.setPlugin("codex", { enabled: false }); return addPet(...args); };
+  const refused = await call("POST", "/api/onboarding/setup", setupOf(null, { key: "openai" }));
+  // The registry hasn't heard yet (Codex still in it): the config the bot would be written into says off.
+  expect(agents.has("codex-app-server")).toBe(true);
+  expect({ status: refused.status, body: await refused.json() }).toEqual({ status: 400, body: { error: "Codex does not run bots now: turn it on in Settings → Plugins (`house plugin enable codex`), then set up the bot." } });
+  const after = await store.load();
+  expect({ houses: after.houses.map((house) => house.name), codex: after.plugins?.codex }).toEqual({ houses: ["work"], codex: { enabled: false } });
+});
+
 test("setup: a pasted Codex placeholder (a ChatGPT sign-in's, made for its account) is refused as typed, and nothing is written", async () => {
   const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
   await signIn();
