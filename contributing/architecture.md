@@ -1251,11 +1251,13 @@ refusals:
   accounts waits for the workspace's turn and for a reload under way `READ_WAIT_MS` at most each (`exclusiveWithin`, only
   the wait for the turn bounded; `RemovalDeps.idleWithin`): before removing, past it, busy and nothing done; after
   removing, past it, refused with what was removed and "the workspace was not deleted: try again". One that removes none
-  (`accounts=keep`, or no accounts) queues behind the reload as any removal does (202). After the edit, a slow or failed
+  (`accounts=keep`, or no accounts) answers within `applyWaitMs` whatever it waits behind (the turn, a reload), 202 when
+  still queued. After the edit, a slow or failed
   reload's answer keeps the accounts removed beside its warning. Every exit once removal began is answered by one builder
   (`deleteWithAccounts`' `refusal`: 409 with `AccountsOutcome`: what was removed, what failed, what is left, the secrets
   whose markers broke, or that household.yaml couldn't be read to tell), its words formatted once by the daemon
-  (`outcomeLines`); the clients add only the `left:` line. `accounts=keep` records every source listed with accounts (`keepRecords`), then deletes it and keeps
+  (`outcomeLines`); the list of what is left only in `left`, which the clients add as one line. After a refusal that
+  removed accounts the web dialog reads the view again (the consent is spent). `accounts=keep` records every source listed with accounts (`keepRecords`), then deletes it and keeps
   them as orphans. The config edit's `beforeWrite` (`deleteGuard`) checks the revision and that no record is left (unless
   kept), then bumps the revision, taken back (`notWritten`, `restore`) when the edit is not written after all. The
   web dialog can be confirmed only once its accounts' view was read for the page's revision (`HouseView.revision`), and
@@ -1280,7 +1282,7 @@ refusals:
   line when they can't be listed); `DELETE /api/sources/orphans/<ws>?consent=…` removes exactly those, refused for a name in the config and on a
   read that can't tell (`ConfigStore.withCurrent`'s `conclusive`: a missing or blank file, or a bare `houses:`).
 - **Turns**: everything that changes a workspace's accounts, or adds a secret from one, runs alone for it
-  (`SourceAccounts.exclusive`); a plugin call past its deadline is answered at once ("may have been added or changed"),
+  (`SourceAccounts.exclusive`); a plugin call past its deadline is answered at once ("may have been added", "may have been removed"),
   its signal fired, never compensated, and the next turn waits until it settles or its activation finishes
   (`SourceProvider.finished`, the host's `gen.onFinish`: its storage closed); what it gives after that is ignored. A call
   holding a turn for over a minute is said in status and doctor (`SourceAccounts.held`: turn the plugin off and on).
@@ -1288,13 +1290,23 @@ refusals:
   account, as soon as its id is known, a late answer included) until its settled one is written; a gone account's row is
   forgotten. Never settled (the store's `INITIAL_REVISION`, a pending mark, or an earlier incarnation's row, which a new
   one's pending replaces) is `UNSETTLED`: `binding` throws it, and the account's row, status and doctor say it
-  (`unsettledLines`). Every late outcome while its activation owns the call (a rejection too) settles from the plugin's
-  strict list; marks left by an activation that ended or a crash are settled at the next activation
-  (`SourceAccounts.reconcile`, from `credentialSources.register`): listed, a fresh settled revision; gone, forgotten.
-  Every settlement, a refusal's included, asks `refresh` (an `applySecrets`); its warning travels with any error.
+  (`unsettledLines`, which also names listed accounts with no row at all: `UNRECORDED`; a pending mark of a change still
+  under way, `inFlight`, is not trouble). Every late outcome while its activation owns the call (a rejection too)
+  settles from the plugin's strict list; an add that failed or answered late also settles every id that appeared since
+  its pre-submit list (`settleAppeared`). Marks left by an activation that ended or a crash are settled when the plugin
+  comes on (`SourceAccounts.reconcile`, from the host's `credentialSources.active`, called synchronously right after
+  `sourcesRegistered`, before any request or change can reach its sources: that placement is what makes it race-free;
+  a deferred variant would have to settle each row in the workspace's turn): listed, a fresh settled revision; gone,
+  forgotten. Before an add's submit, rows of ids its strict list lacks are forgotten (refused if that can't be written),
+  and the add is refused while the workspace's secrets name an account of that source it no longer has (`secretsOf`),
+  so no old marker follows a new account of the id. An account with no row is told apart in `version` by the source's
+  mutation revision. Every settlement, a refusal's included, asks `refresh` (an `applySecrets`); its warning travels
+  with any error, in the refusal's own words.
 - **Gateway bindings (G1)**: a managed rule carries `binding` (`SourceAccounts.binding`: the workspace's revision, the
   plugin, the account and its own settled revision, the secret: stable across a sibling's change). `SourceValues.outlook`
-  checks the live rule against `binding` as it is now at every request, on every path (a waiter, a staged value, the
+  checks the live rule against `binding` as it is now at every request (the interceptor hands the rule's binding through
+  `HostNetworkPlane`'s meter to `tokenComing`; `test/app/github-app-daemon.test.ts` drives a request through the real
+  gateway to a local upstream standing in for api.github.com, `upstreamAt`), on every path (a waiter, a staged value, the
   disk), equal file contents included: a rule committed for an earlier incarnation, or while it was pending, gets nothing
   until a binding for the settled one is applied, never trusting a binding cached at the last apply. It ends a rule of another binding (a waiter
   held across a rebind or a remade workspace), a value staged for another binding is never taken by an apply or written,

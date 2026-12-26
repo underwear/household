@@ -82,6 +82,8 @@ export interface SourceHouseStore {
   forgetAccount(owner: string, source: string, house: string, account: string): void;
   /** Every account whose revision is pending (`PENDING_PREFIX`): what activation reconciles, status says. */
   pendingAccounts(): { owner: string; source: string; house: string; account: string }[];
+  /** The accounts of `owner`'s source `source` in `house` with a revision recorded (pending or settled). */
+  recordedAccounts(owner: string, source: string, house: string): string[];
 }
 
 /** The revision of a name or an account Household never created, deleted, added or removed: never one a bump makes. */
@@ -162,6 +164,10 @@ export class SqliteSourceHouseStore implements SourceHouseStore {
   pendingAccounts(): { owner: string; source: string; house: string; account: string }[] {
     return this.db.query<{ owner: string; source: string; house: string; account: string }, [string]>("SELECT owner, source, house, account FROM source_account_revisions WHERE revision LIKE ? || '%' ORDER BY house, source, account").all(PENDING_PREFIX);
   }
+
+  recordedAccounts(owner: string, source: string, house: string): string[] {
+    return this.db.query<{ account: string }, [string, string, string]>("SELECT account FROM source_account_revisions WHERE owner = ? AND source = ? AND house = ? ORDER BY account").all(owner, source, house).map((row) => row.account);
+  }
 }
 
 /** The same records held in memory (tests, and a Household with no database). */
@@ -190,6 +196,9 @@ export class MemorySourceHouseStore implements SourceHouseStore {
   forgetAccount(owner: string, source: string, house: string, account: string): void { this.accounts.delete(`${owner}\n${source}\n${house}\n${account}`); }
   pendingAccounts(): { owner: string; source: string; house: string; account: string }[] {
     return [...this.accounts].filter(([, revision]) => revision.startsWith(PENDING_PREFIX)).map(([key]) => { const [owner, source, house, account] = key.split("\n") as [string, string, string, string]; return { owner, source, house, account }; });
+  }
+  recordedAccounts(owner: string, source: string, house: string): string[] {
+    return [...this.accounts.keys()].filter((key) => key.startsWith(`${owner}\n${source}\n${house}\n`)).map((key) => key.split("\n")[3]!).sort();
   }
 }
 

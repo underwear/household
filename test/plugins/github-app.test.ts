@@ -561,7 +561,6 @@ test("H16: an installation's repositories at the form's limit are shown back who
   expect(typed.length).toBeLessThanOrEqual(4000);
   await kit.add("work", form(pem, { repositories: typed, permissions: "contents:write" }));
   const [shown] = kit.accounts.summariesNow("work", [])[0]!.accounts;
-  expect(shown!.unshown).toBeUndefined();
   expect((shown!.fields!.repositories as string).split(/[ ,]+/)).toEqual(names);
   expect((shown!.fields!.repositories as string).length).toBeLessThanOrEqual(4000);
 });
@@ -575,7 +574,7 @@ test("M21: an installation added, or added again, whose settlement can't be writ
   store.bumpAccount = (owner, source, house, account, pending) => { if (failing === "all" || (failing === "settled" && !pending)) throw new Error("disk full"); return bump(owner, source, house, account, pending); };
   // A failed first add (no record of it written at all: never the store's first revision taken as settled): the account
   // kept, the owner told, nothing served.
-  expect((await kit.add("work", form(pem))).warning).toBe(`Household's records of account ${INSTALLATION} could not be written after it changed: its secrets get nothing until it is changed again (or removed)`);
+  expect((await kit.add("work", form(pem))).warning).toBe(`Household could not record how the last change of account ${INSTALLATION} ended: its secrets get nothing until it does; turn its plugin off and on to settle it, or remove the account (and the secrets that use it) and add it again`);
   await secretFrom(kit, "work", "gh");
   await kit.apply();
   expect(kit.outlook("secret.work.gh")).not.toEqual({});
@@ -619,4 +618,35 @@ test("M18: a sibling removed while an account's renewal can't be written: its ea
     await kit.remove("work", "2000003");
     expect(kit.outlook("secret.work.gh")).toEqual({});
   } finally { rmSync(blocker, { recursive: true, force: true }); }
+});
+
+test("Mc/M26: marks an ended activation or a crash left are settled as the plugin's whole list says when it comes on again (turned off and on, and after a restart): one installed served again, one gone cleared", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  const provider = { plugin: "github-app", id: "github-app" };
+  const marks = (k: GitHubKit) => {
+    k.store.sourceHouses.bumpAccount("github-app", "github-app", "work", INSTALLATION, true);
+    k.store.sourceHouses.bumpAccount("github-app", "github-app", "work", "2000009", true);
+    expect(k.store.sourceHouses.pendingAccounts()).toHaveLength(2);
+    expect(() => k.accounts.binding(provider, "work", "gh", INSTALLATION)).toThrow();
+  };
+  const settledNow = (k: GitHubKit) => {
+    expect(k.store.sourceHouses.pendingAccounts()).toEqual([]);
+    expect(k.accounts.binding(provider, "work", "gh", INSTALLATION)).toEqual(expect.any(String));
+    expect(k.store.sourceHouses.accountRevision("github-app", "github-app", "work", "2000009")).toBe("0");
+    expect(k.accounts.unsettledLines()).toEqual([]);
+  };
+  // Turned off and on.
+  marks(kit);
+  await kit.host.reconcile({ "github-app": { enabled: false } });
+  expect(kit.store.sourceHouses.pendingAccounts()).toHaveLength(2);
+  await kit.host.reconcile({ "github-app": { enabled: true } });
+  settledNow(kit);
+  // Household stopped with them left, then started again.
+  marks(kit);
+  const database = kit.database;
+  await kit.stop();
+  kit = await githubKit({ database });
+  settledNow(kit);
 });

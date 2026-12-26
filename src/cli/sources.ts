@@ -146,8 +146,8 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   if (!form) throw new HouseholdError(`${inline(source.label)}'s accounts can't be added here`);
   if (!values.set?.length && !io.interactive && form.fields.some((field) => !isSecret(field))) throw new UsageError(`give ${inline(source.label)}'s form's fields with --set: ${form.fields.filter((field) => !isSecret(field)).map((field) => field.key).join(", ")}`);
   const fields = await formFields(form.fields, values.set ?? [], io);
-  // One request: the daemon checks the secret before it adds or changes the account, and says so if the account went in
-  // but the secret did not (with how to add only the secret).
+  // One request: the daemon checks the secret before it adds the account, and says so if the account went in but the
+  // secret did not (with how to add only the secret, or what to do about the account).
   // Bound to the workspace as it was fetched, before anything was asked: one deleted or made again meanwhile refuses it.
   const answer = await api<{ secrets: SecretView[]; account?: { account: string; label: string; warning?: string } }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, { ...secret, from: { source: source.id, revision: source.revision, fields } });
   const made = answer.account;

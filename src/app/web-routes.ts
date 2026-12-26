@@ -42,7 +42,7 @@ import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChe
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
 import { READ_WAIT_MS, SourceAccountsRefusal, StaleWorkspaceError, type LockedSourceAccounts, type SourceAccounts, type WorkspaceGuard } from "./source-accounts";
-import { accountsLine, outcomeLines, type AccountsOutcome, type WorkspaceAccountsView } from "../core/secret-sources";
+import { outcomeLines, type AccountsOutcome, type WorkspaceAccountsView } from "../core/secret-sources";
 import { channelScope, describeCredential, type CredentialTimes, type GeneratedTokens } from "./credentials";
 import { failureAnswer } from "../infra/failures";
 import type { RouteEntry } from "./route-table";
@@ -628,11 +628,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
    * After a removal: as `written`, and the bots whose VMs it could not delete yet (`deleting`), once the reload is
    * done: each reload tries again, and Household's log says why.
    */
-  const removed = async (removal: () => Promise<Removal & { accounts?: AccountsOutcome }>, name: string, what: string): Promise<Response> => {
+  const removed = async (removal: () => Promise<Removal & { accounts?: AccountsOutcome }>, name: string, what: string, bounded = false): Promise<Response> => {
     // Behind a reload under way (a bot starting holds it for minutes): past the wait, said so rather than hanging. It goes
     // on; a failure of it is the log's, and `house kept` shows how its deletions go. Asked before the removal queues
-    // itself (it would count then).
-    const behind = deps.removal.busy?.() ?? false;
+    // itself (it would count then). `bounded`: waited for that long at most whatever it waits behind (a workspace's turn
+    // held by a plugin call, a reload that starts meanwhile), even with nothing queued now.
+    const behind = bounded || (deps.removal.busy?.() ?? false);
     const running = removal();
     if (behind) {
       running.catch(() => undefined);
@@ -702,7 +703,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const holding = left.sources.filter((each) => each.accounts.length);
     if (there && !choice.keep && (holding.length || left.unknown.length)) {
       const off = left.unknown.map((each) => `turn plugin ${each.plugin} on (${each.label}: ${each.why})`);
-      throw await refusal(`workspace ${name} still has credential source accounts (${accountsLine(left)}): ${[...(holding.length ? [`remove them first (house workspace delete ${name} --remove-accounts, or the delete dialog)`] : []), ...off].join("; ")}, or delete it keeping them as orphans (--keep-accounts): nothing was deleted`, { left: { sources: left.sources, unknown: left.unknown } });
+      // Which are left is said once, from the outcome (`left`, `outcomeLines`), by each client; others' removal already
+      // done is said before, so the workspace is said kept rather than "nothing deleted".
+      throw await refusal(`workspace ${name} still has credential source accounts: ${[...(holding.length ? [`remove them first (house workspace delete ${name} --remove-accounts, or the delete dialog)`] : []), ...off].join("; ")}, or delete it keeping them as orphans (--keep-accounts): ${removed.length ? `workspace ${name} was kept` : "nothing was deleted"}`, { left: { sources: left.sources, unknown: left.unknown } });
     }
     // Kept: each source with accounts recorded, so they are orphans; else the records whose plugin lists none cleared.
     if (choice.keep) locked.keepRecords(left); else locked.clearEmpty(left);
@@ -1207,7 +1210,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           // Only the config's write (M11): a failure to apply it after is the saved secret's, said as any write's.
           return { added: await config.addSecret(houseName!, name, secret, { from: { source: from.source, account: made.account }, variableProblem, edit: still }), made };
         } catch (error) {
-          // The account is in (added, or an installation's replaced): said first, with how to add only the secret, and
+          // The account is in: said first, with how to add only the secret (or, its record not written, what to do), and
           // the account as data, so the admin retries from it (no second mint). Its name taken meanwhile: another one.
           const why = error instanceof Error ? error.message : "it could not be saved";
           const taken = /already exists/.test(why);
@@ -1216,7 +1219,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           // one changed meanwhile.
           let version: string | undefined;
           try { version = locked.versionOf(from.source, made.account); } catch { version = undefined; }
-          return json({ error: `${label} account ${made.account} (${made.label}) was added or changed, but secret ${name} was not saved: ${why}. Add only the secret now, from that account: ${command} (or Secrets → Add from ${label}, choosing it)`, account: { ...made, ...(version === undefined ? {} : { version }) } }, 409);
+          // Its record not written: a secret from it would get nothing, so what to do about the account is said instead.
+          const next = made.warning ? `${made.warning}` : `Add only the secret now, from that account: ${command} (or Secrets → Add from ${label}, choosing it)`;
+          return json({ error: `${label} account ${made.account} (${made.label}) was added, but secret ${name} was not saved: ${why}. ${next}`, account: { ...made, ...(version === undefined ? {} : { version }) } }, 409);
         }
       });
       if (saved instanceof Response) return saved;
@@ -1318,7 +1323,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const removal = () => (sources && revision !== undefined
         ? (accounts === "remove" ? sources.exclusiveWithin(name!, (locked) => deleteWithAccounts(locked, sources, name!, revision, files, choice)) : sources.exclusive(name!, (locked) => deleteWithAccounts(locked, sources, name!, revision, files, choice)))
         : removeWorkspace({ config, ...deps.removal }, name!, files));
-      return removed(removal, name!, `deleted (its bots' files ${files === "keep" ? "archived" : "deleted"})`);
+      // One that removes no account answers within a moment whatever it waits for (202 once queued); one that removes
+      // accounts answers its outcome, its waits bounded on their own.
+      return removed(removal, name!, `deleted (its bots' files ${files === "keep" ? "archived" : "deleted"})`, accounts !== "remove");
     }],
     // The VMs of this Household kept, stopped, since their bots left the config by hand, and what is left of those being
     // deleted: each to delete (the route below) or put back.

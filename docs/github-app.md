@@ -29,12 +29,16 @@ was granted). When you add one, Household signs a request with the key and asks 
 refuses (a wrong key, an installation that doesn't have those repositories), nothing is kept and you are told GitHub's
 reason. An account is never changed in place, and an installation a workspace has already can't be added there again.
 To change its repositories, its permissions or its key: remove the secrets that use it, remove the account, then add it
-again as you want it now (and the secrets). Its secrets never get a token made for what it was before.
+again as you want it now (and the secrets). Its secrets never get a token made for what it was before. While a secret
+still names an installation the workspace no longer has (its account removed, the secret left), no GitHub App account
+can be added there: remove that secret, or add it again from an account the workspace has, first. So a secret never
+follows an account it was not made for.
 
-While an account is being added or removed, its secrets get no token. If Household couldn't record the outcome
-afterwards (for example, a full disk), it says so on the account's row, in `house status` and in `house doctor`
-("Household's records of account … could not be written"), and that account's secrets get nothing until it is removed
-and added again. A change cut short by a stop or a crash is looked at again the next time the plugin starts.
+While an account is being added or removed, its secrets get no token. If Household couldn't record how that ended
+(for example, a full disk), it says so on the account's row, in `house status` and in `house doctor`, and that account's
+secrets get nothing: turning the plugin off and on settles it once Household can write again, and a change cut short by
+a stop or a crash is settled the same way, the next time the plugin starts. An account Household has no record of at
+all is said too; remove it (and the secrets that use it) and add it again.
 
 A **secret from the App** names one account of its own workspace, instead of holding a token. Everything else about it
 is as for any secret: bots get a placeholder in its variable, and Household's gateway puts the current token in its
@@ -90,8 +94,9 @@ A workspace whose GitHub App accounts are still there isn't deleted as it is: yo
 
 - **Remove its accounts, then delete.** The admin's delete dialog lists them; in the terminal,
   `house workspace delete <workspace> --remove-accounts`. Exactly the accounts you saw are removed, keys and all, then
-  the workspace goes. If one was added, changed or removed meanwhile, nothing happens and you are asked to look
-  again; if a removal fails half-way, you are told exactly which were removed and what is left.
+  the workspace goes. If one was added or removed meanwhile, nothing happens and you are asked to look again; if a
+  removal stops half-way, you are told exactly which were removed and what is left, the workspace is kept, and the
+  dialog reads its accounts again for you to review before trying again.
 - **Delete anyway, keep them.** `--keep-accounts` (or the dialog's second choice): the workspace goes, its accounts
   stay as **orphans**. While the plugin is off, this is the only way, since its accounts can't be listed: or turn it on
   first.
@@ -107,9 +112,10 @@ added again, is refused, never applied to what is there now. Look again, and cho
 workspace's accounts is under way, its lists wait for it; past a moment, Household answers that it is busy: try again
 shortly. The same holds for deleting a workspace with **Remove its accounts** while Household is applying another
 change (a bot starting, say): it waits a moment, then answers that it is busy; if its accounts were removed already,
-the answer says which, and that the workspace was not deleted: try again. A deletion that removes no account waits for
-that change in the background, as any deletion does. If GitHub is slow, the answer may say the account "may have been
-added": look again before trying again.
+the answer says which, and that the workspace was not deleted: try again. A deletion that removes no account answers
+within a moment whatever it waits for, and if it is still waiting then, it goes on in the background ("queued"), as
+any deletion does. If GitHub is slow, the answer may say the account "may have been added": look again before trying
+again.
 
 **What this does not cover.** Editing household.yaml by hand is deliberate: a workspace removed and added back under
 the same name by hand keeps its accounts, as does one deleted and made again with an older Household (remove a

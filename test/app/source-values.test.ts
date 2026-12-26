@@ -577,7 +577,7 @@ test("H17: the live rule is served only while its binding is the account's as it
   const b = bindings();
   let unsettled = false;
   const binding: SourceValuesDeps["binding"] = (provider, house, secret, account) => {
-    if (unsettled) throw new HouseholdError(`Household's records of account ${account} could not be written after it changed: its secrets get nothing until it is changed again (or removed)`);
+    if (unsettled) throw new HouseholdError(`Household could not record how the last change of account ${account} ended: its secrets get nothing until it does; turn its plugin off and on to settle it, or remove the account (and the secrets that use it) and add it again`);
     return b.binding(provider, house, secret, account);
   };
   const f = frame({ binding });
@@ -594,6 +594,6 @@ test("H17: the live rule is served only while its binding is the account's as it
   unsettled = true;
   expect(f.values.outlook(GH, undefined, rule)).toEqual({ none: true });
   f.apply(config);
-  expect(f.values.warnings().join("\n")).toContain("could not be written after it changed");
+  expect(f.values.warnings().join("\n")).toContain("could not record how the last change");
   expect(f.values.warnings().join("\n")).not.toContain("can't be read now");
 });

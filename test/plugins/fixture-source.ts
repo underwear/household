@@ -38,6 +38,9 @@ export class VaultService {
   noDisconnect = false;
   /** Its form's submit waits for this while set. */
   hold?: Promise<void>;
+  /** Its form's submit, once it has committed the account, waits for this while set, then fails with `failAfterCommit`. */
+  afterCommit?: Promise<void>;
+  failAfterCommit?: Error;
   /** Its disconnect waits for this while set; each one asked, as `<workspace>/<account>`. */
   disconnectHold?: Promise<void>;
   readonly disconnects: string[] = [];
@@ -95,10 +98,12 @@ export function vaultPlugin(service: VaultService, options: VaultOptions = {}): 
           if (service.failSubmit) throw service.failSubmit(a.fields);
           const name = String(a.fields.name);
           const list = service.accounts.get(a.house) ?? [];
-          // An add only adds (the contract): one the workspace has is changed by its update, or removed first.
+          // An add only adds (the contract): one the workspace has is removed first, then added again.
           if (list.includes(name) && !service.replaces) throw new Error(`${name} is already connected`);
           if (!list.includes(name)) service.accounts.set(a.house, [...list, name]);
           if (typeof a.fields.secret === "string") service.kept.set(`${a.house}/${name}`, a.fields.secret);
+          if (service.afterCommit) await service.afterCommit;
+          if (service.failAfterCommit) throw service.failAfterCommit;
           return { connection: name, account: `Vault ${name}`, accountId: name };
         } } },
         accounts: (house: string) => {

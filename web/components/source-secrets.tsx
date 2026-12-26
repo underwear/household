@@ -137,8 +137,8 @@ export function SourceSecretDialog({ house, source, opened, allow, taken = [], n
             onClose();
             return "stay";
           }
-          // Its account committed, its settled record not written: said (its secrets get nothing until it changes again).
-          await saved(name.trim(), written.paused ?? written.account?.warning);
+          // Its workspace paused, and its account committed with its record not written: both said.
+          await saved(name.trim(), [written.paused, written.account?.warning].filter(Boolean).join(". ") || undefined);
           onClose();
           return "stay";
         },

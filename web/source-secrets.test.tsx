@@ -129,9 +129,12 @@ test("H14: the delete dialog stays bound to the workspace it opened on: a page r
 test("m10: a workspace deletion's refusal says what was done once, in the daemon's words; only what is left of its accounts is added", () => {
   const words = "removed vault acct-1; vault acct-2 could not be removed: it failed; workspace work was not deleted";
   const failed = deletionError(new ApiError(words, 409, { outcome: { removed: [{ source: "vault", account: "acct-1" }], failed: { source: "vault", account: "acct-2", why: "it failed" }, left: { sources: [{ source: "vault", label: "Vault", plugin: "vault", accounts: [{ id: "acct-2", account: "Vault acct-2" }] }], unknown: [] } } })) as Error;
-  expect(failed.message).toBe(`${words}. Left: Vault: account acct-2.`);
+  expect(failed.message).toBe(`${words}. Left: Vault: account acct-2. Its accounts are read again: review them before trying again.`);
   expect(failed.message.split("removed vault acct-1")).toHaveLength(2);
-  // Nothing left: its words as they are.
+  // Nothing left, accounts removed: its words, and a fresh review asked (its consent is spent).
   const done = new ApiError("removed vault acct-1; workspace work was not deleted: Household is applying a change now; try again in a moment", 409, { outcome: { removed: [{ source: "vault", account: "acct-1" }] } });
-  expect(deletionError(done)).toBe(done);
+  expect((deletionError(done) as Error).message).toBe("removed vault acct-1; workspace work was not deleted: Household is applying a change now; try again in a moment. Its accounts are read again: review them before trying again.");
+  // Nothing removed, nothing left: as it is.
+  const plain = new ApiError("workspace work was deleted or made again since this was asked: nothing was done; look again", 409, { outcome: { removed: [] } });
+  expect(deletionError(plain)).toBe(plain);
 });

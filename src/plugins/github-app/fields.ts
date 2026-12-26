@@ -63,7 +63,7 @@ export function narrowingOf(repositories: unknown, permissions: unknown): (Narro
 }
 
 /**
- * The narrowing as the form shows it again (an update starts from it): within the form's own limits, so what is shown is
+ * The narrowing as the account's row shows it: within the form's own limits, so what is shown is
  * always what the form takes back (`, ` between entries, or a bare `,` once that would not fit: no entry is lost).
  */
 export const narrowingFields = (narrowing: Narrowing): { repositories: string; permissions: string } => {

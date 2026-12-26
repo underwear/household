@@ -177,11 +177,12 @@ const CONFIG = `version: 4\nkeys:\n  claude: {provider: anthropic, value: ${KEY}
  * The plugin in a plugin host over one database (on disk), with core's frame for its source, GitHub faked, the test's
  * clock; workspaces `work` and `play`. `apply` is one reload's apply as the daemon does it. Stopped by `stop`.
  */
-export async function githubKit(options: { enabled?: boolean; hostClock?: boolean } = {}) {
+/** `database`: an earlier kit's (stopped), as a new daemon process opens it again. */
+export async function githubKit(options: { enabled?: boolean; hostClock?: boolean; database?: string } = {}) {
   const clock = new FakeClock();
   const github = new GitHubFake(clock);
   const dir = tempDir();
-  const database = join(dir, "household.db");
+  const database = options.database ?? join(dir, "household.db");
   const store = new SqliteStore(database);
   const lines: string[] = [];
   const directory = tempDir();
@@ -197,7 +198,7 @@ export async function githubKit(options: { enabled?: boolean; hostClock?: boolea
     kv: store, connectorLists: new Map([...LEGACY_CONNECTOR_LISTS].map(([kind, shape]) => [legacyConnectorKey(kind), shape])),
     storage: store.pluginStorage(() => join(dir, "aside.db")),
     outbound: github.outbound(), timeouts: { refreshWindow: 0 }, ...(options.hostClock ? { now: clock.now } : {}),
-    credentialSources: { register: (plugin) => values!.register(plugin), ended: (plugin, how) => values!.ended(plugin, how) },
+    credentialSources: { register: (plugin) => values!.register(plugin), active: (plugin) => accounts!.reconcile(plugin), ended: (plugin, how) => values!.ended(plugin, how) },
   });
   const marks: { slot: string; value: string; expiresAt?: number }[] = [];
   values = new SourceValues({

@@ -60,7 +60,7 @@ test("house secret add --from: refused while its plugin is off (and how to turn 
   const mints = github.mints().length;
   await expect(add("gh", { from: "github-app", env: "GH_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`, "repositories=web,api"] })).rejects.toThrow("secret 'gh' already exists");
   expect(github.mints().length).toBe(mints);
-  // The same installation added again, by another secret's form: refused (changed by `secret source set`, or removed first).
+  // The same installation added again, by another secret's form: refused (never changed in place: removed first, then added again).
   await expect(add("gh9", { from: "github-app", env: "GH9_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`, "repositories=web"] })).rejects.toThrow(`installation ${INSTALLATION} is already connected in workspace ${FIXTURE.house}: to change it (its key, repositories or permissions), remove the secrets that use it and the installation, then add it again`);
   // At a terminal, what --set leaves out is asked (the key hidden, by its own reader): another installation of the App.
   github.installations.set("2000003", { ...github.installations.get(INSTALLATION)! });
@@ -144,7 +144,12 @@ test("house workspace delete: refused while a credential source has accounts in 
   }
   const del = (name: string, flags: Record<string, boolean> = {}) => runMore(f.paths, "workspace", ["delete", name], { "keep-files": true, ...flags });
   // As it is: refused, saying how.
-  await expect(del("lab")).rejects.toThrow("workspace lab still has credential source accounts (GitHub App: account 2000002): remove them first (house workspace delete lab --remove-accounts, or the delete dialog)");
+  const firstWarned: string[] = [];
+  const quiet = spyOn(console, "warn").mockImplementation((text: string) => void firstWarned.push(text));
+  await expect(del("lab")).rejects.toThrow("workspace lab still has credential source accounts: remove them first (house workspace delete lab --remove-accounts, or the delete dialog)");
+  quiet.mockRestore();
+  // Which ones, said once beside it.
+  expect(firstWarned).toEqual(["left: GitHub App: account 2000002"]);
   // Removed first, then deleted: said exactly.
   await del("lab", { "remove-accounts": true });
   expect(said.slice(-3)).toEqual([`removing GitHub App: account ${INSTALLATION}, then the workspace`, `credential source accounts removed: github-app ${INSTALLATION}`, "workspace 'lab' deleted"]);

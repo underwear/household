@@ -751,6 +751,11 @@ export interface PluginHostDeps {
   credentialSources?: {
     /** May resolve later (a removed workspace's accounts deleted first): its sources count as on once it has. */
     register(plugin: string): void | Promise<void>;
+    /**
+     * Its sources count as on now (`SourceProvider.active`), called synchronously before anything else can run: before
+     * any owner's request or change can reach them, so what core settles here races nothing. Never throws into the protocol.
+     */
+    active?(plugin: string): void;
     ended(plugin: string, how: "off" | "failed" | "stop"): void;
   };
   /**
@@ -2292,6 +2297,8 @@ export class PluginHost {
       try { await timed(Promise.resolve(sources.register(entry.id)), this.timeout("activate"), "its credential sources could not be registered within its time"); } catch (error) { this.failRun(entry, reasonOf(error)); return; }
       if (!gen.alive) return;
       activation.sourcesRegistered = true;
+      // In the same turn of the event loop: no request or change of this activation has reached its sources yet.
+      try { sources.active?.(entry.id); } catch (error) { this.deps.log.error(`plugin ${entry.label}: its credential sources' accounts could not be looked at again (${error instanceof Error ? error.message : "error"})`); }
     }
     entry.state = "active";
     delete entry.reason;

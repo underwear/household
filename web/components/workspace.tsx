@@ -313,10 +313,15 @@ function DeleteSection({ house, refresh, notify }: DeleteProps) {
  * it); only what is left of its accounts is added from the outcome.
  */
 export function deletionError(error: unknown): unknown {
-  const outcome = error instanceof ApiError ? (error.data as { outcome?: AccountsOutcome } | undefined)?.outcome : undefined;
+  const outcome = refusalOutcome(error);
   const left = outcome ? outcomeLines(outcome).find((line) => line.startsWith("left: ")) : undefined;
-  return left ? new Error(`${error instanceof Error ? error.message : ""}. ${left[0]!.toUpperCase()}${left.slice(1)}.`) : error;
+  // Accounts removed already: the consent it carried is spent, so trying again starts from a fresh review.
+  const again = outcome?.removed.length ? " Its accounts are read again: review them before trying again." : "";
+  return left || again ? new Error(`${error instanceof Error ? error.message : ""}.${left ? ` ${left[0]!.toUpperCase()}${left.slice(1)}.` : ""}${again}`) : error;
 }
+
+/** What a workspace deletion's refusal did, as its data says (`AccountsOutcome`). */
+const refusalOutcome = (error: unknown): AccountsOutcome | undefined => (error instanceof ApiError ? (error.data as { outcome?: AccountsOutcome } | undefined)?.outcome : undefined);
 
 /**
  * Deleting a workspace: one choice for all its bots' files, keeping them (archived) preselected; and while a credential
@@ -332,7 +337,9 @@ export function DeleteWorkspaceDialog({ house, onClose, onDeleted }: { house: Wo
   const [view, setView] = useState<WorkspaceAccountsView | undefined>();
   const [failed, setFailed] = useState<string>();
   const [accounts, setAccounts] = useState<"" | "remove" | "keep">("");
-  useEffect(() => { void api.workspaceAccounts(pinned.name).then(setView, (error: Error) => setFailed(error.message)); }, [pinned.name]);
+  // Read when it opens, and again once a refusal spent its consent (accounts removed already): a fresh review.
+  const [reads, setReads] = useState(0);
+  useEffect(() => { void api.workspaceAccounts(pinned.name).then(setView, (error: Error) => setFailed(error.message)); }, [pinned.name, reads]);
   const { blocked, more, choice } = deleteWorkspaceState(pinned, view, failed, accounts, setAccounts, house);
   return <DeleteWithFilesDialog
     plural
@@ -347,6 +354,7 @@ export function DeleteWorkspaceDialog({ house, onClose, onDeleted }: { house: Wo
       try {
         return await onDeleted(await written(api.deleteWorkspace(pinned.name, files, view, choice)));
       } catch (error) {
+        if (refusalOutcome(error)?.removed.length) { setView(undefined); setAccounts(""); setReads((n) => n + 1); }
         throw deletionError(error);
       }
     }}

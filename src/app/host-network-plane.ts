@@ -35,6 +35,8 @@ export interface HostNetworkPlaneOptions {
   maxOpenPerPet?: number;
   /** Test upstream's CA only; the host normally uses the system trust store. */
   upstreamCa?: string;
+  /** Tests only (`InterceptorOptions.upstreamAt`): a local upstream standing in for a public host. */
+  upstreamAt?: InterceptorOptions["upstreamAt"];
   /**
    * Who has lost access now (`Revocations`): checked besides the published policy on every CONNECT, relay request and
    * key lookup, so a revocation holds from the moment it is decided, whatever is published or written after.
@@ -200,10 +202,11 @@ export class HostNetworkPlane {
         readSecret: (name) => this.readSecret(name),
         log: (entry) => this.log(entry),
         upstreamCa: this.options.upstreamCa,
+        ...(this.options.upstreamAt ? { upstreamAt: this.options.upstreamAt } : {}),
         // Read through to the meter on every request: the one the daemon gave at reset, whatever interceptor is live.
         guard: (pet, target) => this.meter.guard?.(pet, target),
         observe: (pet, target, headers) => this.meter.observe?.(pet, target, headers),
-        tokenComing: (secret, signal) => this.meter.tokenComing?.(secret, signal) ?? {},
+        tokenComing: (secret, signal, binding) => this.meter.tokenComing?.(secret, signal, binding) ?? {},
       });
       interceptor = created;
     }

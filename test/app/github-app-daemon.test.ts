@@ -3,12 +3,13 @@ import { createPublicKey } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SecretView } from "../../src/app/web-views";
-import type { SourceSummary, WorkspaceAccountsView } from "../../src/core/secret-sources";
+import type { AccountsOutcome, SourceSummary, WorkspaceAccountsView } from "../../src/core/secret-sources";
 import { scoutVmSecret } from "../../src/core/secrets";
 import { keyParts } from "../../src/plugins/github-app/jwt.ts";
 import { TABLE } from "../../src/plugins/github-app/store.ts";
 import { Database } from "bun:sqlite";
-import { waitFor } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
+import { ensureCertificates } from "../../src/infra/certificates";
 import { APP_ID, appKey, GitHubFake, githubAppBundled, INSTALLATION } from "../plugins/github-app-kit";
 import { FIXTURE, householdFixture } from "./household-fixture";
 import { householdConfig } from "../../src/app/kinds";
@@ -263,7 +264,9 @@ test("the daemon: a workspace with App accounts is never deleted as it is: remov
     // As it is: refused, naming them and how.
     const plain = (await f.api("DELETE", "/api/houses/lab?files=keep"))!;
     expect(plain.status).toBe(409);
-    expect((plain.body as { error: string }).error).toBe(`workspace lab still has credential source accounts (${PLUGIN}: account ${INSTALLATION}): remove them first (house workspace delete lab --remove-accounts, or the delete dialog), or delete it keeping them as orphans (--keep-accounts): nothing was deleted`);
+    expect((plain.body as { error: string }).error).toBe("workspace lab still has credential source accounts: remove them first (house workspace delete lab --remove-accounts, or the delete dialog), or delete it keeping them as orphans (--keep-accounts): nothing was deleted");
+    // Which ones: once, from the outcome (each client says it).
+    expect((plain.body as { outcome: AccountsOutcome }).outcome.left).toEqual({ sources: [{ source: "github-app", label: PLUGIN, plugin: "github-app", accounts: [{ id: INSTALLATION, account: `acme (installation ${INSTALLATION})` }] }], unknown: [] });
     expect(rows("lab")).toBe(1);
     // Reviewed, then changed (removed and added again, narrower) before the removal: refused, nothing removed. Added
     // again as it is: refused, saying how to change it.
@@ -416,7 +419,7 @@ test("the daemon: a secret that can't be saved never changes the installation it
     for (const body of [{ name: "gh", env: "GH2_TOKEN" }, { name: "jar", env: "JAR_TOKEN", header: "cookie" }]) {
       const answer = (await f.api("POST", `${at}/secrets`, { ...body, from: { source: "github-app", revision, fields: { ...form, repositories: "web, api" } } }))!;
       expect(answer.status).toBe(400);
-      expect(JSON.stringify(answer.body)).not.toContain("was added or changed");
+      expect(JSON.stringify(answer.body)).not.toContain("was added, but");
     }
     expect(github.mints().length).toBe(mints);
     expect(await narrowing()).toEqual(before);
@@ -432,7 +435,7 @@ test("the daemon: a secret that can't be saved never changes the installation it
     const answer = (await adding)!;
     // Said first, with the account as data and a command that has everything the secret asked for.
     expect(answer.status).toBe(409);
-    expect(answer.body).toEqual({ error: expect.stringContaining(`GitHub App account 2000003 (acme (installation 2000003)) was added or changed, but secret late was not saved: secret 'late' already exists. Add only the secret now, from that account: house secret add ${FIXTURE.house} <another name> --from github-app --account 2000003 --env LATE_TOKEN`), account: { account: "2000003", label: "acme (installation 2000003)", version: expect.any(String) } });
+    expect(answer.body).toEqual({ error: expect.stringContaining(`GitHub App account 2000003 (acme (installation 2000003)) was added, but secret late was not saved: secret 'late' already exists. Add only the secret now, from that account: house secret add ${FIXTURE.house} <another name> --from github-app --account 2000003 --env LATE_TOKEN`), account: { account: "2000003", label: "acme (installation 2000003)", version: expect.any(String) } });
     // M19: the retry is bound to the account as committed (its version in the answer): one changed since is refused.
     const committed = (answer.body as { account: { version: string } }).account.version;
     expect(committed).toBe(await version(FIXTURE.house, "2000003"));
@@ -455,5 +458,134 @@ test("the daemon: a secret that can't be saved never changes the installation it
       expect(JSON.stringify(unapplied.body)).not.toContain("was not saved");
     } finally { gateway.reconcile = reconcile; }
     expect(((await f.api("GET", `${at}/secrets`))!.body as SecretView[]).map((each) => each.name)).toContain("late3");
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("H18: a request as the bot through the daemon's real gateway: its GitHub App secret's placeholder filled with the installation's token (the rule's binding reaching the keeper), sent on to the upstream standing in for api.github.com", async () => {
+  const github = new GitHubFake();
+  const { pem } = appKey();
+  github.installations.set(INSTALLATION, { appId: APP_ID, publicKey: createPublicKey(pem), login: "acme" });
+  // api.github.com, stood in for by a local TLS server: its DNS answer public (never dialed), its requests sent here.
+  const root = tempDir();
+  const { files } = await ensureCertificates(join(root, "upstream"), ["api.github.com"]);
+  const seen: string[] = [];
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0, tls: { cert: readFileSync(files.leafCert, "utf8"), key: readFileSync(files.leafKey, "utf8") },
+    fetch: (request) => { seen.push(`${request.headers.get("host")} ${new URL(request.url).pathname} ${request.headers.get("authorization")}`); return Response.json({ ok: true }); },
+  });
+  const f = await householdFixture({ upstream: {
+    resolve: async (host) => (host === "api.github.com" ? ["140.82.112.6"] : []),
+    upstreamCa: readFileSync(files.caCert, "utf8"),
+    upstreamAt: (target) => (target.host === "api.github.com" ? { address: "127.0.0.1", port: upstream.port! } : undefined),
+  } });
+  // The owner's allowlist names it (a name: public addresses only).
+  await f.config.allowHost(FIXTURE.house, "api.github.com");
+  const daemon = await f.start({ plugins: { bundled: [githubAppBundled()] }, outbound: github.outbound() });
+  const at = `/api/houses/${FIXTURE.house}`;
+  const file = (name: string) => (existsSync(join(f.paths.gatewaySecretsDir, name)) ? readFileSync(join(f.paths.gatewaySecretsDir, name), "utf8") : undefined);
+  try {
+    expect((await f.api("POST", "/api/plugins/github-app/enable", {}))!.status).toBe(200);
+    await waitFor(() => f.lines.some((line) => line.includes(`plugin ${PLUGIN} (github-app 1.0.0) is on`)), 10_000);
+    const [listed] = (await f.api("GET", `${at}/sources`))!.body as SourceSummary[];
+    expect((await f.api("POST", `${at}/secrets`, { name: "gh", env: "GH_TOKEN", hosts: ["api.github.com"], from: { source: "github-app", revision: listed!.revision, fields: { appId: APP_ID, installationId: INSTALLATION, privateKey: pem } } }))!.status).toBe(201);
+    await waitFor(() => file("secret.work.gh") === GitHubFake.token(github.minted), 10_000);
+    const rule = f.gateway.policy.keys?.find((each) => each.house === FIXTURE.house && each.pet === FIXTURE.bot)?.credentials.find((each) => each.secret === "secret.work.gh");
+    expect(rule?.binding).toEqual(expect.any(String));
+    // As the bot's VM asks: through the gateway's proxy with its token, the placeholder in its header.
+    const token = f.tokens.tokenFor({ house: FIXTURE.house, pet: FIXTURE.bot });
+    const proxy = f.gateway.proxyUrl.replace("http://", `http://household:${token}@`);
+    const ca = readFileSync(join(f.paths.tlsDir, "ca.crt"), "utf8");
+    const answer = await fetch("https://api.github.com/repos/acme/web", { proxy, headers: { authorization: "Bearer household-secret-gh" }, tls: { ca }, keepalive: false });
+    expect([answer.status, await answer.text()]).toEqual([200, JSON.stringify({ ok: true })]);
+    expect(seen).toEqual([`api.github.com:443 /repos/acme/web Bearer ${file("secret.work.gh")}`]);
+  } finally {
+    await daemon.stop();
+    await upstream.stop(true);
+  }
+}, 60_000);
+
+test("M29: after a deletion that removed the installation but kept the workspace (409), the same installation is not added again (alone or with a secret) while a secret still names it; once that secret is removed, it is", async () => {
+  const { f, daemon, ok, rev, add, form } = await appOn();
+  const gateway = f.gateway as unknown as { reconcile: (...args: unknown[]) => Promise<unknown> };
+  const reconcile = gateway.reconcile.bind(f.gateway);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    await ok("POST", "/api/houses", { name: "lab" });
+    expect((await f.api("POST", "/api/houses/lab/secrets", { name: "gh", env: "GH_TOKEN", from: { source: "github-app", revision: await rev("lab"), fields: { ...form, repositories: "web" } } }))!.status).toBe(201);
+    const view = await ok("GET", "/api/houses/lab/source-accounts") as WorkspaceAccountsView;
+    // Its removal's refresh held past the wait: removed, the workspace kept, its secret broken.
+    gateway.reconcile = async (...args: unknown[]) => { await gate; return reconcile(...args); };
+    const kept = (await f.api("DELETE", `/api/houses/lab?files=keep&accounts=remove&revision=${encodeURIComponent(view.revision)}&consent=${encodeURIComponent(view.consent)}`))!;
+    expect(kept.status).toBe(409);
+    expect((kept.body as { outcome: { removed: unknown[]; broken?: string[] } }).outcome).toMatchObject({ removed: [{ source: "github-app", account: INSTALLATION }], broken: ["gh"] });
+    release();
+    gateway.reconcile = reconcile;
+    const words = `secret gh (account ${INSTALLATION}) of workspace lab still names GitHub App account it no longer has: remove that secret, or add it again from an account it has, before adding a GitHub App account: nothing was added`;
+    // The account alone, and with another secret (broader): refused, nothing added.
+    const alone = (await f.api("POST", "/api/houses/lab/sources/github-app/accounts", { revision: await rev("lab"), fields: { ...form, repositories: "web, docs" } }))!;
+    expect([alone.status, (alone.body as { error: string }).error]).toEqual([400, words]);
+    const combined = (await f.api("POST", "/api/houses/lab/secrets", { name: "other", env: "OTHER_TOKEN", from: { source: "github-app", revision: await rev("lab"), fields: { ...form, repositories: "web, docs" } } }))!;
+    expect([combined.status, (combined.body as { error: string }).error]).toEqual([400, words]);
+    expect(((await ok("GET", "/api/houses/lab/sources")) as SourceSummary[])[0]!.accounts).toEqual([]);
+    // Its secret removed: added again.
+    expect((await f.api("DELETE", "/api/houses/lab/secrets/gh"))!.status).toBe(200);
+    await add("lab", { ...form, repositories: "web, docs" });
+    expect(((await ok("GET", "/api/houses/lab/sources")) as SourceSummary[])[0]!.accounts.map((each) => each.id)).toEqual([INSTALLATION]);
+  } finally {
+    release();
+    gateway.reconcile = reconcile;
+    await daemon.stop();
+  }
+}, 60_000);
+
+test("M30: a deletion that removes no account, behind an add held in the workspace's turn with nothing queued, answers within a moment (202, queued) and goes through once the add settles", async () => {
+  const { f, daemon, ok, add, rev, github } = await appOn();
+  try {
+    await ok("POST", "/api/houses", { name: "lab" });
+    const revision = await rev("lab");
+    let release!: () => void;
+    github.gate = new Promise<void>((resolve) => { release = resolve; });
+    const dialed = github.dialed;
+    const adding = add("lab").catch((error: Error) => error);
+    await waitFor(() => github.dialed > dialed, 10_000);
+    const started = Date.now();
+    const answer = (await f.api("DELETE", `/api/houses/lab?files=keep&accounts=keep&revision=${encodeURIComponent(revision)}`))!;
+    expect([answer.status, answer.body]).toEqual([202, { queued: true }]);
+    expect(Date.now() - started).toBeLessThan(15_000);
+    release();
+    github.gate = undefined;
+    await adding;
+    // Gone once the add it waited for settled (its account kept as an orphan: the owner's choice).
+    const deadline = Date.now() + 10_000;
+    let names: string[] = ["lab"];
+    while (names.includes("lab") && Date.now() < deadline) {
+      names = ((await ok("GET", "/api/houses")) as { name: string }[]).map((each) => each.name);
+      if (names.includes("lab")) await pause(100);
+    }
+    expect(names).not.toContain("lab");
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("M28: an installation added with a secret whose name was taken meanwhile, its record not written: the refusal says what to do about the account, never to add only the secret", async () => {
+  const { f, daemon, rev, form, github } = await appOn();
+  const at = `/api/houses/${FIXTURE.house}`;
+  // Every settled revision refused by the database itself (pending ones still written).
+  const db = new Database(f.paths.database);
+  for (const when of ["INSERT", "UPDATE"]) db.run(`CREATE TRIGGER no_settle_${when.toLowerCase()} BEFORE ${when} ON source_account_revisions WHEN NEW.revision NOT LIKE 'pending:%' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+  db.close();
+  try {
+    let release!: () => void;
+    github.gate = new Promise<void>((resolve) => { release = resolve; });
+    const dialed = github.dialed;
+    const adding = f.api("POST", `${at}/secrets`, { name: "late", env: "LATE_TOKEN", from: { source: "github-app", revision: await rev(FIXTURE.house), fields: form } });
+    await waitFor(() => github.dialed > dialed, 10_000);
+    expect((await f.api("POST", `${at}/secrets`, { name: "late", value: "ghp_someone-elses-0123456789", hosts: ["api.github.com"], env: "OTHER_TOKEN" }))!.status).toBe(201);
+    release();
+    github.gate = undefined;
+    const answer = (await adding)!;
+    expect(answer.status).toBe(409);
+    const error = (answer.body as { error: string }).error;
+    expect(error).toBe(`GitHub App account ${INSTALLATION} (acme (installation ${INSTALLATION})) was added, but secret late was not saved: secret 'late' already exists. Household could not record how the last change of account ${INSTALLATION} ended: its secrets get nothing until it does; turn its plugin off and on to settle it, or remove the account (and the secrets that use it) and add it again`);
   } finally { await daemon.stop(); }
 }, 60_000);

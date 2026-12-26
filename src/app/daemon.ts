@@ -1466,7 +1466,9 @@ export async function startDaemon(deps: DaemonDeps) {
     // Plugins' credential sources (p4-design.md §5.2): their values count once each is on, and go the moment its run ends.
     // Its accounts left unsettled by an earlier run (a call its activation outlived, a stop) settled as its lists say,
     // before its sources count as on.
-    credentialSources: { register: (plugin) => { sourceAccounts.reconcile(plugin); sourceValues.register(plugin); }, ended: (plugin, how) => sourceValues.ended(plugin, how) },
+    // Its sources on (synchronously, before any change can reach them): the accounts an ended activation or a crash left
+    // unsettled are settled as its whole lists say.
+    credentialSources: { register: (plugin) => sourceValues.register(plugin), active: (plugin) => sourceAccounts.reconcile(plugin), ended: (plugin, how) => sourceValues.ended(plugin, how) },
     // Core's owner-request kinds (p5-design.md §3.9): previews and folder requests, whole, wired below (`wireRequests`);
     // reached only once a plugin is on. A plugin's run ending cancels what it asked for and closes its previews.
     ownerRequests: {
@@ -1511,6 +1513,8 @@ export async function startDaemon(deps: DaemonDeps) {
     ...(records.checkpoint ? { checkpoint: () => records.checkpoint?.() } : {}),
     // Asked only to refuse an add to a workspace not in the config (or no longer the one asked of): never to delete anything.
     houseExists: (house, guard) => config.withCurrent((household) => { guard?.(); return household.houses.some(({ name }) => name === house); }),
+    // Asked only to refuse an add while secrets still name an account of that source the workspace no longer has.
+    secretsOf: async (house) => (await config.load()).houses.find(({ name }) => name === house)?.secrets ?? [],
     changing: (plugin, source, house, account) => sourceValues.changing(plugin, source, house, account),
     // A change settled (however it ended): its secrets applied again, so a rule made while it was pending recovers.
     refresh: () => { if (appliedHousehold) void applySecrets().catch(() => undefined); },
@@ -1522,15 +1526,16 @@ export async function startDaemon(deps: DaemonDeps) {
    */
   const sourceAccountLines = (): string[] => {
     let orphans: string[];
+    let names: string[] | undefined;
     try {
       // Its names only, unparsed: status never runs a plugin's schema (a channel kind's) on the config.
-      const names = config.houseNamesSync();
+      names = config.houseNamesSync();
       if (!names) throw new HouseholdError("household.yaml has no workspaces section now");
       orphans = orphanLines(sourceAccounts.orphansNow(names));
     } catch (error) {
       orphans = [`credential source accounts of workspaces not in household.yaml can't be listed now (${error instanceof HouseholdError ? error.message : "it can't be read"}); a workspace can't be created or deleted through Household meanwhile`];
     }
-    return [...orphans, ...sourceAccounts.held(), ...sourceAccounts.unsettledLines()];
+    return [...orphans, ...sourceAccounts.held(), ...sourceAccounts.unsettledLines(names ?? [])];
   };
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));

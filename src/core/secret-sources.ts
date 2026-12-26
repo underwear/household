@@ -122,8 +122,6 @@ export interface SourceAccountView {
   trouble?: string;
   /** What its form was given, its non-secret fields only (checked against the form's fields; a secret field never). */
   fields?: Record<string, unknown>;
-  /** Non-secret fields it has a value for that can't be shown as its form takes them: a change leaves them as they are. */
-  unshown?: string[];
   /** The workspace's secrets whose value comes from it. */
   secrets: string[];
   /**

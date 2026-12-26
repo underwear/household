@@ -51,6 +51,11 @@ export interface InterceptorOptions {
   /** Extra CA to trust upstream; only tests need it. */
   upstreamCa?: string;
   /**
+   * Tests only, beside `upstreamCa`: where a target's requests go instead (a local upstream standing in for a public
+   * host, still named by the target for TLS and `host`). The host never sets it.
+   */
+  upstreamAt?: (target: Endpoint) => { address: string; port: number } | undefined;
+  /**
    * Asked right before a request with the pet's key goes out: why it must not (the key's allowance is used up, say),
    * or undefined. A refusal answers 429 with when to try again, never reaches the host.
    */
@@ -231,15 +236,17 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           const held = options.guard?.(session.pet, session.target);
           if (held) return refuse(held.reason, 429, { "retry-after": String(Math.max(1, Math.ceil((held.retryAfterMs ?? 60_000) / 1000))) });
         }
-        const upstreamHost = session.address?.includes(":") ? `[${session.address}]` : session.address ?? session.target.host;
-        if (session.address) headers.set("host", formatEndpoint(session.target));
-        upstream = await fetch(`https://${upstreamHost}:${session.target.port}${url.pathname}${url.search}`, {
+        const standIn = options.upstreamAt?.(session.target);
+        const address = standIn?.address ?? session.address;
+        const upstreamHost = address?.includes(":") ? `[${address}]` : address ?? session.target.host;
+        if (address) headers.set("host", formatEndpoint(session.target));
+        upstream = await fetch(`https://${upstreamHost}:${standIn?.port ?? session.target.port}${url.pathname}${url.search}`, {
           method: request.method,
           headers,
           body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
           redirect: "manual",
           signal: request.signal, // the pet hung up (Esc mid-stream): stop the upstream request too
-          tls: { ...(options.upstreamCa ? { ca: options.upstreamCa } : {}), ...(session.address ? { serverName: session.target.host } : {}) },
+          tls: { ...(options.upstreamCa ? { ca: options.upstreamCa } : {}), ...(address ? { serverName: session.target.host } : {}) },
         });
       } catch (error) {
         // The message may come from header handling; it goes to our log, never to the pet.
