@@ -8,6 +8,7 @@ import type { AgentEvent } from "./agent-events";
 import type { Allowance } from "./allowance";
 import type { DialogAnswer, DialogQuestion } from "./dialog";
 import type { ProviderSetup } from "./onboarding";
+import type { InboxItem, PollResult } from "./house-inboxes";
 
 /*
  * The contract between Household and a plugin (p3-design.md §2–§4): what a plugin's daemon entry exports, what it is
@@ -16,7 +17,7 @@ import type { ProviderSetup } from "./onboarding";
  */
 
 /** What a plugin may ask for in its manifest (`household.grants`), each shown to the owner in their words. */
-export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source", "harness", "guest-skills", "bot-turns", "inbox-delivery", "owner-requests"] as const;
+export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source", "harness", "guest-skills", "bot-turns", "inbox-delivery", "owner-requests", "inbox-source", "owner-outbound"] as const;
 export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
 
 /**
@@ -52,6 +53,8 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   "bot-turns": "starts turns of bots on a schedule",
   "inbox-delivery": "reads your inboxes, brings their events to the bots you subscribe, and keeps their history",
   "owner-requests": "asks your approval for what bots request",
+  "inbox-source": "reads sources for inboxes",
+  "owner-outbound": "connects from this computer to addresses you enter in its settings, as they were when you saved them",
 };
 
 /**
@@ -77,6 +80,8 @@ export interface GrantNames {
   skills?: readonly string[];
   /** What it asks the owner's approval for (`household.ownerRequests`). */
   ownerRequests?: readonly OwnerRequestKind[];
+  /** The inbox source kinds it reads (`provides.inboxSources`). */
+  inboxSources?: readonly string[];
 }
 
 /**
@@ -92,6 +97,7 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
   }
   if (grant === "credential-source" && names.sourceHosts?.length) return `provides secret values for bots' requests to: ${names.sourceHosts.join(", ")}`;
   if (grant === "guest-skills" && names.skills?.length) return `gives bots skills (instructions they read): ${names.skills.join(", ")}`;
+  if (grant === "inbox-source" && names.inboxSources?.length) return `reads sources for inboxes (${names.inboxSources.join(", ")})`;
   if (grant === "owner-requests" && names.ownerRequests?.length) return `asks your approval to ${names.ownerRequests.map((kind) => OWNER_REQUEST_WORDS[kind]).join(", or ")}`;
   if (grant === "harness" && names.harnesses?.length) {
     return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${harness.wire.join(", ")}${harness.envNames?.length ? `; it sets in them: ${harness.envNames.join(", ")}` : ""}${harness.files?.length ? `; it keeps in them: ${harness.files.join(", ")}` : ""}`).join("; ");
@@ -177,6 +183,88 @@ export interface Described {
   harnesses?: DescribedHarness[];
   /** Its credential sources (grant `credential-source`), one per `provides.credentialSources` entry (p4-design.md §5.2). */
   credentialSources?: DescribedCredentialSource[];
+  /** Its inbox source kinds (grant `inbox-source`), one per `provides.inboxSources` entry (p5-design.md §3.7 a). */
+  inboxSources?: DescribedInboxSource[];
+}
+
+// ---- inbox sources (p5-design.md §3.7) ------------------------------------------------------------------------------
+
+/**
+ * An inbox source kind as `describe` gives it (grant `inbox-source`): static, known without activation. Core keeps the
+ * inbox's envelope (its name, title, channel, bots, delivery) and its owner API; the rest of the source is the kind's,
+ * in these closed forms core implements. Every path is one field of the source's own (beside `kind`).
+ */
+export interface DescribedInboxSource {
+  /** In `provides.inboxSources`: what a source's `kind` says in household.yaml. Reserved for its id while it is installed. */
+  kind: string;
+  /** Its name for the owner ("RSS feed"). */
+  label: string;
+  /** The kind's fields, beside `kind`: strict, made with `lib.z`. */
+  schema: ZodType;
+  /** Where its secrets are: written once, never shown back, masked out of all it reads ("password", "token", "headers.*"). */
+  credentials: readonly string[];
+  /**
+   * The owner destination it reaches (p5-design.md §3.6), if any: a URL field (`base`: an API base, its source requests
+   * under it), or a host field and a port field. Core classifies it when the owner saves the inbox.
+   */
+  destination?: { url: string; base?: boolean } | { host: string; port: string };
+  /** A field naming a messenger's bot (a Telegram bot's token), for the bot lock. */
+  messengerBot?: string;
+  /** How core fingerprints a source (its state resets when this changes): without these fields, or by its bot's id. */
+  identity: { omit: readonly string[] } | { botOf: string };
+}
+
+/**
+ * An inbox source kind as `activate` gives it (grant `inbox-source`). Core calls it, attributed to its plugin, with its
+ * own kind's source alone (parsed by its schema), never another inbox's; what it returns is checked and masked by core
+ * before anyone reads it. `name` is the inbox's title (an event may say it); `scope` an opaque secret of the inbox's
+ * (what keys an alert's id), never the install's key.
+ */
+export interface InboxSourceContribution {
+  kind: string;
+  poll(source: unknown, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name: string, scope: string): Promise<PollResult>;
+  /** The owner's "Test connection": as `poll`, without acknowledging anything at the source. */
+  test?(source: unknown, signal: AbortSignal): Promise<PollResult>;
+  /**
+   * Takes what its source needs held for the inbox's whole run (a messenger bot's lock), resolving to its letting go;
+   * null at once when the source needs nothing held.
+   */
+  lease?(source: unknown, signal: AbortSignal, waiting: (holder: string) => void): Promise<(() => void) | undefined> | null;
+}
+
+/**
+ * An inbox as its consumer reads it (`ctx.inbox.list`): its envelope only, never a field of its source (no URL, host,
+ * user, header, password or token), with core's fingerprint of the source and whether its kind's provider is active.
+ */
+export interface InboxEnvelope {
+  name: string;
+  title: string;
+  enabled: boolean;
+  intervalSeconds: number;
+  channel: string;
+  pets: string[];
+  quiet: string[];
+  delivery: "announce" | "silent";
+  initial: "new" | "latest";
+  kind: string;
+  fingerprint: string;
+  available: boolean;
+}
+
+/**
+ * `ctx.inbox` (registry grant `inbox-delivery`): the inboxes' one consumer. It reads envelopes, polls an inbox by its
+ * name (core calls the kind's provider with the source and masks what comes back), and hands events to core, which
+ * checks the workspace, the switch and the audience, masks again, and sets the sender (`trust: "guest"`), `relayed` and
+ * the frame itself. Every member refuses once the plugin's run ends (disable step 1).
+ */
+export interface PluginInboxes {
+  list(house: string): InboxEnvelope[];
+  /** The subscribers admitted now: subscribed in the owner's config at the incarnation they had when it was applied. */
+  audience(house: string, inbox: string): string[];
+  poll(house: string, inbox: string, cursor: string | undefined, signal: AbortSignal): Promise<PollResult>;
+  lease(house: string, inbox: string, signal: AbortSignal, waiting: (holder: string) => void): Promise<(() => void) | undefined> | null;
+  post(house: string, inbox: string, item: InboxItem): Promise<void>;
+  deliver(house: string, inbox: string, bot: string, item: InboxItem, receivedAt?: string): void;
 }
 
 // ---- harnesses (p6-design.md §2) ----------------------------------------------------------------------------------
@@ -658,6 +746,12 @@ export interface PluginNet {
   fetch?(url: string | URL, init?: PluginFetchInit): Promise<Response>;
   /** Grant `outbound`: a wss WebSocket to a declared host, under the same rules; resolves once it is open. */
   socket?(url: string | URL, options?: PluginSocketOptions): Promise<PluginSocket>;
+  /**
+   * Grant `owner-outbound` (p5-design.md §3.6): a request to an address the owner typed into an inbox of a kind this
+   * plugin provides, under the class fixed when the owner saved it, screened and connected to as screened: no redirect
+   * followed (a 3xx is given back), no proxy. An error names the host, never the path or the query.
+   */
+  fetchOwned?(url: string | URL, init?: PluginFetchInit): Promise<Response>;
 }
 
 /**
@@ -798,6 +892,8 @@ export interface PluginContext {
   readonly messenger?: PluginMessenger;
   /** Grant `connector`: what it may tell core of its kinds' connections (`PluginConnectors`). */
   readonly connectors?: PluginConnectors;
+  /** Registry grant `inbox-delivery`: the inboxes' consumer members (`PluginInboxes`). No other plugin has them. */
+  readonly inbox?: PluginInboxes;
 }
 
 /**
@@ -925,6 +1021,8 @@ export interface Contributions {
   harnesses?: HarnessDriver[];
   /** Its credential sources (grant `credential-source`), one per source it describes (`CredentialSourceContribution`). */
   credentialSources?: CredentialSourceContribution[];
+  /** Its inbox source kinds (grant `inbox-source`), one per kind it describes (`InboxSourceContribution`). */
+  inboxSources?: InboxSourceContribution[];
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */

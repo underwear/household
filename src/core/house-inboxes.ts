@@ -4,33 +4,21 @@ import { inboxesSwitch } from "./house-features";
 import type { CredentialView } from "./credentials";
 import { HouseholdError } from "./errors";
 import { botReference } from "./names";
+import { BOT_UPDATES_KIND } from "./inbox-kinds/telegram";
+import { blankCredentials, coreInboxKind, credentialEntries, endpoint, INBOX_KIND_FIELDS } from "./inbox-kinds";
 
-/** Poller credentials belong to the host config, never to a pet's environment. */
-const endpoint = z.string().trim().max(2048).refine(value => {
-  try { const u = new URL(value); return ["http:", "https:"].includes(u.protocol) && !u.username && !u.password && !u.hash; } catch { return false; }
-}, "Use an HTTP(S) URL without embedded credentials or fragment");
-const headers = z.record(z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/), z.string().max(8192).refine(v => !/[\r\n]/.test(v))).refine(h => Object.keys(h).length <= 20 && !Object.keys(h).some(k => /^(host|content-length|connection|transfer-encoding)$/i.test(k)), "Up to 20 request headers; transport headers cannot be overridden");
-const mail = {
-  host: z.string().trim().min(1).max(253).regex(/^[a-zA-Z0-9.:-]+$/),
-  port: z.number().int().min(1).max(65535),
-  username: z.string().min(1).max(320).refine(v => !/[\r\n\0]/.test(v)),
-  password: z.string().min(1).max(8192).refine(v => !/[\r\n\0]/.test(v)),
-  /** Omitted in older configs: implicit TLS. STARTTLS is required, never opportunistic. */
-  security: z.enum(["tls", "starttls"]).optional(),
-  tlsCertificate: z.string().trim().max(32768).regex(/^(?:-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+\s+-----END CERTIFICATE-----\s*)+$/, "Use PEM certificates only, never a private key").optional(),
-};
-/** A source's URL (bots never get it, nor anything made of it) and the headers its requests carry. */
-const url = { url: endpoint, headers: headers.default({}) };
+/** Each kind's source: its `kind` and its own fields, as core describes the kind (`INBOX_KIND_FIELDS`), in that order. */
+const F = INBOX_KIND_FIELDS;
 export const pollSourceSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("telegram-bot"), token: z.string().trim().max(256).regex(/^[1-9][0-9]*:[A-Za-z0-9_-]{20,}$/) }),
-  z.strictObject({ kind: z.literal("rss"), ...url }),
-  z.strictObject({ kind: z.literal("health"), ...url, timeoutMs: z.number().int().min(100).max(60000).default(10000), failures: z.number().int().min(1).max(10).default(3), expectedStatus: z.number().int().min(200).max(599).default(200) }),
-  z.strictObject({ kind: z.literal("json-watch"), ...url, pointers: z.array(z.string().max(512).regex(/^(?:\/(?:[^~]|~[01])*)*$/)).max(30).refine(v => new Set(v).size === v.length).default([]) }),
-  z.strictObject({ kind: z.literal("http"), ...url }),
-  z.strictObject({ kind: z.literal("grafana"), ...url }),
-  z.strictObject({ kind: z.literal("datadog"), ...url, monitor: z.string().regex(/^[0-9]+$/) }),
-  z.strictObject({ kind: z.literal("imap"), ...mail, mailbox: z.string().min(1).max(200).refine(v => !/[\r\n\0]/.test(v)).default("INBOX") }),
-  z.strictObject({ kind: z.literal("pop3"), ...mail }),
+  z.strictObject({ kind: z.literal(BOT_UPDATES_KIND), ...F[BOT_UPDATES_KIND].shape }),
+  z.strictObject({ kind: z.literal("rss"), ...F.rss.shape }),
+  z.strictObject({ kind: z.literal("health"), ...F.health.shape }),
+  z.strictObject({ kind: z.literal("json-watch"), ...F["json-watch"].shape }),
+  z.strictObject({ kind: z.literal("http"), ...F.http.shape }),
+  z.strictObject({ kind: z.literal("grafana"), ...F.grafana.shape }),
+  z.strictObject({ kind: z.literal("datadog"), ...F.datadog.shape }),
+  z.strictObject({ kind: z.literal("imap"), ...F.imap.shape }),
+  z.strictObject({ kind: z.literal("pop3"), ...F.pop3.shape }),
 ]);
 export const houseInboxSchema = z.strictObject({
   name: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/),
@@ -111,16 +99,12 @@ export interface InboxView {
  * (high-entropy, of a known shape) rather than a password or a header's value, which may be anything (Basic credentials).
  */
 export function sourceCredentials(source: PollSource): { at: string; value: string; token: boolean }[] {
-  if ("token" in source) return [{ at: "token", value: source.token, token: true }];
-  if ("password" in source) return [{ at: "password", value: source.password, token: false }];
-  return Object.entries(source.headers).filter(([, value]) => value !== "").map(([name, value]) => ({ at: `header ${name}`, value, token: false }));
+  return credentialEntries(coreInboxKind(source.kind)!, source);
 }
 
-/** A source with its credentials emptied (the bot token, the password, each header's value; the header names stay). */
+/** A source with its credentials emptied (the bot token, the password, each header's value; the header names stay), its URL as shown. */
 export function withoutCredentials(source: PollSource): PollSource {
-  if ("token" in source) return { ...source, token: "" };
-  if ("password" in source) return { ...source, password: "" };
-  return { ...source, url: inboxUrlView(source.url).url, headers: Object.fromEntries(Object.keys(source.headers).map(name => [name, ""])) };
+  return blankCredentials(coreInboxKind(source.kind)!, source, (url) => inboxUrlView(url).url);
 }
 
 /** What an inbox edit that points a kept password elsewhere is refused with. */

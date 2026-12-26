@@ -11,13 +11,16 @@ import { houseFeatures } from "../core/house-features";
 import { pausedWords } from "../core/resource-state";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { pollInbox, type Poller } from "../infra/inbox-pollers";
+import { coreInboxKind, fingerprintInput, type SourceFields } from "../core/inbox-kinds";
+import type { DescribedInboxSource } from "../core/plugin";
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const sourceIdentity = (source: HouseInbox["source"]) => {
-  if (source.kind === "telegram-bot") return hash({ kind: source.kind, bot: source.token.split(":")[0] });
-  const { password, headers, security, tlsCertificate, ...identity } = source as HouseInbox["source"] & { password?: string; headers?: Record<string, string>; security?: string; tlsCertificate?: string };
-  return hash(identity);
-};
+/**
+ * Core's fingerprint of a source (p5-design.md §3.7 a): its kind's declared identity (`fingerprintInput`), hashed. An
+ * inbox's state resets when it changes; credentials and TLS settings are never in it (a rotation keeps the state).
+ */
+export const inboxFingerprint = (described: Pick<DescribedInboxSource, "identity">, source: SourceFields): string => hash(fingerprintInput(described, source));
+const sourceIdentity = (source: HouseInbox["source"]) => inboxFingerprint(coreInboxKind(source.kind)!, source);
 const empty = (fingerprint: string): InboxState => ({ fingerprint, initialized: false, seen: [], pending: [], recent: [], nextCheck: 0, failures: 0 });
 const stateKey = (house: string, name: string) => `house.inboxes.v1.${house}/${name}`;
 
