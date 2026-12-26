@@ -3,7 +3,7 @@ import { HouseholdError } from "./errors";
 import { shownName } from "./names";
 import { formatOutboundEntry, OUTBOUND_MAX_HOSTS, parseOutboundEntry, type OutboundEntry } from "./outbound";
 import { secretHost } from "./secrets";
-import { PLUGIN_GRANTS, type GrantNames, type PluginGrant } from "./plugin";
+import { OWNER_REQUEST_KINDS, PLUGIN_GRANTS, REGISTRY_GRANTS, type GrantNames, type OwnerRequestKind, type PluginGrant } from "./plugin";
 import { settingZod } from "./plugin-settings";
 import { CORE_TAGS } from "./tags";
 
@@ -225,6 +225,8 @@ const householdSchema = z.strictObject({
   connect: z.strictObject({ browserHosts: z.array(z.string().max(300)).max(8).optional(), pasteRedirects: z.array(z.string().max(500)).max(4).optional() }).optional(),
   // The daemon's environment variables it may read (`ctx.hostEnv`): its own (`HOUSEHOLD_P_<ID>__…`) or legacy-granted.
   hostEnv: z.array(z.string().max(120)).max(32).optional(),
+  // What it asks the owner's approval for (grant `owner-requests`): kinds core carries out, each the registry's for its id.
+  ownerRequests: z.array(z.enum(OWNER_REQUEST_KINDS)).max(OWNER_REQUEST_KINDS.length).optional(),
   // `keeps`: what it keeps, in the owner's words, as "<keeps> is kept" reads ("the bots' memory"): said while it is off.
   data: z.strictObject({ tables: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/)).max(50).optional(), backup: backupSchema.optional(), keeps: text(80).optional() }).optional(),
 });
@@ -267,6 +269,8 @@ export interface PluginManifest {
   connect?: { browserHosts: string[]; pasteRedirects: string[] };
   /** The daemon's environment variables it may read (`household.hostEnv`). */
   hostEnv?: string[];
+  /** What it asks the owner's approval for (`household.ownerRequests`); with the registry's grant `owner-requests` only. */
+  ownerRequests?: OwnerRequestKind[];
   /**
    * It may use what is not frozen yet: a messenger whose channels offer tools for bots (`Channel.tools`, @unstable), which
    * are taken only from a plugin made for one minor version (its `engines` range within it; a bundled one always).
@@ -278,8 +282,13 @@ export interface PluginManifest {
 export interface ManifestContext {
   /** This Household's version (package.json). */
   version: string;
-  /** Ids no plugin may take now: the core's and the run time's (features, core tools' prefixes). */
+  /** Ids no plugin may take now: the core's and the run time's (core tools' prefixes; features, unless `featureNames` says them). */
   reservedIds: ReadonlySet<string>;
+  /**
+   * The features registry's names: no plugin's id, but for the id the registry grants that name to (`legacyFeatures`:
+   * `preview` for the plugin `preview`), which a core tool's prefix (`reservedIds`) may still keep reserved.
+   */
+  featureNames?: ReadonlySet<string>;
   /** Bundled: `defaultEnabled` is honoured (a local plugin starts off whatever it says). */
   bundled: boolean;
   /** Table names this id keeps from before it was a plugin (`LEGACY_GRANTS`). */
@@ -292,6 +301,15 @@ export interface ManifestContext {
   legacyEnv?: readonly string[];
   /** A local plugin added in place of a bundled one of its id (`--override`): it may be a harness, on that one's image. */
   override?: boolean;
+  /**
+   * The registry grants this id has (`REGISTRY_GRANTS`, `LegacyGrant.grants`): given only to the bundled plugin of the id
+   * or a local one added over it with `--override`. A manifest asking for any other is refused.
+   */
+  legacyGrants?: readonly PluginGrant[];
+  /** The message origins this id owns (`LegacyGrant.origins`: `cron`, `inbox`), which `bot-turns` and `inbox-delivery` need. */
+  legacyOrigins?: readonly string[];
+  /** The owner-request kinds this id may ask for (`LegacyGrant.ownerRequests`): its `household.ownerRequests` is a subset. */
+  legacyOwnerRequests?: readonly OwnerRequestKind[];
 }
 
 /** The start of every environment variable of `id`'s own (`household.hostEnv`): its id upper-cased, dashes as underscores, then two. */
@@ -434,7 +452,9 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   if (!PLUGIN_ID.test(id)) throw new ManifestError("household.id must be 3 to 40 characters: lower-case letters, digits and single dashes, starting with a letter");
   // Its id may be the name of one of Household's own tags only when its legacy grant gives it that very tag.
   const keepsTag = context.legacyTag === `household-${id}` && CORE_TAG_NAMES.includes(id) && !RESERVED_NAMES.has(id);
-  if ((RESERVED_PLUGIN_IDS.includes(id) && !keepsTag) || context.reservedIds.has(id)) throw new ManifestError(`the id ${id} is reserved for Household`);
+  // A feature's name is the id of only the plugin the registry gives that feature to (`preview`), never another's.
+  const featureId = context.featureNames?.has(id) && !context.legacyFeatures?.includes(id);
+  if ((RESERVED_PLUGIN_IDS.includes(id) && !keepsTag) || context.reservedIds.has(id) || featureId) throw new ManifestError(`the id ${id} is reserved for Household`);
   // A local plugin's tools are `<id>_…`: an id under Household's own names (`household-connectors-google`) would give
   // them names that pass for Household's. Only these two words: others (a core tool's first word) stay free, so a
   // plugin loading today never fails after an update adds a tool.
@@ -453,7 +473,19 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   const entry = entryProblem(own.entry.daemon);
   if (entry) throw new ManifestError(entry);
   const grants = [...new Set(own.grants)];
+  // Acting in a bot's or an inbox's name is the registry's to give (D17), never a manifest's alone.
+  const unopened = grants.find((grant) => REGISTRY_GRANTS.includes(grant) && !context.legacyGrants?.includes(grant));
+  if (unopened !== undefined) throw new ManifestError(`it asks for the grant ${unopened}, which Household doesn't open to other plugins yet`);
+  if (grants.includes("bot-turns") && !context.legacyOrigins?.length) throw new ManifestError("it asks for the grant bot-turns, and Household's registry gives it no origin of messages");
+  if (grants.includes("inbox-delivery") && !context.legacyOrigins?.includes("inbox")) throw new ManifestError("it asks for the grant inbox-delivery, and Household's registry gives it no origin inbox");
+  const ownerRequests = [...new Set(own.ownerRequests ?? [])];
+  if (ownerRequests.length && !grants.includes("owner-requests")) throw new ManifestError("it names owner requests (household.ownerRequests) without the grant owner-requests");
+  if (grants.includes("owner-requests") && !ownerRequests.length) throw new ManifestError("it asks for the grant owner-requests without naming their kinds (household.ownerRequests)");
+  const foreignKind = ownerRequests.find((kind) => !context.legacyOwnerRequests?.includes(kind));
+  if (foreignKind !== undefined) throw new ManifestError(`household.ownerRequests: ${foreignKind} is not a kind Household's registry gives this plugin`);
   const provides = own.provides ?? {};
+  // An id that is a feature's name has that feature as its switch, kept from before: no second switch of the same name.
+  if (context.featureNames?.has(id) && provides.switch) throw new ManifestError(`its switch is ${id}, the one Household's registry gives it: it has no switch of its own (provides.switch)`);
   const needs = (grant: PluginGrant, what: string) => {
     if (!grants.includes(grant)) throw new ManifestError(`it provides ${what} without the grant ${grant}`);
   };
@@ -544,7 +576,7 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
     name, version, ...(range === undefined ? {} : { engines: { household: range } }), id, label: own.label, description: own.description,
     defaultEnabled: context.bundled ? own.defaultEnabled ?? false : false,
     entry: own.entry, grants, provides: { ...withoutHarnesses(provides), ...(credentialSources.length ? { credentialSources } : {}), ...(harnesses.length ? { harnesses } : {}) }, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), ...(outbound ? { outbound } : {}),
-    ...(connect ? { connect } : {}), ...(hostEnv.length ? { hostEnv } : {}), unstable,
+    ...(connect ? { connect } : {}), ...(hostEnv.length ? { hostEnv } : {}), ...(ownerRequests.length ? { ownerRequests } : {}), unstable,
   };
 }
 
@@ -553,13 +585,14 @@ export const harnessImageWords = (harness: Pick<ManifestHarness, "name" | "image
   !harness.image ? `household-agent-${harness.name} (the one Household ships)` : "ref" in harness.image ? harness.image.ref : `household-agent-${harness.name}`;
 
 /** What a manifest names that its grants' words show (`grantWords`). */
-export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect">): GrantNames => ({
+export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect" | "ownerRequests">): GrantNames => ({
   harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire })),
   outbound: (manifest.outbound ?? []).map(formatOutboundEntry),
   connectors: manifest.provides.connectors ?? [],
   sourceHosts: [...new Set((manifest.provides.credentialSources ?? []).flatMap((source) => source.hosts))],
   browserHosts: manifest.connect?.browserHosts ?? [],
   pasteRedirects: manifest.connect?.pasteRedirects ?? [],
+  ownerRequests: manifest.ownerRequests ?? [],
 });
 
 /**

@@ -16,8 +16,25 @@ import type { ProviderSetup } from "./onboarding";
  */
 
 /** What a plugin may ask for in its manifest (`household.grants`), each shown to the owner in their words. */
-export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source", "harness"] as const;
+export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source", "harness", "bot-turns", "inbox-delivery", "owner-requests"] as const;
 export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
+
+/**
+ * The grants that act in a bot's or an inbox's name (p5-design.md D17): only Household's registry gives them
+ * (`LegacyGrant.grants`), to the plugin of a bundled id or a local one added over it with `--override`. A manifest that
+ * asks for one without the registry's grant is refused, at add and at every load.
+ */
+export const REGISTRY_GRANTS: readonly PluginGrant[] = ["bot-turns", "inbox-delivery", "owner-requests"];
+
+/** What a plugin may ask the owner's approval for (`household.ownerRequests`, grant `owner-requests`): core carries each out. */
+export const OWNER_REQUEST_KINDS = ["preview", "folder"] as const;
+export type OwnerRequestKind = (typeof OWNER_REQUEST_KINDS)[number];
+
+/** An owner-request kind as the owner reads it, after "asks your approval to". */
+const OWNER_REQUEST_WORDS: Readonly<Record<OwnerRequestKind, string>> = {
+  preview: "show you a web app from a bot's VM by a link",
+  folder: "share a folder of this computer with a bot",
+};
 
 /** A grant as the owner reads it (§7.2): an intent, never a boundary against the plugin itself. */
 export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
@@ -31,6 +48,9 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   connector: "connects accounts bots can use",
   "credential-source": "provides secret values for bots' requests",
   harness: "runs bots in VMs",
+  "bot-turns": "starts turns of bots on a schedule",
+  "inbox-delivery": "reads your inboxes, brings their events to the bots you subscribe, and keeps their history",
+  "owner-requests": "asks your approval for what bots request",
 };
 
 /**
@@ -49,6 +69,8 @@ export interface GrantNames {
   pasteRedirects?: readonly string[];
   /** Its harnesses (`provides.harnesses`): their names, the image each runs from, the hosts their keys go to. */
   harnesses?: readonly { name: string; image: string; wire: readonly string[] }[];
+  /** What it asks the owner's approval for (`household.ownerRequests`). */
+  ownerRequests?: readonly OwnerRequestKind[];
 }
 
 /**
@@ -63,6 +85,7 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
     return `connects accounts bots can use (${names.connectors.join(", ")})${browser}${pasted}`;
   }
   if (grant === "credential-source" && names.sourceHosts?.length) return `provides secret values for bots' requests to: ${names.sourceHosts.join(", ")}`;
+  if (grant === "owner-requests" && names.ownerRequests?.length) return `asks your approval to ${names.ownerRequests.map((kind) => OWNER_REQUEST_WORDS[kind]).join(", or ")}`;
   if (grant === "harness" && names.harnesses?.length) {
     return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${harness.wire.join(", ")}`).join("; ");
   }

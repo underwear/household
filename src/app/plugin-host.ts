@@ -23,7 +23,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors } from "../core/plugin";
+import { grantWords, type OwnerRequestKind, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -436,6 +436,30 @@ export interface LegacyGrant {
    * plugin added in its place with `--override` may), while core still does too.
    */
   harnesses?: readonly string[];
+  /**
+   * The registry grants of its id (`REGISTRY_GRANTS`: `bot-turns`, `inbox-delivery`, `owner-requests`, p5-design.md
+   * D17): the only way a plugin has one, the bundled plugin of the id or a local one added over it with `--override`.
+   */
+  grants?: readonly PluginGrant[];
+  /**
+   * The origins of messages it owns (`cron`, `inbox`): what core reads to know a plugin's part (its holds, its turns),
+   * never its id. No two ids own one.
+   */
+  origins?: readonly string[];
+  /** The owner-request kinds it may ask for (`preview`, `folder`): its manifest's `household.ownerRequests` is a subset. */
+  ownerRequests?: readonly OwnerRequestKind[];
+}
+
+/**
+ * What a manifest of an id is checked with of its legacy grant (`ManifestContext`'s `legacy…`): its tables, switches,
+ * context tag and variables; and, with `registry` (the bundled plugin of the id, or a local one added over a bundled
+ * one), its registry grants, origins and owner-request kinds (D17).
+ */
+export function legacyContext(legacy: LegacyGrant | undefined, registry: boolean) {
+  return {
+    ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}),
+    ...(registry && legacy?.grants ? { legacyGrants: legacy.grants } : {}), ...(registry && legacy?.origins ? { legacyOrigins: legacy.origins } : {}), ...(registry && legacy?.ownerRequests ? { legacyOwnerRequests: legacy.ownerRequests } : {}),
+  };
 }
 
 /**
@@ -531,6 +555,11 @@ export interface PluginHostDeps {
   coreToolNames?(): Iterable<string>;
   /** Who calls a tool: whose bot-scoped data, and the role. */
   callerOf?: CallerOf;
+  /**
+   * The features registry's names (Household's own switches): no plugin's id, but the one its legacy grant gives that
+   * name to (`LegacyGrant.features`). None: only `reservedIds` reserves ids.
+   */
+  featureNames?(): Iterable<string>;
   /**
    * The host's bounds: `inFlight` is the drain deadline (calls entered before a disable drain that long at most);
    * `refreshWindow`, how long after it a plugin's own token stores still take its writes (§2.6 b), and a re-enable waits.
@@ -1138,7 +1167,11 @@ export class PluginHost {
     // What an id kept from before it was a plugin is the bundled plugin's, or a local one's added explicitly over it
     // (`--override`): never a local plugin's that merely took the id.
     const legacy = id && (bundled || override) ? this.deps.legacy?.[id] : undefined;
-    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(override ? { override } : {}), ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) };
+    // Acting in another's name (D17) only for the plugin of a bundled id, or one added over a bundled one: never for an
+    // override record whose id no plugin of Household's own has any more.
+    const registry = !!id && (bundled || (override && this.isBundled(id)));
+    const featureNames = this.deps.featureNames ? new Set(this.deps.featureNames()) : undefined;
+    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(featureNames ? { featureNames } : {}), ...(override ? { override } : {}), ...legacyContext(legacy, registry) };
   }
 
   /** A manifest's `household.id` before it is validated (for the legacy grants of its id). */
@@ -1154,6 +1187,17 @@ export class PluginHost {
    */
   private legacyOf(entry: Entry): LegacyGrant | undefined {
     return entry.source === "bundled" || entry.record?.override === true ? this.deps.legacy?.[entry.id] : undefined;
+  }
+
+  /**
+   * The origins of messages plugin `id` owns (`LegacyGrant.origins`), as Household's registry gives them: to the bundled
+   * plugin of the id, or a local one added over it with `--override`; none to any other. What core asks to know a
+   * plugin's part, never its id (p5-design.md §2).
+   */
+  originsOf(id: string): readonly string[] {
+    const entry = this.entries.get(id);
+    if (!entry || !(entry.source === "bundled" || (entry.record?.override === true && this.isBundled(id)))) return [];
+    return this.deps.legacy?.[id]?.origins ?? [];
   }
 
   /** Validates a manifest for this host (bundled or local), with its id's legacy grants. */

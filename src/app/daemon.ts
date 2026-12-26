@@ -1266,7 +1266,10 @@ export async function startDaemon(deps: DaemonDeps) {
     records: pluginRecords,
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
-    reservedIds: () => [...Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()), ...coreToolPrefixes],
+    // Core tools' prefixes, and Household's own switches' names: a plugin's id may be one of those only when its legacy
+    // grant gives it that switch (`featureNames`, p5-design.md §3.2), and never while a core tool has its prefix.
+    reservedIds: () => coreToolPrefixes,
+    featureNames: () => Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()),
     coreNames: () => ({
       kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys(),
       // The connector kinds core runs, and its sign-ins (their ids and their markers' names): no plugin may provide one.
