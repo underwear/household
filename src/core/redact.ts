@@ -1,14 +1,16 @@
 import { channelSecrets, type ChannelKinds } from "./channels";
 import type { Household } from "./household";
 import { credentialName, credentialShaped, inboxUrlCredentials, inboxUrlUnits } from "./house-inboxes";
+import { coreInboxKind, credentialEntries, destinationOf, type SourceFields } from "./inbox-kinds";
+import type { DescribedInboxSource } from "./plugin";
 
 /**
  * The credentials household.yaml holds: agent keys, workspace secrets, channel tokens and what the inboxes poll
  * with (an inbox's user and password also as the `user:password` of Basic authentication; its URL's credentials). A log line is checked
  * against them (`redactSecrets`) before it is written.
  */
-export function householdSecrets(household: Pick<Household, "keys" | "houses">, kinds: ChannelKinds): string[] {
-  return secretsOf(household, kinds, { header: () => true, url: (url) => { const units = inboxUrlUnits(url); return [...units.values, ...units.bounded.filter(({ query }) => query).map(({ unit }) => unit)]; } });
+export function householdSecrets(household: Pick<Household, "keys" | "houses">, kinds: ChannelKinds, describe?: (kind: string) => DescribedInboxSource | undefined): string[] {
+  return secretsOf(household, kinds, { describe, header: () => true, url: (url) => { const units = inboxUrlUnits(url); return [...units.values, ...units.bounded.filter(({ query }) => query).map(({ unit }) => unit)]; } });
 }
 
 /** The shortest value the web chat masks: shorter ones (`1234`, `the`) would garble ordinary words and numbers. */
@@ -33,22 +35,34 @@ export function chatSecrets(household: Pick<Household, "keys" | "houses">, kinds
 }
 
 /** `kinds`: what tells a channel's secret fields (`channelSecrets`). */
-function secretsOf(household: Pick<Household, "keys" | "houses">, kinds: ChannelKinds, take: { header: (name: string, value: string) => boolean; url: (url: string) => string[] }): string[] {
+function secretsOf(household: Pick<Household, "keys" | "houses">, kinds: ChannelKinds, take: { header: (name: string, value: string) => boolean; url: (url: string) => string[]; describe?: (kind: string) => DescribedInboxSource | undefined }): string[] {
   const values: string[] = household.keys.map((key) => key.value);
   for (const house of household.houses) {
     for (const secret of house.secrets ?? []) values.push(secret.value);
     for (const channel of house.channels) values.push(...channelSecrets(kinds, channel).map(([, value]) => value));
-    for (const { source } of house.inboxes ?? []) {
-      if ("token" in source) values.push(source.token);
-      if ("password" in source) values.push(source.password, ...("username" in source ? [`${source.username}:${source.password}`] : []));
-      // A header's value as is, and its credential alone (`Bearer …`).
-      if ("headers" in source) for (const [name, value] of Object.entries(source.headers)) if (take.header(name, value)) values.push(value, value.replace(/^(Bearer|Basic|token) /i, ""));
-      // Its URL's credentials (the log's inventory: its user and password, token-shaped segments, each query pair; the
-      // owner's log keeps its host and path; bots never get any of it).
-      if ("url" in source) values.push(...take.url(source.url));
-    }
+    for (const { source } of house.inboxes ?? []) values.push(...inboxSecrets(source, take));
   }
   return values;
+}
+
+/**
+ * An inbox source's secrets, by its kind's described credential paths (`credentialEntries`, p5-design.md §3.7 a): a
+ * field's value (beside the source's `username` also as `user:value`, as Basic authentication carries a password), a
+ * map's values (a header's: as is, and its credential alone, `Bearer …`, when `take.header` says it is one), and its URL
+ * destination's credentials (the log's inventory: its user and password, token-shaped segments, each query pair; the
+ * owner's log keeps its host and path; bots never get any of it). A plugin's kind by its description (`describe`, the
+ * provider's while it is on); a kind no one describes now: its `token`, `password`, `headers` and `url` fields.
+ */
+function inboxSecrets(source: SourceFields, take: { header: (name: string, value: string) => boolean; url: (url: string) => string[]; describe?: (kind: string) => DescribedInboxSource | undefined }): string[] {
+  const described = coreInboxKind(source.kind) ?? take.describe?.(source.kind) ?? { credentials: ["token", "password", "headers.*"], destination: { url: "url" } };
+  const username = typeof source.username === "string" ? source.username : undefined;
+  const values = credentialEntries(described, source).flatMap(({ at, value }) => {
+    const space = at.indexOf(" ");
+    if (space >= 0) return take.header(at.slice(space + 1), value) ? [value, value.replace(/^(Bearer|Basic|token) /i, "")] : [];
+    return [value, ...(username !== undefined ? [`${username}:${value}`] : [])];
+  });
+  const destination = destinationOf(described, source);
+  return destination && "url" in destination ? [...values, ...take.url(destination.url)] : values;
 }
 
 /** Shorter values are not credentials worth the name; taking out every two-letter match would garble the text. */

@@ -191,3 +191,34 @@ test("a connection that fails is the source's own failure, said without the addr
   await service.stop();
   await again.stop();
 });
+
+test("an inbox whose kind's provider is off is never checked, and what it kept stays as it is until the provider is back (review M1)", async () => {
+  const store = new SqliteStore(":memory:");
+  const cursors: (string | undefined)[] = [];
+  const provider: SourceProvider = {
+    owner: "fixture",
+    described: { kind: "notes", label: "Notes", schema: z.strictObject({ server: z.string(), token: z.string() }), credentials: ["token"], identity: { omit: ["token"] } },
+    poll: async (_source, cursor) => { cursors.push(cursor); return { items: [], cursor: "kept-cursor" }; },
+  };
+  const providers = new Map<string, SourceProvider>([["notes", provider]]);
+  let now = 1_000_000;
+  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => now, undefined, KEY, undefined, undefined, { plugins: () => providers });
+  service.setHouses([work([notes])]);
+  await service.run("work", "notes");
+  const kept = store.get("house.inboxes.v1.work/notes");
+  expect(JSON.parse(kept!)).toMatchObject({ initialized: true, cursor: "kept-cursor" });
+  // Off: not checked by the tick, refused by a manual check, its state read and left as kept.
+  providers.clear();
+  now += 10 ** 9;
+  service.tick();
+  await Bun.sleep(20);
+  await expect(service.run("work", "notes")).rejects.toThrow("unavailable now");
+  expect(service.list("work")[0]!.status.initialized).toBe(true);
+  expect(store.get("house.inboxes.v1.work/notes")).toBe(kept);
+  expect(cursors).toEqual([undefined]);
+  // Back: it goes on from its cursor, not from a new baseline.
+  providers.set("notes", provider);
+  await service.run("work", "notes");
+  expect(cursors).toEqual([undefined, "kept-cursor"]);
+  await service.stop();
+});

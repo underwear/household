@@ -187,9 +187,12 @@ export class HouseInboxes {
     return inbox;
   }
   private state(house: string, inbox: HouseInbox): InboxState {
-    const fingerprint = this.seam.fingerprint(inbox.source);
     const raw = this.store.get(stateKey(house, inbox.name));
     const saved = raw ? JSON.parse(raw) as InboxState : undefined;
+    // A kind no provider describes now (its plugin off): its fingerprint can't be computed, so what is kept stays as it
+    // is, never taken for a source change; nothing reads or writes it until its provider is back.
+    if (!this.seam.described(inbox.source.kind)) return saved ?? empty("");
+    const fingerprint = this.seam.fingerprint(inbox.source);
     return saved?.fingerprint === fingerprint ? saved : empty(fingerprint);
   }
   /** That inbox `key` waits for its bot, read by another reader of this Household, once that has taken a while. */
@@ -210,11 +213,11 @@ export class HouseInboxes {
       const source = inbox.source;
       // Write-only: no credential leaves, only what describes it.
       return {
-        inbox: { ...inbox, source: withoutCredentials(source) },
+        inbox: { ...inbox, source: withoutCredentials(source, this.seam.described(source.kind)) },
         // What it watches, from the URL as shown (its hidden parts never in it).
         target: inboxTarget(source) ?? null,
         urlHidden: "url" in source && inboxUrlView(source.url).hidden,
-        credentials: Object.fromEntries(sourceCredentials(source).map(({ at, value, token }) => [at, describeCredential(value, token ? "token" : "opaque")])),
+        credentials: Object.fromEntries(sourceCredentials(source, this.seam.described(source.kind)).map(({ at, value, token }) => [at, describeCredential(value, token ? "token" : "opaque")])),
         status: { ...status, pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)), ...this.waiting(stateKey(house, inbox.name)), ...(paused === undefined ? {} : { paused }) },
       };
     });
@@ -307,7 +310,8 @@ export class HouseInboxes {
     for (const house of this.houses.filter(h => houseFeatures(h).inboxes)) for (const inbox of house.inboxes ?? []) {
       if (this.active.size >= 4) return;
       // One waiting for its bot (another reader holds it) is not checked meanwhile: no error, no backoff.
-      if (!this.blocked.has(stateKey(house.name, inbox.name)) && inbox.enabled && this.mayRead(stateKey(house.name, inbox.name), inbox.source) && this.state(house.name, inbox).nextCheck <= this.now() && !this.active.has(stateKey(house.name, inbox.name))) void this.run(house.name, inbox.name).catch(() => {});
+      // One whose kind's provider is off is not checked meanwhile either: its state and pending events wait for it.
+      if (!this.blocked.has(stateKey(house.name, inbox.name)) && inbox.enabled && this.seam.available(inbox) && this.mayRead(stateKey(house.name, inbox.name), inbox.source) && this.state(house.name, inbox).nextCheck <= this.now() && !this.active.has(stateKey(house.name, inbox.name))) void this.run(house.name, inbox.name).catch(() => {});
     }
   }
   async run(house: string, name: string) {
@@ -317,6 +321,7 @@ export class HouseInboxes {
     const inbox = this.config(house, name);
     if (!houseFeatures(this.houses.find(h => h.name === house)!).inboxes) throw new HouseholdError("Inboxes are off in this workspace. Turn them on in Settings.");
     if (!inbox.enabled) throw new HouseholdError("Resume this inbox before polling");
+    if (!this.seam.available(inbox)) throw new HouseholdError(`This inbox's source (${inbox.source.kind}) is unavailable now: its settings and events are kept`);
     const key = stateKey(house, name);
     if (this.blocked.has(key)) throw new HouseholdError("Inbox settings are being saved");
     if (this.active.has(key)) throw new HouseholdError("This inbox is already being checked");

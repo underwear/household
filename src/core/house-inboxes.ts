@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { House } from "./household";
 import { inboxesSwitch } from "./house-features";
 import type { CredentialView } from "./credentials";
+import type { DescribedInboxSource } from "./plugin";
 import { HouseholdError } from "./errors";
 import { botReference } from "./names";
 import { BOT_UPDATES_KIND } from "./inbox-kinds/telegram";
@@ -118,13 +119,16 @@ export interface InboxView {
  * A source's credentials, each by where it is (`token`, `password`, `header <name>`), and whether it is a bot's token
  * (high-entropy, of a known shape) rather than a password or a header's value, which may be anything (Basic credentials).
  */
-export function sourceCredentials(source: PollSource): { at: string; value: string; token: boolean }[] {
-  return credentialEntries(coreInboxKind(source.kind)!, source);
+export function sourceCredentials(source: PollSource, described: DescribedInboxSource | undefined = coreInboxKind(source.kind)): { at: string; value: string; token: boolean }[] {
+  return described ? credentialEntries(described, source) : [];
 }
 
-/** A source with its credentials emptied (the bot token, the password, each header's value; the header names stay), its URL as shown. */
-export function withoutCredentials(source: PollSource): PollSource {
-  return blankCredentials(coreInboxKind(source.kind)!, source, (url) => inboxUrlView(url).url);
+/**
+ * A source with its credentials emptied (the bot token, the password, each header's value; the header names stay), its
+ * URL as shown. Of a kind no one describes now (its provider off), nothing but its kind: its fields are opaque.
+ */
+export function withoutCredentials(source: PollSource, described: DescribedInboxSource | undefined = coreInboxKind(source.kind)): PollSource {
+  return described ? blankCredentials(described, source, (url) => inboxUrlView(url).url) : { kind: source.kind } as PollSource;
 }
 
 /** What an inbox edit that points a kept password elsewhere is refused with. */

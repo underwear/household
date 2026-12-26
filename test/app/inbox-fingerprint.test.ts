@@ -112,3 +112,17 @@ test("a plugin's description is refused unless it is in the closed forms, its cr
   expect(describedInboxProblem({ ...good, destination: { url: "url", host: "h" } })).toContain("destination");
   expect(describedInboxProblem({ ...good, destination: { host: "host", port: "port" } })).toBeUndefined();
 });
+
+test("inbox secrets for redaction come from each kind's described credential paths, a plugin's kind's too (review M2)", async () => {
+  const { householdSecrets } = await import("../../src/core/redact");
+  const { knownChannelKinds } = await import("../../src/app/kinds");
+  const { z } = await import("zod");
+  const house = (sources: unknown[]) => ({ keys: [], houses: [{ name: "w", channels: [], inboxes: sources.map((source) => ({ source })) }] }) as never;
+  const core = householdSecrets(house([FIXTURES.imap, FIXTURES["telegram-bot"], FIXTURES.datadog]), knownChannelKinds());
+  for (const value of ["mail-password", "me@example.com:mail-password", `12345:${"A".repeat(35)}`, "dd-api-key-1234", "dd-app-key-5678"]) expect([value, core.includes(value)]).toEqual([value, true]);
+  const notes = { kind: "notes", server: "notes.example.com", apiKey: "notes-api-key-9876" };
+  const described = { kind: "notes", label: "Notes", schema: z.strictObject({ server: z.string(), apiKey: z.string() }), credentials: ["apiKey"], identity: { omit: ["apiKey"] } };
+  expect(householdSecrets(house([notes]), knownChannelKinds(), (kind) => (kind === "notes" ? described : undefined))).toContain("notes-api-key-9876");
+  // Its provider off: no description, its credential field unknown by name.
+  expect(householdSecrets(house([notes]), knownChannelKinds())).not.toContain("notes-api-key-9876");
+});

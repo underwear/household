@@ -97,6 +97,7 @@ import { pinnedDialer } from "../infra/outbound";
 import { householdPorts, OwnerDestinations } from "./owner-destinations";
 import { InboxDestinations } from "./inbox-destinations";
 import { coreInboxKind } from "../core/inbox-kinds";
+import type { DescribedInboxSource } from "../core/plugin";
 import type { OutboundDialer } from "../infra/outbound";
 import { outboundOverridesLine, parseOutboundOrigins, type OutboundOrigin } from "../core/outbound";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
@@ -679,7 +680,9 @@ export async function startDaemon(deps: DaemonDeps) {
   let monitoring: Monitoring | undefined;
   // What a bot may be told of a failure, and the owner's log of the rest: every secret Household holds or has seen taken out.
   /** Every secret saved in the config, whether published or not: what logs and errors mask. */
-  const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold, channelRegistry.kinds()) : [], ...lastRead ? householdSecrets(lastRead, channelRegistry.kinds()) : []];
+  /** The plugins' inbox source kinds' descriptions (their credential paths), once their host exists below. */
+  let describeInboxKind: (kind: string) => DescribedInboxSource | undefined = () => undefined;
+  const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold, channelRegistry.kinds(), describeInboxKind) : [], ...lastRead ? householdSecrets(lastRead, channelRegistry.kinds(), describeInboxKind) : []];
   /**
    * Every secret value seen since the start (bounded): the config's as each one is read or applied, the sign-ins' tokens
    * as their keepers publish them, the bots' relay tokens at each publication and before a revocation, scout runs' as
@@ -687,7 +690,7 @@ export async function startDaemon(deps: DaemonDeps) {
    */
   const secretsSeen = secretMemory();
   /** Never the reload's failure: the log's memory of the config's secrets. */
-  const seeConfig = (household: Household) => { try { secretsSeen.remember(householdSecrets(household, channelRegistry.kinds())); } catch { /* read again at each line */ } };
+  const seeConfig = (household: Household) => { try { secretsSeen.remember(householdSecrets(household, channelRegistry.kinds(), describeInboxKind)); } catch { /* read again at each line */ } };
   const seePetTokens = () => { try { secretsSeen.remember(deps.petTokens?.() ?? []); } catch { /* read again at each line */ } };
   /** The connectors' own (`Connector.secretValues`), once they exist below. */
   let connectorSecrets: () => string[] = () => [];
@@ -1466,6 +1469,8 @@ export async function startDaemon(deps: DaemonDeps) {
     // A removed workspace's accounts of its sources are deleted first, before they count as on (G2).
     credentialSources: { register: async (plugin) => { await sourceAccounts.registered(plugin); sourceValues.register(plugin); }, ended: (plugin, how) => sourceValues.ended(plugin, how) },
   });
+  // Inbox secrets by each kind's described credential paths: a plugin's kinds too, while it is on (p5-design.md §3.7 a).
+  describeInboxKind = (kind) => plugins.inboxProviders().get(kind)?.described;
   pluginConnectors = new PluginConnectors({
     kinds: () => plugins.connectorKinds(), bindings: connectorBindings, writes: connectorWrites, gate: revocations, files: connectorOptions.files, incarnation: incarnationOf,
     webOrigin: () => (web ? `http://127.0.0.1:${web.port}` : undefined),
