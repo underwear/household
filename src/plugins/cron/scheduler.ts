@@ -1,95 +1,55 @@
-import { CLOCK, type Clock } from "../core/clock";
-import { CronError } from "../core/cron";
-import type { CronStore } from "../infra/cron-store";
-import type { Delivery } from "./delivery";
+import type { PluginLog, PluginTurns } from "../../plugin-api/index.ts";
+import type { CronStore } from "./store.ts";
 
 /** How often unfinished runs are caught up with their messages' statuses (`CronStore.reconcile`). */
-const RECONCILE_MS = 60_000;
+export const RECONCILE_MS = 60_000;
 
 /**
- * One host scheduler. Offline deadlines are caught up once; a dispatched task is never automatically rerun. A fired
- * task's message is admitted to its bot's mailbox once its transaction committed (scheduled turns' core side), and its
- * runs are caught up with their messages' statuses once a minute, so a missed event never wedges a task.
+ * The scheduler, ticked each second once the plugin is on (its `turns.afterDrain`, never `activate`). Each tick: the
+ * unfinished runs caught up with their messages once a minute (a missed event never wedges a task), then each due task
+ * asked of Household whether its bot may get a turn now (`ctx.turns.ready`): `waiting` leaves it due (a task that fell
+ * due while Household, the plugin or the bot was off or stopped fires once, marked late, when it may: the catch-up);
+ * `gone` leaves it too, said once; `ready` fires it. A dispatched task is never run again by itself.
  */
-export class Crons {
-  private cancel?: () => void;
-  private running = false;
+export class CronScheduler {
   private reconciled?: number;
+  /** The tasks whose bot was gone, already said (once per task while this activation lives). */
+  private readonly told = new Set<string>();
+  /** The tasks that could not fire, already said (until one fires). */
+  private readonly failed = new Set<string>();
   constructor(
     private readonly store: CronStore,
-    private readonly delivery: Pick<Delivery, "acceptScheduled">,
-    private readonly exists: (house: string, pet: string) => boolean,
-    private readonly log: (message: string) => void,
-    private readonly clock: Clock = CLOCK,
-    private readonly enabled: (house: string, pet: string) => boolean = () => true,
-    /** An error's words as the log may keep them (the daemon's `loggable`: secrets redacted). */
-    private readonly describe: (error: unknown) => string = (error) => (error instanceof Error ? error.message : String(error)),
-  ) {
-    // A run that could not follow its message is said, as the scheduler's other errors are; reconcile catches it up.
-    store.reportFailures((error) => this.log(`cron scheduler error: ${this.describe(error)}`));
-  }
-  private check(house: string, pet: string) {
-    if (!this.exists(house, pet))
-      throw new CronError("Bot is not configured", 404);
-  }
-  setTimezone(timezone: string) {
-    this.store.setTimezone(timezone, this.clock.now());
-  }
-  list(house: string, pet: string) {
-    this.check(house, pet);
-    return this.store.view(house, pet);
-  }
-  get(house: string, pet: string, id: string) {
-    this.check(house, pet);
-    return this.store.get(house, pet, id);
-  }
-  create(house: string, pet: string, input: unknown) {
-    this.check(house, pet);
-    return this.store.create(house, pet, input, this.clock.now());
-  }
-  update(
-    house: string,
-    pet: string,
-    id: string,
-    revision: number,
-    input: unknown,
-  ) {
-    this.check(house, pet);
-    return this.store.update(house, pet, id, revision, input, this.clock.now());
-  }
-  delete(house: string, pet: string, id: string, revision: number) {
-    this.check(house, pet);
-    return this.store.delete(house, pet, id, revision, this.clock.now());
-  }
-  start() {
-    if (this.running) return;
-    this.running = true;
-    this.poll();
-  }
-  stop() {
-    this.running = false;
-    this.cancel?.();
-  }
-  tick() {
-    const now = this.clock.now();
+    private readonly turns: Pick<PluginTurns, "ready">,
+    private readonly log: Pick<PluginLog, "info" | "warn">,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
+
+  tick(): void {
+    const now = this.now();
     if (this.reconciled === undefined || now - this.reconciled >= RECONCILE_MS) {
       this.reconciled = now;
       const caught = this.store.reconcile(undefined, now);
-      if (caught > 0) this.log(`cron: ${caught} run${caught === 1 ? "" : "s"} caught up with ${caught === 1 ? "its message" : "their messages"}`);
+      if (caught > 0) this.log.info(`${caught} run${caught === 1 ? "" : "s"} caught up with ${caught === 1 ? "its message" : "their messages"}`);
     }
-    for (const job of this.store.due(this.clock.now())) {
-      if (!this.exists(job.house, job.pet) || !this.enabled(job.house, job.pet)) continue;
-      const message = this.store.fire(job, this.clock.now(), (fired) => this.delivery.acceptScheduled(job.house, job.pet, fired));
-      if (!message) continue;
-      this.log(`cron ${job.id}: queued for ${job.house}/${job.pet}`);
+    for (const job of this.store.due(now)) {
+      // A task from before turn targets whose bot was not configured when the plugin came on waits for the next time it does.
+      if (job.target === null) continue;
+      const ready = this.turns.ready(job.target);
+      if (ready === "waiting") continue;
+      if (ready === "gone") {
+        if (!this.told.has(job.id)) this.log.warn(`task ${job.id} of ${job.house}/${job.pet} waits: its bot is gone (deleted or made again since) or has no scheduled tasks`);
+        this.told.add(job.id);
+        continue;
+      }
+      // One task that can't fire (its bot stopped since it was asked, say) never holds up the others; said once.
+      try {
+        const message = this.store.fire(job, this.now());
+        if (message !== undefined) this.log.info(`task ${job.id}: queued for ${job.house}/${job.pet}`);
+        this.failed.delete(job.id);
+      } catch (error) {
+        if (!this.failed.has(job.id)) this.log.warn(`task ${job.id} of ${job.house}/${job.pet} could not fire, tried again each second: ${error instanceof Error ? error.message : String(error)}`);
+        this.failed.add(job.id);
+      }
     }
-  }
-  private poll() {
-    try {
-      this.tick();
-    } catch (error) {
-      this.log(`cron scheduler error: ${this.describe(error)}`);
-    }
-    if (this.running) this.cancel = this.clock.after(1000, () => this.poll());
   }
 }

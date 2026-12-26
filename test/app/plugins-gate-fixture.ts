@@ -21,6 +21,7 @@ import { text } from "./fake-channel";
 import type { AgentEvent } from "../../src/core/agent-events";
 import type { Contributions, HouseholdPlugin, PluginContext } from "../../src/core/plugin";
 import { FAKE_HARNESS, FIXTURE, FIXTURE_CONNECTION, fakeHarness, fixtureDatabase, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { cronsOf } from "../cron-rows";
 
 /*
  * The step-3 gate's seed and snapshots (p3-design.md §10), on the B0 fixture (household-fixture.ts, as
@@ -341,8 +342,8 @@ export async function gateFixture(options: { source?: Source } = {}) {
     /** The plugins as the API lists them: id → state (and why, when not working). */
     // The step-3 gate's plugins (the pilots and the test's own), not the bundled messengers moved in step 4 (Telegram's:
     // the fixture's chat is its, on throughout; Slack's, on and idle), nor the connectors moved in step 4 (Google's, the
-    // Slack connector's and Microsoft To Do's: on throughout, unused here).
-    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).filter(({ id }) => id !== "telegram" && id !== "slack" && id !== "google" && id !== "slack-connector" && id !== "microsoft" && id !== "github-app").map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
+    // Slack connector's and Microsoft To Do's: on throughout, unused here), nor step 5's (Scheduled tasks: on throughout).
+    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).filter(({ id }) => id !== "telegram" && id !== "slack" && id !== "google" && id !== "slack-connector" && id !== "microsoft" && id !== "github-app" && id !== "cron").map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
     status: async () => (await callControl<StatusReport>(f.paths.socket, "/status"))!,
     /** The owner writes to `pet` in the web chat: resolves once it is kept, to its record's id. */
     webWrite: async (pet: string, words: string) => {
@@ -430,7 +431,7 @@ export function snapshot(f: Gate) {
     config: configSnapshot(f),
     memory: memorySnapshot(f.database),
     ...f.read((store) => ({
-      crons: [A, B].flatMap((pet) => store.crons.view(FIXTURE.house, pet).jobs.map(({ name, cron }) => `${pet} ${name} ${cron}`)),
+      crons: [A, B].flatMap((pet) => cronsOf(store).view(FIXTURE.house, pet).jobs.map(({ name, cron }) => `${pet} ${name} ${cron}`)),
       grants: store.get("network.temporary-grants.v1") ?? null,
     })),
     ...rows(f.database),

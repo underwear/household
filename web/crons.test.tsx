@@ -29,7 +29,20 @@ test("a bot's tasks section and the time zone setting render in the design's par
   expect(tasks).toContain('<h2 class="h2">Scheduled tasks</h2>');
   expect(tasks).toContain('<button class="btn small" disabled="">+ New task</button>'); // until the tasks come
   expect(tasks).toContain("Loading…");
+  // The scheduled tasks plugin off: its refusal shown (the tasks are kept), no endless "Loading…", no new task.
+  const off = renderToStaticMarkup(<BotCrons house="work" pet="sibling" crons={{ view: undefined, error: "plugin Scheduled tasks is off: each bot's list of scheduled tasks is kept; turn it on first", now: 0, refresh: async () => {} }} />);
+  expect(off).toContain("plugin Scheduled tasks is off: each bot&#x27;s list of scheduled tasks is kept");
+  expect(off).not.toContain("Loading…");
+  expect(off).toContain('<button class="btn small" disabled="">+ New task</button>');
   const zone = renderToStaticMarkup(<TimezoneSettings />);
   expect(zone).toContain('<h2 class="h2">Time zone</h2>');
   expect(zone).toContain('class="control"'); // a select of zones, not a free text field
+});
+
+test("a run's outcome is shown in the words and tone the API gives it (the plugin's), never worked out again here", () => {
+  const run = { id: 1, job: "j1", name: "Water the plants", body: "Water them.", scheduled: "2026-11-05T08:00:00Z", queued: "2026-11-05T08:00:01Z", message: 7, status: "answered" as const, started: null, delivered: null, finished: null, result: null, error: "reply failed", outcome: { label: "Done, a step failed", tone: "danger" as const } };
+  const view = { timezone: "UTC", jobs: [], runs: [run], events: [] };
+  const markup = renderToStaticMarkup(<BotCrons house="work" pet="sibling" crons={{ view, error: "", now: 0, refresh: async () => {} }} />);
+  expect(markup).toContain('<span class="dot danger"></span>');
+  expect(markup).toContain('<span class="run-state">Done, a step failed</span>');
 });

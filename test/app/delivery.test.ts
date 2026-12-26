@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
-import { runOutcome } from "../../src/core/cron";
+import { runOutcome } from "../../src/plugins/cron/store";
+import { cronsOf } from "../cron-rows";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentAdapter, Exec, ScreenDialog, SendResult } from "../../src/core/agent";
@@ -1239,17 +1240,17 @@ test("scheduled prompts wait for idle, persist results and do not finish on an e
   try {
     await post({kind:"prompt-accepted",text:"human work"});
     const now=Date.now();
-    const job=store.crons.create("work","sibling",{name:"timer",body:"Check status silently",at:new Date(now+1000).toISOString().slice(0,-1)},now);
-    const message=store.crons.fire(job,now+1000)!;
+    const job=cronsOf(store).create("work","sibling",{name:"timer",body:"Check status silently",at:new Date(now+1000).toISOString().slice(0,-1)},now);
+    const message=cronsOf(store).fire(job,now+1000)!;
     delivery.acceptScheduled("work","sibling",message);
     await Bun.sleep(10);expect(sent).toHaveLength(0);
     await post({kind:"turn-finished",text:"human work done"});
     await waitFor(()=>sent.length===1);
     await post({kind:"prompt-accepted",text:message.text,turn:"cron-turn"});
     delivery.answered("work","sibling");
-    expect(store.crons.view("work","sibling").runs[0]!.status).toBe("delivered");
+    expect(cronsOf(store).view("work","sibling").runs[0]!.status).toBe("delivered");
     await post({kind:"turn-finished",text:"Everything is fine",turn:"cron-turn"});
-    const run=store.crons.view("work","sibling").runs[0]!;
+    const run=cronsOf(store).view("work","sibling").runs[0]!;
     expect(run.status).toBe("answered");expect(run.result).toBe("Everything is fine");expect(run.started).not.toBeNull();
   } finally {delivery.stop();store.close();}
 });
@@ -1258,18 +1259,18 @@ test("a scheduled run whose reply (a Household tool) failed is done with a faile
   const {delivery,post,sent,store}=setup();
   try {
     const now=Date.now();
-    const job=store.crons.create("work","sibling",{name:"timer",body:"reply OK",at:new Date(now+1000).toISOString().slice(0,-1)},now);
-    const message=store.crons.fire(job,now+1000)!;
+    const job=cronsOf(store).create("work","sibling",{name:"timer",body:"reply OK",at:new Date(now+1000).toISOString().slice(0,-1)},now);
+    const message=cronsOf(store).fire(job,now+1000)!;
     delivery.acceptScheduled("work","sibling",message);
     await waitFor(()=>sent.length===1);
     await post({kind:"prompt-accepted",text:message.text,turn:"cron-turn"});
     await post({kind:"tool-finished",tool:"Bash",turn:"cron-turn",failed:true});
     await post({kind:"tool-finished",tool:"household.reply",turn:"cron-turn",failed:true,household:true});
     await post({kind:"turn-finished",text:"Tried to reply OK, but it reached nobody",turn:"cron-turn"});
-    const run=store.crons.view("work","sibling").runs[0]!;
+    const run=cronsOf(store).view("work","sibling").runs[0]!;
     expect([run.status,run.error]).toEqual(["answered","household.reply failed"]);
     expect(runOutcome(run)).toEqual({label:"Done, a step failed",tone:"danger"});
-    expect(store.crons.view("work","sibling").events.map(event=>event.kind)).toContain("tool-failed");
+    expect(cronsOf(store).view("work","sibling").events.map(event=>event.kind)).toContain("tool-failed");
     expect(runOutcome({status:"answered",error:null})).toEqual({label:"Done",tone:"idle"});
   } finally {delivery.stop();store.close();}
 });
@@ -1278,13 +1279,13 @@ test("scheduled errors are recorded; queued tasks recover, dispatched tasks neve
   const {delivery,post,sent,store}=setup();
   const now=Date.now();
   try {
-    const job=store.crons.create("work","sibling",{name:"timer",body:"check",at:new Date(now+1).toISOString().slice(0,-1)},now);
-    const message=store.crons.fire(job,now+1)!;
+    const job=cronsOf(store).create("work","sibling",{name:"timer",body:"check",at:new Date(now+1).toISOString().slice(0,-1)},now);
+    const message=cronsOf(store).fire(job,now+1)!;
     delivery.acceptScheduled("work","sibling",message);await waitFor(()=>sent.length===1);
     await post({kind:"prompt-accepted",text:message.text});
     await post({kind:"turn-failed",error:"provider unavailable"});
-    expect(store.crons.view("work","sibling").runs[0]!.error).toBe("provider unavailable");
-    expect(store.crons.view("work","sibling").runs[0]!.status).toBe("failed");
+    expect(cronsOf(store).view("work","sibling").runs[0]!.error).toBe("provider unavailable");
+    expect(cronsOf(store).view("work","sibling").runs[0]!.status).toBe("failed");
     delivery.stop();
     const restarted=setup({store});
     await Bun.sleep(10);expect(restarted.sent).toHaveLength(0);restarted.delivery.stop();
@@ -1295,15 +1296,15 @@ test("two cron tasks never enter the session together before prompt-accepted arr
   const {delivery,sent,post,store}=setup();const now=Date.now();
   try {
     for (let n=0;n<2;n++) {
-      const j=store.crons.create("work","sibling",{name:`task ${n}`,body:"check",at:new Date(now+1).toISOString().slice(0,-1)},now);
-      delivery.acceptScheduled("work","sibling",store.crons.fire(j,now+1)!);
+      const j=cronsOf(store).create("work","sibling",{name:`task ${n}`,body:"check",at:new Date(now+1).toISOString().slice(0,-1)},now);
+      delivery.acceptScheduled("work","sibling",cronsOf(store).fire(j,now+1)!);
     }
     await waitFor(()=>sent.length===1);await Bun.sleep(20);expect(sent).toHaveLength(1);
     await post({kind:"prompt-accepted",text:sent[0]!.text});
     await post({kind:"turn-finished",text:"first done"});
-    await waitFor(()=>store.crons.view("work","sibling").runs.some(r=>r.status === "delivered"));
+    await waitFor(()=>cronsOf(store).view("work","sibling").runs.some(r=>r.status === "delivered"));
     expect(sent).toHaveLength(2);
-    expect(store.crons.view("work","sibling").runs.map(r=>r.status).sort()).toEqual(["answered","delivered"]);
+    expect(cronsOf(store).view("work","sibling").runs.map(r=>r.status).sort()).toEqual(["answered","delivered"]);
   } finally {delivery.stop();store.close();}
 });
 
@@ -1338,11 +1339,11 @@ test("background Claude tool hooks between a scheduled paste and Enter do not st
     return { ok: true, output: "" };
   }, text, canSubmit);
   const now = Date.now();
-  const runs = () => store.crons.view("work", "sibling").runs;
+  const runs = () => cronsOf(store).view("work", "sibling").runs;
   try {
     for (let n = 1; n <= 2; n++) {
-      const job = store.crons.create("work", "sibling", { name: `task ${n}`, body: `check ${n}`, at: new Date(now + 1).toISOString().slice(0, -1) }, now);
-      delivery.acceptScheduled("work", "sibling", store.crons.fire(job, now + 1)!);
+      const job = cronsOf(store).create("work", "sibling", { name: `task ${n}`, body: `check ${n}`, at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+      delivery.acceptScheduled("work", "sibling", cronsOf(store).fire(job, now + 1)!);
     }
     await waitFor(() => runs().some(run => run.status === "delivered"));
     expect(submitted).toHaveLength(1);
@@ -1393,10 +1394,10 @@ test("a native task notification between scheduled paste and Enter waits for idl
       return { ok: true, output: "" };
     }, text, canSubmit, canWait);
     const now = Date.now();
-    const runs = () => store.crons.view("work", "sibling").runs;
+    const runs = () => cronsOf(store).view("work", "sibling").runs;
     try {
-      const job = store.crons.create("work", "sibling", { name: "mail-watch", body: "check mail", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
-      delivery.acceptScheduled("work", "sibling", store.crons.fire(job, now + 1)!);
+      const job = cronsOf(store).create("work", "sibling", { name: "mail-watch", body: "check mail", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+      delivery.acceptScheduled("work", "sibling", cronsOf(store).fire(job, now + 1)!);
       await waitFor(() => raced);
       send("are you there?");
       await Bun.sleep(450); // The original implementation fails the cron after its 300 ms paste delay.
@@ -1438,8 +1439,8 @@ test("suspending a bot cancels a scheduled paste waiting for a native turn witho
   }, text, canSubmit, canWait);
   try {
     const now = Date.now();
-    const job = store.crons.create("work", "sibling", { name: "mail-watch", body: "check mail", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
-    delivery.acceptScheduled("work", "sibling", store.crons.fire(job, now + 1)!);
+    const job = cronsOf(store).create("work", "sibling", { name: "mail-watch", body: "check mail", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+    delivery.acceptScheduled("work", "sibling", cronsOf(store).fire(job, now + 1)!);
     await waitFor(() => pasted);
     await Bun.sleep(350);
     await delivery.suspend("work", "sibling");
@@ -1452,12 +1453,12 @@ test("Claude's wrapped cron prompt and Stop complete the run and release the nex
   for (const close of ['</pasted_content>', '</pasted_content id="paste-1">']) {
     const { delivery, sent, store, say, clock, updates } = setup({ nativeClaude: true, memory: () => ({ revision: 1, text: "CORE\n" }) });
     const now = Date.now();
-    const runs = () => store.crons.view("work", "sibling").runs;
+    const runs = () => cronsOf(store).view("work", "sibling").runs;
     const hook = (hook_event_name: string, fields: Record<string, string>) => delivery.onPayload("work", "sibling", { hook_event_name, ...fields });
     try {
       for (let n = 0; n < 2; n++) {
-        const job = store.crons.create("work", "sibling", { name: `task ${n}`, body: `check ${n}`, at: new Date(now + 1).toISOString().slice(0, -1) }, now);
-        delivery.acceptScheduled("work", "sibling", store.crons.fire(job, now + 1)!);
+        const job = cronsOf(store).create("work", "sibling", { name: `task ${n}`, body: `check ${n}`, at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+        delivery.acceptScheduled("work", "sibling", cronsOf(store).fire(job, now + 1)!);
       }
       say(1);
       clock.tick(1_200);
@@ -1501,12 +1502,12 @@ test("a cron with lost acceptance or Stop releases the queue only after quiet an
     let probes = 0;
     const { delivery, sent, store, post, clock, send, updates } = setup({ idle: async () => { probes++; return idle; } });
     const now = Date.now();
-    const runs = () => store.crons.view("work", "sibling").runs;
+    const runs = () => cronsOf(store).view("work", "sibling").runs;
     try {
       idle = true;
       for (let n = 0; n < 2; n++) {
-        const job = store.crons.create("work", "sibling", { name: `task ${n}`, body: `check ${n}`, at: new Date(now + 1).toISOString().slice(0, -1) }, now);
-        delivery.acceptScheduled("work", "sibling", store.crons.fire(job, now + 1)!);
+        const job = cronsOf(store).create("work", "sibling", { name: `task ${n}`, body: `check ${n}`, at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+        delivery.acceptScheduled("work", "sibling", cronsOf(store).fire(job, now + 1)!);
       }
       send("after cron");
       await waitFor(() => runs()[1]?.status === "delivered");
@@ -1553,10 +1554,10 @@ test("cron recovery retries unknown idle without a queued successor and discards
     return new Promise<boolean>(resolve => { probe = resolve; });
   } });
   const now = Date.now();
-  const job = store.crons.create("work", "sibling", { name: "missing hook", body: "check", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
-  const run = () => store.crons.view("work", "sibling").runs[0]!;
+  const job = cronsOf(store).create("work", "sibling", { name: "missing hook", body: "check", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+  const run = () => cronsOf(store).view("work", "sibling").runs[0]!;
   try {
-    delivery.acceptScheduled("work", "sibling", store.crons.fire(job, now + 1)!);
+    delivery.acceptScheduled("work", "sibling", cronsOf(store).fire(job, now + 1)!);
     await waitFor(() => run().status === "delivered");
     clock.tick(60_000);
     await waitFor(() => calls === 2);
@@ -1583,10 +1584,10 @@ test("wrapped cron acceptance and Stop arriving during submission are not overwr
   let finishSend!: (result: SendResult) => void;
   const { delivery, sent, store, post, clock } = setup({ sends: [new Promise(resolve => { finishSend = resolve; })] });
   const now = Date.now();
-  const job = store.crons.create("work", "sibling", { name: "quick", body: "check", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
-  const run = () => store.crons.view("work", "sibling").runs[0]!;
+  const job = cronsOf(store).create("work", "sibling", { name: "quick", body: "check", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+  const run = () => cronsOf(store).view("work", "sibling").runs[0]!;
   try {
-    delivery.acceptScheduled("work", "sibling", store.crons.fire(job, now + 1)!);
+    delivery.acceptScheduled("work", "sibling", cronsOf(store).fire(job, now + 1)!);
     await waitFor(() => sent.length === 1);
     await post({ kind: "prompt-accepted", text: `<pasted_content id='quick'>${sent[0]!.text}</pasted_content id='quick'>`, turn: "quick" });
     await post({ kind: "turn-finished", text: "done", turn: "quick" });
@@ -1604,11 +1605,11 @@ test("wrapped cron acceptance and Stop arriving during submission are not overwr
 
 test("a crash during scheduled submission is not replayed after restart", async()=>{
   const store=new SqliteStore(":memory:");const now=Date.now();
-  const job=store.crons.create("work","sibling",{name:"once",body:"check",at:new Date(now+1).toISOString().slice(0,-1)},now);
-  const message=store.crons.fire(job,now+1)!;
+  const job=cronsOf(store).create("work","sibling",{name:"once",body:"check",at:new Date(now+1).toISOString().slice(0,-1)},now);
+  const message=cronsOf(store).fire(job,now+1)!;
   store.setStatus(message.id,"dispatching");
   const {delivery,sent}=setup({store});
-  try {await Bun.sleep(10);expect(sent).toHaveLength(0);expect(store.crons.view("work","sibling").runs[0]!.status).toBe("failed");}
+  try {await Bun.sleep(10);expect(sent).toHaveLength(0);expect(cronsOf(store).view("work","sibling").runs[0]!.status).toBe("failed");}
   finally {delivery.stop();store.close();}
 });
 
@@ -1616,11 +1617,11 @@ test("a crash during scheduled submission is not replayed after restart", async(
 test("restored cron waits for the surviving busy session and ignores unrelated turn results", async () => {
   const store = new SqliteStore(":memory:");
   const now = Date.now();
-  const job = store.crons.create("work", "sibling", { name: "restored", body: "check", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
-  store.crons.fire(job, now + 1);
+  const job = cronsOf(store).create("work", "sibling", { name: "restored", body: "check", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+  cronsOf(store).fire(job, now + 1);
   let idle = false;
   const { delivery, sent, post, pet } = setup({ store, idle: async () => idle });
-  const run = () => store.crons.view("work", "sibling").runs[0]!;
+  const run = () => cronsOf(store).view("work", "sibling").runs[0]!;
   try {
     await delivery.adopt([pet]);
     await Bun.sleep(30);
@@ -1650,12 +1651,12 @@ test("unavailable idle probe keeps cron durable until the session can be checked
   let available = false;
   const { delivery, sent, store } = setup({ idle: async () => { if (!available) throw new Error("offline"); return true; } });
   const now = Date.now();
-  const job = store.crons.create("work", "sibling", { name: "retry", body: "check", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+  const job = cronsOf(store).create("work", "sibling", { name: "retry", body: "check", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
   try {
-    delivery.acceptScheduled("work", "sibling", store.crons.fire(job, now + 1)!);
+    delivery.acceptScheduled("work", "sibling", cronsOf(store).fire(job, now + 1)!);
     await Bun.sleep(30);
     expect(sent).toHaveLength(0);
-    expect(store.crons.view("work", "sibling").runs[0]!.status).toBe("received");
+    expect(cronsOf(store).view("work", "sibling").runs[0]!.status).toBe("received");
     available = true;
     await waitFor(() => sent.length === 1);
   } finally { delivery.stop(); store.close(); }
@@ -1666,13 +1667,13 @@ test("session disconnect fails both accepted and not-yet-accepted scheduled subm
   for (const accepted of [false, true]) {
     const { delivery, sent, store, post } = setup();
     const now = Date.now();
-    const job = store.crons.create("work", "sibling", { name: "disconnect", body: "check", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+    const job = cronsOf(store).create("work", "sibling", { name: "disconnect", body: "check", at: new Date(now + 1).toISOString().slice(0, -1) }, now);
     try {
-      delivery.acceptScheduled("work", "sibling", store.crons.fire(job, now + 1)!);
-      await waitFor(() => store.crons.view("work", "sibling").runs[0]!.status === "delivered");
+      delivery.acceptScheduled("work", "sibling", cronsOf(store).fire(job, now + 1)!);
+      await waitFor(() => cronsOf(store).view("work", "sibling").runs[0]!.status === "delivered");
       if (accepted) await post({ kind: "prompt-accepted", text: sent[0]!.text, turn: "cron" });
       await post({ kind: "turn-failed", scope: "session", error: "bridge disconnected" });
-      const run = store.crons.view("work", "sibling").runs[0]!;
+      const run = cronsOf(store).view("work", "sibling").runs[0]!;
       expect(run.status).toBe("failed");
       expect(run.error).toBe("bridge disconnected");
     } finally { delivery.stop(); store.close(); }
@@ -3278,8 +3279,8 @@ test("kept mid-turn on a scheduled task only, then another falls due: its run is
 /** A scheduled task of `pet` fired now, its body `body` (stored with its run, as the scheduler does). */
 function firedTask(store: SqliteStore, pet = "sibling", body = "SCHEDULED_BODY"): Message {
   const now = Date.now();
-  const job = store.crons.create("work", pet, { name: `task of ${pet}`, body, at: new Date(now + 1).toISOString().slice(0, -1) }, now);
-  return store.crons.fire(job, now + 1)!;
+  const job = cronsOf(store).create("work", pet, { name: `task of ${pet}`, body, at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+  return cronsOf(store).fire(job, now + 1)!;
 }
 
 /** The pet takes what it was sent last and finishes its turn. */

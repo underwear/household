@@ -3,7 +3,6 @@ import { SqliteAgentRecords, type AgentRecordStore } from "./agent-record-store"
 import { SqliteApprovalStore, type ApprovalStore } from "./approval-store";
 import { IncarnationStore } from "./incarnation-store";
 import type { AgentEvent } from "../core/agent-events";
-import { CronStore } from "./cron-store";
 import { WhatsAppStore } from "./whatsapp/store";
 import { Database } from "bun:sqlite";
 import { chmodSync, closeSync, existsSync, openSync } from "node:fs";
@@ -72,9 +71,9 @@ export interface BotRecords {
 /** Every table that holds a bot's rows, by its name or by reference to them, and what a bot's deletion does with them. */
 export const BOT_TABLES: Readonly<Record<string, string>> = {
   messages: "its queue: those not answered or failed yet fail (never delivered to anyone); the rest stay as the workspace's record",
-  cron_jobs: "its scheduled tasks: deleted",
-  cron_runs: "its scheduled tasks' runs: deleted",
-  cron_events: "its scheduled tasks' events: deleted",
+  cron_jobs: "its scheduled tasks: plugin Scheduled tasks', deleted by its bots' data hook (src/plugins/cron) after `forgetBot`; left pending for it while it is off",
+  cron_runs: "its scheduled tasks' runs: deleted with them, by the same hook",
+  cron_events: "its scheduled tasks' events: deleted with them, by the same hook",
   pet_memory: "its memory: plugin Memory's, deleted by its bots' data hook (src/plugins/memory) after `forgetBot`, its search index following; left pending for it while it is off",
   pet_memory_history: "its memory's history: deleted with it, by the same hook",
   chat_journal: "its journal, what its history tools read: deleted",
@@ -354,7 +353,6 @@ export const householdRegistry = () => new MigrationRegistry([coreMigrations(), 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
 export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
   private readonly db: Database;
-  readonly crons: CronStore;
   readonly inboxEvents: InboxEventStore;
   readonly whatsapp: WhatsAppStore;
   readonly incarnations: IncarnationStore;
@@ -405,7 +403,6 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     }
     this.commits = new AfterCommit(this.db);
     this.turns = new ScheduledTurns(this.db, this.commits, this.statuses);
-    this.crons = new CronStore(this.db, this.turns, this.commits);
     this.inboxEvents = new InboxEventStore(this.db);
     this.whatsapp = new WhatsAppStore(this.db);
     this.incarnations = new IncarnationStore(this.db);
@@ -539,22 +536,20 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
         .all(house, pet);
       this.db.run("UPDATE messages SET status = 'failed', updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", [house, pet]);
       for (const { id, origin, status } of failing) this.statuses.notify({ id, origin, from: status, to: "failed" });
-      this.crons.purge(house, pet);
       this.turnTargets.forget(house, pet, incarnation);
       this.db.run("DELETE FROM chat_journal WHERE house = ? AND pet = ?", [house, pet]);
       this.db.run("DELETE FROM inbox_event_pets WHERE pet = ? AND event IN (SELECT id FROM inbox_events WHERE house = ?)", [pet, house]);
     });
   }
 
-  /** Whether the records hold anything of the bot's (`BOT_TABLES`, but memory: its hook's), as a deleted bot that ran leaves until `forgetBot`. */
+  /** Whether the records hold anything of the bot's (`BOT_TABLES`, but memory's and scheduled tasks': their hooks'), as a deleted bot that ran leaves until `forgetBot`. */
   botsWithRecords(house: string): string[] {
-    return this.db.query<{ pet: string }, string[]>(`SELECT pet FROM messages WHERE house = ? AND status IN ('received', 'dispatching', 'delivered') UNION SELECT pet FROM cron_jobs WHERE house = ?
-      UNION SELECT pet FROM chat_journal WHERE house = ?`).all(house, house, house).map((row) => row.pet);
+    return this.db.query<{ pet: string }, string[]>(`SELECT pet FROM messages WHERE house = ? AND status IN ('received', 'dispatching', 'delivered') UNION SELECT pet FROM chat_journal WHERE house = ?`).all(house, house).map((row) => row.pet);
   }
 
   hasBotRecords(house: string, pet: string): boolean {
     const any = (sql: string, ...args: string[]) => this.db.query<{ one: number }, string[]>(`SELECT 1 AS one FROM ${sql} LIMIT 1`).get(...args) !== null;
-    return any("messages WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", house, pet) || any("cron_jobs WHERE house = ? AND pet = ?", house, pet)
+    return any("messages WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", house, pet)
       || any("chat_journal WHERE house = ? AND pet = ?", house, pet);
   }
 

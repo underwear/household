@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { channelChecks } from "../../src/app/channel-fields";
 import { slackActive } from "../plugins/slack-kit";
-import { Crons } from "../../src/app/crons";
 import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { petEnvironment } from "../../src/app/environment";
 import { HouseInboxes } from "../../src/app/house-inboxes";
@@ -17,6 +16,7 @@ import { pluginOwnerApi } from "../../src/app/plugin-routes";
 import { LEGACY_GRANTS } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
 import { memoryHost } from "./memory-plugin";
+import { cronKit, World } from "../plugins/cron-kit";
 import { ChatWatches } from "../../src/app/chat-watches";
 import { BotReservations } from "../../src/app/bot-reservations";
 import { SourceSignins } from "../../src/app/source-signins";
@@ -158,6 +158,9 @@ function fixture() {
   const slackOn = slackActive(slack.url);
   const checks = new Map([...withHttpChecks(channelChecks(), telegram.url), ...slackOn.checks]);
   const memory = memoryHost(":memory:", [{ name: "work", pets: [{ name: "sibling" }], features: {} }] as unknown as House[]);
+  // Scheduled tasks, the plugin's routes (and their old paths), on a plugin host of their own.
+  const tasks = cronKit({ world: new World([{ house: "work", pet: "sibling" }]) });
+  const tasksOn = tasks.start();
   const handle: ApiHandler = webRoutes({
     // Parked data: stand-ins (app/parked.ts is tested on its own); no credential in what they say.
     parked: { list: () => ({ entries: [], unreadable: [] }), restore: async () => [], remove: async () => {} },
@@ -185,9 +188,8 @@ function fixture() {
     applyWaitMs: 200,
     houseInboxes,
     sideworkers,
-    crons: new Crons(db.crons, { acceptScheduled: () => {} }, (house, pet) => house === "work" && pet === "sibling", () => {}),
-    // Memory, the plugin's routes (and its old paths), on a plugin host of its own.
-    pluginOwnerApi: async (request) => pluginOwnerApi({ host: (await memory).host, config: store, aliases: LEGACY_GRANTS.memory!.botRoutes })(request),
+    // Memory and scheduled tasks, the plugins' routes (and their old paths), each on a plugin host of its own.
+    pluginOwnerApi: async (request) => await pluginOwnerApi({ host: (await memory).host, config: store, aliases: LEGACY_GRANTS.memory!.botRoutes })(request) ?? (await tasksOn, await tasks.owner(request.clone())),
     monitoring: { history: () => ({ from: 0, to: 60_000, interval: 60_000, samples: [] }), latest: () => null },
     environment: petEnvironment(store, { environmentSetupResult: () => environmentResult, runEnvironmentSetup: async () => environmentResult }, (job) => job(), () => true, async () => {}, undefined, async () => {}),
     previews: { list: (caller) => previews.filter((p) => p.house === caller.house && p.pet === caller.pet), close: async (_caller, id) => { previews.splice(previews.findIndex((p) => p.id === id), 1); } },
@@ -376,11 +378,13 @@ test("write-only credentials: every route of the web API, every method, answers 
     await scan("GET", `${at}/${key}/history`, undefined, 200);
     await scan("DELETE", at, { key, revision: entry.revision }, 200);
   }
-  // Scheduled tasks.
-  const job = await scan("POST", `${P}/crons`, { name: "Reminder", body: "Check", at: new Date(Date.now() + 3_600_000).toISOString().slice(0, -1) }, 201) as { id: string };
-  await scan("GET", `${P}/crons`, undefined, 200);
-  await scan("PUT", `${P}/crons/${job.id}`, { name: "Daily", body: "Check", cron: "0 9 * * *", revision: 1 }, 200);
-  await scan("DELETE", `${P}/crons/${job.id}`, { revision: 2 }, 200);
+  // Scheduled tasks (their plugin's routes), by their paths and by their old ones.
+  for (const at of [`${P}/plugins/cron/tasks`, `${P}/crons`]) {
+    const job = await scan("POST", at, { name: "Reminder", body: "Check", at: new Date(Date.now() + 3_600_000).toISOString().slice(0, -1) }, 201) as { id: string };
+    await scan("GET", at, undefined, 200);
+    await scan("PUT", `${at}/${job.id}`, { name: "Daily", body: "Check", cron: "0 9 * * *", revision: 1 }, 200);
+    await scan("DELETE", `${at}/${job.id}`, { revision: 2 }, 200);
+  }
   // Environment and the VM.
   await scan("PATCH", `${P}/environment`, { setup: "printf ready" }, 200);
   await scan("GET", `${P}/environment`, undefined, 200);

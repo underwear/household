@@ -212,9 +212,12 @@ export function placePets<A extends HarnessFacts>(agents: HarnessMap<A>, { house
   return { placed, unavailable };
 }
 
-/** The prompt sections the plugins on contribute to a workspace's agents (their switch on there): none by default. */
-export type PromptSections = (house: House) => readonly ContributedSection[];
-const NO_SECTIONS: PromptSections = () => [];
+/**
+ * What the plugins on add to a workspace's agents' instructions: the sections they contribute (their switch on there),
+ * and whether bots' scheduled tasks are on (what a firing task means is then said). Nothing by default.
+ */
+export type PromptSections = (house: House) => { contributed: readonly ContributedSection[]; scheduledTasks?: boolean };
+const NO_SECTIONS: PromptSections = () => ({ contributed: [] });
 
 /** A pet as placed on what `agentOf` resolved for it; everything else (its folders, secrets, prompt, size) as configured. */
 function placedOf<A extends HarnessFacts>(house: House, pet: Pet, found: Resolved<A>, kinds: ChannelKinds, sections: PromptSections): PlacedPet<A> {
@@ -225,8 +228,8 @@ function placedOf<A extends HarnessFacts>(house: House, pet: Pet, found: Resolve
     : { kind: "pet" };
   const volumes = volumesOf(house, pet).map(({ name, path, access }) => ({ name, path, access }));
   const oneWay = role.kind === "pet" && house.channels.some((channel) => channel.pets.includes(pet.name) && kinds.get(channel.kind)?.oneWay === true);
-  const contributed = sections(house);
-  return { instructions: systemPrompt({ role, features: houseFeatures(house), volumes, ...(oneWay ? { oneWay } : {}), ...(role.kind === "pet" && pet.lifecycle ? { lifecycle: pet.lifecycle } : {}), ...(contributed.length ? { contributed } : {}) }), house: house.name, pet: pet.name, ...(volumes.length ? { volumes } : {}), ...(pet.sideworker ? { sideworker: pet.sideworker } : {}), ...(pet.scout ? { scout: pet.scout } : {}), ...(pet.enabled === undefined ? {} : { enabled: pet.enabled }), ...(pet.cpus === undefined ? {} : { cpus: pet.cpus }), ...(pet.memoryMiB === undefined ? {} : { memoryMiB: pet.memoryMiB }), ...(pet.environment === undefined ? {} : { environment: pet.environment }), agent: found.agent, model: found.model, ...(found.reasoningEffort === undefined ? {} : { reasoningEffort: found.reasoningEffort }), ...mode, ...(found.settings === undefined ? {} : { settings: found.settings }), key: found.key.name, keyUse: placedKeyUse(found.use, found.agent, found.settings, !!pet.scout), secrets: pet.scout ? (pet.scout.gatewaySecrets ?? []).filter(selected => secrets.some(secret => secret.name === selected.name && !!secret.onlyForCapabilities?.some(capability => pet.scout!.capabilities?.includes(capability)))) : houseSecrets(secrets) };
+  const { contributed, scheduledTasks } = sections(house);
+  return { instructions: systemPrompt({ role, features: houseFeatures(house), volumes, ...(oneWay ? { oneWay } : {}), ...(role.kind === "pet" && pet.lifecycle ? { lifecycle: pet.lifecycle } : {}), ...(contributed.length ? { contributed } : {}), ...(scheduledTasks ? { scheduledTasks } : {}) }), house: house.name, pet: pet.name, ...(volumes.length ? { volumes } : {}), ...(pet.sideworker ? { sideworker: pet.sideworker } : {}), ...(pet.scout ? { scout: pet.scout } : {}), ...(pet.enabled === undefined ? {} : { enabled: pet.enabled }), ...(pet.cpus === undefined ? {} : { cpus: pet.cpus }), ...(pet.memoryMiB === undefined ? {} : { memoryMiB: pet.memoryMiB }), ...(pet.environment === undefined ? {} : { environment: pet.environment }), agent: found.agent, model: found.model, ...(found.reasoningEffort === undefined ? {} : { reasoningEffort: found.reasoningEffort }), ...mode, ...(found.settings === undefined ? {} : { settings: found.settings }), key: found.key.name, keyUse: placedKeyUse(found.use, found.agent, found.settings, !!pet.scout), secrets: pet.scout ? (pet.scout.gatewaySecrets ?? []).filter(selected => secrets.some(secret => secret.name === selected.name && !!secret.onlyForCapabilities?.some(capability => pet.scout!.capabilities?.includes(capability)))) : houseSecrets(secrets) };
 }
 
 /**

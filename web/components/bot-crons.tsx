@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from "react";
-import { CRON_BODY_MAX, CRON_NAME_MAX, runOutcome } from "../../src/core/cron";
+import { CRON_BODY_MAX, CRON_NAME_MAX } from "../../src/core/cron";
 import { CalendarClock, Repeat } from "lucide-react";
 import { api, type CronJob, type CronView } from "../api";
 import { Dialog, useDialog } from "./dialog";
@@ -145,7 +145,8 @@ export function BotCrons({ house, pet, crons: { view, error, now, refresh } }: {
             {error}
           </p>
         )}
-        <List columns="minmax(0, 1fr) auto" empty={view ? "Nothing scheduled." : "Loading…"}>
+        {/* Not loaded and refused (the scheduled tasks plugin off: the bot's tasks are kept): the refusal says it, nothing to wait for. */}
+        <List columns="minmax(0, 1fr) auto" empty={view ? "Nothing scheduled." : error ? "" : "Loading…"}>
           {jobs.map((job) => {
             const words = job.cron ? cronInWords(job.cron) : null;
             const due = Date.parse(job.at) <= now;
@@ -189,7 +190,7 @@ export function BotCrons({ house, pet, crons: { view, error, now, refresh } }: {
         <Section title="Recent runs" hint="Failed runs are not retried.">
           <div className="runs">
             {view.runs.map((run) => {
-              const state = runOutcome(run);
+              const state = run.outcome;
               return (
                 <details key={run.id} className="run">
                   <summary>

@@ -3,6 +3,7 @@
  * literal JSON import of its manifest and a literal `import()` thunk of its daemon entry: a plugin turned off never
  * has its top-level code run, and the bundler sees every file. Only this module imports a plugin (AGENTS.md, Layers).
  */
+import cron from "../plugins/cron/package.json" with { type: "json" };
 import githubApp from "../plugins/github-app/package.json" with { type: "json" };
 import google from "../plugins/google/package.json" with { type: "json" };
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
@@ -72,6 +73,7 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: google, load: () => import("../plugins/google/daemon.ts"), files: () => bundledFiles("google"), guestRoot: () => bundledGuestRoot("google") },
   { manifest: microsoft, load: () => import("../plugins/microsoft/daemon.ts"), files: () => bundledFiles("microsoft"), guestRoot: () => bundledGuestRoot("microsoft") },
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory"), guestRoot: () => bundledGuestRoot("memory") },
+  { manifest: cron, load: () => import("../plugins/cron/daemon.ts"), files: () => bundledFiles("cron"), guestRoot: () => bundledGuestRoot("cron") },
   { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector"), guestRoot: () => bundledGuestRoot("slack-connector") },
   // Off by default (p4-design.md §5.3): its accounts hold GitHub App private keys, so it is the owner's to turn on.
   { manifest: githubApp, load: () => import("../plugins/github-app/daemon.ts"), files: () => bundledFiles("github-app"), guestRoot: () => bundledGuestRoot("github-app") },
@@ -96,6 +98,23 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     // TODO(v0.22.0): drop this alias of the old /memory paths: they answer for the one release memory became a plugin
     // in (v0.21.0, p3-design.md §12), the web and the CLI using the plugin's paths already.
     botRoutes: [{ from: "memory", to: "plugins/memory/entries" }],
+  },
+  // Scheduled tasks, as Household kept them before they were a plugin (p5-design.md §4.2, §5.2): their tables (their names
+  // kept) with their indexes, the household's timezone they were last planned in, their skill's name, the origin of the
+  // turns they start (`cron`: held while the plugin is off, and the scheduled turns it may start, registry grant
+  // `bot-turns`), where their rows from before turn targets are (`adoptFrom`), and the owner's API paths they had,
+  // answered by its routes for one more release.
+  cron: {
+    tables: ["cron_jobs", "cron_runs", "cron_events"],
+    objects: ["cron_due", "cron_pet", "cron_runs_job", "cron_events_job"],
+    kv: { keys: ["cron.timezone"] },
+    skills: ["household-schedule"],
+    origins: ["cron"],
+    grants: ["bot-turns"],
+    adoptFrom: { table: "cron_jobs", house: "house", bot: "pet", target: "target" },
+    // TODO(v0.25.0): drop this alias of the old /crons paths: they answer for the one release scheduled tasks became a
+    // plugin in (v0.24.0), the web and the CLI using the plugin's paths already.
+    botRoutes: [{ from: "crons", to: "plugins/cron/tasks" }],
   },
   // Telegram, as Household kept it before it was a plugin (p4-design.md §4.10, §7.1): its records of each bot's offset
   // and each chat's threads, topics and widgets (`telegram.<bot>.…`), adopted in place.

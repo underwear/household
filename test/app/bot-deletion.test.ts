@@ -27,6 +27,7 @@ import { ref, text } from "./fake-channel";
 import { FAKE_HARNESS, fakeHarness, FIXTURE, FIXTURE_CHANNEL, FIXTURE_CONNECTION, fixtureDatabase, householdFixture, type HouseholdFixture } from "./household-fixture";
 import { CONNECTOR_MARK } from "../../src/core/connector-lists";
 import { setWorkers, storedWorkers } from "../agent-records-helpers";
+import { cronsOf } from "../cron-rows";
 
 const vmOf = (pet: string) => `household.${FIXTURE.house}.${pet}`;
 const homes = (f: HouseholdFixture) => join(f.paths.stateDir, "homes");
@@ -47,7 +48,7 @@ const memoryRows = (f: HouseholdFixture, pet: string) => {
   } finally { db.close(); }
 };
 const held = (f: HouseholdFixture, pet: string = FIXTURE.bot) => f.read((store) => ({
-  crons: store.crons.view(FIXTURE.house, pet).jobs.length,
+  crons: cronsOf(store).view(FIXTURE.house, pet).jobs.length,
   memory: memoryRows(f, pet),
   queue: store.unfinished(FIXTURE.house, pet).length,
   lastPlace: store.get(`chat.last-place.${FIXTURE.house}/${pet}`) ?? null,
@@ -75,7 +76,7 @@ async function ran(f: HouseholdFixture, pet: string = FIXTURE.bot) {
   expect(read!.status).toBe(200);
   expect((await f.api("PUT", `/api/houses/${FIXTURE.house}/pets/${pet}/instructions`, { content: instructions(pet), revision: (read!.body as { revision: string }).revision }))!.status).toBe(200);
   expect(readFileSync(join(homeOf(f, pet), "work", "AGENTS.md"), "utf8")).toBe(instructions(pet));
-  if (pet !== FIXTURE.bot) f.read((store) => { store.crons.create(FIXTURE.house, pet, { name: "Notes", body: "Read them.", cron: "0 9 * * *" }, Date.now()); });
+  if (pet !== FIXTURE.bot) f.read((store) => { cronsOf(store).create(FIXTURE.house, pet, { name: "Notes", body: "Read them.", cron: "0 9 * * *" }, Date.now(), null); });
 }
 
 async function running(f: HouseholdFixture) {
@@ -1426,7 +1427,7 @@ test("a skipped deletion retried after another bot was put in its place, its VM 
     await waitFor(() => f.runtime.containers.get(vmOf(FIXTURE.bot))?.state === "running", 5000);
     const replacement = incarnationOf(f, FIXTURE.bot)!;
     await ran(f);
-    f.read((store) => { store.crons.create(FIXTURE.house, FIXTURE.bot, { name: "Notes", body: "Read them.", cron: "0 9 * * *" }, Date.now()); store.add(FIXTURE.house, FIXTURE.bot, { origin: "cli", text: "for the new one" }); });
+    f.read((store) => { cronsOf(store).create(FIXTURE.house, FIXTURE.bot, { name: "Notes", body: "Read them.", cron: "0 9 * * *" }, Date.now(), null); store.add(FIXTURE.house, FIXTURE.bot, { origin: "cli", text: "for the new one" }); });
     const before = { held: held(f), disks: [...f.runtime.disks].sort() };
     // Its VM gone by other means, the bot taken out by hand; the first, skipped deletion retried from the list.
     f.runtime.containers.delete(vmOf(FIXTURE.bot));
@@ -1904,10 +1905,11 @@ test("deleting a workspace takes the records of a bot from before the upgrade th
   } finally { await daemon.stop(); }
 }, 30_000);
 
-test("deleting a workspace takes a bot's data a keeper of bots' data still holds when nothing else is left of it (its memory alone)", async () => {
+test("deleting a workspace takes a bot's data the keepers of bots' data still hold when nothing else is left of it (its memory and its scheduled tasks alone)", async () => {
   const f = await householdFixture();
   await handRemovedBeforeUpgrade(f, "deleted");
-  // Everything of it in the records gone but its memory, which is its keeper's (memory's bots' data hook).
+  // Everything of it in the records gone but its memory and its tasks, which are their keepers' (the memory and
+  // scheduled tasks plugins' bots' data hooks).
   f.read((store) => {
     store.forgetBot(FIXTURE.house, FIXTURE.bot);
     // Nor bound to a connection any more.
@@ -1915,9 +1917,9 @@ test("deleting a workspace takes a bot's data a keeper of bots' data still holds
   });
   const daemon = await f.start();
   try {
-    expect([existsSync(homeOf(f)), incarnationOf(f, FIXTURE.bot), held(f)]).toMatchObject([false, undefined, { crons: 0, queue: 0, memory: 3 }]);
+    expect([existsSync(homeOf(f)), incarnationOf(f, FIXTURE.bot), held(f)]).toMatchObject([false, undefined, { crons: 1, queue: 0, memory: 3 }]);
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}?files=delete`))!.status).toBe(200);
-    expect(held(f).memory).toBe(0);
+    expect([held(f).memory, held(f).crons]).toEqual([0, 0]);
   } finally { await daemon.stop(); }
 }, 30_000);
 

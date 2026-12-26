@@ -14,7 +14,6 @@ import { BotVolumes } from "./volumes";
 import { BotMemory } from "./bot-memory";
 import { CalendarClock, Gauge, MessagesSquare, Pickaxe } from "lucide-react";
 import { BotCrons, relative, scheduledCount, useBotCrons } from "./bot-crons";
-import { runOutcome } from "../../src/core/cron";
 import { BotChannels } from "./bot-channels";
 import { BotInboxes, useWorkspaceInboxes } from "./workspace-inboxes";
 import { Stat } from "./workspace-overview";
@@ -183,7 +182,7 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
               sub={!crons.view ? "…" : (
                 <>
                   <span className="stat-line">{next ? `next ${relative(next.at, crons.now)} · ${next.name}` : "nothing scheduled"}</span>
-                  {last && <span className={runOutcome(last).tone === "danger" ? "stat-line error" : "stat-line"}>last {relative(last.queued, crons.now)} · {last.name} · {runOutcome(last).label.toLowerCase()}</span>}
+                  {last && <span className={last.outcome.tone === "danger" ? "stat-line error" : "stat-line"}>last {relative(last.queued, crons.now)} · {last.name} · {last.outcome.label.toLowerCase()}</span>}
                 </>
               )} />}
             {!worker && <Stat href={workspacePath(house.name, "sideworkers")} icon={Pickaxe} label="Sideworkers" value={workers.length} sub={workerStates || "none running"} />}

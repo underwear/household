@@ -1,83 +1,13 @@
-import { z } from "zod";
 import { block, carriesAnyHouseholdTag, CONTENT_TAG, HEADER_TAG, TASK_TAG, tagFreeJson } from "./tags";
 import { HouseholdError } from "./errors";
 
 /**
- * A task's limits. Its body reaches the pet's session as one prompt, typed into the agent's terminal together
- * with Household's own blocks (the clock, the memory core): kept short enough to arrive whole and be read.
+ * A task's limits as Household frames it (`taskPrompt`): its body reaches the bot's session as one prompt, typed into the
+ * agent's terminal together with Household's own blocks (the clock, the memory core), kept short enough to arrive whole
+ * and be read. The scheduled tasks plugin (src/plugins/cron) refuses longer ones with the same numbers.
  */
 export const CRON_NAME_MAX = 100;
 export const CRON_BODY_MAX = 4000;
-const noTags = (value: string) => !carriesAnyHouseholdTag(value);
-const NO_TAGS = "must not contain Household's tags";
-export const cronFields = z.strictObject({
-  name: z.string().trim().min(1).max(CRON_NAME_MAX).refine(noTags, NO_TAGS),
-  body: z.string().trim().min(1).max(CRON_BODY_MAX).refine(noTags, NO_TAGS),
-  at: z
-    .string()
-    .regex(
-      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$/,
-      "Local datetime in the Household timezone",
-    )
-    .optional(),
-  cron: z.string().trim().max(120).optional(),
-});
-export type CronFields = z.infer<typeof cronFields>;
-export interface CronJob extends Omit<CronFields, "at" | "cron"> {
-  at: string;
-  cron: string | null;
-  localAt: string | null;
-  id: string;
-  house: string;
-  pet: string;
-  revision: number;
-  state: "scheduled" | "fired" | "deleted";
-  created: string;
-  updated: string;
-}
-export interface CronRun {
-  id: number;
-  job: string;
-  name: string;
-  body: string;
-  scheduled: string;
-  queued: string;
-  message: number;
-  status: "received" | "dispatching" | "delivered" | "answered" | "failed";
-  started: string | null;
-  delivered: string | null;
-  finished: string | null;
-  result: string | null;
-  error: string | null;
-}
-/**
- * A run's outcome as people read it, and its tone (the design's state colours). A task runs in the bot's own session,
- * posted nowhere: a finished one is done, not "replied"; one in which a Household tool failed (a reply or a file that
- * reached nobody, say) says so, with what failed in its `error`.
- */
-export function runOutcome(run: Pick<CronRun, "status" | "error">): { label: string; tone: "busy" | "idle" | "danger" } {
-  switch (run.status) {
-    case "received": return { label: "Queued", tone: "busy" };
-    case "dispatching": return { label: "Sending", tone: "busy" };
-    case "delivered": return { label: "Running", tone: "busy" };
-    case "answered": return run.error ? { label: "Done, a step failed", tone: "danger" } : { label: "Done", tone: "idle" };
-    case "failed": return { label: "Failed", tone: "danger" };
-  }
-}
-
-export interface CronEvent {
-  id: number;
-  job: string;
-  at: string;
-  kind: string;
-  detail: string;
-}
-export interface CronView {
-  timezone: string;
-  jobs: CronJob[];
-  runs: CronRun[];
-  events: CronEvent[];
-}
 /** A refused scheduled-task call: its message is for whoever called (a bot, the web), `status` the HTTP one. */
 export class CronError extends HouseholdError {
   constructor(

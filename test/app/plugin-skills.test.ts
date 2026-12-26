@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PluginHost, PortBook, pluginsDir, type LegacyGrant } from "../../src/app/plugin-host";
 import { PluginInstalls } from "../../src/app/plugin-installs";
@@ -201,6 +201,15 @@ describe("which plugins' skills bots get", () => {
     expect(bundledGuestRoot("memory", true)).toEndWith(join("share", "plugins", "memory"));
     // Every bundled plugin says where its skills would be, so one that adds skills gets them in a release too.
     expect(bundledPlugins().every((each) => typeof each.guestRoot === "function")).toBe(true);
-    expect(Object.values(LEGACY_GRANTS).flatMap((grant) => grant.skills ?? [])).toEqual([]);
+    // The one skill name kept from before it was a plugin's: scheduled tasks' (its legacy name, p5-design.md §3.1).
+    expect(Object.values(LEGACY_GRANTS).flatMap((grant) => grant.skills ?? [])).toEqual(["household-schedule"]);
+  });
+
+  test("the scheduled tasks plugin brings household-schedule, a name Household's registry keeps for it, no longer one of Household's own", () => {
+    const cron = bundledPlugins().find((each) => (each.manifest as { household: { id: string } }).household.id === "cron")!;
+    expect((cron.manifest as { household: { guest?: unknown } }).household.guest).toEqual({ skills: ["./skills/household-schedule"] });
+    expect(readPluginSkill(cron.guestRoot!(), { name: "household-schedule", path: "./skills/household-schedule" }).files.map((file) => file.rel)).toEqual(["SKILL.md"]);
+    expect(LEGACY_GRANTS.cron!.skills).toEqual(["household-schedule"]);
+    expect(existsSync(join(import.meta.dir, "..", "..", "src", "builtin-skills", "household-schedule"))).toBe(false);
   });
 });

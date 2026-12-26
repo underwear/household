@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
@@ -23,6 +24,7 @@ import { gatewayPorts } from "../../src/infra/gateway-ports";
 import { knownChannelKinds, type ChannelRegistry } from "../../src/app/kinds";
 import { withBundledKinds } from "../plugins/http-channel-kit";
 import { telegramDescription, telegramOrigins } from "../plugins/telegram-kit";
+import { scheduleNext } from "../../src/infra/schedule";
 
 /** The harness of the fixture's bot: a test's own, so a test can take it away (`Fixture.agents`). */
 export const FAKE_HARNESS = "fake-harness";
@@ -98,7 +100,11 @@ export async function householdFixture(options: { database?: string; blobs?: str
   if (seed.get("house.connectors.google.v1") === undefined) seed.set("house.connectors.google.v1", JSON.stringify([{ id: FIXTURE_CONNECTION, house: FIXTURE.house, subject: "fixture-subject", email: "owner@example.com", services: ["calendar"], writable: [], pets: [FIXTURE.bot], connectedAt: "2026-01-01T00:00:00.000Z", needsReconnect: false, accessToken: "fake-access-token", refreshToken: "fake-refresh-token", expiresAt: 0 }]));
   seed.set(`chat.last-place.${FIXTURE.house}/${FIXTURE.bot}`, `pet:${FIXTURE.bot}@${FIXTURE_CHANNEL}`);
   const queued = seed.add(FIXTURE.house, FIXTURE.bot, { origin: "cli", text: "queued before the start" });
-  seed.crons.create(FIXTURE.house, FIXTURE.bot, { name: "Morning notes", body: "Read your notes.", cron: "0 9 * * *" }, Date.now());
+  // A scheduled task as a Household before scheduled tasks were a plugin wrote it (its columns named, no turn target: the
+  // plugin takes it over as it comes on at the start, its own steps run by the daemon).
+  const created = new Date().toISOString();
+  (seed as unknown as { db: Database }).db.run("INSERT INTO cron_jobs (id,house,pet,name,body,at,cron,localAt,revision,state,created,updated) VALUES (?,?,?,?,?,?,?,NULL,1,'scheduled',?,?)",
+    [`fixture-${Date.now()}`, FIXTURE.house, FIXTURE.bot, "Morning notes", "Read your notes.", scheduleNext("0 9 * * *", "UTC", Date.now()), "0 9 * * *", created, created]);
   setWorkers(seed.agentRecords, [{ house: FIXTURE.house, name: FIXTURE.worker, parent: FIXTURE.bot, cwd: "/home/agent/projects/one", createdAt: 1, cpus: 1, memoryMiB: 512 }]);
   // As a spawn records them: the name used, and by which bot (its home is handed back to that bot only).
   seed.set("sideworkers.v1.used-names", JSON.stringify([`${FIXTURE.house}/${FIXTURE.worker}`]));
@@ -136,7 +142,7 @@ export async function householdFixture(options: { database?: string; blobs?: str
     return {
       paths, config, agents, pets: services.pets, revocations: services.revocations, events,
       messages: store, records: store, sessions: store,
-      crons: store.crons, turns: { store: store.turns, targets: store.turnTargets, commits: store.commits }, inboxEvents: store.inboxEvents, whatsapp: store.whatsapp,
+      householdClock: true, turns: { store: store.turns, targets: store.turnTargets, commits: store.commits }, inboxEvents: store.inboxEvents, whatsapp: store.whatsapp,
       history: { search: async () => ({ records: [], more: false }) },
       openChannels: (houses: House[]) => {
         if (!real) return new Map(houses.map((house) => [house.name, new Map(house.channels.map((channel) => fake(house, channel)))]));

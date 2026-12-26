@@ -109,6 +109,8 @@ function setup() {
     events: new EventLog(paths.eventLog, (line) => lines.push(line)),
     messages: store,
     records: store,
+    // Scheduled turns' core side, which the bundled scheduled tasks plugin stands on (`ctx.turns`).
+    turns: { store: store.turns, targets: store.turnTargets, commits: store.commits },
     // The bundled plugins but memory (what these tests send bots carries no memory block), and plugins' data in the
     // database as `runDaemon` gives it. Memory in a running Household: test/app/memory-daemon.test.ts.
     plugins: { bundled: bundledPlugins().filter((plugin) => (plugin.manifest as { household: { id: string } }).household.id !== "memory"), records: store.plugins, storage: store.pluginStorage(() => "aside") } as NonNullable<DaemonDeps["plugins"]>,
@@ -2049,7 +2051,7 @@ test("a paused workspace's inboxes and web chat stay its owner's to see, in the 
   // Its channels, opened as Household does; one reload's opening fails when a test says.
   const opener = withWebChat(deps);
   let openFails = false;
-  const daemon = await startDaemon({ ...deps, inboxPoller, crons: deps.messages.crons, openChannels: (houses: House[]) => {
+  const daemon = await startDaemon({ ...deps, inboxPoller, householdClock: true, openChannels: (houses: House[]) => {
     if (openFails) { openFails = false; throw new Error("a channel could not be opened"); }
     return opener(houses);
   } });
@@ -2910,7 +2912,7 @@ test("the person's message reaches the pet's session; its reply through MCP reac
     expect(runtime.execs).toContain(`household.work.sibling: tmux load-buffer -b household - < <household-message id="m2">\n<household-header>\n${header}\n</household-header>\n<household-content>\nhow's it going?\n</household-content>\n</household-message>`);
 
     const tools = await callMcp(paths, "sibling", { method: "tools/list" });
-    expect(tools.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["reply", "react", "history", "household_connectors_mail_accounts", "household_connectors_mail_operations", "household_connectors_mail_request", "household_connectors_mail_send_message", "household_connectors_mail_send_status", "household_connectors_mail_cancel_send", "preview_open", "preview_list", "preview_close", "secret_request", "volume_request", "workspace_resources", "sideworker_spawn", "sideworker_profiles", "sideworkers", "sideworker_close", "house_members", "house_send", "send_file", "disk_status", "channel_tools", "channel_tool", "edit_reply", "places", "place_create", "channel_format", "network_list", "network_request", "environment_setup", "environment_on_start", "environment_get", "environment_update", "household_connectors_google_accounts", "household_connectors_google_operations", "household_connectors_google_request", "household_connectors_microsoft_accounts", "household_connectors_microsoft_operations", "household_connectors_microsoft_request", "household_connectors_slack_accounts", "household_connectors_slack_operations", "household_connectors_slack_request"]);
+    expect(tools.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["reply", "react", "history", "household_connectors_mail_accounts", "household_connectors_mail_operations", "household_connectors_mail_request", "household_connectors_mail_send_message", "household_connectors_mail_send_status", "household_connectors_mail_cancel_send", "preview_open", "preview_list", "preview_close", "secret_request", "volume_request", "workspace_resources", "sideworker_spawn", "sideworker_profiles", "sideworkers", "sideworker_close", "house_members", "house_send", "send_file", "disk_status", "channel_tools", "channel_tool", "edit_reply", "places", "place_create", "channel_format", "network_list", "network_request", "environment_setup", "environment_on_start", "environment_get", "environment_update", "household_connectors_google_accounts", "household_connectors_google_operations", "household_connectors_google_request", "household_connectors_microsoft_accounts", "household_connectors_microsoft_operations", "household_connectors_microsoft_request", "household_connectors_slack_accounts", "household_connectors_slack_operations", "household_connectors_slack_request", "cron_list", "cron_get", "cron_create", "cron_update", "cron_delete"]);
     const replyTo = (args: object) => callMcp(paths, "sibling", { method: "tools/call", params: { name: "reply", arguments: args } });
     expect((await replyTo({ text: "fine" })).result).toEqual({ content: [{ type: "text", text: '{"id":"m5","channel":"c1","place":"pet:sibling@c1"}' }] });
     expect(channel.calls).toContain("post 🤖 Sibling: fine");
@@ -3792,7 +3794,7 @@ test("host scheduler MCP -> durable inbox -> pet session, with Household clock a
   const {paths,config,runtime,deps,channels}=setup();
   await config.createHouse("work");await config.addPet("work","sibling",{key:"claude"});await config.setTimezone("UTC");await connect(config,"work");
   runtime.output=()=>READY;
-  const daemon=await startDaemon({...deps,crons:deps.messages.crons});
+  const daemon=await startDaemon({...deps,householdClock: true});
   try {
     const channel=channels.get("work")!;const before=channel.calls.length;
     const created=await callMcp(paths,"sibling",{method:"tools/call",params:{name:"cron_create",arguments:{name:"Scheduled probe",body:"Read your own notes silently.",at:new Date(Date.now()+100).toISOString().slice(0,-1)}}});
@@ -3814,7 +3816,7 @@ test("a task due while its bot cannot run waits, and fires once when it runs aga
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude", agent: "tester" });
   await config.setTimezone("UTC");
-  const daemon = await startDaemon({ ...deps, agents, crons: deps.messages.crons });
+  const daemon = await startDaemon({ ...deps, agents, householdClock: true });
   const fired = () => runtime.execs.filter((exec) => exec.includes("load-buffer") && exec.includes("Read your own notes silently.")).length;
   try {
     const created = await callMcp(paths, "sibling", { method: "tools/call", params: { name: "cron_create", arguments: { name: "Scheduled probe", body: "Read your own notes silently.", at: new Date(Date.now() + 1_000).toISOString().slice(0, -1) } } });
@@ -3838,7 +3840,7 @@ test("a task never fires for a bot held by the reload that makes it unavailable,
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude", agent: "tester" });
   await config.setTimezone("UTC");
-  const daemon = await startDaemon({ ...deps, agents, crons: deps.messages.crons });
+  const daemon = await startDaemon({ ...deps, agents, householdClock: true });
   const plane = planes.get(paths.stateDir)!;
   const publish = plane.reconcile.bind(plane);
   const { promise: held, resolve: letGo } = Promise.withResolvers<void>();
