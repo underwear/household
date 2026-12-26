@@ -64,6 +64,8 @@ function setup(
     incarnation?: () => string | undefined;
     /** Told of each refusal kept to retry (the daemon's harness watch). */
     refused?: (house: string, pet: string) => void;
+    /** What happens before the pet's mailbox is made (the start's held origins, say). */
+    beforePets?: (delivery: Delivery) => void;
   } = {},
 ) {
   const sends = [...(options.sends ?? [])];
@@ -120,6 +122,7 @@ function setup(
   const clock = fakeClock();
   const delivery = new Delivery({ events: log, execIn: () => options.exec ?? (async () => ({ ok: true, output: "" })), store, report: (update) => updates.push(update), askPerson: ask, timing, clock, memoryContext: options.memory, attachments: options.attachments, sanitizeEvent: options.sanitizeEvent, deliveryPolicy: options.deliveryPolicy, incarnationOf: options.incarnation, refused: options.refused });
   const pet = { house: "work", pet: "sibling", agent, model: "m", key: "k", keyUse: { kind: "test", env: {}, wire: [] } };
+  options.beforePets?.(delivery);
   delivery.setPets([pet]);
   const post = (event: AgentEvent) => delivery.onPayload("work", "sibling", event);
   const has = (text: string) => lines.filter((line) => line.includes(text)).length;
@@ -3265,4 +3268,206 @@ test("kept mid-turn on a scheduled task only, then another falls due: its run is
   } finally {
     delivery.stop();
   }
+});
+
+/*
+ * The hold mask (p5-design.md §3.4, N1): an origin whose plugin is off or failed is held. Its messages stay queued and
+ * stored as they are; each mailbox passes over them, and release lets them go once, inbox events as one digest.
+ */
+
+/** A scheduled task of `pet` fired now, its body `body` (stored with its run, as the scheduler does). */
+function firedTask(store: SqliteStore, pet = "sibling", body = "SCHEDULED_BODY"): Message {
+  const now = Date.now();
+  const job = store.crons.create("work", pet, { name: `task of ${pet}`, body, at: new Date(now + 1).toISOString().slice(0, -1) }, now);
+  return store.crons.fire(job, now + 1)!;
+}
+
+/** The pet takes what it was sent last and finishes its turn. */
+async function answer(s: ReturnType<typeof setup>): Promise<void> {
+  await s.post({ kind: "prompt-accepted", text: s.sent.at(-1)!.text });
+  await s.post({ kind: "turn-finished", text: "done" });
+}
+
+test("a chat message queued behind a held scheduled task goes within one turn; released, the task goes exactly once", async () => {
+  const s = setup();
+  try {
+    s.delivery.holdOrigin("cron");
+    s.delivery.acceptScheduled("work", "sibling", firedTask(s.store));
+    s.send("owner's");
+    await waitFor(() => s.sent.length === 1);
+    expect(s.sent[0]!.text).toContain("owner's");
+    expect(s.has("2 waiting, 1 held")).toBe(1);
+    await answer(s);
+    await Bun.sleep(30);
+    expect(s.sent).toHaveLength(1);
+    expect(s.statuses().filter((each) => each.includes("SCHEDULED_BODY")).map((each) => each.split(":").at(-1))).toEqual(["received"]);
+    s.delivery.releaseOrigin("cron");
+    await waitFor(() => s.sent.length === 2);
+    expect(s.sent[1]!.text).toContain("SCHEDULED_BODY");
+    s.delivery.releaseOrigin("cron"); // released already: nothing more
+    await Bun.sleep(30);
+    expect(s.sent).toHaveLength(2);
+  } finally { s.delivery.stop(); }
+});
+
+test("a mailbox holding only held messages never retries: no idle probe, and a stop schedules no flush for them", async () => {
+  let probes = 0;
+  const s = setup({ idle: async () => { probes++; return false; } });
+  try {
+    s.delivery.holdOrigin("cron");
+    s.delivery.acceptScheduled("work", "sibling", firedTask(s.store));
+    await Bun.sleep(100);
+    expect([probes, s.sent.length]).toEqual([0, 0]);
+    // Busy, then stopped by its person: what waits is all held, so no flush is scheduled for it.
+    await s.post({ kind: "prompt-accepted", text: "its own work" });
+    const flush = spyOn(s.delivery as unknown as { flush: (house: string, pet: string) => Promise<void> }, "flush");
+    expect((await s.delivery.interrupt("work", "sibling", async () => false)).status).toBe("stopped");
+    await Bun.sleep(50);
+    expect(flush).not.toHaveBeenCalled();
+    expect([probes, s.sent.length]).toEqual([0, 0]);
+  } finally { s.delivery.stop(); }
+});
+
+test("an owner's withdrawal of held inbox events rejects them; nothing of them reaches the bot at release", async () => {
+  const s = setup();
+  try {
+    s.delivery.holdOrigin("inbox");
+    for (let n = 1; n <= 3; n++) s.delivery.send("work", "sibling", inboxEvent(n));
+    s.clock.tick(1200);
+    await Bun.sleep(30);
+    expect(s.sent).toHaveLength(0);
+    expect(s.delivery.withdraw("work", "sibling", (message) => message.origin === "inbox")).toBe(3);
+    expect([1, 2, 3].map((n) => s.store.byRef("work", `inbox-${n}` as MessageRef, "c1")?.status)).toEqual(["rejected", "rejected", "rejected"]);
+    s.delivery.releaseOrigin("inbox");
+    s.clock.tick(1200);
+    await Bun.sleep(30);
+    expect(s.sent).toHaveLength(0);
+  } finally { s.delivery.stop(); }
+});
+
+test("an inbox event a VM restart puts back while inbox is held waits, masked, until release; then it goes once, as catch-up", async () => {
+  const s = setup();
+  try {
+    s.delivery.send("work", "sibling", inboxEvent(1));
+    s.clock.tick(1200);
+    await waitFor(() => s.sent.length === 1);
+    s.delivery.holdOrigin("inbox");
+    await s.delivery.suspend("work", "sibling"); // recoverInbox: back in the queue, received
+    s.delivery.resume("work", "sibling");
+    await Bun.sleep(30);
+    expect(s.sent).toHaveLength(1);
+    expect(s.store.byRef("work", "inbox-1" as MessageRef, "c1")?.status).toBe("received");
+    s.send("owner's");
+    await waitFor(() => s.sent.length === 2);
+    expect(s.sent[1]!.text).toContain("owner's");
+    await answer(s);
+    s.delivery.releaseOrigin("inbox");
+    await waitFor(() => s.sent.length === 3);
+    expect(s.sent[2]!.text).toContain("inbox_catchup");
+    expect(s.sent[2]!.text).not.toContain("FULL_EXTERNAL_BODY_1");
+    await Bun.sleep(30);
+    expect(s.sent).toHaveLength(3);
+  } finally { s.delivery.stop(); }
+});
+
+test("messages restored at a mailbox's start are masked from its first moment; each held origin goes once at its release", async () => {
+  const store = new SqliteStore(":memory:");
+  const first = setup({ store });
+  await first.delivery.suspend("work", "sibling");
+  first.delivery.send("work", "sibling", inboxEvent(1));
+  first.delivery.acceptScheduled("work", "sibling", firedTask(store));
+  first.delivery.stop();
+  const second = setup({ store, beforePets: (delivery) => { delivery.holdOrigin("inbox"); delivery.holdOrigin("cron"); } });
+  try {
+    await Bun.sleep(50);
+    expect(second.sent).toHaveLength(0);
+    expect(second.has("2 queued message(s) from before the restart (2 held)")).toBe(1);
+    second.send("owner's");
+    await waitFor(() => second.sent.length === 1);
+    expect(second.sent[0]!.text).toContain("owner's");
+    await answer(second);
+    second.delivery.releaseOrigin("cron");
+    await waitFor(() => second.sent.length === 2);
+    expect(second.sent[1]!.text).toContain("SCHEDULED_BODY");
+    await answer(second);
+    second.delivery.releaseOrigin("inbox");
+    await waitFor(() => second.sent.length === 3);
+    expect(second.sent[2]!.text).toContain("inbox_catchup");
+    await Bun.sleep(30);
+    expect(second.sent).toHaveLength(3);
+  } finally { second.delivery.stop(); store.close(); }
+});
+
+test("an origin released before any mailbox exists (the start) leaves the mailboxes made later unmasked", async () => {
+  const store = new SqliteStore(":memory:");
+  const first = setup({ store });
+  await first.delivery.suspend("work", "sibling");
+  first.delivery.acceptScheduled("work", "sibling", firedTask(store));
+  first.delivery.stop();
+  const second = setup({ store, beforePets: (delivery) => { delivery.holdOrigin("cron"); delivery.releaseOrigin("cron"); } });
+  try {
+    await waitFor(() => second.sent.length === 1);
+    expect(second.sent[0]!.text).toContain("SCHEDULED_BODY");
+    await Bun.sleep(30);
+    expect(second.sent).toHaveLength(1);
+  } finally { second.delivery.stop(); store.close(); }
+});
+
+test("a bot a reload adds while an origin is held takes the hold with its mailbox; release lets its messages go", async () => {
+  const s = setup();
+  try {
+    s.delivery.holdOrigin("cron");
+    firedTask(s.store, "other", "OTHER_TASK"); // stored before its mailbox exists
+    s.delivery.setPets([s.pet, { ...s.pet, pet: "other" }]);
+    await Bun.sleep(50);
+    expect(s.sent).toHaveLength(0);
+    s.delivery.send("work", "other", { text: "owner's", origin: "cli" });
+    await waitFor(() => s.sent.length === 1);
+    expect(s.sent[0]!.text).toContain("owner's");
+    await Bun.sleep(30);
+    expect(s.sent).toHaveLength(1);
+    s.delivery.releaseOrigin("cron");
+    await waitFor(() => s.sent.length === 2);
+    expect(s.sent[1]!.text).toContain("OTHER_TASK");
+    await Bun.sleep(30);
+    expect(s.sent).toHaveLength(2);
+  } finally { s.delivery.stop(); }
+});
+
+test("50 inbox events held, then released, go as one digest turn", async () => {
+  const s = setup();
+  try {
+    s.delivery.holdOrigin("inbox");
+    for (let n = 0; n < 50; n++) s.delivery.send("work", "sibling", inboxEvent(n));
+    s.clock.tick(1200);
+    await Bun.sleep(30);
+    expect(s.sent).toHaveLength(0);
+    expect(s.store.unfinished("work", "sibling").filter((m) => m.status === "received")).toHaveLength(50);
+    s.delivery.releaseOrigin("inbox");
+    await waitFor(() => s.sent.length === 1);
+    expect(s.sent[0]!.text).toContain("inbox_catchup");
+    expect(s.sent[0]!.text).toContain('"count":50');
+    s.clock.tick(1200);
+    await Bun.sleep(30);
+    expect(s.sent).toHaveLength(1);
+    expect(s.store.unfinished("work", "sibling").every((m) => m.status === "delivered")).toBe(true);
+  } finally { s.delivery.stop(); }
+});
+
+test("an inbox event masked while its flush waits on the idle probe is not handed out; what waits behind it goes", async () => {
+  let release!: (idle: boolean) => void;
+  const probe = new Promise<boolean>((resolve) => { release = resolve; });
+  const s = setup({ idle: () => probe });
+  try {
+    s.delivery.send("work", "sibling", { text: "cve 1", origin: "inbox", ref: "house-inbox:cve:a:sibling" as MessageRef });
+    await Bun.sleep(10); // picked, the probe asked
+    s.delivery.holdOrigin("inbox");
+    s.send("owner's");
+    release(true);
+    await waitFor(() => s.sent.length === 1);
+    await Bun.sleep(30);
+    expect(s.sent.map((one) => one.text).join("\n")).not.toContain("cve 1");
+    expect(s.sent[0]!.text).toContain("owner's");
+    expect(s.store.byRef("work", "house-inbox:cve:a:sibling" as MessageRef)?.status).toBe("received");
+  } finally { s.delivery.stop(); }
 });

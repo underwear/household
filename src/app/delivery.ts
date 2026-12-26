@@ -163,6 +163,12 @@ export class Delivery {
    * are in the store, so a start that fails before that leaves them for the next one to tell.
    */
   private untold: Extract<DeliveryUpdate, { kind: "failed" }>[] = [];
+  /**
+   * The message origins held now (p5-design.md §3.4, N1): the plugin that owns one is off or failed. Every mailbox holds
+   * them (`PetInbox.hold`), one made later too (`open`): their messages stay queued and stored, and nothing of them is
+   * handed out until `releaseOrigin`.
+   */
+  private readonly heldOrigins = new Set<string>();
 
   private readonly events: EventLog;
   private readonly execIn: (house: string, pet: string) => Exec;
@@ -339,6 +345,8 @@ export class Delivery {
     box.home = home;
     box.incarnation = this.incarnationOf(house, pet);
     this.boxes.set(name, box);
+    // The origins held now hold here too, before its queue is taken up: what is of them stays queued, masked.
+    for (const origin of this.heldOrigins) box.inbox.hold(origin);
     const unfinished = this.store.unfinished(house, pet);
     for (const message of unfinished) if (message.origin === "inbox" && message.status !== "received") this.mark(message, "received");
     const stale = eligible ? unfinished.filter((message) => message.origin === "inbox" && message.status === "received" && !eligible(house, pet, message)) : [];
@@ -362,7 +370,7 @@ export class Delivery {
       const rest = fresh.filter((message) => !given.includes(message));
       if (rest.length > 0) this.untold.push({ kind: "failed", house, pet, messages: rest, why: "interrupted" });
     }
-    if (box.inbox.size > 0) this.events.info(`bot ${house}/${pet}: ${box.inbox.size} queued message(s) from before the restart`);
+    if (box.inbox.size > 0) this.events.info(`bot ${house}/${pet}: ${box.inbox.size} queued message(s) from before the restart${heldNote(box.inbox)}`);
     if (flush) void this.flush(house, pet);
   }
 
@@ -512,7 +520,7 @@ export class Delivery {
   private lateProbe(house: string, pet: string, box: Mailbox, state: { since: number; said: boolean }): void {
     if (state.said || this.clock.now() - state.since < RESUMED_SILENT_MS) return;
     state.said = true;
-    this.events.error(`bot ${house}/${pet}: its harness works again, but it has not been seen idle with no dialog on its screen for ${RESUMED_SILENT_MS / 60_000} min; ${box.inbox.size} message(s) wait for it (see \`house bot attach\`)`);
+    this.events.error(`bot ${house}/${pet}: its harness works again, but it has not been seen idle with no dialog on its screen for ${RESUMED_SILENT_MS / 60_000} min; ${box.inbox.size} message(s) wait for it${heldNote(box.inbox)} (see \`house bot attach\`)`);
     const waiting = box.inbox.queued();
     if (waiting.length) this.report({ kind: "silent", house, pet, messages: [...waiting], harness: "waiting" });
   }
@@ -748,7 +756,7 @@ export class Delivery {
       box.inbox.stopped();
       this.stoppedResumed(house, pet, box);
       box.retry.reset();
-      if (box.inbox.size) box.retry.schedule(() => void this.flush(house, pet));
+      if (box.inbox.deliverable) box.retry.schedule(() => void this.flush(house, pet));
     }
     const { status, leftover } = result;
     this.events.info(`${name}: ${{ stopped: "stopped by its person", idle: "was doing nothing to stop", failed: "could not be stopped" }[status]}`);
@@ -1074,6 +1082,34 @@ export class Delivery {
     return release;
   }
 
+  /**
+   * The messages of `origin` are held (p5-design.md §3.4, N1): its plugin is off or failed. They stay queued in every
+   * mailbox, in place, and stored as they are; each mailbox passes over them, so what waits behind them still goes, and
+   * none is handed out from now on (a flush that picked one before re-checks). A mailbox made later holds them too.
+   * Withdrawal, restarts and recovery work on them as ever. A message already being typed (`box.sending`) counts as
+   * handed out, as for `withdraw`: a hold that lands during its `agent.send` does not stop it. Named apart from `hold`,
+   * which holds a bot.
+   */
+  holdOrigin(origin: string): void {
+    this.heldOrigins.add(origin);
+    for (const box of this.boxes.values()) box.inbox.hold(origin);
+  }
+
+  /**
+   * Lets the messages of `origin` go again (its plugin is on): in every mailbox, inbox events as a catch-up (one digest
+   * per place, not a turn each), and every mailbox with something to deliver is flushed. Nothing is read from the store:
+   * they never left their queues. With no mailbox yet (the start), only the set changes: the mailboxes made later start
+   * unmasked.
+   */
+  releaseOrigin(origin: string): void {
+    if (!this.heldOrigins.delete(origin)) return;
+    for (const [name, box] of this.boxes) {
+      box.inbox.release(origin);
+      if (origin === "inbox") box.inbox.markInboxCatchup();
+      if (box.inbox.deliverable > 0) void this.flush(name.slice(0, name.indexOf("/")), name.slice(name.indexOf("/") + 1));
+    }
+  }
+
   /** Admit an already persisted scheduler message; the scheduler commits it atomically with its run. */
   acceptScheduled(house: string, pet: string, message: Message): void {
     // Its row is the scheduler's: a bot with no mailbox yet takes it up from the store once it has one.
@@ -1093,7 +1129,7 @@ export class Delivery {
     box.queue(message);
     if (unfetched(message)) void this.fetch(house, pet, box, message);
     if (draft.origin === "inbox" && (this.paused(key(house, pet)) || box.inbox.activity !== "idle")) box.inbox.markInboxCatchup();
-    this.events.info(`bot ${house}/${pet}: message queued (bot is ${box.inbox.activity}, ${box.inbox.size} waiting)`);
+    this.events.info(`bot ${house}/${pet}: message queued (bot is ${box.inbox.activity}, ${box.inbox.size} waiting${heldNote(box.inbox, true)})`);
     void this.flush(house, pet);
     return this.state(house, pet);
   }
@@ -1499,8 +1535,9 @@ export class Delivery {
           void Promise.all(fetching.map((message) => this.fetch(house, pet, box, message))).then(() => this.flush(house, pet));
           return;
         }
-        // Picked before the probe, the quiet wait or the files: one withdrawn meanwhile is not sent (pick again).
-        if (!box.inbox.holds(next.messages)) continue;
+        // Picked before the probe, the quiet wait or the files: one withdrawn meanwhile, or of an origin held meanwhile,
+        // is not sent (pick again: a held one is passed over, and stays queued).
+        if (!box.inbox.holds(next.messages) || box.inbox.masks(next.messages)) continue;
         const messages = next.messages as [Message, ...Message[]];
         box.sending = messages;
         const zone = this.timezone?.();
@@ -1574,7 +1611,7 @@ export class Delivery {
         if (memory && box.memoryEpoch === memoryEpoch) box.memoryRevision = memory.revision;
         for (const message of messages) if (message.origin !== "cron" || message.status === "dispatching") this.mark(message, "delivered");
         box.awaiting.push(...messages.filter(message => message.origin !== "cron"));
-        this.events.info(`${name}: ${what} delivered (${box.inbox.size} left)`);
+        this.events.info(`${name}: ${what} delivered (${box.inbox.size} left${heldNote(box.inbox, true)})`);
         this.report({ kind: "delivered", house, pet, messages });
         this.watchCron(house, pet, box);
       }
@@ -1585,6 +1622,12 @@ export class Delivery {
 }
 
 const key = (house: string, pet: string) => `${house}/${pet}`;
+
+/** How many of what waits are held (`Delivery.holdOrigin`), for a log line (`inner`: inside its parentheses already); nothing when none is. */
+const heldNote = (inbox: { size: number; deliverable: number }, inner = false) => {
+  const held = inbox.size - inbox.deliverable;
+  return held === 0 ? "" : inner ? `, ${held} held` : ` (${held} held)`;
+};
 
 /** Batches typed and not yet seen taken by the agent: a few at most (the agent takes them in turn). */
 const TYPED_KEPT = 8;

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { FeatureRegistry, featureEnabled, HOUSE_FEATURES, houseFeatures, previewSettings, previewSettingsSchema } from "../../src/core/house-features";
+import { FeatureRegistry, featureEnabled, HOUSE_FEATURES, houseFeatures, inboxesSwitch, previewSettings, previewSettingsSchema } from "../../src/core/house-features";
 
 test("feature defaults keep previews off", () => {
   expect(houseFeatures({})).toEqual({ preview: false, sideworkers: true, scouts: false, inboxes: false });
@@ -89,10 +89,17 @@ test("an inbox's queued event is still for a bot only while the inbox runs with 
   expect(inboxStillFor(house({ enabled: false }), "zd", ref)).toBe(false); // paused
   expect(inboxStillFor(house({ name: "other" }), "zd", ref)).toBe(false);  // removed
   expect(inboxStillFor(house({}, { inboxes: false }), "zd", ref)).toBe(false); // the feature off
+  expect(inboxStillFor(house({}, {} as { inboxes: boolean }), "zd", ref)).toBe(false); // the switch's legacy default: off
   expect(inboxStillFor(house({ pets: [] }), "zd", "something-else")).toBe(true); // not an inbox's to judge
   expect(inboxStillFor(house({ pets: [] }), "zd", undefined)).toBe(true);
   expect(inboxStillFor(house({ pets: [] }), "zd", "house-inbox:cve:poller-status:1f2e:failed:zd")).toBe(false); // a poller's own notice
   expect(inboxStillFor(house(), "zd", "house-inbox:cve:poller-status:1f2e:failed:zd")).toBe(true);
+});
+
+test("core reads the inboxes switch itself (n3): as household.yaml sets it, off by default, an own name only", () => {
+  expect([inboxesSwitch({}), inboxesSwitch({ features: {} }), inboxesSwitch({ features: { inboxes: true } }), inboxesSwitch({ features: { inboxes: false } })]).toEqual([false, false, true, false]);
+  expect(inboxesSwitch({ features: Object.create({ inboxes: true }) as Record<string, boolean> })).toBe(false);
+  expect(inboxesSwitch({ features: { scouts: true, httpChannels: true } })).toBe(false);
 });
 
 test("what an inbox watches, as its owner's admin shows it: its host with the path's parts as `…`, a mailbox's user at its host, a bot by its id; its default name says none of it", async () => {
