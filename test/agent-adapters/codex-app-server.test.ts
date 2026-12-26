@@ -32,7 +32,7 @@ test("API keys use an API-only placeholder and Terra is the economical default",
 
 test("a value that is no OpenAI key points to the ChatGPT sign-in through Household, never to typing a subscription reference (refused when typed)", () => {
   for (const value of ["hunter2", "codex-chatgpt:not valid!"]) {
-    expect(keyUse(codexAppServer, "openai", value)).toEqual({ problem: "not a key Codex runs on: ChatGPT subscription (sign in through Household: `house key signin codex-chatgpt <name>`, or Sign in on the admin's Keys page) or API key (sk-…)" });
+    expect(keyUse(codexAppServer, "openai", value)).toEqual({ problem: "not a key Codex runs on: ChatGPT subscription (sign in through Household: `house key signin codex-chatgpt <name>`, or Sign in on the admin's Keys page) or API key (sk-…, an OpenAI API key)" });
   }
 });
 

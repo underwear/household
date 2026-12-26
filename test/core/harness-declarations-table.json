@@ -9,7 +9,7 @@
   {"problem":"claude-code-tmux runs on anthropic keys, not "},
   {"problem":"claude-code-tmux runs on anthropic keys, not Anthropic"},
   {"problem":"codex-app-server requires an OpenAI key or ChatGPT subscription reference"},
-  {"problem":"not a key Codex runs on: ChatGPT subscription (sign in through Household: `house key signin codex-chatgpt <name>`, or Sign in on the admin's Keys page) or API key (sk-…)"},
+  {"problem":"not a key Codex runs on: ChatGPT subscription (sign in through Household: `house key signin codex-chatgpt <name>`, or Sign in on the admin's Keys page) or API key (sk-…, an OpenAI API key)"},
   {"kind":"API key","env":{"HOUSEHOLD_CODEX_AUTH":"apiKey","HOUSEHOLD_CODEX_TOKEN":"sk-household-codex-placeholder-not-a-real-key"},"wire":[{"target":{"host":"api.openai.com","port":443},"header":"authorization","prefix":"Bearer "}]},
   {"kind":"subscription","accountConnectors":true,"env":{"HOUSEHOLD_CODEX_ACCOUNT":"01-abc","HOUSEHOLD_CODEX_TOKEN":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiIwMS1hYmMiLCJjaGF0Z3B0X3BsYW5fdHlwZSI6InVua25vd24ifX0.household-not-a-real-signature"},"wire":[{"target":{"host":"chatgpt.com","port":443},"header":"authorization","prefix":"Bearer "}]},
   {"kind":"subscription","accountConnectors":true,"env":{"HOUSEHOLD_CODEX_ACCOUNT":"x","HOUSEHOLD_CODEX_TOKEN":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJ4IiwiY2hhdGdwdF9wbGFuX3R5cGUiOiJ1bmtub3duIn19.household-not-a-real-signature"},"wire":[{"target":{"host":"chatgpt.com","port":443},"header":"authorization","prefix":"Bearer "}]},

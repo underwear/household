@@ -10,7 +10,7 @@ const CHATGPT = { host: "chatgpt.com", port: 443 };
 const OPENAI_API = { host: "api.openai.com", port: 443 };
 export const PLACEHOLDER_API_KEY = "sk-household-codex-placeholder-not-a-real-key";
 /** An OpenAI API key: its placeholder, and the entrypoint told to log in with one (`HOUSEHOLD_CODEX_AUTH`, a fixed literal). */
-const KEY_KINDS: KeyKindSpec[] = [{ provider: "openai", kind: "API key", match: { prefix: "sk-", minLength: 11 }, env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: PLACEHOLDER_API_KEY }, wire: [{ target: OPENAI_API, header: "authorization", prefix: "Bearer " }] }];
+const KEY_KINDS: KeyKindSpec[] = [{ provider: "openai", kind: "API key", match: { prefix: "sk-", minLength: 11 }, env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: PLACEHOLDER_API_KEY }, wire: [{ target: OPENAI_API, header: "authorization", prefix: "Bearer " }], help: "an OpenAI API key" }];
 /** A ChatGPT subscription signed in through Household (`codex-chatgpt:`): its account and a placeholder token naming it. */
 const SUBSCRIPTION_USE: SourceUse = {
   source: "codex-chatgpt", marker: SUBSCRIPTION_MARKER, kind: "subscription", accountConnectors: true, withoutToken: "refuse",
