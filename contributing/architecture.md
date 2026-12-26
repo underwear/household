@@ -57,8 +57,11 @@ web (own package) ──► /api of the daemon; types from src/
   A plugin's `ctx.storage` goes through `infra/plugin-sql.ts`: a token check, then a judgement of what SQLite compiled
   of each statement (`EXPLAIN`, triggers' subprograms included; every build has it), so it reaches only its own tables (`p_<id>__*` and legacy grants). Known limits:
   memory a statement makes from sizes computed as it runs (`printf` widths, `replace`, a recursive CTE) is not bounded,
-  and no heap limit is set on the shared connection; core must never write a table a plugin owns, or a trigger the
-  plugin hangs on it runs unjudged inside core's statement. The guard is for a trusted plugin's honest mistakes.
+  and no heap limit is set on the shared connection; core never writes a table a plugin owns, or a trigger the plugin
+  hangs on it would run unjudged inside core's statement. The one place it does is `LegacyGrant.botRows`: it deletes a
+  deleted bot's rows of tables an older Household reads by name (scheduled tasks'). No trigger may hang on those: the
+  guard refuses `CREATE TRIGGER … ON` them, and a plugin whose database holds one fails as it comes on. The guard is for
+  a trusted plugin's honest mistakes.
   A plugin's own outbound traffic is `ctx.net.fetch` and `ctx.net.socket` (grant `outbound`, `app/plugin-net.ts`):
   only to `household.outbound.hosts` (canonical, `core/outbound.ts`; a wildcard never over a public suffix, by
   `tldts`, and never matching a name under a deeper one), https and wss only, every address the name resolves to
@@ -1162,7 +1165,8 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
   `adoptFrom` and `botRows`. Its rows are ones v0.23 and earlier read by name, so they are the records' too
   (`LegacyGrant.botRows`, infra/legacy-bot-rows.ts): `SqliteStore.forgetBot` deletes a deleted bot's tasks, runs and
   events at once, whether the plugin is on, off, failed or never activated, and `botsWithRecords`/`hasBotRecords` count
-  them, so no deletion misses them and none is left pending; the plugin keeps no `botData`. A task stores the turn target core issued for its bot (`ctx.turns.target`
+  them (the parent table on its own: a missing dependent's table keeps a deletion of a bot with rows waiting, in
+  words, rather than leave rows), so no deletion misses them and none is left pending; the plugin keeps no `botData`. A task stores the turn target core issued for its bot (`ctx.turns.target`
   of the caller handle, or of the route bot handle for a task the owner makes); in `turns.afterDrain` it takes over each
   bot's rows without one (`adopt`, after the drain of deleted bots' data), re-plans if the zone changed (a task already
   due keeps its time: the catch-up fires it, its next occurrence then in the new zone), reconciles its runs and starts
@@ -1180,7 +1184,12 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
   goes: the switch stops new firings only). `turnBot` also waits until what the bot had been given before a restart is
   settled (`Delivery.recoverySettled`), so a start's speed never decides a catch-up. Its owner routes answer a bot's own
   path only (a sideworker's is 404; `PluginRoute.helpers: "parent"` is memory's way to share), each bound to the bot's
-  incarnation as the request came in (`PluginHost.botIncarnation`), refused at dispatch if it changed. What a firing task's block
+  incarnation as the request is recognised, before any await (`PluginHost.botIncarnation`), checked again once the config
+  is read and at dispatch. Adoption (`Turns.adopt`) issues a target only for a bot's live incarnation whose name the
+  daemon's checks clear (`nameInUse`: no unfinished deletion, helper or other's home); it never makes an identity, so a
+  name put back while a deletion of it is unfinished is taken over by the adoption pass after that deletion. While the
+  plugin is off with unfinished runs in its tables (`LegacyGrant.unfinished`), status and `house doctor` say to turn it
+  on before going back to an older release (`PluginHost.downgradeWarnings`). What a firing task's block
   means is core's line (`TASK_FRAME_MEANING`), said while that plugin runs (`PluginHost.originActive`,
   `PromptContext.scheduledTasks`). Schedules are read by `infra/schedule.ts` only (cron-parser, pinned exactly): the
   plugin through `lib.schedule`, `Lifecycles` directly (p5-design.md §3.5). cron-parser asks for its zone maths, `luxon`,
@@ -1210,7 +1219,9 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
   throw fails the plugin, the hold kept). `target`, `adopt` and `schedule` refuse from disable step 1. A bot's deletion
   removes its targets (`forgetBot`, of the deleted incarnation), and the start sweeps those of incarnations no longer live (dormant ones kept).
   What the agents do with a scheduled turn while no one listens for its origin (its plugin off, failed, not on yet) is
-  kept, bounded and cut as a `TurnEvent` carries it, in plugin-host's `turn_events_kept`, and told to the plugin as it
+  kept, bounded and cut as a `TurnEvent` carries it, in plugin-host's `turn_events_kept` (and, while some wait to be
+  told, new ones behind them), each told and taken out in one transaction (a listener that throws stops the replay,
+  that event and the rest kept), and told to the plugin as it
   comes on, after its drain and before its `turns.afterDrain` (`ScheduledTurns.replay`).
   `ctx.household.timezone()` and `onTimezone` (no grant) give the applied zone, told once per change
   (`PluginHost.timezoneChanged` at each reload).

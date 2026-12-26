@@ -89,8 +89,9 @@ their settings.
   - **On again:** each task that fell due meanwhile fires once, marked late.
 
   A bot deleted takes its tasks with it at once, whether the plugin is on or off. Which bot a task's turn goes to, and
-  what a firing task means to the bot, stay Household's own. If you go back to an older release, its own scheduler
-  runs the tasks again; its answers about a task also show a `target` field it doesn't know (an id, or empty), which
+  what a firing task means to the bot, stay Household's own. If you go back to an older release, turn Scheduled tasks
+  on first (with it off and runs unfinished, `house status` and `house doctor` remind you): the older release's own
+  scheduler runs the tasks again, and would take a run it never saw end as still running; its answers about a task also show a `target` field it doesn't know (an id, or empty), which
   means nothing to it.
 - **GitHub App** fills [secrets](../network/#secrets) with short-lived tokens of a [GitHub App](../github-app/) you
   own, instead of a personal token. It is **off by default**: its accounts hold your App's private keys, so turning it
