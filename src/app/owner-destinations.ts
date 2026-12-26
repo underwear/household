@@ -70,6 +70,8 @@ function unkeepable({ resource, host, port }: Destination): string | undefined {
 export class OwnerDestinations {
   /** Destinations whose `local` name answered outside its pinned addresses at the last request (doctor says so), with the words. */
   private readonly moved = new Map<string, string>();
+  /** Destinations whose record could not be removed when it had to stop standing (`void`): unclassified until it is. */
+  private readonly voided = new Set<string>();
   /**
    * How many times the owner's side changed each destination's record (a save, a forget): an adoption that resolved
    * across one writes nothing. The record's value alone cannot tell a forget from nothing when there was no record.
@@ -134,10 +136,11 @@ export class OwnerDestinations {
     const unkept = unkeepable(destination);
     if (unkept) return { state: "unavailable", reason: unkept };
     const key = destinationKey(destination.resource);
-    const before = this.deps.kv.get(key);
     const generation = this.generation(destination.resource);
     const standing = this.state(destination);
     if (standing.state !== "unclassified") return standing;
+    // Read after `state`, which may have just removed a record that no longer stands (`void`).
+    const before = this.deps.kv.get(key);
     const classified = await this.classify(destination.host, destination.port);
     // Compare and set: whatever changed the record while this resolved (a save, for any host; a forget, with or without
     // a record before) wins, never overwritten by what the owner did not see.
@@ -155,6 +158,11 @@ export class OwnerDestinations {
 
   /** Where a destination stands for the config as it is (no resolving): a record that does not match it, or cannot be read, is void. */
   state(destination: Destination): DestinationState {
+    // Its record's removal failed (the store refused it): never read as standing; its removal tried again here.
+    if (this.voided.has(destination.resource)) {
+      try { this.deps.kv.delete(destinationKey(destination.resource)); this.voided.delete(destination.resource); } catch { /* tried again at the next read */ }
+      return { state: "unclassified" };
+    }
     const record = this.read(destination.resource);
     if (!record || record.port !== destination.port || hostKey(record.host) !== hostKey(destination.host)) return { state: "unclassified" };
     return record.class === "unavailable" ? { state: "unavailable", reason: record.reason } : { state: "classified", record };
@@ -200,9 +208,18 @@ export class OwnerDestinations {
 
   /** A destination's user removed it (an inbox or a connection deleted): its record goes. */
   forget(resource: string): void {
-    this.deps.kv.delete(destinationKey(resource));
     this.bump(resource);
     this.moved.delete(resource);
+    try { this.deps.kv.delete(destinationKey(resource)); this.voided.delete(resource); } catch (error) { this.voided.add(resource); throw error; }
+  }
+
+  /**
+   * A destination's record no longer stands (a save whose class could not be kept): removed, or, when the store refuses
+   * that too, never read as standing from now on (until a record is written or its removal lands, tried again at each
+   * read). False when the removal could not be confirmed.
+   */
+  void(resource: string): boolean {
+    try { this.forget(resource); return true; } catch { return false; }
   }
 
   private generation(resource: string): number {
@@ -250,7 +267,7 @@ export class OwnerDestinations {
   /** Keeps a record that reads back as written (its schema, its host); false, keeping nothing, for one that would not. */
   private write(record: DestinationRecord): boolean {
     const parsed = destinationRecordSchema.safeParse(record);
-    if (parsed.success) this.deps.kv.set(destinationKey(record.resource), JSON.stringify(parsed.data));
+    if (parsed.success) { this.deps.kv.set(destinationKey(record.resource), JSON.stringify(parsed.data)); this.voided.delete(record.resource); }
     return parsed.success;
   }
 

@@ -2210,7 +2210,8 @@ test("a pause acknowledged while its reload waits behind another holds at once: 
   let requests = 0;
   const source = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { requests++; return Response.json({ version: 1, items: [] }); } });
   try {
-    const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ applyWaitMs: 50 }));
+    let s!: ReturnType<typeof setup>;
+    s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ applyWaitMs: 50, inboxesWritten: (house, household) => s.houseInboxes.written(household.houses.find((each) => each.name === house)!) }));
     await s.signIn();
     const path = "/api/houses/work/inboxes";
     expect((await s.call("PUT", "/api/houses/work/features", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
@@ -2275,4 +2276,36 @@ test("one rule for an inbox's hold, whichever write sets enabled; a pause withdr
     expect(requests).toBe(1);
     release();
   } finally { source.stop(true); }
+});
+
+test("a store refusing both the new class and the old record's removal: the old address is never read again, said so, and adoption recovers (P5.5 re-check 2)", async () => {
+  const { InboxDestinations } = await import("../../src/app/inbox-destinations");
+  const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
+  const { PortBook } = await import("../../src/app/plugin-host");
+  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const store = new SqliteStore(":memory:");
+  let failing = false;
+  const kv = { get: (key: string) => store.get(key), keysWithPrefix: (prefix: string) => store.keysWithPrefix(prefix), set: (key: string, value: string) => { if (failing) throw new Error("disk full"); store.set(key, value); }, delete: (key: string) => { if (failing) throw new Error("disk full"); store.delete(key); } };
+  const table: Record<string, string[]> = { "grafana.lan": ["192.168.1.20"] };
+  const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
+  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
+  await s.signIn();
+  const path = "/api/houses/work/inboxes";
+  const body = { name: "graf", title: "Graf", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "http://grafana.lan:3000/feed" } };
+  expect((await s.call("POST", path, body)).status).toBe(201);
+  table["grafana.lan"] = ["192.168.1.21"];
+  failing = true;
+  const answer = await (await s.call("PUT", `${path}/graf`, { ...body, intervalSeconds: 600 })).json() as WriteView;
+  expect(answer.destination).toBeUndefined();
+  expect(answer.destinationProblem).toContain("Its old record could not be removed either");
+  // The old record (same host and port, .20) is still in the store, and never read as standing.
+  expect(store.get("destinations.v1.inbox:work/graf")).toContain("192.168.1.20");
+  s.houseInboxes.setHouses((await s.store.load()).houses);
+  expect((await (await s.call("GET", path)).json())[0].destination).toEqual({ state: "waiting" });
+  expect(await owner.screen({ resource: "inbox:work/graf", host: "grafana.lan", port: 3000 })).toEqual({ refused: "grafana.lan: waiting for its address" });
+  // The store back: the next read removes it, and adoption classifies the address it resolves to now.
+  failing = false;
+  await inboxDestinations.adopt((await s.store.load()).houses);
+  expect((await (await s.call("GET", path)).json())[0].destination).toEqual({ state: "classified", class: "local", addresses: ["192.168.1.21"], adopted: true });
 });

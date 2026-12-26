@@ -1627,10 +1627,11 @@ function assertHome(household: Household, kinds: ChannelKinds, house: string, pe
  * A write's answer with where the inbox it saved is reached (`WriteView.destination`), as this save classified it and
  * kept it; written, but its class not kept (`kept` false): said so (`destinationProblem`), and no address confirmed.
  */
-async function withDestination(answer: Response, staged: { view: InboxDestinationView } | undefined, kept: boolean | undefined): Promise<Response> {
+async function withDestination(answer: Response, staged: { view: InboxDestinationView } | undefined, kept: "kept" | "cleared" | "stuck" | undefined): Promise<Response> {
   if (!staged) return answer;
   const body = await answer.json() as WriteView;
-  if (!kept) return json({ ...body, destinationProblem: INBOX_DESTINATION_NOT_KEPT } satisfies WriteView, answer.status);
+  if (kept === "stuck") return json({ ...body, destinationProblem: `${INBOX_DESTINATION_NOT_KEPT}. Its old record could not be removed either: Household ignores it while it runs and removes it as soon as it can; save the inbox again once the problem is fixed` } satisfies WriteView, answer.status);
+  if (kept !== "kept") return json({ ...body, destinationProblem: INBOX_DESTINATION_NOT_KEPT } satisfies WriteView, answer.status);
   return json({ ...body, destination: staged.view } satisfies WriteView, answer.status);
 }
 
