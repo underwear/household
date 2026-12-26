@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { bundledPlugins } from "../../src/app/plugins";
+import { MICROSOFT_SAMPLES } from "../infra/connector-operation-samples";
+import { microsoftKit } from "./microsoft-kit";
 import { frozenRequest, plainRequest, type ApprovalBlob, type ApprovalContext } from "../../src/core/approval-records";
 import { APPROVAL_SAMPLES, GOOGLE_SAMPLES, sampleSeed } from "../infra/connector-operation-samples";
-import { googleKit, type GoogleKit, type Received } from "./google-kit";
+import { googleKit, type Received } from "./google-kit";
 
 /*
  * The execute harness (p4-design.md §3.7, M8): every write operation of every bundled connector plugin, run through its
@@ -15,11 +17,43 @@ import { googleKit, type GoogleKit, type Received } from "./google-kit";
 const wireOf = (call: Received) => ({ method: call.method, url: call.url, headers: Object.fromEntries(Object.entries(call.headers).filter(([name]) => name !== "authorization")), body: [...call.body] });
 const builtOf = (built: { method: string; url: string; headers: Record<string, string>; body?: string }) => ({ method: built.method, url: built.url, headers: Object.fromEntries(Object.entries(built.headers).map(([name, value]) => [name.toLowerCase(), value])), body: [...new TextEncoder().encode(built.body ?? "")] });
 
-const kits: GoogleKit[] = [];
+const kits: { stop(): Promise<void> }[] = [];
 afterEach(async () => { for (const kit of kits.splice(0)) await kit.stop(); });
 
 /** How each bundled connector plugin is driven here: its kind, its provider faked, and the follow-ups each write declares. */
 const PLUGINS: Record<string, () => Promise<void>> = {
+  // Microsoft To Do: each change one request to Graph, with no follow-up.
+  microsoft: async () => {
+    const k = await microsoftKit();
+    kits.push(k);
+    const connection = await k.connect("auto");
+    const kind = k.kind();
+    k.microsoft.api = (request) => (request.method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ id: "done-1" }));
+    const writes = kind.described!.approvals;
+    // Every write operation it declares has its approval here (none forgotten, none extra).
+    expect(writes.map((each) => each.id).sort()).toEqual(kind.described!.operations.filter((each) => each.access !== "read").map((each) => each.id).sort());
+    for (const descriptor of writes) {
+      const samples = (MICROSOFT_SAMPLES as Record<string, unknown[]>)[descriptor.id]!;
+      for (const [index, params] of samples.entries()) {
+        const content = descriptor.content.parse(params);
+        const seed = sampleSeed(descriptor.id, index);
+        const built = frozenRequest(plainRequest(descriptor.request(content, seed, []))) as { method: string; url: string; headers: Record<string, string>; body?: string };
+        const context: ApprovalContext = { id: seed, house: "home", agent: "alice", connection, accountId: "account-1", account: "account-1@example.com" };
+        const before = k.microsoft.calls.length;
+        const run = kind.execute(() => kind.contribution!.write.execute(context, content, [], built, new AbortController().signal), 30_000);
+        if ("off" in run) throw new Error("Microsoft To Do is off");
+        await run.promise;
+        const [first, ...rest] = k.microsoft.calls.slice(before);
+        const name = `${descriptor.id}#${index}`;
+        // The first request on the wire is the one built, byte for byte; its token was the connection's own.
+        expect({ name, wire: wireOf(first!) }).toEqual({ name, wire: builtOf(built) });
+        expect(first!.headers.authorization).toBe("Bearer private-access");
+        // No follow-up: nothing else went out.
+        expect({ name, followUps: rest.map((call) => `${call.method} ${call.url}`) }).toEqual({ name, followUps: [] });
+        expect(new URL(first!.url).host).toBe("graph.microsoft.com");
+      }
+    }
+  },
   google: async () => {
     const k = await googleKit();
     kits.push(k);
