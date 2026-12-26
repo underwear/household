@@ -1,5 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { cpSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runConnectors } from "../../src/cli/connectors";
 import type { DashboardLink } from "../../src/app/daemon";
@@ -8,7 +8,21 @@ import { callControl } from "../../src/infra/control-socket";
 import type { PluginContext } from "../../src/core/plugin";
 import { waitFor } from "../helpers";
 import { LedgerService, ledgerBundled, type LedgerOptions } from "../plugins/fixture-connector";
-import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { FAKE_HARNESS, FIXTURE, FIXTURE_CONNECTION, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { bundledFiles } from "../../src/app/plugins";
+import { VERSION } from "../../src/app/version";
+import { pinOf } from "../../src/core/approval-records";
+import { pluginsDir } from "../../src/app/plugin-host";
+import { digestPluginFolder } from "../../src/infra/plugin-sources";
+import { localPlugin } from "./plugins-gate-fixture";
+import { CONNECTOR_MARK } from "../../src/core/connector-lists";
+import { connectorRecordFindings } from "../../src/app/doctor";
+import type { StatusReport } from "../../src/app/daemon";
+import { expectOlderReadersBindNoBot, unmarked } from "./connector-list-fixtures";
+import {
+  A, B, DRAFT_LOCK, MAIL_CONNECTION, MICROSOFT_CONNECTION, SECOND, SLACK_CONNECTION, SLACK_TOKEN, WAITING, WHATSAPP_CONNECTION,
+  asOlder, bindingsOf, connectorGate, failClosed, incarnationOf, listOf, rawListOf, recordOf, S, WAIT as GATE_WAIT, type ConnectorGate,
+} from "./plugins-gate-p4-connector-fixture";
 
 /*
  * The step-4 gate's connector rows (p4-design.md §11), as P4.5 brings them: "Connect flows", through core's frame over
@@ -273,4 +287,378 @@ test("Connect flows: a form's secret quoted by the plugin's failure reaches neit
       expect([submitEcho, f.lines.join("\n").includes(key)]).toEqual([submitEcho, false]);
     } finally { log.mockRestore(); await daemon.stop(); }
   }
+}, 60_000);
+
+/*
+ * The moved connectors' rows (P4.11b), on the connector seed (plugins-gate-p4-connector-fixture.ts): Google, the Slack
+ * connector and Microsoft To Do as Household ships them (bundled plugins) over fakes of their providers, Email and
+ * WhatsApp core-side, over what Household 0.21 left.
+ */
+
+/** What a read's answer says first: what came back is the provider's, not the owner's. */
+const READ = '\\"trust\\":\\"external\\"';
+const gates: { stop(): Promise<void> }[] = [];
+afterEach(async () => { for (const daemon of gates.splice(0)) await daemon.stop().catch(() => undefined); });
+/** Starts `g`'s daemon, stopped after the test whatever happens. */
+async function run(g: ConnectorGate, extra?: Parameters<ConnectorGate["start"]>[0]) {
+  const daemon = await g.start(extra);
+  let stopped = false;
+  const handle = { ...daemon, stop: async () => { if (stopped) return; stopped = true; await daemon.stop(); } };
+  gates.push(handle);
+  return handle;
+}
+
+test("Adoption: the first start takes every list in: each connection's bots, with their incarnations, and its access as 0.21 had them; every entry fail-closed with the mark, its tokens and every other field byte-equal; main's waiting changes carried over, each pinned now; the bots use what they were given and nothing else", async () => {
+  const g = await connectorGate();
+  const before = Object.fromEntries(["google", "slack", "microsoft", "mail", "whatsapp"].map((kind) => [kind, listOf(g.f, kind)]));
+  const daemon = await run(g);
+  const a = incarnationOf(g.f, A)!, b = incarnationOf(g.f, B)!;
+  expect([a, b].every(Boolean)).toBe(true);
+  // The records: each connection's bots as its list named them, at their incarnations; its access as 0.21 resolved it.
+  expect(bindingsOf(g.f, "google").sort((x, y) => x.connection.localeCompare(y.connection))).toEqual([FIXTURE_CONNECTION, SECOND].sort().map((connection) => ({ connection, pets: [{ name: A, incarnation: a }], writePolicy: "approval" })));
+  expect(bindingsOf(g.f, "slack")).toEqual([{ connection: SLACK_CONNECTION, pets: [{ name: B, incarnation: b }], writePolicy: "auto" }]);
+  expect(bindingsOf(g.f, "microsoft")).toEqual([{ connection: MICROSOFT_CONNECTION, pets: [{ name: A, incarnation: a }], writePolicy: "auto" }]);
+  expect(bindingsOf(g.f, "mail")).toEqual([{ connection: MAIL_CONNECTION, pets: [{ name: B, incarnation: b }], writePolicy: "approval", fields: { sendPolicy: "approval", allowManage: false, revision: "r1" } }]);
+  expect(bindingsOf(g.f, "whatsapp")).toEqual([{ connection: WHATSAPP_CONNECTION, pets: [{ name: A, incarnation: a }], writePolicy: "disabled" }]);
+  // The lists: every entry fail-closed with the mark, every other field (the tokens among them) byte-equal.
+  for (const kind of Object.keys(before)) expect([kind, listOf(g.f, kind)]).toEqual([kind, before[kind]!.map((entry) => failClosed(entry, kind))]);
+  // Main's changes: still waiting, each pinned now to the bundled Google's build; the draft's lock byte-equal.
+  for (const id of Object.values(WAITING)) {
+    const record = recordOf(g.f, id);
+    expect([id, record.state, pinOf(record.data)?.plugin, pinOf(record.data)?.build]).toEqual([id, "pending", "google", `bundled:${VERSION}+${bundledFiles("google")}`]);
+  }
+  expect(recordOf(g.f, WAITING.draft).lockKey).toBe(DRAFT_LOCK);
+  // The bots: A reads Google and To Do, B Slack; neither the other's, nor S's own (a sideworker uses its parent's).
+  expect((await g.request(A, "google", FIXTURE_CONNECTION, "gmail.messages.list")).text).toContain(READ);
+  expect((await g.request(A, "microsoft", MICROSOFT_CONNECTION, "todo.lists.list")).text).toContain(READ);
+  expect((await g.request(B, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" })).text).toContain(READ);
+  expect((await g.request(B, "google", FIXTURE_CONNECTION, "gmail.messages.list")).text).toContain("unavailable");
+  expect((await g.request(A, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" })).text).toContain("unavailable");
+  expect(g.providers.slack.calls.filter((call) => call.headers.authorization === `Bearer ${SLACK_TOKEN}`).length).toBeGreaterThan(0);
+  await daemon.stop();
+}, 60_000);
+
+/** The workspace's agents as older Households place them: what their readers bind. */
+const PLACED = [{ name: A }, { name: B }, { name: S, sideworker: { parent: A } }];
+const KINDS = ["google", "slack", "microsoft", "mail", "whatsapp"] as const;
+/** Household 0.21's and 0.20's readers over every list as stored: no throw, no agent bound. */
+const olderReadersBindNoBot = (g: ConnectorGate) => g.f.read((store) => { for (const kind of KINDS) expectOlderReadersBindNoBot(store, kind, PLACED); });
+/** A list rewritten as Household 0.21 would (between runs): `edit` maps its entries. */
+const editList = (g: ConnectorGate, kind: string, edit: (list: Record<string, unknown>[]) => Record<string, unknown>[]) =>
+  asOlder(g.f, (db) => db.run("UPDATE state SET value = ? WHERE key = ?", [JSON.stringify(edit(listOf(g.f, kind))), `house.connectors.${kind}.v1`]));
+const byConnection = <T extends { connection: string }>(rows: T[]) => rows.sort((x, y) => x.connection.localeCompare(y.connection));
+/** What the last start took in, said in status (and doctor). */
+const records = async (g: ConnectorGate) => (await callControl<StatusReport>(g.f.paths.socket, "/status"))!.connectorRecords;
+
+test("H2: downgrade, re-create, upgrade: 0.21's readers bind no bot; A deleted and made again in 0.21, the new A is refused by Google and To Do, nothing of the old one's access inherited", async () => {
+  const g = await connectorGate();
+  let daemon = await run(g);
+  const old = incarnationOf(g.f, A)!;
+  await daemon.stop();
+  // Downgraded: 0.21's (and 0.20's) readers over what this one left bind no one.
+  olderReadersBindNoBot(g);
+  // In 0.21: A deleted (its incarnation retired; its forgetBot finds no real name in the marks) and made again.
+  g.f.read((store) => { store.incarnations.retire(old); store.incarnations.ensure(FIXTURE.house, A, "bot"); });
+  const remade = incarnationOf(g.f, A)!;
+  expect(remade).not.toBe(old);
+  daemon = await run(g);
+  expect(incarnationOf(g.f, A)).toBe(remade);
+  // The records still name the old A: the new one may use nothing of it.
+  expect(byConnection(bindingsOf(g.f, "google")).map((row) => row.pets)).toEqual([[{ name: A, incarnation: old }], [{ name: A, incarnation: old }]]);
+  expect((await g.request(A, "google", FIXTURE_CONNECTION, "gmail.messages.list")).text).toContain("unavailable");
+  expect((await g.request(A, "microsoft", MICROSOFT_CONNECTION, "todo.lists.list")).text).toContain("unavailable");
+  expect((await g.call(A, "household_connectors_google_accounts", {})).text).not.toContain(FIXTURE_CONNECTION);
+  // B's own, untouched, still works.
+  expect((await g.request(B, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" })).text).toContain(READ);
+  await daemon.stop();
+}, 60_000);
+
+test("H2: downgrade, narrow, upgrade: 0.21's choice of [B] with Ask me first is the records'; of none, no bots; a disconnect drops the binding and cancels what waited on it; an untouched entry keeps the records' binding, a v0.22 choice included", async () => {
+  const g = await connectorGate();
+  let daemon = await run(g);
+  // A choice made in this version (To Do shared with A and B, Ask me first): the records', its entry fail-closed.
+  expect((await g.access("microsoft", MICROSOFT_CONNECTION, [A, B], "approval"))!.status).toBe(200);
+  const a = incarnationOf(g.f, A)!, b = incarnationOf(g.f, B)!;
+  await daemon.stop();
+  // In 0.21: Google's first account given to B with Ask me first, Slack's to none, Google's second disconnected; To Do untouched.
+  editList(g, "google", (list) => list.filter((entry) => entry.id !== SECOND).map((entry) => ({ ...entry, pets: [B], writePolicy: "approval" })));
+  editList(g, "slack", (list) => list.map((entry) => ({ ...entry, pets: [] })));
+  daemon = await run(g);
+  expect(bindingsOf(g.f, "google")).toEqual([{ connection: FIXTURE_CONNECTION, pets: [{ name: B, incarnation: b }], writePolicy: "approval" }]);
+  expect(bindingsOf(g.f, "slack")).toEqual([{ connection: SLACK_CONNECTION, pets: [], writePolicy: "disabled" }]);
+  expect(bindingsOf(g.f, "microsoft")).toEqual([{ connection: MICROSOFT_CONNECTION, pets: [{ name: A, incarnation: a }, { name: B, incarnation: b }], writePolicy: "approval" }]);
+  // What waited on the disconnected account is cancelled; on the other, it waits on.
+  await waitFor(() => recordOf(g.f, WAITING.upload).state === "cancelled" && recordOf(g.f, WAITING.event).state === "cancelled", GATE_WAIT);
+  expect([recordOf(g.f, WAITING.email).state, recordOf(g.f, WAITING.draft).state]).toEqual(["pending", "pending"]);
+  // The bots: B reads Google now, A no longer; nobody reads Slack.
+  expect((await g.request(B, "google", FIXTURE_CONNECTION, "gmail.messages.list")).text).toContain(READ);
+  expect((await g.request(A, "google", FIXTURE_CONNECTION, "gmail.messages.list")).text).toContain("unavailable");
+  expect((await g.request(B, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" })).text).toContain("unavailable");
+  // Each list fail-closed again.
+  expect(listOf(g.f, "google").map((entry) => [entry.pets, entry.writePolicy])).toEqual([[[CONNECTOR_MARK], "disabled"]]);
+  await daemon.stop();
+}, 60_000);
+
+test("H2: mark in 0.21's deletion: 0.21 removed a workspace with a marked connection, planning a deletion for the mark; this one resumes it without error, skipping it as no bot's name; nothing else is touched", async () => {
+  const g = await connectorGate();
+  let daemon = await run(g);
+  const a = incarnationOf(g.f, A);
+  await daemon.stop();
+  // In 0.21: workspace `gone` (a Google account of its, fail-closed by this one) removed: its Google forgot the account,
+  // and its `removeWorkspace` persisted a deletion for each name its connectors bound (`leftNames`): the mark among them.
+  g.f.read((store) => store.set("deletions.v1", JSON.stringify([{ id: "0123456789abcdef", house: "gone", pet: CONNECTOR_MARK, reason: "workspace", role: "bot", at: 1, phase: "asked", files: "delete" }])));
+  daemon = await run(g);
+  await waitFor(() => g.f.read((store) => store.get("deletions.v1")) === "[]", GATE_WAIT);
+  expect(g.lines.filter((line) => line.includes("names no bot"))).toHaveLength(1);
+  expect(g.lines.filter((line) => /error/i.test(line) && line.includes(CONNECTOR_MARK))).toEqual([]);
+  expect(g.f.runtime.calls.filter((each) => each.includes("bots are chosen"))).toEqual([]);
+  // This workspace's connections and bots as they were.
+  expect(listOf(g.f, "google").map((entry) => entry.id).sort()).toEqual([FIXTURE_CONNECTION, SECOND].sort());
+  expect(incarnationOf(g.f, A)).toBe(a);
+  expect((await g.request(A, "google", FIXTURE_CONNECTION, "gmail.messages.list")).text).toContain(READ);
+  await daemon.stop();
+}, 60_000);
+
+test("H2: unreadable or missing lists: a list made unreadable changes nothing (no binding deleted, no change cancelled) and doctor warns; a missing one with records of its kind drops them and cancels their changes; missing with none, nothing", async () => {
+  const g = await connectorGate();
+  let daemon = await run(g);
+  const google = byConnection(bindingsOf(g.f, "google"));
+  await daemon.stop();
+  asOlder(g.f, (db) => db.run("UPDATE state SET value = '[{\"id\": broken' WHERE key = 'house.connectors.google.v1'"));
+  // WhatsApp's list gone, and no records of it either (none bound since): nothing to do.
+  asOlder(g.f, (db) => { db.run("DELETE FROM state WHERE key = 'house.connectors.whatsapp.v1'"); db.run("DELETE FROM connector_bindings WHERE provider = 'whatsapp'"); });
+  daemon = await run(g);
+  expect(byConnection(bindingsOf(g.f, "google"))).toEqual(google);
+  for (const id of Object.values(WAITING)) expect([id, recordOf(g.f, id).state]).toEqual([id, "pending"]);
+  const status = (await callControl<StatusReport>(g.f.paths.socket, "/status"))!;
+  expect(connectorRecordFindings(status)).toContainEqual(expect.objectContaining({ warning: true, text: expect.stringContaining("the Google connections' list can't be read") }));
+  expect(rawListOf(g.f, "google")).toBe('[{"id": broken');
+  expect(bindingsOf(g.f, "whatsapp")).toEqual([]);
+  expect(g.lines.filter((line) => line.includes("connector WhatsApp: a connection gone"))).toEqual([]);
+  await daemon.stop();
+  // Google's list gone while its records hold two connections: every binding of it goes, and what waited on them.
+  asOlder(g.f, (db) => db.run("DELETE FROM state WHERE key = 'house.connectors.google.v1'"));
+  daemon = await run(g);
+  expect(bindingsOf(g.f, "google")).toEqual([]);
+  await waitFor(() => Object.values(WAITING).every((id) => recordOf(g.f, id).state === "cancelled"), GATE_WAIT);
+  expect(bindingsOf(g.f, "slack")).toHaveLength(1);
+  await daemon.stop();
+}, 90_000);
+
+test("H2: only binding fields: 0.21 refreshing a token, marking a connection for reconnecting and changing Email's folders on marked entries leaves them untouched: nothing taken in, the records hold", async () => {
+  const g = await connectorGate();
+  let daemon = await run(g);
+  expect((await g.access("google", FIXTURE_CONNECTION, [A, B], "auto"))!.status).toBe(200);
+  const before = Object.fromEntries(KINDS.map((kind) => [kind, byConnection(bindingsOf(g.f, kind))]));
+  await daemon.stop();
+  editList(g, "google", (list) => list.map((entry) => ({ ...entry, accessToken: "refreshed-in-0.21", expiresAt: Date.now() + 3_600_000 })));
+  editList(g, "microsoft", (list) => list.map((entry) => ({ ...entry, needsReconnect: true })));
+  editList(g, "mail", (list) => list.map((entry) => ({ ...entry, draftsFolder: "Entwürfe", trashFolder: "Papierkorb" })));
+  daemon = await run(g);
+  expect(Object.fromEntries(KINDS.map((kind) => [kind, byConnection(bindingsOf(g.f, kind))]))).toEqual(before);
+  expect((await records(g))?.notes ?? []).toEqual([]);
+  expect(listOf(g.f, "google")[0]).toMatchObject({ accessToken: "refreshed-in-0.21", pets: [CONNECTOR_MARK] });
+  expect((await g.request(B, "google", FIXTURE_CONNECTION, "gmail.messages.list")).text).toContain(READ);
+  await daemon.stop();
+}, 60_000);
+
+test("H2: bot without an incarnation: a bot configured but never placed, bound in 0.21, is stamped as re-adoption takes it in (its incarnation made then), and keeps its binding as it is placed", async () => {
+  const g = await connectorGate();
+  let daemon = await run(g);
+  await daemon.stop();
+  // Added while Household 0.21 ran, and bound there before it was ever started: no incarnation of it anywhere.
+  await g.f.config.addPet(FIXTURE.house, "third", { title: "Third", agent: FAKE_HARNESS, key: "fake" });
+  expect(incarnationOf(g.f, "third")).toBeUndefined();
+  editList(g, "microsoft", (list) => list.map((entry) => ({ ...entry, pets: ["third"], writePolicy: "auto" })));
+  daemon = await run(g);
+  await waitFor(() => g.f.gateway.policy.tokens.some((entry) => entry.pet === "third"), GATE_WAIT);
+  const third = incarnationOf(g.f, "third");
+  expect(third).toBeDefined();
+  expect(bindingsOf(g.f, "microsoft")).toEqual([{ connection: MICROSOFT_CONNECTION, pets: [{ name: "third", incarnation: third! }], writePolicy: "auto" }]);
+  expect((await g.request("third", "microsoft", MICROSOFT_CONNECTION, "todo.lists.list")).text).toContain(READ);
+  expect((await g.request(A, "microsoft", MICROSOFT_CONNECTION, "todo.lists.list")).text).toContain("unavailable");
+  await daemon.stop();
+}, 60_000);
+
+/** The owner signs in to Google in the admin (a signed-in browser), Google's page answering at once: the flow's answer. */
+async function googleSignIn(g: ConnectorGate, pets: string[], writePolicy: string, reconnects?: string) {
+  const { origin, cookie } = await g.browser();
+  const begun = await fetch(`${origin}/api/houses/${FIXTURE.house}/connectors/google/flows`, { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify({ flow: "oauth", fields: { services: ["gmail", "drive", "calendar"] }, pets, writePolicy, ...(reconnects ? { reconnects } : {}) }) });
+  expect(begun.status).toBe(200);
+  const page = new URL(((await begun.json()) as { url: string }).url);
+  const back = await fetch(`${page.searchParams.get("redirect_uri")}?code=gate-code&state=${page.searchParams.get("state")}`, { redirect: "manual", headers: { cookie: cookieOf(begun.headers)! } });
+  expect(back.status).toBe(303);
+}
+
+/** A WhatsApp phone paired in the admin, its fake client opening as the phone approves: the new connection's id. */
+async function whatsappPair(g: ConnectorGate, pets: string[], connection?: string) {
+  const begun = (await g.f.api("POST", `/api/houses/${FIXTURE.house}/connectors/whatsapp/pair`, { pets, name: "Work phone", ...(connection ? { connection } : {}) }))!.body as { id: string };
+  const client = g.whatsapp.clients.at(-1)!;
+  client.events.qr("2@gate-qr");
+  client.events.open({ jid: "15550002222@s.whatsapp.net", phone: "15550002222", name: "Gate" });
+  client.events.status("online");
+  const polled = (await g.f.api("POST", `/api/houses/${FIXTURE.house}/connectors/whatsapp/poll`, { id: begun.id }))!.body as { status: string; connection: string };
+  expect(polled.status).toBe("connected");
+  return polled.connection;
+}
+
+/**
+ * Every writer of the lists in this version, one after another, 0.21's and 0.20's readers run over all five lists after
+ * each: a new connection of every kind (Google's sign-in, Slack's token, To Do's code, Email's server, WhatsApp's
+ * pairing), a reconnect, an access edit of each kind, and a refresh of Google's and Slack's tokens.
+ */
+async function everyWriter(g: ConnectorGate, after: (what: string) => void) {
+  g.providers.google.subject = "gate-new-subject";
+  await googleSignIn(g, [A], "approval");
+  after("Google connected");
+  g.providers.slack.identities.set("xoxp-gate-second-token", { ok: true, team_id: "T999", team: "Work", user_id: "U999", user: "igor" });
+  const slack = (await g.f.api("POST", `/api/houses/${FIXTURE.house}/connectors/slack/flows`, { flow: "form", fields: { token: "xoxp-gate-second-token" }, pets: [B], writePolicy: "auto" }))!;
+  expect(slack.body).toMatchObject({ status: "connected" });
+  after("Slack connected");
+  g.providers.microsoft.identity = "account-2";
+  const device = (await g.f.api("POST", `/api/houses/${FIXTURE.house}/connectors/microsoft/flows`, { flow: "device", pets: [A], writePolicy: "auto" }))!.body as { id: string };
+  await waitFor(() => bindingsOf(g.f, "microsoft").length === 2, GATE_WAIT);
+  expect((await g.f.api("GET", `/api/houses/${FIXTURE.house}/connectors/microsoft/flows/${device.id}`))!.body).toMatchObject({ status: "connected" });
+  after("To Do connected");
+  const mail = (await g.f.api("POST", `/api/houses/${FIXTURE.house}/connectors/mail`, { title: "Work mail", email: "work@example.org", displayName: "Work", imap: { host: "127.0.0.1", port: 1, security: "tls", username: "work", password: "gate-second-imap-password" }, smtp: { host: "127.0.0.1", port: 2, security: "tls", username: "work", password: "gate-second-smtp-password" }, sendPolicy: "approval", sentFolder: "Sent", pets: [B] }))!;
+  expect([mail.status, mail.body]).toEqual([200, expect.anything()]);
+  after("Email connected");
+  await whatsappPair(g, [A]);
+  after("WhatsApp paired");
+  // A reconnect of Google's first account (the same account signed in again).
+  g.providers.google.subject = "fixture-subject";
+  await googleSignIn(g, [A], "approval", FIXTURE_CONNECTION);
+  // Its binding moved to the connection the sign-in made.
+  const google = listOf(g.f, "google").find((entry) => entry.subject === "fixture-subject")!.id as string;
+  expect(google).not.toBe(FIXTURE_CONNECTION);
+  after("Google reconnected");
+  // An access edit of each kind.
+  for (const [kind, connection] of [["google", google], ["slack", SLACK_CONNECTION], ["microsoft", MICROSOFT_CONNECTION], ["mail", MAIL_CONNECTION], ["whatsapp", WHATSAPP_CONNECTION]] as const) {
+    expect([kind, (await g.access(kind, connection, [A, B], "approval"))!.status]).toEqual([kind, 200]);
+  }
+  after("access edited");
+  // A refresh of Google's and of Slack's tokens (each expired: the next read refreshes it).
+  editLive(g, "google", (entry) => (entry.id === google ? { ...entry, expiresAt: 0 } : entry));
+  editLive(g, "slack", (entry) => (entry.id === SLACK_CONNECTION ? { ...entry, expiresAt: 1 } : entry));
+  const refreshes = [g.providers.google.refreshes, g.providers.slack.refreshes];
+  expect((await g.request(A, "google", google, "gmail.messages.list")).text).toContain(READ);
+  expect((await g.request(B, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" })).text).toContain(READ);
+  expect([g.providers.google.refreshes, g.providers.slack.refreshes]).toEqual([refreshes[0]! + 1, refreshes[1]! + 1]);
+  after("tokens refreshed");
+}
+/** An entry of a list changed while Household runs, as a write of its own would leave it (its fields only, never its bots). */
+const editLive = (g: ConnectorGate, kind: string, edit: (entry: Record<string, unknown>) => Record<string, unknown>) =>
+  g.f.read((store) => store.set(`house.connectors.${kind}.v1`, JSON.stringify(listOf(g.f, kind).map(edit))));
+
+test("M6: shape: after a new connection of every kind, a reconnect, an access edit and a refresh, 0.21's and 0.20's readers of all five lists neither throw nor bind any agent", async () => {
+  const g = await connectorGate();
+  const daemon = await run(g);
+  const checked: string[] = [];
+  await everyWriter(g, (what) => { olderReadersBindNoBot(g); checked.push(what); });
+  expect(checked).toEqual(["Google connected", "Slack connected", "To Do connected", "Email connected", "WhatsApp paired", "Google reconnected", "access edited", "tokens refreshed"]);
+  // Each kind's seeded connections and the one made (Google's first reconnected in place of itself).
+  for (const kind of KINDS) expect([kind, listOf(g.f, kind).length]).toEqual([kind, kind === "google" ? 3 : 2]);
+  await daemon.stop();
+}, 90_000);
+
+test("N1: every writer guarded: every binding made in this version (each kind's connect, plugin and core-side) is kept across a restart; a core-side writer made to write real names throws and writes nothing; a plugin's ctx.kv.set of real names on its legacy list is refused", async () => {
+  const g = await connectorGate();
+  let daemon = await run(g);
+  await everyWriter(g, () => {});
+  const made = Object.fromEntries(KINDS.map((kind) => [kind, byConnection(bindingsOf(g.f, kind))]));
+  for (const kind of KINDS) expect([kind, made[kind]!.length]).toEqual([kind, kind === "google" ? 3 : 2]);
+  await daemon.stop();
+  daemon = await run(g);
+  expect(Object.fromEntries(KINDS.map((kind) => [kind, byConnection(bindingsOf(g.f, kind))]))).toEqual(made);
+  expect((await records(g))?.notes ?? []).toEqual([]);
+  // Email (core-side): its list as an older Household would leave it, naming bots; its next write (a reload's) throws,
+  // nothing written: Email not working until it is fixed, said so.
+  const raw = g.f.read((store) => unmarked(store, "mail", [B]));
+  const seen = g.lines.length;
+  await g.f.reload();
+  expect(rawListOf(g.f, "mail")).toBe(raw);
+  expect(g.lines.slice(seen).filter((line) => line.includes("Household was about to store the bots or access of a mail connection in its list (an entry names bots); nothing was written"))).not.toEqual([]);
+  // A plugin writing its legacy list with a bot's name: refused, nothing written.
+  const before = rawListOf(g.f, "google");
+  const ctx = g.contexts.get("google")!.at(-1)!;
+  expect(() => ctx.kv!.set("house.connectors.google.v1", JSON.stringify(listOf(g.f, "google").map((entry) => ({ ...entry, pets: [A] }))))).toThrow();
+  expect(rawListOf(g.f, "google")).toBe(before);
+  await daemon.stop();
+}, 90_000);
+
+/** The owner approves a waiting change in the admin (as soon as it can be decided). */
+async function approve(g: ConnectorGate, id: string) {
+  let answer: Awaited<ReturnType<HouseholdFixture["api"]>>;
+  await waitFor(() => recordOf(g.f, id).state === "pending", GATE_WAIT);
+  const decide = async () => (answer = await g.f.api("POST", `/api/approvals/${id}/decision`, { decision: "approve", fingerprint: recordOf(g.f, id).fingerprint }));
+  for (let tries = 0; (await decide())!.status === 409 && tries < 100; tries++) await new Promise((resolve) => setTimeout(resolve, 50));
+  return answer!;
+}
+
+/** B emails through its Email connection (Ask me first): the owner approves it; what Email's transport was asked to send. */
+async function emailThroughMail(g: ConnectorGate, id: string) {
+  const mails = () => g.f.read((store) => store.approvals.list().filter((each) => each.provider === "connector:mail" && each.agent === B));
+  const before = new Set(mails().map((each) => each.id));
+  const sending = g.call(B, "household_connectors_mail_send_message", { connection: MAIL_CONNECTION, clientRequestId: id, to: ["ann@example.test"], subject: "Gate", text: "Sent by Email." });
+  await waitFor(() => mails().some((each) => !before.has(each.id) && each.state === "pending"), GATE_WAIT);
+  const record = mails().find((each) => !before.has(each.id))!;
+  expect((await approve(g, record.id))!.status).toBe(200);
+  expect((await sending).text).toContain("sent");
+  return g.mail.asked.filter((each) => each.operation === "send");
+}
+
+test("H1: reserved kinds: a local plugin claiming connector mail, whatsapp, write, a kind Household keeps waiting changes of, or a bundled plugin's kind is refused at add; one recorded before is failed at load; Email's executor is still Email's", async () => {
+  const g = await connectorGate();
+  // A kind no plugin owns that Household keeps a change of (an older Household's).
+  asOlder(g.f, (db) => {
+    db.run("CREATE TEMP TABLE kept AS SELECT * FROM approvals WHERE id = ?", [WAITING.email]);
+    db.run("UPDATE kept SET id = 'cal-legacy-0000', provider = 'connector:cal', idempotency_key = idempotency_key || '-cal', lock_key = NULL, state = 'cancelled'");
+    db.run("INSERT INTO approvals SELECT * FROM kept");
+  });
+  const daemon = await run(g);
+  const claim = (id: string, kinds: string[]) => localPlugin(id, "export const activate = () => ({ connectors: [] });\n", { grants: ["connector"], provides: { connectors: kinds } });
+  for (const [id, kinds, words] of [
+    ["jmap", ["mail"], "the connector kind mail is Household's own"],
+    ["chats", ["whatsapp"], "the connector kind whatsapp is Household's own"],
+    ["writer", ["write"], "write"],
+    ["calendar", ["cal"], "the connector kind cal is taken: Household keeps its accounts or waiting changes"],
+    ["gmail", ["google"], "the connector kind google is plugin Google's"],
+  ] as const) {
+    const added = (await g.f.api("POST", "/api/plugins", { folder: claim(id, [...kinds]) }))!;
+    expect([id, added.status, JSON.stringify(added.body)]).toEqual([id, 400, expect.stringContaining(words)]);
+  }
+  expect((await g.plugins()).map((each) => each.id)).not.toContain("jmap");
+  // B's email still goes through Email's own executor, once approved.
+  expect(await emailThroughMail(g, "gate-h1-mail")).toHaveLength(1);
+  await daemon.stop();
+  // Recorded before kinds were claimed (an older Household's rows), each is failed as Household loads it, with why.
+  for (const [id, kinds] of [["jmap", ["mail"]], ["calendar", ["cal"]]] as const) {
+    const folder = join(pluginsDir(g.f.paths.stateDir), id);
+    cpSync(claim(id, [...kinds]), folder, { recursive: true });
+    g.f.read((store) => store.plugins.put({ id, version: "1.0.0", digest: digestPluginFolder(folder), grants: ["connector"], override: false, addedAt: 1 }));
+  }
+  const again = await run(g);
+  const listed = await g.plugins();
+  expect(listed.find((each) => each.id === "jmap")).toMatchObject({ state: "failed", reason: expect.stringContaining("the connector kind mail is Household's own") });
+  expect(listed.find((each) => each.id === "calendar")).toMatchObject({ state: "failed", reason: expect.stringContaining("the connector kind cal is taken") });
+  expect(await emailThroughMail(g, "gate-h1-mail-2")).toHaveLength(2);
+  await again.stop();
+}, 90_000);
+
+test("Zero plugins: none bundled, Household runs as without plugins; Email works core-side, its binding read from Household's records (B's, Ask me first); no bot can use the plugins' connections, whose records are kept", async () => {
+  const g = await connectorGate();
+  let daemon = await run(g);
+  await daemon.stop();
+  daemon = await run(g, { bundled: [] });
+  expect(await g.plugins()).toEqual([]);
+  expect((await callControl<StatusReport>(g.f.paths.socket, "/status"))!.state).toBe("running");
+  // Email: B's account, its access as the records hold it; A has none.
+  expect((await g.call(B, "household_connectors_mail_accounts", {})).text).toContain(MAIL_CONNECTION);
+  expect((await g.call(A, "household_connectors_mail_accounts", {})).text).not.toContain(MAIL_CONNECTION);
+  expect(await emailThroughMail(g, "gate-zero-mail")).toHaveLength(1);
+  // The connectors the admin lists: Household's own alone; no tool of Google's for any bot; its records kept.
+  expect(((await g.f.api("GET", `/api/houses/${FIXTURE.house}/connectors`))!.body as { kind: string }[]).map((each) => each.kind)).toEqual(["mail", "whatsapp"]);
+  expect((await g.call(A, "household_connectors_google_accounts", {})).text).toContain("unknown tool");
+  expect(byConnection(bindingsOf(g.f, "google")).map((row) => row.pets.map((pet) => pet.name))).toEqual([[A], [A]]);
+  await daemon.stop();
 }, 60_000);
