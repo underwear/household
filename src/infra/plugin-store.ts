@@ -32,6 +32,12 @@ export const PLUGIN_HOST_MIGRATIONS: readonly string[] = [
     incarnation TEXT NOT NULL, created_at INTEGER NOT NULL);
   CREATE INDEX turn_targets_bot ON turn_targets (house, bot);
   CREATE UNIQUE INDEX turn_targets_one ON turn_targets (plugin, house, bot, incarnation);`,
+  // What the agents did with scheduled turns while no one listened for their origin (its plugin off, failed, not on
+  // yet; the P5.4 review's H3): kept, bounded and cut as a TurnEvent carries them, until the plugin is next on, which is
+  // told them before its turns.afterDrain (infra/scheduled-turns.ts `replay`); a bot's deletion removes its messages'.
+  `CREATE TABLE turn_events_kept (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, message INTEGER NOT NULL, kind TEXT NOT NULL,
+    text TEXT, at TEXT NOT NULL);
+  CREATE INDEX turn_events_kept_origin ON turn_events_kept (origin, id);`,
 ];
 
 export const pluginHostMigrations = (): OwnerMigrations => ({ owner: PLUGIN_HOST_OWNER, migrations: PLUGIN_HOST_MIGRATIONS });

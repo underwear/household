@@ -15,7 +15,7 @@ import type { AdoptFrom, TurnTargetStore } from "../infra/turn-targets";
 export type TurnReadiness = "ready" | "waiting" | "gone";
 
 export interface TurnsDeps {
-  store: Pick<ScheduledTurns, "schedule" | "status" | "on">;
+  store: Pick<ScheduledTurns, "schedule" | "status" | "on" | "replay">;
   targets: Pick<TurnTargetStore, "issue" | "get" | "targetless">;
   /**
    * The bot's side (today's predicate, `daemon.ts`): `gone` unless it is configured with scheduled tasks (a bot, placed
@@ -89,6 +89,11 @@ export class Turns {
   /** `hear` told each turn event of `origin` after commit; a throw is `failed`'s. What stops it. */
   on(origin: MessageOrigin, hear: (event: TurnEvent) => void, failed?: (error: unknown) => void): () => void {
     return this.deps.store.on(origin, hear, failed);
+  }
+
+  /** The agents' events of `origin`'s turns kept while no one listened, told to its listeners now. How many. */
+  replay(origin: MessageOrigin): number {
+    return this.deps.store.replay(origin);
   }
 
   /** `plugin`'s target for `bot` of `house` at `incarnation` (idempotent). */

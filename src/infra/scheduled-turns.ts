@@ -27,6 +27,10 @@ const ERROR_MAX = 4000;
 const TOOL_MAX = 200;
 
 type Listener = { hear(event: TurnEvent): void; failed?(error: unknown): void };
+/** The most agent events kept for an origin no one listens to (`turn_events_kept`): the oldest go first past it. */
+const KEPT_MAX = 10_000;
+/** The origins of scheduled turns, whose agents' events are kept while no one listens: core's (`cron`). */
+const TURN_ORIGINS: readonly MessageOrigin[] = ["cron"];
 
 export class ScheduledTurns {
   private readonly listeners = new Map<MessageOrigin, Set<Listener>>();
@@ -38,6 +42,8 @@ export class ScheduledTurns {
     private readonly commits: AfterCommit,
     private readonly statuses: MessageStatusListeners,
     private readonly now: () => number = Date.now,
+    /** The origins of scheduled turns: their agents' events are kept while no one listens (`replay`). */
+    private readonly origins: readonly MessageOrigin[] = TURN_ORIGINS,
   ) {}
 
   /**
@@ -91,10 +97,56 @@ export class ScheduledTurns {
     const origins = this.originsOf(ids);
     for (const id of ids) {
       const origin = origins.get(id);
-      if (origin === undefined || !this.listeners.get(origin)?.size) continue;
-      const turn = { message: id, at, ...told } as TurnEvent;
-      this.commits.defer(() => this.emit(origin, turn));
+      if (origin === undefined) continue;
+      const turn = { message: id, at, ...told };
+      // No one listening (the origin's plugin off, failed, not on yet): kept for it, bounded, until it is next on.
+      if (!this.listeners.get(origin)?.size) {
+        if (this.origins.includes(origin)) this.keep(origin, turn);
+        continue;
+      }
+      this.commits.defer(() => this.emit(origin, turn as TurnEvent));
     }
+  }
+
+  /**
+   * Whether the table of kept events is there (plugin-host's, an optional owner: its step may have failed or be newer):
+   * without it nothing is kept, and nothing of a delivery or a deletion fails for it.
+   */
+  private keeps(): boolean {
+    this.keepsTable ??= this.db.query<{ one: number }, []>("SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = 'turn_events_kept'").get() !== null;
+    return this.keepsTable;
+  }
+  private keepsTable?: boolean;
+
+  /** The events kept of `bot` of `house`'s turns gone (its deletion, inside the records' transaction). */
+  forgetKept(house: string, bot: string): void {
+    if (this.keeps()) this.db.run("DELETE FROM turn_events_kept WHERE message IN (SELECT id FROM messages WHERE house = ? AND pet = ?)", [house, bot]);
+  }
+
+  private keep(origin: MessageOrigin, event: { message: number; kind: "started" | "finished" | "failed" | "tool-failed"; text?: string; at: string }): void {
+    if (!this.keeps()) return;
+    this.commits.run(() => {
+      this.db.run("INSERT INTO turn_events_kept (origin, message, kind, text, at) VALUES (?, ?, ?, ?, ?)", [origin, event.message, event.kind, event.text ?? null, event.at]);
+      this.db.run("DELETE FROM turn_events_kept WHERE origin = ?1 AND id <= (SELECT id FROM turn_events_kept WHERE origin = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)", [origin, KEPT_MAX]);
+    });
+  }
+
+  /**
+   * The agents' events of `origin`'s turns kept while no one listened, told now to its listeners in the order they came,
+   * each once (taken out as they are told); kept still when no one listens yet. How many were told.
+   */
+  replay(origin: MessageOrigin): number {
+    if (!this.listeners.get(origin)?.size || !this.keeps()) return 0;
+    const kept = this.commits.run(() => {
+      const rows = this.db.query<{ message: number; kind: string; text: string | null; at: string }, [string]>("SELECT message, kind, text, at FROM turn_events_kept WHERE origin = ? ORDER BY id").all(origin);
+      this.db.run("DELETE FROM turn_events_kept WHERE origin = ?", [origin]);
+      return rows;
+    });
+    for (const row of kept) {
+      const kind = row.kind as "started" | "finished" | "failed" | "tool-failed";
+      this.emit(origin, { message: row.message, kind, ...(row.text === null ? {} : { text: row.text }), at: row.at });
+    }
+    return kept.length;
   }
 
   /** The status changes of `origin`'s messages, followed once: each told after its transaction commits. */

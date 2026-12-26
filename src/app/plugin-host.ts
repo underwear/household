@@ -713,7 +713,7 @@ export interface PluginHostDeps {
    * Scheduled turns, core's side (app/turns.ts): what `ctx.turns` asks of core for a plugin with the registry grant
    * `bot-turns` and an origin Household's registry gives it. None: such a plugin fails as it is turned on.
    */
-  turns?: Pick<Turns, "ready" | "hasTurns" | "schedule" | "status" | "on" | "issue" | "resolve" | "adopt">;
+  turns?: Pick<Turns, "ready" | "hasTurns" | "schedule" | "status" | "on" | "issue" | "resolve" | "adopt" | "replay">;
   /** The household's timezone as applied now (`ctx.household.timezone`); UTC when not given. */
   timezone?(): string;
 }
@@ -2087,6 +2087,10 @@ export class PluginHost {
     // its unfinished runs, starting its scheduler; within the activation's time. Its origin stays held until it returned
     // (released just before it registers, below); a throw or a timeout fails it, the hold kept, nothing registered.
     if (copy.turns) {
+      // What its turns' agents did while it was off (their answers, failures, a failed tool), kept by core: told to its
+      // listeners now, before its afterDrain reconciles their statuses (P5.4 review, H3).
+      const origin = this.turnOriginOf(entry);
+      if (origin) { try { this.deps.turns?.replay(origin); } catch (error) { this.deps.log.error(`plugin ${entry.label}: its turns' events kept while it was off could not be told: ${reasonOf(error)}`); } }
       try {
         await timed(Promise.resolve().then(() => this.call(entry.id, gen, "turns.afterDrain", () => copy.turns!.afterDrain(), { record: (record) => { activation.afterDrain = record; } })), this.timeout("activate"), "turns.afterDrain did not finish within its time");
       } catch (error) {

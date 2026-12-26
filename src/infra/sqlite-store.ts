@@ -79,6 +79,7 @@ export const BOT_TABLES: Readonly<Record<string, string>> = {
   pet_memory_history: "its memory's history: deleted with it, by the same hook",
   chat_journal: "its journal, what its history tools read: deleted",
   inbox_event_pets: "the inbox events it was an audience of: no longer its (the events stay the workspace's)",
+  turn_events_kept: "what agents did with scheduled turns while no plugin listened for their origin (by message): its messages' deleted",
   turn_targets: "which bot plugins' scheduled turns are for (owner plugin-host, written by core alone): deleted, so a bot made again under its name never matches an old target; the start sweeps those of incarnations no longer live",
 };
 /** Tables with a column that names a bot or its place, that a bot's deletion keeps, and why. */
@@ -542,6 +543,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       this.db.run("UPDATE messages SET status = 'failed', updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", [house, pet]);
       for (const { id, origin, status } of failing) this.statuses.notify({ id, origin, from: status, to: "failed" });
       this.turnTargets.forget(house, pet, incarnation);
+      this.turns.forgetKept(house, pet);
       // Its rows in plugins' tables from before they were plugins, at once, whether the plugin is on or not: an older
       // Household reads them by name, and nothing of them is left pending for a later purge (P5.4 review, H1, H2).
       forgetLegacyBotRows(this.db, this.legacyBotRows, house, pet);

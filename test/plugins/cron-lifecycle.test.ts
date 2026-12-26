@@ -164,3 +164,30 @@ test("the re-enable order (N2), with the deletion's purge at once (P5.4 review H
   // adopt only inside afterDrain (or the host's adoption pass): from the plugin's own later code, it throws.
   expect(() => kit.ctx!.turns!.adopt(HOUSE, "b")).toThrow("only for");
 });
+
+test("a running task's answer, its failure and a failed Household tool while the plugin is off are kept by Household and reach its run once it is on again, across a restart (P5.4 review H3)", async () => {
+  const path = join(tempDir(), "household.db");
+  const kit = cronKit({ path });
+  await kit.start();
+  await create(kit, "a", ONCE);
+  kit.tick(60_000);
+  const id = kit.admitted[0]!.message.id;
+  kit.store.turnEvent([id], { kind: "prompt-accepted", text: "x", turn: 1 } as never);
+  kit.store.setStatus(id, "delivered");
+  await kit.set(false);
+  // While it is off: a Household tool fails in the turn, then the turn ends with its answer.
+  kit.store.turnEvent([id], { kind: "tool-finished", tool: "reply", failed: true, household: true } as never);
+  kit.store.turnEvent([id], { kind: "turn-finished", text: "All green.", turn: 1 } as never);
+  kit.store.setStatus(id, "answered");
+  await kit.host.stopAll();
+  kit.store.close();
+  // Restarted, on: told before its afterDrain reconciles; the history says what happened.
+  const again = cronKit({ path });
+  again.clock.now = kit.clock.now;
+  await again.start();
+  const run = (await again.api("GET", tasksAt("a"))).body.runs[0];
+  expect(run).toMatchObject({ message: id, status: "answered", result: "All green.", error: "reply failed", outcome: { label: "Done, a step failed", tone: "danger" } });
+  expect((await again.api("GET", tasksAt("a"))).body.events.map((event: { kind: string }) => event.kind)).toContain("tool-failed");
+  // Told once: nothing kept any more.
+  expect(raw(again).query<{ n: number }, []>("SELECT count(*) AS n FROM turn_events_kept").get()!.n).toBe(0);
+});
