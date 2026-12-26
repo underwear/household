@@ -4267,8 +4267,8 @@ test("a bot on a sign-in key with no token on this Household runs (its calls ref
     // Fail closed as before: placed, with no token for the gateway to put in.
     expect(report.pets.map(({ pet, state }) => `${pet} ${state}`)).toEqual(["sibling running", "chair running"]);
     expect(report.unavailable).toBeUndefined();
-    const line = "key mine (Claude sign-in): not signed in on this Household, so its bots (work/sibling) get no answers until it is signed in again (Settings → Keys in the admin)";
-    expect(report.signedOut).toEqual([{ key: "mine", label: "Claude sign-in", bots: ["work/sibling"] }]);
+    const line = "key mine (Claude sign-in): not signed in on this Household, so its bots (work/sibling) get no answers until it is signed in again: house key signin claude-signin mine, or Settings → Keys in the admin";
+    expect(report.signedOut).toEqual([{ key: "mine", label: "Claude sign-in", source: "claude-signin", bots: ["work/sibling"] }]);
     expect(signedOutLines(report)).toEqual([line]);
     const fine = async () => ({ ok: true, stdout: "", stderr: "" });
     const findings = await doctor({ paths, config: deps.config, agents: deps.agents, run: fine, msb: fine });
@@ -4285,9 +4285,12 @@ test("a sign-in's token withdrawn after its commit: said and listed at once; wit
   const sign = { in: true };
   // The keeper the last placement step started (the committed one, once that step is done): what it publishes now.
   let publish: (token: string | undefined) => Promise<void> = async () => {};
-  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => {
+  // Its keeper saying the sign-in has ended (`KeeperOptions.ended`).
+  let end: () => void = () => {};
+  const keepers = new Map([["tester", async ({ keys, onToken, ended }: KeeperOptions) => {
     for (const { name } of keys) await onToken(name, sign.in ? "token-of-the-sign-in" : undefined);
     publish = async (token) => { for (const { name } of keys) await onToken(name, token); };
+    end = () => { for (const { name } of keys) ended?.(name); };
     return { stop() {} };
   }]]);
   await config.createHouse("work");
@@ -4299,7 +4302,7 @@ test("a sign-in's token withdrawn after its commit: said and listed at once; wit
   const tokens = () => policyOf(paths).tokens.map(({ pet }) => pet);
   const withdrawn = () => lines.filter((line) => line.includes("key sub: token withdrawn: bots on key sub get no answers until it is renewed or signed in again"));
   const told = () => channels.get("work")!.calls.filter((line) => line.includes("Chair is unavailable: key <b>sub</b> (Claude sign-in) is not signed in"));
-  const listed = { key: "sub", label: "Claude sign-in", bots: ["work/chair"] };
+  const listed = { key: "sub", label: "Claude sign-in", source: "claude-signin", bots: ["work/chair"] };
   try {
     expect(tokens()).toEqual(["sibling", "chair"]);
     // Withdrawn, and back within the grace period (a refresh under way): said, listed meanwhile, and nothing else.
@@ -4327,7 +4330,13 @@ test("a sign-in's token withdrawn after its commit: said and listed at once; wit
     expect(report.unavailable?.map(({ pet, needs }) => `${pet}: ${needs}`)).toEqual(["chair: key"]);
     expect(report.signedOut).toEqual([listed]);
     expect(told()).toHaveLength(1);
+    expect(told()[0]).toContain("sign in again: <code>house key signin claude-signin sub</code>, or Settings → Keys in the admin.");
     expect(withdrawn()).toHaveLength(2);
+    // Its keeper says the sign-in has ended: status and doctor say so, with the command that signs it in again.
+    end();
+    const ended = (await status(paths.socket))!;
+    expect(ended.signedOut).toEqual([{ ...listed, ended: true }]);
+    expect(signedOutLines(ended)).toEqual(["key sub (Claude sign-in): its sign-in has ended, so its bots (work/chair) get no answers until it is signed in again: house key signin claude-signin sub, or Settings → Keys in the admin"]);
     // Back: placed again by itself, on the reload it asks for.
     sign.in = true;
     runtime.calls = [];
@@ -4405,7 +4414,7 @@ test("a sign-in its bots run without (Claude's) keeps them placed past the grace
     expect(channels.get("work")!.calls.some((line) => line.includes("is unavailable: key"))).toBe(false);
     expect(lines.some((line) => line.includes("key sub: token withdrawn"))).toBe(true);
     const report = (await status(paths.socket))!;
-    expect([report.unavailable, report.signedOut]).toEqual([undefined, [{ key: "sub", label: "Claude sign-in", bots: ["work/chair"] }]]);
+    expect([report.unavailable, report.signedOut]).toEqual([undefined, [{ key: "sub", label: "Claude sign-in", source: "claude-signin", bots: ["work/chair"] }]]);
     // Back: it answers again with no restart.
     await publish("token-back");
     expect((await status(paths.socket))!.signedOut).toBeUndefined();
