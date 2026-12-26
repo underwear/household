@@ -364,3 +364,76 @@ test("house doctor marks an off plugin's image so; a plugin folder Household doe
   expect(imageStatusLine(status!)).toEqual({ ok: false, text: "image of echo-harness: no image context: Household doesn't know where the folder of household-agent-echo-harness is, so it can't build or check it here" });
 });
 
+// ---- the A.7 rows rerun on Claude Code, a bundled plugin (P6.6) ----------------------------------------------------
+
+test("offline equals daemon on Claude Code: its keys' kinds, typed placeholders and sign-ins, setup, expected misses, placement and the config check, from its plugin on both sides", async () => {
+  const { registry } = await daemonSide([claudeCodeBundled()]);
+  const daemon = registry.agents;
+  const offline = await offlineSide([claudeCodeBundled()]);
+  // Offered by name, as before it was a plugin: Claude Code before Codex, on both sides.
+  expect([...daemon.keys()]).toEqual(["claude-code-tmux", "codex-app-server"]);
+  expect([...offline.keys()]).toEqual(["claude-code-tmux", "codex-app-server"]);
+  expect(setupCatalogOf(daemon).providers.map(({ id }) => id)).toEqual(["anthropic", "openai"]);
+  expect(offline.installed!()).toEqual(daemon.installed!());
+  const claudeKeys: AgentKey[] = [
+    { name: "sub", provider: "anthropic", value: "sk-ant-oat01-fixture-0123456789" }, { name: "api", provider: "anthropic", value: "sk-ant-api03-fixture-0123456789" },
+    { name: "signin", provider: "anthropic", value: "claude-signin:org-1" }, { name: "odd", provider: "anthropic", value: "sk-other-0123456789" },
+  ];
+  for (const key of claudeKeys) expect({ key: key.name, kind: keyKind(offline, key) }).toEqual({ key: key.name, kind: keyKind(daemon, key) });
+  expect(claudeKeys.map((key) => keyKind(offline, key))).toEqual(["subscription", "API key", "sign-in", undefined]);
+  for (const value of [`sk-ant-oat01-household-placeholder-${"x".repeat(71)}AA`, `sk-ant-api03-household-placeholder-${"x".repeat(71)}AA`, "claude-signin:org-9", "sk-ant-oat01-real-0123456789"]) {
+    expect({ value, problem: typedKeyProblem(offline, value) }).toEqual({ value, problem: typedKeyProblem(daemon, value) });
+  }
+  expect(typedKeyProblem(offline, `sk-ant-api03-household-placeholder-${"x".repeat(71)}AA`)).toContain("the placeholder Household gives bots");
+  expect(setupCatalogOf(offline)).toEqual(setupCatalogOf(daemon));
+  expect(expectedMissesOf(offline)).toEqual([{ status: 404, method: "GET", host: "api.anthropic.com", path: "/api/claude_code/settings" }]);
+  expect(expectedMissesOf(offline)).toEqual(expectedMissesOf(daemon));
+  const claude = (fields: Partial<Pet>) => pet({ agent: "claude-code-tmux", key: "sub", model: "opus", ...fields });
+  const pets = [
+    claude({ name: "a" }), claude({ name: "b", model: "sonnet", reasoningEffort: "max", mode: "plan" }), claude({ name: "c", model: "nope" }), claude({ name: "d", reasoningEffort: "ultra" }),
+    claude({ name: "e", mode: "loud" }), claude({ name: "f", settings: { subagentModel: "haiku" } }), claude({ name: "g", settings: { subagentModel: "nope" } }), claude({ name: "h", key: "signin", settings: { claudeAiConnectors: "true" } }),
+    claude({ name: "i", key: "odd" }), claude({ name: "j", key: "api" }),
+  ];
+  const all = { ...household(pets), keys: claudeKeys } as Household;
+  expect(placement(offline, all)).toEqual(placement(daemon, all));
+  expect(placement(offline, all).unavailable.map(({ pet }) => pet)).toEqual(["c", "d", "e", "g", "i"]);
+  // Its keys' problem in core's words, naming the sign-in command.
+  expect(placement(offline, all).unavailable.find(({ pet }) => pet === "i")!.state.reason).toContain("house key signin claude-signin");
+  const check = (agents: HarnessMap, given: Household) => configCheck(agents, undefined, knownPlatforms, knownChannelKinds)(given);
+  const wrong = { ...household([claude({ model: "nope" })]), keys: claudeKeys } as Household;
+  expect(check(offline, wrong)).toEqual(check(daemon, wrong));
+  expect(check(offline, wrong)).toEqual(["bot home/sibling: unknown model 'nope' for harness claude-code-tmux (its models: opus, sonnet, haiku, fable)"]);
+  const right = { ...household([claude({ model: "sonnet" })]), keys: claudeKeys } as Household;
+  expect([check(offline, right), check(daemon, right)]).toEqual([[], []]);
+});
+
+/** A Codex bot's launch, as a fresh plane launches it with the registry's layouts: its env and labels. */
+async function codexLaunch(agents: HarnessMap) {
+  const runtime = new FakeRuntime();
+  runtime.output = () => "READY";
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, new HouseSkills(tempDir()));
+  plane.useLayouts(() => harnessLayouts(agents));
+  const codex = knownAgents().get("codex-app-server")!;
+  const placed: PlacedPet = { house: "work", pet: "coder", agent: codex, model: codex.defaultModel, key: "openai", keyUse: { kind: "API key", env: codex.keys[0]!.env, wire: [] } };
+  await plane.reconcile({ wanted: [placed] });
+  const spec = runtime.specs.find((each) => each.name === "household.work.coder")!;
+  return { env: spec.env!, launch: spec.labels?.["household.launch"], envLabel: spec.labels?.["household.env"] };
+}
+
+test("Claude Code off, on, failed: a Codex bot's launch is unchanged (its skill links name Claude Code's folders from its manifest whatever its state)", async () => {
+  const { host, registry } = await daemonSide([claudeCodeBundled()]);
+  const on = await codexLaunch(registry.agents);
+  expect(on.env.HOUSEHOLD_SKILLS_LINKS).toBe(".claude/skills:.agents/skills");
+  expect(on.launch).toBeDefined();
+  await host.reconcile({ "claude-code": { enabled: false } });
+  expect(registry.agents.has("claude-code-tmux")).toBe(false);
+  expect(await codexLaunch(registry.agents)).toEqual(on);
+  await host.reconcile({ "claude-code": { enabled: true } });
+  expect(registry.agents.has("claude-code-tmux")).toBe(true);
+  expect(await codexLaunch(registry.agents)).toEqual(on);
+  for (let at = 0; at < 5; at++) await host.strayError("claude-code", `r${at}`);
+  expect(host.list().find((each) => each.id === "claude-code")!.state).toBe("failed");
+  expect(await codexLaunch(registry.agents)).toEqual(on);
+  // And a daemon whose plugins have not started (installed from the manifests alone): the same.
+  expect(await codexLaunch(new HarnessRegistry(knownAgents(), [claudeCodeBundled()]).agents)).toEqual(on);
+});

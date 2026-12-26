@@ -2,12 +2,13 @@ import { expect, test } from "bun:test";
 import { knownCredentialSources } from "../../src/app/agents";
 import { backupContributors } from "../../src/app/backup-data";
 import { UTILITY_SUBJECT } from "../../src/app/credential-sources";
+import { credentialRoot } from "../../src/app/credential-sources";
 import { bundledManifest, bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
-import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { claudeSignin, SigninStore } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import type { HouseholdPlugin } from "../../src/plugin-api";
 import { waitFor } from "../helpers";
 import { echoBundled } from "../plugins/fixture-harness";
-import { householdFixture } from "./household-fixture";
+import { FIXTURE, householdFixture } from "./household-fixture";
 
 /*
  * Credential sources and their sign-in VMs without their harness (p6-design.md A.2.5, A.3, P6.5c2's gate rows, rerun on
@@ -63,6 +64,31 @@ for (const variant of ["off", "failed"] as const) {
     }
   }, 30_000);
 }
+
+test("a renewal armed while Claude Code ran still renews once it has failed (its bot kept): the bundled image, with no harness of that name running", async () => {
+  const f = await householdFixture();
+  // A sign-in due for renewal: the keeper's first look publishes it, its timer renews it a second later.
+  await new SigninStore(credentialRoot(f.paths.configFile, claudeSignin)).save("sub", { accessToken: "sk-ant-oat01-due", refreshToken: "sk-ant-ort01-due", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
+  await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "chair"), 10_000);
+    // Claude Code fails (its breaker: five errors nothing handled): the bot is kept as it is, the key with it.
+    for (let at = 0; at < 5; at++) await daemon.strayError("claude-code", `r${at}`);
+    expect(((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "claude-code")!.state).toBe("failed");
+    // No harness of that name runs now (core has none, its plugin failed): the renewal's image can come only from the
+    // bundled plugin's manifest and folder.
+    expect((await f.api("GET", "/api/me"))!.body).toMatchObject({ agents: expect.not.arrayContaining([expect.objectContaining({ name: "claude-code-tmux" })]) });
+    await waitFor(() => f.runtime.execs.some((exec) => exec.startsWith("household-utility-") && exec.includes(".household-renew")), 10_000);
+    const vm = f.runtime.specs.find((spec) => spec.name.startsWith("household-utility-"))!;
+    expect(vm.image).toBe("household-agent-claude-code-tmux");
+    expect(vm.env).toMatchObject({ HOME: "/home/agent", HOUSEHOLD_UTILITY: "renew" });
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
 
 test("the admin is told every installed harness's reserved prefixes, its plugin on or off (/api/me)", async () => {
   const f = await householdFixture();
