@@ -171,6 +171,28 @@ test("generations: a superseded out, an ended plugin run, a ref not handed, a va
   for (const value of ["late-from", "two words", "expired-already", "not-handed", "from-an-ended"]) expect(JSON.stringify(f.lines)).not.toContain(value);
 });
 
+test("a superseded out counts for nothing once a later reload is prepared, before that reload commits", async () => {
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const f = frame();
+  f.apply(config);
+  const first = f.keeps[0]!.out;
+  first.publish(REF, "token-of-generation-one-0123");
+  expect(f.file(GH)).toBe("token-of-generation-one-0123");
+  // The next reload is prepared (generation 2 told what to keep); between its prepare and its commit, generation 1's out
+  // speaks: neither its publication nor its withdrawal changes anything, then or at the commit.
+  f.apply(config, () => {
+    first.publish(REF, "late-from-generation-one-0456");
+    expect(f.file(GH)).toBe("token-of-generation-one-0123");
+    first.withdraw(REF);
+    expect(f.file(GH)).toBe("token-of-generation-one-0123");
+  });
+  expect(f.file(GH)).toBe("token-of-generation-one-0123");
+  expect(f.values.outlook(GH)).toEqual({});
+  expect(f.marks.map(({ value }) => value)).toEqual(["token-of-generation-one-0123"]);
+  expect(f.lines).toContain("warn: credential source Vault: what it gave was ignored: a later reload asked it again");
+  expect(JSON.stringify(f.lines)).not.toContain("late-from");
+});
+
 test("N4: the commit writes what is staged as of the commit: a value published between prepare and commit is never overwritten by an older one", async () => {
   const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
   const f = frame();

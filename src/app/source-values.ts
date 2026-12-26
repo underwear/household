@@ -84,8 +84,9 @@ interface Staged { value: string; plugin: string; label: string; at: string; tim
 export const sourceValueWithdrawn = (at: string, label: string) => `secret ${at}: its value from ${label} was withdrawn: requests that carry it are answered without it until a new one comes`;
 
 export class SourceValues {
+  /** The latest reload's generation (its prepare): what an older generation's `out` says is ignored from then on. */
   private generation = 0;
-  /** The generation the gateway's files follow now: publications from an older one are ignored. */
+  /** The generation the gateway's files follow now (its commit): an older reload's commit changes nothing. */
   private committed = 0;
   /** The latest value per ref (`refKey`). */
   private readonly staged = new Map<string, Staged>();
@@ -211,7 +212,8 @@ export class SourceValues {
     const ignored = (why: string) => this.once(`credential source ${provider.label}: what it gave was ignored: ${why}`);
     const check = (raw: unknown): { key: string; at: string } | undefined => {
       if (this.stopped) return undefined;
-      if (generation < this.committed) { ignored("a later reload asked it again"); return undefined; }
+      // Superseded as soon as a later reload has asked again (its prepare), committed or not (§5.2).
+      if (generation < this.generation) { ignored("a later reload asked it again"); return undefined; }
       const now = this.providers().find((each) => each.id === provider.id && each.plugin === provider.plugin);
       if (!now?.active || now.generation !== born || this.withdrawn.has(provider.plugin)) { ignored("its run is over"); return undefined; }
       const ref = sourceRefOf(raw);
