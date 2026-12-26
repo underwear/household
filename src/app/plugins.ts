@@ -12,8 +12,11 @@ import slackConnector from "../plugins/slack-connector/package.json" with { type
 import telegram from "../plugins/telegram/package.json" with { type: "json" };
 
 import { join } from "node:path";
+import { validateManifest } from "../core/plugin-manifest";
 import { digestPluginFolder } from "../infra/plugin-sources";
+import type { InstalledHarness } from "./agents";
 import type { LegacyGrant } from "./plugin-host";
+import { VERSION } from "./version";
 
 /** The digests of the bundled plugins' files, by id, as the release build computed them (`--define`); none from source. */
 declare const HOUSEHOLD_BUNDLED_PLUGIN_FILES: string;
@@ -40,6 +43,11 @@ export interface BundledPlugin {
    * builds of one version are told apart. None: unknown.
    */
   files?: () => string;
+  /**
+   * Its folder (`src/plugins/<id>/`), where a harness's image context is (`provides.harnesses[].image.context`): a
+   * checkout builds the image there, a release pulls it by the digest its lock pins. None: it has no harness.
+   */
+  folder?: () => string;
 }
 
 /**
@@ -91,6 +99,10 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   // threads, cards and reactions (`slack.<team>.<chat>.…`) and of each bot's events seen (`slack.<team>.<bot>.seen`),
   // adopted in place. Not the Slack connector's record (`house.connectors.slack.v1`): that is plugin slack-connector's.
   slack: { kv: { prefixes: ["slack."] } },
+  // The built-in harnesses' names, reserved for the plugins they become (p6-design.md §2.1, D1): no other id may provide
+  // one, while core still does (and so no plugin at all, until they move).
+  "claude-code": { harnesses: ["claude-code-tmux"] },
+  codex: { harnesses: ["codex-app-server"] },
   // Microsoft To Do, as Household kept it before it was a plugin (p4-design.md §3.4, §7.1): its connections' list (its
   // tokens, adopted in place; their bots and access are Household's records'), and the variable that names another OAuth
   // client (a source build's). No lock keys: none of its changes holds one. Its bots' tools keep their names: they are
@@ -117,3 +129,19 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     env: ["HOUSEHOLD_SLACK_CLIENT_ID"],
   },
 };
+
+/**
+ * The bundled plugins' harnesses as their manifests name them, off (no code of theirs runs here): what the CLI and a
+ * daemon whose plugins have not started know of them, so their names, providers and reserved variable names count all
+ * the same (p6-design.md §2.1: installed, on or off).
+ */
+export function bundledHarnesses(bundled: readonly BundledPlugin[] = bundledPlugins()): InstalledHarness[] {
+  return bundled.flatMap((each) => {
+    const id = (each.manifest as { household?: { id?: unknown } } | undefined)?.household?.id;
+    const legacy = typeof id === "string" && Object.hasOwn(LEGACY_GRANTS, id) ? LEGACY_GRANTS[id] : undefined;
+    try {
+      const manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) });
+      return (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest.id, pluginLabel: manifest.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [] }));
+    } catch { return []; }
+  });
+}

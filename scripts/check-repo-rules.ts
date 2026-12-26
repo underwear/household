@@ -60,6 +60,18 @@
 //   `module` the file doesn't declare (`module.require`, `module["require"]`, `const { require } = module`). Methods
 //   named `require` on other objects (`this.require(…)`, a class's `require` method) don't count.
 //
+// - plugin-image counts, for a bundled harness plugin (`household.provides.harnesses[].image` in its package.json: the
+//   folder its image is built from, `context`, and the files of it the daemon shares, `shared`; p6-design.md §3.3):
+//   - in a daemon file (in the plugin, outside the context), any import that resolves into the context but a shared
+//     file named by its exact path with its extension, and any text- or file-import (`with { type: "text" }`) of one;
+//   - in a shared file, an import of anything but another shared file (an `import type` from src/plugin-api aside, as
+//     plugin-imports has it) and any `node:` module: it runs in the daemon and in the guest alike;
+//   - in a guest-only file (in the context, not shared), an import of a repository file outside the context, and a
+//     computed `import()` (plugin-imports, which it is not under, would count that);
+//   - a link (symlink) anywhere in the context, or the context itself one;
+//   - in the context's Dockerfiles, a `FROM` without a digest (`@sha256:`; a stage of its own and `scratch` aside) and a
+//     download piped into a shell (`curl … | sh`).
+//
 // These rules catch honest mistakes; they are not a security boundary against code written to evade them.
 // - vendor-names counts what branches on a vendor, case-insensitive and inside longer words: identifiers
 //   (`telegramApi`, `CLAUDE_AUTH_DIR`), string literals and templates without whitespace ("codex",
@@ -78,7 +90,7 @@
 //   A call on a parameter or local of the same name doesn't count; the scope walk treats a `var` as scoped to its
 //   block, which only matters for a function-level `var` shadowing a module collection.
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { parseSync } from "oxc-parser";
 import { checkRatchet, runRatchet, type Hit as RatchetHit, type Ratchet, type RatchetRun } from "./ratchet";
@@ -98,6 +110,7 @@ export const RULES = {
   "plugin-imports": "A plugin (src/plugins/<id>/) imports only its own folder, by a relative path with its extension (`./store.ts`), types from src/plugin-api (`import type`) and node:crypto. What it needs of Household at run time comes through ctx and lib: no other module of the repository, no npm package, nothing a local copy of the plugin could not load (AGENTS.md, Layers).",
   "plugin-api-types-only": "src/plugin-api holds only types (`export type`, interfaces, `import type` from src/core and packages): plugins import nothing from it at run time, so a local plugin needs none of Household's files. Put a value plugins need into PluginLib, handed over in ctx (AGENTS.md, Layers).",
   "plugin-ids": "Core code names no plugin: a plugin's id, the channel kinds, platforms, features and context tag it provides, and its `<id>_` tool names belong in the plugin and src/app/plugins.ts. Ask the registry or the plugin's contribution for what differs (AGENTS.md, Layers; contract P3).",
+  "plugin-image": "A harness plugin's image folder (`image.context`) is guest code: the daemon imports from it only the files its manifest shares (`image.shared`, by their exact path), shared files import only each other (no node: module), guest-only files only their folder, and every FROM is pinned by digest with no download piped into a shell (p6-design.md §3.3; AGENTS.md, Layers).",
   "home-paths": "Bots' home folders are named only in src/app/homes.ts. Write into a bot's home only through a HomeAccess handle bound to its incarnation (it hands out the HomeVolume the stores take); homeVolume/homesRoot are for the files listed in HOME_NAME_ALLOWED, each with its reason (AGENTS.md, Layers).",
 } as const;
 export type RuleId = keyof typeof RULES;
@@ -183,6 +196,19 @@ export interface ImportSite {
   line: number;
   typeOnly: boolean;
   how: string;
+  /** Its `with { type: … }` attribute (`text`, `file`, `json`), when it has one. */
+  as?: string;
+}
+
+/** The `type` of an import's attributes (`with { type: "text" }`), static or in `import()`'s options. */
+function attributeType(node: AstNode): string | undefined {
+  const attributes: AstNode[] | undefined = node.attributes;
+  const declared = attributes?.find((attribute) => (attribute.key?.name ?? attribute.key?.value) === "type");
+  if (declared) return staticString(declared.value);
+  const options: AstNode | undefined = node.options;
+  const within = options?.type === "ObjectExpression" ? (options.properties as AstNode[]).find((property) => keyOf(property) === "with")?.value : undefined;
+  const type = within?.type === "ObjectExpression" ? (within.properties as AstNode[]).find((property) => keyOf(property) === "type")?.value : undefined;
+  return staticString(type);
 }
 
 /** The property name of `a.b` or `a["b"]`, when it is static. */
@@ -203,7 +229,8 @@ export function importSites(program: AstNode, src: string): { sites: ImportSite[
   const specifiers = new Set<AstNode>();
   const add = (node: AstNode, source: AstNode | undefined, typeOnly: boolean, how: string) => {
     if (source) specifiers.add(source);
-    sites.push({ spec: staticString(source), line: lineAt(src, node.start), typeOnly, how });
+    const as = attributeType(node);
+    sites.push({ spec: staticString(source), line: lineAt(src, node.start), typeOnly, how, ...(as === undefined ? {} : { as }) });
   };
   const visit = (node: AstNode) => {
     switch (node.type) {
@@ -325,15 +352,22 @@ export function vendorHome(file: string, vendor: string): boolean {
 const MUTATORS = new Set(["set", "add", "delete", "clear"]);
 const COLLECTIONS = new Set(["Map", "Set", "WeakMap", "WeakSet"]);
 
-function importHits(file: string, sites: ImportSite[], hit: (rule: RuleId, line: number, detail: string) => void) {
+function importHits(file: string, sites: ImportSite[], hit: (rule: RuleId, line: number, detail: string) => void, plugins: PluginNames = NO_PLUGIN_NAMES) {
   const ownAdapter = adapterDir(file);
-  const ownPlugin = pluginDir(file);
+  const pluginFolder = pluginDir(file);
+  // A harness plugin's image folder (plugin-image): a guest-only file there is no plugin code (plugin-imports skips it).
+  const images = pluginFolder ? plugins.images?.get(pluginFolder) ?? [] : [];
+  const image = images.find((each) => under(file, each.context));
+  const shared = !!image && image.shared.has(file);
+  const guestOnly = !!image && !shared;
+  const ownPlugin = guestOnly ? undefined : pluginFolder;
   const inPluginApi = under(file, PLUGIN_API);
   // The import rule of the layer the file is in, for imports nobody can resolve. Everywhere else, the registries too,
   // such an import could reach an adapter or a plugin. In src/plugin-api it is a value, counted with the rest of them.
   const layerRule: RuleId | undefined = under(file, "src/core") ? "core-imports"
     : under(file, "src/infra") ? "infra-no-app"
     : ownAdapter ? "adapter-imports"
+    : guestOnly ? "plugin-image"
     : ownPlugin ? "plugin-imports"
     : inPluginApi ? undefined
     : under(file, "web") ? "web-no-server-values"
@@ -351,6 +385,7 @@ function importHits(file: string, sites: ImportSite[], hit: (rule: RuleId, line:
     }
     const to = target(file, site.spec);
     const detail = site.spec;
+    imageHits(file, site, to, images, image, hit);
     if ("pkg" in to) {
       if (under(file, "src/core") && !CORE_PACKAGES.has(to.pkg)) hit("core-imports", site.line, detail);
       if (ownPlugin && !PLUGIN_NODE_MODULES.has(to.pkg)) hit("plugin-imports", site.line, detail);
@@ -371,10 +406,54 @@ function importHits(file: string, sites: ImportSite[], hit: (rule: RuleId, line:
       else if (!own && !(site.typeOnly && under(repo, PLUGIN_API))) hit("plugin-imports", site.line, detail);
     }
     if (inPluginApi && (!site.typeOnly || !under(repo, "src/core"))) hit("plugin-api-types-only", site.line, site.typeOnly ? `types from ${detail}, outside src/core` : `a value import of ${detail}`);
-    if (!ownAdapter && !ownPlugin && !REGISTRIES.has(file) && isAdapterPath(repo)) hit("adapter-registry-only", site.line, detail);
-    if (!ownPlugin && file !== PLUGIN_REGISTRY && under(repo, PLUGINS) && !(site.typeOnly && isPluginApiTypes(repo))) hit("adapter-registry-only", site.line, detail);
+    if (!ownAdapter && !pluginFolder && !REGISTRIES.has(file) && isAdapterPath(repo)) hit("adapter-registry-only", site.line, detail);
+    if (!pluginFolder && file !== PLUGIN_REGISTRY && under(repo, PLUGINS) && !(site.typeOnly && isPluginApiTypes(repo))) hit("adapter-registry-only", site.line, detail);
     if (under(file, "web") && !site.typeOnly && under(repo, "src") && !under(repo, "src/core")) hit("web-no-server-values", site.line, detail);
   }
+}
+
+/**
+ * plugin-image's import rules for one import site of a file in a bundled plugin (`images`: its harnesses' image folders;
+ * `image`: the one the file is in, if any).
+ */
+function imageHits(file: string, site: ImportSite, to: Target, images: readonly PluginImage[], image: PluginImage | undefined, hit: (rule: RuleId, line: number, detail: string) => void) {
+  if (images.length === 0) return;
+  const detail = site.spec!;
+  if (!image) {
+    // A daemon file: from an image folder only a shared file, by its exact path, never as text or a file.
+    if (!("repo" in to)) return;
+    const into = images.find((each) => under(to.repo, each.context));
+    if (!into) return;
+    if (site.as === "text" || site.as === "file") hit("plugin-image", site.line, `${detail}: a ${site.as} import of the image folder`);
+    else if (!into.shared.has(to.repo)) hit("plugin-image", site.line, `${detail}: guest code (only the image's shared files, by their exact path)`);
+    return;
+  }
+  if (image.shared.has(file)) {
+    // A shared file: runs in the daemon and in the guest, so only other shared files (and types from plugin-api).
+    if ("pkg" in to) { if (to.pkg.startsWith("node:")) hit("plugin-image", site.line, `${detail}: a shared file runs in the guest too, so no node: module`); return; }
+    if (!image.shared.has(to.repo) && !(site.typeOnly && under(to.repo, PLUGIN_API))) hit("plugin-image", site.line, `${detail}: a shared file imports only the image's other shared files`);
+    return;
+  }
+  // A guest-only file: its own folder, node: modules and the guest's packages.
+  if ("repo" in to && !under(to.repo, image.context)) hit("plugin-image", site.line, `${detail}: guest code imports only its image folder`);
+}
+
+/** plugin-image's Dockerfile rules: every `FROM` pinned by digest (a stage of its own and `scratch` aside), no download piped into a shell. */
+export function dockerfileHits(file: string, src: string): Hit[] {
+  const hits: Hit[] = [];
+  const stages = new Set<string>(["scratch"]);
+  const lines = src.split("\n");
+  for (const [index, line] of lines.entries()) {
+    const from = /^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?/i.exec(line);
+    if (from) {
+      const image = from[1]!;
+      if (!stages.has(image.toLowerCase()) && !/@sha256:[0-9a-f]{64}$/.test(image)) hit("FROM without a digest", index);
+      if (from[2]) stages.add(from[2].toLowerCase());
+    }
+    if (/\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/.test(line)) hit("a download piped into a shell", index);
+  }
+  return hits;
+  function hit(detail: string, index: number) { hits.push({ rule: "plugin-image", file, line: index + 1, detail: `${detail}: ${lines[index]!.trim().slice(0, 70)}` }); }
 }
 
 /**
@@ -413,7 +492,12 @@ export interface PluginNames {
   tags: ReadonlyMap<string, string>;
   /** `<id>_`, with `-` as `_`, → the plugin's id: a tool name, counted wherever it is. */
   toolPrefixes: ReadonlyMap<string, string>;
+  /** Each bundled harness plugin's image folders (plugin-image): `src/plugins/<id>` → its contexts and their shared files, as repository paths. */
+  images?: ReadonlyMap<string, readonly PluginImage[]>;
 }
+
+/** A harness's image folder in a bundled plugin (plugin-image): the context and the files of it the daemon shares, as repository paths. */
+export interface PluginImage { context: string; shared: ReadonlySet<string> }
 
 export const NO_PLUGIN_NAMES: PluginNames = { names: new Map(), tags: new Map(), toolPrefixes: new Map() };
 
@@ -427,6 +511,7 @@ export function pluginNames(root: string): PluginNames {
   const names = new Map<string, { plugin: string; sorts: Set<NameSort> }>();
   const tags = new Map<string, string>();
   const toolPrefixes = new Map<string, string>();
+  const images = new Map<string, PluginImage[]>();
   // In name order: which of two plugins a clash names does not depend on the file system.
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
     const path = `${PLUGINS}/${entry.name}/package.json`;
@@ -461,8 +546,21 @@ export function pluginNames(root: string): PluginNames {
       else names.set(name, { plugin: id, sorts: new Set([...(names.get(name)?.sorts ?? []), sort]) });
     }
     toolPrefixes.set(`${id.replaceAll("-", "_")}_`, id);
+    // Its harnesses' image folders (plugin-image), each a folder of its own and its shared files inside it.
+    const harnesses = provides.harnesses;
+    if (harnesses !== undefined && !Array.isArray(harnesses)) throw bad("household.provides.harnesses is not a list");
+    for (const harness of (harnesses ?? []) as unknown[]) {
+      const image = (harness as { image?: unknown } | null)?.image as { context?: unknown; shared?: unknown } | undefined;
+      if (image?.context === undefined) continue;
+      const folder = `${PLUGINS}/${entry.name}`;
+      const context = typeof image.context === "string" ? posix.normalize(posix.join(folder, image.context)) : undefined;
+      if (!context || !under(context, folder) || context === folder) throw bad("a harness's image.context is not a folder inside the plugin");
+      const shared = image.shared === undefined ? [] : image.shared;
+      if (!Array.isArray(shared) || !shared.every((file) => typeof file === "string" && file)) throw bad("a harness's image.shared is not a list of files");
+      images.set(folder, [...(images.get(folder) ?? []), { context, shared: new Set((shared as string[]).map((file) => posix.normalize(posix.join(context, file)))) }]);
+    }
   }
-  return { names, tags, toolPrefixes };
+  return { names, tags, toolPrefixes, images };
 }
 
 /** The sort of plugin name a property, variable or parameter of this name holds (`kind`, `channelKinds`, `PLATFORMS`, `pluginId`), if any. */
@@ -764,7 +862,7 @@ export function checkFile(file: string, src: string, plugins: PluginNames = NO_P
   const hit = (rule: RuleId, line: number, detail: string) => hits.push({ rule, file, line, detail });
   const program = parse(file, src);
   const { sites, specifiers } = importSites(program, src);
-  importHits(file, sites, hit);
+  importHits(file, sites, hit, plugins);
   pluginApiHits(file, program, src, hit);
   pluginIdHits(file, program, specifiers, src, plugins, hit);
   vendorHits(file, program, specifiers, src, hit);
@@ -802,6 +900,21 @@ export function collectHits(root: string): Hit[] {
       return [];
     }
   });
+  // The bundled harness plugins' image folders (plugin-image): no link anywhere in one (it could lead the image's build,
+  // or the daemon's import of a shared file, out of the folder), and their Dockerfiles.
+  for (const image of [...(plugins.images?.values() ?? [])].flat()) {
+    if (!existsSync(join(root, image.context))) continue;
+    if (lstatSync(join(root, image.context)).isSymbolicLink()) { hits.push({ rule: "plugin-image", file: image.context, line: 1, detail: "the image folder is a link" }); continue; }
+    const walk = (rel: string) => {
+      for (const entry of readdirSync(join(root, rel), { withFileTypes: true })) {
+        const path = `${rel}/${entry.name}`;
+        if (entry.isSymbolicLink()) hits.push({ rule: "plugin-image", file: path, line: 1, detail: "a link in the image folder" });
+        else if (entry.isDirectory()) walk(path);
+        else if (rel === image.context && /^Dockerfile/.test(entry.name)) hits.push(...dockerfileHits(path, readFileSync(join(root, path), "utf8")));
+      }
+    };
+    walk(image.context);
+  }
   if (errors.length) throw new Error(errors.join("\n"));
   return hits;
 }

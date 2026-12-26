@@ -28,9 +28,10 @@ export interface Unavailable {
  * What an unavailable bot is missing, as its owner names it: a harness this build has, a model of its harness, a
  * reasoning effort its model takes, a permission mode of its harness, settings its harness has, a key it can run on;
  * for a sideworker or a scout run, its bot (unavailable itself); for any agent of a workspace whose config cannot apply
- * (an owner its platform cannot have, more than its budget: the workspace is paused), that workspace.
+ * (an owner its platform cannot have, more than its budget: the workspace is paused), that workspace; for an agent whose
+ * harness is a plugin's that is not on, that plugin.
  */
-export const RESOURCE_NEEDS = ["harness", "model", "reasoning effort", "permission mode", "settings", "key", "bot", "workspace"] as const;
+export const RESOURCE_NEEDS = ["harness", "model", "reasoning effort", "permission mode", "settings", "key", "bot", "workspace", "plugin"] as const;
 export type ResourceNeed = (typeof RESOURCE_NEEDS)[number];
 
 /** A resource unavailable until `needs` is put right, for `reason`. */

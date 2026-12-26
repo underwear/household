@@ -7,7 +7,7 @@ import type { House, Household, Owner } from "../core/household";
 import { beyondHost, petResources, type HostCapacity, type ResourceAllocation } from "../core/resources";
 import { ConfigStore } from "../infra/config-store";
 import { hostCapacity } from "../infra/host";
-import { agentCheck, reservedEnvOf, type Agents } from "./agents";
+import { agentCheck, harnessVariableClashes, reservedEnvOf, takenProviders, variableClashProblem, variableClashWarning, type Agents } from "./agents";
 import { notWorking } from "../core/plugin-manifest";
 
 export type { ChannelKinds };
@@ -304,11 +304,12 @@ export function configWarnings(platforms: Pick<Platforms, "has"> & Partial<Pick<
       ? `workspace ${house}: feature '${shownName(feature, "feature")}' is plugin ${owner.label}'s switch; the plugin is ${owner.failed ? notWorking(owner.problem) : "off"}: it is kept as written, and applies once the plugin is on`
       : `workspace ${house}: feature '${shownName(feature, "feature")}' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored`;
   };
-  const taken = new Set([...agents.values()].flatMap((agent) => agent.providers));
+  const taken = new Set(takenProviders(agents));
   // Each of its plugins sections by its name when that is a plain name; Household reads nothing in them.
   const plugins = (sections: string[] | undefined) => (sections?.length ? [`plugins sections kept as written, Household reads nothing in them: ${sections.map((name) => shownName(name, "section")).join(", ")}`] : []);
   return [
     ...plugins(household.pluginSections).map((line) => `Household-wide ${line}`),
+    ...harnessVariableClashes(agents, household.houses).map(variableClashWarning),
     ...household.keys.filter((key) => !taken.has(key.provider)).map((key) => `key ${key.name}: no harness of this Household takes its provider '${shownName(key.provider, "provider")}' (one removed, or the config is from a newer Household): it is kept as written, and no bot runs on it`),
     ...household.houses.flatMap((house) => house.people.owners.flatMap((owner, index) => {
       const spec = platforms.get?.(owner.platform);
@@ -351,6 +352,9 @@ export const hostProblems = (host: HostCapacity, houses: House[]) =>
  */
 export const configCheck = (agents: Agents, host: HostCapacity = hostCapacity(), platforms: () => Platforms = knownPlatforms, kinds: () => ChannelKinds = knownChannelKinds) => (household: Household) => [
   ...agentCheck(agents)(household),
+  // A secret's or capability key's variable a harness sets itself: refused when an edit adds one (one already there,
+  // typed in or from before this check, is said by `configWarnings` and never holds up an edit).
+  ...harnessVariableClashes(agents, household.houses).map(variableClashProblem),
   ...hostProblems(host, household.houses),
   ...ownerProblems(platforms(), household.houses),
   ...botKeyProblems(household.houses, { kinds, platforms }),
