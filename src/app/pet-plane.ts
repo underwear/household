@@ -9,6 +9,7 @@ import type { PetInstructions } from "../infra/pet-instructions";
 import type { EventLog } from "../infra/event-log";
 import { HouseSkills, GUEST_SKILLS, BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, PERSONAL_SKILLS } from "../infra/house-skills";
 import { harnessLayouts, knownAgents, type HarnessLayout } from "./agents";
+import { harnessImageName, type UtilityImage } from "./harness-images";
 import { createHash, randomBytes } from "node:crypto";
 import type { AgentAdapter, Exec } from "../core/agent";
 import { Lapsed, type CommitGuard, type ContainerInfo, type ContainerRuntime, type ContainerSpec, type Mount, type PetRuntime } from "../infra/runtime";
@@ -21,7 +22,7 @@ import { LifecycleProgress } from "./lifecycle-progress";
 import { petContainer, petDockerDisk, petScopedDisk, type HomeVolume } from "../core/names";
 import { homeVolume, placementHome } from "./homes";
 
-export const agentImage = (agent: AgentAdapter) => `household-agent-${agent.name}`;
+export const agentImage = (agent: Pick<AgentAdapter, "name">) => harnessImageName(agent.name);
 
 /**
  * `placement`: the placement (`placementOf`) the VM was launched for, with the launch it was written with
@@ -932,19 +933,20 @@ export class PetPlane {
   }
 
   /**
-   * `agent`'s image, ready to boot: prepared on first use and kept (a failed one is tried again next time). `fetching`
-   * hears when it has to be downloaded or built, also when another caller's download is already under way.
+   * Harness `name`'s image (built from `context`), ready to boot: prepared on first use and kept by name, so a bot and a
+   * sign-in VM of one harness share it (a failed one is tried again next time). `fetching` hears when it has to be
+   * downloaded or built, also when another caller's download is already under way.
    */
-  private image(agent: AgentAdapter, fetching?: () => void): Promise<{ ref: string; id: string }> {
-    let entry = this.images.get(agent.name);
+  private image({ name, context }: { name: string; context: string }, fetching?: () => void): Promise<{ ref: string; id: string }> {
+    let entry = this.images.get(name);
     if (!entry) {
       const made: ImageEntry = { fetching: false, listeners: new Set(), promise: undefined! };
-      made.promise = this.runtime.prepareImage(agentImage(agent), agent.imageContext, () => {
+      made.promise = this.runtime.prepareImage(harnessImageName(name), context, () => {
         made.fetching = true;
         for (const each of made.listeners) each();
       });
-      made.promise.then(() => made.listeners.clear(), () => { if (this.images.get(agent.name) === made) this.images.delete(agent.name); });
-      this.images.set(agent.name, made);
+      made.promise.then(() => made.listeners.clear(), () => { if (this.images.get(name) === made) this.images.delete(name); });
+      this.images.set(name, made);
       entry = made;
     }
     if (fetching) { if (entry.fetching) fetching(); else entry.listeners.add(fetching); }
@@ -952,24 +954,24 @@ export class PetPlane {
   }
 
   /**
-   * A throwaway VM of `agent`'s image for Household's own work (a Claude sign-in or its renewal): it reaches the
-   * gateway as `identity` (a `utility` agent subject the caller registered), its entrypoint is told `env`, and it is no
+   * A throwaway VM of `image` (a harness's, by name: `UtilityImage`) for Household's own work (a sign-in or its renewal,
+   * `utility`: what its entrypoint does): it reaches the gateway as `identity` (a `utility` agent subject the caller
+   * registered), its entrypoint is told `env` (its source's), core's own after it (its `HOME`, the proxy, `utility`), and it is no
    * pet: no home, no CA (nothing it calls is intercepted), no Docker; `close` removes it. Leftovers of a crash go
    * with `removeUtilities`. `lasting`: what runs in it saves the only copy of something (a renewal's rotated tokens), so
    * a stop's cancel spares its commands (`ContainerRuntime.exec`), each bounded by its own timeout.
    */
-  async runUtility(agent: AgentAdapter, identity: { house: string; pet: string }, env: Record<string, string>, { progress, lasting = false }: { progress?: (phase: "image" | "booting") => void; lasting?: boolean } = {}): Promise<{ exec: (command: string[], stdin?: string, timeoutMs?: number) => Promise<{ ok: boolean; output: string }>; close(): Promise<void> }> {
-    const image = await this.image(agent, () => progress?.("image"));
+  async runUtility(image: UtilityImage, identity: { house: string; pet: string }, env: Readonly<Record<string, string>>, { utility, progress, lasting = false }: { utility: string; progress?: (phase: "image" | "booting") => void; lasting?: boolean }): Promise<{ exec: (command: string[], stdin?: string, timeoutMs?: number) => Promise<{ ok: boolean; output: string }>; close(): Promise<void> }> {
+    const prepared = await this.image(image, () => progress?.("image"));
     progress?.("booting");
     const { host, proxyPort } = this.transport;
     const proxy = `http://household:${this.transport.tokenFor(identity)}@${host}:${proxyPort}`;
     const name = `household-utility-${identity.pet}`;
     await this.runtime.runContainer({
-      name, image: image.ref, noGuestServices: true, cpus: 1, limits: { ...PET_LIMITS, memory: "1024M" },
+      name, image: prepared.ref, noGuestServices: true, cpus: 1, limits: { ...PET_LIMITS, memory: "1024M" },
       labels: { [UTILITY_LABEL]: this.owner },
-      env: { ...env, HOME: agent.home, HTTPS_PROXY: proxy, https_proxy: proxy, NO_PROXY: host, no_proxy: host,
-        // Only what the work needs goes out: no telemetry, no update checks.
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" },
+      // Core's after the source's: its env can replace none of them.
+      env: { ...env, HOME: image.home, HTTPS_PROXY: proxy, https_proxy: proxy, NO_PROXY: host, no_proxy: host, HOUSEHOLD_UTILITY: utility },
     });
     let closed = false;
     return {
@@ -1218,7 +1220,7 @@ export class PetPlane {
   /** `current`: its VM now, whose disk a recreation keeps; none, and it gets a new disk named for this instance. */
   private async vm(placed: PlacedPet, current: ContainerInfo | undefined): Promise<PetVm> {
     const { house, pet, agent, model, reasoningEffort, mode, settings, keyUse, secrets = [] } = placed;
-    const image = await this.image(agent);
+    const image = await this.image({ name: agent.name, context: agent.imageContext });
     const name = petContainer(house, pet);
     const { host, proxyPort, relayPort } = this.transport;
     const token = this.transport.tokenFor({ house, pet });

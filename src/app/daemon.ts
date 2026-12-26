@@ -125,7 +125,7 @@ import { SourceValues } from "./source-values";
 import { coalesced } from "./coalesced";
 import { configKeys, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { SourceSignins } from "./source-signins";
-import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
+import { namesSource, utilityProblem, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
 import { ChannelRegistry, channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, liveMap, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
@@ -156,7 +156,8 @@ import { PluginHost, PortBook } from "./plugin-host";
 import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
-import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
+import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
+import { bundledHarnessImage, type UtilityImage } from "./harness-images";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
 import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
@@ -989,13 +990,29 @@ export async function startDaemon(deps: DaemonDeps) {
   };}});
   const histories = new History((house, pet) => chat.conversation(house, pet), records, history);
   // The credential sources (each harness's sign-ins), started once. A source that signs in or renews in a throwaway VM
-  // boots one of its harness's, reaching that source's sign-in hosts alone.
+  // boots one of its harness's image, reaching that source's sign-in hosts alone.
   const utilities = new Map<string, SubjectSpec & { subject: AgentSubject }>();
+  const bundledHere = deps.plugins?.bundled ?? bundledPlugins();
+  /**
+   * The image a source's sign-in VM boots (its `utility`, checked): the bundled plugin's whose manifest provides its
+   * harness (its folder, contained), else core's built-in adapter's (until its harness moves); never the live registry.
+   */
+  const utilityImageOf = (source: CredentialSource): UtilityImage => {
+    const utility = source.utility;
+    if (!utility) throw new HouseholdError(`this Household boots no VMs for ${source.service} sign-ins`);
+    const problem = utilityProblem(utility);
+    if (problem) throw new HouseholdError(`${source.service} sign-ins: ${problem}`);
+    const bundledOne = bundledHarnesses(bundledHere).some((harness) => harness.name === utility.image) ? bundledHarnessImage(utility.image, bundledHere, bundledManifest) : undefined;
+    const context = typeof bundledOne === "string" ? bundledOne : bundledOne === undefined ? deps.agents.get(utility.image)?.imageContext : undefined;
+    if (context === undefined) throw new HouseholdError(`this Household has no image for ${source.service} sign-ins${bundledOne && typeof bundledOne !== "string" ? ` (${bundledOne.problem})` : ""}`);
+    return { name: utility.image, context, home: utility.home };
+  };
   const launchSigninVm = (source: CredentialSource) => async (mode: SigninVmMode, progress?: (phase: SigninPhase) => void): Promise<SigninVm> => {
     if (!appliedHousehold) throw new HouseholdError("Household is still starting: try again in a moment");
     if (appliedHousehold.houses.some((house) => house.name === UTILITY_SUBJECT)) throw new HouseholdError(`a workspace is named '${UTILITY_SUBJECT}', which Household keeps for its own sign-in VMs: rename it to sign in to ${source.service}`);
-    const adapter = agents.get(source.harness);
-    if (!adapter) throw new HouseholdError(`this Household has no harness for ${source.service} sign-ins`);
+    // Its VM's image is the bundled, locked one of its source's `utility`, whatever that harness's plugin's state: never
+    // read from the live registry (p6-design.md A.3, D21).
+    const image = utilityImageOf(source);
     const pet = `u-${randomBytes(5).toString("hex")}`;
     utilities.set(pet, utilitySubject(pet, source.vmHosts ?? []));
     const network = () => enqueue(async () => { if (appliedHousehold) await applyPlacement(appliedHousehold, placed); });
@@ -1004,7 +1021,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await network();
       // A renewal's commands outlast a stop's cancel: once it has handed the refresh token in, its new tokens are the
       // only live ones until saved, and the stop waits for it (`stop`, below), whichever harness's source it is.
-      const vm = await pets.runUtility(adapter, { house: UTILITY_SUBJECT, pet }, { HOUSEHOLD_UTILITY: mode }, { ...(progress ? { progress } : {}), lasting: mode === "renew" });
+      const vm = await pets.runUtility(image, { house: UTILITY_SUBJECT, pet }, source.utility!.env, { utility: mode, ...(progress ? { progress } : {}), lasting: mode === "renew" });
       return { exec: vm.exec, close: async () => { await vm.close().catch(() => {}); await release(); } };
     } catch (error) {
       await pets.removeUtility(pet).catch(() => {}); // this one only: another key's may be mid-renewal

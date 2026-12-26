@@ -10,7 +10,6 @@
       "src/app/connector-writes.ts": 4,
       "src/app/daemon.ts": 7,
       "src/app/house-inboxes.ts": 1,
-      "src/app/pet-plane.ts": 1,
       "src/app/web-routes.ts": 16,
       "src/cli/main.ts": 1,
       "src/cli/onboard.ts": 25,
