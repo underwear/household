@@ -42,7 +42,9 @@ import {
  *   H2: mark in v0.21's deletion            "H2: mark in 0.21's deletion: …"
  *   H2: unreadable or missing lists         "H2: unreadable or missing lists: …"
  *   H2: only binding fields                 "H2: only binding fields: …"
- *   H2: bot without an incarnation          "H2: bot without an incarnation: …"
+ *   H2: bot without an incarnation          "H2: bot without an incarnation: …" (in a running Household the start's
+ *                                           reconcile stamps every configured bot first; adoption's ensure is a fallback;
+ *                                           a 0.21 bot left out is logged: "H2: downgrade, narrow, upgrade: …")
  *   H1: reserved kinds                      "H1: reserved kinds: …" (an impostor of Google's request tool among them); a
  *                                           second bind, and a generated tool name taken, can't be reached through a
  *                                           daemon (every way to them is refused first, as the row shows):
@@ -426,10 +428,13 @@ test("H2: downgrade, narrow, upgrade: 0.21's choice of [B] with Ask me first is 
   expect((await g.access("microsoft", MICROSOFT_CONNECTION, [A, B], "approval"))!.status).toBe(200);
   const a = incarnationOf(g.f, A)!, b = incarnationOf(g.f, B)!;
   await daemon.stop();
-  // In 0.21: Google's first account given to B with Ask me first, Slack's to none, Google's second disconnected; To Do untouched.
+  // In 0.21: Google's first account given to B with Ask me first, Slack's to none but a bot no longer here, Google's second
+  // disconnected; To Do untouched.
   editList(g, "google", (list) => list.filter((entry) => entry.id !== SECOND).map((entry) => ({ ...entry, pets: [B], writePolicy: "approval" })));
-  editList(g, "slack", (list) => list.map((entry) => ({ ...entry, pets: [] })));
+  editList(g, "slack", (list) => list.map((entry) => ({ ...entry, pets: ["ghost"] })));
   daemon = await run(g);
+  // The bot no longer here is left out, and said so (never silently).
+  expect(g.lines.filter((line) => line.includes("bot work/ghost was bound to account Personal · igor in an older Household, but no bot of that name is here now: it is left out"))).toHaveLength(1);
   expect(bindingsOf(g.f, "google")).toEqual([{ connection: FIXTURE_CONNECTION, pets: [{ name: B, incarnation: b }], writePolicy: "approval" }]);
   expect(bindingsOf(g.f, "slack")).toEqual([{ connection: SLACK_CONNECTION, pets: [], writePolicy: "disabled" }]);
   expect(bindingsOf(g.f, "microsoft")).toEqual([{ connection: MICROSOFT_CONNECTION, pets: [{ name: A, incarnation: a }, { name: B, incarnation: b }], writePolicy: "approval" }]);
@@ -508,7 +513,7 @@ test("H2: only binding fields: 0.21 refreshing a token, marking a connection for
   await daemon.stop();
 }, 60_000);
 
-test("H2: bot without an incarnation: a bot configured but never placed, bound in 0.21, is stamped as re-adoption takes it in (its incarnation made then), and keeps its binding as it is placed", async () => {
+test("H2: bot without an incarnation: a bot configured but never placed (off), bound in 0.21, has its incarnation as the bindings are taken in (the start's reconcile gives every configured bot one; adoption's own ensure is the fallback), and keeps its binding as it is placed", async () => {
   const g = await connectorGate();
   let daemon = await run(g);
   await daemon.stop();
@@ -518,7 +523,8 @@ test("H2: bot without an incarnation: a bot configured but never placed, bound i
   expect(incarnationOf(g.f, "third")).toBeUndefined();
   editList(g, "microsoft", (list) => list.map((entry) => ({ ...entry, pets: ["third"], writePolicy: "auto" })));
   daemon = await run(g);
-  // Stamped as it was taken in (off, it is never placed): its incarnation made then.
+  // Stamped as it was taken in: off, it is never placed, yet the start's reconcile gave it its incarnation first (every
+  // configured bot gets one there; adoption's own ensure is only a fallback, for a bot it left without one).
   const third = incarnationOf(g.f, "third");
   expect(third).toBeDefined();
   expect(bindingsOf(g.f, "microsoft")).toEqual([{ connection: MICROSOFT_CONNECTION, pets: [{ name: "third", incarnation: third! }], writePolicy: "auto" }]);

@@ -137,7 +137,7 @@ test("connect in v0.22, then restart: the binding is kept (re-adoption sees the 
   first.bindings.choose("google", "work", "g1", { account: "me@example.org", accountId: "s-1", names: ["sibling"], writePolicy: "approval" });
   first.store.close();
   const again = run(path, [WORK]);
-  expect(again.report).toEqual({ adopted: [], removed: [], unreadable: [] });
+  expect(again.report).toEqual({ adopted: [], removed: [], unreadable: [], left: [] });
   expect([again.bindings.bots("google", "work", "g1"), again.bindings.policy("google", "work", "g1")]).toEqual([["sibling"], "approval"]);
   expect(again.usable("work", "sibling")).toEqual(["g1"]);
   again.store.close();

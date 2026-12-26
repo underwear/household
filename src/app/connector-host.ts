@@ -60,6 +60,8 @@ export interface AdoptionReport {
   removed: { provider: string; house: string; connection: string }[];
   /** Each list that could not be read: nothing of its kind changed. */
   unreadable: { provider: string; why: string }[];
+  /** Each bot an older Household bound that was left out: no incarnation of its name could be had (§7.3). */
+  left: { provider: string; house: string; connection: string; account: string; name: string }[];
 }
 
 /** How each kind's list is read and closed again (the registry's `LEGACY_CONNECTOR_LISTS` and `…_ADOPTION`). */
@@ -108,7 +110,7 @@ export class ConnectorBindings {
   /** The workspaces as configured now: which names are configured bots (a bot with no incarnation yet gets one). */
   private houses: readonly ConfiguredHouse[] = [];
   /** The last re-adoption's report. */
-  private report: AdoptionReport = { adopted: [], removed: [], unreadable: [] };
+  private report: AdoptionReport = { adopted: [], removed: [], unreadable: [], left: [] };
   private readonly now: () => number;
 
   /**
@@ -195,6 +197,12 @@ export class ConnectorBindings {
   }
 
   /** The incarnation a name is bound as when chosen now: its live one; else one kept; else a configured bot's new one; else its dormant one. */
+  /**
+   * A name's incarnation for a binding: its live one; the one it was bound as; for a configured bot with none, a new one
+   * (`ensure`: a defensive fallback — a start's reconcile has already given every configured bot one before the lists
+   * are taken in, so in a running Household this is reached only by a bot the reconcile left without one); else its
+   * dormant one. None: the name is left out.
+   */
   private stamp(house: string, name: string, kept?: string): string | undefined {
     if (!PET_NAME_PATTERN.test(name)) return undefined;
     return this.incarnations.current(house, name) ?? kept ?? (this.configured(house, name) ? this.incarnations.ensure(house, name) : undefined) ?? this.incarnations.dormant(house, name);
@@ -381,7 +389,7 @@ export class ConnectorBindings {
   }
 
   private adoptAll(store: ConnectorBindingStore, kv: KeyValueStore, lists: LegacyLists): AdoptionReport {
-    const report: AdoptionReport = { adopted: [], removed: [], unreadable: [] };
+    const report: AdoptionReport = { adopted: [], removed: [], unreadable: [], left: [] };
     const now = this.now();
     for (const [provider, shape] of lists.shapes) {
       const adopted = lists.adopted.get(provider);
@@ -413,9 +421,12 @@ export class ConnectorBindings {
         if (bindingFieldsFailClosed(shape, entry) && !renewed) return entry;
         const choice = adopted(entry);
         const fields = { ...choice.fields, ...(revision !== undefined && typeof entry[revision] === "string" ? { [revision]: entry[revision] } : {}) };
+        const pets = this.stamped(entry.house, choice.names);
+        // A bot's name with no incarnation to be had (not live, not configured, not dormant) is left out: said, never silent.
+        for (const name of new Set(choice.names)) if (PET_NAME_PATTERN.test(name) && !pets.some((pet) => pet.name === name)) report.left.push({ provider, house: entry.house, connection: entry.id, account: choice.account, name });
         store.put({
           provider, house: entry.house, connection: entry.id, account: choice.account, ...(choice.accountId !== undefined ? { accountId: choice.accountId } : {}),
-          pets: this.stamped(entry.house, choice.names), writePolicy: choice.writePolicy, ...(Object.keys(fields).length ? { fields } : {}),
+          pets, writePolicy: choice.writePolicy, ...(Object.keys(fields).length ? { fields } : {}),
           createdAt: prior?.createdAt ?? now, updatedAt: now,
         });
         report.adopted.push({ provider, house: entry.house, connection: entry.id, account: choice.account });
