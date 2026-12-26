@@ -2,7 +2,7 @@ import type { Chat } from "../chat";
 import type { DaemonDeps } from "../daemon";
 import type { activity } from "../deletions";
 import type { Delivery } from "../delivery";
-import type { PlacedPet } from "../agents";
+import { harnessVariableWords, reservedEnvOf, type HarnessMap, type PlacedPet } from "../agents";
 import type { BotErrors } from "../bot-errors";
 import type { Scouts } from "../scouts";
 import { profileOf } from "../../core/agent-profile";
@@ -41,6 +41,8 @@ export interface RequestWiring {
   /** The config as last applied, and the agents placed now: read at each use, never kept. */
   applied: () => Household | undefined;
   placed: () => PlacedPet[];
+  /** The harnesses (the daemon's registry, with every installed one): what a secret's variable may not be. */
+  agents: HarnessMap;
 }
 
 /**
@@ -81,7 +83,10 @@ export function wireRequests(wiring: RequestWiring) {
     changed: network.changed,
   });
   const secretRequests = new SecretRequests({
-    reservedEnv: config.reservedEnv,
+    // Every installed harness's prefixes and variables, on or off, as the config check has them at write: a request on
+    // one is refused before any card.
+    reservedEnv: () => [...new Set([...config.reservedEnv, ...reservedEnvOf(wiring.agents)])],
+    variableProblem: (env) => harnessVariableWords(wiring.agents, env),
     house: name => applied()?.houses.find(house => house.name === name),
     secrets: name => applied()?.houses.find(house => house.name === name)?.secrets ?? [],
     save: async (house, name, value, hosts, env, header) => {

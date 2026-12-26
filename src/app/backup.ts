@@ -81,6 +81,13 @@ export interface Manifest {
    * so an older Household reads past it).
    */
   plugins?: ManifestPlugin[];
+  /**
+   * The plugins whose data in this backup holds secret material (their manifest's `data.holdsSecrets`: a GitHub App's
+   * private keys), listed only when they have data here: export and import say to keep the archive as safely as the
+   * secrets it already holds (p4-design.md §5.3, §7.5). A top-level key of its own, never a member of the strict entries
+   * of `plugins`: Household 0.22 and 0.23 read past an unknown top-level key, and would refuse an unknown member there.
+   */
+  pluginsHoldingSecrets?: string[];
 }
 
 /** Where a volume's tar is in the archive. */
@@ -97,6 +104,7 @@ const formatFive = z.object({
   plugins: z.array(z.object({
     id: z.string().regex(PLUGIN_ID), version: z.string().regex(SAFE), source: z.enum(["bundled", "local"]), dataVersion: z.number().int().min(0).max(1_000_000),
   }).strict()).max(256).optional(),
+  pluginsHoldingSecrets: z.array(z.string().regex(PLUGIN_ID)).max(256).optional(),
 });
 
 /** What of contributor `contributor`'s declaration a manifest would not take (its import would refuse it); none: undefined. */
@@ -172,3 +180,20 @@ export function sizeOf(dir: string): number {
   }
   return total;
 }
+
+/**
+ * What export and import say of the plugins whose data in a backup holds secret material (`Manifest.pluginsHoldingSecrets`),
+ * by `label` (its name for the owner, else its id): one line, or none.
+ */
+export function holdsSecretsNote(ids: readonly string[], label: (id: string) => string | undefined = () => undefined): string | undefined {
+  const holding = ids.map((id) => { const name = label(id); return name && name !== id ? `${name} (${id})` : id; });
+  if (!holding.length) return undefined;
+  return `this backup holds the secrets of plugin${holding.length === 1 ? "" : "s"} ${holding.join(", ")} (a GitHub App's private key, say): keep it as safely as the secrets it already holds`;
+}
+
+/** The household field of bundled plugin `id`'s manifest, as it ships (unchecked: read for what a backup tells). */
+export const bundledHousehold = (bundled: readonly { manifest: unknown }[], id: string): { id?: unknown; label?: unknown; data?: unknown } | undefined =>
+  bundled.map(({ manifest }) => (manifest as { household?: { id?: unknown; label?: unknown; data?: unknown } } | undefined)?.household).find((household) => household?.id === id);
+
+/** Bundled plugin `id`'s name for the owner, if it ships one. */
+export const pluginLabel = (bundled: readonly { manifest: unknown }[], id: string): string | undefined => { const label = bundledHousehold(bundled, id)?.label; return typeof label === "string" ? label : undefined; };

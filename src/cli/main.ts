@@ -5,11 +5,11 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, keyKind, knownAgents, knownCredentialSources, LEGACY_SIGNIN_WORDS, setupCatalogOf, typedKeyProblem } from "../app/agents";
+import { DEFAULT_AGENT, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, setupCatalogOf, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
-import { attachBundled, offBundled, type BundledRead } from "../app/bundled-kinds";
+import { attachBundled, describedHarnesses, HarnessHolder, offBundled, type BundledRead } from "../app/bundled-kinds";
 import { channelChecks, checkFields } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
 import { imageSources } from "../app/agent-images";
@@ -47,10 +47,12 @@ import { holdInstanceLock } from "../infra/instance-lock";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
 import { CONNECTOR_USAGE, runConnectors } from "./connectors";
+import { addSecretFrom, runSecretSources, SOURCE_USAGE } from "./sources";
 import { APPROVALS_USAGE, runApprovals } from "./approvals";
 import { addPluginChannel, PLUGIN_USAGE, runPlugins } from "./plugins";
 import { INBOX_USAGE, runInboxes } from "./inboxes";
-import { formatHosts } from "../core/secrets";
+import { formatHosts, isSourceManaged } from "../core/secrets";
+import { sourceMarker } from "../core/secret-sources";
 import { credentialWords } from "../core/credentials";
 import { describeCredential, keyCredentialKind } from "../app/credentials";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
@@ -101,6 +103,7 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  one there too; removing a host, or any other change, keeps it. With no option, the
                                  new value from stdin (piped in; nothing piped: nothing changes)
   house secret rm <workspace> <name>         remove a secret
+${SOURCE_USAGE}
   house workspace create <workspace>           add a workspace
   house workspace allow|disallow <workspace> <host>
                                  add or remove an allowlist entry: host, host:port (443 when left out),
@@ -176,7 +179,7 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
   if (open && !(await openInBrowser(link.url))) say("could not open a browser: open the link yourself");
 }
 
-async function startOnboarding(paths: Paths, config: ConfigStore, registry: ChannelRegistry, withPlugins: () => Promise<BundledRead[]>): Promise<void> {
+async function startOnboarding(paths: Paths, config: ConfigStore, registry: ChannelRegistry, withPlugins: () => Promise<BundledRead[]>, agents: HarnessMap): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
   const read = await withPlugins();
   const daemonUp = async () => (await callControl(paths.socket, "/status")) !== undefined;
@@ -214,7 +217,8 @@ async function startOnboarding(paths: Paths, config: ConfigStore, registry: Chan
     watch: async (token, options) => daemonWatch(paths, { path: (kind) => setupPath(kind, "watch") })(token, options),
     checkGroup: async (token, chat, house, kind) => api(paths, "POST", await setupPath(kind, "check-chat"), { house, kind, token, chat }),
     // Every sign-in through the daemon, which onboarding brings up first: nothing of a source runs here.
-    setup: setupCatalogOf(),
+    setup: setupCatalogOf(agents),
+    agents,
     signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name),
     async missing() {
       const problems: string[] = [];
@@ -235,7 +239,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, registry: Chan
 
 async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
-    paths, config, agents: knownAgents(), run: runCommand,
+    paths, config, run: runCommand,
     images: imageSources(), systemTmp: tmpdir(), services: { home: homedir(), platform: process.platform },
   });
   for (const { ok, text, warning } of findings) say(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);
@@ -328,7 +332,7 @@ async function abandon(paths: Paths, yes: boolean): Promise<void> {
   }
 }
 
-async function list(paths: Paths, registry: ChannelRegistry): Promise<void> {
+async function list(paths: Paths, registry: ChannelRegistry, agents: HarnessMap): Promise<void> {
   const household = await householdConfig(paths.configFile, undefined, undefined, registry.kinds).load();
   const { houses } = household;
   // When each was added and replaced: the running Household's (what the admin shows); none while it is stopped.
@@ -336,12 +340,14 @@ async function list(paths: Paths, registry: ChannelRegistry): Promise<void> {
   const dated = (scope: string) => (dates.get(scope) ? `  ${dates.get(scope)}` : "");
   // Values are write-only: each shows only what tells it apart (last four, length, fingerprint).
   // One of a provider no harness takes: nothing of its value described, its provider by name only when that is a plain name.
-  const taken = new Set([...knownAgents().values()].flatMap((agent) => agent.providers));
+  const taken = new Set(takenProviders(agents));
   for (const key of household.keys) {
     const usable = taken.has(key.provider);
-    say(`key ${key.name}  ${usable ? key.provider : shownName(key.provider, "provider")}  ${keyKind(knownAgents(), key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, usable ? keyCredentialKind(key.value) : "opaque"))}${dated(`key:${key.name}`)}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}${usable ? "" : "  ! no harness of this Household takes its provider: no bot runs on it"}`);
+    say(`key ${key.name}  ${usable ? key.provider : shownName(key.provider, "provider")}  ${keyKind(agents, key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, usable ? keyCredentialKind(key.value) : "opaque"))}${dated(`key:${key.name}`)}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}${usable ? "" : "  ! no harness of this Household takes its provider: no bot runs on it"}`);
   }
-  for (const house of household.houses) for (const secret of house.secrets ?? []) say(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${credentialWords(describeCredential(secret.value, "opaque"))}${dated(`secret:${house.name}/${secret.name}`)}${secret.note ? `  (${secret.note})` : ""}`);
+  // A source's secret: which source and account give its value (its marker is no credential to describe).
+  const valueWords = (value: string) => { const marker = sourceMarker(value); return marker ? `from ${marker.source} account ${marker.account}` : isSourceManaged(value) ? "from a credential source (unreadable)" : credentialWords(describeCredential(value, "opaque")); };
+  for (const house of household.houses) for (const secret of house.secrets ?? []) say(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${valueWords(secret.value)}${dated(`secret:${house.name}/${secret.name}`)}${secret.note ? `  (${secret.note})` : ""}`);
   if (houses.length === 0) say("no workspaces");
   for (const house of houses) {
     const allow = house.network.allow.map((entry) => `${formatEndpoint(entry)}${entry.reach ? " (granted in chat)" : ""}`).join(", ");
@@ -416,9 +422,19 @@ async function main(argv: string[]): Promise<void> {
   // The kinds this process reads household.yaml with: core's, and (`withPlugins`, for what reads channels with no daemon
   // to ask) those of the bundled plugins the config wants on, as the daemon knows them.
   const registry = new ChannelRegistry();
-  // Its platforms too: an owner on a platform of a bundled plugin on is checked as the daemon checks it.
-  const config = householdConfig(paths.configFile, configCheck(knownAgents(), undefined, registry.platforms, registry.kinds), undefined, registry.kinds);
-  const withPlugins = () => attachBundled(registry, async () => (await householdConfig(paths.configFile).load()).plugins);
+  // The harnesses it judges bots with: core's, and what the bundled plugins the config wants on describe (their facts:
+  // no driver), as the daemon knows them; their names, providers and variables on or off (p6-design.md A.2.3).
+  const harnesses = new HarnessHolder();
+  // The one read of the config's `plugins` sections per process: the channel registry and the harnesses from it.
+  let read: Promise<BundledRead[]> | undefined;
+  const withPlugins = () => (read ??= attachBundled(registry, async () => (await householdConfig(paths.configFile).load()).plugins).then((bundled) => {
+    harnesses.fill(describedHarnesses(bundled));
+    return bundled;
+  }));
+  // Its platforms too: an owner on a platform of a bundled plugin on is checked as the daemon checks it. Every edit
+  // awaits the read first (`prepare`): the check never judges before it.
+  const config = householdConfig(paths.configFile, configCheck(harnesses.agents, undefined, registry.platforms, registry.kinds), undefined, registry.kinds, withPlugins);
+  const facts = async () => { await withPlugins(); return harnesses.agents; };
   // The key commands: no credential source is ever started here. The daemon makes every sign-in (`signin.ts`): one not
   // running is started in the background first, as `house onboard` starts it.
   const keys: KeyCommandDeps = {
@@ -432,7 +448,7 @@ async function main(argv: string[]): Promise<void> {
   const { command, args } = normalizeCommand(givenCommand, givenArgs);
 
   if (command === "start" && args.length === 0) return runDaemon(paths);
-  if (command === "onboard" && args.length === 0) return startOnboarding(paths, config, registry, withPlugins);
+  if (command === "onboard" && args.length === 0) return startOnboarding(paths, config, registry, withPlugins, harnesses.agents);
   if (command === "update" && args.length <= 1) { await update({ tag: args[0] }); return; }
   if (command === "status" && args.length === 0) return status(paths);
   if (command === "dashboard" && args.length === 0) return dashboard(paths, !values["no-open"]);
@@ -441,12 +457,12 @@ async function main(argv: string[]): Promise<void> {
   // A bot that cannot run holds up nothing else: the daemon's reload says which, and why (its warnings).
   if (command === "reload" && args.length === 0) return notifyDaemon(paths);
   // The old secret files: an agent's key and a bot's token moved into household.yaml.
-  if (command === "secret" && args.length > 0 && !["add", "set", "rm"].includes(args[0]!)) throw new UsageError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token goes with `house channel add`");
+  if (command === "secret" && args.length > 0 && !["add", "set", "rm", "source"].includes(args[0]!)) throw new UsageError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token goes with `house channel add`");
   if (command === "key" && args[0] === "add" && args.length === 2 && values.provider) {
     const houses = keyWorkspaces(values.houses);
     const value = await keyValue(values.value);
     // A value only Household writes (a sign-in's reference, a bot's placeholder): refused now, never failing later.
-    const problem = typedKeyProblem(knownAgents(), value);
+    const problem = typedKeyProblem(await facts(), value);
     if (problem) throw new HouseholdError(problem);
     const after = await config.addKey(args[1]!, { provider: values.provider, value, note: values.note, houses });
     // Said every time: a key for every workspace is easy to put a bot of the wrong account on.
@@ -474,6 +490,12 @@ async function main(argv: string[]): Promise<void> {
     return notifyDaemon(paths);
   }
   if (command === "secret" && values.houses !== undefined) throw new UsageError("Secrets belong to one workspace: use house secret add|set|rm <workspace> <name>, without --workspaces");
+  // From a plugin's credential source (a GitHub App): through the daemon's routes, which reload by themselves.
+  if (command === "secret" && args[0] === "add" && args.length === 3 && values.from !== undefined) {
+    for (const line of await addSecretFrom(paths, args[1]!, args[2]!, { from: values.from, account: values.account, hosts: values.hosts ?? values.host, env: values.env, header: values.header, note: values.note, value: values.value, set: values.set })) say(line);
+    return;
+  }
+  if (command === "secret" && args[0] === "source" && await runSecretSources(paths, args.slice(1))) return;
   if (command === "secret" && args[0] === "add" && args.length === 3 && values.host && values.env) {
     await config.addSecret(args[1]!, args[2]!, { value: await keyValue(values.value), hosts: listOf(values.host)!, env: values.env, header: values.header, note: values.note });
     say(`secret '${args[1]}/${args[2]}' added: bots get a placeholder in ${values.env} from their next VM`);
@@ -506,7 +528,7 @@ async function main(argv: string[]): Promise<void> {
     say(`key '${args[1]}' removed`);
     return where === "here" ? notifyDaemon(paths) : undefined;
   }
-  if (command === "ls" && args.length === 0) { await withPlugins(); return list(paths, registry); }
+  if (command === "ls" && args.length === 0) return list(paths, registry, await facts());
   if (command === "export" && args.length <= 1) return backUp(paths, args[0]);
   if (command === "import" && values.abandon && args.length === 0) return abandon(paths, values.yes ?? false);
   if (command === "import" && args.length === 1 && !values.abandon) return restore(paths, args[0]!, values.force ?? false);
@@ -651,10 +673,10 @@ async function main(argv: string[]): Promise<void> {
   if (await runPlugins(paths, config, command, args, values)) return;
   if (await runInboxes(paths, command, args)) return;
   if (await runScouts(paths, command, args, values)) return;
-  if (await runMigrate(paths, command, args, values)) return;
+  if (await runMigrate(paths, command, args, values, { agents: harnesses.agents, prepare: withPlugins })) return;
   if (await runParked(paths, command, args, values)) return;
   if (await runChat(paths, command, args, values)) return;
-  if (await runMore(paths, command, args, values)) return;
+  if (await runMore(paths, command, args, values, undefined, facts)) return;
   // None of the above. A command alone shows its own usage (`house bot`); one that is none at all is said in a line.
   const own = commandUsage(COMMANDS, givenCommand);
   if (!own) return unknownCommand(givenCommand!);

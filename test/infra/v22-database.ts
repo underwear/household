@@ -48,6 +48,7 @@ export function v22Database(path: string): ChatRecord[] {
   db.run("DROP TABLE turn_targets"); // the plugin host's turn targets (P5.3b), with their indexes
   db.run("DROP TABLE connector_bindings"); // the connectors' bindings (P4.4), an optional owner
   db.run("DROP TABLE connector_pending");
+  db.run("DROP TABLE source_houses"); // the credential sources' workspaces (G2), an optional owner
   db.run("PRAGMA user_version = 22");
   db.close();
   return records;

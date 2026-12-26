@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { SecretRequests, commandFields, unquoted, type SecretDecision, type SecretInput } from "../../src/app/secret-requests";
+import { SecretRequests, commandFields, unquoted, type SecretDecision, type SecretInput, type SecretRequestOptions } from "../../src/app/secret-requests";
+import { harnessVariableWords, reservedEnvOf, type HarnessMap } from "../../src/app/agents";
+import { describedHarnesses, readBundled } from "../../src/app/bundled-kinds";
+import { HouseholdError } from "../../src/core/errors";
+import { echoBundled } from "../plugins/fixture-harness";
 import type { OwnerCard } from "../../src/app/chat";
 import type { House } from "../../src/core/household";
 import type { Secret } from "../../src/core/secrets";
@@ -360,4 +364,59 @@ test("a /secret whose name can't be one says what a name may be, never repeating
   expect(JSON.stringify(s.notices)).not.toContain("value-do-not-print");
   expect(s.saved).toHaveLength(0);
   await s.requests.stop();
+});
+
+/** A bot's secret request judged with the harnesses as the daemon has them (`agents`): before any card. */
+function harnessRequests(agents: HarnessMap, save: SecretRequestOptions["save"] = async () => {}) {
+  const houses: House[] = [{ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "pet", title: "Pet" }], people: { owners: [] }, channels: [], secrets: [] }];
+  const cards: unknown[] = [], notices: string[] = [], notifications: string[] = [], logs: string[] = [];
+  const requests = new SecretRequests({
+    reservedEnv: () => reservedEnvOf(agents), variableProblem: (env) => harnessVariableWords(agents, env),
+    house: (name) => houses.find((h) => h.name === name), secrets: () => houses[0]!.secrets ?? [], save,
+    choose: async (_house, _pet, card) => { cards.push(card); return undefined; },
+    notice: async (_house, _pet, text) => { notices.push(text); }, notify: (_house, pet, text) => { notifications.push(`${pet}: ${text}`); }, log: (text) => logs.push(text),
+  });
+  return { requests, cards, notices, notifications, logs };
+}
+
+test("a bot's secret on a harness's reserved prefix, or on a variable an off harness sets, is refused in plain words before any card", async () => {
+  const on = describedHarnesses(await readBundled({ echo: { enabled: true } }, [echoBundled()]), [echoBundled()]);
+  const off = describedHarnesses(await readBundled({ echo: { enabled: false } }, [echoBundled()]), [echoBundled()]);
+  for (const agents of [on, off]) {
+    const s = harnessRequests(agents);
+    await expect(s.requests.request("work", "pet", { name: "echo", env: "ECHO_PLACEHOLDER", domains: ["api.example.com"], reason: "Tool" })).rejects.toThrow("env ECHO_PLACEHOLDER starts with ECHO_, which harness Echo keeps for itself: choose another variable");
+    await expect(s.requests.request("work", "pet", { name: "home", env: "HOUSEHOLD_INSTRUCTIONS_X", domains: ["api.example.com"], reason: "Tool" })).rejects.toThrow("env must be a non-reserved uppercase environment variable name");
+    await expect(s.requests.request("work", "pet", { name: "timeout", env: "MCP_TOOL_TIMEOUT", domains: ["api.example.com"], reason: "Tool" })).rejects.toThrow("env MCP_TOOL_TIMEOUT is one harness Claude Code sets itself: choose another variable");
+    expect(s.cards).toEqual([]);
+    await s.requests.stop();
+  }
+  // A variable Echo's driver sets, with its plugin off: refused all the same, naming it.
+  const s = harnessRequests(off);
+  await expect(s.requests.request("work", "pet", { name: "voice", env: "ECHO_VOICE", domains: ["api.example.com"], reason: "Tool" })).rejects.toThrow("env ECHO_VOICE is one harness Echo sets itself: choose another variable");
+  expect(s.cards).toEqual([]);
+  // The prefixes are read at each request (a getter): one installed since is refused, words or none.
+  let prefixes: string[] = [];
+  const plain = new SecretRequests({ reservedEnv: () => prefixes, house: () => undefined, secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} });
+  prefixes = ["ECHO_"];
+  await expect(plain.request("work", "pet", { name: "echo", env: "ECHO_PLACEHOLDER", domains: ["api.example.com"], reason: "Tool" })).rejects.toThrow("env must be a non-reserved uppercase environment variable name");
+  await plain.stop();
+  // Any other variable goes to the owner's card as before.
+  await expect(s.requests.request("work", "pet", { name: "tool", env: "TOOL_SETTING", domains: ["api.example.com"], reason: "Tool" })).resolves.toMatchObject({ status: "pending" });
+  await s.requests.stop();
+});
+
+test("a secret refused at write after the owner's approval is said as refused, with why, never as a glitch", async () => {
+  const s = setup();
+  const refusing = new SecretRequests({
+    reservedEnv: [], house: (name) => s.houses.find((h) => h.name === name), secrets: () => s.secrets,
+    save: async () => { throw new HouseholdError("workspace work: secret weather: its variable WEATHER_MODE is one harness Echo sets itself: give it another variable"); },
+    notice: async (_house, _pet, text) => { s.notices.push(text); }, notify: (_house, pet, text) => { s.notifications.push(`${pet}: ${text}`); }, log: (text) => s.logs.push(text),
+  });
+  const command = s.input("/secret weather ghp_SYNTHETIC_TOKEN api.actual.com");
+  expect(await refusing.handle(command)).toBe(true);
+  s.decide("save"); await flush();
+  expect(s.notices.at(-1)).toBe("Secret weather was refused and not saved: workspace work: secret weather: its variable WEATHER_MODE is one harness Echo sets itself: give it another variable");
+  expect(s.logs.at(-1)).toBe("secret refused at write: work/pet weather");
+  expect(JSON.stringify([s.logs, s.notifications, s.notices])).not.toContain("ghp_SYNTHETIC_TOKEN");
+  await refusing.stop();
 });

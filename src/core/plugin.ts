@@ -68,8 +68,11 @@ export interface GrantNames {
   /** Where its connect flows send the owner's browser, and the pages a pasted address may come from (`household.connect`). */
   browserHosts?: readonly string[];
   pasteRedirects?: readonly string[];
-  /** Its harnesses (`provides.harnesses`): their names, the image each runs from, the hosts their keys go to. */
-  harnesses?: readonly { name: string; image: string; wire: readonly string[] }[];
+  /**
+   * Its harnesses (`provides.harnesses`): their names, the image each runs from, the hosts their keys go to, the
+   * variables each sets in its bots (`envNames`) and where each keeps its files in them (`files`, in words).
+   */
+  harnesses?: readonly { name: string; image: string; wire: readonly string[]; envNames?: readonly string[]; files?: readonly string[] }[];
   /** The skills it gives bots (`household.guest.skills`), by name. */
   skills?: readonly string[];
   /** What it asks the owner's approval for (`household.ownerRequests`). */
@@ -91,7 +94,7 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
   if (grant === "guest-skills" && names.skills?.length) return `gives bots skills (instructions they read): ${names.skills.join(", ")}`;
   if (grant === "owner-requests" && names.ownerRequests?.length) return `asks your approval to ${names.ownerRequests.map((kind) => OWNER_REQUEST_WORDS[kind]).join(", or ")}`;
   if (grant === "harness" && names.harnesses?.length) {
-    return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${harness.wire.join(", ")}`).join("; ");
+    return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${harness.wire.join(", ")}${harness.envNames?.length ? `; it sets in them: ${harness.envNames.join(", ")}` : ""}${harness.files?.length ? `; it keeps in them: ${harness.files.join(", ")}` : ""}`).join("; ");
   }
   return GRANT_WORDS[grant];
 }
@@ -234,7 +237,8 @@ export interface HarnessSourceUse {
 /**
  * A harness as `describe` gives it (grant `harness`): static data and pure functions, known without activation, what
  * the config check and placement read. Every function runs as the plugin's code (`PluginHost.call`); a throw makes the
- * plugin degraded. Paths are relative (to `home`, or to the working directory) and never climb out.
+ * plugin degraded. What core must know of it with the plugin off is its manifest's (`provides.harnesses[]`: its files,
+ * the variables its driver sets, its image), never here.
  */
 export interface DescribedHarness {
   /** In its manifest's `provides.harnesses`. */
@@ -245,20 +249,11 @@ export interface DescribedHarness {
   description?: string;
   /** What setup offers for its providers (core checks every line: printable, capped, https links only). */
   setup?: readonly ProviderSetup[];
-  /** The agent user's home in the guest: an absolute path. */
+  /**
+   * The agent user's home in the guest: an absolute path. Where it keeps its files there is its manifest's
+   * (`provides.harnesses[].files`), read with the plugin on or off.
+   */
   home: string;
-  files: {
-    /** Where its user skills are found, relative to `home`. */
-    skills?: string;
-    /** Where its project skills are found, relative to the working directory. */
-    workspaceSkills?: string;
-    /** The project instruction file it reads in its working directory. */
-    instructions?: string;
-    instructionOverrides?: readonly string[];
-    formerInstructions?: readonly string[];
-    /** Its resume pointer, relative to `home`. */
-    session?: string;
-  };
   /** A fixed command that puts a person into its session (no caller input). */
   attach?: readonly string[];
   terminalSnapshot?: readonly string[];
@@ -518,6 +513,12 @@ export interface CredentialSourceContribution {
    * needs, never waiting on the network here.
    */
   keep(generation: number, refs: readonly SourceRef[], out: SourceOut): void;
+  /**
+   * Account `account` of workspace `house` removed by the owner (a core-confirmed action on its row): everything it kept
+   * for it (a private key, its tokens) deleted at once, before this resolves. Without it, its accounts can't be removed
+   * from Household. Added in G2 (p4-design.md §5.3), optional.
+   */
+  disconnect?(house: string, account: string, signal: AbortSignal): Promise<void>;
 }
 
 /** A plugin's log: prefixed with its id, and redacted of every secret Household knows before it is written. */

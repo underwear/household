@@ -78,7 +78,7 @@ test("a plugin harness whose environment sets what it may not is degraded, and n
   f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false, input: "", screen: "READY" });
   echoKey(f.paths.configFile);
   await f.config.addPet(FIXTURE.house, COUSIN, { title: "Cousin", agent: "echo-harness", key: "echo" });
-  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), echoBundled({ extraEnv: { HTTPS_PROXY: "http://elsewhere:3128" } })] } });
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), echoBundled({ launchEnv: { HTTPS_PROXY: "http://elsewhere:3128" } })] } });
   try {
     const status = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
     expect(status.plugins).toEqual([{ id: "echo", label: "Echo", state: "degraded", reason: "its environment sets HTTPS_PROXY, and where its bots' traffic goes is Household's alone (through its gateway)" }]);
@@ -86,6 +86,23 @@ test("a plugin harness whose environment sets what it may not is degraded, and n
     expect(f.runtime.specs.some((spec) => spec.name === COUSIN_VM)).toBe(false);
     expect(f.runtime.containers.get(SIBLING_VM)?.state).toBe("running");
     expect(f.lines.some((line) => line.includes("harness echo-harness (plugin Echo): its environment sets HTTPS_PROXY") && !line.includes("elsewhere"))).toBe(true);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("a plugin harness whose launch environment names a variable its manifest doesn't list is degraded, and nothing is launched for its bot; the other bots run", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false, input: "", screen: "READY" });
+  echoKey(f.paths.configFile);
+  await f.config.addPet(FIXTURE.house, COUSIN, { title: "Cousin", agent: "echo-harness", key: "echo" });
+  // Its probe at activation never sees it (a launch has instructions): only the launch's own check can.
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), echoBundled({ launchEnv: { ECHO_UNLISTED: "x" } })] } });
+  try {
+    const status = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
+    expect(status.plugins).toEqual([{ id: "echo", label: "Echo", state: "degraded", reason: "its environment sets ECHO_UNLISTED, which its manifest doesn't list (provides.harnesses[].envNames)" }]);
+    expect(f.runtime.specs.some((spec) => spec.name === COUSIN_VM)).toBe(false);
+    expect(f.runtime.containers.get(SIBLING_VM)?.state).toBe("running");
   } finally {
     await daemon.stop();
   }

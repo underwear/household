@@ -74,6 +74,11 @@ their settings.
   and that the memory is kept. A bot deleted while it is off has its memory saved as `memory.md` in its archive and
   cleared when the plugin is next on, as for any plugin. Its built-in skill, `household-memory`, comes with it: with the
   plugin off, bots stop getting it from their next start.
+- **GitHub App** fills [secrets](../network/#secrets) with short-lived tokens of a [GitHub App](../github-app/) you
+  own, instead of a personal token. It is **off by default**: its accounts hold your App's private keys, so turning it
+  on is your decision. It connects only to `api.github.com`, and its tokens go only to GitHub's own hosts. Turned off,
+  its tokens are withdrawn at once and requests that carry them are refused; its accounts and their keys are kept. A
+  personal token you saved as a secret works exactly the same whether it is on, off, not working or removed.
 - **Microsoft To Do** brings the [Microsoft To Do connector](../connectors/#microsoft-to-do): lists, tasks and
   checklists for the bots you choose. It is on by default, so a household that connected Microsoft accounts before
   keeps them with nothing to change: the same sign-ins, the same bots and access, the same tool names for its bots, and
@@ -189,6 +194,13 @@ its way, a request waits a few seconds for it, then is told to try again shortly
 stops working, its values are withdrawn at once: requests that carry such a placeholder are refused until it is on
 again.
 
+Its accounts belong to one workspace each and are added by the plugin's own form (Secrets → Add from …, or
+`house secret add <workspace> <name> --from <source>`): a secret field of that form, such as a private key, is sent once
+and never shown again, and in the terminal it is asked hidden or piped in, never taken from the command line. An account
+has no bots or access of its own: which bots get a secret's placeholder is the secret's business. Removing an account
+deletes what the plugin keeps for it, and is refused while a secret still uses it or while the plugin is off (its data is
+kept then).
+
 A secret you saved with a literal value, such as a personal access token, has nothing to do with any of this: it works
 exactly as before, whether a credential source plugin is on, off, not working or removed.
 
@@ -197,8 +209,9 @@ exactly as before, whether a credential source plugin is on, off, not working or
 A plugin may bring a [harness](../bots/): what runs a bot's agent in its VM. In this version only a plugin that ships
 with Household may be one (or a local plugin you add in place of one with `--override`, which runs on that one's
 image): an image is a large trust step, and a harness from anywhere else waits for a later Household. You see, before
-it runs, the harnesses it brings, the image each runs from, and the hosts their keys go to ("runs bots on echo in VMs
-from image household-agent-echo; their keys go to: api.example.org").
+it runs, the harnesses it brings, the image each runs from, the hosts their keys go to, the variables each sets in its
+bots and where each keeps its files in them ("runs bots on echo in VMs from image household-agent-echo; their keys go
+to: api.example.org; it sets in them: ECHO_MODE; it keeps in them: user skills in ~/.echo/skills").
 
 What stays Household's is everything that guards your keys and your bots: the VM and its image (pinned, in a release,
 to what that release was built with), the bots' homes and shared folders, the gateway and its allowlist, the bots'
@@ -206,11 +219,14 @@ tools, your approval cards. A harness never sees a key's value: it says what its
 its bots hold instead, Household tells which kind a key is, and the gateway puts the real value on the wire, only on
 the hosts the harness named. Its bots' environment is checked before anything is launched with it: a harness may not
 set where their traffic goes (a proxy), what Household sets itself (the bot's own token, a key's placeholder), or a
-variable that reads as a key, a token or a base URL. One that does is shown as not working fully, with the variable
-it set, and its bot is not started. A workspace secret can't take a variable a harness sets itself:
-saving one is refused, naming the harness. One saved before keeps working as it did (the harness's value is what its
-bots get), and status and `house doctor` say so, naming the variable and the harness. Variable names a harness keeps for itself can't be taken by a workspace secret,
-whether its plugin is on or off.
+variable that reads as a key, a token or a base URL. A harness also lists, in what you approve, every variable it
+sets, and sets nothing else: one that sets another is not turned on, or, if that only shows when a bot starts, is shown
+as not working fully. One that does any of this is shown with the variable it set, and its bot is not started. A
+workspace secret can't take a variable a harness sets itself, whether that harness's plugin is on or off (its list
+counts all the same, so turning the plugin on later never hides your secret): saving one is refused, naming the
+harness. One saved before keeps working as it did (the harness's value is what its bots get), and status and
+`house doctor` say so, naming the variable and the harness. Variable names a harness keeps for itself can't be taken by
+a workspace secret, whether its plugin is on or off.
 
 What a bot tells its harness (its events, its answers to a dialog, the models it says it has) comes from inside its
 VM, where the bot is in charge: Household checks the shape of each before it uses it.
@@ -257,8 +273,11 @@ A harness plugin turned off stops its bots, their sideworkers and scout runs at 
 that it needs the plugin. Their VMs are stopped and kept; their homes, sessions, scheduled tasks, grants, connected
 accounts and queued messages stay. Their model, permission mode and settings stay in your configuration, and you can
 still change them: nothing about them is judged until the plugin is on again (a model it doesn't have is said then).
-Keys of its providers stay listed. Turning it on again starts its bots on their VMs, and what waited for them is
-delivered.
+Keys of its providers stay listed, sign-ins too: the Keys page still shows whose sign-in each is and until when, and
+still offers to sign in and to sign in again, so you can add a key before turning its harness on. Its image stays
+listed in `house images` (marked as its plugin's being off), since a sign-in boots that same image whether the plugin
+is on or off. What the other bots run on doesn't change when you turn it off or on. Turning it on again starts its
+bots on their VMs, and what waited for them is delivered.
 
 A harness plugin that fails is a different thing from one you turn off: only your own turning off stops its bots. See
 [When a plugin goes wrong](#when-a-plugin-goes-wrong).

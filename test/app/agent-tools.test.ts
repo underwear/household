@@ -628,11 +628,11 @@ test("the daemon's own config store and a bot's secret_request, new or update, r
   try {
     const before = f.channel?.calls.length ?? 0;
     const asked = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "secret_request", arguments: { name: "base", env: "ANTHROPIC_BASE_URL", domains: ["api.example.com"], reason: "to call the API" } } });
-    expect(JSON.stringify(asked)).toContain("env must be a non-reserved uppercase environment variable name");
+    expect(JSON.stringify(asked)).toContain("env ANTHROPIC_BASE_URL starts with ANTHROPIC_, which harness Claude Code keeps for itself: choose another variable");
     await Bun.sleep(50);
     // An update that moves an existing secret to such a variable, likewise.
     const moved = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "secret_request", arguments: { action: "update", name: "weather", env: "ANTHROPIC_BASE_URL", reason: "to call the API" } } });
-    expect(JSON.stringify(moved)).toContain("env must be a non-reserved uppercase environment variable name");
+    expect(JSON.stringify(moved)).toContain("env ANTHROPIC_BASE_URL starts with ANTHROPIC_, which harness Claude Code keeps for itself: choose another variable");
     await Bun.sleep(50);
     // Refused as they were asked: no card went to the owner, nothing was saved or changed.
     expect((f.channel?.calls ?? []).slice(before).filter((call) => call.includes("secret"))).toEqual([]);

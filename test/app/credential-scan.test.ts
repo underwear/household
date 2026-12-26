@@ -36,6 +36,22 @@ import { serveWeb } from "../../src/infra/web-server";
 import { fakeTelegram } from "../fake-telegram";
 import { tempDir } from "../helpers";
 import { setWorkers } from "../agent-records-helpers";
+import { SourceAccounts } from "../../src/app/source-accounts";
+import type { CredentialSourceContribution, DescribedCredentialSource, PluginContext, PluginLib } from "../../src/core/plugin";
+import { VAULT_HOSTS, vaultPlugin, VaultService } from "../plugins/fixture-source";
+
+/** The Vault fixture's source, on, in core's accounts frame (redacting only what it marks). */
+function vaultAccounts(): SourceAccounts {
+  const plugin = vaultPlugin(new VaultService());
+  const described = plugin.describe!({} as PluginLib).credentialSources![0] as DescribedCredentialSource;
+  const contribution = (plugin.activate!({} as PluginContext) as { credentialSources: CredentialSourceContribution[] }).credentialSources[0]!;
+  const marks = new Map<string, string>();
+  return new SourceAccounts({
+    sources: () => [{ plugin: "vault", pluginLabel: "Vault plugin", id: "vault", label: "Vault", hosts: VAULT_HOSTS, state: "active", active: true, described, contribution, generation: 1, run: (_what, fn) => fn() }],
+    mark: (_plugin, slot, value) => { marks.set(slot, value); }, unmark: (_plugin, slot) => { marks.delete(slot); }, trouble: () => {},
+    redact: (text) => [...marks.values()].reduce((out, value) => out.split(value).join("[redacted]"), text), log: () => {},
+  });
+}
 
 /**
  * Stored credentials are write-only: no answer of the web API, to any route and method, carries one. Every route of
@@ -65,7 +81,10 @@ const URL_SEGMENT = "SegmentToken0123456789abcdefXYZ";
 const URL_QUERY = "query-scan-token-0123456789";
 const HOOK_URL = `https://hooks.example.com/v1/${URL_SEGMENT}/events?token=${URL_QUERY}`;
 
-const VALUES = [KEY, KEY_TWO, BOT, BOT_NEW, OTHER_BOT, SLACK_BOT, SLACK_APP, SECRET, ENDPOINT, INBOX_BOT, PASSWORD, HEADER, URL_SEGMENT, URL_QUERY];
+/** A credential source's form's secret field (a private key, say): sent once, never answered. */
+const SOURCE_SECRET = "source-form-secret-value-0123456789";
+
+const VALUES = [KEY, KEY_TWO, BOT, BOT_NEW, OTHER_BOT, SLACK_BOT, SLACK_APP, SECRET, ENDPOINT, INBOX_BOT, PASSWORD, HEADER, URL_SEGMENT, URL_QUERY, SOURCE_SECRET];
 
 const CONFIG =
   `version: ${CONFIG_VERSION}\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network:\n      allow: [github.com]\n    pets:\n      sibling:\n        key: claude\n` +
@@ -189,6 +208,8 @@ function fixture() {
     homesDir: join(dir, "homes"),
     protectedDirs: () => [],
     secretValues: () => VALUES,
+    // A plugin's credential source (the Vault fixture's own code), its accounts added by its form.
+    sources: vaultAccounts(),
     credentialTimes: times,
     generatedTokens: tokens,
   });
@@ -257,6 +278,13 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("POST", `${W}/secrets`, { name: "github", value: SECRET, hosts: ["api.github.com"], env: "GITHUB_TOKEN" }, 201);
   await scan("PATCH", `${W}/secrets/github`, { note: "scan", value: " " }, 200);
   await scan("GET", `${W}/secrets`, undefined, 200);
+  // A credential source's account, added by its form (its secret field never answered), a secret from it, both removed.
+  await scan("GET", `${W}/sources`, undefined, 200);
+  await scan("POST", `${W}/sources/vault/accounts`, { flow: "form", fields: { name: "acct-3", secret: SOURCE_SECRET } }, 201);
+  await scan("POST", `${W}/secrets`, { name: "vaulted", from: { source: "vault", account: "acct-3" }, env: "VAULTED_TOKEN" }, 201);
+  await scan("GET", `${W}/secrets`, undefined, 200);
+  await scan("DELETE", `${W}/secrets/vaulted`, undefined, 200);
+  await scan("DELETE", `${W}/sources/vault/accounts/acct-3`, undefined, 200);
 
   // Channels of every kind with a token: an endpoint, a Slack DM; changed with their tokens left out.
   await scan("POST", `${W}/channels`, { kind: "http-endpoint", chat: "homepod", token: ENDPOINT, port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20", pets: [], owner: true }, 201);

@@ -38,10 +38,11 @@ import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
-import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, LEGACY_SIGNIN_WORDS, typedKeyProblem, type Agents } from "./agents";
+import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, LEGACY_SIGNIN_WORDS, reservedEnvOf, typedKeyProblem, type Agents } from "./agents";
 import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
+import type { SourceAccounts } from "./source-accounts";
 import { channelScope, describeCredential, type CredentialTimes, type GeneratedTokens } from "./credentials";
 import { failureAnswer } from "../infra/failures";
 import type { RouteEntry } from "./route-table";
@@ -94,6 +95,11 @@ export interface WebRoutesDeps {
    */
   forgetUnreadableAgents?(): number;
   connectorRoutes?: (request: Request) => Promise<Response | undefined>;
+  /**
+   * The accounts of plugins' credential sources (app/source-accounts.ts): listed, added by a source's form, removed;
+   * what a secret added from one may go to; where each secret from one gets its value. None: no source is offered.
+   */
+  sources?: Pick<SourceAccounts, "summaries" | "connect" | "remove" | "check" | "usersOf" | "secretSource">;
   /** Every kind of connector and its accounts in a workspace, in the same words (the CLI's list, the admin's). */
   connectorSummaries?: (house: string) => ConnectorSummary[];
   scoutRoutes?: (request:Request)=>Promise<Response|undefined>;
@@ -275,7 +281,9 @@ const petFields = { cpus: petCpuSchema.nullish(), memoryMiB: petMemorySchema.nul
 const newKeyBody = z.strictObject({ name: z.string(), provider: z.string(), value: z.string(), note: optional, houses: z.array(z.string()).nullish(), allowOverage: z.boolean().nullish() });
 const keyBody = z.strictObject({ provider: z.string().optional(), value: z.string().optional(), note: optional, houses: z.array(z.string()).nullish(), allowOverage: z.boolean().nullish() });
 const secretFields = { onlyForCapabilities: z.array(z.string()).nullish(), value: z.string().optional(), hosts: z.array(z.string()).max(20).optional(), header: optional, env: z.string().optional(), note: optional };
-const newSecretBody = z.strictObject({ name: z.string(), ...secretFields });
+// `from`: a secret whose value comes from an account of a plugin's credential source (no value typed, then).
+const newSecretBody = z.strictObject({ name: z.string(), ...secretFields, from: z.strictObject({ source: z.string().max(40), account: z.string().max(200) }).optional() });
+const sourceAccountBody = z.strictObject({ flow: z.literal("form").optional(), fields: z.record(z.string(), z.unknown()).optional() });
 const secretBody = z.strictObject(secretFields);
 // `channels`: the chats of the house's channels it joins as it is added.
 const newPetBody = z.strictObject({ name: z.string(), channels: z.array(z.string()).max(50).optional(), ...petFields });
@@ -547,7 +555,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
   /** A workspace's secrets as the API shows them, likewise. */
   const secretsOf = (household: Household, houseName: string) => {
-    return secretViews(household.houses.find(house => house.name === houseName)!, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)));
+    return secretViews(household.houses.find(house => house.name === houseName)!, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)), deps.sources && ((value) => deps.sources!.secretSource(houseName, value)));
   };
 
   /** After a write to the keys: the reload, and the keys as written. */
@@ -986,7 +994,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { files } = await petSkills(house!, pet!); const b = await bodyOf(request, z.strictObject({path:z.string(), revision:z.string()}));
       return json(await files.delete(b.path, b.revision));
     }],
-    ["GET", /^\/api\/me$/, async () => { const setup = setupNow(); return json({ version: deps.version, state: deps.state(), agents: agentViews(setup), channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, setup, reservedEnv: deps.config.reservedEnv, noteMax: NOTE_MAX, host } satisfies MeView); }],
+    ["GET", /^\/api\/me$/, async () => { const setup = setupNow(); return json({ version: deps.version, state: deps.state(), agents: agentViews(setup), channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, setup, reservedEnv: reservedEnvOf(deps.agents), noteMax: NOTE_MAX, host } satisfies MeView); }],
     ["GET", /^\/api\/agents\/([^/]+)\/models$/, async ({ request, params: [agent] }) => {
       const key = new URL(request.url).searchParams.get("key");
       if (!key) throw new HouseholdError("choose a key before loading native models");
@@ -1035,8 +1043,37 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return json(secretsOf(household, houseName!));
     }],
     ["POST", /^\/api\/houses\/([^/]+)\/secrets$/, async ({ request, params: [houseName] }) => {
-      const { name, ...fields } = await bodyOf(request, newSecretBody);
-      return secretsWritten(await config.addSecret(houseName!, name, fields), houseName!, `${houseName}/${name} added`, 201);
+      const { name, from, ...fields } = await bodyOf(request, newSecretBody);
+      if (!from) return secretsWritten(await config.addSecret(houseName!, name, fields), houseName!, `${houseName}/${name} added`, 201);
+      // From a source's account: one it has in this very workspace, checked now (and at every reload); its hosts the
+      // source's unless the owner names some (a value goes only to those both name).
+      if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
+      if (!(await config.load()).houses.some(house => house.name === houseName)) throw new NotFoundError(`unknown workspace '${houseName}'`);
+      const { hosts } = deps.sources.check(from.source, houseName!, from.account);
+      const added = await config.addSecret(houseName!, name, { ...fields, hosts: fields.hosts?.length ? fields.hosts : [...hosts] }, { from });
+      return secretsWritten(added, houseName!, `${houseName}/${name} added from credential source ${from.source}`, 201);
+    }],
+    ["GET", /^\/api\/houses\/([^/]+)\/sources$/, async ({ params: [houseName] }) => {
+      const house = (await config.load()).houses.find(each => each.name === houseName);
+      if (!house) throw new NotFoundError(`unknown workspace '${houseName}'`);
+      return json(deps.sources?.summaries(houseName!, house.secrets ?? []) ?? []);
+    }],
+    ["POST", /^\/api\/houses\/([^/]+)\/sources\/([a-z0-9-]{1,40})\/accounts$/, async ({ request, params: [houseName, source] }) => {
+      if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
+      if (!(await config.load()).houses.some(house => house.name === houseName)) throw new NotFoundError(`unknown workspace '${houseName}'`);
+      const body = await bodyOf(request, sourceAccountBody);
+      const made = await deps.sources.connect(source!, houseName!, body);
+      // Never the form's fields in the log: which source, which workspace, which account.
+      events.info(`web: ${source} account ${made.account} added to workspace ${houseName}`);
+      return json(made, 201);
+    }],
+    ["DELETE", /^\/api\/houses\/([^/]+)\/sources\/([a-z0-9-]{1,40})\/accounts\/([^/]+)$/, async ({ params: [houseName, source, account] }) => {
+      if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
+      const house = (await config.load()).houses.find(each => each.name === houseName);
+      if (!house) throw new NotFoundError(`unknown workspace '${houseName}'`);
+      await deps.sources.remove(source!, houseName!, account!, deps.sources.usersOf(house.secrets ?? [], source!, account!));
+      events.info(`web: ${source} account ${account} removed from workspace ${houseName}`);
+      return json({ removed: true });
     }],
     ["PATCH", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ request, params: [houseName, name] }) => {
       // Write-only: a value kept (none given) goes only where it went; the config's update refuses a host added without it.

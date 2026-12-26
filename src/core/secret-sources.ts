@@ -1,6 +1,6 @@
 import { CONNECTION_ID } from "./connect-flows";
 import { connectFlowsProblem, flowHandlersProblem, type ConnectHosts } from "./connector-contract";
-import type { CredentialSourceContribution, DescribedCredentialSource, SourceRef } from "./plugin";
+import type { CredentialSourceContribution, DescribedCredentialSource, FormField, SourceRef } from "./plugin";
 import { isSourceManaged, SOURCE_MARKER } from "./secrets";
 
 export { isSourceManaged, SOURCE_MARKER };
@@ -94,9 +94,64 @@ export function sourceContributionsProblem(raw: unknown, described: readonly Des
     if (ids.has(id)) return `it contributes its credential source ${id} twice`;
     ids.add(id);
     for (const name of ["accounts", "keep"] as const) if (typeof each[name] !== "function") return `its credential source ${id} needs ${name}()`;
+    if (each.disconnect !== undefined && typeof each.disconnect !== "function") return `its credential source ${id}'s disconnect is not a function`;
     const flowProblem = flowHandlersProblem(`its credential source ${id}`, each.flows, spec.connect);
     if (flowProblem) return flowProblem;
   }
   for (const spec of described) if (!ids.has(spec.id)) return `it describes its credential source ${spec.id} but does not contribute it`;
   return undefined;
+}
+
+/**
+ * What a secret's value typed by hand (the admin's form, `house secret add|set`, a bot's request, a capability's key)
+ * is refused with when it is a credential source's marker: only Household writes one, from an account the source has in
+ * that workspace (Secrets → Add from <source>, `house secret add <workspace> <name> --from <source>`). A secret saved in
+ * household.yaml by hand is read as before.
+ */
+export const TYPED_SOURCE_MARKER = `a value starting with ${SOURCE_MARKER} names a credential source's account, and only Household writes one: add the secret from its source instead (Secrets → Add from …, or house secret add <workspace> <name> --from <source>)`;
+
+/** Why `value`, typed by hand as a secret's value, is refused (`TYPED_SOURCE_MARKER`), or undefined. */
+export const typedSourceProblem = (value: string | undefined): string | undefined => (value !== undefined && isSourceManaged(value.trim()) ? TYPED_SOURCE_MARKER : undefined);
+
+/** An account of a credential source in one workspace, as the admin and the CLI list it: never what it keeps (a key, a token). */
+export interface SourceAccountView {
+  id: string;
+  /** The account as its owner knows it. */
+  account: string;
+  /** What is wrong with it now, in the owner's words (a new value could not be had, say). */
+  trouble?: string;
+  /** What its form was given, its non-secret fields only (checked against the form's fields; a secret field never). */
+  fields?: Record<string, unknown>;
+  /** The workspace's secrets whose value comes from it. */
+  secrets: string[];
+}
+
+/** A credential source as the admin and the CLI see it in one workspace (`GET /api/houses/<workspace>/sources`). */
+export interface SourceSummary {
+  id: string;
+  label: string;
+  plugin: string;
+  pluginLabel: string;
+  /** The hosts its values may go to (its manifest's): what a secret from it goes to unless the owner names fewer. */
+  hosts: string[];
+  /** Why its accounts can't be added or removed now, in the owner's words ("needs plugin … (off)"); none: they can. */
+  unavailable?: string;
+  /** How an account of it is added: its forms (their fields; a secret field is write-only). */
+  flows: { kind: "form"; label: string; fields: FormField[] }[];
+  /** Its accounts in this workspace (none while its plugin is off: they are kept, unread). */
+  accounts: SourceAccountView[];
+}
+
+/** Where a secret whose value comes from a credential source gets it, as the Secrets list shows it ("from GitHub App"). */
+export interface SecretSourceView {
+  source: string;
+  /** The source's name for the owner (its plugin's while that is off). */
+  label: string;
+  account: string;
+  /** The account as its owner knows it, while its plugin is on and lists it. */
+  accountLabel?: string;
+  /** Why it gets no value now, in the owner's words; none: it does. */
+  unavailable?: string;
+  /** What is wrong with its account now (its source's words). */
+  trouble?: string;
 }

@@ -35,9 +35,8 @@ const OPTION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const SETTING_KEY = /^[a-z][a-zA-Z0-9]{0,39}$/;
 /** A model's id: printable, no space, at most 128. */
 const MODEL_ID = /^[A-Za-z0-9][\x21-\x7e]{0,127}$/;
-/** A path inside the guest, relative (`.claude/skills`, `CLAUDE.md`): never absolute, never climbing out. */
-const relativePath = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 200 && /^[A-Za-z0-9._@-][A-Za-z0-9._@/-]*$/.test(value) && !value.split("/").some((part) => part === ".." || part === "");
-const absolutePath = (value: unknown) => typeof value === "string" && value.length <= 200 && /^\/[A-Za-z0-9._@/-]*$/.test(value) && !value.split("/").slice(1).some((part) => part === ".." || part === ".");
+/** A path inside the guest from its root (`/home/agent`): never climbing out. */
+export const absolutePath = (value: unknown): value is string => typeof value === "string" && value.length <= 200 && /^\/[A-Za-z0-9._@/-]*$/.test(value) && !value.split("/").slice(1).some((part) => part === ".." || part === ".");
 /** The headers that carry a key, the only ones a harness may name as its credential headers (the gateway swaps nothing else). */
 const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set(["authorization", "x-api-key"]);
 
@@ -145,12 +144,13 @@ export interface KnownKeys {
 
 /**
  * Why `value` (what `describe` gave for harness `manifest.name`, wrapped) does not hold, said with where; undefined
- * when it does. `sources`: the credential sources Household has, by id (a source use names one). `declared` gets what
+ * when it does. `sources`: the credential sources Household has, by id (a source use names one), each with the harness
+ * its sign-ins reach (`CredentialSource.harness`: until P6.2 keeps them by source, only that harness may use it). `declared` gets what
  * its key env declares; `known`: the other installed harnesses' key shapes and the sources' markers, which its fixed
  * literals may not look like. Its functions run here as the plugin's code (a source use's `env` with the probe
  * account): a throw is the caller's to catch.
  */
-export function describedHarnessProblem(value: unknown, manifest: ManifestHarness, sources: ReadonlySet<string>, declared: DeclaredKeyEnv = declaredKeyEnv(), known: KnownKeys = { kinds: [], markers: [] }): string | undefined {
+export function describedHarnessProblem(value: unknown, manifest: ManifestHarness, sources: ReadonlyMap<string, string>, declared: DeclaredKeyEnv = declaredKeyEnv(), known: KnownKeys = { kinds: [], markers: [] }): string | undefined {
   const where = `its harness ${manifest.name}`;
   const say = (what: string) => `${where}: ${what}`;
   if (!isRecord(value)) return say("is not described");
@@ -162,10 +162,8 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
   if (labelWords) return say(`its label ${labelWords}`);
   if (!isOptionalText(harness.description, 400)) return say("its description is printable text of at most 400 characters");
   if (!absolutePath(harness.home)) return say("its home is an absolute path in the guest, without ..");
-  const files: unknown = harness.files;
-  if (!isRecord(files)) return say("its files are not described");
-  for (const key of ["skills", "workspaceSkills", "instructions", "session"] as const) if (files[key] !== undefined && !relativePath(files[key])) return say(`its files.${key} is a relative path that stays inside`);
-  for (const key of ["instructionOverrides", "formerInstructions"] as const) if (files[key] !== undefined && (!isList(files[key], 8) || !(files[key] as unknown[]).every(relativePath))) return say(`its files.${key} is a list of at most 8 relative paths that stay inside`);
+  // Its files moved to its manifest (p6-design.md A.2.1): what core reads of them with the plugin off.
+  if (Object.hasOwn(harness, "files")) return say("its files are declared in the manifest now (provides.harnesses[].files)");
   for (const key of ["attach", "terminalSnapshot"] as const) if (harness[key] !== undefined && (!isList(harness[key], 16) || harness[key].length === 0 || !harness[key].every((part) => typeof part === "string" && part.length <= 200 && !/\0/.test(part)))) return say(`its ${key} is a fixed command of at most 16 parts`);
   if (!isList(harness.models, 200) || !harness.models.every((model) => typeof model === "string" && MODEL_ID.test(model))) return say("its models are at most 200 ids (printable, no space)");
   if (typeof harness.defaultModel !== "string" || !MODEL_ID.test(harness.defaultModel)) return say("its defaultModel is a model's id");
@@ -225,6 +223,9 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
       if (!isRecord(use) || typeof use.source !== "string") return say("a source use of it names no credential source");
       const at = `its use of credential source ${use.source.slice(0, 40)}`;
       if (!sources.has(use.source)) return say(`${at}: this Household has no such credential source`);
+      // Its sign-ins' tokens are kept by harness until P6.2 (`SubscriptionKeys`): a bot on any other would get none.
+      const reaches = sources.get(use.source);
+      if (reaches !== manifest.name) return say(`${at}: that source's sign-ins reach only harness ${reaches} until Household keeps them by source`);
       if (!isText(use.kind, 40)) return say(`${at}: its kind is what people call it, at most 40 characters`);
       const useWords = plainWordsProblem(use.kind, { code: false });
       if (useWords) return say(`${at}: its kind ${useWords}`);
@@ -243,6 +244,9 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
       declared.literals.set(use.source, literals);
     }
   }
+  // What its driver sets is its manifest's (`envNames`): never a variable of its keys, which Household sets itself.
+  const keyVariable = (manifest.envNames ?? []).find((name) => declared.names.has(name));
+  if (keyVariable) return say(`its manifest's envNames names ${keyVariable}, a variable of one of its keys (a placeholder or a fixed literal), which Household sets itself`);
   if (!isList(harness.credentialHeaders, 16)) return say("its credentialHeaders are at most 16 places");
   for (const each of harness.credentialHeaders as unknown[]) {
     if (!isRecord(each)) return say("a place of its credentialHeaders is not one");

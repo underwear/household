@@ -71,28 +71,78 @@ export function isPublicAddress(text: string): boolean {
   return !(a === 0x2001 && (b < 0x200 || b === 0xdb8));
 }
 
+/** CGNAT, `100.64.0.0/10`: Tailscale's and other overlay networks' addresses. */
+const CGNAT_V4 = parseCidr("100.64.0.0/10")!;
+
 /**
- * Whether an address is on a local network (RFC 1918, or an IPv6 unique local one, `fc00::/7`): another device
- * there, such as a printer or a NAS. Never loopback, link-local (cloud metadata) or a reserved range. That it is
- * not this machine's own address is the caller's to check (`screenHost`).
+ * The IPv4 address an IPv6 one carries, dotted, judged as that IPv4 address before any check: mapped `::ffff:a.b.c.d`
+ * (also written in hex, `::ffff:c0a8:4002`), translated `::ffff:0:a.b.c.d`, compatible `::a.b.c.d` (not `::` or
+ * `::1`), NAT64's well-known prefix `64:ff9b::/96`, and 6to4 `2002::/16`. A plain IPv4 address is itself (in its one
+ * spelling); a plain IPv6 address, or text that is not an address, is undefined.
  */
-export function isLanAddress(text: string): boolean {
-  const lanV4 = (ip: number) => LAN_V4.some((cidr) => cidrContains(cidr, ip));
-  const v4 = parseIpv4(text);
-  if (v4 !== undefined) return lanV4(v4);
+export function unwrapV4(text: string): string | undefined {
+  const dotted = (ip: number) => [ip >>> 24, (ip >>> 16) & 255, (ip >>> 8) & 255, ip & 255].join(".");
+  if (!text.includes(":")) {
+    const v4 = parseIpv4(text);
+    return v4 === undefined ? undefined : dotted(v4);
+  }
   const groups = parseIpv6(text);
-  if (!groups) return false;
+  if (!groups) return undefined;
   const [a, b, c, d, e, f, g, h] = groups as [number, number, number, number, number, number, number, number];
-  if ([a, b, c, d, e].every((part) => part === 0) && f === 0xffff) return lanV4(g * 0x10000 + h); // ::ffff:a.b.c.d
-  return (a & 0xfe00) === 0xfc00;
+  const zeros = (...parts: number[]) => parts.every((part) => part === 0);
+  const low = g * 0x10000 + h;
+  if (zeros(a, b, c, d, e) && f === 0xffff) return dotted(low); // mapped
+  if (zeros(a, b, c, d) && e === 0xffff && f === 0) return dotted(low); // translated (SIIT)
+  if (zeros(a, b, c, d, e, f) && !(g === 0 && h <= 1)) return dotted(low); // compatible; `::` and `::1` are IPv6's own
+  if (a === 0x64 && b === 0xff9b && zeros(c, d, e, f)) return dotted(low); // NAT64, well-known prefix
+  if (a === 0x2002) return dotted(b * 0x10000 + c); // 6to4
+  return undefined;
 }
 
 /**
- * Cloud metadata services' IPv6 addresses: AWS's, Google Cloud's (IPv6-only instances) and Oracle Cloud's (IPv6-only
- * VNICs). Unique local, so `isLanAddress` takes them; never a device on the local network. (Their IPv4 addresses are
- * link-local or CGNAT, never public or local.)
+ * The IPv4 address itself, or the one a mapped IPv6 address (`::ffff:a.b.c.d`, also in hex) carries: what dual-stack
+ * sockets connect to as that IPv4 address. Other forms that carry one (NAT64, 6to4, compatible, translated) reach it
+ * through a gateway, if at all: never the local network.
  */
-const CLOUD_METADATA_V6 = ["fd00:ec2::254", "fd20:ce::254", "fd00:c1::a9fe:a9fe"];
+function plainOrMappedV4(text: string): number | undefined {
+  if (!text.includes(":")) return parseIpv4(text);
+  const groups = parseIpv6(text);
+  if (!groups || !groups.slice(0, 5).every((group) => group === 0) || groups[5] !== 0xffff) return undefined;
+  return groups[6]! * 0x10000 + groups[7]!;
+}
+
+/**
+ * Whether an address is on a local network (RFC 1918, or an IPv6 unique local one, `fc00::/7`): another device
+ * there, such as a printer or a NAS. Never loopback, link-local (cloud metadata) or a reserved range. A mapped address
+ * is judged by its IPv4 one; NAT64, 6to4, compatible and translated forms of an RFC 1918 address are not on the local
+ * network (refusals still judge them by it, `unwrapV4`). That it is not this machine's own address is the caller's to
+ * check (`screenHost`).
+ */
+export function isLanAddress(text: string): boolean {
+  const v4 = plainOrMappedV4(text);
+  if (v4 !== undefined) return LAN_V4.some((cidr) => cidrContains(cidr, v4));
+  const groups = parseIpv6(text);
+  return !!groups && (groups[0]! & 0xfe00) === 0xfc00;
+}
+
+/**
+ * Whether an address is "private" to an owner destination's `local` class: RFC 1918, IPv6 unique local `fc00::/7`, or
+ * CGNAT `100.64.0.0/10` (Tailscale and other overlay networks); an IPv4 address only plain or mapped, as
+ * `isLanAddress`. The always-refused addresses among them (`100.100.100.200`, `fd00:ec2::254`) are the destination
+ * screen's to refuse, before this.
+ */
+export function isPrivateNetworkAddress(text: string): boolean {
+  const v4 = plainOrMappedV4(text);
+  return isLanAddress(text) || (v4 !== undefined && cidrContains(CGNAT_V4, v4));
+}
+
+/**
+ * Cloud metadata services' IPv6 addresses: AWS's, Google Cloud's (IPv6-only instances), Oracle Cloud's (IPv6-only
+ * VNICs), Scaleway's and Akamai Cloud's (Linode), each as its provider documents it. Unique local, so `isLanAddress`
+ * takes them; never a device on the local network. (Their IPv4 addresses are link-local or CGNAT, never public or
+ * local; Akamai's other IPv6 one, `fe80::a9fe:a9fe`, is link-local.)
+ */
+const CLOUD_METADATA_V6 = ["fd00:ec2::254", "fd20:ce::254", "fd00:c1::a9fe:a9fe", "fd00:42::42", "fd00:a9fe:a9fe::1"];
 
 /** Whether an address is a cloud metadata service's IPv6 one, in any spelling. */
 export function isCloudMetadataAddress(text: string): boolean {

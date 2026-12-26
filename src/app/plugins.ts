@@ -3,6 +3,7 @@
  * literal JSON import of its manifest and a literal `import()` thunk of its daemon entry: a plugin turned off never
  * has its top-level code run, and the bundler sees every file. Only this module imports a plugin (AGENTS.md, Layers).
  */
+import githubApp from "../plugins/github-app/package.json" with { type: "json" };
 import google from "../plugins/google/package.json" with { type: "json" };
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
 import memory from "../plugins/memory/package.json" with { type: "json" };
@@ -12,7 +13,7 @@ import slackConnector from "../plugins/slack-connector/package.json" with { type
 import telegram from "../plugins/telegram/package.json" with { type: "json" };
 
 import { join } from "node:path";
-import { validateManifest } from "../core/plugin-manifest";
+import { validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { digestPluginFolder } from "../infra/plugin-sources";
 import { COMPILED, releaseShare } from "../infra/release";
 import type { InstalledHarness } from "./agents";
@@ -72,6 +73,8 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: microsoft, load: () => import("../plugins/microsoft/daemon.ts"), files: () => bundledFiles("microsoft"), guestRoot: () => bundledGuestRoot("microsoft") },
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory"), guestRoot: () => bundledGuestRoot("memory") },
   { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector"), guestRoot: () => bundledGuestRoot("slack-connector") },
+  // Off by default (p4-design.md §5.3): its accounts hold GitHub App private keys, so it is the owner's to turn on.
+  { manifest: githubApp, load: () => import("../plugins/github-app/daemon.ts"), files: () => bundledFiles("github-app"), guestRoot: () => bundledGuestRoot("github-app") },
 ];
 
 /**
@@ -146,11 +149,14 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
  */
 export function bundledHarnesses(bundled: readonly BundledPlugin[] = bundledPlugins()): InstalledHarness[] {
   return bundled.flatMap((each) => {
-    const id = (each.manifest as { household?: { id?: unknown } } | undefined)?.household?.id;
-    const legacy = typeof id === "string" && Object.hasOwn(LEGACY_GRANTS, id) ? LEGACY_GRANTS[id] : undefined;
-    try {
-      const manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) });
-      return (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest.id, pluginLabel: manifest.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [] }));
-    } catch { return []; }
+    const manifest = bundledManifest(each);
+    return (manifest?.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest!.id, pluginLabel: manifest!.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [], envNames: harness.envNames, files: harness.files }));
   });
+}
+
+/** Bundled plugin `each`'s manifest, validated as the host validates it (with what it keeps from before); undefined when it fails. */
+export function bundledManifest(each: BundledPlugin): PluginManifest | undefined {
+  const id = (each.manifest as { household?: { id?: unknown } } | undefined)?.household?.id;
+  const legacy = typeof id === "string" && Object.hasOwn(LEGACY_GRANTS, id) ? LEGACY_GRANTS[id] : undefined;
+  try { return validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) }); } catch { return undefined; }
 }

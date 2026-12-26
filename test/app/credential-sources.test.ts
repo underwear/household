@@ -17,15 +17,14 @@ const credentialSourceOf = (sources: readonly CredentialSource[], key: Pick<Agen
 
 const noKeys: CredentialKeys = { find: async () => undefined, add: async () => {}, update: async () => {} };
 
-test("the registry registers each sign-in harness's own source, and only for the harnesses it is given", () => {
+test("the registry lists every source this build knows, whatever harnesses run; each one's marker is the one its harness's use names (p6-design.md A.2.5)", () => {
   const agents = knownAgents();
-  const sources = knownCredentialSources(agents);
+  const sources = knownCredentialSources();
   expect(sources).toEqual([claudeSignin, codexSubscription]);
   // Each one's marker is the one its harness's use of it names.
   for (const source of sources) expect(agents.get(source.harness)?.accepts?.find((use) => use.source === source.id)?.marker).toBe(source.marker);
-  // A harness this Household does not run has no source here.
-  expect(knownCredentialSources(new Map([[claudeSignin.harness, agents.get(claudeSignin.harness)!]]))).toEqual([claudeSignin]);
-  expect(knownCredentialSources(new Map())).toEqual([]);
+  // The harness its sign-ins reach is a literal of core's (no import of its adapter's).
+  expect(sources.map((source) => source.harness)).toEqual(["claude-code-tmux", "codex-app-server"]);
 });
 
 test("a key's source is the one whose marker its value is, of its provider; a credential, or a sign-in none registered keeps, has none", () => {
@@ -37,9 +36,8 @@ test("a key's source is the one whose marker its value is, of its provider; a cr
   expect(credentialSourceOf(sources, { provider: "openai", value: "sk-fixture" })).toBeUndefined();
   // A marker under another provider is nobody's.
   expect(credentialSourceOf(sources, { provider: "openai", value: "claude-signin:org-1" })).toBeUndefined();
-  // A sign-in of a harness with no source registered: none.
-  const claudeOnly = knownCredentialSources(new Map([[claudeSignin.harness, knownAgents().get(claudeSignin.harness)!]]));
-  expect(credentialSourceOf(claudeOnly, { provider: "openai", value: "codex-chatgpt:account-1" })).toBeUndefined();
+  // A sign-in of a source not registered: none.
+  expect(credentialSourceOf([claudeSignin], { provider: "openai", value: "codex-chatgpt:account-1" })).toBeUndefined();
 });
 
 test("started sources are found by what they declare: their keepers by harness, their sign-ins by source id, their folders beside the config", () => {

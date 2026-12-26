@@ -128,6 +128,30 @@ export function TextField({ label, hideLabel, hint, help, error, warning, value,
   );
 }
 
+/**
+ * Several lines of text. `secret`: write-only (a private key): drawn masked, never filled by the browser, never checked
+ * for spelling, and never shown again once saved.
+ */
+export function TextAreaField({ label, hideLabel, hint, help, error, value, onChange, mono, secret, rows = 6, maxLength, placeholder }: CommonProps & { mono?: boolean; secret?: boolean; rows?: number; maxLength?: number; placeholder?: string }) {
+  const control = useControl(hint, error);
+  return (
+    <Field id={control.id} label={label} hideLabel={hideLabel} hint={hint} help={help} error={error}>
+      <textarea
+        {...control}
+        className={`control${mono || secret ? " mono" : ""}${secret ? " masked" : ""}`}
+        rows={rows}
+        maxLength={maxLength}
+        placeholder={placeholder}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        autoComplete="off"
+        spellCheck={false}
+        autoCapitalize="off"
+      />
+    </Field>
+  );
+}
+
 export interface SelectOption {
   value: string;
   label: string;
