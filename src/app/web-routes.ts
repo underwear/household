@@ -1383,9 +1383,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // Its id too, as it is made (an id is never changed after).
       if (namesAddress(inbox.name, inbox.source)) throw new HouseholdError("An inbox's ID cannot contain its address (bots see it): choose another, or leave it empty for one made from its name");
       return deps.houseInboxes.edit(house!, inbox.name, async () => {
-        // Its address classified first (§3.6): refused, nothing is saved; the answer shows how it is reached.
-        const destination = await deps.inboxDestinations?.save(house!, inbox);
-        return withDestination(await written(await config.putInbox(house!, inbox, true), house!, `added inbox ${inbox.name}`, 201), destination);
+        // Its address classified first (§3.6): refused, nothing is saved; its class kept only once the inbox is written
+        // (a duplicate or a refused write keeps the record as it was). The answer shows how it is reached.
+        const staged = await deps.inboxDestinations?.stage(house!, inbox);
+        const household = await config.putInbox(house!, inbox, true);
+        staged?.commit();
+        return withDestination(await written(household, house!, `added inbox ${inbox.name}`, 201), staged?.view);
       });
     }],
     ["PUT", at("/inboxes/([^/]+)"), async ({ request, params: [house, name] }) => {
@@ -1397,7 +1400,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         // below takes it only for that same address (an edit in between is refused, never saved unclassified).
         const before = (findHouse(await config.load(), house!)?.inboxes ?? []).find((each) => each.name === name);
         const candidate = houseInboxSchema.safeParse(keepInboxCredentials(raw, before?.source));
-        const destination = candidate.success ? await deps.inboxDestinations?.save(house!, candidate.data) : undefined;
+        const staged = candidate.success ? await deps.inboxDestinations?.stage(house!, candidate.data) : undefined;
         const household = await config.putInbox(house!, { name: name!, resolve: (saved) => {
           // Credentials are write-only: one the form left empty is the saved one, as saved now (under the config's lock).
           const parsed = houseInboxSchema.safeParse(keepInboxCredentials(raw, saved?.source));
@@ -1409,7 +1412,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           deps.houseInboxes!.assertChange(house!, parsed.data);
           return parsed.data;
         } });
-        return withDestination(await written(household, house!, `updated inbox ${name}`), destination);
+        // Written: its class kept now, never for an edit refused under the lock (a pending event, a bad channel).
+        staged?.commit();
+        return withDestination(await written(household, house!, `updated inbox ${name}`), staged?.view);
       });
     }],
     ["PUT", at("/inboxes/([^/]+)/subscribers/([^/]+)"), async ({ request, params: [house, name, pet] }) => {

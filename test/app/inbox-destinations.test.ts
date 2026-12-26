@@ -116,23 +116,24 @@ test("requests go to the screened address only, the name never resolved again by
   expect(s.dialed).toHaveLength(2);
 });
 
-test("on this computer: never Household's ports, a plugin's held port, nor the interceptor's or a preview's in use", async () => {
+test("on this computer: never Household's ports, a plugin's held port, nor the interceptor's or a preview's in use: refused at save, and at a request once taken", async () => {
   const s = setup({});
   const at = (port: number) => rss(`http://127.0.0.1:${port}/x`, `p${port}`);
   s.book.hold(9100, "someplugin");
   s.inUse.add(9200);
   for (const port of [7080, 7081, 9000, 9100, 9200]) {
-    await s.destinations.save("home", at(port));
-    await expect(get(s.destinations, at(port))(`http://127.0.0.1:${port}/x`, request)).rejects.toThrow(`port ${port} on this computer is Household's own`);
+    await expect(s.destinations.save("home", at(port))).rejects.toThrow(`port ${port} on this computer is Household's own`);
+    expect(s.kv.get(`destinations.v1.inbox:home/p${port}`)).toBeUndefined();
   }
   // This machine's LAN address too, as a literal: the same ports refused.
-  const lan = rss("http://192.168.1.5:7080/x", "lan");
-  await s.destinations.save("home", lan);
-  await expect(get(s.destinations, lan)("http://192.168.1.5:7080/x", request)).rejects.toThrow("port 7080 on this computer is Household's own");
-  expect(s.dialed).toHaveLength(0);
+  await expect(s.destinations.save("home", rss("http://192.168.1.5:7080/x", "lan"))).rejects.toThrow("port 7080 on this computer is Household's own");
   await s.destinations.save("home", at(9300));
   await get(s.destinations, at(9300))("http://127.0.0.1:9300/x", request);
   expect(s.dialed.map(({ target }) => [target.address, target.port])).toEqual([["127.0.0.1", 9300]]);
+  // A port taken after the save (a preview opened on it): refused at the request.
+  s.inUse.add(9300);
+  await expect(get(s.destinations, at(9300))("http://127.0.0.1:9300/x", request)).rejects.toThrow("port 9300 on this computer is Household's own");
+  expect(s.dialed).toHaveLength(1);
 });
 
 test("no redirect is followed: core's sources fail on one; a plugin's owned fetch gets the 3xx back", async () => {

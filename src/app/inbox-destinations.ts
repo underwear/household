@@ -49,15 +49,35 @@ export class InboxDestinations {
   }
 
   /**
-   * The owner saved the inbox (the owner API): its destination classified again and kept, with the class and addresses
-   * its answer shows; refused (or a name that does not resolve now), it throws the words and nothing is saved.
+   * The owner saves the inbox (the owner API): its destination classified again, always, with the class and addresses
+   * the save's answer shows; refused (or a name that does not resolve now), it throws the words. Nothing is kept until
+   * `commit`, which the route calls only once the config is written: a save refused or failed after this leaves the
+   * record (and what the inbox's page shows) as it was.
    */
-  async save(house: string, inbox: { name: string; source: SourceFields }): Promise<InboxDestinationView | undefined> {
+  async stage(house: string, inbox: { name: string; source: SourceFields }): Promise<{ view: InboxDestinationView; commit(): void } | undefined> {
     const reach = this.reach(house, inbox);
     if (!reach) return undefined;
     if ("refused" in reach) throw new HouseholdError(`The inbox's address can't be used: ${reach.refused}`);
-    const classified = await this.deps.owner.save(reach.destination);
-    return { state: "classified", class: classified.class, addresses: classified.addresses };
+    const classified = await this.deps.owner.stage(reach.destination);
+    // This computer on a port Household (a plugin, the interceptor, a preview) uses now: refused at the save, as every
+    // request to it would be now; the screen still refuses a port taken later.
+    if (classified.class === "loopback") {
+      const screened = await this.deps.owner.screenDraft(reach.destination, classified);
+      if ("refused" in screened) throw new HouseholdError(screened.refused);
+    }
+    return {
+      view: { state: "classified", class: classified.class, addresses: classified.addresses },
+      // Written already: a record that can't be kept now leaves it unclassified (never reached), classified again by the
+      // next adoption, as after a hand edit.
+      commit: () => { try { this.deps.owner.commit(reach.destination, classified); } catch (error) { this.deps.log?.(`${resourceLabel(reach.destination.resource)}: its class could not be kept (${error instanceof Error ? error.message : "error"})`); } },
+    };
+  }
+
+  /** `stage` and `commit` at once (a save with nothing else to write). */
+  async save(house: string, inbox: { name: string; source: SourceFields }): Promise<InboxDestinationView | undefined> {
+    const staged = await this.stage(house, inbox);
+    staged?.commit();
+    return staged?.view;
   }
 
   /** Whether two versions of an inbox reach the same destination (an edit that raced a save is refused, not saved unclassified). */

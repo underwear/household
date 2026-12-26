@@ -2105,3 +2105,34 @@ test("the Approvals over the web: signed in only, a decision from this origin on
   expect(records.approvals.get("appr-web-1")).toMatchObject({ state: "denied", decidedBy: { via: "admin" } });
   expect(surfaces.every((each) => each === "admin")).toBe(true);
 });
+
+test("an inbox's destination is kept only with the inbox written: a refused edit or a duplicate create leaves the record and the page as they were (P5.5 review)", async () => {
+  const { InboxDestinations } = await import("../../src/app/inbox-destinations");
+  const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
+  const { PortBook } = await import("../../src/app/plugin-host");
+  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const kv = new SqliteStore(":memory:");
+  const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"], "other.example.com": ["93.184.215.15"] };
+  const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
+  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
+  await s.signIn();
+  const path = "/api/houses/work/inboxes";
+  const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } };
+  const created = await s.call("POST", path, body);
+  expect(created.status).toBe(201);
+  expect((await created.json()).destination).toEqual({ state: "classified", class: "public", addresses: ["93.184.215.14"] });
+  const record = kv.get("destinations.v1.inbox:work/feed");
+  expect(JSON.parse(record!)).toMatchObject({ host: "feeds.example.com" });
+  // A duplicate create pointing elsewhere: refused, the record as it was.
+  expect((await s.call("POST", path, { ...body, source: { kind: "rss", url: "https://other.example.com/rss" } })).status).toBe(400);
+  expect(kv.get("destinations.v1.inbox:work/feed")).toBe(record);
+  // An edit moving the host, refused under the config's lock (a bot that is none): the record and the page unchanged.
+  expect((await s.call("PUT", `${path}/feed`, { ...body, pets: ["missing"], source: { kind: "rss", url: "https://other.example.com/rss" } })).status).toBe(400);
+  expect(kv.get("destinations.v1.inbox:work/feed")).toBe(record);
+  s.houseInboxes.setHouses((await s.store.load()).houses);
+  expect((await (await s.call("GET", path)).json())[0].destination).toEqual({ state: "classified", class: "public", addresses: ["93.184.215.14"] });
+  // An edit that is written: its new class kept with it.
+  expect((await s.call("PUT", `${path}/feed`, { ...body, source: { kind: "rss", url: "https://other.example.com/rss" } })).status).toBe(200);
+  expect(JSON.parse(kv.get("destinations.v1.inbox:work/feed")!)).toMatchObject({ host: "other.example.com", addresses: ["93.184.215.15"] });
+});

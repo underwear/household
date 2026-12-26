@@ -95,15 +95,30 @@ export class OwnerDestinations {
    * or not resolving, it throws the words and keeps what was there.
    */
   async save(destination: Destination): Promise<Classified> {
+    const classified = await this.stage(destination);
+    this.commit(destination, classified);
+    return classified;
+  }
+
+  /**
+   * A save's first half: the destination classified as the owner saves it, nothing kept yet; refused (or a name that
+   * does not resolve now) it throws the words. `commit` keeps it once
+   * what holds the destination is written, so a save refused after this (or not written) leaves the record as it was.
+   */
+  async stage(destination: Destination): Promise<Classified> {
     const unkept = unkeepable(destination);
     if (unkept) throw new HouseholdError(unkept);
     const classified = await this.classify(destination.host, destination.port);
     if ("refused" in classified) throw new HouseholdError(`${destination.host}: ${classified.refused}`);
     if ("unresolved" in classified) throw new HouseholdError(classified.unresolved);
+    return classified;
+  }
+
+  /** A save's second half (`stage`): the class kept for the destination as written now. */
+  commit(destination: Destination, classified: Classified): void {
     if (!this.write({ ...destination, class: classified.class, addresses: classified.addresses, savedAt: this.now() })) throw new HouseholdError(`${destination.host}: its class could not be kept`);
     this.bump(destination.resource);
     this.moved.delete(destination.resource);
-    return classified;
   }
 
   /**
