@@ -1,4 +1,5 @@
 import { HouseholdError } from "../core/errors";
+import { hostsOutside } from "../core/secrets";
 import type { FormField } from "../core/plugin";
 import type { SourceSummary } from "../core/secret-sources";
 import type { Paths } from "../infra/paths";
@@ -28,7 +29,10 @@ export const SOURCE_USAGE = `  house secret add <workspace> <name> --from <sourc
                                  with the secrets that use it
   house secret source rm <workspace> <source> <account>
                                  remove an account: what its plugin keeps for it (a private key) is deleted at once;
-                                 refused while a secret uses it`;
+                                 refused while a secret uses it
+  house secret source prune <workspace>
+                                 delete the accounts of a workspace that left household.yaml by hand (house doctor
+                                 lists them; deleting a workspace through Household deletes its accounts by itself)`;
 
 export interface SourceValues {
   from: string;
@@ -125,7 +129,7 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   const hosts = listOf(values.hosts);
   // A host the source gives no values for: the secret's placeholder is refused there (403), never filled. Said, as the
   // admin's dialog says it.
-  const outside = (hosts ?? []).filter((host) => !source.hosts.includes(host.trim().toLowerCase()));
+  const outside = hostsOutside(hosts ?? [], source.hosts);
   const warning = outside.length ? [`warning: ${source.label} gives values only for ${source.hosts.join(", ")}: requests to ${outside.join(", ")} that carry this secret are refused, never filled`] : [];
   const secret = { name, env: values.env, ...(hosts?.length ? { hosts } : {}), ...(values.header ? { header: values.header } : {}), ...(values.note ? { note: values.note } : {}) };
   if (values.account !== undefined) {
@@ -159,6 +163,11 @@ export async function runSecretSources(paths: Paths, args: readonly string[]): P
       if (!each.unavailable && each.accounts.length === 0) say("  no accounts");
       for (const one of each.accounts) say(`  ${inline(one.id)}  ${inline(one.account)}  secrets: ${one.secrets.join(", ") || "-"}${one.trouble ? `  ! ${inline(one.trouble)}` : ""}`);
     }
+    return true;
+  }
+  if (verb === "prune" && house && args.length === 2) {
+    const { pruned } = await api<{ pruned: number }>(paths, "DELETE", `/api/sources/orphans/${enc(house)}`);
+    say(pruned ? `the source accounts of workspace '${house}' (no longer in the config) are deleted` : `workspace '${house}' had no source accounts left`);
     return true;
   }
   if (verb === "rm" && house && source && account && args.length === 4) {

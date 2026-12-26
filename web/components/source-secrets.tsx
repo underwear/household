@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ArrowRightLeft, ChevronRight, TriangleAlert } from "lucide-react";
-import { api, type AllowView, type SecretSourceView, type SourceSummary } from "../api";
-import { DEFAULT_SECRET_HEADER, envProblem, secretPlaceholder } from "../../src/core/secrets";
+import { api, ApiError, type AllowView, type SecretSourceView, type SourceSummary } from "../api";
+import { DEFAULT_SECRET_HEADER, envProblem, hostsOutside, secretPlaceholder } from "../../src/core/secrets";
 import { Dialog } from "./dialog";
 import { FlowField, initialFields } from "./connect-flow";
 import { ChoiceList, TextField } from "./fields";
@@ -31,6 +31,13 @@ export function SourceLine({ source }: { source: SecretSourceView }) {
 }
 
 const NEW = "";
+
+/** The account an add-and-secret answer says went in although its secret did not (a 409's `account`), if any. */
+export function committedAccount(error: unknown): string | undefined {
+  if (!(error instanceof ApiError) || error.status !== 409) return undefined;
+  const data = error.data && typeof error.data === "object" ? (error.data as { account?: { account?: unknown } }).account : undefined;
+  return typeof data?.account === "string" ? data.account : undefined;
+}
 const hostsOf = (text: string) => text.split(/[\s,]+/).map((host) => host.trim()).filter(Boolean);
 
 /**
@@ -62,7 +69,7 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
   const envError = env && envProblem(env.trim(), reservedEnv);
   const nameError = taken.includes(name.trim()) ? `${name.trim()} already exists in ${house}.` : undefined;
   const hostList = hostsOf(hosts);
-  const outside = hostList.filter((host) => !source.hosts.includes(host));
+  const outside = hostsOutside(hostList, source.hosts);
   const blocked = allow ? blockedHosts(hostList, allow) : [];
   if (source.unavailable) return <Dialog onClose={onClose} spec={{ title: `Add from ${source.label}`, body: `${source.label} can't be used now: ${source.unavailable}.`, confirmLabel: "Close", onConfirm: async () => onClose() }} />;
   return (
@@ -89,7 +96,14 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
             try {
               written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, fields: given } });
             } catch (error) {
-              await reloadSources?.();
+              // The account went in but the secret did not: it is chosen now and the form (its key) cleared, so the next
+              // try adds only the secret, from it, with no new token minted.
+              const made = committedAccount(error);
+              if (made) {
+                await reloadSources?.();
+                setAccount(made);
+                setFields(initialFields(form.fields));
+              }
               throw error;
             }
             // The key is not kept here once it is sent.
