@@ -110,9 +110,10 @@ their settings.
   API key. Like Claude Code it is on by default, so a household whose bots ran Codex before keeps them as they were
   configured: the same keys and sign-ins, models, reasoning efforts, modes, ChatGPT apps setting, homes and threads, and
   what Codex is started with in them is the same (a VM may still be made anew at the update, its home and Docker disk
-  kept, as for Claude Code). A `plugins.codex` section an older Household wrote belonged to a local plugin of that id,
-  and is handled as Claude Code's: while such a copy is installed Codex runs and the section is neither read nor changed
-  (remove the copy with `house plugin remove codex` first); with none, the first start of this release deletes it.
+  kept, as for Claude Code). As for Claude Code, a local plugin named `codex` still installed from an older Household
+  keeps Codex from starting until you remove it (`house plugin remove codex`), and turning Codex on or off, or its
+  settings, waits until then; otherwise a `plugins.codex` section is Codex's own, and one such a plugin left with
+  `enabled: false` keeps it off until you turn it on.
   Its bots' keys go only to OpenAI's hosts (`chatgpt.com` for a ChatGPT sign-in, `api.openai.com` for an API key).
   Turned off, its bots, their sideworkers and scout runs stop and are kept; your OpenAI keys and ChatGPT sign-ins stay
   listed, and you can still sign in to ChatGPT, since Household's own Codex on this computer does that whether the

@@ -4,6 +4,15 @@ import { join } from "node:path";
 import { z } from "zod";
 import { bundledFolder, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
 import { harnessImageOf } from "../../src/app/harness-images";
+import { describedHarnesses, readBundled } from "../../src/app/bundled-kinds";
+import type { StatusReport } from "../../src/app/daemon";
+import { doctor } from "../../src/app/doctor";
+import { harnessImages as harnessImagesOf, pluginWantedOn } from "../../src/app/harness-images";
+import { legacyBlocks } from "../../src/app/plugin-inherited";
+import { runPlugins } from "../../src/cli/plugins";
+import { callControl } from "../../src/infra/control-socket";
+import type { HouseholdFixture } from "./household-fixture";
+
 import { DIALOG_LIMITS as CORE_DIALOG_LIMITS } from "../../src/core/dialog";
 import { declaredKeyEnv, describedHarnessProblem } from "../../src/core/harness-contract";
 import { validateManifest } from "../../src/core/plugin-manifest";
@@ -190,15 +199,15 @@ test("adoption: a start with a Codex bot running stops and relaunches nothing; i
   }
 }, 30_000);
 
-/** A Household as v0.23.1 left it: a Codex bot, a `plugins.codex` section, and a real local plugin `codex` (installed or removed). */
-async function v0231Codex(record: "installed" | "removed", section: Record<string, unknown>) {
+/** A Household as v0.24.0 left it: a Codex bot, a `plugins.codex` section, and a real local plugin `codex` (installed or removed). */
+async function v0240Codex(record: "installed" | "removed", section: Record<string, unknown>) {
   const f = await householdFixture();
   await f.config.addKey("openai", { provider: "openai", value: "sk-proj-fixture-0123456789" });
   await f.config.addPet(FIXTURE.house, "coder", { title: "Coder", agent: "codex-app-server", key: "openai" });
   await f.config.setPlugin("codex", section);
   const folder = join(pluginsDir(f.paths.stateDir), "codex");
   mkdirSync(folder, { recursive: true });
-  writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-codex", version: "0.1.0", type: "module", engines: { household: ">=0.23.0 <0.24.0" }, household: { id: "codex", label: "My codex notes", description: "Notes.", entry: { daemon: "./daemon.ts" }, grants: [], settings: { type: "object", properties: { theme: { type: "string", title: "Theme" } } } } }));
+  writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-codex", version: "0.1.0", type: "module", engines: { household: ">=0.24.0 <0.25.0" }, household: { id: "codex", label: "My codex notes", description: "Notes.", entry: { daemon: "./daemon.ts" }, grants: [] } }));
   writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined;\n");
   const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
   try {
@@ -208,48 +217,73 @@ async function v0231Codex(record: "installed" | "removed", section: Record<strin
   f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
   return f;
 }
-const CODEX_BLOCKED = "a local plugin of this id from an older Household is still installed: remove it first (`house plugin remove codex`); until then its section in household.yaml is that copy's, not read or written";
+const CODEX_BLOCKED = "Household's own Codex can't start while a local plugin named codex from an older Household is installed: remove it (`house plugin remove codex`)";
+const codexView = async (f: HouseholdFixture) => ((await f.api("GET", "/api/plugins"))!.body as { plugins: PluginView[] }).plugins.find((each) => each.id === "codex")!;
+const coderLaunched = (f: HouseholdFixture) => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder");
+/** Why the daemon has the Codex bot not running (none: it runs). */
+const coderProblem = (report: StatusReport) => [...(report.keptBots ?? []), ...(report.unavailable ?? [])].find((each) => each.pet === "coder")?.reason;
 
-test("upgrade from v0.23.1 with a real local `codex` copy installed: Codex runs, the copy's section neither read nor written (every write refused, so a rollback reads it as it was); removed, the next start deletes it", async () => {
-  const section = { enabled: false, settings: { theme: "blue" } };
-  const f = await v0231Codex("installed", section);
-  const view = async () => ((await f.api("GET", "/api/plugins"))!.body as { plugins: PluginView[] }).plugins.find((each) => each.id === "codex")!;
-  const record = () => f.read((each) => [...each.plugins.list(), ...(each.plugins.removedRecords?.() ?? [])].find((one) => one.id === "codex"));
+/** What Household stopped makes of Codex (the CLI's harnesses, doctor's placement, `house images`), read-only. */
+async function codexOffline(f: HouseholdFixture) {
+  const before = readFileSync(f.paths.database);
+  const bundled = bundledPlugins();
+  const blocked = legacyBlocks(f.paths.database, bundled, bundledManifest);
+  const household = await f.config.load();
+  const facts = describedHarnesses(await readBundled(household.plugins, bundled, blocked), bundled);
+  const bot = placePets(facts, household).unavailable.find((each) => each.pet === "coder")?.state.reason;
+  const image = harnessImagesOf([], bundled, bundledManifest, pluginWantedOn(household.plugins, bundled, bundledManifest, new Set(blocked.keys()))).find((each) => each.image === "household-agent-codex-app-server")!.harness;
+  expect(readFileSync(f.paths.database).equals(before)).toBe(true);
+  return { blocked: blocked.get("codex"), harness: facts.has("codex-app-server"), bot, image };
+}
+
+test("upgrade with a real local `codex` copy installed: Codex not started (failed, with the words), every write refused, nothing written; offline alike; removing the copy starts it", async () => {
+  const section = { enabled: true };
+  const f = await v0240Codex("installed", section);
   const daemon = await f.start();
+  let daemonBot: string | undefined;
   try {
-    expect({ state: (await view()).state, inherited: (await view()).inherited }).toEqual({ state: "active", inherited: CODEX_BLOCKED });
-    await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
+    expect(await codexView(f)).toMatchObject({ state: "failed", reason: CODEX_BLOCKED });
+    expect(coderLaunched(f)).toBe(false);
     for (const [method, path, body] of [["POST", "enable", {}], ["POST", "disable", {}], ["PUT", "settings", { settings: {} }]] as const) {
       const refused = (await f.api(method, `/api/plugins/codex/${path}`, body))!;
-      expect({ path, status: refused.status, error: (refused.body as { error: string }).error }).toEqual({ path, status: 409, error: `plugin Codex: nothing was changed: ${CODEX_BLOCKED}` });
+      expect({ path, status: refused.status, error: (refused.body as { error: string }).error }).toEqual({ path, status: 409, error: CODEX_BLOCKED });
     }
-    // What v0.23.1 reads after a rollback is as it left it: the section, the installed record (its copy stays off).
     expect((await f.config.load()).plugins?.codex).toEqual(section);
-    expect(record()).toMatchObject({ id: "codex", override: false });
-    expect(record()!.removedAt).toBeUndefined();
-    expect((await f.api("DELETE", "/api/plugins/codex"))!.status).toBe(200);
+    const report = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
+    daemonBot = coderProblem(report);
+    expect(daemonBot).toContain(CODEX_BLOCKED);
   } finally {
     await daemon.stop();
   }
+  // Household stopped: the CLI, doctor and house images decide as the daemon did, the database untouched.
+  expect(await codexOffline(f)).toEqual({ blocked: CODEX_BLOCKED, harness: false, bot: daemonBot, image: "codex-app-server (plugin off)" });
+  await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "codex"], {})).rejects.toThrow(CODEX_BLOCKED);
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  expect(await doctor({ paths: f.paths, config: f.config, run: healthy, msb: healthy })).toContainEqual({ ok: false, text: `plugin Codex: failed: ${CODEX_BLOCKED}` });
+  // Removing the copy is the way out: Codex is tried at once, its section read as its own.
   const again = await f.start();
   try {
-    expect((await f.config.load()).plugins?.codex).toBeUndefined();
-    expect((await view()).inherited).toContain("was deleted at this start");
-    expect((await f.api("POST", "/api/plugins/codex/disable", {}))!.status).toBe(200);
-    expect((await view()).state).toBe("disabled");
+    expect((await f.api("DELETE", "/api/plugins/codex"))!.status).toBe(200);
+    expect((await codexView(f)).state).toBe("active");
+    await waitFor(() => coderLaunched(f), 10_000);
   } finally {
     await again.stop();
   }
 }, 60_000);
 
-test("upgrade from v0.23.1 with a removed local `codex` and its section left: deleted at the first start, Codex on, its bot launched", async () => {
-  const f = await v0231Codex("removed", { enabled: false, settings: { theme: "blue" } });
+test("a removed copy's `enabled: false` left behind: Codex off with the usual notice, daemon and offline alike; the owner turns it on", async () => {
+  const f = await v0240Codex("removed", { enabled: false });
   const daemon = await f.start();
   try {
-    expect((await f.config.load()).plugins?.codex).toBeUndefined();
-    const view = ((await f.api("GET", "/api/plugins"))!.body as { plugins: PluginView[] }).plugins.find((each) => each.id === "codex")!;
-    expect({ state: view.state, inherited: view.inherited }).toEqual({ state: "active", inherited: "household.yaml's plugins.codex section, a removed local plugin's of the same id from an older Household, was deleted at this start: Codex is Household's own from now on, and its section yours" });
-    await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
+    expect(await codexView(f)).toMatchObject({ state: "disabled" });
+    const daemonBot = coderProblem((await callControl<StatusReport>(f.paths.socket, "/status"))!);
+    expect(daemonBot).toContain("off");
+    expect(coderLaunched(f)).toBe(false);
+    expect(await codexOffline(f)).toEqual({ blocked: undefined, harness: false, bot: daemonBot, image: "codex-app-server (plugin off)" });
+    expect((await f.api("POST", "/api/plugins/codex/enable", {}))!.status).toBe(200);
+    expect((await codexView(f)).state).toBe("active");
+    await waitFor(() => coderLaunched(f), 10_000);
+    expect((await f.config.load()).plugins?.codex).toEqual({ enabled: true });
   } finally {
     await daemon.stop();
   }
