@@ -386,8 +386,21 @@ neutral `AgentEvent`s, sending a prompt, interrupting, and reading or answering 
 
 What a harness knows of keys is declared, never computed from a value: its key kinds (`KeyKindSpec`: a provider, what
 people call the kind, the value's prefix and length, the placeholders its bot holds and where the gateway puts the
-value) and its uses of credential sources (`SourceUse`: the source's marker, the placeholders for an account, the wire,
-what its bots do without a token). Core's `matchKey` turns a key into its `KeyUse` from these; no harness code sees a
+value, and a few words of `help` on where such a key comes from) and its uses of credential sources (`SourceUse`: the
+source's marker, the placeholders for an account, the wire, what its bots do without a token). Beside its placeholders a
+kind or a use may hold fixed literals that say which kind of key the placeholder stands for (Claude's sign-in scopes,
+Codex's `HOUSEHOLD_CODEX_AUTH=apiKey`). A key's problem is always core's words (`keyProblemOf`): each source it accepts
+with `house key signin <source> <name>`, each kind with its prefix and help.
+
+Threat note (T4, key env): the literal guards (no key-, token- or host-like literal) catch mistakes, not a plugin
+written to evade them: any value holding the word `household` counts as a placeholder and skips them. What holds
+regardless is that a key's value never reaches harness code (D4), that the gateway swaps a value only on the declared
+wire targets, and that no key-env name may say where requests go, placeholder or not (nor any key-env value hold
+`://`), so key env can't point a bot elsewhere.
+
+For harness authors: a harness's label and its kinds' names are refused when a word in them reads as a host, so a
+product name with a dot ("Node.js", "Claude.ai") is refused there. Name it without the dot in a label or a kind, and
+put the dotted name in a kind's `help`, inside a code span (`` `Claude.ai` ``), where hosts are allowed. Core's `matchKey` turns a key into its `KeyUse` from these; no harness code sees a
 key's value, and model discovery (`listModels`) is told only the key's provider, kind and account. Other harness
 specifics are declared the same way rather than branched on in core: the environment variable prefixes it keeps for
 itself (`reservedEnv`, which no workspace secret may take), its own transport envelope around an accepted prompt
@@ -401,7 +414,13 @@ A bundled plugin may provide harnesses too (grant `harness`, p6-design.md §2; P
 (`provides.harnesses`: its providers, the exact hosts its keys go to, its image folder with the files the daemon shares,
 its `reservedEnv`); `describe` gives the static half (`DescribedHarness`, `core/plugin.ts`: what the config check and
 placement read), `activate` the driver (`HarnessDriver`). The plugin host checks both (`core/harness-contract.ts`:
-every wire target in the manifest, placeholders holding `household`, setup words printable with https links only) and
+every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
+that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one
+placeholder per kind and use, a source use's literal the same for every account; no key-env name that says where
+requests go (`…_URL`, `…_HOST`, `…_BASE`, `…_ENDPOINT`), placeholder or not; every key-env name under the harness's own
+`reservedEnv` prefixes or `HOUSEHOLD_`; setup prefixes of 3 characters at least overlapping a kind's; its label, kinds'
+names and prefixes plain words, and `help` plain words with inline code, no host or mention outside it; setup words
+printable with https links only) and
 composes them into an `AgentAdapter` (`app/plugin-harnesses.ts`): each call runs as the plugin's code under its
 activation, every `Exec` it is given is bound to that activation (fenced once it ends), what it gives back is shaped
 before core reads it, and its `env` is checked (`core/harness-env.ts`: no proxy variable, no name core sets, no key
@@ -417,7 +436,9 @@ is the live map placement and the config check read: core's adapters and those o
 plugin is off reads as `needs: "plugin"` and its fields are not judged meanwhile (`offHarness`); its names, providers
 and reserved prefixes keep counting while it is installed. Harness names are reserved: core's, those a legacy grant
 keeps for a bundled id (`claude-code-tmux` for `claude-code`), the config's and live agents' (`keptHarnessNames`), and
-other plugins'. The `plugin-image` repo rule keeps daemon code out of a harness's image folder. The contract suite is
+other plugins'. The `plugin-image` repo rule keeps daemon code out of a harness's image folder and every `FROM` of its
+Dockerfiles pinned by digest (directly, or through a global `ARG` with a digest-pinned default that `images.yml` never
+overrides with a build argument). The contract suite is
 `test/plugins/harness-contract.ts`; the fixture harness plugin is `test/plugins/fixture-harness.ts`.
 
 Decisions that hold for every adapter:

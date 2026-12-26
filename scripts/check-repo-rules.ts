@@ -69,8 +69,10 @@
 //   - in a guest-only file (in the context, not shared), an import of a repository file outside the context, and a
 //     computed `import()` (plugin-imports, which it is not under, would count that);
 //   - a link (symlink) anywhere in the context, or the context itself one;
-//   - in the context's Dockerfiles, a `FROM` without a digest (`@sha256:`; a stage of its own and `scratch` aside) and a
-//     download piped into a shell (`curl … | sh`).
+//   - in the context's Dockerfiles, a `FROM` without a digest (`@sha256:`; a stage of its own and `scratch` aside, and
+//     `FROM ${NAME}` of a global ARG, declared once before the first FROM, whose default has one) and a download piped
+//     into a shell (`curl … | sh`);
+//   - in .github/workflows/images.yml, a build argument for such an ARG (it would replace the pinned default).
 //
 // These rules catch honest mistakes; they are not a security boundary against code written to evade them.
 // - vendor-names counts what branches on a vendor, case-insensitive and inside longer words: identifiers
@@ -438,22 +440,96 @@ function imageHits(file: string, site: ImportSite, to: Target, images: readonly 
   if ("repo" in to && !under(to.repo, image.context)) hit("plugin-image", site.line, `${detail}: guest code imports only its image folder`);
 }
 
-/** plugin-image's Dockerfile rules: every `FROM` pinned by digest (a stage of its own and `scratch` aside), no download piped into a shell. */
+/**
+ * A Dockerfile's instructions as Docker reads them: physical lines joined where one ends with the escape character
+ * (a backslash, or what a leading `# escape=` directive names), comment lines skipped (inside a continuation too), and
+ * blank lines inside a continuation skipped as BuildKit skips them; each with the
+ * line it starts on (1-based).
+ */
+export function dockerInstructions(src: string): { line: number; text: string }[] {
+  const lines = src.split("\n");
+  let escape = "\\";
+  // Parser directives: comment lines at the very top, before anything else.
+  for (const line of lines) {
+    const directive = /^\s*#\s*([a-z]+)\s*=\s*(\S+)\s*$/i.exec(line);
+    if (!directive) break;
+    if (directive[1]!.toLowerCase() === "escape" && (directive[2] === "`" || directive[2] === "\\")) escape = directive[2]!;
+  }
+  const out: { line: number; text: string }[] = [];
+  let current: { line: number; text: string } | undefined;
+  for (const [index, raw] of lines.entries()) {
+    // A comment line (a parser directive included) is no instruction, and continues none.
+    if (/^\s*#/.test(raw)) continue;
+    // A blank line inside a continuation is skipped, as BuildKit skips it; it ends nothing.
+    if (current && raw.trim() === "") continue;
+    const continued = raw.trimEnd().endsWith(escape);
+    const text = continued ? raw.trimEnd().slice(0, -escape.length) : raw;
+    if (current) current.text += ` ${text}`;
+    else current = { line: index + 1, text };
+    if (!continued) { out.push(current); current = undefined; }
+  }
+  if (current) out.push(current);
+  return out;
+}
+
+/**
+ * The global ARGs of a Dockerfile (declared before its first `FROM`) whose default is pinned by digest and which it
+ * declares only once (every name of a multi-name `ARG` counted, continued lines joined): `FROM ${NAME}` (or `$NAME`) of
+ * one is pinned, as no build passes a `--build-arg` for it (checked in images.yml, `workflowBuildArgHits`).
+ */
+export function pinnedArgs(src: string): Set<string> {
+  const declared = new Map<string, number>();
+  const pinned = new Set<string>();
+  let global = true;
+  for (const { text } of dockerInstructions(src)) {
+    if (/^\s*FROM\s/i.test(text)) global = false;
+    const arg = /^\s*ARG\s+(.*)$/i.exec(text);
+    if (!arg) continue;
+    for (const word of arg[1]!.trim().split(/\s+/)) {
+      const named = /^([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$/.exec(word);
+      if (!named) continue;
+      declared.set(named[1]!, (declared.get(named[1]!) ?? 0) + 1);
+      if (global && /@sha256:[0-9a-f]{64}$/.test(named[2] ?? "")) pinned.add(named[1]!);
+    }
+  }
+  for (const name of [...pinned]) if (declared.get(name) !== 1) pinned.delete(name);
+  return pinned;
+}
+
+/** plugin-image's Dockerfile rules: every `FROM` pinned by digest (a stage of its own, `scratch`, and a pinned global ARG aside), no download piped into a shell. */
 export function dockerfileHits(file: string, src: string): Hit[] {
   const hits: Hit[] = [];
   const stages = new Set<string>(["scratch"]);
-  const lines = src.split("\n");
-  for (const [index, line] of lines.entries()) {
-    const from = /^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?/i.exec(line);
+  const args = pinnedArgs(src);
+  for (const { line, text } of dockerInstructions(src)) {
+    const from = /^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?/i.exec(text);
     if (from) {
       const image = from[1]!;
-      if (!stages.has(image.toLowerCase()) && !/@sha256:[0-9a-f]{64}$/.test(image)) hit("FROM without a digest", index);
+      const arg = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$/.exec(image);
+      const viaArg = arg ? args.has(arg[1] ?? arg[2]!) : false;
+      if (!stages.has(image.toLowerCase()) && !viaArg && !/@sha256:[0-9a-f]{64}$/.test(image)) hit("FROM without a digest", line, text);
       if (from[2]) stages.add(from[2].toLowerCase());
     }
-    if (/\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/.test(line)) hit("a download piped into a shell", index);
+    if (/\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/.test(text)) hit("a download piped into a shell", line, text);
   }
   return hits;
-  function hit(detail: string, index: number) { hits.push({ rule: "plugin-image", file, line: index + 1, detail: `${detail}: ${lines[index]!.trim().slice(0, 70)}` }); }
+  function hit(detail: string, line: number, text: string) { hits.push({ rule: "plugin-image", file, line, detail: `${detail}: ${text.trim().slice(0, 70)}` }); }
+}
+
+/** The workflow that builds the bundled harnesses' images in CI. */
+export const IMAGES_WORKFLOW = ".github/workflows/images.yml";
+
+/**
+ * plugin-image's workflow rule: `images.yml` passes no build argument named `names` (the pinned global ARGs a FROM uses):
+ * one would replace the digest-pinned default with whatever it says. Any line that sets one (`NAME=…`, in `build-args`
+ * or anywhere else) or passes it (`--build-arg NAME`) counts.
+ */
+export function workflowBuildArgHits(file: string, src: string, names: ReadonlySet<string>): Hit[] {
+  const hits: Hit[] = [];
+  for (const [index, line] of src.split("\n").entries()) {
+    for (const name of names) if (new RegExp(`\\b${name}\\s*=|--build-arg\\s+${name}\\b`).test(line)) hits.push({ rule: "plugin-image", file, line: index + 1, detail: `a build argument for ${name}, a digest-pinned ARG of a harness image: ${line.trim().slice(0, 70)}` });
+  }
+  return hits;
 }
 
 /**
@@ -902,6 +978,7 @@ export function collectHits(root: string): Hit[] {
   });
   // The bundled harness plugins' image folders (plugin-image): no link anywhere in one (it could lead the image's build,
   // or the daemon's import of a shared file, out of the folder), and their Dockerfiles.
+  const pinned = new Set<string>();
   for (const image of [...(plugins.images?.values() ?? [])].flat()) {
     if (!existsSync(join(root, image.context))) continue;
     if (lstatSync(join(root, image.context)).isSymbolicLink()) { hits.push({ rule: "plugin-image", file: image.context, line: 1, detail: "the image folder is a link" }); continue; }
@@ -910,11 +987,17 @@ export function collectHits(root: string): Hit[] {
         const path = `${rel}/${entry.name}`;
         if (entry.isSymbolicLink()) hits.push({ rule: "plugin-image", file: path, line: 1, detail: "a link in the image folder" });
         else if (entry.isDirectory()) walk(path);
-        else if (rel === image.context && /^Dockerfile/.test(entry.name)) hits.push(...dockerfileHits(path, readFileSync(join(root, path), "utf8")));
+        else if (rel === image.context && /^Dockerfile/.test(entry.name)) {
+          const src = readFileSync(join(root, path), "utf8");
+          hits.push(...dockerfileHits(path, src));
+          for (const name of pinnedArgs(src)) pinned.add(name);
+        }
       }
     };
     walk(image.context);
   }
+  // A pinned ARG stays pinned only while CI's build passes nothing for it.
+  if (existsSync(join(root, IMAGES_WORKFLOW))) hits.push(...workflowBuildArgHits(IMAGES_WORKFLOW, readFileSync(join(root, IMAGES_WORKFLOW), "utf8"), pinned));
   if (errors.length) throw new Error(errors.join("\n"));
   return hits;
 }

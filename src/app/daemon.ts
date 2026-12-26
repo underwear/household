@@ -1319,6 +1319,8 @@ export async function startDaemon(deps: DaemonDeps) {
     keptHarnessNames: () => keptHarnessNames((appliedHousehold ?? lastRead ?? startRead)?.houses ?? [], records.agentRecords.list()),
     // The sign-ins a plugin harness may run on: core's sources, each with its keys' marker.
     harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source.marker])),
+    // Core's harnesses' key shapes: a plugin harness's fixed key-env literals look like none of them.
+    coreKeyShapes: () => [...deps.agents.values()].flatMap((agent) => agent.keys.map((kind) => kind.match)),
     // What Household keeps of a connector kind, as the plugins start: its waiting changes and its accounts' list (D15).
     keptConnectorKinds: () => keptConnectorKinds(records.approvals.providers?.() ?? [], records.keysWithPrefix("house.connectors.")),
     houses: () => (appliedHousehold ?? lastRead ?? startRead)?.houses ?? [],

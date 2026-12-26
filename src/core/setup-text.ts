@@ -33,6 +33,52 @@ export const guideLine = (max: number) => setupLine(max).refine((value) => {
   return !/(?:^|[\s(])(?!https:)[a-z][a-z0-9+.-]*:\/\//i.test(value) && !/javascript:/i.test(value);
 }, "may link only to https pages ([text](https://…))");
 
+/**
+ * A dotted word that reads as a host (`example.com`, `api.x.io`, `пример.рф`), in any script: messengers make one a
+ * link. Its last label is at least two letters, so a version (`2.1`) or `e.g.` is none.
+ */
+const HOST_LIKE = /[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}(?![\p{L}\p{N}-])/u;
+/** Whether `text` holds a dotted host-like word. */
+export const hostLike = (text: string): boolean => HOST_LIKE.test(text);
+/** A mention (`@here`, `@channel`, `@someone`): a chat would notify whoever it names. */
+const MENTION = /(?:^|[^\p{L}\p{N}_`])@[\p{L}\p{N}_.-]/u;
+/** Markup a front end or a chat would act on: a link, bold, HTML, an address. */
+const MARKUP = /\]\(|\*\*|[<>]|:\/\/|javascript:/i;
+
+/**
+ * Why a few plain words of a harness, which go into a key's problem (`keyProblemOf`), are not: markup, an address, a
+ * mention or a host-like word. `code`: inline code spans (balanced backticks) may hold what a host or mention looks
+ * like (a `help`'s `api.example.com`); otherwise no backtick at all (a harness's label, a kind's name). Undefined when
+ * they are plain.
+ */
+export function plainWordsProblem(value: string, { code }: { code: boolean }): string | undefined {
+  const ticks = value.match(/`/g)?.length ?? 0;
+  if (code ? ticks % 2 !== 0 : ticks > 0) return code ? "has its inline code (`…`) closed" : "is plain words, without inline code";
+  if (MARKUP.test(value)) return code ? "is plain words with inline code (`…`): no link, bold, HTML or address" : "is plain words: no link, bold, HTML or address";
+  const outside = code ? value.replace(/`[^`]*`/g, " ") : value;
+  if (HOST_LIKE.test(outside)) return code ? "names no host outside inline code (`…`): a chat would make it a link" : "names no host: a chat would make it a link";
+  if (MENTION.test(outside)) return code ? "mentions no one (@…) outside inline code (`…`): a chat would notify them" : "mentions no one (@…): a chat would notify them";
+  return undefined;
+}
+
+/**
+ * Where a key of a harness's kind comes from (`HarnessKeyKind.help`, p6-design.md A.4): a few words on one line, at most
+ * 80, with inline code spans only (balanced backticks). No link, no bold, no `<` or `>`, no scheme, and outside its code
+ * spans no dotted host-like word (in any script) and no mention: a key's problem can reach a chat as text, where Slack
+ * and Telegram link a bare domain and notify a mention.
+ */
+export const keyHelpLine = setupLine(80).superRefine((value, context) => {
+  const problem = plainWordsProblem(value, { code: true });
+  if (problem) context.addIssue({ code: "custom", message: problem });
+});
+
+/** `value` as a key kind's `help`, or why not. */
+export function keyHelp(value: unknown, where: string): { help: string } | { problem: string } {
+  const result = keyHelpLine.safeParse(value);
+  const problem = problemOf(result, where);
+  return problem ? { problem } : { help: result.data as string };
+}
+
 /** What setup offers for one provider of a harness (`ProviderSetup`), as a plugin may declare it. */
 export const providerSetupSchema = z.strictObject({
   provider: z.string().regex(/^[a-z][a-z0-9-]{1,30}$/),
