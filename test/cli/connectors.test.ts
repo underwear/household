@@ -6,9 +6,10 @@ import { runConnectors } from "../../src/cli/connectors";
 import type { ConnectorSummary } from "../../src/core/connectors";
 import { serveControl } from "../../src/infra/control-socket";
 import type { Paths } from "../../src/infra/paths";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 
 const stops: (() => Promise<void>)[] = [];
+const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
 afterEach(async () => { for (const stop of stops.splice(0)) await stop(); });
 
 const KINDS: ConnectorSummary[] = [
@@ -169,6 +170,33 @@ test("a reconnect without --bots or --access starts from the account's own, as t
   await expect(runConnectors(paths, "connector", ["add", "work", "ledger"], { flow: "oauth", reconnect: "c9" }, async () => {})).rejects.toThrow("no Ledger account c9 in workspace 'work'");
   expect(calls.filter((call) => call.method === "POST")).toHaveLength(posts);
 });
+
+test("Ctrl-C while a sign-in page, a pasted address or a device code is waited for ends that sign-in in the daemon (the admin's cancel), and the command exits 130", async () => {
+  for (const flow of ["oauth", "paste", "device"] as const) {
+    const { calls, dir } = await daemon({
+      "GET /api/houses/work/connectors": [[LEDGER]],
+      "POST /api/houses/work/connectors/ledger/flows": [{ id: `f-${flow}`, flow, status: "pending", expiresAt: soon(), interval: 1, link: "http://127.0.0.1:8780/login?next=x", url: "https://login.ledger-fixture.com/authorize?state=s", userCode: "LEDG-1234", verificationUri: "https://login.ledger-fixture.com/device" }],
+      [`GET /api/houses/work/connectors/ledger/flows/f-${flow}`]: [{ id: `f-${flow}`, flow, status: "pending", expiresAt: soon(), interval: 1 }],
+    });
+    const child = Bun.spawn([process.execPath, cli, "connector", "add", "work", "ledger", "--flow", flow], {
+      env: { ...process.env, HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: dir, NO_COLOR: "1" },
+      stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    });
+    try {
+      let out = "";
+      const reading = (async () => { for await (const chunk of child.stdout) out += new TextDecoder().decode(chunk); })();
+      const shown = { oauth: "http://127.0.0.1:8780/login?next=x", paste: "address: ", device: "enter the code LEDG-1234" }[flow];
+      await waitFor(() => out.includes(shown), 15_000);
+      if (flow !== "paste") await waitFor(() => calls.some((call) => call.method === "GET" && call.path.endsWith(`/f-${flow}`)), 15_000);
+      child.kill("SIGINT");
+      expect([flow, await child.exited]).toEqual([flow, 130]);
+      await reading;
+      expect([flow, calls.filter((call) => call.method === "DELETE").map((call) => call.path)]).toEqual([flow, [`/api/houses/work/connectors/ledger/flows/f-${flow}`]]);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+  }
+}, 60_000);
 
 test("a plugin's kind whose plugin is off: listed with what it needs, not connected", async () => {
   const off: ConnectorSummary = { ...LEDGER, ready: false, flows: [], needsPlugin: "Ledger needs plugin Ledger, which is off: turn it on first (house plugin enable ledger)", accounts: [{ id: "c1", account: "Ann's ledger", bots: ["owl"], access: "auto", needsReconnect: false }] };

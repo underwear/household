@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runConnectors } from "../../src/cli/connectors";
 import type { DashboardLink } from "../../src/app/daemon";
 import type { ConnectorBindingStore } from "../../src/infra/connector-binding-store";
@@ -347,6 +347,35 @@ test("Connect flows: device: core shows the code, polls at its pace, binds once 
     expect(wrong.status).toBe(400);
     expect(JSON.stringify(wrong.body)).not.toContain("not-a-key-but-long-enough");
   } finally { await daemon.stop(); }
+}, 30_000);
+
+test("Connect flows: Ctrl-C at the CLI's device code ends the sign-in, as the admin's cancel does: no poll after it, and the code entered later connects nothing", async () => {
+  const service = new LedgerService();
+  const { f, daemon } = await started(service);
+  const cli = join(REPO, "src", "cli", "main.ts");
+  const child = Bun.spawn([process.execPath, cli, "connector", "add", FIXTURE.house, "ledger", "--flow", "device", "--bots", FIXTURE.bot, "--access", "ask"], {
+    env: { ...process.env, HOUSEHOLD_CONFIG_DIR: dirname(f.paths.configFile), HOUSEHOLD_STATE_DIR: f.paths.stateDir, NO_COLOR: "1" },
+    stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  try {
+    let out = "";
+    const reading = (async () => { for await (const chunk of child.stdout) out += new TextDecoder().decode(chunk); })();
+    await waitFor(() => out.includes("enter the code LEDG-1234"), 15_000);
+    await waitFor(() => [...service.devices.values()].some((device) => device.polls >= 2), WAIT);
+    child.kill("SIGINT");
+    expect(await child.exited).toBe(130);
+    await reading;
+    const polls = [...service.devices.values()].map((device) => device.polls);
+    // The code entered afterwards: the daemon polls no more (its poll is every 50 ms here), and nothing is bound.
+    for (const device of service.devices.values()) device.account = "acct-1";
+    await Bun.sleep(500);
+    expect([...service.devices.values()].map((device) => device.polls)).toEqual(polls);
+    expect(bindings(f)).toEqual([]);
+    expect(f.lines.join("\n")).not.toContain("an account was connected");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await daemon.stop();
+  }
 }, 30_000);
 
 test("Connect flows: a form's secret quoted by the plugin's failure reaches neither the answer, the CLI's output nor the log", async () => {

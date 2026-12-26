@@ -4,6 +4,7 @@ import { HouseholdError } from "../core/errors";
 import type { Paths } from "../infra/paths";
 import { api, textFrom } from "./commands";
 import { UsageError } from "./usage";
+import { onInterrupt } from "./interrupt";
 import { say } from "./print";
 import { consoleTerminal } from "./terminal";
 import type { ConnectFlowView, FlowView } from "../core/connect-flows";
@@ -77,28 +78,38 @@ async function connectByFlow(paths: Paths, house: string, found: ConnectorSummar
     try { fields = JSON.parse(await textFrom(file)) as Record<string, unknown>; } catch { throw new UsageError(`the ${found.label} settings are JSON (${flow.fields.map((field) => field.key).join(", ")}), from a file or stdin`); }
     if (!fields || typeof fields !== "object" || Array.isArray(fields)) throw new UsageError(`the ${found.label} settings are a JSON object`);
   } else if (file !== undefined) throw new UsageError(`${found.label}'s ${flow.label} takes no settings file`);
-  let answer = await api<FlowView>(paths, "POST", `${at}/flows`, { flow: flow.kind, fields, pets, writePolicy, ...(choice.reconnect ? { reconnects: choice.reconnect } : {}) });
-  if (flow.kind === "oauth") say(`open this link in the browser where Household's admin is signed in (house dashboard signs one in), and sign in to ${found.label} there:\n${answer.link ?? answer.url ?? ""}`);
-  if (flow.kind === "device") say(`open ${answer.verificationUri ?? ""} and enter the code ${answer.userCode ?? ""} (until ${new Date(answer.expiresAt).toLocaleTimeString()})`);
-  if (flow.kind === "paste") {
-    say(`open this page and sign in to ${found.label}; then copy the whole address your browser ends on:\n${answer.url ?? ""}`);
-    const pasted = await ask("address: ");
-    answer = await api<FlowView>(paths, "POST", `${at}/flows/${enc(answer.id)}/paste`, { url: pasted });
+  const begun = api<FlowView>(paths, "POST", `${at}/flows`, { flow: flow.kind, fields, pets, writePolicy, ...(choice.reconnect ? { reconnects: choice.reconnect } : {}) });
+  // Ctrl-C ends the sign-in in the daemon too, as the admin's cancel does: no poll after it, no account from a late code.
+  const undo = onInterrupt(async () => {
+    const started = await begun.catch(() => undefined);
+    if (started) await api(paths, "DELETE", `${at}/flows/${enc(started.id)}`);
+  });
+  try {
+    let answer = await begun;
+    if (flow.kind === "oauth") say(`open this link in the browser where Household's admin is signed in (house dashboard signs one in), and sign in to ${found.label} there:\n${answer.link ?? answer.url ?? ""}`);
+    if (flow.kind === "device") say(`open ${answer.verificationUri ?? ""} and enter the code ${answer.userCode ?? ""} (until ${new Date(answer.expiresAt).toLocaleTimeString()})`);
+    if (flow.kind === "paste") {
+      say(`open this page and sign in to ${found.label}; then copy the whole address your browser ends on:\n${answer.url ?? ""}`);
+      const pasted = await ask("address: ");
+      answer = await api<FlowView>(paths, "POST", `${at}/flows/${enc(answer.id)}/paste`, { url: pasted });
+    }
+    // What follows the provider's own page: waited for, as the admin's dialog waits.
+    while (answer.status === "pending" && Date.now() < Date.parse(answer.expiresAt)) {
+      await wait(Math.max(answer.interval ?? 2, 1) * 1000);
+      answer = await api<FlowView>(paths, "GET", `${at}/flows/${enc(answer.id)}`);
+    }
+    if (answer.status === "connected") {
+      say(`${found.label} connected to workspace '${house}': ${answer.connection ?? ""}${answer.account ? ` (${answer.account})` : ""}`);
+      return true;
+    }
+    if (answer.status === "pending") {
+      await api(paths, "DELETE", `${at}/flows/${enc(answer.id)}`).catch(() => undefined);
+      throw new HouseholdError("the sign-in was not finished in time: run it again");
+    }
+    throw new HouseholdError(answer.error ?? `${found.label} was not connected`);
+  } finally {
+    undo();
   }
-  // What follows the provider's own page: waited for, as the admin's dialog waits.
-  while (answer.status === "pending" && Date.now() < Date.parse(answer.expiresAt)) {
-    await wait(Math.max(answer.interval ?? 2, 1) * 1000);
-    answer = await api<FlowView>(paths, "GET", `${at}/flows/${enc(answer.id)}`);
-  }
-  if (answer.status === "connected") {
-    say(`${found.label} connected to workspace '${house}': ${answer.connection ?? ""}${answer.account ? ` (${answer.account})` : ""}`);
-    return true;
-  }
-  if (answer.status === "pending") {
-    await api(paths, "DELETE", `${at}/flows/${enc(answer.id)}`).catch(() => undefined);
-    throw new HouseholdError("the sign-in was not finished in time: run it again");
-  }
-  throw new HouseholdError(answer.error ?? `${found.label} was not connected`);
 }
 
 /** Runs one of these commands; false when `command` is none of them. */

@@ -10,6 +10,7 @@ import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { daemonState } from "./background-daemon";
 import { api } from "./commands";
+import { onInterrupt } from "./interrupt";
 import { inline } from "./print";
 import type { Terminal } from "./terminal";
 import { UsageError } from "./usage";
@@ -111,16 +112,6 @@ export async function signInThroughDaemon(paths: Paths, io: SigninIo, source: st
   if (options.link) return codeLink(paths, io, view, key);
   if (options.code !== undefined) return said(io, view, key, await answer(keysWritten, paths, "POST", `/api/sources/${enc(source)}/keys/${enc(key)}/code`, { code: options.code }));
   return codeAtTerminal(paths, io, view, key, options.pollMs ?? 2000);
-}
-
-/**
- * Ctrl-C while `cancel` applies: it runs (the sign-in ends in the daemon too, nothing is left waiting there), then the
- * command ends as interrupted. Undone by the function it gives.
- */
-function onInterrupt(cancel: () => Promise<unknown>): () => void {
-  const interrupted = () => { void cancel().catch(() => undefined).finally(() => process.exit(130)); };
-  process.once("SIGINT", interrupted);
-  return () => { process.off("SIGINT", interrupted); };
 }
 
 async function deviceAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView, key: string, options: SigninOptions): Promise<void> {
