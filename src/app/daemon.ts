@@ -431,6 +431,11 @@ export interface StatusReport {
   unreadableAgents?: number;
   /** How many unexpected errors were logged since the start, each under a ref (`house doctor`); none when there were none. */
   strayErrors?: number;
+  /**
+   * The owner destinations to look at (`OwnerDestinations.notes`), one line each: a `local` one classified at the upgrade,
+   * an unavailable one, a `local` name that now resolves elsewhere.
+   */
+  destinations?: string[];
   /** What the last reload found wrong with the workspace secrets plugins' credential sources keep, one line each (`house doctor`). */
   sourceSecrets?: string[];
   /** The hosts `HOUSEHOLD_OUTBOUND_ORIGINS` sends to local test servers (plugins' `ctx.net`): doctor and status warn while there are any. */

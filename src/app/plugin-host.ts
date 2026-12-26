@@ -390,6 +390,8 @@ export class PortBook {
   holder(port: number): string | undefined { return this.held.get(port); }
   hold(port: number, id: string): void { this.held.set(port, id); }
   release(port: number): void { this.held.delete(port); }
+  /** Every port a plugin holds now. */
+  heldPorts(): number[] { return [...this.held.keys()]; }
   heldBy(id: string): number[] { return [...this.held].filter(([, holder]) => holder === id).map(([port]) => port).sort((a, b) => a - b); }
   /** Why a config that moves the web or agent port to `ports` cannot be taken: a plugin holds one. */
   problems(ports: { webPort?: number; agentPort?: number }, label: (id: string) => string): string[] {
