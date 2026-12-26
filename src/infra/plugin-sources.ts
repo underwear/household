@@ -305,8 +305,27 @@ function sourceLine(source: string, output: string, outputLine: number, match: s
   return found >= 0 ? found + 1 : outputLine;
 }
 
+/**
+ * The folders of the plugin's skills its package.json names (`household.guest.skills`, relative, `/`-separated), read
+ * leniently: what the scan treats as data for bots (p5-design.md §3.1). The manifest's own check refuses a wrong entry.
+ */
+export function dataFolders(root: string): string[] {
+  let raw: unknown;
+  try { raw = JSON.parse(readPluginManifest(root)); } catch { return []; }
+  const skills = (raw as { household?: { guest?: { skills?: unknown } } } | null)?.household?.guest?.skills;
+  if (!Array.isArray(skills)) return [];
+  return skills.flatMap((path) => {
+    if (typeof path !== "string" || !path.startsWith("./")) return [];
+    const parts = path.slice(2).split("/");
+    return parts.every((part) => part && part !== "." && part !== "..") ? [parts.join("/")] : [];
+  });
+}
+
+/** Whether `rel` (a path inside the plugin's folder) is in one of the `data` folders. */
+const inData = (rel: string, data: readonly string[]) => data.some((folder) => rel === folder || rel.startsWith(`${folder}/`));
+
 /** Why `specifier`, imported from `file` (relative to `root`), is not allowed; undefined when it is. */
-function specifierProblem(root: string, file: string, specifier: string, files: ReadonlySet<string>): string | undefined {
+function specifierProblem(root: string, file: string, specifier: string, files: ReadonlySet<string>, data: readonly string[] = []): string | undefined {
   if (specifier.startsWith("node:")) return PLUGIN_NODE_MODULES.includes(specifier) ? undefined : `${specifier} is not one of the node modules a plugin may import (${PLUGIN_NODE_MODULES.join(", ")})`;
   const shown = JSON.stringify(specifier.slice(0, 80));
   if (specifier.startsWith("bun:")) return `${shown}: Bun's own modules are not allowed`;
@@ -321,16 +340,20 @@ function specifierProblem(root: string, file: string, specifier: string, files: 
   if (target !== root && !target.startsWith(root + sep)) return `${shown}: it reaches outside the plugin's folder`;
   const rel = relative(root, target).split(sep).join("/");
   if (!files.has(rel)) return `${shown}: no such file in the plugin's folder`;
+  if (inData(rel, data)) return `${shown}: a file of one of its skills is data for bots, never imported`;
   return undefined;
 }
 
 /**
  * Checks every file of a plugin's folder (H2): what may be there at all, then each source file's imports (Bun's
- * transpiler) and its transpiled text. Resolves to every problem, none when it passes. Nothing is run or imported.
+ * transpiler) and its transpiled text. Resolves to every problem, none when it passes. Nothing is run or imported. The
+ * folders of its skills (`dataFolders`) are data: no file there is transpiled, none may be imported, and a source file
+ * there is refused (what else they may hold is the skills' check, infra/skill-copy.ts).
  */
 export function scanPluginFolder(root: string, transpiler: (loader: "ts" | "tsx" | "js") => PluginTranspiler = pluginTranspiler): ScanProblem[] {
   const problems: ScanProblem[] = [];
   const entries = walk(root, problems);
+  const data = dataFolders(root);
   const files = new Set(entries.filter((each) => each.kind === "file").map((each) => each.rel));
   // First what needs no transpiling: names, the source text's own refusals, every file's imports.
   const sources: { rel: string; code: string; reader: PluginTranspiler; imports: { path: string; kind: string }[] }[] = [];
@@ -341,6 +364,10 @@ export function scanPluginFolder(root: string, transpiler: (loader: "ts" | "tsx"
     const refused = REFUSED_EXTENSIONS.get(ext) ?? REFUSED_NAMES.get(name.toLowerCase());
     if (refused) { problems.push({ file: entry.rel, what: `${refused} is not allowed in a plugin` }); continue; }
     if (name.toLowerCase() === "package.json" && entry.rel !== "package.json") { problems.push({ file: entry.rel, what: "a package.json inside the plugin's folder is not allowed: it would change how its files load" }); continue; }
+    if (inData(entry.rel, data)) {
+      if (SOURCE.has(ext)) problems.push({ file: entry.rel, what: "a source file in one of its skills' folders: a skill holds data for bots only, never code" });
+      continue;
+    }
     if (!SOURCE.has(ext)) continue;
     if (problems.length >= MAX_SCAN_PROBLEMS) { problems.push({ file: ".", what: "and more problems, not looked at one by one" }); break; }
     if (entry.size > MAX_SOURCE_BYTES) { problems.push({ file: entry.rel, what: `${entry.size} bytes: a source file of a plugin is at most ${MAX_SOURCE_BYTES / 1024 / 1024} MiB` }); continue; }
@@ -360,7 +387,7 @@ export function scanPluginFolder(root: string, transpiler: (loader: "ts" | "tsx"
       return at >= 0 ? lineOf(code, at) : undefined;
     };
     for (const { path, kind } of imports) {
-      const problem = kind === "require-call" || kind === "require-resolve" ? "require() is not allowed: import with a relative path and its extension" : specifierProblem(root, entry.rel, path, files);
+      const problem = kind === "require-call" || kind === "require-resolve" ? "require() is not allowed: import with a relative path and its extension" : specifierProblem(root, entry.rel, path, files, data);
       if (!problem) continue;
       const line = lineOfImport(path);
       problems.push({ file: entry.rel, ...(line ? { line } : {}), what: problem });
