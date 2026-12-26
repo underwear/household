@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { codexAuthEnvironment, CodexRefresher, readLocalCodexAuth, startCodexRefresh, type LocalCodexAuth, type RefreshFailures, type RefreshReservations } from "./host-auth";
 import { hostCodex } from "./host-codex";
 import { parseSubscriptionMarker, SUBSCRIPTION_MARKER, SUBSCRIPTION_PREFIX } from "./auth";
-import { codexAppServer } from ".";
 import type { CredentialKeys, CredentialSource, CredentialSourceDeps, DeviceLogin, Keeper, LiveCredentialSource, SigninInfo } from "../../core/credential-source";
 import { HouseholdError } from "../../core/errors";
 import { assertName } from "../../core/names";
@@ -163,7 +162,9 @@ async function forgetSubscription(root: string, name: string, refresher: LoginRe
 /** Household's ChatGPT subscriptions, as their harness declares them. */
 export const codexSubscription: CredentialSource = {
   id: "codex-chatgpt",
-  harness: codexAppServer.name,
+  // Its harness, as a literal: its keepers are found by it, and only it may use this source until P6.2 (its sign-ins
+  // and renewals run on the host's Codex, so no harness image: none of the Codex plugin's state matters to them).
+  harness: "codex-app-server",
   marker: SUBSCRIPTION_MARKER,
   provider: "openai",
   service: "ChatGPT",

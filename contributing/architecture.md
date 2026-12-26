@@ -426,9 +426,8 @@ itself (`reservedEnv`, which no workspace secret may take), its own transport en
 (`sameSubmission`), the answers the log treats as expected (`expectedMisses`, exact host and path) and its own limit on
 a dialog's wait (`dialogWaitMs`, which Household's wait stays below).
 
-Core's are registered in `knownAgents()` (`app/agents.ts`): today `codex-app-server` (Codex's app-server over
-JSON-RPC), until it moves too (P6.7). `claude-code-tmux` (interactive Claude Code in tmux, hooks posted to the relay) is
-the bundled plugin `claude-code` (`src/plugins/claude-code/`, P6.6), the first real harness plugin: the §3.3 layout,
+Core has no harness of its own any more: `knownAgents()` (`app/agents.ts`) is empty, kept as the registries' core part.
+`claude-code-tmux` (interactive Claude Code in tmux, hooks posted to the relay) is the bundled plugin `claude-code` (`src/plugins/claude-code/`, P6.6), the first real harness plugin: the §3.3 layout,
 its driver's modules in the plugin's folder (`daemon.ts` gives `describe`, its declaration `CLAUDE_CODE`, and
 `activate`, its driver `claudeDriver`, whose waits go through `ctx.timers.sleep`), its guest files in `image/` (no
 shared files: nothing of the daemon imports from there; the Dockerfile's first line is the sentinel
@@ -439,6 +438,25 @@ reading takes core's plain record as `Headers`. The Claude sign-in source stays 
 `src/agent-adapters/claude-code-tmux/` (`credential-source.ts`, `signin.ts`), until P6.8. Tests use the plugin as the
 daemon composes it, through `test/plugins/claude-code-kit.ts` (`claudeCodeTmux`, `withClaudeCode()`), or through a
 plugin host. A bundled harness plugin's folder is a vendor home for the repo rules, as an adapter's folder was.
+
+`codex-app-server` (Codex's app server over JSON-RPC, behind a bridge in the guest) is the bundled plugin `codex`
+(`src/plugins/codex/`, P6.7), in the same layout: `daemon.ts` gives `describe` (`CODEX`) and `activate` (`codexDriver`),
+and its driver reads the bridge's replies, dialogs and forwarded packets with the zod its activation hands it
+(`ctx.lib.z`; `dialogs.ts`, `translate.ts` and `packets.ts` are factories over it). Its `image/` holds the guest files
+(Dockerfile with the sentinel `# household-image:codex`, `entrypoint.ts`, `control.ts`, `codex/` with its lockfile) and
+the two files its manifest shares with the daemon (`image.shared`: `models.ts`, `modes.ts`, IO-free, imported by
+`daemon.ts` as `./image/models.ts` and `./image/modes.ts`): the only files of an image folder a release binary holds.
+`.oxlintrc.json` lists the two guest entry points by path (out of `no-env-read`, `no-console` and `plugin-ctx-only`).
+How a typed key is told to be a bot's placeholder is an installation fact, in the manifest (`placeholders`): `values`,
+every fixed placeholder of its key kinds (the describe check holds them to it), and `suffix`, the fixed end of the
+placeholders its sign-ins make per account (Codex's ChatGPT one names its account, so no key kind matches it; 8 to 128
+printable characters, no space, shaped like no installed key kind and starting with no marker), with `segments`, how many
+dot-separated parts they have (Codex's 3, its old predicate exactly). Core refuses a typed key that is one, or matches
+that rule (`placeholderMatches`, the one matcher), wherever a typed key comes in (`typedKeyProblem`, from every installed
+harness's manifest: its plugin on, off or failed), and an override keeps the bundled one's. The ChatGPT sign-in
+source stays core's, in `src/agent-adapters/codex-app-server/` (`credential-source.ts`, `host-auth.ts`, `host-codex.ts`,
+`auth.ts`), until P6.9; it runs on the host's Codex, so no harness plugin's state matters to it. Tests use the plugin
+through `test/plugins/codex-kit.ts` (`codexAppServer`, `withCodex()`; `withClaudeCode()` has both).
 
 Harnesses are listed by name wherever they are offered (`byHarnessName`: the live registry, `describedHarnesses`,
 `harnessImages`), so Claude Code comes before Codex in setup and the admin whichever of them a plugin provides.
@@ -466,6 +484,19 @@ the records can't be read: then it is not started (`PluginHost.legacyBlocked`, f
 cleared (no marker, no breaker reset). The CLI's offline reads and writes, `house doctor` and `house images` decide alike
 (`legacyBlocks`, which reads the records read-only and never migrates the database; only a database known to be
 missing, or one from before the records, counts as no copy, anything it can't tell as unreadable).
+A harness may also declare the variable that tells its guest whether they are on (`accountConnectors.env`): core sets it (`connectorEnv`: "true" only for a bot that turned the
+setting on, on a key whose account brings its connectors, never a scout; "false" otherwise), and it is never among
+`envNames` nor among its key kinds' or sign-ins' env names, so a driver, a replacement's included, that sets it is
+refused. Core decides it before the driver is asked (which gets a copy of the settings) and refuses a launch whose final
+value differs. Codex declares its ChatGPT apps that way
+(`chatgptApps`, `HOUSEHOLD_CODEX_APPS`) with no hosts of their own: they go to `chatgpt.com`, its sign-in's own wire.
+
+Threat note (account apps on a shared host): the host can't tell a ChatGPT app's call from any other call to
+`chatgpt.com`, which carries the sign-in's token, so it can't block app traffic there. Core's flag decides what
+Household's Codex does, not what an untrusted guest can do: a bot or a scout on a ChatGPT sign-in that calls the apps'
+endpoints itself reaches them as that account, as on main. Household never turns them on for scouts, and the setting
+and docs say only that. Closing it needs routes the gateway can tell apart by path (a follow-up in the backlog).
+
 The plugin host checks both (`core/harness-contract.ts`:
 every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
 that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one

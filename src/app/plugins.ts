@@ -4,6 +4,7 @@
  * has its top-level code run, and the bundler sees every file. Only this module imports a plugin (AGENTS.md, Layers).
  */
 import claudeCode from "../plugins/claude-code/package.json" with { type: "json" };
+import codex from "../plugins/codex/package.json" with { type: "json" };
 import cron from "../plugins/cron/package.json" with { type: "json" };
 import githubApp from "../plugins/github-app/package.json" with { type: "json" };
 import google from "../plugins/google/package.json" with { type: "json" };
@@ -95,6 +96,8 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   // A harness: its image's folder in a checkout (built there, or checked against the release tag); a release pulls it
   // by the lock's digest, by its name, with no folder at all (app/harness-images.ts `harnessImageOf`).
   { manifest: claudeCode, load: () => import("../plugins/claude-code/daemon.ts"), files: () => bundledFiles("claude-code"), guestRoot: () => bundledGuestRoot("claude-code"), since: "0.25.0", ...withFolder("claude-code") },
+  // Plugin `codex` from the same release: a v0.23.1 local plugin of that id left its section behind (`since`).
+  { manifest: codex, load: () => import("../plugins/codex/daemon.ts"), files: () => bundledFiles("codex"), guestRoot: () => bundledGuestRoot("codex"), since: "0.25.0", ...withFolder("codex") },
 ];
 
 /** `folder` of bundled plugin `id`, when this Household has its folder (a checkout). */
@@ -161,8 +164,8 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   // threads, cards and reactions (`slack.<team>.<chat>.…`) and of each bot's events seen (`slack.<team>.<bot>.seen`),
   // adopted in place. Not the Slack connector's record (`house.connectors.slack.v1`): that is plugin slack-connector's.
   slack: { kv: { prefixes: ["slack."] } },
-  // The harnesses' names that were core's, reserved for the plugins they become (p6-design.md §2.1, D1): no other id may
-  // provide one. Claude Code's plugin provides its own (P6.6); Codex's is still core's, so no plugin at all, until it moves.
+  // The harnesses' names that were core's, reserved for the plugins they became (p6-design.md §2.1, D1): no other id may
+  // provide one. Claude Code's plugin provides its own (P6.6), Codex's its own (P6.7).
   "claude-code": { harnesses: ["claude-code-tmux"] },
   codex: { harnesses: ["codex-app-server"] },
   // Microsoft To Do, as Household kept it before it was a plugin (p4-design.md §3.4, §7.1): its connections' list (its
@@ -214,7 +217,7 @@ export const legacyBotRows = (grants: Readonly<Record<string, LegacyGrant>> = LE
 export function bundledHarnesses(bundled: readonly BundledPlugin[] = bundledPlugins()): InstalledHarness[] {
   return bundled.flatMap((each) => {
     const manifest = bundledManifest(each);
-    return (manifest?.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest!.id, pluginLabel: manifest!.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [], envNames: harness.envNames, files: harness.files }));
+    return (manifest?.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest!.id, pluginLabel: manifest!.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [], envNames: harness.envNames, files: harness.files, ...(harness.placeholders ? { placeholders: harness.placeholders } : {}) }));
   });
 }
 

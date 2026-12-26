@@ -8,7 +8,7 @@ import { Cell, Cluster, FormGrid, List, ListRow, Page, Panel, Stack } from "./la
 import { Link } from "./link";
 import { Guide, useKeyConnect } from "./key-connect";
 import { petState } from "./bot-state";
-import { CHANNELS, DEFAULT_BOT, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, suggestedBudget, type ChannelOption, type KeyMethod, type SetupCatalog } from "../../src/core/onboarding";
+import { CHANNELS, DEFAULT_BOT, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, noHarnessWords, runnableProviders, suggestedBudget, type ChannelOption, type KeyMethod, type SetupCatalog } from "../../src/core/onboarding";
 
 /** The setup's steps, each with its own screens (listed under it in the stepper while it is the current one). */
 export const SETUP_STEPS = [
@@ -186,14 +186,23 @@ function useAction() {
 // ── Model: a provider, how to sign in, then what that needs ─────────────────────────────────────────────────
 
 function ModelStep({ sub, go, keys, setup, refresh, onDone }: { sub: number; go: (sub: number) => void; keys: KeyView[]; setup: SetupCatalog; refresh: () => Promise<void>; onDone: (key: KeyDraft) => void }) {
-  const fitting = keys.filter((key) => setup.providers.some((provider) => provider.id === key.provider));
-  const [choice, setChoice] = useState(fitting[0] ? `key:${fitting[0].name}` : setup.providers[0]?.id ?? "");
+  // Only harnesses that run bots now: a saved key or a provider of one whose plugin is off would make a bot that waits.
+  const runnable = runnableProviders(setup);
+  const fitting = keys.filter((key) => runnable.some((provider) => provider.id === key.provider));
+  const [choice, setChoice] = useState(fitting[0] ? `key:${fitting[0].name}` : runnable[0]?.id ?? "");
   const provider = choice.startsWith("key:") ? undefined : choice;
   const methods = setup.methods.filter((method) => method.provider === provider);
   const harness = setup.providers.find((each) => each.id === provider)?.harnessLabel ?? "your bots";
   const [methodId, setMethodId] = useState<string>();
   const method = methods.find((each) => each.id === methodId) ?? methods[0];
 
+  if (sub === 0 && !runnable.length) {
+    return (
+      <Screen title="Which model will your bots use?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={<button className="btn primary" disabled>Next</button>}>
+        <p className="hint" role="status">{noHarnessWords(setup)}</p>
+      </Screen>
+    );
+  }
   if (sub === 0) {
     return (
       <Screen title="Which model will your bots use?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={
@@ -212,7 +221,7 @@ function ModelStep({ sub, go, keys, setup, refresh, onDone }: { sub: number; go:
           }))} />
         )}
         <ChoiceList label={fitting.length ? "Add a new key" : "Provider"} value={choice} onChange={setChoice}
-          options={setup.providers.map((each) => ({ value: each.id, label: each.label, description: each.description }))} />
+          options={runnable.map((each) => ({ value: each.id, label: each.label, description: each.description }))} />
       </Screen>
     );
   }

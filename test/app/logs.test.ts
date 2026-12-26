@@ -292,7 +292,7 @@ test("the gateway's own 426 to a WebSocket is no problem (the client uses HTTPS 
 });
 
 test("a bot's call of Household's own tools that was refused is no problem, in either harness; its other failed tools and Household's own errors are", async () => {
-  const { translatePacket } = await import("../../src/agent-adapters/codex-app-server/translate");
+  const { translatePacket } = await import("../plugins/codex-kit");
   const { translateHook } = await import("../../src/plugins/claude-code/translate");
   const { failureLog } = await import("../../src/app/bot-errors");
   const path = join(tempDir(), "events.jsonl");

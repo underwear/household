@@ -3,12 +3,11 @@ import { keyUse } from "../../src/core/agent";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { codexAppServer, PLACEHOLDER_API_KEY } from "../../src/agent-adapters/codex-app-server";
-import { codexAccountId, createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
-import { askOf, answerFor } from "../../src/agent-adapters/codex-app-server/dialogs";
-import { translatePacket } from "../../src/agent-adapters/codex-app-server/translate";
-import { failureFileFor, runBridge } from "../../src/agent-adapters/codex-app-server/entrypoint";
-import { CODEX_MODES, codexPermissions } from "../../src/agent-adapters/codex-app-server/modes";
+import { createPlaceholderJwt, PLACEHOLDER_API_KEY } from "../../src/plugins/codex/daemon";
+import { answerFor, askOf, codexAppServer, translatePacket } from "../plugins/codex-kit";
+import { codexAccountId } from "../../src/agent-adapters/codex-app-server/auth";
+import { failureFileFor, runBridge } from "../../src/plugins/codex/image/entrypoint";
+import { CODEX_MODES, codexPermissions } from "../../src/plugins/codex/image/modes";
 import { agentOf } from "../../src/app/agents";
 import { waitFor } from "../helpers";
 

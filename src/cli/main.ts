@@ -36,7 +36,7 @@ import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
 import { approvalLines, pluginLines, channelLines, channelProblemLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { keyRemove, keySignin, signInThroughDaemon, type KeyCommandDeps } from "./signin";
-import { onboard } from "./onboard";
+import { onboard, runnableNow } from "./onboard";
 import { update } from "./update";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
@@ -221,6 +221,12 @@ async function startOnboarding(paths: Paths, config: ConfigStore, registry: Chan
     // Every sign-in through the daemon, which onboarding brings up first: nothing of a source runs here.
     setup: setupCatalogOf(agents),
     agents,
+    // Asked afresh right before the workspace and the bot are made: the running daemon's registry, else the config.
+    runnable: runnableNow({
+      daemonUp,
+      liveHarnesses: async () => (await api<{ agents: { name: string }[] }>(paths, "GET", "/api/me")).agents.map((each) => each.name),
+      sections: async () => (await householdConfig(paths.configFile).load()).plugins,
+    }),
     signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name),
     async missing() {
       const problems: string[] = [];

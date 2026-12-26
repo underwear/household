@@ -108,8 +108,8 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
       "",
     ].join("\n"),
     "src/cli/main.ts": "export const api = process.env.HOUSEHOLD_TELEGRAM_API;\n",
-    "src/agent-adapters/codex-app-server/control.ts": 'export const port = process.env.HOUSEHOLD_PORT;\nconsole.log("{}");\n',
-    "src/agent-adapters/codex-app-server/entrypoint.ts": 'export const home = process.env.CODEX_HOME;\nconsole.error("bridge failed");\nimport { execSync } from "node:child_process";\nexport const v = execSync("codex --version");\n',
+    "src/plugins/codex/image/control.ts": 'export const port = process.env.HOUSEHOLD_PORT;\nconsole.log("{}");\n',
+    "src/plugins/codex/image/entrypoint.ts": 'export const home = process.env.CODEX_HOME;\nconsole.error("bridge failed");\nimport { execSync } from "node:child_process";\nexport const v = execSync("codex --version");\n',
     "src/app/daemon.ts": "export const api = process.env.HOUSEHOLD_TELEGRAM_API;\n",
     "src/cli/other.ts": "export const color = !process.env.NO_COLOR;\n",
     "web/env.ts": "export const mode = process.env.NODE_ENV;\n",
@@ -135,7 +135,7 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
       "",
     ].join("\n"),
     "src/cli/print.ts": 'console.log("for the user");\n',
-    "src/agent-adapters/codex-app-server/index.ts": 'console.log("in the daemon");\n',
+    "src/plugins/codex/daemon.ts": 'console.log("in the daemon");\n',
     "web/log.ts": 'console.log("in the browser");\n',
     "test/app/logs.test.ts": 'console.log("in a test");\n',
 
@@ -334,7 +334,7 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
   });
 
   test("no-blocking-child-process: the message says what blocks in the daemon and in a bot's bridge", () => {
-    const message = hits.find((h) => h.file === "src/agent-adapters/codex-app-server/entrypoint.ts" && h.rule === "house/no-blocking-child-process")!.detail;
+    const message = hits.find((h) => h.file === "src/plugins/codex/image/entrypoint.ts" && h.rule === "house/no-blocking-child-process")!.detail;
     expect(message).toContain("in a bot's bridge inside its VM, the bot does");
     expect(message).toContain("Bun.spawn in the bridge");
   });
@@ -364,8 +364,8 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
     expect(at("src/infra/env-ok.ts")).toEqual([]);
     expect(at("src/cli/main.ts")).toEqual([]);
     expect(at("src/app/daemon.ts")).toEqual([]);
-    expect(at("src/agent-adapters/codex-app-server/control.ts")).toEqual([]);
-    expect(at("src/agent-adapters/codex-app-server/entrypoint.ts", "house/no-env-read")).toEqual([]);
+    expect(at("src/plugins/codex/image/control.ts")).toEqual([]);
+    expect(at("src/plugins/codex/image/entrypoint.ts", "house/no-env-read")).toEqual([]);
     expect(at("test/infra/env.test.ts")).toEqual([]);
     expect(at("src/cli/other.ts")).toEqual(["house/no-env-read 1"]);
     // web/ is bundled with process.env.NODE_ENV defined (src/infra/web-bundle.ts): no environment to read there.
@@ -374,7 +374,7 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
 
   test("no-console: console calls in daemon code", () => {
     expect(at("src/app/logs.ts")).toEqual(["house/no-console 1", "house/no-console 2", "house/no-console 3"]);
-    expect(at("src/agent-adapters/codex-app-server/index.ts")).toEqual(["house/no-console 1"]);
+    expect(at("src/plugins/codex/daemon.ts")).toEqual(["house/no-console 1"]);
     expect(hits.find((h) => h.file === "src/app/logs.ts")!.detail).toContain("Report through the event log");
   });
 
@@ -386,8 +386,8 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
   test("no-console: a reference, a shadowed console, the CLI, the bot's VM entry points, web/ and tests don't count", () => {
     expect(at("src/app/logs-ok.ts")).toEqual([]);
     expect(at("src/cli/print.ts")).toEqual([]);
-    expect(at("src/agent-adapters/codex-app-server/entrypoint.ts", "house/no-console")).toEqual([]);
-    expect(at("src/agent-adapters/codex-app-server/control.ts", "house/no-console")).toEqual([]);
+    expect(at("src/plugins/codex/image/entrypoint.ts", "house/no-console")).toEqual([]);
+    expect(at("src/plugins/codex/image/control.ts", "house/no-console")).toEqual([]);
     expect(at("web/log.ts")).toEqual([]);
     expect(at("test/app/logs.test.ts")).toEqual([]);
   });
