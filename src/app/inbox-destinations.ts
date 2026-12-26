@@ -165,7 +165,7 @@ export class InboxDestinations {
    * screened once, at its request, within its deadline. A name that fails to resolve just now is no refusal: the
    * source's own failure (a health check counts it as one failed check).
    */
-  async ready(house: string, inbox: { name: string; source: SourceFields }): Promise<string | undefined> {
+  async ready(house: string, inbox: { name: string; source: SourceFields }): Promise<string | { transient: string } | undefined> {
     const reach = this.reach(house, inbox);
     if (!reach) return undefined;
     if ("refused" in reach) return `unavailable: ${reach.refused}`;
@@ -179,7 +179,10 @@ export class InboxDestinations {
     if (state.state === "unavailable") return `unavailable: ${state.reason}`;
     if (reach.scheme === undefined) {
       const screened = await this.deps.owner.screen(destination);
-      if ("refused" in screened && !screened.transient) return screened.refused;
+      // A name that did not resolve just now: a failed check, its helper not run (it would resolve the name itself,
+      // unscreened). Words that name no address: they reach the bots' notice too.
+      if ("refused" in screened && screened.transient) return { transient: "The server's name could not be found just now; it is checked again at the next check." };
+      if ("refused" in screened) return screened.refused;
     }
     return undefined;
   }

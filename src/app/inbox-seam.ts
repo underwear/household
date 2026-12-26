@@ -214,6 +214,7 @@ export class InboxSeam {
     if (targets.length === 0) return undefined;
     // Not unavailable (a URL's is classified and screened at its request, once); a draft's is checked at its request.
     const refused = draft ? undefined : await untilAborted(destinations.ready(house, inbox), signal, "Poll cancelled");
+    if (typeof refused === "object") throw new InboxPollError(refused.transient);
     if (refused !== undefined) throw new InboxDestinationError(refused);
     const get = destinations.fetchFor(targets);
     // A refusal by the screen reaches the owner in its words (they name the host only, which bots never get: their

@@ -332,3 +332,29 @@ test("a plugin kind's poll failure is counted with its masks: a rejected poll, a
   expect(JSON.parse(store.get("house.inboxes.v1.work/notes")!)).toMatchObject({ failures: 2, error: "the server said [redacted credential] is wrong" });
   await service.stop();
 });
+
+test("a mailbox's server is screened before its helper runs: a rebinding onto this computer or the LAN is refused, a failed lookup is a failed check, and the helper never runs (Opus re-check minors 1, 2)", async () => {
+  const store = new SqliteStore(":memory:");
+  let answer: string[] | undefined = ["93.184.215.24"];
+  const owner = new OwnerDestinations({ kv: store, resolve: async () => { if (!answer) throw new Error("queryA ETIMEOUT"); return answer; }, own: () => ["127.0.0.1", "192.168.1.5"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  await destinations.save("work", imap);
+  let helper = 0;
+  let now = 1_000_000;
+  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { helper++; return { items: [] }; }, () => now, undefined, KEY, undefined, undefined, { destinations });
+  service.setHouses([work([imap])]);
+  await service.run("work", "mail");
+  expect(helper).toBe(1);
+  for (const [rebound, words] of [[["127.0.0.1"], "imap.example.com now resolves to an address outside the internet"], [["192.168.1.20"], "imap.example.com now resolves to an address outside the internet"]] as const) {
+    answer = [...rebound];
+    now += 10 ** 9;
+    expect((await service.run("work", "mail")).status.error).toContain(words);
+  }
+  answer = undefined;
+  now += 10 ** 9;
+  const failed = await service.run("work", "mail");
+  expect(failed.status.error).toBe("The server's name could not be found just now; it is checked again at the next check.");
+  expect(failed.status.failures).toBe(3);
+  expect(helper).toBe(1);
+  await service.stop();
+});
