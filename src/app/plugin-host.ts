@@ -2378,6 +2378,16 @@ export class PluginHost {
     };
     // Its own signal and its run's: a poll under way is cut when its run finishes (the drain's end).
     const signalOf = (signal: unknown) => (signal instanceof AbortSignal ? AbortSignal.any([signal, gen.controller.signal]) : gen.controller.signal);
+    // The leases it took (a messenger bot's lock for an inbox): every one let go at its run's finish (disable, failure),
+    // whether or not it let go itself; one granted after that is let go at once.
+    const held = new Set<() => void>();
+    gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); });
+    const keep = (release: () => void) => {
+      let done = false;
+      const once = () => { if (done) return; done = true; held.delete(once); try { release(); } catch { /* let go */ } };
+      held.add(once);
+      return once;
+    };
     return Object.freeze({
       list: (house: string) => { live(); return seam.list(name(house, "a workspace")); },
       audience: (house: string, inbox: string) => { live(); return seam.audience(name(house, "a workspace"), name(inbox, "an inbox")); },
@@ -2389,7 +2399,13 @@ export class PluginHost {
       lease: (house: string, inbox: string, signal: AbortSignal, waiting: (holder: string) => void) => {
         strict();
         const told = (holder: string) => { if (!gen.alive || typeof waiting !== "function") return; try { this.call(entry.id, gen, "its wait for an inbox's lease", () => waiting(holder)); } catch { /* its own failure: said by the call */ } };
-        return seam.lease(name(house, "a workspace"), name(inbox, "an inbox"), signalOf(signal), told);
+        const taking = seam.lease(name(house, "a workspace"), name(inbox, "an inbox"), signalOf(signal), told);
+        if (taking === null) return null;
+        return taking.then((release) => {
+          if (!release) return undefined;
+          if (gen.finished) { try { release(); } catch { /* let go */ } return undefined; }
+          return keep(release);
+        });
       },
       post: async (house: string, inbox: string, item: unknown) => { strict(); await seam.postItem(name(house, "a workspace"), name(inbox, "an inbox"), item); },
       deliver: (house: string, inbox: string, bot: string, item: unknown, receivedAt?: string) => { strict(); seam.deliverItem(name(house, "a workspace"), name(inbox, "an inbox"), name(bot, "a bot"), item, receivedAt); },

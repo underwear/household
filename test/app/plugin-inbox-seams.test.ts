@@ -50,7 +50,7 @@ const notes = { ...houseInboxSchema.parse({ name: "notes", title: "Notes", chann
 const HOUSE: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }, { name: "chair" }], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes: [rss, imap, bot, notes] };
 
 /** Captured by the fixtures as they activate. */
-interface Seen { consumer?: PluginContext; provider?: PluginContext; polls: unknown[][]; tests: unknown[][]; later?: Promise<string> }
+interface Seen { consumer?: PluginContext; provider?: PluginContext; polls: unknown[][]; tests: unknown[][]; later?: Promise<string>; released?: number }
 
 function fixtures(seen: Seen, poll?: InboxSourceContribution["poll"]): BundledPlugin[] {
   const consumer: BundledPlugin = { manifest: manifest("feeds", { grants: ["inbox-delivery"] }), load: async () => ({ activate: (ctx: PluginContext) => { seen.consumer = ctx; return {}; } }) };
@@ -63,6 +63,7 @@ function fixtures(seen: Seen, poll?: InboxSourceContribution["poll"]): BundledPl
         return { inboxSources: [{
           kind: "notes",
           poll: poll ?? (async (...args: unknown[]) => { seen.polls.push(args); return { items: [{ id: "n1", title: "note", text: "echo notes-token-1234 and https://notes.example.com/api/list" }] }; }),
+          lease: async () => () => { seen.released = (seen.released ?? 0) + 1; },
           test: async (...args: unknown[]) => {
             seen.tests.push(args);
             const response = await ctx.net!.fetchOwned!("https://draft.example.com/check");
@@ -234,6 +235,21 @@ describe("refused from the plugin's end on (M4, §9 Draining)", () => {
     expect(s.host.inboxProviders().size).toBe(0);
     expect(s.seam.available(notes)).toBe(false);
     await expect(s.seam.poll("work", "notes", undefined, AbortSignal.timeout(500))).rejects.toThrow("unavailable");
+  });
+});
+
+describe("leases (review M3)", () => {
+  test("a lease the consumer took through ctx.inbox is let go when its run ends, though it never let go itself", async () => {
+    const s = setup();
+    await start(s.host);
+    const release = await s.seen.consumer!.inbox!.lease("work", "notes", new AbortController().signal, () => {});
+    expect(typeof release).toBe("function");
+    expect(s.seen.released ?? 0).toBe(0);
+    await s.host.disable("feeds");
+    expect(s.seen.released).toBe(1);
+    // Its own letting go after that is a no-op: never twice.
+    release!();
+    expect(s.seen.released).toBe(1);
   });
 });
 
