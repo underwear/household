@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StatusReport } from "../../src/app/daemon";
 import { BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, guestSkillsRoot } from "../../src/infra/house-skills";
@@ -63,9 +63,32 @@ test("the folder can't be made: the start succeeds, the bot's VM mounts Househol
     expect(skillsMount(f)).toEqual({ type: "bind", source: BUILTIN_SKILLS, target: GUEST_BUILTIN_SKILLS, readOnly: true });
     const report = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
     expect(report.state).toBe("running");
-    expect(report.degraded).toEqual([{ what: "bots' built-in skills", reason: "their folder could not be built, so VMs get Household's own skills only" }]);
+    expect(report.degraded).toEqual([{ what: "bots' built-in skills", reason: "their folder could not be built, so VMs get Household's own skills only: plugins' skills are missing" }]);
     expect(f.lines.some((line) => line.includes("skills: the folder could not be made"))).toBe(true);
   } finally {
     await daemon.stop();
   }
+}, 60_000);
+
+test("a folder already there that can't be written: the start succeeds, the bot's VM mounts Household's own skills, and status says why", async () => {
+  if (process.getuid?.() === 0) return; // root writes anyway
+  const f = await fixture();
+  const root = guestSkillsRoot(f.paths.stateDir);
+  mkdirSync(root, { recursive: true });
+  chmodSync(root, 0o500);
+  try {
+    const daemon = await f.start();
+    try {
+      await waitFor(() => skillsMount(f) !== undefined, 5000);
+      expect(skillsMount(f)).toEqual({ type: "bind", source: BUILTIN_SKILLS, target: GUEST_BUILTIN_SKILLS, readOnly: true });
+      expect(readdirSync(root)).toEqual([]);
+      const report = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
+      expect(report.state).toBe("running");
+      expect(report.degraded).toEqual([{ what: "bots' built-in skills", reason: "their folder could not be built, so VMs get Household's own skills only: plugins' skills are missing" }]);
+      expect(f.lines.some((line) => line.includes("skills: the folder can't be used: Household's own skill"))).toBe(true);
+      expect((await listed(f)).map((skill) => skill.name)).not.toContain("household-memory");
+    } finally {
+      await daemon.stop();
+    }
+  } finally { chmodSync(root, 0o755); }
 }, 60_000);

@@ -153,8 +153,9 @@ nothing in Household's name and exposes nothing else of your computer:
   never a plugin's, and a name stays its plugin's while that plugin is installed, on or off.
 
 A plugin turned on brings its skills to each bot at the bot's next start; turned off, they are gone from then on. When
-Household can't copy the skills at all (a full disk, say), bots keep getting Household's own skills and Household
-starts as usual; `house status` says what is missing. The copy is made again at every start, so backups leave it out.
+Household can't copy its own skills, or can't remove a plugin's that was turned off (a full disk, a folder it may not
+write, say), bots get Household's own skills alone, without any plugin's, and Household starts as usual; `house status`
+says what is missing. The copy is made again at every start, so backups leave it out.
 
 Household never adds a plugin from a folder a bot can write to (a shared folder a bot has write access to), from bots'
 own homes, or from Household's own folders.

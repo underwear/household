@@ -148,8 +148,8 @@ test("the folder can't be made: the build says so and throws nothing; VMs mount 
   writeFileSync(join(state, "guest"), "in the way"); // as a full disk or a folder Household may not write would
   expect(() => assembly.build()).not.toThrow();
   expect(assembly.source()).toBe(core);
-  expect(lines.some((line) => line.startsWith("warn: skills: the folder could not be made") && line.endsWith("VMs get Household's own skills only"))).toBe(true);
-  expect(health.reason("skills")).toBe("their folder could not be built, so VMs get Household's own skills only");
+  expect(lines.some((line) => line.startsWith("warn: skills: the folder could not be made") && line.endsWith("VMs get Household's own skills only: plugins' skills are missing"))).toBe(true);
+  expect(health.reason("skills")).toBe("their folder could not be built, so VMs get Household's own skills only: plugins' skills are missing");
   expect(assembly.list().map((skill) => skill.name)).toEqual(["household-network"]);
   rmSync(join(state, "guest"));
   assembly.build();
@@ -173,6 +173,64 @@ test("a build that fails halfway keeps the folder it has: VMs mount what is ther
   } finally { chmodSync(root, 0o755); }
   assembly.build();
   expect(read(root, "household-notes")).toContain("changed");
+});
+
+test("a folder already there that can't be written: VMs mount Household's own skills, plugins' skills are missing, and the warning says so", () => {
+  if (process.getuid?.() === 0) return; // root writes anyway
+  const core = coreSkills("household-network", "household-storage");
+  const { root, lines, health, assembly } = setup(core, [pluginWith("notes", ["household-notes"])]);
+  mkdirSync(root, { recursive: true });
+  chmodSync(root, 0o500);
+  try {
+    expect(() => assembly.build()).not.toThrow();
+    expect(readdirSync(root)).toEqual([]);
+    expect(assembly.source()).toBe(core);
+    expect(assembly.list().map((skill) => skill.name)).toEqual(["household-network", "household-storage"]);
+    const warning = lines.find((line) => line.startsWith("warn: skills: the folder can't be used: Household's own skill household-network is not in it as it is"));
+    expect(warning?.endsWith("VMs get Household's own skills only: plugins' skills are missing")).toBe(true);
+    expect(health.reason("skills")).toBe("their folder could not be built, so VMs get Household's own skills only: plugins' skills are missing");
+  } finally { chmodSync(root, 0o755); }
+  assembly.build();
+  expect(assembly.source()).toBe(root);
+  expect(health.list()).toEqual([]);
+});
+
+test("one of Household's own skills refused (a hard-linked file): VMs mount Household's own folder, never the built one without it", () => {
+  const core = coreSkills("household-network", "household-storage");
+  linkSync(join(core, "household-storage", "SKILL.md"), join(tempDir(), "elsewhere.md"));
+  const { root, lines, health, assembly } = setup(core, [pluginWith("notes", ["household-notes"])]);
+  assembly.build();
+  expect(readdirSync(root).sort()).toEqual(["household-network", "household-notes"]);
+  expect(assembly.source()).toBe(core);
+  expect(assembly.list().map((skill) => skill.name)).toEqual(["household-network", "household-storage"]);
+  expect(lines).toContain("warn: skills: Household's own skill household-storage is left out: SKILL.md: a hard link: a skill holds files of its own only");
+  expect(lines).toContain("warn: skills: the folder can't be used: Household's own skill household-storage was refused: VMs get Household's own skills only: plugins' skills are missing");
+  expect(health.reason("skills")).toBe("their folder could not be built, so VMs get Household's own skills only: plugins' skills are missing");
+});
+
+test("a plugin turned off while the folder can't be written: its skills leave what VMs mount all the same, until a build removes them", () => {
+  if (process.getuid?.() === 0) return; // root writes anyway
+  const core = coreSkills("household-network");
+  const memory = pluginWith("memory", ["household-memory"]);
+  const { root, lines, active, assembly } = setup(core, [memory]);
+  assembly.build();
+  expect(assembly.source()).toBe(root);
+  chmodSync(root, 0o500);
+  try {
+    expect(() => assembly.removeOf("memory")).not.toThrow();
+    expect(readdirSync(root)).toContain("household-memory"); // it could not be removed
+    expect(assembly.source()).toBe(core);
+    expect(assembly.list().map((skill) => skill.name)).toEqual(["household-network"]);
+    expect(lines.some((line) => line.startsWith("warn: skills: plugin Memory's skills could not be removed: household-memory (") && line.endsWith("the next reload tries again: VMs get Household's own skills only: plugins' skills are missing"))).toBe(true);
+    // A reload while it still can't be removed keeps it out of what VMs mount.
+    active.plugins = [];
+    assembly.build();
+    expect(assembly.source()).toBe(core);
+    expect(lines.some((line) => line.includes("household-memory, no one's now, is still in it"))).toBe(true);
+  } finally { chmodSync(root, 0o755); }
+  assembly.build();
+  expect(readdirSync(root)).toEqual(["household-network"]);
+  expect(assembly.source()).toBe(root);
 });
 
 test("what is in the folder and no one's is removed: a copy left halfway, an entry Household didn't make", () => {

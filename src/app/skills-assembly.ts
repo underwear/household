@@ -9,8 +9,9 @@ import { CORE_SKILL_RULES, GuestSkillsFolder, readPluginSkill, readSkill, SkillR
  * from its own skills and each active plugin's, and mounts read-only into every VM that has a skills mount, where the
  * built-in skills were mounted before. Core builds it, never a plugin: on the reload queue, before placement, so a VM
  * made by that reload links what is there now. A plugin's skill never takes a name core's own or another plugin's has.
- * Building it never fails a start or a reload: what cannot be copied is left out with a warning, and when the folder
- * cannot be made at all the VMs mount Household's own skills alone.
+ * Building it never fails a start or a reload: what cannot be copied is left out with a warning. VMs mount the folder only
+ * while it holds every one of Household's own skills as they are and nothing that is no one's now (a plugin turned off
+ * whose skills could not be removed): otherwise they mount Household's own skills alone, and plugins' skills are missing.
  */
 
 /** An active plugin's skills, as the host gives them: where its folder is (its digest-checked copy, or the release's). */
@@ -47,8 +48,11 @@ export class SkillsAssembly {
   private readonly folder: GuestSkillsFolder;
   /** Whose each skill in the folder is, as the last build placed it: a plugin's id, or none for Household's own. */
   private owners = new Map<string, { id: string; label: string } | undefined>();
-  /** The folder was made in this run: VMs mount it from then on. */
-  private made = false;
+  /**
+   * The folder holds every one of Household's own skills, each with its digest, and no skill that is no one's now, as the
+   * last build or removal left it: VMs mount it only then.
+   */
+  private usable = false;
   /** The plugins whose skills are marked left out now. */
   private readonly marked = new Set<string>();
 
@@ -57,11 +61,11 @@ export class SkillsAssembly {
   }
 
   /**
-   * What VMs mount at the skills' place: the folder once it has been made in this run and is there, else Household's
-   * own skills (a mount needs a real folder). Read at each VM's placement.
+   * What VMs mount at the skills' place: the folder while it is usable and there, else Household's own skills (a mount
+   * needs a real folder). Read at each VM's placement.
    */
   source(): string {
-    return this.made && this.folder.exists() ? this.deps.root : this.deps.core;
+    return this.usable && this.folder.exists() ? this.deps.root : this.deps.core;
   }
 
   /**
@@ -71,8 +75,8 @@ export class SkillsAssembly {
   build(): void {
     try {
       this.folder.ensure();
-      this.made = true;
     } catch (error) {
+      this.usable = false;
       this.folderTrouble(`the folder could not be made (${(error as Error).message})`);
       return;
     }
@@ -108,8 +112,28 @@ export class SkillsAssembly {
       try { this.folder.remove(name); } catch (error) { failed.push(`${name} could not be removed (${(error as Error).message})`); }
     }
     this.owners = new Map([...wanted].map(([name, { owner }]) => [name, owner]));
-    if (failed.length) this.folderTrouble(`some skills could not be written: ${failed.join("; ")}`);
+    const unusable = this.unusableBy(wanted);
+    this.usable = unusable.length === 0;
+    if (unusable.length) this.folderTrouble(`the folder can't be used: ${[...unusable, ...failed].join("; ")}`);
+    else if (failed.length) this.folderTrouble(`some skills could not be written: ${failed.join("; ")}`);
     else this.deps.trouble?.recover(FOLDER_KEY);
+  }
+
+  /**
+   * What keeps the folder from being mounted, in words: each of Household's own skills not in it as it is (refused, or
+   * not written), and each entry still in it that is no one's now (one that could not be removed). None: it is usable.
+   */
+  private unusableBy(wanted: ReadonlyMap<string, { owner?: unknown; skill: SkillFiles }>): string[] {
+    const problems: string[] = [];
+    for (const name of this.coreNames()) {
+      const skill = wanted.get(name);
+      if (!skill || skill.owner) problems.push(`Household's own skill ${name} was refused`);
+      else if (this.folder.digestOf(name) !== skill.skill.digest) problems.push(`Household's own skill ${name} is not in it as it is`);
+    }
+    let entries: string[];
+    try { entries = this.folder.entries(); } catch { return [...problems, "it could not be listed"]; }
+    for (const name of entries) if (!name.startsWith(".") && !wanted.has(name)) problems.push(`${name}, no one's now, is still in it`);
+    return problems;
   }
 
   /**
@@ -117,12 +141,19 @@ export class SkillsAssembly {
    * start; a link to one dangles until then, which harnesses skip.
    */
   removeOf(id: string): void {
+    const failed: string[] = [];
+    let label = id;
     for (const [name, owner] of [...this.owners]) {
       if (owner?.id !== id) continue;
+      label = owner.label;
       try { this.folder.remove(name); this.owners.delete(name); }
-      catch (error) { this.deps.log.warn(`skills: plugin ${owner.label}'s skill ${name} could not be removed (${(error as Error).message}): the next reload tries again`); }
+      catch (error) { failed.push(`${name} (${(error as Error).message})`); }
     }
     if (this.marked.delete(id)) this.deps.trouble?.recover(pluginKey(id));
+    if (!failed.length) return;
+    // What VMs mount must not hold them: Household's own skills alone until a build can remove them.
+    this.usable = false;
+    this.folderTrouble(`plugin ${label}'s skills could not be removed: ${failed.join("; ")}; the next reload tries again`);
   }
 
   /** The skills VMs get now, by name, each with its plugin when one gives it. */
@@ -158,7 +189,8 @@ export class SkillsAssembly {
   }
 
   private folderTrouble(why: string): void {
-    const fallback = this.source() === this.deps.core ? "VMs get Household's own skills only" : "VMs get the skills already there";
+    // Usable, a skill of a plugin that could not be written keeps its old copy, or none.
+    const fallback = this.source() === this.deps.core ? "VMs get Household's own skills only: plugins' skills are missing" : "VMs get the skills already there";
     this.deps.log.warn(`skills: ${why}: ${fallback}`);
     this.deps.trouble?.degrade(FOLDER_KEY, "bots' built-in skills", `their folder could not be built, so ${fallback}`);
   }

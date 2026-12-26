@@ -1013,7 +1013,8 @@ what a harness needs on every turn and every safety rule. Ways of doing somethin
 state folder (`app/skills-assembly.ts`, `infra/skill-copy.ts`: regular single-linked files only, a plugin's checked by
 `core/skill-rules.ts`), at each reload before placement, and replaces a skill by renaming it aside. That folder is
 mounted read-only into every VM whose harness has a skills directory and linked into the workspace's skills as
-`household-<name>`. A failed build never fails a start: VMs get Household's own skills alone. Bots and owners cannot
+`household-<name>`. A failed build never fails a start. VMs mount the folder only while it holds every one of
+core's skills with its digest and nothing of a plugin turned off; otherwise they get Household's own skills alone. Bots and owners cannot
 edit them; change them in the repository. Calling details of a tool belong in its MCP description.
 
 ## Config, state and migrations
