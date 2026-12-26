@@ -78,6 +78,19 @@ test("N3: turned off, its values are withdrawn at step 1, before a call still un
   expect(told.slice(-2)).toEqual(["register vault", "ended vault failed"]);
 });
 
+test("N3: the host's failure itself (fail(), whatever path reaches it with the run alive and no disable first) withdraws its values", async () => {
+  const service = new VaultService();
+  const { plugins, told, start, state } = host([vaultBundled(service)]);
+  await start();
+  expect(told).toEqual(["register vault"]);
+  // Every path today disables first (which withdraws); this is the failure's own guarantee, reached directly.
+  const inner = plugins as unknown as { entries: Map<string, unknown>; fail(entry: unknown, reason: string): void };
+  inner.fail(inner.entries.get("vault"), "a failure no disable came before");
+  expect(state().state).toBe("failed");
+  expect(told).toEqual(["register vault", "ended vault failed"]);
+  expect(plugins.credentialSources()).toEqual([expect.objectContaining({ id: "vault", active: false })]);
+});
+
 test("refused: what it describes or gives off the contract, no describe or activate, a Household that runs no credential sources", async () => {
   const failed = async (options: VaultOptions, household: Record<string, unknown> = {}, extra: Partial<PluginHostDeps> = {}, module?: (bundled: BundledPlugin) => BundledPlugin) => {
     const service = new VaultService();

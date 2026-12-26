@@ -34,6 +34,8 @@ test("the daemon: a source's secret filled from its plugin, withdrawn when it is
   const rules = () => f.gateway.policy.keys?.find((each) => each.house === FIXTURE.house && each.pet === FIXTURE.bot)?.credentials ?? [];
   const literalRule = () => JSON.stringify(rules().filter((rule) => rule.secret === "secret.work.github"));
   const api = (method: "POST" | "GET", path: string) => f.api(method, path, method === "POST" ? {} : undefined);
+  /** The literal secret's rules as Household has always made them: compared again with the plugin off, failed and removed. */
+  let literal = "";
   try {
     // The owner's secrets, as the API adds them: one from the source, one naming another workspace's account (play's),
     // a literal personal token.
@@ -64,7 +66,7 @@ test("the daemon: a source's secret filled from its plugin, withdrawn when it is
     ]);
     // The literal secret, as Household has always placed it.
     await waitFor(() => file("secret.work.github") === LITERAL, 10_000);
-    const literal = literalRule();
+    literal = literalRule();
     expect(JSON.parse(literal)).toEqual([{ target: { host: "api.github.com", port: 443 }, header: "authorization", prefix: "", secret: "secret.work.github", strip: [], match: "household-secret-github" }]);
     // The marker is in no file of the gateway; nothing of the bot's VM holds the value or the marker (its variable
     // gets the placeholder at its next start, as for any secret).
@@ -104,6 +106,7 @@ test("the daemon: a source's secret filled from its plugin, withdrawn when it is
   try {
     await waitFor(() => rules().length > 0, 10_000);
     expect(file("secret.work.github")).toBe(LITERAL);
+    expect(literalRule()).toBe(literal);
     expect(file(GH)).toBeUndefined();
     expect(rules().filter((rule) => rule.secret === GH).every((rule) => rule.managed === true)).toBe(true);
     const status = await callControl<StatusReport>(f.paths.socket, "/status");
