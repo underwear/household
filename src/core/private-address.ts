@@ -137,11 +137,12 @@ export function isPrivateNetworkAddress(text: string): boolean {
 }
 
 /**
- * Cloud metadata services' IPv6 addresses: AWS's, Google Cloud's (IPv6-only instances) and Oracle Cloud's (IPv6-only
- * VNICs). Unique local, so `isLanAddress` takes them; never a device on the local network. (Their IPv4 addresses are
- * link-local or CGNAT, never public or local.)
+ * Cloud metadata services' IPv6 addresses: AWS's, Google Cloud's (IPv6-only instances), Oracle Cloud's (IPv6-only
+ * VNICs), Scaleway's and Akamai Cloud's (Linode), each as its provider documents it. Unique local, so `isLanAddress`
+ * takes them; never a device on the local network. (Their IPv4 addresses are link-local or CGNAT, never public or
+ * local; Akamai's other IPv6 one, `fe80::a9fe:a9fe`, is link-local.)
  */
-const CLOUD_METADATA_V6 = ["fd00:ec2::254", "fd20:ce::254", "fd00:c1::a9fe:a9fe"];
+const CLOUD_METADATA_V6 = ["fd00:ec2::254", "fd20:ce::254", "fd00:c1::a9fe:a9fe", "fd00:42::42", "fd00:a9fe:a9fe::1"];
 
 /** Whether an address is a cloud metadata service's IPv6 one, in any spelling. */
 export function isCloudMetadataAddress(text: string): boolean {

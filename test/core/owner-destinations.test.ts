@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { canonicalAddress } from "../../src/core/private-address";
 import {
   addressCategory,
   classifyAnswers,
@@ -129,6 +130,12 @@ describe("always refused, whatever the class, in every form an IPv6 address carr
     ["febf::1", "link-local, the end of fe80::/10"],
     ["fd00:ec2::254", "AWS's metadata"],
     ["fd00:ec2:0:0:0:0:0:254", "AWS's metadata, written out"],
+    ["fd20:ce::254", "Google Cloud's metadata"],
+    ["fd00:c1::a9fe:a9fe", "Oracle Cloud's metadata"],
+    ["fd00:c1::169.254.169.254", "Oracle Cloud's metadata, mixed notation"],
+    ["fd00:42::42", "Scaleway's metadata"],
+    ["fd00:a9fe:a9fe::1", "Akamai Cloud's (Linode) metadata"],
+    ["fe80::a9fe:a9fe", "Akamai Cloud's other metadata address: link-local"],
     ["64:ff9b:1::c0a8:4002", "local-use NAT64: the IPv4 address it reaches cannot be checked"],
     ["64:ff9b:1:c0a8:4000:200::", "local-use NAT64 at /48"],
     ["2001:0:4136:e378:8000:63bf:3fff:fdd2", "Teredo: the IPv4 address obfuscated"],
@@ -161,6 +168,16 @@ describe("always refused, whatever the class, in every form an IPv6 address carr
     expect(classifyAnswers(many, OWN)).toEqual({ refused: TOO_MANY });
     expect(classifyAnswers(many.slice(0, MAX_ADDRESSES), OWN)).toMatchObject({ class: "public" });
     expect(classifyAnswers([...many.slice(0, MAX_ADDRESSES), many[0]!], OWN)).toMatchObject({ class: "public" }); // the same address twice is one
+  });
+
+  test("NAT64 or 6to4 carrying this machine's own public IPv4 address is this computer, never public", () => {
+    const own = [...OWN, "203.0.114.7"];
+    for (const form of ["64:ff9b::cb00:7207", "64:ff9b::203.0.114.7", "2002:cb00:7207::1"]) {
+      expect([form, addressCategory(form, own)]).toEqual([form, "own"]);
+      expect([form, classifyAnswers([form], own)]).toEqual([form, { refused: THIS_COMPUTER }]);
+      expect([form, classifyLiteral(canonicalAddress(form), true, own)]).toEqual([form, { refused: THIS_COMPUTER }]);
+    }
+    expect(addressCategory("64:ff9b::cb00:7208", own)).toBe("public");
   });
 
   test("the categories, one by one", () => {

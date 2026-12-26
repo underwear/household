@@ -159,3 +159,24 @@ test("cloud metadata is never let through, IPv6 or IPv4, in any spelling, with l
   // The rest of the unique local range is still the local network.
   expect(await screenHost("fd00:ec2::253", dns({}).resolve, none, undefined, true)).toMatchObject({ lan: "fd00:ec2:0:0:0:0:0:253" });
 });
+
+test("Scaleway's and Akamai Cloud's IPv6 metadata addresses are refused with lan or without, in any spelling", async () => {
+  for (const lan of [true, false]) {
+    for (const form of ["fd00:42::42", "FD00:42:0:0:0:0:0:42", "[fd00:42::42]", "fd00:a9fe:a9fe::1", "fd00:a9fe:a9fe:0:0:0:0:1", "fe80::a9fe:a9fe", "169.254.42.42", "::ffff:a9fe:2a2a"]) {
+      expect([form, lan, await screenHost(form, dns({}).resolve, none, undefined, lan)]).toEqual([form, lan, { private: canonicalAddress(form) }]);
+      expect([form, lan, await screenHost("meta.example", dns({ "meta.example": [form] }).resolve, none, undefined, lan)]).toEqual([form, lan, { private: canonicalAddress(form) }]);
+    }
+  }
+  expect(await screenHost("fd00:42::43", dns({}).resolve, none, undefined, true)).toMatchObject({ lan: "fd00:42:0:0:0:0:0:43" });
+});
+
+test("NAT64 or 6to4 carrying this machine's own public IPv4 address is this machine, never public", async () => {
+  const own = () => ["127.0.0.1", "203.0.114.7"];
+  for (const lan of [true, false]) {
+    for (const form of ["64:ff9b::cb00:7207", "64:ff9b::203.0.114.7", "2002:cb00:7207::1", "::ffff:cb00:7207", "203.0.114.7"]) {
+      expect([form, lan, await screenHost("me.example", dns({ "me.example": [form] }).resolve, own, undefined, lan)]).toEqual([form, lan, { private: canonicalAddress(form) }]);
+    }
+  }
+  // Another public address in the same forms is still public.
+  expect(await screenHost("other.example", dns({ "other.example": ["64:ff9b::cb00:7208"] }).resolve, own)).toMatchObject({ address: "64:ff9b:0:0:0:0:cb00:7208" });
+});

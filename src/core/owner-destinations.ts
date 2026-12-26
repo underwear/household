@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { cidrContains, parseCidr, parseIpv4 } from "./cidr";
-import { canonicalAddress, inSubnet, isPrivateNetworkAddress, isPublicAddress, parseIpv6, unwrapV4 } from "./private-address";
+import { canonicalAddress, inSubnet, isCloudMetadataAddress, isPrivateNetworkAddress, isPublicAddress, parseIpv6, unwrapV4 } from "./private-address";
 
 // Owner destinations (p5-design.md §3.6): an address the owner typed into a workspace's config (an inbox's URL, a mail
 // server) that Household reaches from this computer. Its class is fixed when the owner saves or tests it, and every
@@ -46,19 +46,19 @@ export type AddressCategory = "refused" | "loopback" | "own" | "public" | "priva
 const ALWAYS_REFUSED_V4 = ["0.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "100.100.100.200/32"].map((text) => parseCidr(text)!);
 const LOOPBACK_V4 = parseCidr("127.0.0.0/8")!;
 /**
- * IPv6 ranges always refused: unspecified, multicast, link-local, cloud metadata, local-use NAT64 (RFC 8215: where it
- * embeds the IPv4 address depends on a prefix length only its network knows), Teredo (the IPv4 address obfuscated).
- * Cloud metadata: AWS's `fd00:ec2::254`. To confirm before they join it (household-netfix verifies the list; one list
- * with `screenHost`'s once it lands): GCP's `fd20:ce::254`, OCI's `fd00:c1::a9fe:a9fe`.
+ * IPv6 ranges always refused: unspecified, multicast, link-local, local-use NAT64 (RFC 8215: where it embeds the IPv4
+ * address depends on a prefix length only its network knows), Teredo (the IPv4 address obfuscated). And the cloud
+ * metadata addresses, from the one list `screenHost` uses too (`isCloudMetadataAddress`).
  */
-const ALWAYS_REFUSED_V6 = ["::/128", "ff00::/8", "fe80::/10", "fd00:ec2::254/128", "64:ff9b:1::/48", "2001::/32"];
+const ALWAYS_REFUSED_V6 = ["::/128", "ff00::/8", "fe80::/10", "64:ff9b:1::/48", "2001::/32"];
 
 export function addressCategory(address: string, own: readonly string[]): AddressCategory {
   const v4 = unwrapV4(address);
   const groups = v4 === undefined ? parseIpv6(address) : undefined;
   if (v4 === undefined && !groups) return "refused";
   const ip = v4 === undefined ? undefined : parseIpv4(v4)!;
-  if (ip !== undefined ? ALWAYS_REFUSED_V4.some((cidr) => cidrContains(cidr, ip)) : ALWAYS_REFUSED_V6.some((subnet) => inSubnet(address, subnet))) return "refused";
+  const alwaysRefused = ip !== undefined ? ALWAYS_REFUSED_V4.some((cidr) => cidrContains(cidr, ip)) : ALWAYS_REFUSED_V6.some((subnet) => inSubnet(address, subnet)) || isCloudMetadataAddress(address);
+  if (alwaysRefused) return "refused";
   const subnets = own.filter((entry) => entry.includes("/"));
   if (subnets.some((subnet) => inSubnet(address, subnet) || (v4 !== undefined && inSubnet(v4, subnet)))) return "refused";
   if (ip !== undefined ? cidrContains(LOOPBACK_V4, ip) : canonicalAddress(address) === "0:0:0:0:0:0:0:1") return "loopback";
