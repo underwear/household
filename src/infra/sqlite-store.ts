@@ -421,6 +421,15 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   }
 
   /**
+   * The log (WAL) moved into the database's file and emptied (`wal_checkpoint(TRUNCATE)`): after a secret is deleted
+   * (a GitHub App's private key with its account), no earlier copy of its page stays in the log. Busy readers make it
+   * a partial checkpoint, never an error; the next one finishes it.
+   */
+  checkpoint(): void {
+    this.db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  }
+
+  /**
    * What is deleted is overwritten with zeros (`secure_delete`), not left in the file's free space: a GitHub App's private
    * key deleted with its account, a secret's row, leave no copy in household.db for whoever reads the file later. Read
    * back: a database that does not take it is refused.

@@ -16,7 +16,7 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 
 const SECRET = "-----BEGIN TEST KEY-----\nAAAABBBBCCCCDDDDEEEEFFFF0123456789\n-----END TEST KEY-----";
 
-function kit(options: { state?: PluginState; active?: boolean; noDisconnect?: boolean; houses?: SourceHouseStore } = {}) {
+function kit(options: { state?: PluginState; active?: boolean; noDisconnect?: boolean; houses?: SourceHouseStore; checkpoint?: () => void } = {}) {
   const service = new VaultService();
   service.noDisconnect = options.noDisconnect ?? false;
   const plugin = vaultPlugin(service);
@@ -42,6 +42,7 @@ function kit(options: { state?: PluginState; active?: boolean; noDisconnect?: bo
     redact: (text) => [...marks.values()].reduce((out, value) => out.split(value).join("[redacted]"), text),
     log: (line) => lines.push(line),
     ...(options.houses ? { houses: options.houses } : {}),
+    ...(options.checkpoint ? { checkpoint: options.checkpoint } : {}),
   });
   return { service, accounts, marks, released, troubles, lines, off: (how: PluginState = "disabled") => { on = false; state = how; }, on: () => { on = true; state = "active"; } };
 }
@@ -148,16 +149,19 @@ test("a removed workspace's accounts, its plugin on: deleted through it at the r
     await k.accounts.connect("vault", "work", { fields: { name: "acct-3", secret: SECRET } });
     expect(store.sourceHouses.list()).toEqual([{ source: "vault", house: "work", pending: false, createdAt: expect.any(Number) }]);
     // Still there: nothing happens.
-    await k.accounts.follow(["work", "play"]);
+    k.accounts.noteConfig(["work", "play"]);
+    await k.accounts.follow();
     expect(k.service.kept.get("work/acct-3")).toBe(SECRET);
     // Gone: every account it had there deleted through the plugin (its secret with it), the record with them.
-    await k.accounts.follow(["play"]);
+    k.accounts.noteConfig(["play"]);
+    await k.accounts.follow();
     expect(k.service.accounts.get("work")).toEqual([]);
     expect(k.service.kept.has("work/acct-3")).toBe(false);
     expect(store.sourceHouses.list()).toEqual([]);
     expect(k.lines).toContain("credential source Vault: the accounts of removed workspace work were deleted");
     // Made again: none of the earlier one's.
-    await k.accounts.follow(["work", "play"]);
+    k.accounts.noteConfig(["work", "play"]);
+    await k.accounts.follow();
     expect(k.accounts.summaries("work", [])[0]!.accounts).toEqual([]);
     expect((await k.accounts.connect("vault", "work", { fields: { name: "acct-4" } })).account).toBe("acct-4");
   } finally { store.close(); }
@@ -169,11 +173,13 @@ test("a removed workspace's accounts, its plugin off: kept to delete, never show
     const k = kit({ houses: store.sourceHouses });
     await k.accounts.connect("vault", "work", { fields: { name: "acct-3", secret: SECRET } });
     k.off();
-    await k.accounts.follow(["play"]);
+    k.accounts.noteConfig(["play"]);
+    await k.accounts.follow();
     expect(store.sourceHouses.list()).toEqual([{ source: "vault", house: "work", pending: true, createdAt: expect.any(Number) }]);
     expect(k.service.kept.get("work/acct-3")).toBe(SECRET);
     // Made again while it is off, then it runs again but its sources are not registered yet: hidden all the same.
-    await k.accounts.follow(["work", "play"]);
+    k.accounts.noteConfig(["work", "play"]);
+    await k.accounts.follow();
     expect(store.sourceHouses.list()[0]!.pending).toBe(true);
     k.on();
     expect(k.accounts.hidden("vault", "work")).toBe(true);
@@ -199,12 +205,53 @@ test("a removed workspace's accounts that can't be deleted stay hidden and are t
   try {
     const k = kit({ houses: store.sourceHouses, noDisconnect: true });
     store.sourceHouses.seen("vault", "work", 1);
-    await k.accounts.follow(["play"]);
+    k.accounts.noteConfig(["play"]);
+    await k.accounts.follow();
     expect(store.sourceHouses.list()[0]!.pending).toBe(true);
     expect(k.lines.at(-1)).toBe("credential source Vault: the accounts of removed workspace work could not be deleted (plugin Vault plugin can't remove its accounts): tried again at the next reload; a workspace of that name never sees them meanwhile");
     expect(k.accounts.hidden("vault", "work")).toBe(true);
     const broken = kit({ houses: { readable: () => false, list: () => [], seen: () => {}, markPending: () => {}, delete: () => {} } });
     expect(broken.accounts.hidden("vault", "play")).toBe(true);
     expect(broken.accounts.summaries("play", [])[0]!.accounts).toEqual([]);
+  } finally { store.close(); }
+});
+
+test("gone is decided only from the config as written or read: an account added since a read began is judged at the next look; marking deletes at once while the plugin runs; an add whose record can't be written keeps nothing", async () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const k = kit({ houses: store.sourceHouses });
+    store.sourceHouses.seen("vault", "fresh", 1000);
+    // A read that began at 1000 (before the account's workspace was known to it): not gone by that read.
+    k.accounts.noteConfig(["work", "play"], 1000);
+    expect(store.sourceHouses.list()).toEqual([{ source: "vault", house: "fresh", pending: false, createdAt: 1000 }]);
+    // A read that began after it: gone, marked, and its accounts deleted at once (no reload needed).
+    k.service.accounts.set("fresh", ["acct-7"]);
+    k.accounts.noteConfig(["work", "play"], 1001);
+    await k.accounts.follow();
+    expect(k.service.accounts.get("fresh")).toEqual([]);
+    expect(store.sourceHouses.list()).toEqual([]);
+    // The config being written (no read time): authoritative.
+    store.sourceHouses.seen("vault", "play", 5000);
+    k.accounts.noteConfig(["work"]);
+    await k.accounts.follow();
+    expect(k.service.accounts.get("play")).toEqual([]);
+    // An add whose record can't be written: refused before the plugin keeps anything.
+    const broken = kit({ houses: { readable: () => true, list: () => [], seen: () => { throw new Error("disk full"); }, markPending: () => {}, delete: () => {} } });
+    await expect(broken.accounts.connect("vault", "work", { fields: { name: "acct-8", secret: SECRET } })).rejects.toThrow("Household's records of Vault accounts can't be written now; nothing was added");
+    expect(broken.service.submitted).toEqual([]);
+  } finally { store.close(); }
+});
+
+test("a deleted account's key leaves the database's log: a checkpoint after each removal", async () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    let checkpoints = 0;
+    const k = kit({ houses: store.sourceHouses, checkpoint: () => { checkpoints++; } });
+    await k.accounts.remove("vault", "work", "acct-1", []);
+    expect(checkpoints).toBe(1);
+    store.sourceHouses.seen("vault", "play", 1);
+    k.accounts.noteConfig(["work"]);
+    await k.accounts.follow();
+    expect(checkpoints).toBe(2);
   } finally { store.close(); }
 });

@@ -11,6 +11,7 @@ import { Database } from "bun:sqlite";
 import { waitFor } from "../helpers";
 import { APP_ID, appKey, GitHubFake, githubAppBundled, INSTALLATION } from "../plugins/github-app-kit";
 import { FIXTURE, householdFixture } from "./household-fixture";
+import { householdConfig } from "../../src/app/kinds";
 
 /*
  * The GitHub App plugin through the daemon (p4-design.md §5.3, D-77), GitHub a fake in memory under `ctx.net`'s rules:
@@ -170,5 +171,88 @@ test("the daemon: a removed workspace's App accounts and keys are deleted (at on
     expect(existsSync(join(f.paths.gatewaySecretsDir, "secret.den.gh"))).toBe(false);
     const db = new Database(f.paths.database, { readonly: true });
     try { expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM source_houses").get()!.n).toBe(0); } finally { db.close(); }
+    // Every account deleted: the key is in neither the database's file nor its log (secure_delete, then a checkpoint).
+    for (const file of [f.paths.database, `${f.paths.database}-wal`]) {
+      const bytes = existsSync(file) ? readFileSync(file).toString("latin1") : "";
+      for (const part of keyParts(pem)) expect([file, bytes.includes(part)]).toEqual([file, false]);
+    }
   } finally { await daemon.stop(); }
 }, 90_000);
+
+/** A daemon with the GitHub App on, GitHub faked; helpers for its API and the plugin's table. */
+async function appOn() {
+  const github = new GitHubFake();
+  const { pem } = appKey();
+  github.installations.set(INSTALLATION, { appId: APP_ID, publicKey: createPublicKey(pem), login: "acme" });
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [githubAppBundled()] }, outbound: github.outbound() });
+  const ok = async (method: "GET" | "POST" | "DELETE", path: string, body?: unknown) => {
+    const answer = (await f.api(method, path, body ?? (method === "POST" ? {} : undefined)))!;
+    if (answer.status >= 300) throw new Error(`${method} ${path}: ${answer.status} ${JSON.stringify(answer.body)}`);
+    return answer.body;
+  };
+  const rows = (house: string) => {
+    const db = new Database(f.paths.database, { readonly: true });
+    try { return db.query<{ n: number }, [string]>(`SELECT count(*) AS n FROM ${TABLE} WHERE workspace = ?`).get(house)!.n; } finally { db.close(); }
+  };
+  const accounts = async (house: string) => ((await ok("GET", `/api/houses/${house}/sources`)) as SourceSummary[])[0]!.accounts.map((each) => each.id);
+  await ok("POST", "/api/plugins/github-app/enable");
+  await waitFor(() => f.lines.some((line) => line.includes(`plugin ${PLUGIN} (github-app 1.0.0) is on`)), 10_000);
+  return { f, daemon, ok, rows, accounts, form: { appId: APP_ID, installationId: INSTALLATION, privateKey: pem } };
+}
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("the daemon: an account added to a new workspace while a slow reload that read the config before it runs is kept: gone is never decided from that reload's snapshot", async () => {
+  const { f, daemon, ok, rows, accounts, form } = await appOn();
+  const gateway = f.gateway as unknown as { reconcile: (...args: unknown[]) => Promise<unknown> };
+  const reconcile = gateway.reconcile.bind(f.gateway);
+  try {
+    // The next reload stalls in the gateway's apply, after it has read the config.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let stalled = false;
+    gateway.reconcile = async (...args: unknown[]) => { if (!stalled) { stalled = true; await gate; } return reconcile(...args); };
+    const slow = f.reload();
+    await waitFor(() => stalled, 10_000);
+    await f.config.createHouse("fresh");
+    await ok("POST", "/api/houses/fresh/sources/github-app/accounts", { fields: form });
+    expect(rows("fresh")).toBe(1);
+    release();
+    await slow;
+    await pause(300);
+    expect(rows("fresh")).toBe(1);
+    expect(await accounts("fresh")).toEqual([INSTALLATION]);
+    expect(f.lines.some((line) => line.includes("removed workspace fresh"))).toBe(false);
+  } finally {
+    gateway.reconcile = reconcile;
+    await daemon.stop();
+  }
+}, 60_000);
+
+test("the daemon: a workspace removed and made again under its name before any reload sees none of the earlier one's accounts (marked as the config is written)", async () => {
+  const { f, daemon, ok, rows, accounts, form } = await appOn();
+  try {
+    await ok("POST", "/api/houses", { name: "lab" });
+    await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
+    // Two writes of the config, no reload between them (the CLI's edit in the daemon's process, a script).
+    await f.config.deleteHouse("lab");
+    await f.config.createHouse("lab");
+    expect(await accounts("lab")).toEqual([]);
+    await waitFor(() => rows("lab") === 0, 10_000);
+    await f.reload();
+    expect(await accounts("lab")).toEqual([]);
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("the daemon: a workspace removed by a write outside its store (another process, a hand edit) is noted at the next reload, and its accounts deleted", async () => {
+  const { f, daemon, ok, rows, form } = await appOn();
+  try {
+    await ok("POST", "/api/houses", { name: "lab" });
+    await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
+    await householdConfig(f.paths.configFile).deleteHouse("lab");
+    expect(rows("lab")).toBe(1);
+    await f.reload();
+    await waitFor(() => rows("lab") === 0, 10_000);
+  } finally { await daemon.stop(); }
+}, 60_000);

@@ -203,7 +203,7 @@ export interface DaemonDeps {
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   /** The houses' chats under Household's message ids, and where each pet was last written to. */
-  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore; readonly approvals: ApprovalStore; readonly connectorBindings: ConnectorBindingStore; readonly sourceHouses?: SourceHouseStore };
+  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore; readonly approvals: ApprovalStore; readonly connectorBindings: ConnectorBindingStore; readonly sourceHouses?: SourceHouseStore; checkpoint?(): void };
   /** Where deleted bots' homes are archived or deleted (the homes' folder's, `HomeArchive`, unless given: tests make it fail). */
   homeArchive?: HomeArchive;
   /** Where the pets' history searches run, off the daemon's connection. */
@@ -1063,7 +1063,9 @@ export async function startDaemon(deps: DaemonDeps) {
    * it are told in order): `WrittenBots` set from it, and a reader for a while of such a bot stopped at once. For what
    * the daemon's own store did not write (the CLI's in-process edits, a hand edit), at every reload request.
    */
-  const refreshWritten = () => config.withCurrent((household) => {
+  const refreshWritten = (readAt = Date.now()) => config.withCurrent((household) => {
+    // The workspaces as written now (a hand edit, the CLI's in-process one): one that left marks its sources' accounts gone.
+    sourceAccounts.noteConfig(household.houses.map(({ name }) => name), readAt);
     writtenBots.set(household.houses);
     for (const bot of writtenBots.bots()) reservations.stopShort(bot, "a channel or inbox of this bot is in the config now");
   }).catch(() => undefined); // a config that cannot be read: the reload says so
@@ -1408,7 +1410,11 @@ export async function startDaemon(deps: DaemonDeps) {
     redact: (text) => pluginRedact(redactSecrets(text, loggedSecrets())),
     log: (line) => events.info(line),
     ...(records.sourceHouses ? { houses: records.sourceHouses } : {}),
+    ...(records.checkpoint ? { checkpoint: () => records.checkpoint?.() } : {}),
   });
+  // Every config this daemon's store writes, as it is written: a workspace that left marks its sources' accounts gone at
+  // once, so one made again under its name before any reload never sees them.
+  config.onWrite((household) => sourceAccounts.noteConfig(household.houses.map(({ name }) => name)));
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
@@ -1736,8 +1742,10 @@ export async function startDaemon(deps: DaemonDeps) {
     // connector meanwhile all the same (`revocations`).
     for (const connector of connectors) connector.setHouses(live);
     pluginConnectors?.setHouses(live);
-    // A removed workspace's accounts of plugins' credential sources (a GitHub App's keys) are deleted through their plugin.
-    void sourceAccounts.follow(live.map((house) => house.name)).catch(() => undefined);
+    // A removed workspace's accounts of plugins' credential sources (a GitHub App's keys) are deleted through their
+    // plugin: those already marked gone, by the config as written or read (`noteConfig`), never by this reload's
+    // snapshot, which a write made since it was read may have passed.
+    void sourceAccounts.follow().catch(() => undefined);
     // The tool providers that failed asked again: a connector made or working again since offers its tools at once.
     agentHandle?.retry();
   };
@@ -2433,7 +2441,11 @@ export async function startDaemon(deps: DaemonDeps) {
       // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
       const before = new Set(deletions.active().map((intent) => intent.id));
       readCount++;
+      const readAt = Date.now();
       let { household: written, digest } = await config.loadWithDigest();
+      // The workspaces as read now: one gone since the last look marks its sources' accounts gone (an account added
+      // since the read began is judged at the next look).
+      sourceAccounts.noteConfig(written.houses.map(({ name }) => name), readAt);
       lastRead = written;
       seeConfig(written);
       // What this build keeps as written and does not use (an owner on a platform it does not have, a key of a provider
