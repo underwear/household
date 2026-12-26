@@ -113,7 +113,8 @@ import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
 import { cronTools } from "./cron-tools";
 import { sourceUseOf, type AgentAdapter } from "../core/agent";
-import { DEFAULT_AGENT, knownAgents, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
+import { HarnessRegistry } from "./harness-registry";
+import { DEFAULT_AGENT, harnessVariableClashes, keptHarnessNames, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -255,6 +256,11 @@ export interface DaemonDeps {
    * `openChannels` asks; a new one when absent. The daemon attaches its plugin host to it.
    */
   channels?: ChannelRegistry;
+  /**
+   * The harnesses known now (`HarnessRegistry`): core's (`agents`) and those of the plugins on, the one the config's
+   * check reads; a new one over `agents` when absent. The daemon attaches its plugin host to it.
+   */
+  harnesses?: HarnessRegistry;
   /** How long a plugin's purge of a deleted bot's data may keep failing before it is left pending (a day unless given: tests). */
   purgeGiveUpMs?: number;
   /**
@@ -419,6 +425,8 @@ export interface StatusReport {
   strayErrors?: number;
   /** The hosts `HOUSEHOLD_OUTBOUND_ORIGINS` sends to local test servers (plugins' `ctx.net`): doctor and status warn while there are any. */
   outboundOverrides?: string[];
+  /** Workspace secrets' and capability keys' variables a harness sets itself, one line each (`variableClashWarning`). */
+  variableClashes?: string[];
   /**
    * What Household's records of who uses each connection say (`connectorRecordLines`): why no bot can use any
    * connector (`problem`), a list it could not read or connections waiting to be forgotten (`warnings`), the bindings
@@ -489,7 +497,10 @@ const msbPin = (env: Readonly<Record<string, string>>, identities: FolderIdentit
   (env.MSB_HOME && env.MSB_CONFIG_PATH && identities && executable && reach ? { MSB_HOME: env.MSB_HOME, MSB_CONFIG_PATH: env.MSB_CONFIG_PATH, identities, executable, reach } : undefined);
 
 export async function startDaemon(deps: DaemonDeps) {
-  const { paths, config, agents, network, pets, events, messages, records, history, openChannels } = deps;
+  const { paths, config, network, pets, events, messages, records, history, openChannels } = deps;
+  /** The harnesses known now: core's and those of the plugins on (attached to the plugin host below), read live. */
+  const harnessRegistry = deps.harnesses ?? new HarnessRegistry(deps.agents, deps.plugins?.bundled ?? bundledPlugins());
+  const agents: Agents = harnessRegistry.agents;
   /** The kinds and platforms known now: core's and those the plugins on describe (attached to the plugin host below). */
   const channelRegistry = deps.channels ?? new ChannelRegistry(deps.channelChecks);
   /**
@@ -1189,6 +1200,8 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
+      // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
+      ...(() => { const lines = harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning); return lines.length ? { variableClashes: lines } : {}; })(),
       ...(() => {
         const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
         const unreadable = records.approvals.unreadable().length + unreadableApprovalCount(records);
@@ -1243,7 +1256,13 @@ export async function startDaemon(deps: DaemonDeps) {
       // The connector kinds core runs, and its sign-ins (their ids and their markers' names): no plugin may provide one.
       connectors: kinds.map((kind) => kind.provider),
       credentialSources: knownCredentialSources().flatMap((source) => [source.id, source.marker.prefix.replace(/:+$/, "")]),
+      // Its own harnesses (p6-design.md §2.1): no plugin provides one while core does.
+      harnesses: deps.agents.keys(),
     }),
+    // The harness names bots and agents run on (the config's, the live agent records'): each stays its provider's.
+    keptHarnessNames: () => keptHarnessNames((appliedHousehold ?? lastRead ?? startRead)?.houses ?? [], records.agentRecords.list()),
+    // The sign-ins a plugin harness may run on: core's sources, each with its keys' marker.
+    harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source.marker])),
     // What Household keeps of a connector kind, as the plugins start: its waiting changes and its accounts' list (D15).
     keptConnectorKinds: () => keptConnectorKinds(records.approvals.providers?.() ?? [], records.keysWithPrefix("house.connectors.")),
     houses: () => (appliedHousehold ?? lastRead ?? startRead)?.houses ?? [],
@@ -1320,6 +1339,8 @@ export async function startDaemon(deps: DaemonDeps) {
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
   // their kinds' channels (`openChannels`, through this registry).
   channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind), needs: (kind) => plugins.offOwner("kind", kind), checks: () => plugins.activeChecks() });
+  // The plugins' harnesses known from now on: those on run bots, every installed one's names count (p6-design.md §2.7).
+  harnessRegistry.attach({ adapters: () => plugins.harnessAdapters(), installed: () => plugins.installedHarnesses() });
   // Adding a local plugin (from the CLI only): never from a folder a bot can write, bots' homes or Household's own.
   const pluginInstalls = new PluginInstalls({
     stateDir: paths.stateDir, host: plugins, records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
@@ -2786,7 +2807,7 @@ export async function startDaemon(deps: DaemonDeps) {
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates()],
         allowances: (key) => allowances.of(key),
         sourceSignins,
-        setup: setupCatalogOf(agents),
+        setup: () => setupCatalogOf(agents),
         // Whose each sign-in is, from the first source that holds one of that name.
         signins: (key) => signinInfo(sources, key),
         forgetSignin: (key) => forgetSignin(sources, key),
@@ -3364,7 +3385,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   // The kinds the config is parsed with and the messengers channels open through: core's and the plugins' on.
   const checks = channelChecks();
   const channelRegistry = new ChannelRegistry(checks);
-  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents(), undefined, channelRegistry.platforms, channelRegistry.kinds)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
+  // The harnesses the config is checked with and bots are placed on: core's and the plugins' on.
+  const harnessRegistry = new HarnessRegistry(knownAgents(), bundled);
+  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(harnessRegistry.agents, undefined, channelRegistry.platforms, channelRegistry.kinds)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
   const signalled = Promise.withResolvers<void>();
   let stopping = false;
   const onSignal = (name: string) => {
@@ -3427,6 +3450,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       paths,
       config,
       agents: knownAgents(),
+      harnesses: harnessRegistry,
       network,
       revocations,
       petTokens,

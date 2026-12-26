@@ -37,6 +37,7 @@
     "plugin-imports": {},
     "plugin-api-types-only": {},
     "plugin-ids": {},
+    "plugin-image": {},
     "home-paths": {}
   }
 }

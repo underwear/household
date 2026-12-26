@@ -157,6 +157,41 @@ export const CONNECTOR_KIND = /^[a-z][a-z0-9]{1,30}$/;
 export const NEVER_CONNECTOR_KINDS: readonly string[] = ["write", "cancel"];
 /** A credential source's id (`provides.credentialSources`): as a plugin's id. */
 const SOURCE_ID = /^(?!.*--)[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
+/** A harness's name (`provides.harnesses`): what the config's `agent` fields and agent records name it by. */
+export const HARNESS_NAME = /^[a-z][a-z0-9-]{2,40}$/;
+/** A key provider a harness takes (`provides.harnesses[].providers`): what household.yaml's `keys.<k>.provider` says. */
+export const PROVIDER_NAME = /^[a-z][a-z0-9-]{1,30}$/;
+/** The most harnesses one plugin provides, wire hosts one harness names, shared image files, and reserved prefixes. */
+export const HARNESSES_MAX = 4;
+export const HARNESS_WIRE_MAX = 16;
+const IMAGE_SHARED_MAX = 8;
+const RESERVED_ENV_MAX = 8;
+/** A prefix of environment variable names a harness keeps for itself (`ANTHROPIC_`): upper case, ending in `_`. */
+const RESERVED_ENV_PREFIX = /^[A-Z][A-Z0-9]{1,30}(?:_[A-Z0-9]+)*_$/;
+/** Prefixes that are Household's already, or every TLS setting's: no harness keeps them (core/secrets.ts reserves them anyway). */
+const CORE_ENV_PREFIXES: readonly string[] = ["HOUSEHOLD_", "SSL_CERT_"];
+/** An image by its digest: `<registry>/<name>@sha256:<64 hex>`. */
+const IMAGE_REF = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d{1,5})?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)+@sha256:[0-9a-f]{64}$/;
+const harnessSchema = z.strictObject({
+  name: z.string().regex(HARNESS_NAME, "a harness's name is 3 to 41 lower-case letters, digits and dashes, starting with a letter"),
+  providers: z.array(z.string().regex(PROVIDER_NAME, "a provider is 2 to 31 lower-case letters, digits and dashes, starting with a letter")).min(1).max(8),
+  wire: z.array(z.string().max(300)).min(1).max(HARNESS_WIRE_MAX, `at most ${HARNESS_WIRE_MAX} hosts`),
+  // A folder of the plugin's (`context`, with the files its daemon shares, `shared`), or an image by its digest (`ref`).
+  image: z.strictObject({ context: z.string().max(200).optional(), shared: z.array(z.string().max(200)).max(IMAGE_SHARED_MAX, `at most ${IMAGE_SHARED_MAX} shared files`).optional(), ref: z.string().max(400).optional() }).optional(),
+  reservedEnv: z.array(z.string().max(40)).max(RESERVED_ENV_MAX).optional(),
+});
+/** A harness its manifest provides (`provides.harnesses`), checked and canonical. */
+export interface ManifestHarness {
+  name: string;
+  providers: string[];
+  /** Exact hosts, canonical (`host`, `host:port` when not 443). */
+  wire: string[];
+  /** None: a local plugin in place of a bundled one, on that one's image. */
+  image?: { context: string; shared?: string[] } | { ref: string };
+  reservedEnv?: string[];
+}
+/** The grants no harness plugin may have (p6-design.md §2.1): it talks to its provider only from inside the VM, through the gateway. */
+export const HARNESS_REFUSED_GRANTS: readonly PluginGrant[] = ["bot-tools", "connector", "messenger", "outbound", "listen"];
 const providesSchema = z.strictObject({
   channelKinds: z.array(z.string().regex(NAME)).max(20).optional(),
   platforms: z.array(z.string().regex(NAME)).max(10).optional(),
@@ -166,6 +201,7 @@ const providesSchema = z.strictObject({
   features: z.array(z.string().regex(/^[a-z][a-zA-Z0-9]{0,39}$/)).max(10).optional(),
   connectors: z.array(z.string().regex(CONNECTOR_KIND, "a connector's kind is 2 to 31 lower-case letters and digits, starting with a letter")).max(10).optional(),
   credentialSources: z.array(z.strictObject({ id: z.string().regex(SOURCE_ID, "a credential source's id is 3 to 40 lower-case letters, digits and single dashes"), hosts: z.array(z.string().max(300)).min(1).max(32) })).max(10).optional(),
+  harnesses: z.array(harnessSchema).max(HARNESSES_MAX, `at most ${HARNESSES_MAX} harnesses`).optional(),
 });
 
 const backupSchema = z.union([
@@ -208,7 +244,7 @@ const packageSchema = z.strictObject({
   household: householdSchema,
 });
 
-export type PluginProvides = z.infer<typeof providesSchema>;
+export type PluginProvides = Omit<z.infer<typeof providesSchema>, "harnesses"> & { harnesses?: ManifestHarness[] };
 
 /** A manifest that passed (`validateManifest`). */
 export interface PluginManifest {
@@ -254,6 +290,8 @@ export interface ManifestContext {
   legacyTag?: string;
   /** The daemon's environment variables this id reads from before it was a plugin (`HOUSEHOLD_GOOGLE_CLIENT_ID`). */
   legacyEnv?: readonly string[];
+  /** A local plugin added in place of a bundled one of its id (`--override`): it may be a harness, on that one's image. */
+  override?: boolean;
 }
 
 /** The start of every environment variable of `id`'s own (`household.hostEnv`): its id upper-cased, dashes as underscores, then two. */
@@ -268,6 +306,65 @@ function pasteRedirectProblem(text: string): string | undefined {
   if (url.href !== text) return `must be written as it is read (${JSON.stringify(url.href.slice(0, 80))})`;
   return undefined;
 }
+
+/** Why `path` is no relative path inside the plugin's folder (`./image`, `models.ts`), or undefined. */
+function relativeProblem(path: string, dotSlash: boolean): string | undefined {
+  if (dotSlash && !path.startsWith("./")) return "must start with ./ (a folder of the plugin's)";
+  const rest = dotSlash ? path.slice(2) : path;
+  if (!rest || rest.startsWith("/") || path.includes("\\") || rest.split("/").some((part) => part === ".." || part === "." || part === "")) return "must stay inside the plugin's folder (no .., no absolute path)";
+  if (/[^A-Za-z0-9._/-]/.test(rest)) return "may hold only letters, digits, ., _, - and /";
+  return undefined;
+}
+
+/**
+ * Its harnesses (`provides.harnesses`), checked: names once each, wire hosts exact and canonical, the image a bundled
+ * plugin builds from its folder (`image.context`, with the files the daemon shares with its guest, `image.shared`), a
+ * digest never a tag, reserved prefixes of its own. Only a bundled plugin, or a local one in place of one (`--override`,
+ * which runs on the bundled one's image and so declares none), is a harness in this Household (p6-design.md §3.4).
+ */
+function harnessesOf(list: readonly z.infer<typeof harnessSchema>[], context: ManifestContext): ManifestHarness[] {
+  const names = new Set<string>();
+  return list.map((harness, index) => {
+    const at = `provides.harnesses[${index}]`;
+    if (names.has(harness.name)) throw new ManifestError(`it names the harness ${harness.name} twice`);
+    names.add(harness.name);
+    if (new Set(harness.providers).size !== harness.providers.length) throw new ManifestError(`${at}.providers names a provider twice`);
+    const wire = [...new Set(harness.wire.map((text) => {
+      const entry = parseOutboundEntry(text, { wildcards: false });
+      if ("refused" in entry) throw new ManifestError(entry.refused.replace("household.outbound.hosts", `${at}.wire`));
+      return formatOutboundEntry(entry);
+    }))];
+    const given = harness.image;
+    if (given && (given.ref === undefined) === (given.context === undefined)) throw new ManifestError(`${at}.image names either its folder (context) or an image by its digest (ref)`);
+    if (given?.ref !== undefined && given.shared !== undefined) throw new ManifestError(`${at}.image.shared is for an image built from the plugin's folder (context)`);
+    const image: ManifestHarness["image"] = given === undefined ? undefined : given.ref !== undefined ? { ref: given.ref } : { context: given.context!, ...(given.shared ? { shared: given.shared } : {}) };
+    if (image && "ref" in image) {
+      if (!IMAGE_REF.test(image.ref)) {
+        throw new ManifestError(/@sha256:/.test(image.ref) ? `${at}.image.ref is not an image by its digest (<registry>/<name>@sha256:<64 hex digits>)` : `${at}.image.ref names a tag, which can be moved: name the image by its digest (<registry>/<name>@sha256:…)`);
+      }
+      throw new ManifestError(`${at}.image.ref: a harness of a plugin that ships with Household builds its image from its folder (image.context), and other plugins' images wait for a later Household`);
+    }
+    if (image && "context" in image) {
+      if (!context.bundled) throw new ManifestError(`${at}.image: a plugin in place of Household's own runs on that one's image, and declares none`);
+      const problem = relativeProblem(image.context, true);
+      if (problem) throw new ManifestError(`${at}.image.context ${problem}`);
+      for (const file of image.shared ?? []) {
+        const sharedProblem = relativeProblem(file, false) ?? (/\.(ts|js|mjs)$/.test(file) ? undefined : "must be a .ts, .js or .mjs file");
+        if (sharedProblem) throw new ManifestError(`${at}.image.shared: ${JSON.stringify(file.slice(0, 80))} ${sharedProblem}`);
+      }
+      if (new Set(image.shared ?? []).size !== (image.shared ?? []).length) throw new ManifestError(`${at}.image.shared names a file twice`);
+    }
+    if (!image && context.bundled) throw new ManifestError(`${at}.image: a harness of a plugin that ships with Household builds its image from its folder (image.context)`);
+    for (const prefix of harness.reservedEnv ?? []) {
+      if (!RESERVED_ENV_PREFIX.test(prefix) || prefix.length < 4) throw new ManifestError(`${at}.reservedEnv: ${JSON.stringify(prefix.slice(0, 40))} is not a prefix of variable names (upper-case letters, digits and _, ending in _, at least 4 characters)`);
+      if (CORE_ENV_PREFIXES.some((core) => prefix.startsWith(core) || core.startsWith(prefix))) throw new ManifestError(`${at}.reservedEnv: ${prefix} is Household's own`);
+    }
+    return { name: harness.name, providers: [...harness.providers], wire, ...(image ? { image: "context" in image ? { context: image.context, ...(image.shared ? { shared: [...image.shared] } : {}) } : image } : {}), ...(harness.reservedEnv ? { reservedEnv: [...new Set(harness.reservedEnv)] } : {}) };
+  });
+}
+
+/** `provides` as parsed, without its harnesses (they are kept as `harnessesOf` made them canonical). */
+const withoutHarnesses = ({ harnesses: _given, ...rest }: z.infer<typeof providesSchema>) => rest;
 
 /** A manifest refused: the plugin's own failure, said in a sentence. */
 export class ManifestError extends HouseholdError {}
@@ -401,6 +498,17 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   for (const [grant, other] of [["connector", "bot-tools"], ["credential-source", "bot-tools"]] as const) {
     if (grants.includes(grant) && grants.includes(other)) throw new ManifestError(`it asks for the grants ${grant} and ${other} together: Household makes a connector's tools itself, and a credential source gives bots no tools`);
   }
+  // Harnesses (p6-design.md §2.1): bundled ones only (or a local one in place of one), alone with what a harness may be.
+  if (provides.harnesses?.length) needs("harness", "harnesses");
+  if (grants.includes("harness") && !provides.harnesses?.length) throw new ManifestError("it asks for the grant harness without naming its harnesses (provides.harnesses)");
+  if (grants.includes("harness")) {
+    const other = HARNESS_REFUSED_GRANTS.find((grant) => grants.includes(grant));
+    if (other) throw new ManifestError(`it asks for the grants harness and ${other} together: a harness talks to its provider only from inside its bots' VMs, through Household's gateway`);
+    if (!context.bundled && !context.override) throw new ManifestError("it provides a harness, and this Household runs harnesses only of its own plugins (or one added in place of one with --override)");
+    // Not frozen yet (@unstable until the public SDK): a local one is made for one minor version.
+    if (range !== undefined && !withinOneMinor(range)) throw new ManifestError("a harness is not frozen yet: a plugin providing one is made for one minor version of Household (engines.household like >=0.24.0 <0.25.0)");
+  }
+  const harnesses = harnessesOf(provides.harnesses ?? [], context);
   let connect: PluginManifest["connect"];
   if (own.connect) {
     if (!grants.includes("connector") && !grants.includes("credential-source")) throw new ManifestError("it says how accounts are connected (household.connect) without the grant connector or credential-source");
@@ -426,17 +534,22 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   }
   // The messenger contract is frozen (`messenger@1`): any range. Only its channels' tools are not (`Channel.tools`,
   // @unstable): taken from a plugin made for one minor version (a bundled one ships with Household, so always).
-  const unstable = grants.includes("messenger") && (range === undefined || withinOneMinor(range));
+  const unstable = (grants.includes("messenger") || grants.includes("harness")) && (range === undefined || withinOneMinor(range));
   return {
     name, version, ...(range === undefined ? {} : { engines: { household: range } }), id, label: own.label, description: own.description,
     defaultEnabled: context.bundled ? own.defaultEnabled ?? false : false,
-    entry: own.entry, grants, provides: credentialSources.length ? { ...provides, credentialSources } : provides, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), ...(outbound ? { outbound } : {}),
+    entry: own.entry, grants, provides: { ...withoutHarnesses(provides), ...(credentialSources.length ? { credentialSources } : {}), ...(harnesses.length ? { harnesses } : {}) }, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), ...(outbound ? { outbound } : {}),
     ...(connect ? { connect } : {}), ...(hostEnv.length ? { hostEnv } : {}), unstable,
   };
 }
 
+/** The image a harness runs from, as the owner is shown it: built from the plugin's folder (pinned by the release), or Household's own. */
+export const harnessImageWords = (harness: Pick<ManifestHarness, "name" | "image">): string =>
+  !harness.image ? `household-agent-${harness.name} (the one Household ships)` : "ref" in harness.image ? harness.image.ref : `household-agent-${harness.name}`;
+
 /** What a manifest names that its grants' words show (`grantWords`). */
 export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect">): GrantNames => ({
+  harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire })),
   outbound: (manifest.outbound ?? []).map(formatOutboundEntry),
   connectors: manifest.provides.connectors ?? [],
   sourceHosts: [...new Set((manifest.provides.credentialSources ?? []).flatMap((source) => source.hosts))],

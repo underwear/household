@@ -1212,12 +1212,16 @@ export class PetPlane {
     // its kind (its value is the gateway's): another key of the same kind changes nothing. Its house's secrets as
     // placeholders, under what Household and the agent set (their names cannot clash: core/secrets.ts reserves those).
     // A secret's value changes only on the gateway.
+    const harnessEnv = agent.env({ additionalDirectories: (placed.volumes ?? []).map(volume => volumeTarget(volume.name)), ...(placed.scout ? { home: agent.home, workspace: "/work", scout: true } : {}), ...(placed.sideworker ? { home: effectivePetHome(placed, agent.home), workspace: placed.sideworker.cwd } : {}), caCertPath: PET_CA_CERT, eventsUrl: `${relay}/events`, mcpUrl: `${relay}/mcp`, instructions: placed.instructions ?? "", model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(mode === undefined ? {} : { mode }), ...(settings === undefined ? {} : { settings }) });
+    // A variable of its harness's that is also one of its secrets' or capability keys' keeps today's precedence (the
+    // harness's wins): an existing config launches as it did. Status and doctor say it (`harnessVariableClashes`), and
+    // an edit that adds one is refused.
     const env: Record<string, string> = {
       ...(placed.scout?.env ?? {}),
       ...Object.fromEntries(secrets.map(({ env, placeholder }) => [env, placeholder])),
       // Where root's installs of per-user tools went (Playwright's browsers, rustup's toolchains).
       ...AGENT_TOOL_ENV,
-      ...agent.env({ additionalDirectories: (placed.volumes ?? []).map(volume => volumeTarget(volume.name)), ...(placed.scout ? { home: agent.home, workspace: "/work", scout: true } : {}), ...(placed.sideworker ? { home: effectivePetHome(placed, agent.home), workspace: placed.sideworker.cwd } : {}), caCertPath: PET_CA_CERT, eventsUrl: `${relay}/events`, mcpUrl: `${relay}/mcp`, instructions: placed.instructions ?? "", model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(mode === undefined ? {} : { mode }), ...(settings === undefined ? {} : { settings }) }),
+      ...harnessEnv,
       ...keyUse.env,
       ...(skillsPath ? skillLinks(agent.skillsDirectory!, roleOf(placed) === "bot") : {}),
       HTTPS_PROXY: proxy,

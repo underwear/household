@@ -192,8 +192,11 @@ export interface WebRoutesDeps {
   chatWatchers?: ReadonlyMap<string, WatchChats>;
   /** New sign-ins, by source id (`SourceSignins`): the daemon's one place that makes them. */
   sourceSignins?: SourceSignins;
-  /** What setup offers for a model (`setupCatalogOf`); absent: the harnesses' pasted keys alone, no sign-ins. */
-  setup?: SetupCatalog;
+  /**
+   * What setup offers for a model (`setupCatalogOf`), as it is now (a harness plugin turned on brings its own); absent:
+   * the harnesses' pasted keys alone, no sign-ins.
+   */
+  setup?: SetupCatalog | (() => SetupCatalog);
   /** A key's sign-in as its source last saved it (whose, until when); undefined for a pasted key. */
   signins?: (key: string) => KeySignin | undefined;
   /** Removes what the credential sources hold for a key, if any. */
@@ -380,18 +383,21 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (problem) throw new HouseholdError(problem);
   };
 
-  const setup = deps.setup ?? setupCatalog(deps.agents.values(), []);
+  /** What setup offers now: the harnesses known now (a plugin's on included), with their sources. */
+  const setupNow = (): SetupCatalog => (typeof deps.setup === "function" ? deps.setup() : deps.setup ?? setupCatalog(deps.agents.values(), []));
   /** A source's sign-in as setup offers it: its service, and its name for the account's connectors. */
-  const signinOf = (source: string) => {
+  const signinOf = (setup: SetupCatalog, source: string) => {
     const input = setup.methods.find((method) => method.input.kind === "signin" && method.input.source === source)?.input;
     return input?.kind === "signin" ? { service: input.service, connectors: input.connectors ?? null } : undefined;
   };
-  const agents: AgentView[] = [...deps.agents.values()].map(({ name, label, description, accepts, models, defaultModel, modes, settings, providers, listModels, modelOptions, terminalSnapshot }) => ({
+  /** The harnesses as the admin shows them, as they are now (a harness plugin turned on or off brings or takes its own). */
+  const agentViews = (setup: SetupCatalog): AgentView[] => [...deps.agents.values()].map(({ name, label, description, accepts, models, defaultModel, modes, settings, providers, listModels, modelOptions, terminalSnapshot, attach }) => ({
     name,
     label,
     description: description ?? null,
-    accountSignin: accepts?.flatMap((use) => (use.accountConnectors ? signinOf(use.source) ?? [] : []))[0] ?? null,
+    accountSignin: accepts?.flatMap((use) => (use.accountConnectors ? signinOf(setup, use.source) ?? [] : []))[0] ?? null,
     terminal: !!terminalSnapshot,
+    ...(attach ? { attach: [...attach] } : {}),
     models,
     defaultModel,
     dynamicModels: !!listModels,
@@ -715,6 +721,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const provider = newKey?.provider ?? household.keys.find((key) => key.name === keyName)?.provider;
     if (!newKey && !provider) throw new NotFoundError(`no key '${keyName}'`);
     if (newKey && household.keys.some((key) => key.name === keyName)) throw new HouseholdError(`key '${keyName}' exists already`);
+    const setup = setupNow();
     const agent = setup.providers.find((each) => each.id === provider)?.harness;
     if (!agent) throw new HouseholdError(`Setup adds keys for ${setup.providers.map((each) => each.label).join(" or ") || "no provider"} only, not ${shownName(provider ?? "", "provider")}`);
     // The channel, checked with its service before anything is written.
@@ -975,7 +982,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { files } = await petSkills(house!, pet!); const b = await bodyOf(request, z.strictObject({path:z.string(), revision:z.string()}));
       return json(await files.delete(b.path, b.revision));
     }],
-    ["GET", /^\/api\/me$/, async () => json({ version: deps.version, state: deps.state(), agents, channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, setup, reservedEnv: deps.config.reservedEnv, noteMax: NOTE_MAX, host } satisfies MeView)],
+    ["GET", /^\/api\/me$/, async () => { const setup = setupNow(); return json({ version: deps.version, state: deps.state(), agents: agentViews(setup), channelKinds: channelKinds(), platforms: platforms(), providers: PROVIDERS, setup, reservedEnv: deps.config.reservedEnv, noteMax: NOTE_MAX, host } satisfies MeView); }],
     ["GET", /^\/api\/agents\/([^/]+)\/models$/, async ({ request, params: [agent] }) => {
       const key = new URL(request.url).searchParams.get("key");
       if (!key) throw new HouseholdError("choose a key before loading native models");

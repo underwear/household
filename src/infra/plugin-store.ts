@@ -54,6 +54,12 @@ export interface PluginRecord {
    * its kinds (a reinstall of the same id may claim them again), with no schema step: v0.21 and v0.20 skip the object.
    */
   connectors?: string[];
+  /**
+   * The harness names it provides (`provides.harnesses` as added); undefined for a row from before this was recorded.
+   * Kept in the same object of `grants`' JSON (`{"harnesses": [...]}`): a name in the config or an agent record stays
+   * this plugin's (p6-design.md §2.1), with no schema step.
+   */
+  harnesses?: string[];
 }
 
 /** What the host reads and writes of the records. */
@@ -129,6 +135,7 @@ const recordOf = (row: Row): PluginRecord => {
   let grants: string[] = [];
   let outbound: string[] | undefined;
   let connectors: string[] | undefined;
+  let harnesses: string[] | undefined;
   const strings = (list: unknown) => (Array.isArray(list) ? list.filter((each): each is string => typeof each === "string") : undefined);
   try {
     const parsed: unknown = JSON.parse(row.grants);
@@ -137,17 +144,18 @@ const recordOf = (row: Row): PluginRecord => {
       const objects = parsed.filter((each): each is Record<string, unknown> => !!each && typeof each === "object" && !Array.isArray(each));
       outbound = strings(objects.find((each) => "outbound" in each)?.outbound);
       connectors = strings(objects.find((each) => "connectors" in each)?.connectors);
+      harnesses = strings(objects.find((each) => "harnesses" in each)?.harnesses);
     }
   } catch { /* a row written by hand: no grants */ }
-  return { id: row.id, version: row.version, digest: row.digest, grants, override: row.override === 1, addedAt: row.added_at, ...(row.removed_at === null ? {} : { removedAt: row.removed_at }), ...(row.bot_data === null || row.bot_data === undefined ? {} : { botData: row.bot_data === 1 }), ...(outbound ? { outbound } : {}), ...(connectors ? { connectors } : {}) };
+  return { id: row.id, version: row.version, digest: row.digest, grants, override: row.override === 1, addedAt: row.added_at, ...(row.removed_at === null ? {} : { removedAt: row.removed_at }), ...(row.bot_data === null || row.bot_data === undefined ? {} : { botData: row.bot_data === 1 }), ...(outbound ? { outbound } : {}), ...(connectors ? { connectors } : {}), ...(harnesses ? { harnesses } : {}) };
 };
 
 /**
  * `grants`' JSON: the grants' names, then one object with what else was approved, when there is any: the outbound hosts
- * and the connector kinds.
+ * the connector kinds and the harness names.
  */
-const grantsJson = (record: Pick<PluginRecord, "grants" | "outbound" | "connectors">) => {
-  const more = { ...(record.outbound?.length ? { outbound: record.outbound } : {}), ...(record.connectors?.length ? { connectors: record.connectors } : {}) };
+const grantsJson = (record: Pick<PluginRecord, "grants" | "outbound" | "connectors" | "harnesses">) => {
+  const more = { ...(record.outbound?.length ? { outbound: record.outbound } : {}), ...(record.connectors?.length ? { connectors: record.connectors } : {}), ...(record.harnesses?.length ? { harnesses: record.harnesses } : {}) };
   return JSON.stringify([...record.grants, ...(Object.keys(more).length ? [more] : [])]);
 };
 

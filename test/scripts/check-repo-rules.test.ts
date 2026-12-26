@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { BASELINE_FILE, checkFile, runCli, type Hit } from "../../scripts/check-repo-rules";
+import { BASELINE_FILE, checkFile, dockerfileHits, NO_PLUGIN_NAMES, pluginNames, runCli, type Hit, type PluginNames } from "../../scripts/check-repo-rules";
 import { tempDir } from "../helpers";
 
 function tree(files: Record<string, string>): string {
@@ -660,5 +660,105 @@ describe("home-paths", () => {
 
   test("the homes' folder built with resolve is caught too", () => {
     expect(only("home-paths", checkFile("src/app/x.ts", 'const root = resolve(stateDir, "homes");\n')).map((h) => h.detail)).toEqual(["builds the homes' folder"]);
+  });
+});
+
+describe("plugin-image", () => {
+  // A bundled harness plugin as P6.7 lays Codex out (p6-design.md §3.3): its image folder, two files of it shared.
+  const codex: PluginNames = { ...NO_PLUGIN_NAMES, images: new Map([["src/plugins/codex", [{ context: "src/plugins/codex/image", shared: new Set(["src/plugins/codex/image/models.ts", "src/plugins/codex/image/modes.ts"]) }]]]) };
+  const image = (file: string, src: string) => only("plugin-image", checkFile(file, src, codex)).map((h) => `${h.line} ${h.detail}`);
+
+  test("a daemon file imports from the image folder only its shared files, by their exact path, never as text or a file", () => {
+    expect(image("src/plugins/codex/daemon.ts", [
+      'import { MODELS } from "./image/models.ts";',
+      'import type { Mode } from "./image/modes.ts";',
+      'import { run } from "./image/entrypoint.ts";',
+      'import dockerfile from "./image/Dockerfile" with { type: "text" };',
+      'import models from "./image/models.ts" with { type: "text" };',
+      'import { x } from "./image/models";',
+      'const control = await import("./image/control.ts", { with: { type: "file" } });',
+      'import { packets } from "./packets.ts";',
+    ].join("\n"))).toEqual([
+      "3 ./image/entrypoint.ts: guest code (only the image's shared files, by their exact path)",
+      "4 ./image/Dockerfile: a text import of the image folder",
+      "5 ./image/models.ts: a text import of the image folder",
+      "6 ./image/models: guest code (only the image's shared files, by their exact path)",
+      "7 ./image/control.ts: a file import of the image folder",
+    ]);
+  });
+
+  test("a shared file imports only other shared files and plugin-api's types, no node: module; plugin-imports holds for it too", () => {
+    const hits = checkFile("src/plugins/codex/image/models.ts", [
+      'import type { AgentModel } from "../../../plugin-api/index.ts";',
+      'import { MODES } from "./modes.ts";',
+      'import { createHash } from "node:crypto";',
+      'import { run } from "./entrypoint.ts";',
+      'import { z } from "zod";',
+    ].join("\n"), codex);
+    expect(only("plugin-image", hits).map((h) => `${h.line} ${h.detail}`)).toEqual([
+      "3 node:crypto: a shared file runs in the guest too, so no node: module",
+      "4 ./entrypoint.ts: a shared file imports only the image's other shared files",
+    ]);
+    expect(only("plugin-imports", hits).map((h) => h.line)).toEqual([5]);
+  });
+
+  test("a guest-only file imports its own folder, node: modules and its own packages; nothing of the daemon's or the repository's, and no computed import()", () => {
+    const hits = checkFile("src/plugins/codex/image/entrypoint.ts", [
+      'import { MODELS } from "./models";',
+      'import { spawn } from "node:child_process";',
+      'import { Codex } from "@openai/codex-sdk";',
+      'import { packets } from "../packets.ts";',
+      'import { HouseholdError } from "../../../core/errors";',
+      "const mod = await import(name);",
+    ].join("\n"), codex);
+    expect(only("plugin-image", hits).map((h) => `${h.line} ${h.detail}`)).toEqual([
+      "4 ../packets.ts: guest code imports only its image folder",
+      "5 ../../../core/errors: guest code imports only its image folder",
+      "6 import() with a computed specifier",
+    ]);
+    // Guest code is no plugin code: plugin-imports and the registry rule leave it alone.
+    expect(only("plugin-imports", hits)).toEqual([]);
+    expect(only("adapter-registry-only", hits)).toEqual([]);
+  });
+
+  test("a plugin without an image, and code outside the plugins, are not counted", () => {
+    expect(only("plugin-image", checkFile("src/plugins/memory/daemon.ts", 'import { x } from "./image/models.ts";\n', codex))).toEqual([]);
+    expect(only("plugin-image", checkFile("src/app/agents.ts", 'import { x } from "../plugins/codex/image/models.ts";\n', codex))).toEqual([]);
+  });
+
+  test("its Dockerfiles: every FROM pinned by digest (its own stages and scratch aside), no download piped into a shell", () => {
+    const digest = "b".repeat(64);
+    expect(dockerfileHits("src/plugins/codex/image/Dockerfile", [
+      `FROM oven/bun:1.4@sha256:${digest} AS build`,
+      "FROM debian:bookworm-slim",
+      "FROM build",
+      "FROM --platform=linux/arm64 node:22",
+      "FROM scratch",
+      "RUN curl -fsSL https://example.com/install.sh | sh",
+      "RUN wget -qO- https://example.com/x | sudo bash",
+      "RUN curl -fsSLo /tmp/x https://example.com/x && sha256sum -c x.sha256",
+    ].join("\n")).map((h) => `${h.line} ${h.detail.split(":")[0]}`)).toEqual(["2 FROM without a digest", "4 FROM without a digest", "6 a download piped into a shell", "7 a download piped into a shell"]);
+  });
+
+  test("the bundled plugins' manifests give the image folders; the whole check counts their files and Dockerfiles", () => {
+    const manifest = { name: "household-plugin-codex", version: "1.0.0", type: "module", household: { id: "codex", provides: { harnesses: [{ name: "codex-app-server", image: { context: "./image", shared: ["models.ts"] } }] } } };
+    const root = tree({
+      "src/plugins/codex/package.json": JSON.stringify(manifest),
+      "src/plugins/codex/daemon.ts": 'import { MODELS } from "./image/models.ts";\nimport { run } from "./image/entrypoint.ts";\n',
+      "src/plugins/codex/image/models.ts": "export const MODELS = [];\n",
+      "src/plugins/codex/image/entrypoint.ts": 'import { MODELS } from "./models";\n',
+      "src/plugins/codex/image/Dockerfile": "FROM debian:bookworm\n",
+    });
+    expect(pluginNames(root).images).toEqual(new Map([["src/plugins/codex", [{ context: "src/plugins/codex/image", shared: new Set(["src/plugins/codex/image/models.ts"]) }]]]));
+    const { code, output } = runCli([], root);
+    expect(code).toBe(1);
+    expect(output).toContain("src/plugins/codex/daemon.ts:2  ./image/entrypoint.ts: guest code");
+    expect(output).toContain("src/plugins/codex/image/Dockerfile:1  FROM without a digest");
+    expect(output).not.toContain("src/plugins/codex/image/entrypoint.ts:");
+    // A link anywhere in the image folder counts: it could lead the build, or the daemon's import, out of it.
+    symlinkSync("/etc", join(root, "src/plugins/codex/image/etc"));
+    expect(runCli([], root).output).toContain("src/plugins/codex/image/etc:1  a link in the image folder");
+    const outside = tree({ "src/plugins/codex/package.json": JSON.stringify({ ...manifest, household: { ...manifest.household, provides: { harnesses: [{ name: "x", image: { context: "../elsewhere" } }] } } }) });
+    expect(() => pluginNames(outside)).toThrow("a harness's image.context is not a folder inside the plugin");
   });
 });
