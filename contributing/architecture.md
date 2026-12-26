@@ -1254,7 +1254,7 @@ refusals:
   holding a turn for over a minute is said in status and doctor (`SourceAccounts.held`: turn the plugin off and on).
 - **Gateway bindings (G1)**: a managed rule carries `binding` (`SourceAccounts.binding`: the workspace's revision, the
   plugin, the account and its own revision, the secret: stable across a sibling's change; one whose settled revision
-  can't be written is served nothing until the next). While a change of an account is under way (its revision `pending.`…
+  can't be written is served nothing until the next). While a change of an account is under way (its revision `pending:`…
 in the records, from before the plugin's call until its settled one is written), `SourceValues.outlook` serves it
 nothing at each request (`SourceAccounts.servable`), never trusting a binding cached at the last apply. `SourceValues.outlook` ends a rule of another binding (a waiter
   held across a rebind or a remade workspace), a value staged for another binding is never taken by an apply or written,

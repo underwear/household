@@ -86,7 +86,7 @@ export const INITIAL_REVISION = "0";
 export const newRevision = (): string => randomBytes(12).toString("base64url");
 
 /** What an account's revision starts with while a change of it is under way, or its settled one could not be written. */
-export const PENDING_PREFIX = "pending.";
+export const PENDING_PREFIX = "pending:";
 
 interface TrackRow { owner: string; source: string; house: string; created_at: number; revision: string }
 
