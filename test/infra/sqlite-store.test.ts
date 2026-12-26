@@ -535,6 +535,7 @@ test("a v23 database upgrades (W1): a name's only life starts its chat history a
   v23.run("DROP TABLE approvals"); // core's own (P2.2)
   v23.run("DROP TABLE approval_keys");
   v23.run("DROP TABLE inbox_incarnations"); // core's own (P5.5)
+  v23.run("ALTER TABLE messages DROP COLUMN inbox_generation"); // and its seventh step's column
   v23.run("PRAGMA user_version = 23");
   const newest = v23.query<{ key: number }, []>("SELECT MAX(id) AS key FROM chat_messages").get()!.key;
   const late = v23.query<{ record: number }, [string]>("SELECT record FROM chat_refs WHERE ref = ?").get("t.1.2")!.record;

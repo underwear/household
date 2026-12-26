@@ -142,6 +142,11 @@ const schemaOf = (db: Database) => db.query<SchemaRow, []>("SELECT type, name, t
 const ownerVersions = (db: Database) => db.query<{ owner: string; version: number }, []>("SELECT owner, version FROM owner_versions ORDER BY owner").all();
 const tables = (db: Database) => db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map(({ name }) => name);
 
+/** Core's seventh step's column on the history's `messages` (P5.5): left out where the history is compared, and checked apart. */
+const CORE_COLUMN = ", inbox_generation INTEGER)";
+const historyOnly = (rows: SchemaRow[]) => rows.map((row) => (row.type === "table" && row.name === "messages" && row.sql?.endsWith(CORE_COLUMN) ? { ...row, sql: `${row.sql.slice(0, -CORE_COLUMN.length)})` } : row));
+const historyRows = (rows: string[] | undefined) => (rows ?? []).map((row) => { const { inbox_generation: generation, ...rest } = JSON.parse(row) as Record<string, unknown>; expect(generation).toBeNull(); return JSON.stringify(rest); }).sort();
+
 /** Every row of every table, each table's rows in a stable order. */
 function contents(db: Database): Record<string, string[]> {
   return Object.fromEntries(tables(db).map((name) => [name, db.query<Record<string, unknown>, []>(`SELECT * FROM "${name}"`).all().map((row) => JSON.stringify(row, (_, value) => (value instanceof Uint8Array ? [...value] : value))).sort()]));
@@ -175,11 +180,14 @@ test("a database v0.15 left (user_version 24, with data) upgrades: nothing chang
   store.close();
   const upgraded = new Database(path);
   expect(upgraded.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
-  expect(schemaOf(upgraded).filter((row) => row.tbl_name !== "owner_versions" && !CORE_TABLES.includes(row.tbl_name))).toEqual(schema);
+  expect(schemaOf(upgraded).find((row) => row.name === "messages")?.sql).toEndWith(CORE_COLUMN);
+  expect(historyOnly(schemaOf(upgraded).filter((row) => row.tbl_name !== "owner_versions" && !CORE_TABLES.includes(row.tbl_name)))).toEqual(schema);
   const { owner_versions: versions, agents, approvals, approval_keys: keys, plugins, plugin_pending: pending, turn_targets: targets, turn_events_kept: kept, connector_bindings: bindings, connector_pending: forgets, source_houses: sourceHouses, inbox_incarnations: inboxes, ...rest } = contents(upgraded);
   // Core's sixth step's AUTOINCREMENT counter (none handed out: 0) is the one new row of `sqlite_sequence`.
   expect(rest.sqlite_sequence).toContain(JSON.stringify({ name: "inbox_incarnations", seq: 0 }));
   rest.sqlite_sequence = rest.sqlite_sequence!.filter((row) => row !== JSON.stringify({ name: "inbox_incarnations", seq: 0 }));
+  // Each message as it was, with core's seventh step's column empty (no generation: queued before they were kept).
+  rest.messages = historyRows(rest.messages);
   expect(rest).toEqual(data);
   expect([agents, approvals, keys, plugins, pending, targets, kept, bindings, forgets, sourceHouses, inboxes]).toEqual([[], [], [], [], [], [], [], [], [], [], []]);
   expect(versions).toEqual([JSON.stringify({ owner: "connector-host", version: CONNECTOR_HOST_MIGRATIONS.length }), JSON.stringify({ owner: "core", version: CORE_MIGRATIONS.length }), JSON.stringify({ owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length }), JSON.stringify({ owner: "source-host", version: SOURCE_HOST_MIGRATIONS.length })]);
@@ -195,7 +203,7 @@ test("a fresh database's schema is v0.15's plus owner_versions and core's own st
   // v0.15's trigger moving a cron run with its message's status: core's second step (F4) dropped it.
   const cronTrigger = (row: SchemaRow) => row.type === "trigger" && row.name === "cron_message_status";
   expect(schemaOf(old).filter(cronTrigger)).toHaveLength(1);
-  expect(schemaOf(fresh).filter((row) => row.tbl_name !== "owner_versions" && !CORE_TABLES.includes(row.tbl_name))).toEqual(schemaOf(old).filter((row) => !cronTrigger(row)));
+  expect(historyOnly(schemaOf(fresh).filter((row) => row.tbl_name !== "owner_versions" && !CORE_TABLES.includes(row.tbl_name)))).toEqual(schemaOf(old).filter((row) => !cronTrigger(row)));
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "owner_versions").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_owner_versions_1"], ["table", "owner_versions"]]);
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "agents").map(({ type, name }) => [type, name])).toEqual([["index", "agents_by_name"], ["index", "sqlite_autoindex_agents_1"], ["table", "agents"]]);
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "approvals" || row.tbl_name === "approval_keys").map(({ type, name }) => [type, name])).toEqual([
@@ -208,9 +216,11 @@ test("a fresh database's schema is v0.15's plus owner_versions and core's own st
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "connector_bindings" || row.tbl_name === "connector_pending").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_connector_bindings_1"], ["index", "sqlite_autoindex_connector_pending_1"], ["table", "connector_bindings"], ["table", "connector_pending"]]);
   // The bridge: core starts at 0 where the history ends; its first step (B15) made the agents' records, its second (F4)
   // dropped the cron trigger, its third (P2.2) made the stored approvals, its fourth (P2.5) their end's reason, its
-  // fifth (P2.7) moved the emails sent into them, its sixth (P5.5) made inboxes' incarnations.
+  // fifth (P2.7) moved the emails sent into them, its sixth (P5.5) made inboxes' incarnations, its seventh (P5.5) the
+  // generation a queued inbox event came from.
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "inbox_incarnations").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_inbox_incarnations_1"], ["table", "inbox_incarnations"]]);
-  expect(CORE_MIGRATIONS.length).toBe(6);
+  expect(schemaOf(fresh).find((row) => row.name === "messages")?.sql).toEndWith(CORE_COLUMN);
+  expect(CORE_MIGRATIONS.length).toBe(7);
   fresh.close();
   old.close();
 });

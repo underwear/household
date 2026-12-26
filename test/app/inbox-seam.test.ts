@@ -404,8 +404,8 @@ test("a draft's test: a mailbox at one of Household's ports refused before its h
   expect(hooks).toBe(0);
 });
 
-/** As a completed reload applies `inboxes` (the generations marked before its read). */
-const reloaded = (service: HouseInboxes, inboxes: HouseInbox[], mark = service.generationMark()) => service.applied([work(inboxes)], [work(inboxes)], mark);
+/** As a completed reload applies `inboxes` (what it could see of generations taken before its read). */
+const reloaded = (service: HouseInboxes, inboxes: HouseInbox[], read = service.readPoint()) => void service.applied([work(inboxes)], [work(inboxes)], read);
 
 test("once an inbox's removal is written, its old running config checks nothing more and keeps nothing; made again, it starts clean (GPT re-check 5, round 7)", async () => {
   const store = new SqliteStore(":memory:");
@@ -422,7 +422,7 @@ test("once an inbox's removal is written, its old running config checks nothing 
   service.tick();
   await Bun.sleep(20);
   expect(polls).toBe(1);
-  await expect(service.run("work", "feed")).rejects.toThrow("Inbox not found");
+  await expect(service.run("work", "feed")).rejects.toThrow("This inbox was just removed or made again");
   expect(store.get("house.inboxes.v1.work/feed")).toBeUndefined();
   // Made again under its id, then applied: it starts clean, checked at once.
   service.created("work", "feed");
@@ -491,9 +491,10 @@ test("the first reload after a restart retires what the config no longer has, fr
   const ownerAgain = new OwnerDestinations({ kv: second, resolve: async () => ["93.184.215.14"], own: () => [], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
   const after = new HouseInboxes(second, { post: async () => {}, pet: () => {} }, failing, () => 1_000_000, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: ownerAgain, kind: coreInboxKind, dialer: {} as OutboundDialer }) });
   // Its first reload marks, reads the config without it; "other" is made again through Household before it applies.
-  const mark = after.generationMark();
+  const read = after.readPoint();
+  const mark = read.mark;
   after.created("work", "other");
-  reloaded(after, [], mark);
+  reloaded(after, [], read);
   expect([second.inboxGeneration("work", "feed"), second.get("house.inboxes.v1.work/feed"), second.get("destinations.v1.inbox:work/feed")]).toEqual([undefined, undefined, undefined]);
   expect(second.get("destinations.v1.inbox:work/gone")).toBeUndefined();
   expect(second.inboxGeneration("work", "other")).toBeGreaterThan(mark);
@@ -537,4 +538,48 @@ test("removed through Household, an old check fails, the reload fails, Household
   expect([status.failures, status.error, status.nextCheck, status.problemSince]).toEqual([0, undefined, 0, undefined]);
   await after.stop();
   second.close();
+});
+
+test("the old running inbox, bound to the generation its read could see, checks nothing once its id is made again, whether its entry came before or by a read from before the removal (GPT round 8)", async () => {
+  for (const variant of ["running entry", "stale read applied after"] as const) {
+    const store = new SqliteStore(":memory:");
+    let polls = 0;
+    const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], intervalSeconds: 60, source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+    const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { polls++; throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
+    reloaded(service, [feed]);
+    // A reload reads the config before the removal (its read point taken), and applies after the inbox was made again.
+    const stale = service.readPoint();
+    service.removed("work", "feed");
+    service.created("work", "feed");
+    if (variant === "stale read applied after") reloaded(service, [feed], stale);
+    service.tick();
+    await Bun.sleep(20);
+    expect([variant, polls]).toEqual([variant, 0]);
+    await expect(service.run("work", "feed")).rejects.toThrow("This inbox was just removed or made again");
+    expect(store.get("house.inboxes.v1.work/feed")).toBeUndefined();
+    // Its own reload binds the new one: checked, its failure its own.
+    reloaded(service, [{ ...feed, title: "Feed again" }]);
+    await service.run("work", "feed");
+    expect([polls, JSON.parse(store.get("house.inboxes.v1.work/feed")!).failures]).toEqual([1, 1]);
+    await service.stop();
+  }
+});
+
+test("a cleanup keeps what the config as written now has, read under its lock: a record with no incarnation for an inbox put back by hand (GPT round 8)", async () => {
+  const store = new SqliteStore(":memory:");
+  const owner = new OwnerDestinations({ kv: store, resolve: async () => ["93.184.215.14"], own: () => [], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: {} as OutboundDialer });
+  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+  let written: House[] = [work([feed])];
+  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => 1_000_000, undefined, KEY, undefined, undefined, { destinations, current: async (work) => work(written) });
+  await destinations.save("work", feed);
+  expect(store.inboxGeneration("work", "feed")).toBeUndefined();
+  // A reload read the config without it; as it applies, the config as written has it (put back by hand): kept.
+  await service.applied([work([])], [work([])], service.readPoint());
+  expect(store.get("destinations.v1.inbox:work/feed")).toBeDefined();
+  // Not there now either: it goes.
+  written = [work([])];
+  await service.applied([work([])], [work([])], service.readPoint());
+  expect(store.get("destinations.v1.inbox:work/feed")).toBeUndefined();
+  await service.stop();
 });

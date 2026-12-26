@@ -1426,7 +1426,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           if (deps.inboxDestinations && (!candidate.success || !deps.inboxDestinations.sameReach(house!, candidate.data, parsed.data))) throw new HouseholdError("This inbox changed while it was saved: save it again");
           deps.houseInboxes!.assertChange(house!, parsed.data);
           return parsed.data;
-        } }, false, { beforeWrite: () => staged?.commit() });
+        } }, false, { beforeWrite: () => {
+          // Its incarnation first (one it has, or a new one for an inbox added by hand no reload gave one yet): a reload
+          // that could not see this save then retires nothing of it, its address's record included.
+          deps.houseInboxes!.saved(house!, name!);
+          staged?.commit();
+        } });
         return withDestination(await written(household, house!, `updated inbox ${name}`), staged?.view);
       });
     }],
@@ -1444,7 +1449,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           if (!current) throw new NotFoundError("Inbox not found");
           if (enabled && deps.inboxDestinations && !deps.inboxDestinations.sameReach(house!, saved, current)) throw new HouseholdError("This inbox changed while it was saved: save it again");
           return { ...current, enabled };
-        } }, false, { beforeWrite: () => staged?.commit() });
+        } }, false, { beforeWrite: () => {
+          // As an edit: its incarnation first, then its address's record.
+          deps.houseInboxes!.saved(house!, name!);
+          staged?.commit();
+        } });
         return withDestination(await written(household, house!, `${enabled ? "resumed" : "paused"} inbox ${name}`), staged?.view);
       });
     }],

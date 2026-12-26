@@ -24,15 +24,16 @@ test("an inbox's state is written only while its generation is live; a retiremen
   expect(store.ensureInboxGeneration("work", "feed")).toBe(first);
   expect(store.saveInboxState("work", "feed", first, "{\"failures\":1}")).toBe(true);
   const mark = store.inboxGenerationMark();
-  const second = store.newInboxGeneration("work", "feed");
+  const { generation: second, ended } = store.newInboxGeneration("work", "feed");
+  expect(ended).toBe(first);
   expect(second).toBeGreaterThan(mark);
   expect(store.get(KEY("work", "feed"))).toBeUndefined();
   expect(store.saveInboxState("work", "feed", first, "{\"failures\":2}")).toBe(false);
   expect(store.get(KEY("work", "feed"))).toBeUndefined();
-  expect(store.retireInbox("work", "feed", mark)).toBe(false);
+  expect(store.retireInbox("work", "feed", mark)).toBeUndefined();
   expect(store.inboxGeneration("work", "feed")).toBe(second);
   store.saveInboxState("work", "feed", second, "{}");
-  expect(store.retireInbox("work", "feed", second)).toBe(true);
+  expect(store.retireInbox("work", "feed", second)).toBe(second);
   expect([store.inboxGeneration("work", "feed"), store.get(KEY("work", "feed"))]).toEqual([undefined, undefined]);
   // Never handed out again.
   expect(store.ensureInboxGeneration("work", "feed")).toBeGreaterThan(second);

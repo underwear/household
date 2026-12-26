@@ -871,7 +871,13 @@ const inboxIncarnations = `CREATE TABLE inbox_incarnations (generation INTEGER P
     FROM (SELECT substr(key, 18) AS rest FROM state WHERE substr(key, 1, 17) = 'house.inboxes.v1.' ORDER BY key)
     WHERE instr(rest, '/') > 1 AND length(rest) > instr(rest, '/');`;
 
-export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords, approvalEndReason, mailSendsFromRecords, inboxIncarnations];
+/**
+ * Core's step 7 (P5.5): the inbox generation an inbox event queued for a bot came from. NULL for every other message,
+ * and for an inbox event queued before (withdrawn at the first retirement of its inbox's id).
+ */
+const inboxMessageGeneration = "ALTER TABLE messages ADD COLUMN inbox_generation INTEGER;";
+
+export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords, approvalEndReason, mailSendsFromRecords, inboxIncarnations, inboxMessageGeneration];
 
 /** Household's own owner: required (no database opens without it). */
 export const coreMigrations = (): OwnerMigrations => ({ owner: CORE_OWNER, migrations: CORE_MIGRATIONS, required: true });

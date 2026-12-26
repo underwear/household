@@ -32,7 +32,7 @@ import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
 import { keptConnectorKinds, legacyConnectorKey } from "../core/connector-lists";
 import { FeatureRegistry } from "../core/house-features";
-import { inboxStillFor } from "../core/house-inboxes";
+import { inboxOfQueued, inboxStillFor, queuedInboxGone } from "../core/house-inboxes";
 import { endedWords } from "./owner-requests";
 import type { FolderIdentities } from "../infra/microsandbox-paths";
 import type { MsbReach } from "../infra/microsandbox-isolation";
@@ -961,6 +961,8 @@ export async function startDaemon(deps: DaemonDeps) {
     incarnationOf: (house, pet) => records.incarnations.current(house, pet)?.id,
     // A refused message may be a harness gone from its VM: looked at now rather than at the next minute's look.
     refused: (house, pet) => harnessWatch?.nudge(house, pet),
+    // An inbox event of an incarnation no longer live (its inbox removed or made again since) is never given.
+    gone: (house, message) => queuedInboxGone(message, (inbox) => records.inboxGeneration(house, inbox)),
   });
   /** Each workspace's shared skills' lock: the admin's writes take it, and so does a backup's copy of them. */
   const skillLocks = new HomeLocks();
@@ -1224,7 +1226,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // An adoption keeps a class only while the config as it is now holds that destination (under its lock, as saves).
     current: (work) => config.withCurrent((household) => work(household.houses)),
   });
-  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
+  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at, generation) => chat.deliverInbox(h, i, p, e, at, generation) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
     live: active.incarnation,
@@ -1237,6 +1239,13 @@ export async function startDaemon(deps: DaemonDeps) {
     destinations: inboxDestinations,
     // The kinds the plugins on provide (p5-design.md §3.7 b): their sources read through the same seam.
     plugins: () => plugins.inboxProviders(),
+    // A cleanup re-reads the config as written now, under its lock, before it deletes anything of an inbox.
+    current: (work) => config.withCurrent((household) => work(household.houses)),
+    // A generation ended: its events (and those queued before generations were kept) leave the bots' mailboxes now.
+    withdrawn: (house, name, ended) => {
+      const count = delivery.withdrawAll(house, (message) => message.origin === "inbox" && inboxOfQueued(message.ref) === name && (message.inboxGeneration === undefined || message.inboxGeneration === ended));
+      if (count) events.info(`workspace ${house}: ${count} queued event(s) of inbox ${name} withdrawn: it was removed or made again`);
+    },
   });
   /**
    * Whether a bot may get a scheduled turn (p5-design.md §3.4 `ready`), one predicate for core's scheduled tasks and
@@ -2592,8 +2601,8 @@ export async function startDaemon(deps: DaemonDeps) {
       const before = new Set(deletions.active().map((intent) => intent.id));
       readCount++;
       const readAt = sourceAccounts.readMark();
-      // Every inbox incarnation handed out by now is one this read can see: only those its end may retire (`applied`).
-      const inboxGenerationsRead = houseInboxes.generationMark();
+      // The inbox incarnations this read can see: what its entries are bound to, and all its end may retire (`applied`).
+      const inboxGenerationsRead = houseInboxes.readPoint();
       let { household: written, digest } = await config.loadWithDigest();
       // The workspaces as read now: one gone since the last look marks its sources' accounts gone (an account added
       // since the read began is judged at the next look).
@@ -2806,7 +2815,7 @@ export async function startDaemon(deps: DaemonDeps) {
         houseInboxes.setHouses(settled(running(houses)).map((house) => {
           const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
-        }));
+        }), inboxGenerationsRead);
         withdrawInboxEvents(settled(running(houses)));
         // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile.
         houseInboxes.setPaused(pausedInboxes(recovering));
@@ -2863,7 +2872,7 @@ export async function startDaemon(deps: DaemonDeps) {
         // A recovering workspace's bots keep theirs, unchecked, until this reload completes (judged at its end).
         if (recovering.has(house)) return true;
         const found = houses.find((each) => each.name === house);
-        return !!found && inboxStillFor(found, pet, message.ref);
+        return !!found && inboxStillFor(found, pet, message.ref) && !queuedInboxGone(message, (inbox) => records.inboxGeneration(house, inbox));
       } });
       // A paused workspace keeps its channels as configured, but only its web chat opens (built in, on this host): its
       // owner reads its history and writes there, what they write kept for its bots, which wait as any that can't run.
@@ -2940,7 +2949,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // Complete: nothing of this reload is awaited from here. Its inboxes run as configured, a recovered workspace's
       // too, and what its config no longer has for a bot is withdrawn, before anything is flushed to them (`resume`).
       // Applied: the inboxes it no longer has retired, with what was kept for them meanwhile (`HouseInboxes.applied`).
-      houseInboxes.applied(running(houses), written.houses, inboxGenerationsRead);
+      void houseInboxes.applied(running(houses), written.houses, inboxGenerationsRead).catch((error: unknown) => events.error(`inboxes: what was kept of removed inboxes could not be cleaned up now (${error instanceof Error ? error.message : "error"}); the next reload tries again`));
       houseInboxes.setPaused(pausedInboxes(holding));
       withdrawInboxEvents(running(houses));
       // Their owner destinations, each one no record stands for classified as if saved now (§3.6: at the upgrade, after a

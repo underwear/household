@@ -89,7 +89,9 @@ export interface InboxSeamDeps {
   /** Inboxes' owner destinations: core's kinds' requests go to them screened and pinned. None: unscreened (a unit test of the seam). */
   destinations?: InboxDestinations;
   /** Where events go once core has checked them: the post into the channel's inbox place, the delivery to a bot (`Chat`). */
-  deliver: { post(house: string, inbox: HouseInbox, item: InboxItem): Promise<void>; pet(house: string, inbox: HouseInbox, pet: string, item: InboxItem, receivedAt?: string): void };
+  deliver: { post(house: string, inbox: HouseInbox, item: InboxItem): Promise<void>; pet(house: string, inbox: HouseInbox, pet: string, item: InboxItem, receivedAt?: string, generation?: number): void };
+  /** The inbox's live incarnation (`InboxIncarnationStore`): what a delivery given none is of. None: no generations here. */
+  generationOf?(house: string, name: string): number | undefined;
   /** This install's key (`installKey`): what keys an inbox's own secret (`alertScope`), never given to a provider. */
   key: Uint8Array;
   /** Subscribers by incarnation (D-37): an audience is a subscriber whose incarnation, as the config was taken, is live now. None: every subscriber. */
@@ -354,11 +356,12 @@ export class InboxSeam {
    * in the owner's config, not quiet, at its incarnation as the config was taken, still live (D-37). The sender, its
    * trust (`guest`), `relayed` and the frame are the delivery's (`Chat.deliverInbox`), never the consumer's.
    */
-  deliverItem(house: string, name: string, pet: string, item: unknown, receivedAt?: string, delivery?: HouseInbox["delivery"]): void {
+  /** `generation`: the inbox's incarnation the item came from (core's consumer: its check's); none: the live one now. */
+  deliverItem(house: string, name: string, pet: string, item: unknown, receivedAt?: string, delivery?: HouseInbox["delivery"], generation?: number): void {
     const inbox = this.readable(house, name);
     if (!inbox.pets.includes(pet) || inbox.quiet.includes(pet) || !this.admits(house, pet)) throw new HouseholdError(`${pet} is not an audience of this inbox now`);
     if (!this.houses.find((each) => each.name === house)?.pets.some((each) => each.name === pet)) throw new HouseholdError(`${pet} is not a bot of this workspace`);
     if (receivedAt !== undefined && (typeof receivedAt !== "string" || Number.isNaN(Date.parse(receivedAt)) || receivedAt.length > 40)) throw new HouseholdError("receivedAt is a time");
-    this.deps.deliver.pet(house, { ...inbox, delivery: delivery ?? inbox.delivery }, pet, this.item(inbox, item), receivedAt);
+    this.deps.deliver.pet(house, { ...inbox, delivery: delivery ?? inbox.delivery }, pet, this.item(inbox, item), receivedAt, generation ?? this.deps.generationOf?.(house, name));
   }
 }

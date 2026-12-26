@@ -110,6 +110,11 @@ export interface DeliveryOptions {
   incarnationOf?: (house: string, pet: string) => string | undefined;
   /** A message to the bot was refused and kept to retry (its harness not ready for input, say): whoever watches its harness looks. */
   refused?: (house: string, pet: string) => void;
+  /**
+   * Whether a queued message is no longer to be given at all (an inbox event whose inbox's incarnation is no longer
+   * live): checked as it is about to go, and then withdrawn (`rejected`) instead. None: every one goes.
+   */
+  gone?: (house: string, message: Message) => boolean;
 }
 
 /**
@@ -202,7 +207,9 @@ export class Delivery {
     this.botErrors = options.botErrors ?? botErrorsOf(failureLog((text) => options.events.error(text)));
     this.incarnationOf = options.incarnationOf ?? (() => undefined);
     this.refused = options.refused ?? (() => {});
+    this.gone = options.gone ?? (() => false);
   }
+  private readonly gone: (house: string, message: Message) => boolean;
 
   /**
    * Bots a backup has frozen for the copy of a home they write (`pauseForBackup`), each with what its thaw resolves: no
@@ -681,6 +688,14 @@ export class Delivery {
     // What waited behind them may go now.
     if (taken.length) void this.flush(house, pet);
     return taken.length;
+  }
+
+  /** `withdraw` for every bot of `house` with a mailbox or a stored queue here. How many in all. */
+  withdrawAll(house: string, match: (message: Message) => boolean): number {
+    const pets = new Set([...this.boxes.keys(), ...this.waiting.keys()].filter((name) => name.startsWith(`${house}/`)).map((name) => name.slice(house.length + 1)));
+    let count = 0;
+    for (const pet of pets) count += this.withdraw(house, pet, match);
+    return count;
   }
 
   /**
@@ -1554,6 +1569,12 @@ export class Delivery {
         // Picked before the probe, the quiet wait or the files: one withdrawn meanwhile, or of an origin held meanwhile,
         // is not sent (pick again: a held one is passed over, and stays queued).
         if (!box.inbox.holds(next.messages) || box.inbox.masks(next.messages)) continue;
+        // One no longer to be given at all (its inbox removed or made again since it was queued): withdrawn, pick again.
+        const gone = next.messages.filter((message) => this.gone(house, message));
+        if (gone.length) {
+          for (const message of box.inbox.withdraw((queued) => gone.some(({ id }) => id === queued.id))) this.mark(message, "rejected");
+          continue;
+        }
         const messages = next.messages as [Message, ...Message[]];
         box.sending = messages;
         const zone = this.timezone?.();

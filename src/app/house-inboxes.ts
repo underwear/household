@@ -18,6 +18,19 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
 const empty = (fingerprint: string): InboxState => ({ fingerprint, initialized: false, seen: [], pending: [], recent: [], nextCheck: 0, failures: 0 });
 const stateKey = (house: string, name: string) => `house.inboxes.v1.${house}/${name}`;
 
+/** What a reload's read could see of inboxes' incarnations (`HouseInboxes.readPoint`), taken just before it. */
+export interface InboxRead { mark: number; generations: ReadonlyMap<string, number> }
+
+/** The rest of `HouseInboxes`' collaborators. */
+export interface InboxOptions {
+  destinations?: InboxDestinations;
+  plugins?: () => ReadonlyMap<string, SourceProvider>;
+  /** `work` with the workspaces as the config is written now, under its lock (`ConfigStore.withCurrent`). None: the reload's own read. */
+  current?<T>(work: (houses: readonly House[]) => T): Promise<T>;
+  /** A generation of inbox `name` ended (`ended`; none: only events from before generations were kept): its events queued in bots' mailboxes go. */
+  withdrawn?(house: string, name: string, ended: number | undefined): void;
+}
+
 /** One host poller per mailbox. Persist source progress and pending delivery before any chat/VM work. */
 /** An inbox's hold of its bot's lock: the source it holds it for; who it has waited a while for; its letting go once held. */
 interface Lease {
@@ -50,7 +63,7 @@ export class HouseInboxes {
     /** Where events go once core's seam has checked them (`InboxSeam`): the channel's inbox place, a bot. */
     deliver: {
       post(house: string, inbox: HouseInbox, item: InboxItem): Promise<void>;
-      pet(house: string, inbox: HouseInbox, pet: string, item: InboxItem, receivedAt?: string): void;
+      pet(house: string, inbox: HouseInbox, pet: string, item: InboxItem, receivedAt?: string, generation?: number): void;
     },
     /** Core's own kinds' pollers: the seam's providers of today's kinds (`coreProviders`). */
     poll: Poller = pollInbox,
@@ -76,10 +89,12 @@ export class HouseInboxes {
      * The rest of the seam (p5-design.md §3.7): inboxes' owner destinations (core's kinds' requests screened and pinned
      * to them) and the active plugins' source providers. None: unscreened, core's kinds alone (a unit test).
      */
-    options: { destinations?: InboxDestinations; plugins?: () => ReadonlyMap<string, SourceProvider> } = {},
+    options: InboxOptions = {},
   ) {
+    this.current = options.current;
+    this.withdrawn = options.withdrawn;
     this.seam = new InboxSeam({
-      core: coreProviders(poll), deliver, key,
+      core: coreProviders(poll), deliver, key, generationOf: (house, name) => this.store.inboxGeneration(house, name),
       ...(incarnations ? { incarnations } : {}), ...(hold ? { hold } : {}),
       ...(options.destinations ? { destinations: options.destinations } : {}), ...(options.plugins ? { plugins: options.plugins } : {}),
     });
@@ -115,42 +130,74 @@ export class HouseInboxes {
   pausedReason(house: string): string | undefined {
     return this.houses.some(h => h.name === house) ? undefined : this.pausedHouses.get(house)?.reason;
   }
+  /** The config as written now, under its lock (`ConfigStore.withCurrent`): what a cleanup checks before it deletes. */
+  private readonly current?: InboxOptions["current"];
+  /** Told each generation retired (or replaced), so the bots' mailboxes give none of its events still queued. */
+  private readonly withdrawn?: InboxOptions["withdrawn"];
   /**
-   * A completed reload: its running workspaces set (`setHouses`), and every inbox incarnation the config it read
-   * (`configured`: every workspace in it, paused ones too) no longer has retired, with its state and its destination's
-   * record, but only one handed out by the time it read that config (`mark`: `generationMark()` taken before the read).
-   * An inbox made since (a new generation, higher) is never one a reload that could not see it removes. The first
-   * reload after a restart does the same, from what is stored alone: nothing of this is kept in memory.
+   * The incarnation each running inbox entry is of, by inbox: the one the read that produced the entry could see
+   * (`setHouses`' `read`). A check of an entry goes by it alone, never by the latest of its id: one whose generation is no
+   * longer live (removed, made again since) is not checked, and saves nothing. 0: none (stale from the start).
    */
-  applied(houses: House[], configured: readonly House[], mark: number): void {
-    this.setHouses(houses);
-    const has = (house: string, name: string) => configured.some((each) => each.name === house && (each.inboxes ?? []).some((inbox) => inbox.name === name));
-    for (const { house, inbox, generation } of this.store.inboxGenerations()) {
-      if (generation <= mark && !has(house, inbox)) this.retire(house, inbox, mark);
-    }
-    // A destination's record for an inbox the config no longer has and no incarnation stands for (one removed before
-    // incarnations were kept): no newer one exists (one made gets its generation before its record), so it goes too.
-    for (const { house, name } of this.seam.recorded()) {
-      if (!has(house, name) && this.store.inboxGeneration(house, name) === undefined) this.seam.retired(house, name);
-    }
-  }
-  /** What a reload takes just before it reads the config (`applied`'s mark): the highest inbox generation handed out yet. */
-  generationMark(): number { return this.store.inboxGenerationMark(); }
+  private bound = new Map<string, number>();
   /**
-   * Inbox `name`'s incarnation retired, if it is at most `atMost`: its state with it (one transaction), its check under
-   * way stopped (what it would save then is no live generation's, so nothing is written), its destination's record gone.
+   * What a reload takes just before it reads the config: the highest generation handed out yet and every live one. The
+   * entries that read produces are bound by it (`setHouses`), and its end retires only what it could see (`applied`).
+   */
+  readPoint(): InboxRead {
+    return { mark: this.store.inboxGenerationMark(), generations: new Map(this.store.inboxGenerations().map(({ house, inbox, generation }) => [stateKey(house, inbox), generation])) };
+  }
+  /**
+   * A completed reload: its running workspaces set (`setHouses`, bound by `read`), and every inbox incarnation the
+   * config it read (`configured`: every workspace in it, paused ones too) no longer has retired, with its state, its
+   * queued events and its destination's record, but only one handed out by the time it read that config (`read.mark`):
+   * an inbox made since is never one a reload that could not see it removes. Before anything is deleted, the config as
+   * written now is read again under its lock (`current`): an id it has now (put back by hand, saved since) keeps all
+   * of it. The first reload after a restart does the same, from what is stored alone.
+   */
+  applied(houses: House[], configured: readonly House[], read: InboxRead): Promise<void> {
+    this.setHouses(houses, read);
+    const has = (list: readonly House[], house: string, name: string) => list.some((each) => each.name === house && (each.inboxes ?? []).some((inbox) => inbox.name === name));
+    const clean = (now: readonly House[]) => {
+      for (const { house, inbox, generation } of this.store.inboxGenerations()) {
+        if (generation <= read.mark && !has(configured, house, inbox) && !has(now, house, inbox)) this.retire(house, inbox, read.mark);
+      }
+      // A destination's record for an inbox the config no longer has and no incarnation stands for (one removed before
+      // incarnations were kept): no newer one exists (one made gets its generation before its record), so it goes too.
+      for (const { house, name } of this.seam.recorded()) {
+        if (!has(configured, house, name) && !has(now, house, name) && this.store.inboxGeneration(house, name) === undefined) this.seam.retired(house, name);
+      }
+    };
+    if (!this.current) { clean(configured); return Promise.resolve(); }
+    return this.current((now) => clean(now));
+  }
+  /**
+   * Inbox `name`'s incarnation retired, if it is at most `atMost`: its state and its events queued for bots with it (one
+   * transaction), its check under way stopped (what it would save then is no live generation's, so nothing is written),
+   * its destination's record gone, and the bots' mailboxes told (`withdrawn`).
    */
   private retire(house: string, name: string, atMost: number): void {
-    if (!this.store.retireInbox(house, name, atMost)) return;
+    const ended = this.store.retireInbox(house, name, atMost);
+    if (ended === undefined) return;
     this.active.get(stateKey(house, name))?.abort();
     this.seam.retired(house, name);
+    this.withdrawn?.(house, name, ended);
   }
   /**
    * The owner made inbox `name` (called inside the config's locked edit, just before it is written): a new incarnation,
-   * whatever was kept under its id before gone. It starts clean, and nothing an older one still does reaches it.
+   * whatever was kept under its id before gone (its events queued for bots too). It starts clean, and nothing an older
+   * one still does reaches it.
    */
   created(house: string, name: string): void {
-    this.store.newInboxGeneration(house, name);
+    const { ended } = this.store.newInboxGeneration(house, name);
+    this.withdrawn?.(house, name, ended);
+  }
+  /**
+   * The owner saves inbox `name` (an edit, a resume: called inside the config's locked edit, before its destination's
+   * record is kept): it has a live incarnation from now on, the one it had if any.
+   */
+  saved(house: string, name: string): void {
+    this.store.ensureInboxGeneration(house, name);
   }
   /**
    * The owner's removal of inbox `name` was written (called under the config's lock): its incarnation retired now, so
@@ -159,11 +206,27 @@ export class HouseInboxes {
   removed(house: string, name: string): void {
     try { this.retire(house, name, Number.MAX_SAFE_INTEGER); } catch { /* the next completed reload retires it */ }
   }
-  setHouses(houses: House[]) {
+  /** Whether inbox `key`'s running entry is of its live incarnation (`bound`): only then is it checked, and saves. */
+  private boundLive(house: string, name: string): number | undefined {
+    const generation = this.bound.get(stateKey(house, name));
+    return generation !== undefined && generation !== 0 && this.store.inboxGeneration(house, name) === generation ? generation : undefined;
+  }
+  /**
+   * The running workspaces, as read at `read` (`readPoint`, taken just before that read; none: read now). Each entry is
+   * bound to the generation that read could see: the one live then; else, for an id that had none (added by hand, or
+   * before generations were kept), a new one, unless one was handed out after the read (made through Household since:
+   * that is not this entry's, which then is checked no more). One live then and retired since stays bound to it.
+   */
+  setHouses(houses: House[], read: InboxRead = this.readPoint()) {
     this.houses = houses;
-    // Each inbox a config read names gets an incarnation if it has none live (one added by hand, or before they were
-    // kept): its state as kept stays its. One made through Household has its own already (`created`).
-    for (const house of houses) for (const inbox of house.inboxes ?? []) this.store.ensureInboxGeneration(house.name, inbox.name);
+    this.bound = new Map(houses.flatMap((house) => (house.inboxes ?? []).map((inbox) => {
+      const key = stateKey(house.name, inbox.name);
+      const seen = read.generations.get(key);
+      if (seen !== undefined) return [key, seen] as const;
+      const live = this.store.inboxGeneration(house.name, inbox.name);
+      if (live === undefined) return [key, this.store.ensureInboxGeneration(house.name, inbox.name)] as const;
+      return [key, live <= read.mark ? live : 0] as const;
+    })));
     // Bound to who they are now. A bot held back (its name's earlier deletion still under way) has no incarnation yet:
     // what is polled meanwhile is not delivered to it (it gets the events that come after it is placed).
     this.seam.setHouses(houses);
@@ -362,8 +425,8 @@ export class HouseInboxes {
       if (this.active.size >= 4) return;
       // One waiting for its bot (another reader holds it) is not checked meanwhile: no error, no backoff.
       // One whose kind's provider is off is not checked meanwhile either: its state and pending events wait for it.
-      // One with no live incarnation (its removal written, its reload not yet applied) is not checked.
-      if (!this.blocked.has(stateKey(house.name, inbox.name)) && inbox.enabled && this.store.inboxGeneration(house.name, inbox.name) !== undefined && this.seam.available(inbox) && this.mayRead(stateKey(house.name, inbox.name), inbox.source) && this.state(house.name, inbox).nextCheck <= this.now() && !this.active.has(stateKey(house.name, inbox.name))) void this.run(house.name, inbox.name).catch(() => {});
+      // One whose entry is of no live incarnation (removed, or made again since its read) is not checked.
+      if (!this.blocked.has(stateKey(house.name, inbox.name)) && inbox.enabled && this.boundLive(house.name, inbox.name) !== undefined && this.seam.available(inbox) && this.mayRead(stateKey(house.name, inbox.name), inbox.source) && this.state(house.name, inbox).nextCheck <= this.now() && !this.active.has(stateKey(house.name, inbox.name))) void this.run(house.name, inbox.name).catch(() => {});
     }
   }
   async run(house: string, name: string) {
@@ -379,9 +442,9 @@ export class HouseInboxes {
     if (this.active.has(key)) throw new HouseholdError("This inbox is already being checked");
     if (this.active.size >= 4) throw new HouseholdError("Other inboxes are being checked; try again shortly");
     if (!this.mayRead(key, inbox.source)) throw new HouseholdError(this.waiting(key).waiting ? `This inbox is ${this.waiting(key).waiting}` : "This inbox waits for its bot, which another part of this Household still reads");
-    // The incarnation this check is of: everything it saves goes to that one alone, never to one made after it.
-    const generation = this.store.inboxGeneration(house, name);
-    if (generation === undefined) throw new HouseholdError("Inbox not found");
+    // The incarnation this entry is of (its read's): everything it saves goes to that one alone, never to one made after.
+    const generation = this.boundLive(house, name);
+    if (generation === undefined) throw new HouseholdError("This inbox was just removed or made again: it is checked once that is applied");
     const state = this.state(house, inbox);
     // What masks its failure's words, taken while its kind is described (its provider may stop while this runs).
     const masks = this.masksOf(inbox);
@@ -394,6 +457,8 @@ export class HouseInboxes {
     const save = () => { this.store.saveInboxState(house, name, generation, JSON.stringify(state)); };
     const current = () => {
       controller.signal.throwIfAborted();
+      // Its incarnation no longer live (removed, made again): nothing more of it goes out.
+      if (this.boundLive(house, name) !== generation) throw new Error("Inbox removed or made again during poll");
       const current = this.config(house, name);
       if (JSON.stringify(current) !== JSON.stringify(inbox)) throw new Error("Inbox changed during poll");
     };
@@ -401,7 +466,7 @@ export class HouseInboxes {
       state.lastCheck = new Date(this.now()).toISOString();
       save();
       // Drain first: a failed channel cannot consume unbounded source pages.
-      await this.drain(house, inbox, state, save, current);
+      await this.drain(house, inbox, state, save, current, generation);
       current();
       // A source that reads a messenger's bot reads it only while the inbox holds the bot's lock (`lease`).
       // Every read of a bot under its lock, held for this very source: none without it, ever.
@@ -440,7 +505,7 @@ export class HouseInboxes {
       state.initialized = true;
       state.lastSuccess = new Date(this.now()).toISOString();
       save();
-      await this.drain(house, inbox, state, save, current);
+      await this.drain(house, inbox, state, save, current, generation);
       if (state.incident) this.notifyProblem(house, inbox, state, "recovered");
       state.error = undefined;
       state.failures = 0;
@@ -468,7 +533,7 @@ export class HouseInboxes {
         // A broken channel post must not prevent subscribed pets learning about the outage.
         if (!controller.signal.aborted && state.notifications?.length) {
           const notices = { ...state, pending: state.notifications, recent: [] };
-          try { await this.drain(house, inbox, notices, save, current); } catch { /* durable retry on next check */ }
+          try { await this.drain(house, inbox, notices, save, current, generation); } catch { /* durable retry on next check */ }
         }
       } finally {
         this.active.delete(key);
@@ -507,7 +572,7 @@ export class HouseInboxes {
     };
     (state.notifications ??= []).push({ item, channel: inbox.channel, pets: this.audience(house, inbox.pets), delivery: "silent", receivedAt: at, delivered: [] });
   }
-  private async drain(house: string, inbox: HouseInbox, state: InboxState, save: () => void, current: () => void) {
+  private async drain(house: string, inbox: HouseInbox, state: InboxState, save: () => void, current: () => void, generation?: number) {
     while (state.pending.length) {
       current();
       const pending = state.pending[0]!;
@@ -527,7 +592,7 @@ export class HouseInboxes {
         const configured = this.houses.find(h => h.name === house)?.pets.find(p => p.name === pet);
         if (!configured) { pending.delivered.push(pet); save(); continue; }
         // Through core's seam too: the audience checked again there (subscribed, not quiet, its incarnation live).
-        this.seam.deliverItem(house, inbox.name, pet, pending.item, pending.receivedAt ?? state.recent.find(e => e.id === pending.item.id)?.at, pending.delivery ?? "announce");
+        this.seam.deliverItem(house, inbox.name, pet, pending.item, pending.receivedAt ?? state.recent.find(e => e.id === pending.item.id)?.at, pending.delivery ?? "announce", generation);
         pending.delivered.push(pet); save();
       }
       const recent = state.recent.find(i => i.id === pending.item.id);

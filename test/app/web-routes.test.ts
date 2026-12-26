@@ -2298,7 +2298,12 @@ test("a write's apply is asked whatever its log line does: a log that refuses it
   } finally { refusing.mockRestore(); }
 });
 
-test("a reload that read a hand deletion and applies after the same id was made again through Household leaves the new inbox's saved address alone, through adoption (GPT round 7)", async () => {
+/**
+ * A workspace's inboxes as the daemon has them (their retirement forgets their destination's record, a cleanup re-reads
+ * the config under its lock), its reloads one at a time (`reload`: the read point taken, the config read, then, once its
+ * gate opens, applied and its destinations adopted), and a resolver answering `table`.
+ */
+async function inboxRig() {
   const { InboxDestinations } = await import("../../src/app/inbox-destinations");
   const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
   const { PortBook } = await import("../../src/app/plugin-host");
@@ -2307,17 +2312,15 @@ test("a reload that read a hand deletion and applies after the same id was made 
   const table: Record<string, string[]> = { "grafana.lan": ["192.168.1.30"] };
   const owner = new OwnerDestinations({ kv, resolve: async (host) => table[host] ?? [], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
   let config!: ConfigStore;
-  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } }, current: (work) => config.withCurrent((household) => work(household.houses)) });
-  // As the daemon has it: the inboxes' retirement forgets their destination's record.
-  const inboxes = new HouseInboxes(kv, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { destinations: inboxDestinations });
-  // As the daemon reloads, one at a time: the generations handed out marked, the config read, then (once let go)
-  // applied, retiring what it no longer has, and its destinations adopted.
+  const current = <T,>(work: (houses: readonly House[]) => T) => config.withCurrent((household) => work(household.houses));
+  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } }, current });
+  const inboxes = new HouseInboxes(kv, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { destinations: inboxDestinations, current });
   let queue: Promise<void> = Promise.resolve();
   const reload = (gate: Promise<void> = Promise.resolve()) => (queue = queue.then(async () => {
-    const mark = inboxes.generationMark();
+    const read = inboxes.readPoint();
     const { houses } = await config.load();
     await gate;
-    inboxes.applied(houses, houses, mark);
+    await inboxes.applied(houses, houses, read);
     await inboxDestinations.adopt(houses);
   }));
   const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, (_api, store) => {
@@ -2325,26 +2328,88 @@ test("a reload that read a hand deletion and applies after the same id was made 
     return { inboxDestinations, houseInboxes: inboxes, applyWaitMs: 50, apply: () => reload() };
   });
   await s.signIn();
-  const path = "/api/houses/work/inboxes";
-  const body = { name: "graf", title: "Graf", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "http://grafana.lan:3000/feed" } };
+  /** A reload held after its read, until `release`. */
+  const held = async () => {
+    let release!: () => void;
+    const done = reload(new Promise<void>((resolve) => { release = resolve; }));
+    await Bun.sleep(20);
+    return { release: async () => { release(); await done; } };
+  };
+  const pin = () => JSON.parse(kv.get("destinations.v1.inbox:work/graf") ?? "null") as { addresses: string[]; adopted?: true } | null;
+  return { s, kv, table, inboxes, reload, held, pin, config: () => config, settled: () => queue, path: "/api/houses/work/inboxes", body: { name: "graf", title: "Graf", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "http://grafana.lan:3000/feed" } } };
+}
+
+test("a reload that read a hand deletion and applies after the same id was made again through Household leaves the new inbox's saved address alone, through adoption (GPT round 7)", async () => {
+  const { s, kv, table, inboxes, reload, held, config, settled, path, body } = await inboxRig();
   expect((await s.call("POST", path, body)).status).toBe(201);
-  await queue;
+  await settled();
   // Deleted by hand; a reload reads that and is held before it applies it.
-  await config.removeInbox("work", "graf");
-  let release!: () => void;
-  const stale = reload(new Promise<void>((resolve) => { release = resolve; }));
-  await Bun.sleep(20);
+  await config().removeInbox("work", "graf");
+  const stale = await held();
   // Made again through Household meanwhile, at .30; then the name moves to .31 and the held reload goes on.
   const made = await s.call("POST", path, body);
   expect([made.status, ((await made.json()) as { destination?: unknown }).destination]).toEqual([201, { state: "classified", class: "local", addresses: ["192.168.1.30"] }]);
   table["grafana.lan"] = ["192.168.1.31"];
-  release();
-  await stale;
+  await stale.release();
   await reload();
   // The address its save classified stands: never forgotten by the reload that could not see it, never adopted anew.
   expect(JSON.parse(kv.get("destinations.v1.inbox:work/graf")!)).toMatchObject({ class: "local", addresses: ["192.168.1.30"] });
   expect(JSON.parse(kv.get("destinations.v1.inbox:work/graf")!).adopted).toBeUndefined();
   const view = (await (await s.call("GET", path)).json())[0];
   expect([view.status.failures, view.destination]).toEqual([0, { state: "classified", class: "local", addresses: ["192.168.1.30"] }]);
+  await inboxes.stop();
+});
+
+test("an inbox added by hand, disabled, and resumed through Household before any reload gave it a generation keeps the address its resume pinned through a reload that read the config before it (GPT round 8)", async () => {
+  const { s, kv, table, inboxes, reload, held, pin, config, path, body } = await inboxRig();
+  const stale = await held();
+  // Added by hand, paused, after that reload read the config; resumed through Household before any reload applied it.
+  await config().putInbox("work", houseInboxSchema.parse({ ...body, enabled: false }), true);
+  expect(kv.inboxGeneration("work", "graf")).toBeUndefined();
+  const resumed = await s.call("PUT", `${path}/graf/enabled`, { enabled: true });
+  expect([resumed.status, ((await resumed.json()) as { destination?: unknown }).destination]).toEqual([200, { state: "classified", class: "local", addresses: ["192.168.1.30"] }]);
+  // Its incarnation given inside the resume's locked edit.
+  expect(kv.inboxGeneration("work", "graf")).toBeDefined();
+  table["grafana.lan"] = ["192.168.1.31"];
+  await stale.release();
+  await reload();
+  expect(pin()).toMatchObject({ addresses: ["192.168.1.30"] });
+  expect(pin()!.adopted).toBeUndefined();
+  await inboxes.stop();
+});
+
+test("an inbox deleted by hand, put back by hand and saved through Household keeps its new pin through the reload that read the deletion, its old generation under that reload's mark (GPT round 8)", async () => {
+  const { s, kv, table, inboxes, reload, held, pin, config, settled, path, body } = await inboxRig();
+  expect((await s.call("POST", path, body)).status).toBe(201);
+  await settled();
+  const generation = kv.inboxGeneration("work", "graf")!;
+  await config().removeInbox("work", "graf");
+  const stale = await held();
+  // Put back by hand, then saved through Household (its address pinned again, now at .30 still).
+  await config().putInbox("work", houseInboxSchema.parse(body), true);
+  table["grafana.lan"] = ["192.168.1.30"];
+  expect((await s.call("PUT", `${path}/graf`, { ...body, title: "Graf again" })).status).toBe(200);
+  expect(kv.inboxGeneration("work", "graf")).toBe(generation);
+  table["grafana.lan"] = ["192.168.1.31"];
+  await stale.release();
+  await reload();
+  // The config as written has it again: nothing of it was retired, its pin stands.
+  expect(kv.inboxGeneration("work", "graf")).toBe(generation);
+  expect(pin()).toMatchObject({ addresses: ["192.168.1.30"] });
+  expect(pin()!.adopted).toBeUndefined();
+  await inboxes.stop();
+});
+
+test("an inbox edited through Household with no live generation (one a cleanup just ended) has one from that save, given before its pin (GPT round 8)", async () => {
+  const { s, kv, inboxes, reload, held, config, path, body } = await inboxRig();
+  await config().putInbox("work", houseInboxSchema.parse(body), true);
+  await reload();
+  kv.retireInbox("work", "graf", Number.MAX_SAFE_INTEGER);
+  expect(kv.inboxGeneration("work", "graf")).toBeUndefined();
+  // Reloads held: what gives it one is the save itself, not a reload after it.
+  const holding = await held();
+  expect((await s.call("PUT", `${path}/graf`, { ...body, title: "Graf edited" })).status).toBe(200);
+  expect(kv.inboxGeneration("work", "graf")).toBeDefined();
+  await holding.release();
   await inboxes.stop();
 });

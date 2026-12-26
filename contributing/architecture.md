@@ -1238,12 +1238,20 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
     (P5.8) pins it.
   - **Incarnations** (`inbox_incarnations`, core's SQLite step 6; `InboxIncarnationStore`): an inbox's polling state
     (cursor, failures, backoff, queue) belongs to one generation of its id, handed out once (AUTOINCREMENT) when the
-    owner makes it (`HouseInboxes.created`, inside the locked edit) or when a config read names it with none live. A
-    check saves only to the generation it started with (`saveInboxState`, one conditional statement), so nothing an
-    older inbox still does reaches a newer one of the same id. A removal through Household retires it at once (under the
+    owner makes it (`HouseInboxes.created`, inside the locked edit), when the owner saves one that has none (`saved`, in
+    an edit's or a resume's locked edit, before its pin), or when a config read names it with none live. A reload takes
+    a read point just before it reads the config (`readPoint`: the mark and every live generation); each running entry
+    it produces is bound to the generation that read could see (`setHouses`), and a check goes by that binding alone:
+    an entry whose generation is no longer live (removed, made again since) is not checked, and a check saves only to
+    its own generation (`saveInboxState`, one conditional statement). Inbox events queued for bots carry the generation
+    they came from (`messages.inbox_generation`, core's step 7); retiring a generation rejects its queued events in the
+    same transaction as its state (and those of its id queued before step 7, which have none), the mailboxes are told
+    (`withdrawn` → `Delivery.withdrawAll`), and Delivery never gives an inbox event whose generation is no longer live
+    (`gone`, at its turn; `eligible`, as a queue is taken up). A removal through Household retires at once (under the
     config's lock); every completed reload, the first after a restart too, retires the generations its config no longer
-    names, but only those handed out before it read the config (`generationMark`), with their state and destination
-    record. Nothing of it is kept in memory, and no create is ever refused for a removal still applying.
+    names, only those at or below its mark, and sweeps destination records no generation stands for, but first reads
+    the config as written now under its lock (`current`): an id it has now keeps everything. Nothing of it is kept in
+    memory beyond the bindings, and no create is ever refused for a removal still applying.
 - **Scheduled tasks** are the bundled plugin `src/plugins/cron/` (P5.4, p5-design.md §4.2), on by default: its store
   over `ctx.storage` (`cron_jobs`, `cron_runs`, `cron_events`, adopted in place by its step 1 with the exact DDL of core's
   history, the dropped trigger never made again; step 2 adds `cron_jobs.target`), its scheduler on `ctx.timers` (a tick a

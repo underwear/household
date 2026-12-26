@@ -217,6 +217,21 @@ export const inboxHistoryQuery = z.strictObject({
   query: z.string().trim().min(1).max(200).optional(),
 }).refine(v => !v.since || !v.until || Date.parse(v.since) < Date.parse(v.until), "since must be before until");
 
+/** The inbox a message an inbox queued for a bot came from (its ref `house-inbox:<inbox>:<event>:<pet>`); none for another. */
+export function inboxOfQueued(ref: string | undefined): string | undefined {
+  const parts = ref?.split(":");
+  return parts && parts.length >= 4 && parts[0] === "house-inbox" ? parts[1] : undefined;
+}
+
+/**
+ * Whether an inbox event queued for a bot is of an incarnation of its inbox that is no longer live (`live`: the
+ * inbox's live generation now): never given then. One queued before generations were kept is judged as before.
+ */
+export function queuedInboxGone(message: { origin: string; ref?: string; inboxGeneration?: number }, live: (inbox: string) => number | undefined): boolean {
+  const inbox = message.origin === "inbox" ? inboxOfQueued(message.ref) : undefined;
+  return inbox !== undefined && message.inboxGeneration !== undefined && live(inbox) !== message.inboxGeneration;
+}
+
 /**
  * Whether a message an inbox queued for `pet` (its ref `house-inbox:<inbox>:<event>:<pet>`) is still for it: the
  * workspace has inboxes on (core's own reader, `inboxesSwitch`), and the inbox is there, running, with the pet subscribed
