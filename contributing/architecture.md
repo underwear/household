@@ -383,6 +383,22 @@ a dialog's wait (`dialogWaitMs`, which Household's wait stays below).
 Registered in `knownAgents()` (`app/agents.ts`). Today: `claude-code-tmux` (interactive Claude Code in tmux, hooks
 posted to the relay) and `codex-app-server` (Codex's app-server over JSON-RPC).
 
+A bundled plugin may provide harnesses too (grant `harness`, p6-design.md §2; P6.5a). Its manifest names each harness
+(`provides.harnesses`: its providers, the exact hosts its keys go to, its image folder with the files the daemon shares,
+its `reservedEnv`); `describe` gives the static half (`DescribedHarness`, `core/plugin.ts`: what the config check and
+placement read), `activate` the driver (`HarnessDriver`). The plugin host checks both (`core/harness-contract.ts`:
+every wire target in the manifest, placeholders holding `household`, setup words printable with https links only) and
+composes them into an `AgentAdapter` (`app/plugin-harnesses.ts`): each call runs as the plugin's code under its
+activation, every `Exec` it is given is bound to that activation (fenced once it ends), what it gives back is shaped
+before core reads it, and its `env` is checked (`core/harness-env.ts`: no proxy variable, no name core sets, no key
+placeholder, nothing that reads as a key, token or base URL, 512 KiB). `HarnessRegistry` (`app/harness-registry.ts`)
+is the live map placement and the config check read: core's adapters and those of the plugins on. A harness whose
+plugin is off reads as `needs: "plugin"` and its fields are not judged meanwhile (`offHarness`); its names, providers
+and reserved prefixes keep counting while it is installed. Harness names are reserved: core's, those a legacy grant
+keeps for a bundled id (`claude-code-tmux` for `claude-code`), the config's and live agents' (`keptHarnessNames`), and
+other plugins'. The `plugin-image` repo rule keeps daemon code out of a harness's image folder. The contract suite is
+`test/plugins/harness-contract.ts`; the fixture harness plugin is `test/plugins/fixture-harness.ts`.
+
 Decisions that hold for every adapter:
 
 - The harness runs as its own interactive product, not through an SDK or one-shot mode, so subscription use stays
