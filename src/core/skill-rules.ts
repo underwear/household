@@ -83,17 +83,77 @@ export function frontMatterName(text: string): string | undefined {
 }
 
 /**
+ * Named character references that may stand for a character the tag guard looks at before `household`'s end: an opening
+ * bracket, a slash, or a letter (letters with an accent or in another style are `LETTER_REFERENCE`'s). Every other named
+ * reference is dropped before the guard (it is a space or nothing there, or no part of a tag), which can only bring a
+ * bracket nearer to `household`: never a tag less.
+ */
+const NAMED_REFERENCES: ReadonlyMap<string, string> = new Map([
+  ...["lt", "LT", "nvlt", "nlt", "nless", "NotLess"].map((name) => [name, "<"] as const),
+  ...["Lt", "ll", "NestedLessLess", "nLt", "nLtv", "NotLessLess", "lsaquo", "lang", "langle", "LeftAngleBracket"].map((name) => [name, "‹"] as const),
+  ["gt", ">"], ["GT", ">"], ["amp", "&"], ["AMP", "&"], ["quot", '"'], ["QUOT", '"'], ["apos", "'"], ["sol", "/"],
+  ...["planckh", "hamilt", "HilbertSpace", "Poincareplane", "quaternions"].map((name) => [name, "h"] as const),
+  ...["ell", "lagran", "Laplacetrf"].map((name) => [name, "l"] as const),
+  ...["order", "orderof", "ordm"].map((name) => [name, "o"] as const),
+  ...["oS", "circledS"].map((name) => [name, "s"] as const),
+  ...["ee", "ExponentialE", "exponentiale", "expectation"].map((name) => [name, "e"] as const),
+  ...["dd", "DD", "DifferentialD", "CapitalDifferentialD"].map((name) => [name, "d"] as const),
+]);
+/** A named reference to a letter with an accent or in another style (`&ocirc;`, `&hopf;`, `&Uuml;`): that letter. */
+const LETTER_REFERENCE = /^([A-Za-z])(?:acute|grave|circ|uml|tilde|ring|caron|cedil|macr|ogon|dblac|breve|dot|opf|scr|fr|strok)$/;
+/** Named references HTML reads without their `;` too (`&lt`, `&ocirc`): the ones the guard cares about. */
+const LEGACY_REFERENCE = /&(lt|LT|gt|GT|amp|AMP|quot|QUOT|ordm|[A-Za-z](?:acute|grave|circ|uml|tilde|ring|cedil))/g;
+
+const fromCodePoint = (code: number) => (Number.isInteger(code) && code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : "");
+const namedReference = (name: string) => NAMED_REFERENCES.get(name) ?? LETTER_REFERENCE.exec(name)?.[1] ?? "";
+
+/**
+ * `text` with its XML and HTML character references decoded as a page or a picture shows them: decimal and hex
+ * (`&#104;`, `&#x68`), and named (`&lt;`, `&hopf;`), for the guard to look at. Unknown named ones are dropped.
+ */
+export function decodeCharacterReferences(text: string): string {
+  return text
+    .replace(/&#(?:[xX]([0-9a-fA-F]{1,8})|([0-9]{1,10}));?/g, (_, hex: string | undefined, decimal: string | undefined) => fromCodePoint(hex ? Number.parseInt(hex, 16) : Number(decimal)))
+    .replace(/&([A-Za-z][A-Za-z0-9]{0,31});/g, (_, name: string) => namedReference(name))
+    .replace(LEGACY_REFERENCE, (_, name: string) => namedReference(name));
+}
+
+/** `text` with JSON's `\uXXXX` escapes decoded, as a reader of the file sees them (a key JSON.parse drops included). */
+const decodeJsonEscapes = (text: string) => text.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+
+/** Bytes read one character per byte (ISO 8859-1): what an image's bytes say as text. */
+function latin1(bytes: Uint8Array): string {
+  let text = "";
+  for (let at = 0; at < bytes.length; at += 8192) text += String.fromCharCode(...bytes.subarray(at, at + 8192));
+  return text;
+}
+
+const TAGGED = "it carries a Household tag (<household…>), which a skill may not";
+
+/**
  * Why the file at `rel` of skill `name`, with these bytes, may not be given to bots, or undefined. Text is UTF-8 that
- * carries no Household tag (`carriesAnyHouseholdTag`: any `<household…>`, not only today's); an image starts as one; the
- * SKILL.md's front matter names the skill as its folder does.
+ * carries no Household tag (`carriesAnyHouseholdTag`: any `<household…>`, not only today's), also when its encoding
+ * hides one: a JSON file is valid JSON whose strings carry none either, and Markdown and SVG carry none once their
+ * character references are decoded (an SVG declares no entities of its own). An image starts as one and carries no tag
+ * in its bytes. The SKILL.md's front matter names the skill as its folder does.
  */
 export function skillFileProblem(name: string, rel: string, bytes: Uint8Array): string | undefined {
   const extension = extensionOf(rel.split("/").at(-1)!).toLowerCase();
   const magic = IMAGES.get(extension);
-  if (magic) return magic.every((byte, index) => bytes[index] === byte) ? undefined : `not a ${extension.slice(1).toUpperCase()} image`;
+  if (magic) {
+    if (!magic.every((byte, index) => bytes[index] === byte)) return `not a ${extension.slice(1).toUpperCase()} image`;
+    return carriesAnyHouseholdTag(latin1(bytes)) ? TAGGED : undefined;
+  }
   let text: string;
   try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return "not UTF-8 text"; }
-  if (carriesAnyHouseholdTag(text)) return "it carries a Household tag (<household…>), which a skill may not";
+  if (carriesAnyHouseholdTag(text)) return TAGGED;
+  if (extension === ".json") {
+    let value: unknown;
+    try { value = JSON.parse(text); } catch { return "not valid JSON"; }
+    if (carriesAnyHouseholdTag(value) || carriesAnyHouseholdTag(decodeJsonEscapes(text))) return TAGGED;
+  }
+  if (extension === ".svg" && /<!ENTITY/i.test(text)) return "an SVG of a skill declares no entities";
+  if ((extension === ".md" || extension === ".svg") && carriesAnyHouseholdTag(decodeCharacterReferences(text))) return TAGGED;
   if (rel === SKILL_FILE && frontMatterName(text) !== name) return `its front matter must name it ${name} (name: ${name})`;
   return undefined;
 }

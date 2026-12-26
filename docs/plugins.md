@@ -147,8 +147,9 @@ nothing in Household's name and exposes nothing else of your computer:
   plain files only: a link, or a file that is another file's second name, leaves that plugin's skills out, and
   `house status` says so.
 - A skill holds its `SKILL.md` and, in an `assets` folder, text (`.md`, `.txt`, `.json`, `.svg`) and images (`.png`,
-  `.jpg`): at most 64 files and 2 MiB, and a plugin at most 8 skills. Text that carries one of Household's tags is
-  refused, so a skill can't pass for a note from Household.
+  `.jpg`): at most 64 files and 2 MiB, and a plugin at most 8 skills. A file that carries one of Household's tags is
+  refused, also when JSON escapes or character references write it, or an image's bytes hold it, so a skill can't pass
+  for a note from Household. JSON must be valid JSON.
 - A skill is named after its plugin (`household-<id>`, or `household-<id>-<word>`). Household's own skills' names are
   never a plugin's, and a name stays its plugin's while that plugin is installed, on or off.
 
