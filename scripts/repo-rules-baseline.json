@@ -7,7 +7,7 @@
     "adapter-registry-only": {},
     "web-no-server-values": {},
     "vendor-names": {
-      "src/app/connector-writes.ts": 8,
+      "src/app/connector-writes.ts": 4,
       "src/app/daemon.ts": 7,
       "src/app/house-inboxes.ts": 1,
       "src/app/pet-plane.ts": 1,
@@ -24,7 +24,7 @@
       "src/infra/inbox-pollers.ts": 6,
       "src/infra/sqlite-store.ts": 5,
       "src/infra/volume-folders.ts": 2,
-      "web/api.ts": 68,
+      "web/api.ts": 50,
       "web/components/add-key.tsx": 3,
       "web/components/bots.tsx": 4,
       "web/components/channels.tsx": 8,
@@ -33,7 +33,7 @@
       "web/components/keys.tsx": 10,
       "web/components/setup.tsx": 51,
       "web/components/slack-setup.tsx": 10,
-      "web/components/workspace-connectors.tsx": 106,
+      "web/components/workspace-connectors.tsx": 51,
       "web/components/workspace-inboxes.tsx": 4
     },
     "module-mutable-state": {

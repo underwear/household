@@ -459,12 +459,15 @@ describe("vendor names", () => {
 
   test("homes: adapters, registries and modules named after the vendor", () => {
     const src = 'const slackApi = "slack.com";\nconst claude = 1;\nimport "@slack/web-api";\n';
-    for (const file of ["src/infra/slack/client.ts", "src/app/slack-connector-tools.ts", "src/core/slack-connectors.ts", "src/infra/inbox-pollers/slack.ts"]) {
+    for (const file of ["src/infra/slack/client.ts", "src/app/slack-connector-tools.ts", "src/core/slack-connectors.ts", "src/infra/inbox-pollers/slack.ts", "src/plugins/slack-connector/operations.ts"]) {
       expect(vendorHits(file, src)).toEqual(["2 claude identifier"]);
     }
     expect(vendorHits("src/agent-adapters/claude-code-tmux/x.ts", src)).toEqual([]);
     expect(vendorHits("src/app/channels.ts", src)).toEqual([]);
     expect(vendorHits("src/app/claude-signins.ts", src)).toHaveLength(4);
+    // A folder only starting with a vendor's name is no home of it (`slackers/`), nor one named for another's connector.
+    expect(vendorHits("src/plugins/slackers/x.ts", src)).toHaveLength(4);
+    expect(vendorHits("src/plugins/google-connector/x.ts", src)).toHaveLength(4);
   });
 });
 
