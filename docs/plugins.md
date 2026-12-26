@@ -125,6 +125,27 @@ given only what it needs to talk to its service: a sign-in's code, a form's fiel
 which bots you picked. Its kinds, and the names of their tools, are its own: it can't take a kind Household runs
 itself, keeps accounts or waiting changes of, or that another plugin brings.
 
+### A plugin that runs bots (a harness)
+
+A plugin may bring a [harness](../bots/): what runs a bot's agent in its VM. In this version only a plugin that ships
+with Household may be one (or a local plugin you add in place of one with `--override`, which runs on that one's
+image): an image is a large trust step, and a harness from anywhere else waits for a later Household. You see, before
+it runs, the harnesses it brings, the image each runs from, and the hosts their keys go to ("runs bots on echo in VMs
+from image household-agent-echo; their keys go to: api.example.org").
+
+What stays Household's is everything that guards your keys and your bots: the VM and its image (pinned, in a release,
+to what that release was built with), the bots' homes and shared folders, the gateway and its allowlist, the bots'
+tools, your approval cards. A harness never sees a key's value: it says what its keys look like and the placeholders
+its bots hold instead, Household tells which kind a key is, and the gateway puts the real value on the wire, only on
+the hosts the harness named. Its bots' environment is checked before anything is launched with it: a harness may not
+set where their traffic goes (a proxy), what Household sets itself (the bot's own token, a key's placeholder), or a
+variable that reads as a key, a token or a base URL. One that does is shown as not working fully, with the variable
+it set, and its bot is not started. Variable names a harness keeps for itself can't be taken by a workspace secret,
+whether its plugin is on or off.
+
+What a bot tells its harness (its events, its answers to a dialog, the models it says it has) comes from inside its
+VM, where the bot is in charge: Household checks the shape of each before it uses it.
+
 ## A plugin's settings
 
 A plugin may have settings of its own: a piece of text, a choice from a list, a whole number within limits, or an
@@ -162,6 +183,13 @@ and what it registered goes away. Its code stays loaded in Household until the n
 nothing Household gave it works any more. What it keeps stays: its data in Household's database, its settings, and the
 configuration that uses it (a channel of a messenger it brings shows as unavailable until it is on again). Turning it on again picks all
 of that up.
+
+A harness plugin turned off stops its bots, their sideworkers and scout runs at once: each is unavailable and says
+that it needs the plugin. Their VMs are stopped and kept; their homes, sessions, scheduled tasks, grants, connected
+accounts and queued messages stay. Their model, permission mode and settings stay in your configuration, and you can
+still change them: nothing about them is judged until the plugin is on again (a model it doesn't have is said then).
+Keys of its providers stay listed. Turning it on again starts its bots on their VMs, and what waited for them is
+delivered.
 
 Work a plugin was already doing when you turned it off gets a few seconds to finish, so that what it was in the middle
 of (renewing an account's sign-in, say) is not lost halfway; nothing new starts. Code of it still running after that
