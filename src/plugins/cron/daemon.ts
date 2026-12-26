@@ -72,7 +72,7 @@ export function activateWith(ctx: PluginContext, clock: CronClock = { now: () =>
   return {
     tools: { tools: () => cronTools(store, { target: (caller) => turns.target(caller).id, now: () => clock.now(), tagFreeJson: ctx.lib.tagFreeJson }) },
     prompt: { ...CRON_PROMPT },
-    routes: cronRoutes(store, { target: (bot) => turns.target(bot).id, now: () => clock.now() }, refuse),
+    routes: cronRoutes(store, { target: (bot) => turns.target(bot).id, paused: (bot) => turns.paused(bot), now: () => clock.now() }, refuse),
     turns: {
       // Household's adoption pass at a reload: tasks from before targets of a bot configured since (put back, revived).
       adopt: () => adoptAll(),

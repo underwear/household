@@ -224,6 +224,14 @@ test("a task's recent runs are in the timezone their header names", async () => 
   expect(said).toEqual(["no scheduled tasks", "\nrecent runs (Europe/Madrid):", "  2026-12-19 01:04  Done                 Digest", "  2026-12-18 01:04  Done, a step failed  Digest  (household.reply failed)"]);
 });
 
+test("tasks of a workspace with Scheduled tasks switched off: said first (Opus minor 2)", async () => {
+  const { paths, said } = await daemon({
+    "GET /api/houses/work/pets/sibling/plugins/cron/tasks": { body: { timezone: "UTC", paused: "switch", jobs: [], runs: [] } },
+  });
+  await runMore(paths, "bot", ["tasks", "work", "sibling"], {});
+  expect(said).toEqual(["Scheduled tasks are off in workspace work: these tasks wait, and each one due fires once, late, when it is on again (house features work cron=on)", "no scheduled tasks"]);
+});
+
 test("house channel chats: the groups a channel's bot sees, from the daemon's one route, the list ended once printed", async () => {
   const at = "/api/houses/work/chat-watches";
   const { paths, calls, said } = await daemon({

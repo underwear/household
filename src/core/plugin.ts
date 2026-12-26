@@ -893,6 +893,11 @@ export interface PluginTurns {
   status(ids: readonly number[]): Record<number, TurnStatus>;
   /** `listener` hears each `TurnEvent` of this plugin's origin from now on, while this activation lives. */
   on(listener: (event: TurnEvent) => void): void;
+  /**
+   * "switch" when the bot the handle names (a caller handle or a route bot handle) is in a workspace whose switch of this
+   * plugin is off: its turns wait until it is on again (what a view of its tasks says); undefined otherwise.
+   */
+  paused(handle: ToolCaller | RouteBot): "switch" | undefined;
 }
 
 /**

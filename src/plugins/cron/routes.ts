@@ -9,6 +9,8 @@ const AT = "/api/houses/:house/pets/:pet/plugins/cron/tasks";
 export interface RouteDeps {
   /** The turn target Household issues for the route's bot (`ctx.turns.target(bot).id`). */
   target(bot: RouteBot): string;
+  /** Whether the bot's workspace has the plugin's switch off (`ctx.turns.paused`). */
+  paused(bot: RouteBot): "switch" | undefined;
   now(): number;
 }
 
@@ -36,7 +38,13 @@ export function cronRoutes(store: CronStore, deps: RouteDeps, refuse: Refuse): P
     return bot;
   };
   return [
-    { method: "GET", path: AT, handle: async (_request, _params, bot) => { const { house, bot: pet } = botOf(bot); return json(store.view(house, pet)); } },
+    {
+      method: "GET", path: AT, handle: async (_request, _params, bot) => {
+        const handle = botOf(bot);
+        const paused = deps.paused(handle);
+        return json({ ...store.view(handle.house, handle.bot), ...(paused ? { paused } : {}) });
+      },
+    },
     {
       method: "POST", path: AT, handle: async (request, _params, bot) => {
         const handle = botOf(bot);
@@ -54,7 +62,9 @@ export function cronRoutes(store: CronStore, deps: RouteDeps, refuse: Refuse): P
     {
       method: "DELETE", path: `${AT}/:id`, handle: async (request, { id }, bot) => {
         const { house, bot: pet } = botOf(bot);
-        const { revision } = await body(request);
+        const { revision, ...rest } = await body(request);
+        // Its revision alone, as the old route took it (review m2): anything else is refused, nothing deleted.
+        if (Object.keys(rest).length > 0) throw refuse("a task is deleted by its revision alone: give { revision } and nothing else", 400);
         return json(store.delete(house, pet, id!, revisionOf(revision), deps.now()));
       },
     },

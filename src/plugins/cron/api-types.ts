@@ -68,6 +68,8 @@ export interface CronEvent {
 /** A bot's tasks, its recent runs and their history, and the household's timezone they are planned in. */
 export interface CronView {
   timezone: string;
+  /** "switch": the workspace has Scheduled tasks switched off: its tasks wait, and each fires once, late, when it is on. */
+  paused?: "switch";
   jobs: CronJob[];
   runs: CronRun[];
   events: CronEvent[];

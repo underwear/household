@@ -2717,6 +2717,12 @@ export class PluginHost {
         if (!Array.isArray(ids)) throw refused("ctx.turns.status takes a list of message ids");
         return turns.status(origin, ids);
       },
+      paused: (handle: ToolCaller | RouteBot) => {
+        live();
+        const vouched = this.vouch(entry.id, handle, "bot");
+        const house = vouched.kind === "caller" ? vouched.caller.house : vouched.bot.house;
+        return this.originSwitchOn(origin, this.deps.houses().find((each) => each.name === house)) ? undefined : "switch" as const;
+      },
       on: (listener: (event: TurnEvent) => void) => {
         strict();
         if (typeof listener !== "function") throw refused("ctx.turns.on takes a function");

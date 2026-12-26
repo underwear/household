@@ -228,3 +228,47 @@ test("an owner's request whose body comes slowly, the bot deleted and made again
   expect(((await answer.json()) as { error: string }).error).toContain("was deleted or made again while this request came in");
   expect(raw(kit).query<{ n: number }, []>("SELECT count(*) AS n FROM cron_jobs").get()!.n).toBe(0);
 });
+
+test("the view says when the workspace's switch is off (Opus minor 2); a deletion takes the revision alone, by both paths (review m2)", async () => {
+  const kit = cronKit();
+  await kit.start();
+  const job = await create(kit, "a", ONCE);
+  expect((await kit.api("GET", tasksAt("a"))).body.paused).toBeUndefined();
+  kit.world.features.set(HOUSE, { cron: false });
+  expect((await kit.api("GET", tasksAt("a"))).body.paused).toBe("switch");
+  expect((await kit.api("GET", `/api/houses/${HOUSE}/pets/a/crons`)).body.paused).toBe("switch");
+  kit.world.features.set(HOUSE, { cron: true });
+  for (const path of [tasksAt("a", `/${job.id}`), `/api/houses/${HOUSE}/pets/a/crons/${job.id}`]) {
+    expect(await kit.api("DELETE", path, { revision: 1, pet: "b" })).toMatchObject({ status: 400, body: { error: expect.stringContaining("by its revision alone") } });
+  }
+  expect((await kit.api("GET", tasksAt("a"))).body.jobs[0].state).toBe("scheduled");
+  expect((await kit.api("DELETE", tasksAt("a", `/${job.id}`), { revision: 1 })).status).toBe(200);
+});
+
+test("a gate row (Opus minor 3): one name in two workspaces, a ghost with tasks from before targets in the second; tools, routes and adoption keep to each workspace", async () => {
+  const path = join(tempDir(), "household.db");
+  const first = cronKit({ path });
+  await first.start();
+  const mine = await create(first, "a", ONCE);
+  await first.host.stopAll();
+  first.store.close();
+  // As an older Household left them: work/a's task without a target, and the ghost home/a's (home configures no a).
+  const db = new Database(path);
+  db.run("UPDATE cron_jobs SET target = NULL");
+  db.run("INSERT INTO cron_jobs (id,house,pet,name,body,at,cron,localAt,revision,state,created,updated) VALUES ('ghost-a','home','a','Ghost a','For home/a.','2026-11-05T12:01:00.000Z',NULL,'2026-11-05T12:01:00',1,'scheduled','2026-11-05T12:00:00.000Z','2026-11-05T12:00:00.000Z')");
+  db.close();
+  const kit = cronKit({ path });
+  await kit.start();
+  // Taken over: work/a only.
+  expect(kit.lines.filter((line) => line.includes("are taken over"))).toEqual([`info plugin Scheduled tasks: the scheduled tasks of ${HOUSE}/a are taken over (a turn target issued)`]);
+  expect(raw(kit).query<{ target: string | null }, []>("SELECT target FROM cron_jobs WHERE id = 'ghost-a'").get()!.target).toBeNull();
+  // work/a's tools and routes see work/a's task alone; home/a has no path.
+  expect(JSON.parse(await kit.call("cron_list", "a")).jobs.map((job: { id: string }) => job.id)).toEqual([mine.id]);
+  await expect(kit.call("cron_get", "a", { id: "ghost-a" })).rejects.toThrow("not found");
+  expect((await kit.api("GET", tasksAt("a"))).body.jobs.map((job: { id: string }) => job.id)).toEqual([mine.id]);
+  expect((await kit.api("GET", tasksAt("a", "", "home"))).status).toBe(404);
+  expect((await kit.api("PUT", tasksAt("a", "/ghost-a"), { ...ONCE, revision: 1 })).status).toBe(404);
+  // Only work/a's task fires.
+  kit.tick(60_000);
+  expect(kit.admitted.map((each) => `${each.house}/${each.bot}`)).toEqual([`${HOUSE}/a`]);
+});

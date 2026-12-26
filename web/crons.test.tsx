@@ -46,3 +46,20 @@ test("a run's outcome is shown in the words and tone the API gives it (the plugi
   expect(markup).toContain('<span class="dot danger"></span>');
   expect(markup).toContain('<span class="run-state">Done, a step failed</span>');
 });
+
+test("a poll refused because the plugin is off drops the last view (nothing stale to act on); another failure keeps it (review m1)", async () => {
+  const { cronsAfter } = await import("./components/bot-crons");
+  const { ApiError } = await import("./api");
+  const view = { timezone: "UTC", jobs: [], runs: [], events: [] };
+  expect(cronsAfter(view, new ApiError("plugin Scheduled tasks is off", 409, {}))).toBeUndefined();
+  expect(cronsAfter(view, new Error("network down"))).toBe(view);
+  expect(cronsAfter(view, new ApiError("internal error", 500, {}))).toBe(view);
+});
+
+test("the workspace's switch off is said above the tasks (Opus minor 2)", () => {
+  const view = { timezone: "UTC", paused: "switch" as const, jobs: [], runs: [], events: [] };
+  const markup = renderToStaticMarkup(<BotCrons house="work" pet="sibling" crons={{ view, error: "", now: 0, refresh: async () => {} }} />);
+  expect(markup).toContain("Scheduled tasks are off in this workspace: these tasks wait, and each one due fires once, late, when it is on again.");
+  const on = renderToStaticMarkup(<BotCrons house="work" pet="sibling" crons={{ view: { ...view, paused: undefined }, error: "", now: 0, refresh: async () => {} }} />);
+  expect(on).not.toContain("Scheduled tasks are off in this workspace");
+});

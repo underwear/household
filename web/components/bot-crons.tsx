@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { CRON_BODY_MAX, CRON_NAME_MAX } from "../../src/core/cron";
 import { CalendarClock, Repeat } from "lucide-react";
-import { api, type CronJob, type CronView } from "../api";
+import { api, ApiError, type CronJob, type CronView } from "../api";
 import { Dialog, useDialog } from "./dialog";
 import { Link } from "./link";
 import { Field, TextField } from "./fields";
@@ -60,6 +60,12 @@ export function cronInWords(expression: string): string | null {
 }
 
 
+/**
+ * The view a poll leaves: its answer; or, refused because the scheduled tasks plugin is off (409), none (the last one no
+ * longer stands: nothing to act on until it answers again); any other failure keeps the last one.
+ */
+export const cronsAfter = (view: CronView | undefined, failure: unknown): CronView | undefined => (failure instanceof ApiError && failure.status === 409 ? undefined : view);
+
 /** A bot's scheduler state, polled every 5 s while its page is open (its Tasks tab and the tab's count share it). */
 export function useBotCrons(house: string, pet: string, enabled = true) {
   const [view, setView] = useState<CronView>();
@@ -71,6 +77,7 @@ export function useBotCrons(house: string, pet: string, enabled = true) {
       setError("");
       setNow(Date.now());
     } catch (e) {
+      setView((last) => cronsAfter(last, e));
       setError((e as Error).message);
     }
   };
@@ -86,7 +93,7 @@ export function useBotCrons(house: string, pet: string, enabled = true) {
           setNow(Date.now());
         }
       } catch (e) {
-        if (alive) setError((e as Error).message);
+        if (alive) { setView((last) => cronsAfter(last, e)); setError((e as Error).message); }
       }
     };
     void poll();
@@ -143,6 +150,11 @@ export function BotCrons({ house, pet, crons: { view, error, now, refresh } }: {
         {error && (
           <p className="error" role="alert">
             {error}
+          </p>
+        )}
+        {view?.paused === "switch" && (
+          <p className="hint" role="status">
+            Scheduled tasks are off in this workspace: these tasks wait, and each one due fires once, late, when it is on again.
           </p>
         )}
         {/* Not loaded and refused (the scheduled tasks plugin off: the bot's tasks are kept): the refusal says it, nothing to wait for. */}
@@ -247,7 +259,7 @@ export function BotCrons({ house, pet, crons: { view, error, now, refresh } }: {
           )}
         </Section>
       )}
-      {editing && <TaskDialog house={house} pet={pet} job={editing === "new" ? undefined : editing} timezone={timezone} onClose={() => setEditing(undefined)} saved={refresh} />}
+      {editing && view && <TaskDialog house={house} pet={pet} job={editing === "new" ? undefined : editing} timezone={timezone} onClose={() => setEditing(undefined)} saved={refresh} />}
       {dialog.element}
     </>
   );

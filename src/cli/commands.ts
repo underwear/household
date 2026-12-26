@@ -364,6 +364,7 @@ const tasksAt = (bot: string) => `${bot}/plugins/cron/tasks`;
 
 async function showTasks(paths: Paths, house: string, pet: string): Promise<void> {
   const view = await api<CronView>(paths, "GET", tasksAt(petPath(house, pet)));
+  if (view.paused === "switch") say(`Scheduled tasks are off in workspace ${house}: these tasks wait, and each one due fires once, late, when it is on again (house features ${house} cron=on)`);
   const live = view.jobs.filter((job) => job.state !== "deleted");
   if (live.length === 0) say("no scheduled tasks");
   for (const job of live) say(`${job.id}  ${job.state.padEnd(9)}  ${job.cron ? `cron ${job.cron}` : `at ${job.localAt ?? job.at}`}  ${job.name}`);
