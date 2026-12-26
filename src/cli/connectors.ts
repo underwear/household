@@ -4,6 +4,7 @@ import { HouseholdError } from "../core/errors";
 import type { Paths } from "../infra/paths";
 import { api, textFrom } from "./commands";
 import { UsageError } from "./usage";
+import { onInterrupt } from "./interrupt";
 import { say } from "./print";
 import { consoleTerminal } from "./terminal";
 import type { ConnectFlowView, FlowView } from "../core/connect-flows";
@@ -22,7 +23,8 @@ export const CONNECTOR_USAGE = `  house connector ls <workspace>  its connectors
                                  one with a sign-in page prints a link to open in the browser where the admin is signed
                                  in (house dashboard), and waits; one that ends on a page of its own asks for that
                                  page's address. --flow picks how, when a kind has several; --reconnect signs in to an
-                                 account again, asking for what it shares now unless the settings say otherwise. Google's
+                                 account again, keeping its bots and access unless --bots or --access say otherwise
+                                 and asking for what it shares now unless the settings do. Google's
                                  settings are {"services": [...]} (gmail, drive, calendar): {} shares all three unless you
                                  choose otherwise, and none is refused. Slack signs in through Household's Slack app
                                  (--flow paste: it asks for the address its page ends on), or takes a user token of your
@@ -59,39 +61,55 @@ async function kindOf(paths: Paths, house: string, kind: string): Promise<Connec
  * A plugin's kind connected by one of its flows (p4-design.md §3.3), as core frames each: a form's fields (secret ones
  * included) from a file or stdin, never the command line; a sign-in page through a one-time link to open in the
  * browser where the admin is signed in, then waited for; a pasted page's address asked here; a device code shown and
- * waited for. The bots and access are this command's own (--bots, --access).
+ * waited for. The bots and access are this command's own (--bots, --access); a reconnect keeps the account's where they
+ * are left out.
  */
-async function connectByFlow(paths: Paths, house: string, found: ConnectorSummary, at: string, file: string | undefined, choice: { pets: string[]; writePolicy: ConnectorWritePolicy; flow?: string; reconnect?: string }, wait: (ms: number) => Promise<unknown>, ask: (question: string) => Promise<string>): Promise<boolean> {
+async function connectByFlow(paths: Paths, house: string, found: ConnectorSummary, at: string, file: string | undefined, choice: { pets?: string[]; writePolicy?: ConnectorWritePolicy; flow?: string; reconnect?: string }, wait: (ms: number) => Promise<unknown>, ask: (question: string) => Promise<string>): Promise<boolean> {
   const flows = (found.flows ?? []).filter((flow) => choice.reconnect === undefined || flow.reconnect);
   const flow: ConnectFlowView | undefined = choice.flow ? flows.find((each) => each.kind === choice.flow) : flows.length === 1 ? flows[0] : undefined;
   if (!flow) throw new UsageError(flows.length ? `say how with --flow: ${flows.map((each) => `${each.kind} (${each.label})`).join(", ")}` : `${found.label} can't ${choice.reconnect ? "reconnect an account" : "be connected"} here`);
+  // A reconnect keeps the account's bots and access unless they are given, as the admin's dialog starts from them.
+  const existing = choice.reconnect === undefined ? undefined : found.accounts.find((each) => each.id === choice.reconnect);
+  if (choice.reconnect !== undefined && !existing) throw new HouseholdError(`no ${found.label} account ${choice.reconnect} in workspace '${house}' (house connector ls ${house})`);
+  const pets = choice.pets ?? existing?.bots ?? [];
+  const writePolicy = choice.writePolicy ?? existing?.access ?? "disabled";
   let fields: Record<string, unknown> = {};
   if (flow.fields.length) {
     try { fields = JSON.parse(await textFrom(file)) as Record<string, unknown>; } catch { throw new UsageError(`the ${found.label} settings are JSON (${flow.fields.map((field) => field.key).join(", ")}), from a file or stdin`); }
     if (!fields || typeof fields !== "object" || Array.isArray(fields)) throw new UsageError(`the ${found.label} settings are a JSON object`);
   } else if (file !== undefined) throw new UsageError(`${found.label}'s ${flow.label} takes no settings file`);
-  let answer = await api<FlowView>(paths, "POST", `${at}/flows`, { flow: flow.kind, fields, pets: choice.pets, writePolicy: choice.writePolicy, ...(choice.reconnect ? { reconnects: choice.reconnect } : {}) });
-  if (flow.kind === "oauth") say(`open this link in the browser where Household's admin is signed in (house dashboard signs one in), and sign in to ${found.label} there:\n${answer.link ?? answer.url ?? ""}`);
-  if (flow.kind === "device") say(`open ${answer.verificationUri ?? ""} and enter the code ${answer.userCode ?? ""} (until ${new Date(answer.expiresAt).toLocaleTimeString()})`);
-  if (flow.kind === "paste") {
-    say(`open this page and sign in to ${found.label}; then copy the whole address your browser ends on:\n${answer.url ?? ""}`);
-    const pasted = await ask("address: ");
-    answer = await api<FlowView>(paths, "POST", `${at}/flows/${enc(answer.id)}/paste`, { url: pasted });
+  const begun = api<FlowView>(paths, "POST", `${at}/flows`, { flow: flow.kind, fields, pets, writePolicy, ...(choice.reconnect ? { reconnects: choice.reconnect } : {}) });
+  // Ctrl-C ends the sign-in in the daemon too, as the admin's cancel does: no poll after it, no account from a late code.
+  const undo = onInterrupt(async () => {
+    const started = await begun.catch(() => undefined);
+    if (started) await api(paths, "DELETE", `${at}/flows/${enc(started.id)}`);
+  });
+  try {
+    let answer = await begun;
+    if (flow.kind === "oauth") say(`open this link in the browser where Household's admin is signed in (house dashboard signs one in), and sign in to ${found.label} there:\n${answer.link ?? answer.url ?? ""}`);
+    if (flow.kind === "device") say(`open ${answer.verificationUri ?? ""} and enter the code ${answer.userCode ?? ""} (until ${new Date(answer.expiresAt).toLocaleTimeString()})`);
+    if (flow.kind === "paste") {
+      say(`open this page and sign in to ${found.label}; then copy the whole address your browser ends on:\n${answer.url ?? ""}`);
+      const pasted = await ask("address: ");
+      answer = await api<FlowView>(paths, "POST", `${at}/flows/${enc(answer.id)}/paste`, { url: pasted });
+    }
+    // What follows the provider's own page: waited for, as the admin's dialog waits.
+    while (answer.status === "pending" && Date.now() < Date.parse(answer.expiresAt)) {
+      await wait(Math.max(answer.interval ?? 2, 1) * 1000);
+      answer = await api<FlowView>(paths, "GET", `${at}/flows/${enc(answer.id)}`);
+    }
+    if (answer.status === "connected") {
+      say(`${found.label} connected to workspace '${house}': ${answer.connection ?? ""}${answer.account ? ` (${answer.account})` : ""}`);
+      return true;
+    }
+    if (answer.status === "pending") {
+      await api(paths, "DELETE", `${at}/flows/${enc(answer.id)}`).catch(() => undefined);
+      throw new HouseholdError("the sign-in was not finished in time: run it again");
+    }
+    throw new HouseholdError(answer.error ?? `${found.label} was not connected`);
+  } finally {
+    undo();
   }
-  // What follows the provider's own page: waited for, as the admin's dialog waits.
-  while (answer.status === "pending" && Date.now() < Date.parse(answer.expiresAt)) {
-    await wait(Math.max(answer.interval ?? 2, 1) * 1000);
-    answer = await api<FlowView>(paths, "GET", `${at}/flows/${enc(answer.id)}`);
-  }
-  if (answer.status === "connected") {
-    say(`${found.label} connected to workspace '${house}': ${answer.connection ?? ""}${answer.account ? ` (${answer.account})` : ""}`);
-    return true;
-  }
-  if (answer.status === "pending") {
-    await api(paths, "DELETE", `${at}/flows/${enc(answer.id)}`).catch(() => undefined);
-    throw new HouseholdError("the sign-in was not finished in time: run it again");
-  }
-  throw new HouseholdError(answer.error ?? `${found.label} was not connected`);
 }
 
 /** Runs one of these commands; false when `command` is none of them. */
@@ -119,7 +137,7 @@ export async function runConnectors(paths: Paths, command: string | undefined, a
     if (values.access !== undefined && !access) throw new UsageError("--access read, ask or full");
     const pets = values.pets?.split(",").map((pet) => pet.trim()).filter(Boolean);
     const at = `/api/houses/${enc(house)}/connectors/${enc(found.kind)}`;
-    if (found.connect === "flows") return connectByFlow(paths, house, found, at, rest, { pets: pets ?? [], writePolicy: access ?? "disabled", ...(values.flow ? { flow: values.flow } : {}), ...(values.reconnect ? { reconnect: values.reconnect } : {}) }, wait, ask);
+    if (found.connect === "flows") return connectByFlow(paths, house, found, at, rest, { ...(pets ? { pets } : {}), ...(access ? { writePolicy: access } : {}), ...(values.flow ? { flow: values.flow } : {}), ...(values.reconnect ? { reconnect: values.reconnect } : {}) }, wait, ask);
     if (found.connect === "admin") {
       say(`${found.label} is connected in the admin, where you sign in to it: run house dashboard, then open the workspace's Connectors`);
       return true;

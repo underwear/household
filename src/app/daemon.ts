@@ -1234,7 +1234,7 @@ export async function startDaemon(deps: DaemonDeps) {
         const extra: PluginStatus[] = [...(unknown ? [{ id: "local", label: "local plugins", state: "failed", reason: `unknown until the plugin records can be read (${unknown})` }] : []), ...(loop ? [{ id: "local", label: "local plugins", state: "failed", reason: START_LOOP_WORDS }] : [])];
         return shown.length || extra.length ? { plugins: [...shown, ...extra] } : {};
       })(),
-      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
+      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key), (key) => subscriptionKeys.hasEnded(key)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };
@@ -1629,10 +1629,11 @@ export async function startDaemon(deps: DaemonDeps) {
         // Whichever step found it gone (this one, or a reload or grant meanwhile): their chats are told, never holding up
         // the queue (a messenger slow or failing). A bot of a paused workspace is said to be paused instead, not this.
         const gone = lapseNoticeTargets(waiting(), heldHouses);
-        const label = (pet: PlacedPet) => sourceUseOf(pet.agent, household.keys.find((each) => each.name === key)?.value ?? "")?.marker.label ?? "sign-in";
+        const use = (pet: PlacedPet) => sourceUseOf(pet.agent, household.keys.find((each) => each.name === key)?.value ?? "");
+        const label = (pet: PlacedPet) => use(pet)?.marker.label ?? "sign-in";
         for (const pet of gone) {
           events.info(`bot ${pet.house}/${pet.pet}: unavailable: key '${key}' (${label(pet)}) has no token; its chat is told`);
-          void chat.notice(pet.house, pet.pet, signinLapsedNotice(lifecycleTitle(pet.house, pet.pet), key, label(pet)), "notice", "home")
+          void chat.notice(pet.house, pet.pet, signinLapsedNotice(lifecycleTitle(pet.house, pet.pet), key, label(pet), use(pet)?.source), "notice", "home")
             .catch((error) => logFailure(() => `bot ${pet.house}/${pet.pet}: the notice that it is unavailable was not sent: ${loggable(error)}`));
         }
       }).catch((error) => logFailure(() => `key ${key}: its bots could not be held for want of its token: ${loggable(error)}`));
