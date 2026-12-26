@@ -21,7 +21,7 @@ import type { Crons } from "./crons";
 import { CronError, cronFields } from "../core/cron";
 import { InstructionFileError } from "../infra/pet-instructions";
 import type { HomeInstructions, HomeSkills } from "./home-locks";
-import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSkillPath, PERSONAL_SKILLS } from "../infra/house-skills";
+import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSkillPath, PERSONAL_SKILLS, type BuiltinSkill } from "../infra/house-skills";
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
@@ -125,6 +125,8 @@ export interface WebRoutesDeps {
   skills?: HouseSkills;
   /** A bot's own skills, in its home (under its home's lock, `guardedHomes`). */
   petSkills?: HomeSkills;
+  /** The skills VMs get from Household (app/skills-assembly.ts): its own and its active plugins'. Household's own folder's when none. */
+  builtinSkills?(): BuiltinSkill[];
   /** The owner made a new skill (its SKILL.md): a house's shared one (no `pet`) or a pet's own. Tells the pets. */
   skillAdded?(house: string, pet: string | undefined, name: string): void;
   /** A bot's instructions, in its home (under its home's lock, `guardedHomes`). */
@@ -655,6 +657,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (!adapter || !path || !deps.instructions) throw new InstructionFileError("Instructions are unavailable for this adapter", 503);
     return { store: deps.instructions.at(house, pet), path, overrides: (adapter.instructionOverrides ?? []).map(file => `${PET_WORKSPACE}/${file}`) };
   };
+  /** The built-in skills VMs get now: the assembled folder's (with their plugins), else Household's own folder's. */
+  const builtIn = (): BuiltinSkill[] => deps.builtinSkills?.() ?? builtinSkills();
   const skills = async (house: string) => {
     if (!findHouse(await config.load(), house)) throw new NotFoundError("workspace not found");
     if (!deps.skills) throw new SkillFileError("Skills unavailable", 503);
@@ -952,8 +956,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       events.info(`web: Household timezone changed to ${timezone}`);
       return json({timezone});
     }],
-    ["GET", at("/skills"), async ({ params: [house] }) => json((await (await skills(house!)).list(house!)).filter((entry) => !isBuiltinLink(entry, builtinSkills().map((skill) => skill.name))))],
-    ["GET", /^\/api\/builtin-skills$/, async () => json(builtinSkills())],
+    ["GET", at("/skills"), async ({ params: [house] }) => json((await (await skills(house!)).list(house!)).filter((entry) => !isBuiltinLink(entry, builtIn().map((skill) => skill.name))))],
+    ["GET", /^\/api\/builtin-skills$/, async () => json(builtIn())],
     ["GET", at("/skills/file"), async ({ request, params: [house] }) => json(await (await skills(house!)).read(house!, new URL(request.url).searchParams.get("path") ?? ""))],
     ["PUT", at("/skills/file"), async ({ request, params: [house] }) => {
       const store = await skills(house!); const b = await bodyOf(request, fileBody);

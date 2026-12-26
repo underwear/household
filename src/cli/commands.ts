@@ -75,7 +75,7 @@ export const MORE_USAGE = `  house workspace show <workspace>             a work
                                  one entry: show it, write it (from stdin without --value), delete it
   house bot logs <workspace> <bot> [--source setup|on-start|docker|kernel] [-n <lines>] [-f]
                                  a log inside its VM (default: setup); -f follows it
-  house skills <workspace>           the workspace's shared skills, file by file
+  house skills <workspace>           the workspace's shared skills, file by file, then the built-in ones
   house skills cat|put|rm <workspace> <path> [<file>] [--json]
                                  one skill file: show it, write it (from a file or stdin), delete it; cat shows its
                                  controls as codes, cat --json gives its exact content (and revision) as JSON
@@ -540,8 +540,11 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
   }
   if (command === "skills" && args.length === 1) {
     const entries = await api<{ path: string; kind: string; size: number }[]>(paths, "GET", `${housePath(a!)}/skills`);
-    if (entries.length === 0) say("no skills");
+    // Household's own and its plugins' (read-only, linked into the shared skills at each VM start), after the workspace's.
+    const builtin = await api<{ name: string; plugin?: { label: string } }[]>(paths, "GET", "/api/builtin-skills");
+    if (entries.length === 0) say(builtin.length ? "no shared skills of its own" : "no skills");
     for (const entry of entries) say(entry.kind === "directory" ? `${entry.path}/` : `${entry.path}  ${entry.size} B`);
+    for (const skill of builtin) say(`${skill.name}/  built in${skill.plugin ? ` (plugin ${skill.plugin.label})` : ""}`);
     return true;
   }
   if (command === "skills" && (a === "cat" || a === "put" || a === "rm") && args.length >= 3 && args.length <= 4) {

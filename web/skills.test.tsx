@@ -39,4 +39,7 @@ test("Household's own skills sit under the workspace's, read-only: a row opens i
   expect(html).toContain('aria-expanded="false">View</button>');
   expect(html).not.toContain("Save");
   expect(renderToStaticMarkup(<BuiltinSkills skills={[]} />)).toBe(""); // none: nothing at all
+  // One a plugin gives says which.
+  const plugin = renderToStaticMarkup(<BuiltinSkills skills={[{ name: "household-memory", description: "Remember things.", content: "---\nname: household-memory\n---\n", plugin: { id: "memory", label: "Memory" } }]} />);
+  expect(plugin).toContain("Plugin Memory. Remember things.");
 });

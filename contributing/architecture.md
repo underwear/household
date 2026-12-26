@@ -1043,9 +1043,15 @@ call into the plugin through its `run`, async ones under a deadline):
 
 `core/prompts.ts` builds each role's system prompt (bot, sideworker, scout) from the workspace's features. It keeps
 what a harness needs on every turn and every safety rule. Ways of doing something are built-in skills in
-`builtin-skills/` (see its [README](../src/builtin-skills/README.md)): mounted read-only into every VM whose harness has
-a skills directory and linked into the workspace's skills as `household-<name>`. Bots and owners cannot edit them;
-change them in the repository. Calling details of a tool belong in its MCP description.
+`builtin-skills/` (see its [README](../src/builtin-skills/README.md)), and plugins' skills in their folders
+(`household.guest.skills`, grant `guest-skills`). Core copies its own and each active plugin's into one folder in the
+state folder (`app/skills-assembly.ts`, `infra/skill-copy.ts`: regular single-linked files only, a plugin's checked by
+`core/skill-rules.ts`), at each reload before placement, and replaces or removes a skill by renaming it aside, deleted
+only at the next build, so even a reader holding it open reads it whole. That folder is mounted read-only into every
+VM whose harness has a skills directory and linked into the workspace's skills as `household-<name>`. A failed build
+never fails a start. VMs mount the folder only while it holds every one of core's skills with its digest and nothing
+of a plugin turned off; otherwise they get Household's own skills alone. Bots and owners cannot edit them; change them
+in the repository. Calling details of a tool belong in its MCP description.
 
 ## Config, state and migrations
 

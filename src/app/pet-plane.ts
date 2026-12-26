@@ -475,6 +475,13 @@ export class PetPlane {
   private protectedDirs: () => readonly ProtectedFolder[] = () => [];
   protectFolders(dirs: () => readonly ProtectedFolder[]) { this.protectedDirs = dirs; }
 
+  /**
+   * The folder VMs mount read-only at the built-in skills' place, read at each placement: the one core builds of its own
+   * skills and its active plugins' (app/skills-assembly.ts), or Household's own alone until it is.
+   */
+  private builtinSkills: () => string = () => BUILTIN_SKILLS;
+  builtinSkillsFrom(source: () => string) { this.builtinSkills = source; }
+
   private beforeStop: (house: string, pet: string) => Promise<void> = async () => {};
   onBeforeStop(callback: (house: string, pet: string) => Promise<void>) { this.beforeStop = callback; }
 
@@ -1237,7 +1244,7 @@ export class PetPlane {
     const disk = current && ownerOf(current) === this.owner ? diskOf(current, house, pet) : petScopedDisk(house, pet, this.owner);
     // Placement: msb's files kept from every folder bots can reach, this bot's own shares counted (`msbIsolation`), and
     // those recorded at once (no await between) as reachable, so no launch meanwhile misses them.
-    const plan = petMountPlan(placed, agent.home, skillsPath, disk, { builtinSkills: BUILTIN_SKILLS, caCert: this.caCert });
+    const plan = petMountPlan(placed, agent.home, skillsPath, disk, { builtinSkills: this.builtinSkills(), caCert: this.caCert });
     const own = plan.flatMap((planned) => (planned.volume ? [planned.volume.path] : []));
     const isolation = this.runtime.msbIsolation?.(own);
     if (isolation) throw new HouseholdError(isolation);

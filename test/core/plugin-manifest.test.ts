@@ -40,7 +40,6 @@ describe("a plugin's manifest", () => {
     ["hosts", manifest({ hosts: ["example.com"] }), "household.hosts is not supported by this Household"],
     ["mounts", manifest({ mounts: [] }), "household.mounts is not supported"],
     ["env", manifest({ env: {} }), "household.env is not supported"],
-    ["guest", manifest({ guest: {} }), "household.guest is not supported"],
     ["an id with capitals", manifest({ id: "Notes" }), "household.id must be"],
     ["an id too short", manifest({ id: "ab" }), "household.id must be"],
     ["an id ending in a dash", manifest({ id: "notes-" }), "household.id must be"],

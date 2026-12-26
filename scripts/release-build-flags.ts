@@ -1,7 +1,8 @@
 // How the release compiles `house` and packs its archive (scripts/build-release.ts), shared with the test that checks
 // what it bundles and packs (test/scripts/release-build.test.ts).
-import { chmodSync, lstatSync, readdirSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { readPluginSkill } from "../src/infra/skill-copy";
 
 // `--production`, with NODE_ENV=production in the build's environment: minified, and packages resolve without the
 // `development` export condition. Without them `bun build` bundles packages' development builds (micromark's, for
@@ -50,4 +51,33 @@ export function packRelease(dist: string, name: string, platform: NodeJS.Platfor
   const tar = ["tar", ...(platform === "darwin" ? ["--no-xattrs", "--no-mac-metadata"] : []), "-czf", `${name}.tar.gz`, name];
   const result = Bun.spawnSync(tar, { cwd: dist, stdout: "inherit", stderr: "inherit" });
   if (result.exitCode !== 0) throw new Error(`tar failed (${result.exitCode})`);
+}
+
+/**
+ * Copies each bundled plugin's skills (`household.guest.skills` of src/plugins/<id>/package.json) into the release's
+ * `share/plugins/<id>/`, at the same paths: where a compiled house reads them from (app/plugins.ts `bundledGuestRoot`),
+ * since a VM mounts real files. Each is read by the rules a plugin's skill is copied by at run time, so one that breaks
+ * them stops the build here. Resolves to what it copied, as `<id>/<path>`.
+ */
+export function copyPluginSkills(plugins: string, share: string): string[] {
+  const copied: string[] = [];
+  for (const id of readdirSync(plugins).sort()) {
+    const manifest = join(plugins, id, "package.json");
+    if (!existsSync(manifest)) continue;
+    const skills = (JSON.parse(readFileSync(manifest, "utf8")) as { household?: { guest?: { skills?: unknown } } }).household?.guest?.skills;
+    if (skills === undefined) continue;
+    if (!Array.isArray(skills) || !skills.every((path): path is string => typeof path === "string" && path.startsWith("./"))) throw new Error(`${manifest}: household.guest.skills is not a list of ./ folders`);
+    for (const path of skills) {
+      const name = path.split("/").at(-1)!;
+      const skill = readPluginSkill(join(plugins, id), { name, path });
+      const into = join(share, "plugins", id, ...path.slice(2).split("/"));
+      for (const { rel, bytes } of skill.files) {
+        const file = join(into, ...rel.split("/"));
+        mkdirSync(join(file, ".."), { recursive: true });
+        writeFileSync(file, bytes, { flag: "wx" });
+      }
+      copied.push(`${id}/${path.slice(2)}`);
+    }
+  }
+  return copied;
 }

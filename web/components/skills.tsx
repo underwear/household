@@ -422,7 +422,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
                       <li key={skill.name} className={shownBuiltin?.name === skill.name ? "skill open" : "skill"}>
                         <button type="button" className="skill-head" aria-expanded={shownBuiltin?.name === skill.name} disabled={busy} onClick={() => setShownBuiltin(skill)}>
                           <span className="skill-name">{skill.name}</span>
-                          <span className="skill-description">{skill.description}</span>
+                          <span className="skill-description">{skill.plugin ? `Plugin ${skill.plugin.label}. ` : ""}{skill.description}</span>
                         </button>
                       </li>
                     ))}
@@ -585,14 +585,14 @@ export function BuiltinSkills({ skills }: { skills: BuiltinSkill[] }) {
   if (!skills.length) return null;
   const shown = skills.find((skill) => skill.name === open);
   return (
-    <Section width="wide" title="Built-in" hint="Household's own: every bot has them, read-only.">
+    <Section width="wide" title="Built-in" hint="Household's own and its plugins': every bot has them, read-only.">
       <List columns="minmax(0, 1fr) auto">
         {skills.map((skill) => (
           <ListRow key={skill.name} actions={<button type="button" className="btn small" aria-expanded={open === skill.name} onClick={() => setOpen(open === skill.name ? undefined : skill.name)}>{open === skill.name ? "Hide" : "View"}</button>}>
             <Cell>
               <span className="cell-lines">
                 <span className="strong mono ellipsis">{skill.name}</span>
-                <span className="hint">{skill.description}</span>
+                <span className="hint">{skill.plugin ? `Plugin ${skill.plugin.label}. ` : ""}{skill.description}</span>
               </span>
             </Cell>
           </ListRow>

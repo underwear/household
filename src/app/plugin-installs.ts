@@ -6,6 +6,7 @@ import { formatOutboundEntry } from "../core/outbound";
 import { grantNamesOf, parseManifestText, type PluginManifest } from "../core/plugin-manifest";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder, sourceOverlap, stagePluginCopy, sweepStaging, type GuardedFolder } from "../infra/plugin-sources";
 import type { PluginRecord, PluginRecords } from "../infra/plugin-store";
+import { pluginSkillsProblem } from "../infra/skill-copy";
 import { pluginsDir, stagingDir, type PluginHost } from "./plugin-host";
 
 /*
@@ -60,6 +61,9 @@ export class PluginInstalls {
     const entry = join(dir, manifest.entry.daemon);
     const found = lstatSync(entry, { throwIfNoEntry: false });
     if (!found?.isFile()) throw new HouseholdError(`its entry ${manifest.entry.daemon} is not a file in its folder`);
+    // Its skills' files, as data (never transpiled, never imported): what they may hold, checked on this copy.
+    const skills = pluginSkillsProblem(dir, manifest.guest?.skills ?? []);
+    if (skills) throw new HouseholdError(`refused: ${skills}`);
     if (host.isBundled(manifest.id) && !override) throw new HouseholdError(`plugin ${manifest.id} is built into Household: add it with --override to replace it`);
     if (!host.isBundled(manifest.id) && override) throw new HouseholdError(`--override replaces a plugin built into Household, and ${manifest.id} is none`);
     if (host.isOn(manifest.id)) throw new HouseholdError(`plugin ${host.label(manifest.id)} is on: turn it off, then add it again`);
