@@ -957,6 +957,42 @@ call into the plugin through its `run`, async ones under a deadline):
   written in one `ctx.kv.set`. `test/app/microsoft-upgrade.test.ts` starts from what main's own code left
   (`test/fixtures/microsoft-upgrade`).
 
+### Plugins' credential sources (p4-design.md §5.2)
+
+A plugin with the grant `credential-source` gives values for workspace secrets: a secret whose value is
+`household-source:<source id>:<account>` takes its value from that source (a token it mints) instead of a stored string.
+Only a value with that prefix is a source's: a literal secret (a personal token) is never parsed, staged or withdrawn,
+and is placed byte for byte as before. The source describes itself statically (`DescribedCredentialSource` in
+`core/plugin.ts`: its id from `provides.credentialSources`, a label, `target: "secret"`, up to four connect flows) and
+contributes `accounts(house)` (synchronous, from its own data), `keep(generation, refs, out)` and its flows' handlers
+(`CredentialSourceContribution`); `core/secret-sources.ts` holds the static rules, the marker and the header restriction
+(a source's secret goes in `authorization` or `x-api-key` only, refused on parse). Core's frame is `app/source-values.ts`
+(`SourceValues`, the `SubscriptionKeys` pattern), reading the sources live (`PluginHost.credentialSources`, each call
+through its `run`):
+
+- **Prepare** (every placement, `applyPlacement`): each source's secret is resolved in its own workspace: its account
+  must be one the source's `accounts` lists for that workspace (another workspace's is never served, and doctor says
+  so: `StatusReport.sourceSecrets`), and its hosts are those its manifest names too (the rest said). Each source that is
+  on is told what to keep with a new generation and that generation's `out`.
+- **Publications** are checked against the `out` (a later commit supersedes it; its plugin's run ended; a ref it was not
+  handed: ignored, said once), the value checked (`sourceValueProblem`: a token a header can carry), marked for
+  redaction in the plugin's own slot with its expiry, and staged: the latest per ref. A value with an expiry goes when
+  it runs out. One between reloads writes its own file at once (synchronously, so no apply interleaves).
+- **The apply** (`petKeys`, given the stage) takes the staged value, never the marker; with none, the file is absent and
+  the rule is built all the same, `managed`, on the hosts both name (a secret its source can't fill now gets one on all
+  its hosts). The commit writes what is staged as of the commit (N4), after the gateway's files were written and pruned.
+- **The gateway** (`infra/mitm-server.ts`): an owned rule with `managed` whose file is missing, where the request
+  carries its placeholder, asks `tokenComing` (the daemon routes `secret.*` files to `SourceValues.outlook`): held while
+  a renewal is under way (`HOLD_MS`), then 503 `SOURCE_VALUE_UNAVAILABLE` with `retry-after: 10`; its source not available
+  (off, failed, not installed, another workspace's account) 403 `SOURCE_UNAVAILABLE`. A request without the placeholder
+  passes untouched.
+- **Withdrawal** (`PluginHostDeps.credentialSources.ended`, at the start of the host's disable or failure, before anything
+  drains: N3): its staged values dropped and its files deleted at once; its `out`s ignored from then on; registered again
+  (`register`) when it is next on. A scout's key inside its VM is never a source's secret (`scoutVmSecret`).
+
+Connect flows for a source's accounts are declared and checked here; routes and rendering for them come with the first
+source that needs them (G2).
+
 ## Other subsystems
 
 - **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Source kinds are
