@@ -19,6 +19,7 @@
         "image": { "context": "./image", "shared": ["models.ts", "modes.ts"] },
         "reservedEnv": ["OPENAI_", "CODEX_"],
         "accountConnectors": { "setting": "chatgptApps", "hosts": [] },
+        "placeholders": {"values": ["sk-household-codex-placeholder-not-a-real-key"], "suffix": ".household-not-a-real-signature"},
         "envNames": [
           "HOUSEHOLD_CODEX_APPS", "HOME", "HOUSEHOLD_WORKSPACE", "CODEX_CA_CERTIFICATE", "NODE_EXTRA_CA_CERTS", "HOUSEHOLD_EVENTS_URL",
           "HOUSEHOLD_MCP_URL", "HOUSEHOLD_INSTRUCTIONS", "HOUSEHOLD_MODEL", "HOUSEHOLD_REASONING_EFFORT", "HOUSEHOLD_PERMISSION_MODE"

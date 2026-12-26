@@ -130,7 +130,7 @@ function quietly<T>(fn: () => T, fallback: T): T {
   try { return fn(); } catch { return fallback; }
 }
 
-/** Whether a value is one of a harness's placeholders, by their declared fixed end (`DescribedHarness.placeholderSuffix`). */
+/** Whether a value is one of a harness's per-account placeholders, by their declared fixed end (its manifest's `placeholders.suffix`). */
 const placeholderOf = (suffix: string) => (value: string): boolean => value.endsWith(suffix);
 
 /**
@@ -182,7 +182,7 @@ export function harnessFacts(described: DescribedHarness, manifest: ManifestHarn
     ...(described.expectedMisses === undefined ? {} : { expectedMisses: described.expectedMisses.map((miss) => ({ ...miss })) }),
     ...(described.dialogWaitMs === undefined ? {} : { dialogWaitMs: described.dialogWaitMs }),
     // A typed key that is its own placeholder (`typedKeyProblem`): the declared fixed end, matched by core.
-    ...(described.placeholderSuffix === undefined ? {} : { isPlaceholder: placeholderOf(described.placeholderSuffix) }),
+    ...(manifest.placeholders?.suffix === undefined ? {} : { isPlaceholder: placeholderOf(manifest.placeholders.suffix) }),
     credentialHeaders: declared.credentialHeaders,
     // Its account connectors are its manifest's (an override's equal the bundled one's): core places by them alone.
     ...(manifest.accountConnectors ? { accountConnectors: { setting: manifest.accountConnectors.setting, hosts: manifest.accountConnectors.hosts.map(harnessTarget) } } : {}),

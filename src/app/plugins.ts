@@ -175,7 +175,7 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
 export function bundledHarnesses(bundled: readonly BundledPlugin[] = bundledPlugins()): InstalledHarness[] {
   return bundled.flatMap((each) => {
     const manifest = bundledManifest(each);
-    return (manifest?.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest!.id, pluginLabel: manifest!.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [], envNames: harness.envNames, files: harness.files }));
+    return (manifest?.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest!.id, pluginLabel: manifest!.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [], envNames: harness.envNames, files: harness.files, ...(harness.placeholders ? { placeholders: harness.placeholders } : {}) }));
   });
 }
 

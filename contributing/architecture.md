@@ -428,9 +428,12 @@ and its driver reads the bridge's replies, dialogs and forwarded packets with th
 the two files its manifest shares with the daemon (`image.shared`: `models.ts`, `modes.ts`, IO-free, imported by
 `daemon.ts` as `./image/models.ts` and `./image/modes.ts`): the only files of an image folder a release binary holds.
 `.oxlintrc.json` lists the two guest entry points by path (out of `no-env-read`, `no-console` and `plugin-ctx-only`).
-A ChatGPT sign-in's placeholder is made per account, so no key kind matches it: the harness declares its fixed end
-(`placeholderSuffix`, checked at describe: 8 to 128 printable characters, no space, no key's shape, no marker's start),
-and core refuses a typed key ending with it wherever a typed key comes in (`typedKeyProblem`). The ChatGPT sign-in
+How a typed key is told to be a bot's placeholder is an installation fact, in the manifest (`placeholders`): `values`,
+every fixed placeholder of its key kinds (the describe check holds them to it), and `suffix`, the fixed end of the
+placeholders its sign-ins make per account (Codex's ChatGPT one names its account, so no key kind matches it; 8 to 128
+printable characters, no space, shaped like no installed key kind and starting with no marker). Core refuses a typed
+key that is one, or ends with the suffix, wherever a typed key comes in (`typedKeyProblem`, from every installed
+harness's manifest: its plugin on, off or failed), and an override keeps the bundled one's. The ChatGPT sign-in
 source stays core's, in `src/agent-adapters/codex-app-server/` (`credential-source.ts`, `host-auth.ts`, `host-codex.ts`,
 `auth.ts`), until P6.9; it runs on the host's Codex, so no harness plugin's state matters to it. Tests use the plugin
 through `test/plugins/codex-kit.ts` (`codexAppServer`, `withCodex()`; `withClaudeCode()` has both).

@@ -2,10 +2,13 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { bundledFolder, bundledManifest, bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
+import { bundledFolder, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
 import { harnessImageOf } from "../../src/app/harness-images";
 import { DIALOG_LIMITS as CORE_DIALOG_LIMITS } from "../../src/core/dialog";
 import { declaredKeyEnv, describedHarnessProblem } from "../../src/core/harness-contract";
+import { validateManifest } from "../../src/core/plugin-manifest";
+import { legacyContext } from "../../src/app/plugin-host";
+import { VERSION } from "../../src/app/version";
 import { MCP_SERVER as CORE_MCP_SERVER } from "../../src/core/instructions";
 import { SOURCE_MARKER } from "../../src/core/secrets";
 import type { Exec, PluginContext } from "../../src/plugin-api";
@@ -64,22 +67,30 @@ test("a sign-in's placeholder is told by its declared suffix as it was by its si
   for (const value of ["sk-proj-real-0123456789", "household-not-a-real-signature", "a.b.household-not-a-real-signature-x", "eyJ.eyJ.real-signature", "codex-chatgpt:acct-1"]) expect({ value, placeholder: isPlaceholder(value) }).toEqual({ value, placeholder: false });
 });
 
-test("the placeholder suffix is checked at describe: 8 to 128 printable characters, no space, no key's shape, no marker's start", () => {
+test("its placeholders are its manifest's, checked: every fixed one of its kinds among them, a suffix of 8 to 128 printable characters shaped like no key nor marker", () => {
+  expect(CODEX_MANIFEST.placeholders).toEqual({ values: ["sk-household-codex-placeholder-not-a-real-key"], suffix: PLACEHOLDER_SUFFIX });
   const sources = knownCredentialSources();
   const known = { kinds: CLAUDE_CODE.keys.map((kind) => kind.match), markers: [...sources.map((source) => source.marker.prefix), SOURCE_MARKER] };
   const reaches = new Map(sources.map((source) => [source.id, source.harness]));
-  const check = (placeholderSuffix: unknown) => describedHarnessProblem({ ...CODEX, placeholderSuffix }, CODEX_MANIFEST, reaches, declaredKeyEnv(), known);
-  expect(check(PLACEHOLDER_SUFFIX)).toBeUndefined();
-  expect(check(undefined)).toBeUndefined();
-  for (const [suffix, words] of [
-    ["short", "its placeholderSuffix is 8 to 128 printable characters, no space"],
-    ["has a space", "its placeholderSuffix is 8 to 128 printable characters, no space"],
-    ["x".repeat(129), "its placeholderSuffix is 8 to 128 printable characters, no space"],
-    [7, "its placeholderSuffix is 8 to 128 printable characters, no space"],
-    ["sk-ant-oat01-abc", "its placeholderSuffix looks like a key or a sign-in's reference, so it could refuse a real one"],
-    ["sk-0123456789", "its placeholderSuffix looks like a key or a sign-in's reference, so it could refuse a real one"],
-    ["codex-chatgpt:x", "its placeholderSuffix looks like a key or a sign-in's reference, so it could refuse a real one"],
-  ] as const) expect({ suffix, problem: check(suffix) }).toEqual({ suffix, problem: `its harness codex-app-server: ${words}` });
+  const check = (placeholders: unknown, described: object = CODEX) => describedHarnessProblem(described, { ...CODEX_MANIFEST, placeholders } as typeof CODEX_MANIFEST, reaches, declaredKeyEnv(), known);
+  expect(check(CODEX_MANIFEST.placeholders)).toBeUndefined();
+  for (const [placeholders, words] of [
+    [{ values: [], suffix: PLACEHOLDER_SUFFIX }, "its manifest's placeholders.values leave out a placeholder of its key kinds (provides.harnesses[].placeholders)"],
+    [{ values: ["household-other"] }, "its manifest's placeholders.values leave out a placeholder of its key kinds"],
+    [{ values: CODEX_MANIFEST.placeholders!.values, suffix: "sk-ant-oat01-abc" }, "its manifest's placeholders.suffix looks like a key or a sign-in's reference, so it could refuse a real one"],
+    [{ values: CODEX_MANIFEST.placeholders!.values, suffix: "sk-0123456789" }, "its manifest's placeholders.suffix looks like a key or a sign-in's reference"],
+    [{ values: CODEX_MANIFEST.placeholders!.values, suffix: "codex-chatgpt:x" }, "its manifest's placeholders.suffix looks like a key or a sign-in's reference"],
+  ] as const) expect({ placeholders, problem: check(placeholders) }).toEqual({ placeholders, problem: expect.stringContaining(`its harness codex-app-server: ${words}`) });
+  // In describe it is refused: it is the manifest's, read with the plugin off.
+  expect(check(CODEX_MANIFEST.placeholders, { ...CODEX, placeholderSuffix: PLACEHOLDER_SUFFIX })).toBe("its harness codex-app-server: its placeholders are declared in the manifest (provides.harnesses[].placeholders)");
+  // Their shape, at the manifest's validation.
+  const raw = codexBundled().manifest as { household: { provides: { harnesses: Record<string, unknown>[] } } };
+  const withPlaceholders = (placeholders: unknown) => validateManifest({ ...raw, household: { ...raw.household, provides: { harnesses: [{ ...raw.household.provides.harnesses[0]!, placeholders }] } } }, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(LEGACY_GRANTS.codex, true) });
+  expect(() => withPlaceholders({ values: [], suffix: "short" })).toThrow("placeholders.suffix is 8 to 128 printable characters, no space");
+  expect(() => withPlaceholders({ values: [], suffix: "has a space" })).toThrow("placeholders.suffix is 8 to 128 printable characters, no space");
+  expect(() => withPlaceholders({ values: [], suffix: "x".repeat(129) })).toThrow("placeholders.suffix is 8 to 128 printable characters, no space");
+  expect(() => withPlaceholders({ values: ["sk-real-looking-0123"] })).toThrow("is no placeholder (printable, no space, holding the word household)");
+  expect(withPlaceholders({ values: ["x-household-y"], suffix: "x".repeat(128) }).provides.harnesses![0]!.placeholders).toEqual({ values: ["x-household-y"], suffix: "x".repeat(128) });
 });
 
 test("its driver reads with the zod its activation hands it; its describe gives its declaration", async () => {

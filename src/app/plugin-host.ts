@@ -1454,6 +1454,8 @@ export class PluginHost {
       // It runs on the bundled one's image, so its layout and its variables are that one's: adding or removing it
       // changes no bot's launch (p6-design.md A.2.1).
       if (JSON.stringify(canonicalFiles(harness.files)) !== JSON.stringify(canonicalFiles(original.files))) return `its harness ${harness.name} keeps its files elsewhere than the plugin it replaces (provides.harnesses[].files): a plugin added in place of Household's own runs on that one's image, so its files are that one's`;
+      // Its placeholders as that one declares them: how a typed one is refused is the same whichever runs.
+      if (JSON.stringify(harness.placeholders ?? null) !== JSON.stringify(original.placeholders ?? null)) return `its harness ${harness.name} declares its placeholders otherwise than the plugin it replaces (provides.harnesses[].placeholders): a plugin added in place of Household's own keeps that one's`;
       if (!sameNames(harness.envNames, original.envNames)) return `its harness ${harness.name} sets other variables than the plugin it replaces (provides.harnesses[].envNames): a plugin added in place of Household's own sets that one's`;
     }
     return undefined;
@@ -3405,6 +3407,7 @@ export class PluginHost {
       name: harness.name, plugin: entry.id, pluginLabel: entry.label, on: on.has(harness.name) && !!entry.activation?.harnesses?.has(harness.name),
       ...(entry.state === "failed" ? { failed: true, ...(entry.reason ? { problem: entry.reason } : {}) } : {}),
       providers: harness.providers, reservedEnv: harness.reservedEnv ?? [], envNames: harness.envNames, files: harness.files,
+      ...(harness.placeholders ? { placeholders: harness.placeholders } : {}),
     }))));
   }
 

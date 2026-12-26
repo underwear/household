@@ -39,6 +39,8 @@ export interface InstalledHarness {
   envNames: readonly string[];
   /** Where it keeps its files in the guest (its manifest's `files`): skill and instruction links are made for them, on or off. */
   files: HarnessFiles;
+  /** How its bots' placeholders are told (its manifest's `placeholders`): a typed one is refused, its plugin on, off or failed. */
+  placeholders?: { readonly values: readonly string[]; readonly suffix?: string };
 }
 
 /**
@@ -602,7 +604,8 @@ export function subscriptionOf<A extends HarnessFacts>(agents: HarnessMap<A>, ke
  * Why a key's value the owner typed (`house key add`, the admin's Keys page, onboarding) is not one, or nothing: a
  * reference Household writes itself for a sign-in it keeps (the marker of any source it has, from the sources' table,
  * whatever harness runs: p6-design.md A.2.5), which only that sign-in may write; or the placeholder a bot holds in
- * place of a key (as the harnesses of `agents` say: one whose plugin is off says nothing). Either is refused as it is
+ * place of a key (as every installed harness's manifest declares them, its plugin on, off or failed, and as the
+ * harnesses of `agents` say). Either is refused as it is
  * typed, never left to fail once a bot runs on it.
  */
 export function typedKeyProblem(agents: HarnessMap, value: string, sources: readonly CredentialSource[] = knownCredentialSources()): string | undefined {
@@ -610,6 +613,10 @@ export function typedKeyProblem(agents: HarnessMap, value: string, sources: read
   const marked = markerSource(typed, sources);
   if (marked) return `that value is how Household refers to a ${marked.marker.label} it keeps itself, not a key: sign in through Household instead (on the Keys page of the admin, or with the sign-in command \`house help\` lists)`;
   const placeholder = "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself";
+  // Every installed harness's, as its manifest declares them, its plugin on, off or failed.
+  for (const each of agents.installed?.() ?? []) {
+    if (each.placeholders?.values.includes(typed) || (each.placeholders?.suffix !== undefined && typed.endsWith(each.placeholders.suffix))) return placeholder;
+  }
   for (const agent of agents.values()) {
     // One made per account is no value the harness takes as a key: asked before its acceptance is.
     if (agent.isPlaceholder?.(typed)) return placeholder;

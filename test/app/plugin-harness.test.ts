@@ -363,6 +363,8 @@ test("a local plugin added in place of a bundled harness plugin (--override) run
     [{ accountConnectors: { setting: "connectors", hosts: [] } }, "its harness echo-harness declares the account's connectors otherwise than the plugin it replaces (provides.harnesses[].accountConnectors): a plugin added in place of Household's own keeps that one's"],
     [{ accountConnectors: { setting: "voice", hosts: ["connectors.echo-fixture.net"] } }, "declares the account's connectors otherwise than the plugin it replaces"],
     [{ accountConnectors: undefined }, "declares the account's connectors otherwise than the plugin it replaces"],
+    // Its placeholders as the bundled one declares them (none here): how a typed one is refused never changes with it.
+    [{ placeholders: { values: [], suffix: ".household-mine-x" } }, "its harness echo-harness declares its placeholders otherwise than the plugin it replaces (provides.harnesses[].placeholders): a plugin added in place of Household's own keeps that one's"],
   ] as const) {
     const refused = await harnessHost({}, { local: localEcho([{ ...declared, ...changed }], true), sections: { echo: { enabled: true } } });
     expect(refused.host.list()[0]).toMatchObject({ state: "failed", reason: expect.stringContaining(words) });

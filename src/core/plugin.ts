@@ -266,12 +266,6 @@ export interface DescribedHarness {
   settings?: readonly AgentSetting[];
   keys: readonly HarnessKeyKind[];
   accepts?: readonly HarnessSourceUse[];
-  /**
-   * The fixed end of every placeholder its source uses put in a bot whose value is made per account (so no key kind of
-   * its matches one): a typed key ending with it is refused as Household's placeholder, not a key. 8 to 128 printable
-   * characters, no space, shaped like no key kind and starting with no source's marker. A match rule, not a placeholder.
-   */
-  placeholderSuffix?: string;
   credentialHeaders: readonly { target: string; headers: readonly string[] }[];
   allowance?: { target: string; read(headers: Readonly<Record<string, string>>): Allowance | undefined };
   sameSubmission?(typed: string, accepted: string): boolean;

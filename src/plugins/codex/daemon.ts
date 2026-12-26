@@ -21,8 +21,9 @@ export const PLACEHOLDER_API_KEY = "sk-household-codex-placeholder-not-a-real-ke
 /** The signature of every placeholder token a ChatGPT sign-in's bot holds: no credential has it. */
 const PLACEHOLDER_SIGNATURE = "household-not-a-real-signature";
 /**
- * How a typed value is told to be one of those placeholders (`placeholderSuffix`, which core matches): a sign-in's
- * placeholder names its account, so it is no value its key kinds take, and only its last part is the same for all.
+ * How a typed value is told to be one of those placeholders (its manifest's `placeholders.suffix`, which core matches,
+ * held equal to this by a test): a sign-in's placeholder names its account, so it is no value its key kinds take, and
+ * only its last part is the same for all.
  */
 export const PLACEHOLDER_SUFFIX = `.${PLACEHOLDER_SIGNATURE}`;
 
@@ -108,7 +109,6 @@ export const CODEX: DescribedHarness = {
   modes: CODEX_MODES,
   keys: KEY_KINDS,
   accepts: [SUBSCRIPTION_USE],
-  placeholderSuffix: PLACEHOLDER_SUFFIX,
   credentialHeaders: [{ target: CHATGPT, headers: ["authorization", "x-api-key"] }, { target: OPENAI_API, headers: ["authorization", "x-api-key"] }],
   settings: [{
     key: "chatgptApps",

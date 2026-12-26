@@ -511,8 +511,28 @@ test("offline with Codex off: its bots opaque to the config check, its image sti
   expect(agentCheck(offline)(household([bot]))).toEqual([]);
   expect(harnessImages(knownAgents().values(), HARNESSES(), bundledManifest, (id) => id !== "codex").map((each) => each.harness)).toEqual(["claude-code-tmux", "codex-app-server (plugin off)"]);
   expect(typedKeyProblem(offline, "codex-chatgpt:acct-9")).toContain("how Household refers to a ChatGPT subscription it keeps itself");
-  // Its placeholders are its plugin's to recognise: with it off they are not (p6-design.md A.2.5, T14's residual).
-  expect(typedKeyProblem(offline, codexAppServer.accepts![0]!.env("acct-9").HOUSEHOLD_CODEX_TOKEN!)).toBeUndefined();
+  // Its placeholders are its manifest's: refused with it off as with it on (no plugin code asked).
+  const words = "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself";
+  expect(typedKeyProblem(offline, codexAppServer.accepts![0]!.env("acct-9").HOUSEHOLD_CODEX_TOKEN!)).toBe(words);
+  expect(typedKeyProblem(offline, "sk-household-codex-placeholder-not-a-real-key")).toBe(words);
+  // Claude Code's too, with both off.
+  const none = await offlineSide(HARNESSES(), { codex: { enabled: false }, "claude-code": { enabled: false } });
+  expect([...none.keys()]).toEqual([]);
+  for (const value of [`sk-ant-oat01-household-placeholder-${"x".repeat(71)}AA`, `sk-ant-api03-household-placeholder-${"x".repeat(71)}AA`, "sk-household-codex-placeholder-not-a-real-key", ` ${codexAppServer.accepts![0]!.env("acct-1").HOUSEHOLD_CODEX_TOKEN!} `]) expect({ value, problem: typedKeyProblem(none, value) }).toEqual({ value, problem: words });
+  expect(typedKeyProblem(none, "sk-proj-real-0123456789")).toBeUndefined();
+});
+
+test("a daemon with Codex off or failed refuses its placeholders typed as keys, from its manifest", async () => {
+  const words = "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself";
+  const jwt = codexAppServer.accepts![0]!.env("acct-9").HOUSEHOLD_CODEX_TOKEN!;
+  const off = await daemonSide(HARNESSES(), { codex: { enabled: false } });
+  expect(off.registry.agents.has("codex-app-server")).toBe(false);
+  for (const value of [jwt, "sk-household-codex-placeholder-not-a-real-key"]) expect(typedKeyProblem(off.registry.agents, value)).toBe(words);
+  const failed = await daemonSide(HARNESSES());
+  for (let at = 0; at < 5; at++) await failed.host.strayError("codex", `r${at}`);
+  expect(failed.host.list().find((each) => each.id === "codex")!.state).toBe("failed");
+  expect(failed.registry.agents.has("codex-app-server")).toBe(false);
+  for (const value of [jwt, "sk-household-codex-placeholder-not-a-real-key"]) expect(typedKeyProblem(failed.registry.agents, value)).toBe(words);
 });
 
 // ---- the account's connectors: declared in the manifest, decided by core (P6.6 review) -------------------------------
@@ -525,7 +545,7 @@ function localClaude(manifest: (harness: Record<string, unknown>) => Record<stri
     const bundled = claudeCodeBundled().manifest as { household: { provides: { harnesses: Record<string, unknown>[] } } };
     writeFileSync(join(folder, "package.json"), JSON.stringify({ ...bundled, engines: { household: ">=0.24.0 <0.25.0" }, household: { ...bundled.household, label: "Claude Code (mine)", provides: { harnesses: [manifest({ ...bundled.household.provides.harnesses[0]!, image: undefined })] } } }));
     const setting = "{ key: 'claudeAiConnectors', label: 'Claude.ai connectors', checkbox: true, petOnly: true, needsAccountConnectors: true, options: [{ id: 'true', label: 'Enabled' }, { id: 'false', label: 'Disabled' }], defaultLabel: 'disabled' }";
-    const described = `{ name: 'claude-code-tmux', label: 'Claude Code', home: '/home/agent', models: ['opus'], defaultModel: 'opus', settings: [${setting}], keys: [{ provider: 'anthropic', kind: 'API key', match: { prefix: 'sk-ant-api' }, env: { ANTHROPIC_API_KEY: 'sk-ant-api03-household-mine' }, wire: [{ target: 'api.anthropic.com', header: 'x-api-key', prefix: '' }] }], accepts: [${use}], credentialHeaders: [] }`;
+    const described = `{ name: 'claude-code-tmux', label: 'Claude Code', home: '/home/agent', models: ['opus'], defaultModel: 'opus', settings: [${setting}], keys: [{ provider: 'anthropic', kind: 'API key', match: { prefix: 'sk-ant-api' }, env: { ANTHROPIC_API_KEY: 'sk-ant-api03-household-placeholder-${"x".repeat(71)}AA' }, wire: [{ target: 'api.anthropic.com', header: 'x-api-key', prefix: '' }] }], accepts: [${use}], credentialHeaders: [] }`;
     const driver = "{ name: 'claude-code-tmux', env: () => ({}), isReady: async () => ({ ready: true }), translate: () => [], send: async () => ({ status: 'sent' }), dialogVisible: async () => false }";
     writeFileSync(join(folder, "daemon.ts"), `export const describe = () => ({ harnesses: [${described}] });\nexport const activate = () => ({ harnesses: [${driver}] });\n`);
     store.plugins.put({ id: "claude-code", version: "1.0.0", digest: digestPluginFolder(folder), grants: ["harness"], override: true, addedAt: 1, harnesses: ["claude-code-tmux"] });
