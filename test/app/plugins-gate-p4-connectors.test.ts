@@ -1081,7 +1081,11 @@ test("connector-host failed: its migration forced to fail, Household runs; every
     else db.run("DROP TABLE connector_pending");
   });
   block(true);
+  // WhatsApp's pairing as 0.21 left it linked (not waiting to be paired again): its device would be linked at a start.
+  editList(g, "whatsapp", (list) => list.map((entry) => ({ ...entry, needsReconnect: false })));
   let daemon = await run(g);
+  // No device linked while the records can't be read (a link's events write the list, which is 0.21's meanwhile).
+  expect(g.whatsapp.clients).toEqual([]);
   const words = "Household's connector records can't be read: no bot can use any connector";
   const status = (await callControl<StatusReport>(g.f.paths.socket, "/status"))!;
   expect(status.state).toBe("running");
@@ -1096,6 +1100,7 @@ test("connector-host failed: its migration forced to fail, Household runs; every
   expect((await g.call(B, "household_connectors_mail_accounts", {})).text).toContain(BINDINGS_UNAVAILABLE);
   expect((await g.call(B, "household_connectors_mail_send_message", { connection: MAIL_CONNECTION, clientRequestId: "records-down", to: ["ann@example.test"], subject: "x", text: "x" })).text).toContain(BINDINGS_UNAVAILABLE);
   expect((await g.call(A, "household_connectors_whatsapp_accounts", {})).text).toContain(BINDINGS_UNAVAILABLE);
+  expect((await g.call(A, "household_connectors_whatsapp_request", { connection: WHATSAPP_CONNECTION, operation: "chats.list", params: {} })).text).toContain(BINDINGS_UNAVAILABLE);
   expect(g.mail.asked).toEqual([]);
   expect(g.providers.google.calls.concat(g.providers.slack.calls, g.providers.microsoft.calls).filter((call) => !call.url.includes("token"))).toEqual([]);
   // Reloads succeed (Email's and WhatsApp's among them, none of them failing on a list it may not write), the lists
@@ -1108,6 +1113,8 @@ test("connector-host failed: its migration forced to fail, Household runs; every
   block(false);
   daemon = await run(g);
   expect(bindingsOf(g.f, "mail")).toHaveLength(1);
+  // Readable again: the pairing taken in, its device linked.
+  await waitFor(() => g.whatsapp.clients.length === 1, GATE_WAIT);
   expect((await g.request(A, "google", FIXTURE_CONNECTION, "gmail.messages.list")).text).toContain(READ);
   await daemon.stop();
 }, 60_000);

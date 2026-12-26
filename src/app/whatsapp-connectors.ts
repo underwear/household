@@ -144,10 +144,12 @@ export class WhatsAppConnectors {
     // A workspace removed takes its accounts along: unlinked from the phone, keys and kept chats deleted.
     for (const c of saved) if (!kept.includes(c)) { this.abort(c.id); void this.forget(c); }
     for (const c of lost) this.abort(c.id);
-    // Until Household's records can be read and took the older Households' lists in, the list is theirs (its entries may
-    // name bots): left as it is, never written (the guard would refuse it, and the reload with it).
-    if (this.bindings.usable()) this.write(kept);
     for (const [id, p] of this.pairings) if (!houses.some(h => h.name === p.house)) this.drop(id);
+    // Until Household's records can be read and took the older Households' lists in, the list is theirs (its entries may
+    // name bots): left as it is, never written (the guard would refuse it, and the reload with it), its stored pairings
+    // kept, and no device linked (a link's events write the list): all of it at the first reload after.
+    if (!this.bindings.usable()) return;
+    this.write(kept);
     if (!this.started && !this.stopped) {
       this.started = true;
       for (const auth of this.data.authOrphans(kept.map(c => c.auth))) this.data.authClear(auth);
@@ -184,7 +186,12 @@ export class WhatsAppConnectors {
     this.data.authClear(c.auth); this.data.clear(c.id);
   }
   private stopLink(id: string) { this.links.get(id)?.client.end(); this.links.delete(id); }
+  /**
+   * One connection changed in the list (a link's event). Nothing while Household's records can't be used: the list is an
+   * older Household's then, and a change must neither throw on the guard nor half apply (keys cleared, list unchanged).
+   */
   private update(id: string, change: (c: Connection) => void) {
+    if (!this.bindings.usable()) return;
     const items = this.read(), c = items.find(c => c.id === id);
     if (c) { change(c); this.write(items); }
   }
