@@ -907,7 +907,12 @@ call into the plugin through its `run`, async ones under a deadline):
   in `house.connectors.slack.v1` (`store.ts`), and its legacy grant gives it that key and `HOUSEHOLD_SLACK_CLIENT_ID`
   (no lock prefix: none of its changes holds one). It connects by `paste` (Household's Slack app; the page it ends on is
   its manifest's `pasteRedirects` entry, and core checks the pasted address) and by `form` (a user token, a secret
-  field). Its writes are gated by the token's scopes in `write.validate` (it has no services). A rotating token's refresh
+  field). It declares exactly four hosts: `slack.com` (the Web API and OAuth), `files.slack.com` (file downloads and the
+  upload URLs Slack hands out), `files-origin.slack.com` (Slack's other authenticated file host, which a download may
+  start on or be redirected to: it gets the token, as `files.slack.com` does) and `downloads.slack-edge.com` (the CDN a
+  download is redirected to: never given the token, `files.ts` checks each hop). Its one service, `conversations`, is
+  writable only when the token has a scope that changes anything, so core refuses a read-only token's changes and the
+  admin says so (`ConnectorAccount.signInReadOnly`); each change's own scope is checked in `write.validate`. A rotating token's refresh
   is shared per connection, runs on `ctx.signal` (a call that ends stops waiting, the refresh goes on), and writes the
   new pair in one `ctx.kv.set`, so draining and the refresh exemption keep it at a disable (tested in
   `test/plugins/slack-connector.test.ts`). `test/app/slack-upgrade.test.ts` starts from what main's own code left

@@ -9,6 +9,10 @@ import { SlackReadError, slackRead, slackSend, slackWrite, slackWriteRequest, ty
 /** How long a whole file's transfer may take, and its most bytes. */
 const TRANSFER_MS = 120_000;
 export const SLACK_FILE_MAX_BYTES = 50 * 1024 * 1024;
+/**
+ * Slack's file hosts (each declared in the manifest, exactly): its two authenticated ones, which get the token, and the
+ * CDN a download may be redirected to, which never does (its URL is signed).
+ */
 const authenticatedHosts = new Set(["files.slack.com", "files-origin.slack.com"]);
 const downloadHosts = new Set([...authenticatedHosts, "downloads.slack-edge.com"]);
 
