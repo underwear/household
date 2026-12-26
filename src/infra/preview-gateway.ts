@@ -6,7 +6,8 @@ import { HouseholdError } from "../core/errors";
 
 export interface PreviewListener { url: string; close(): Promise<void> }
 export interface PreviewTarget { machine: string; port: number; bindAddress: string; publicHost: string; signal?: AbortSignal }
-export type PreviewDial = (machine: string, port: number) => Promise<Duplex>;
+/** `signal`: abandons a dial still connecting (the preview cancelled meanwhile); the connection is then refused. */
+export type PreviewDial = (machine: string, port: number, signal?: AbortSignal) => Promise<Duplex>;
 
 // A byte stream over the runtime's guest exec channel, never a persistent port mapping.
 // stdin EOF (including Household's exit) closes the guest connection and ends the helper.
@@ -37,17 +38,22 @@ finally:
  * `start`: starts the msb process for the stream through every check a launch passes (`MicrosandboxRuntime.spawnStream`):
  * this never starts msb itself.
  */
-export const dialPreviewVm = (machine: string, port: number, start: (args: string[]) => ChildProcessWithoutNullStreams): ReturnType<PreviewDial> => new Promise((resolve, reject) => {
+export const dialPreviewVm = (machine: string, port: number, start: (args: string[]) => ChildProcessWithoutNullStreams, signal?: AbortSignal): ReturnType<PreviewDial> => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(new HouseholdError("Request closed")); return; }
   const child = start(["exec", "--quiet", "--stream", "--timeout", "15m", machine, "--", "python3", "-u", "-c", CONNECT, String(port)]);
   let connected = false;
   const timer = setTimeout(() => fail(), 10_000);
-  const fail = () => { clearTimeout(timer); child.kill("SIGKILL"); if (!connected) reject(new HouseholdError("Could not connect to the application inside the VM")); };
+  // Cancelled while still connecting: the guest helper is killed at once, never left to its own timeout.
+  const cancelled = () => { if (!connected) fail(); };
+  signal?.addEventListener("abort", cancelled, { once: true });
+  const fail = () => { clearTimeout(timer); signal?.removeEventListener("abort", cancelled); child.kill("SIGKILL"); if (!connected) reject(new HouseholdError(signal?.aborted ? "Request closed" : "Could not connect to the application inside the VM")); };
   child.once("error", fail);
   child.once("exit", () => { if (!connected) fail(); });
   child.stdout.once("data", (chunk: Buffer) => {
     if (chunk[0] !== 0) { fail(); return; }
     connected = true;
     clearTimeout(timer);
+    signal?.removeEventListener("abort", cancelled);
     child.stdout.pause();
     if (chunk.length > 1) child.stdout.unshift(chunk.subarray(1));
     const socket = new Duplex({
@@ -86,6 +92,17 @@ function headers(input: IncomingHttpHeaders, websocket = false): IncomingHttpHea
   return result;
 }
 
+/** `dialing`, or a rejection as soon as `signal` aborts; a socket it gives after that is destroyed unused. */
+function abortable(dialing: Promise<Duplex>, signal?: AbortSignal): Promise<Duplex> {
+  if (!signal) return dialing;
+  if (signal.aborted) { void dialing.then((socket) => socket.destroy(), () => {}); return Promise.reject(new HouseholdError("Request closed")); }
+  return new Promise<Duplex>((resolve, reject) => {
+    const abort = () => { reject(new HouseholdError("Request closed")); void dialing.then((socket) => socket.destroy(), () => {}); };
+    signal.addEventListener("abort", abort, { once: true });
+    dialing.then((socket) => { signal.removeEventListener("abort", abort); if (signal.aborted) socket.destroy(); else resolve(socket); }, (error: unknown) => { signal.removeEventListener("abort", abort); reject(error); });
+  });
+}
+
 export class PreviewGateway {
   /** `dial`: how to reach a VM's port (the daemon's: `dialPreviewVm` with its resolved msb and pin). */
   constructor(private readonly dial: PreviewDial) {}
@@ -96,8 +113,9 @@ export class PreviewGateway {
     if (!isIP(target.bindAddress)) throw new Error("Preview bind address must be an IP address");
     const host = target.publicHost.replace(/^\[|\]$/g, "");
     if (!isIP(host) && !/^(?=.{1,253}$)[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(host)) throw new Error("Preview link host must be a hostname or IP address, without a port or path");
-    // Fail before advertising a listener if the application is not reachable.
-    const probe = await this.dial(target.machine, target.port);
+    // Fail before advertising a listener if the application is not reachable. Cancelled meanwhile (the preview closed, its
+    // plugin turned off), it ends at once: the dial is told, and a probe that still connects later is closed unused.
+    const probe = await abortable(this.dial(target.machine, target.port, target.signal), target.signal);
     probe.destroy();
     target.signal?.throwIfAborted();
     let closed = false;

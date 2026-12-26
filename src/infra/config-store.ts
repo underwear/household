@@ -2,7 +2,7 @@ import { roleOf } from "../core/agent-profile";
 import { houseInboxSchema, type HouseInbox } from "../core/house-inboxes";
 import { scoutBase, scoutBaseChanges, staleDraftMessage, type CapabilityDefinition, type ScoutAgent, type ScoutBase, type ScoutDefinition, type ScoutLimits } from "../core/scouts";
 import { CAPABILITY_TEMPLATES, GENERAL_SCOUT } from "../builtin-capabilities";
-import { featureSettingsSchema, houseFeatureSettingsSchema, type FeatureSettings, type HouseFeatures, type PreviewSettings } from "../core/house-features";
+import { featureSettingsSchema, houseFeatureSettingsSchema, type FeatureSettings, type HouseFeatures, type KeptSwitch, type PreviewSettings } from "../core/house-features";
 import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, gib, liveBudgetExcess, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
 import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
@@ -424,7 +424,7 @@ export class ConfigStore {
    * build does not have among them, stay as written, comments too. What another workspace shares by YAML alias is
    * copied to it first (`unshared`): a save changes this workspace only.
    */
-  async setHouseFeatures(name: string, settings: { features: Partial<HouseFeatures> | FeatureSettings["features"]; preview: PreviewSettings }, names?: readonly string[]): Promise<Household> {
+  async setHouseFeatures(name: string, settings: { features: Partial<HouseFeatures & Record<KeptSwitch, boolean>> | FeatureSettings["features"]; preview: PreviewSettings }, names?: readonly string[]): Promise<Household> {
     const value: FeatureSettings = (names ? featureSettingsSchema(names) : houseFeatureSettingsSchema).parse(settings);
     return this.edit((doc, household) => {
       const house = knownHouse(household, name);

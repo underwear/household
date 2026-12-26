@@ -1341,8 +1341,9 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect((await env.call("GET", "/api/features")).status).toBe(401);
   await env.signIn();
   const listed = await (await env.call("GET", "/api/features")).json() as { name: string; plugin?: string }[];
-  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "preview", "notes"]);
-  expect(listed.at(-1)).toEqual(contributed[0]!);
+  // Then the switch Household keeps reading though a plugin brings it (`preview`), its plugin not on here.
+  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "notes", "preview"]);
+  expect(listed.at(-2)).toEqual(contributed[0]!);
   const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
   expect((await house()).features).toMatchObject({ notes: true, sideworkers: true });
   const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
@@ -1357,6 +1358,20 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect((await refused.json()).error).toContain('Unrecognized key: "notes"');
   expect((await house()).features).not.toHaveProperty("notes");
   expect((await env.store.load()).houses[0]!.features).toMatchObject({ notes: false });
+});
+
+test("a preview switch an override describes as on by default: an unset workspace still reads off everywhere, and saving another switch writes it off, as core reads it", async () => {
+  const override = [{ name: "preview", label: "HTTP previews", description: "An override's words.", default: true, plugin: "preview", botsOnly: true as const }];
+  const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ features: new FeatureRegistry(() => override) }));
+  await env.signIn();
+  const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
+  expect((await env.store.load()).houses[0]!.features?.preview).toBeUndefined();
+  const before = await house();
+  expect(before.features!.preview).toBe(false);
+  expect(((await (await env.call("GET", "/api/features")).json()) as { name: string; default: boolean }[]).find((feature) => feature.name === "preview")!.default).toBe(false);
+  // `house features <ws> scouts=on` and the admin send the whole map back: preview goes as core reads it, off.
+  expect((await env.call("PUT", "/api/houses/work/features", { features: { ...before.features!, scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
+  expect((await env.store.load()).houses[0]!.features).toMatchObject({ scouts: true, preview: false });
 });
 
 test("Slack onboarding requires a session and rejects invalid credentials without changing config", async () => {
@@ -1883,6 +1898,41 @@ test("a write answers once its reload is done, or after a short wait that it is 
   const answer = await env.call("POST", "/api/houses", { name: "slow" });
   expect(answer.status).toBe(201);
   expect(await answer.json()).toMatchObject({ applying: true, house: { name: "slow" } });
+  release();
+});
+
+test("a features save answers how many of the workspace's previews the reload applying it closed, as that reload counted them; while still applying, nothing", async () => {
+  // The reload's own count, per workspace (`Previews.reconcile`, as the daemon's job adds it up); its bots' status slow.
+  let counts = new Map([["work", 1], ["home", 3]]);
+  let gate: Promise<void> = Promise.resolve();
+  let statusGate: Promise<void> = Promise.resolve();
+  let applies = 0, statusAsked = 0;
+  const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({
+    apply: async () => { await gate; applies++; return { previewsClosed: counts }; },
+    petStates: async () => { statusAsked++; await statusGate; return []; },
+  }));
+  await env.signIn();
+  const save = async (preview = { bindAddress: "127.0.0.1", publicHost: "localhost" }) => (await env.call("PUT", "/api/houses/work/features", { features: {}, preview })).json() as Promise<Record<string, unknown>>;
+  expect(await save()).toMatchObject({ previews: { closed: 1 } }); // this workspace's, never another's
+  // A slow status lookup after the reload changes nothing of what the reload counted.
+  let releaseStatus!: () => void;
+  statusGate = new Promise<void>((resolve) => { releaseStatus = resolve; });
+  const [appliedBefore, askedBefore] = [applies, statusAsked];
+  const slow = save();
+  while (applies === appliedBefore || statusAsked === askedBefore) await Bun.sleep(1); // its reload done, its view's status asked
+  counts = new Map(); // a later reload's count is not this one's
+  releaseStatus();
+  expect(await slow).toMatchObject({ previews: { closed: 1 } });
+  expect(await save()).toMatchObject({ previews: { closed: 0 } });
+  // Still applying (a bot starting holds the reload): nothing said of previews, a repeated save while the first waits likewise.
+  let release!: () => void;
+  gate = new Promise<void>((resolve) => { release = resolve; });
+  const first = await save({ bindAddress: "127.0.0.1", publicHost: "mac-mini.local" });
+  expect(first).toMatchObject({ applying: true });
+  expect(first).not.toHaveProperty("previews");
+  const second = await save({ bindAddress: "127.0.0.1", publicHost: "mac-mini.local" });
+  expect(second).toMatchObject({ applying: true });
+  expect(second).not.toHaveProperty("previews");
   release();
 });
 
