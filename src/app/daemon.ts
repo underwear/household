@@ -53,6 +53,10 @@ import { inboxTools } from "./inbox-tools";
 import { diskStatusTool } from "./storage-tools";
 import type { InboxEventStore } from "../infra/inbox-event-store";
 import { Crons } from "./crons";
+import { Turns, type TurnReadiness } from "./turns";
+import type { ScheduledTurns } from "../infra/scheduled-turns";
+import type { TurnTargetStore } from "../infra/turn-targets";
+import type { AfterCommit } from "../infra/after-commit";
 import type { CronStore } from "../infra/cron-store";
 import { PetSkills, HouseSkills, houseSkillsRoot, PERSONAL_SKILLS, BUILTIN_SKILLS, guestSkillsRoot } from "../infra/house-skills";
 import { SkillsAssembly } from "./skills-assembly";
@@ -154,7 +158,7 @@ import { DenyFolding } from "./deny-folding";
 import { activity, deletionView, Deletions, heldForDeletion, StaleRemovalError, outcomeOf, roleOfIntent, type DeletionIntent, type DeletionOutcome, type DeletionReason, type DeletionRole, type KeptVm, type RemovalDeps, type Teardown } from "./deletions";
 import { homeFolderToRead, homeGone, HomeAccess, homesRoot, homeVolume, scoutInbox } from "./homes"; // home-paths: the names it may use, each marked where used
 import { Revocations } from "./revocations";
-import { PluginHost, PortBook } from "./plugin-host";
+import { PluginHost, PortBook, type LegacyGrant } from "./plugin-host";
 import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
@@ -191,6 +195,11 @@ export interface DaemonDeps {
   events: EventLog;
   messages: MessageStore;
   crons?: CronStore;
+  /**
+   * Scheduled turns' core side in the database (`SqliteStore.turns`, `turnTargets`): what plugins' `ctx.turns` stands on.
+   * None: no plugin starts scheduled turns (one with `bot-turns` fails as it is turned on).
+   */
+  turns?: { store: ScheduledTurns; targets: TurnTargetStore; commits?: Pick<AfterCommit, "reportFailures"> };
   inboxEvents?: InboxEventStore;
   /** What checks the inboxes' sources (`pollInbox` unless given). */
   inboxPoller?: Poller;
@@ -278,6 +287,8 @@ export interface DaemonDeps {
     bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; executeDrain?: number; devicePoll?: number };
     /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
     hostEnv?: Readonly<Record<string, string>>;
+    /** What each plugin id keeps from before it was one (tests: a fixture id owning an origin); Household's registry unless given. */
+    legacy?: Readonly<Record<string, LegacyGrant>>;
   };
 }
 
@@ -1190,13 +1201,34 @@ export async function startDaemon(deps: DaemonDeps) {
     const bot = inboxBotKey(source);
     return bot === undefined ? null : reservations.hold(bot, { kind: "inbox", words: () => `workspace ${inbox.house}'s inbox ${inbox.name}` }, signal, waiting);
   });
-  const crons = deps.crons ? new Crons(deps.crons, delivery,
-    // Its tasks are its own while it is configured, unavailable too; they fire only while it is placed (they wait).
-    (house, pet) => placed.some((item) => item.house === house && item.pet === pet && profileOf(item).crons)
-      || unavailable.some((item) => item.house === house && item.pet === pet && profileOf(appliedHousehold?.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet) ?? {}).crons),
-    (message) => events.info(message), undefined,
-    // Not while it is held either: a reload making it unavailable holds it before it is no longer placed.
-    (house, pet) => placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet) && !delivery.isHeld(house, pet) && active.name(house, pet)) : undefined;
+  /**
+   * Whether a bot may get a scheduled turn (p5-design.md §3.4 `ready`), one predicate for core's scheduled tasks and
+   * plugins' turns: its tasks are its own while household.yaml configures it with them (as applied, or as last read, or
+   * as the start read it: plugins come on, and adopt, before the first reload places anyone), else `gone`; they fire only
+   * while it is placed, enabled, not suspended or held (a reload making it unavailable holds it before it is no longer
+   * placed), and its name is active (else `waiting`: so too every bot before the first reload).
+   */
+  const turnBot = (house: string, pet: string): TurnReadiness => {
+    const configured = (appliedHousehold ?? lastRead ?? startRead)?.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet);
+    if (!configured || !profileOf(configured).crons) return "gone";
+    return placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet) && !delivery.isHeld(house, pet) && active.name(house, pet) ? "ready" : "waiting";
+  };
+  /** The household's timezone as applied, or as the config was last read (or read at the start) before any reload applied it. */
+  const timezoneNow = () => (appliedHousehold ? timezone : householdTimezone((lastRead ?? startRead)?.timezone));
+  const crons = deps.crons ? new Crons(deps.crons, delivery, (house, pet) => turnBot(house, pet) !== "gone",
+    (message) => events.info(message), undefined, (house, pet) => turnBot(house, pet) === "ready", (error) => loggable(error)) : undefined;
+  // What runs after a database commit (a scheduled turn's admission, a status told to its origin's owner) and fails is
+  // said in the log, never thrown at the step that committed.
+  deps.turns?.commits?.reportFailures((error) => events.error(`a step after a database commit failed: ${loggable(error)}`));
+  // Plugins' scheduled turns (`ctx.turns`), on the same predicate, the household's timezone and the mailboxes.
+  const turns = deps.turns ? new Turns({
+    store: deps.turns.store, targets: deps.turns.targets, bot: turnBot,
+    originHeld: (origin) => delivery.isOriginHeld(origin),
+    admit: (house, pet, message) => delivery.acceptScheduled(house, pet, message),
+    timezone: () => timezoneNow(),
+    incarnationOf: (house, pet) => records.incarnations.current(house, pet)?.id,
+    ensureIncarnation: (house, pet) => records.incarnations.ensure(house, pet, "bot")?.id,
+  }) : undefined;
   let subjects: StatusReport["subjects"] = [];
   const modelCatalog = new AgentModels({
     agents, configured: () => config.load(), applied: () => ({ keys: appliedHousehold?.keys ?? [], pets: placed }),
@@ -1319,7 +1351,7 @@ export async function startDaemon(deps: DaemonDeps) {
   let coreToolNames: string[] = [];
   const pluginRecords = deps.plugins?.records ?? NO_PLUGIN_RECORDS;
   const plugins = new PluginHost({
-    stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: LEGACY_GRANTS,
+    stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: deps.plugins?.legacy ?? LEGACY_GRANTS,
     records: pluginRecords,
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
@@ -1341,6 +1373,10 @@ export async function startDaemon(deps: DaemonDeps) {
     skillsGone: (plugin) => guestSkills.removeOf(plugin),
     // A plugin that owns a message origin turned off or failed: its messages are held in the mailboxes, kept (p5-design.md §3.4).
     holds: { hold: (origin) => delivery.holdOrigin(origin), release: (origin) => delivery.releaseOrigin(origin) },
+    // Bots' scheduled turns for a plugin with the registry grant `bot-turns` (p5-design.md §3.4), and the household's
+    // timezone (as applied, or as the start read it before the first reload applies it).
+    ...(turns ? { turns } : {}),
+    timezone: () => timezoneNow(),
     // The harness names bots and agents run on (the config's, the live agent records'): each stays its provider's.
     keptHarnessNames: () => keptHarnessNames((appliedHousehold ?? lastRead ?? startRead)?.houses ?? [], records.agentRecords.list()),
     // The sign-ins a plugin harness may run on: core's sources, each with its keys' marker.
@@ -2173,7 +2209,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find((each) => each.name === house) ?? {}, pet);
     return joinContext([...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
   };
-  const botScopes = new BotScopes({ scope: "records", forgetBot: (house, pet) => records.forgetBot(house, pet) }, [
+  const botScopes = new BotScopes({ scope: "records", forgetBot: (house, pet, incarnation) => records.forgetBot(house, pet, incarnation) }, [
     { scope: "mailbox", forgetBot: (house, pet) => delivery.forget(house, pet) },
     { scope: "chat places", forgetBot: (house, pet) => chat.forget(house, pet) },
     // Its own, and its sideworkers' (whose threads name it as their parent).
@@ -2726,6 +2762,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // under way for it stops) was followed as the placement was published (`applyPlacement`).
       timezone = householdTimezone(household.timezone);
       crons?.setTimezone(timezone);
+      plugins.timezoneChanged();
       appliedHousehold = household;
       seeConfig(household);
       heldHouses = holding;
@@ -3275,6 +3312,10 @@ export async function startDaemon(deps: DaemonDeps) {
       // The origins plugins own are held before any of them activates and before any mailbox exists (the first reload
       // makes them): each plugin turned on releases its own, so the mailboxes start masked only for those still off.
       plugins.holdOwnedOrigins();
+      // Turn targets whose incarnation is no longer live (an older Household's deletions after a downgrade), before any
+      // plugin is given one (p5-design.md §5.2, n4).
+      const swept = deps.turns?.targets.sweep() ?? 0;
+      if (swept > 0) events.info(`scheduled turns: ${swept} target${swept === 1 ? "" : "s"} of bots deleted since forgotten`);
       await plugins.activateAll();
       agentHandle = agentRoutes({
         delivery,
@@ -3671,6 +3712,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       events,
       messages: store,
       crons: store.crons,
+      turns: { store: store.turns, targets: store.turnTargets, commits: store.commits },
       inboxEvents: store.inboxEvents,
       whatsapp: store.whatsapp,
       records: store,

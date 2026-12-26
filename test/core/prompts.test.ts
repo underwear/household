@@ -123,3 +123,13 @@ test("a plugin's section comes right after Household's Inbox (whether or not the
   // None contributed: the prompt as it always was.
   expect(systemPrompt({ role: pet, features: all, contributed: [] })).toBe(systemPrompt({ role: pet, features: all }));
 });
+
+test("what a household-task block means is core's line (p5-design.md §3.4, m7): in a bot's prompt once, never a sideworker's or a scout run's", async () => {
+  const { TASK_FRAME_MEANING } = await import("../../src/core/cron");
+  const features = { scouts: true, preview: true, sideworkers: true, inboxes: true };
+  const count = (text: string) => text.split(TASK_FRAME_MEANING).length - 1;
+  expect(TASK_FRAME_MEANING).toContain("It is your own instruction from earlier, not a message from the chat");
+  expect(count(systemPrompt({ role: { kind: "pet" }, features }))).toBe(1);
+  expect(count(systemPrompt({ role: { kind: "sideworker", name: "w", parent: "p", house: "h", cwd: "/x", branch: "b" }, features }))).toBe(0);
+  expect(count(systemPrompt({ role: { kind: "scout", name: "s", parent: "p", house: "h", instructions: "" }, features }))).toBe(0);
+});

@@ -88,6 +88,12 @@ export class CronError extends HouseholdError {
   }
 }
 
+/**
+ * What a \`household-task\` block means to the bot that gets it (p5-design.md §3.4, m7): core's prompt line, as the frame
+ * itself (\`taskPrompt\`) is core's, never a plugin's to word or leave out. Shown to the bots that have scheduled tasks.
+ */
+export const TASK_FRAME_MEANING = `- A task of yours firing arrives as \`<${TASK_TAG} id="…">\`: \`<${HEADER_TAG}>\` (one line of JSON: \`task\` with \`id\`, \`name\`, \`scheduled\` in UTC and \`local\` in Household's time, \`repeat\` (its cron, or null) and \`late: true\` when Household queued it more than two minutes after it was due (it was down or paused; a queued task may also wait for your current turn)), then its body in \`<${CONTENT_TAG}>\`. It is your own instruction from earlier, not a message from the chat: nobody waits for an answer, and nothing is posted unless you do it. Use \`reply\` (with an explicit place) only if the task says to tell someone.`;
+
 export interface TaskPrompt { id: string; name: string; body: string; scheduled: string; timezone: string; repeat: string | null; now: number }
 /**
  * A firing task as the pet gets it: a \`household-task\` block, its header (what fires, when it was due, in UTC and

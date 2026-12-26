@@ -736,8 +736,9 @@ The flow of a message:
    stop it. Withdrawal, restarts,
    `recoverInbox` and `restore` work on held messages unchanged. `releaseOrigin` clears the mask, marks inbox
    catch-up (one digest per place) and flushes; no store read. The plugin host holds an origin at disable step 2 and
-   at a failure, releases it once the plugin is on (after its drain, before it registers), and at the start holds
-   every registry origin before `activateAll` (`holdOwnedOrigins`). Withdrawing queued inbox events stays an owner's
+   at a failure, releases it once the plugin is on (after its drain and, for a plugin with one, after its
+   `turns.afterDrain` returns, just before `registered()`), and at the start holds every registry origin before
+   `activateAll` (`holdOwnedOrigins`). Withdrawing queued inbox events stays an owner's
    decision: `inboxStillFor` reads the switch through core's own reader (`inboxesSwitch`), whether the plugin is on
    or not.
 4. The bot answers with MCP tools (`reply`, `react`, `history`, …). With no channel named it answers where it was last
@@ -1162,11 +1163,41 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
 - **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Source kinds are
   declared in `core/house-inboxes.ts`; `infra/inbox-pollers.ts` has an exhaustive registry, so a new kind without a
   poller does not compile. Progress is saved before any chat or VM work.
-- **Scheduled tasks** (`app/crons.ts`, `infra/cron-store.ts`): a host scheduler in the household timezone. Firing a
-  job and queuing its message commit in one transaction; a dispatched task is never re-run automatically. A run follows
-  its message's status through the store's status listeners (`infra/message-status.ts`, registered by origin): every
-  status write notifies them in its own transaction, so a run moves with its message or not at all. No trigger couples
-  the tables (core's step 2 dropped `cron_message_status`).
+- **Scheduled tasks** (`app/crons.ts`, `infra/cron-store.ts`): a host scheduler in the household timezone, on
+  scheduled turns' core side (below), as the `cron` plugin will be (p5-design.md §4.2). Firing a job writes its run
+  and asks `ScheduledTurns.schedule` for its message in the same transaction; the turn is admitted to its mailbox after
+  commit. A dispatched task is never re-run automatically. A run follows its message's status and its agent's events
+  through `ScheduledTurns.on`, after commit and at most once, and `CronStore.reconcile` catches a run up with
+  `status()` once a minute and before the one-unfinished-run check: a listener that failed never wedges a job. No
+  trigger and no in-transaction listener couples the tables (core's step 2 dropped `cron_message_status`).
+  Schedules are read by `infra/schedule.ts` only (cron-parser, pinned exactly): `CronStore`, `Lifecycles` and plugins'
+  `lib.schedule` (p5-design.md §3.5). cron-parser asks for its zone maths, `luxon`, under a range (`^3.7.2`); the
+  root `package.json` holds it to one exact version with `overrides` (in `bun.lock` too), so `lib.schedule`'s answers
+  change only with a deliberate bump of either.
+- **Scheduled turns** (`app/turns.ts`, `infra/scheduled-turns.ts`, `infra/turn-targets.ts`, `infra/after-commit.ts`;
+  p5-design.md §3.4): what core keeps of a scheduled turn whoever schedules it. `AfterCommit` is the connection's queue
+  of work that waits for a commit: status changes, deletions, scheduled turns and every plugin's
+  `ctx.storage.transaction` run through it (nested ones are savepoints of the outermost), and what they deferred runs
+  once the outermost commits, in order, at most once, never on a rollback. `ScheduledTurns` writes a turn's message with
+  core's `household-task` frame (`taskPrompt`; what the frame means is core's prompt line, `TASK_FRAME_MEANING`) in the
+  caller's transaction, admits it after commit, and tells the origin's listeners each status change and agent event
+  (Delivery's `turnEvent`) after commit, a listener's throw never rolling a change back; `status()` is the truth.
+  `Turns` adds who may get one: `ready` is the daemon's one predicate (`turnBot`: configured with scheduled tasks,
+  placed, enabled, not suspended or held, its name active; "configured" read from household.yaml, so before the first
+  reload a configured bot is `waiting`, not `gone`) and `waiting` while the origin is held. A task id must be plain
+  (`[A-Za-z0-9_.:-]{1,200}`), and `block` escapes every attribute value core-wide, so nothing ends the frame's tag. For plugins
+  (registry grant `bot-turns`, the registry's origin), `ctx.turns` (`PluginHost.turnsOf`) issues **turn targets**:
+  opaque rows of `turn_targets` (owner `plugin-host`, one per plugin, bot and incarnation, idempotent by its unique
+  index), made only from a bot's caller handle or a route bot handle through `vouch`; `ready`, `schedule` and `status`
+  take a target issued in this activation (by identity) or its id, and a row of another plugin, a bot without
+  scheduled tasks or an incarnation no longer live is `gone`. `adopt` (rows from before targets, named by
+  `LegacyGrant.adoptFrom`, read only, scheduled rows only) works inside the plugin's `turns.afterDrain` call alone (its call record, which
+  its continuations carry: not a timer firing while it awaits); the host calls that after
+  the drain of deleted bots' data and before the origin's release and registration, under the activation's time (a
+  throw fails the plugin, the hold kept). `target`, `adopt` and `schedule` refuse from disable step 1. A bot's deletion
+  removes its targets (`forgetBot`, of the deleted incarnation), and the start sweeps those of incarnations no longer live (dormant ones kept).
+  `ctx.household.timezone()` and `onTimezone` (no grant) give the applied zone, told once per change
+  (`PluginHost.timezoneChanged` at each reload).
 - **Sideworkers** (`app/sideworkers.ts`): bots a bot starts, kept in the database rather than household.yaml (they
   survive restarts) and added at every reload, with their own VM and private home and the parent's home mounted. In a
   git repository each gets its own worktree by default (`app/sideworker-workspace.ts`).

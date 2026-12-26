@@ -125,6 +125,13 @@ export interface PluginLib {
   sanitizeDescription(text: string, max?: number): string;
   /** `text` with each of `values` (and their encoded forms) taken out. Household redacts what it knows anyway (`ctx.secrets.mark`). */
   redact(text: string, values: Iterable<string>): string;
+  /**
+   * Household's one reading of a schedule (p5-design.md §3.5), as its own scheduled tasks and restarts read it: `next`, the
+   * first instant after `after` (ms since the epoch) that a five-field cron expression names in `timezone` (no `H`);
+   * `local`, the instant a local datetime (`2026-11-06T09:00`) names there. Each as an ISO 8601 string in UTC; a refusal
+   * is a `lib.userError` in the words scheduled tasks use. Its behaviour is part of the plugin API (cron-parser, pinned).
+   */
+  schedule: { next(cron: string, timezone: string, after: number): string; local(localAt: string, timezone: string): string };
   /** The errors core reads by their brand (never by `instanceof`): a channel's refusals, an executor's outcomes. */
   RateLimited: typeof RateLimited;
   StatusGone: typeof StatusGone;
@@ -804,6 +811,10 @@ export interface PluginContext {
    * (`PluginOwnerRequests`). None for a plugin without that grant.
    */
   readonly ownerRequests?: PluginOwnerRequests;
+  /** The household as a whole, read-only, no grant: its timezone (`PluginHousehold`). */
+  readonly household: PluginHousehold;
+  /** Registry grant `bot-turns`, with an origin Household's registry gives it: bots' scheduled turns (`PluginTurns`). */
+  readonly turns?: PluginTurns;
 }
 
 /**
@@ -849,6 +860,82 @@ export interface PluginOwnerRequests {
     /** Asks the owner; resolves what the asking bot is told (`status`: pending, busy or refused, and its words). */
     request(caller: ToolCaller, request: { action?: unknown; name: unknown; path?: unknown; access?: unknown; bots?: unknown; reason: unknown }): Promise<Record<string, unknown>>;
   };
+}
+
+/**
+ * The household as a whole (p5-design.md §3.4 Timezone), read-only, no grant. `timezone` is the household's IANA zone as
+ * applied now (household.yaml's `timezone`, UTC by default); a listener is told the new one once per change, on the
+ * reload that applies it, while this activation lives. One that throws makes only this plugin not work fully.
+ */
+export interface PluginHousehold {
+  timezone(): string;
+  onTimezone(listener: (timezone: string) => void): void;
+}
+
+/**
+ * Which bot a plugin's scheduled turns are for (p5-design.md §3.4 Targets, M1): issued by core, frozen and opaque. `id`
+ * is its persistent form, what the plugin stores with its job; it names one bot at one incarnation, for this plugin only.
+ */
+export interface TurnTarget {
+  readonly id: string;
+}
+
+/** A scheduled task as core frames it for its bot (the `household-task` block, `taskPrompt`): core's caps and withholding apply. */
+export interface TurnTask {
+  id: string;
+  name: string;
+  body: string;
+  /** When it was due, an ISO 8601 instant. */
+  scheduled: string;
+  /** Its cron expression when it repeats, else null. */
+  repeat: string | null;
+}
+
+/** A scheduled turn's message status, as core keeps it. */
+export type TurnStatus = "received" | "dispatching" | "delivered" | "answered" | "failed" | "rejected";
+
+/**
+ * What core tells of the messages of the plugin's origin (M7): each status change, and what the bot's agent did with its
+ * turn (`started` as it took the message; `finished` with its answer, `failed` with the error, `tool-failed` with the
+ * Household tool that failed in it). After commit, in order, at most once: `status()` is the truth.
+ */
+export type TurnEvent =
+  | { message: number; kind: "status"; to: TurnStatus; at: string }
+  | { message: number; kind: "started" | "finished" | "failed" | "tool-failed"; text?: string; at: string };
+
+/**
+ * Bots' scheduled turns (p5-design.md §3.4, D7; registry grant `bot-turns`, the origin Household's registry gives the
+ * plugin). Core issues targets, writes each turn's message and frame, admits it after commit and tells its status. Each
+ * member refuses from the plugin's disable's first step.
+ */
+export interface PluginTurns {
+  /**
+   * The target of the bot a caller handle (a bot's own tool call) or a route bot handle (the owner, on the bot's own
+   * path) names, at its live incarnation: the same one each time (idempotent). Refused for anything else, for a
+   * sideworker or scout run, and for a bot that has no scheduled tasks.
+   */
+  target(handle: ToolCaller | RouteBot): TurnTarget;
+  /**
+   * Inside `turns.afterDrain()` only (thrown anywhere else): a target for a configured bot of `house` that still has rows
+   * of this plugin's from before targets (Household's registry names the table), at its current incarnation; none for a
+   * bot not configured or without such rows. Each one issued is logged.
+   */
+  adopt(house: string, bot: string): TurnTarget | undefined;
+  /**
+   * Whether a turn for `target` may be scheduled now: `ready`; `waiting` (its bot is configured but can't run now, or the
+   * origin is held); `gone` (deleted, made again, not this plugin's, or never issued).
+   */
+  ready(target: TurnTarget | string): "ready" | "waiting" | "gone";
+  /**
+   * Schedules `task` for `target` now, synchronously: core frames it, writes its message, and admits it after commit.
+   * Inside `ctx.storage.transaction` it joins that transaction (the message commits or rolls back with the plugin's own
+   * rows, and is admitted only once it committed). Refused unless `ready(target)` is `ready`. The message's id.
+   */
+  schedule(target: TurnTarget | string, task: TurnTask): number;
+  /** The statuses of messages of this plugin's origin, by id; an id that is not one of them is left out. */
+  status(ids: readonly number[]): Record<number, TurnStatus>;
+  /** `listener` hears each `TurnEvent` of this plugin's origin from now on, while this activation lives. */
+  on(listener: (event: TurnEvent) => void): void;
 }
 
 /**
@@ -976,6 +1063,13 @@ export interface Contributions {
   harnesses?: HarnessDriver[];
   /** Its credential sources (grant `credential-source`), one per source it describes (`CredentialSourceContribution`). */
   credentialSources?: CredentialSourceContribution[];
+  /**
+   * Registry grant `bot-turns` (p5-design.md §3.4, N2): `afterDrain` runs once each time it is turned on, after core
+   * cleared the deleted bots' data it kept (its `botData`) and before anything of it is registered, under the activation's
+   * time. There, and only there, it may `ctx.turns.adopt`; it reconciles its unfinished runs against `ctx.turns.status`
+   * and starts its scheduler. Core lets its origin's held messages go once it returns. A throw fails the activation.
+   */
+  turns?: { afterDrain(): void | Promise<void> };
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */

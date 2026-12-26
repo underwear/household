@@ -431,7 +431,7 @@ export class Delivery {
     const error = "its harness stopped working during this scheduled task; it is not run again";
     for (const message of box.awaiting.filter((each) => each.origin === "cron")) {
       const turn = box.cronTurns.get(message.id);
-      this.store.cronEvent?.([message.id], { kind: "turn-failed", error, ...(turn !== undefined ? { turn } : {}) });
+      this.store.turnEvent?.([message.id], { kind: "turn-failed", error, ...(turn !== undefined ? { turn } : {}) });
       this.mark(message, "failed");
       this.report({ kind: "turn-lost", house, pet, why: "failed", ...(turn !== undefined ? { turn } : {}) });
       this.events.error(`bot ${house}/${pet}: a scheduled task's run failed: ${error}`);
@@ -1110,6 +1110,11 @@ export class Delivery {
     }
   }
 
+  /** Whether the messages of `origin` are held now (`holdOrigin`): a scheduled turn of it waits (`Turns.ready`). */
+  isOriginHeld(origin: string): boolean {
+    return this.heldOrigins.has(origin);
+  }
+
   /** Admit an already persisted scheduler message; the scheduler commits it atomically with its run. */
   acceptScheduled(house: string, pet: string, message: Message): void {
     // Its row is the scheduler's: a bot with no mailbox yet takes it up from the store once it has one.
@@ -1215,7 +1220,7 @@ export class Delivery {
     const turn = "turn" in event && event.turn !== undefined ? { turn: event.turn } : {};
     if (event.kind === "turn-finished" || event.kind === "turn-failed") {
       const completed = box.awaiting.filter(message => message.origin === "cron" && ((event.kind === "turn-failed" && event.scope === "session") || (box.cronTurns.has(message.id) && box.cronTurns.get(message.id) === event.turn)));
-      this.store.cronEvent?.(completed.map(message => message.id), visible);
+      this.store.turnEvent?.(completed.map(message => message.id), visible);
       for (const message of completed) {
         this.mark(message, event.kind === "turn-finished" ? "answered" : "failed");
         box.cronTurns.delete(message.id);
@@ -1237,13 +1242,13 @@ export class Delivery {
     if (event.kind === "prompt-accepted") {
       const messages = this.typedAs(box, event.text);
       for (const message of messages) if (message.origin === "cron") box.cronTurns.set(message.id, event.turn);
-      this.store.cronEvent?.(messages.filter(m => m.origin === "cron").map(m => m.id), visible);
+      this.store.turnEvent?.(messages.filter(m => m.origin === "cron").map(m => m.id), visible);
       this.report({ kind: "turn-started", house, pet, ...turn, messages });
     }
     // A Household tool that failed in a scheduled task's turn (its reply, a file): the run's outcome says so.
     if (visible.kind === "tool-finished" && visible.failed && visible.household) {
       const running = box.awaiting.filter(message => message.origin === "cron" && box.cronTurns.has(message.id) && (visible.turn === undefined || box.cronTurns.get(message.id) === visible.turn));
-      if (running.length > 0) this.store.cronEvent?.(running.map(message => message.id), visible);
+      if (running.length > 0) this.store.turnEvent?.(running.map(message => message.id), visible);
     }
     if (visible.kind === "tool-started" || visible.kind === "tool-finished" || visible.kind === "tool-review") this.report({ kind: "progress", house, pet, event: visible });
     if (visible.kind === "notification" && visible.audience === "chat") this.report({ kind: "notification", house, pet, text: visible.text });
@@ -1423,7 +1428,7 @@ export class Delivery {
     const error = "Scheduled turn accounting lost: agent is idle without a correlated completion; task will not be replayed";
     for (const message of stale) {
       const turn = box.cronTurns.get(message.id);
-      this.store.cronEvent?.([message.id], { kind: "turn-failed", error, ...(turn !== undefined ? { turn } : {}) });
+      this.store.turnEvent?.([message.id], { kind: "turn-failed", error, ...(turn !== undefined ? { turn } : {}) });
       this.mark(message, "failed");
       box.cronTurns.delete(message.id);
       this.report({ kind: "turn-lost", house, pet, why: "failed", ...(turn !== undefined ? { turn } : {}) });
