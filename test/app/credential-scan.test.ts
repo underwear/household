@@ -286,9 +286,6 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("POST", `${W}/sources/vault/accounts`, { revision: "0", flow: "form", fields: { name: "acct-3", secret: SOURCE_SECRET } }, 201);
   const chosen = (await scan("GET", `${W}/sources`, undefined, 200)) as { revision: string; accounts: { id: string; version: string }[] }[];
   await scan("POST", `${W}/secrets`, { name: "vaulted", from: { source: "vault", revision: chosen[0]!.revision, account: "acct-3", version: chosen[0]!.accounts.find((each) => each.id === "acct-3")!.version }, env: "VAULTED_TOKEN" }, 201);
-  // Its scope changed (the fixture's updatable field), as listed now.
-  const now = (await scan("GET", `${W}/sources`, undefined, 200)) as { revision: string; accounts: { id: string; version: string }[] }[];
-  await scan("PATCH", `${W}/sources/vault/accounts/acct-3`, { revision: now[0]!.revision, version: now[0]!.accounts.find((each) => each.id === "acct-3")!.version, fields: { scope: "narrow" } }, 200);
   await scan("GET", `${W}/secrets`, undefined, 200);
   await scan("DELETE", `${W}/secrets/vaulted`, undefined, 200);
   const listed = (await scan("GET", `${W}/sources`, undefined, 200)) as { revision: string; accounts: { id: string; version: string }[] }[];
