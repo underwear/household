@@ -79,9 +79,9 @@
 //   (`telegramApi`, `CLAUDE_AUTH_DIR`), string literals and templates without whitespace ("codex",
 //   "claude-code-tmux"), regular expressions, and value imports of vendor packages (VENDOR_PACKAGES). Prose (a string
 //   or a template with whitespace anywhere in its text, JSX text), comments and module specifiers don't count; the
-//   code inside a template's substitutions does. Homes, where a vendor may be named:
-//   the adapter folders, a bundled harness plugin's folder (`src/plugins/claude-code/`: what an agent adapter's folder
-//   was, p6-design.md D15), the six registries, and a folder or a file named after the vendor or `<vendor>-connector…`.
+//   code inside a template's substitutions does. Homes, where a vendor may be named (AGENTS.md's seams): the adapter
+//   folders, the six registries, a bundled harness plugin's folder (`src/plugins/claude-code/`: what an agent adapter's
+//   folder was, p6-design.md D15), and a folder or file named after the vendor or `<vendor>-connector…` files or folders.
 // - home-paths counts, outside src/app/homes.ts and src/core/names.ts (where they are defined), every reference to
 //   `petVolume` or `homesDirectory` (and the homes module's names outside its allowlist and marked daemon lines),
 //   every template or concatenation ending in `.home` or into `homes/`, every `join(…)` or `resolve(…)` with a literal
@@ -107,7 +107,7 @@ export const RULES = {
   "adapter-imports": "An adapter imports only src/core and its own folder (npm packages are fine), never another adapter, app or infra. Put what it needs into the AgentAdapter or Channel contract in core (AGENTS.md, Layers).",
   "adapter-registry-only": "Only the registries (app/agents.ts, app/kinds.ts, app/channels.ts, app/channel-fields.ts, app/connectors.ts, app/plugins.ts) import adapters, and only app/plugins.ts imports plugins (a view may `import type` a plugin's api-types.ts). Go through a registry, or add what you need to the AgentAdapter or Channel contract or the plugin's contributions (AGENTS.md, Layers).",
   "web-no-server-values": "web/ reaches the daemon over /api only. From src/ it imports types (`import type`) and IO-free helpers from src/core; add an /api route for the rest (AGENTS.md, Layers).",
-  "vendor-names": "Vendor names (telegram, slack, whatsapp, claude, codex, anthropic, openai) and vendor packages belong in the adapters, the registries and modules named after that vendor. Ask the adapter or registry for what differs instead of naming the vendor (AGENTS.md, Layers; Harnesses and messengers).",
+  "vendor-names": "Vendor names (telegram, slack, whatsapp, claude, codex, anthropic, openai) and vendor packages belong in the adapters, the registries, a bundled harness plugin's folder and modules named after that vendor. Ask the adapter or registry for what differs instead of naming the vendor (AGENTS.md, Layers; Harnesses and messengers).",
   "module-mutable-state": "No mutable module state: no top-level let/var and no module-level Map/Set that code changes. Keep the state in an object and pass it through constructors and parameters (AGENTS.md, Layers).",
   "no-commonjs-loaders": "Use a static `import` or `import()` with a literal specifier; module loaders bypass the layer rules (AGENTS.md, Layers).",
   "plugin-imports": "A plugin (src/plugins/<id>/) imports only its own folder, by a relative path with its extension (`./store.ts`), types from src/plugin-api (`import type`) and node:crypto. What it needs of Household at run time comes through ctx and lib: no other module of the repository, no npm package, nothing a local copy of the plugin could not load (AGENTS.md, Layers).",
