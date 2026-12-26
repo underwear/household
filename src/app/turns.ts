@@ -45,7 +45,9 @@ const TASK_REPEAT = /^[A-Za-z0-9 *,/?#-]{1,200}$/;
 
 /** A task as a plugin gives it: checked before core frames it. */
 function checkedTask(task: unknown): TurnTask {
-  const given = task as Partial<Record<keyof TurnTask, unknown>> | null;
+  const raw = task as Partial<Record<keyof TurnTask, unknown>> | null;
+  // A schedule's fields as core's cron reads them (split on any whitespace): one space between each, then checked.
+  const given = raw && typeof raw === "object" && typeof raw.repeat === "string" ? { ...raw, repeat: raw.repeat.trim().replace(/\s+/g, " ") } : raw;
   const text = (value: unknown) => typeof value === "string" && value.length > 0;
   if (!given || typeof given !== "object" || typeof given.id !== "string" || !TASK_ID.test(given.id) || !text(given.name) || !text(given.body) || !text(given.scheduled)
     || Number.isNaN(Date.parse(given.scheduled as string)) || !(given.repeat === null || (typeof given.repeat === "string" && TASK_REPEAT.test(given.repeat)))) {

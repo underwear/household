@@ -1216,7 +1216,7 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The household's timezone as applied, or as the config was last read (or read at the start) before any reload applied it. */
   const timezoneNow = () => (appliedHousehold ? timezone : householdTimezone((lastRead ?? startRead)?.timezone));
   const crons = deps.crons ? new Crons(deps.crons, delivery, (house, pet) => turnBot(house, pet) !== "gone",
-    (message) => events.info(message), undefined, (house, pet) => turnBot(house, pet) === "ready") : undefined;
+    (message) => events.info(message), undefined, (house, pet) => turnBot(house, pet) === "ready", (error) => loggable(error)) : undefined;
   // What runs after a database commit (a scheduled turn's admission, a status told to its origin's owner) and fails is
   // said in the log, never thrown at the step that committed.
   deps.turns?.commits?.reportFailures((error) => events.error(`a step after a database commit failed: ${loggable(error)}`));

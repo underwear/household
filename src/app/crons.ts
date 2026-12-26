@@ -22,9 +22,11 @@ export class Crons {
     private readonly log: (message: string) => void,
     private readonly clock: Clock = CLOCK,
     private readonly enabled: (house: string, pet: string) => boolean = () => true,
+    /** An error's words as the log may keep them (the daemon's `loggable`: secrets redacted). */
+    private readonly describe: (error: unknown) => string = (error) => (error instanceof Error ? error.message : String(error)),
   ) {
     // A run that could not follow its message is said, as the scheduler's other errors are; reconcile catches it up.
-    store.reportFailures((error) => this.log(`cron scheduler error: ${error instanceof Error ? error.message : String(error)}`));
+    store.reportFailures((error) => this.log(`cron scheduler error: ${this.describe(error)}`));
   }
   private check(house: string, pet: string) {
     if (!this.exists(house, pet))
@@ -86,7 +88,7 @@ export class Crons {
     try {
       this.tick();
     } catch (error) {
-      this.log(`cron scheduler error: ${(error as Error).message}`);
+      this.log(`cron scheduler error: ${this.describe(error)}`);
     }
     if (this.running) this.cancel = this.clock.after(1000, () => this.poll());
   }

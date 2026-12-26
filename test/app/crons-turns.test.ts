@@ -138,3 +138,18 @@ test("a run that cannot follow its message is said in the scheduler's log; caugh
     expect(store.crons.view("work", "a").runs[0]).toMatchObject({ status: "answered", delivered: at, finished: at });
   } finally { store.close(); }
 });
+
+test("the scheduler's error lines go through the daemon's redaction (loggable)", () => {
+  const { store, clock, admitted, breakEvents } = setup();
+  try {
+    const log: string[] = [];
+    const crons = new Crons(store.crons, { acceptScheduled: (house, pet, message) => { admitted.push({ house, pet, message, stored: true }); } }, () => true, (line) => { log.push(line); }, clock, () => true, (error) => `[redacted: ${(error as Error).message.length} characters]`);
+    store.crons.create("work", "a", ONCE, START);
+    clock.tick(60_000);
+    crons.tick();
+    const heal = breakEvents();
+    store.setStatus(admitted[0]!.message.id, "answered");
+    heal();
+    expect(log.filter((line) => line.startsWith("cron scheduler error:"))).toEqual(["cron scheduler error: [redacted: 9 characters]"]);
+  } finally { store.close(); }
+});
