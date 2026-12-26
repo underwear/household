@@ -1,6 +1,7 @@
 import type { Changes, Database, SQLQueryBindings, Statement } from "bun:sqlite";
 import { HouseholdError } from "../core/errors";
 import type { PluginMigration, PluginSql } from "../core/plugin";
+import type { AfterCommit } from "./after-commit";
 import { MigrationRegistry, sqlTokens, type OwnerMigration, type OwnerProblem, type StepDatabase } from "./migration-registry";
 
 /*
@@ -722,7 +723,7 @@ export const STATEMENT_CACHE = 256;
  * `STATEMENT_CACHE` (the least used finalized, prepared and judged again when used again), all dropped after a schema
  * change. `closed` gives the words once the handle is closed.
  */
-export function guardedSql(db: Database, scope: SqlScope, closed: () => string, cacheSize = STATEMENT_CACHE): GuardedSql {
+export function guardedSql(db: Database, scope: SqlScope, closed: () => string, cacheSize = STATEMENT_CACHE, commits?: Pick<AfterCommit, "run">): GuardedSql {
   let live = true;
   const cache = new Map<string, Statement>();
   const alive = () => { if (!live) throw new HouseholdError(closed()); };
@@ -768,7 +769,9 @@ export function guardedSql(db: Database, scope: SqlScope, closed: () => string, 
     transaction: (fn) => {
       alive();
       if (typeof fn !== "function") throw new PluginSqlRefused("storage.transaction takes a function");
-      return db.transaction(() => synchronous(fn())).immediate();
+      // Through the connection's queue: nested in it, a savepoint; what core deferred inside (a scheduled turn's
+      // admission) runs once the outermost commits, and not at all when it rolls back.
+      return commits ? commits.run(() => synchronous(fn())) : db.transaction(() => synchronous(fn())).immediate();
     },
     close: () => {
       live = false;
@@ -846,7 +849,7 @@ export interface PluginStorage {
 
 /** Plugins' data in `household.db` (the daemon's own connection), with how a copy is taken aside. */
 export class SqlitePluginStorage implements PluginStorage {
-  constructor(private readonly db: Database, private readonly copyAside: (owner: string) => string) {}
+  constructor(private readonly db: Database, private readonly copyAside: (owner: string) => string, private readonly commits?: AfterCommit) {}
 
   version(owner: string): number {
     return this.db.query<{ version: number }, [string]>("SELECT version FROM owner_versions WHERE owner = ?").get(owner)?.version ?? 0;
@@ -862,5 +865,5 @@ export class SqlitePluginStorage implements PluginStorage {
 
   reader(): SqlReader { return oneShot(this.db); }
 
-  open(scope: SqlScope, closed: () => string): GuardedSql { return guardedSql(this.db, scope, closed); }
+  open(scope: SqlScope, closed: () => string): GuardedSql { return guardedSql(this.db, scope, closed, STATEMENT_CACHE, this.commits); }
 }

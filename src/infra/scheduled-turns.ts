@@ -1,0 +1,142 @@
+import type { Database } from "bun:sqlite";
+import type { AgentEvent } from "../core/agent-events";
+import { taskPrompt } from "../core/cron";
+import type { Message, MessageOrigin, MessageStatus } from "../core/message";
+import type { TurnEvent, TurnTask } from "../core/plugin";
+import type { AfterCommit } from "./after-commit";
+import type { MessageStatusListeners } from "./message-status";
+
+/*
+ * Scheduled turns' core side in the database (p5-design.md §3.4, D7, M7): what `ctx.turns` and core's own scheduled
+ * tasks stand on. A turn is a message of its origin (`cron`) that core writes, with the `household-task` frame core
+ * renders (`taskPrompt`: the caps and the withholding of a tagged body are core's), in the caller's transaction when there
+ * is one (`AfterCommit`: a savepoint joining it), and admits to its bot's mailbox only once that committed. Its owner
+ * learns its status changes and its agent's events after commit, in order, at most once, never inside core's
+ * transaction: a listener's throw never rolls a status change back. `status` is the truth a listener reconciles with.
+ */
+
+/** A turn's text as core frames it: the task, the household's zone it is shown in, and the time it is queued. */
+export interface FramedTask extends TurnTask {
+  timezone: string;
+  now: number;
+}
+
+/** The most of an agent's answer, error and tool name a `TurnEvent` carries. */
+const ANSWER_MAX = 32_000;
+const ERROR_MAX = 4000;
+const TOOL_MAX = 200;
+
+type Listener = { hear(event: TurnEvent): void; failed?(error: unknown): void };
+
+export class ScheduledTurns {
+  private readonly listeners = new Map<MessageOrigin, Set<Listener>>();
+  /** The origins whose status changes are followed (`statuses.on`, once each: those listeners are never removed). */
+  private readonly followed = new Set<MessageOrigin>();
+
+  constructor(
+    private readonly db: Database,
+    private readonly commits: AfterCommit,
+    private readonly statuses: MessageStatusListeners,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /**
+   * A turn of `origin` for `bot` of `house`: its message written (`received`) with the frame of `task`, inside the
+   * transaction under way when there is one; `admit` given the message once that committed (never when it rolls back).
+   */
+  schedule(origin: MessageOrigin, house: string, bot: string, task: FramedTask, admit?: (message: Message) => void): Message {
+    return this.commits.run(() => {
+      // The body is the bot's own prose, not a command the scheduler runs.
+      const text = taskPrompt({ id: task.id, name: task.name, body: task.body, scheduled: task.scheduled, timezone: task.timezone, repeat: task.repeat, now: task.now });
+      const { id } = this.db.query<{ id: number }, [string, string, string, string]>("INSERT INTO messages (house, pet, text, status, origin) VALUES (?, ?, ?, 'received', ?) RETURNING id").get(house, bot, text, origin)!;
+      const message = { id, text, status: "received", origin } satisfies Message;
+      if (admit) this.commits.defer(() => admit(message));
+      return message;
+    });
+  }
+
+  /** The statuses of the messages of `origin` among `ids`; one of another origin, or none, is left out. */
+  status(origin: MessageOrigin, ids: readonly number[]): Record<number, MessageStatus> {
+    const wanted = [...new Set(ids.filter((id) => Number.isSafeInteger(id)))];
+    const result: Record<number, MessageStatus> = {};
+    for (let at = 0; at < wanted.length; at += 500) {
+      const chunk = wanted.slice(at, at + 500);
+      const rows = this.db.query<{ id: number; status: MessageStatus }, (string | number)[]>(`SELECT id, status FROM messages WHERE origin = ? AND id IN (${chunk.map(() => "?").join(",")})`).all(origin, ...chunk);
+      for (const row of rows) result[row.id] = row.status;
+    }
+    return result;
+  }
+
+  /**
+   * `hear` is told each `TurnEvent` of `origin` from now on, after commit, in order; a throw of it is `failed`'s, the
+   * others still told. Resolves to what stops it.
+   */
+  on(origin: MessageOrigin, hear: (event: TurnEvent) => void, failed?: (error: unknown) => void): () => void {
+    this.follow(origin);
+    const listener: Listener = { hear, ...(failed ? { failed } : {}) };
+    const set = this.listeners.get(origin) ?? new Set<Listener>();
+    set.add(listener);
+    this.listeners.set(origin, set);
+    return () => { set.delete(listener); };
+  }
+
+  /**
+   * What a bot's agent did with the turns `ids` (Delivery): it took them (`prompt-accepted`), finished, failed, or a
+   * Household tool failed in them. Told to each one's origin's listeners, after the transaction under way if any.
+   */
+  agentEvent(ids: readonly number[], event: AgentEvent): void {
+    const told = turnEventOf(event);
+    if (!told || ids.length === 0) return;
+    const at = new Date(this.now()).toISOString();
+    const origins = this.originsOf(ids);
+    for (const id of ids) {
+      const origin = origins.get(id);
+      if (origin === undefined || !this.listeners.get(origin)?.size) continue;
+      const turn = { message: id, at, ...told } as TurnEvent;
+      this.commits.defer(() => this.emit(origin, turn));
+    }
+  }
+
+  /** The status changes of `origin`'s messages, followed once: each told after its transaction commits. */
+  private follow(origin: MessageOrigin): void {
+    if (this.followed.has(origin)) return;
+    this.followed.add(origin);
+    this.statuses.on(origin, ({ id, to }) => {
+      if (!this.listeners.get(origin)?.size) return undefined;
+      const event: TurnEvent = { message: id, kind: "status", to, at: new Date(this.now()).toISOString() };
+      this.commits.defer(() => this.emit(origin, event));
+      return undefined;
+    });
+  }
+
+  private emit(origin: MessageOrigin, event: TurnEvent): void {
+    for (const listener of [...(this.listeners.get(origin) ?? [])]) {
+      try {
+        listener.hear(event);
+      } catch (error) {
+        try { listener.failed?.(error); } catch { /* its failure handler is its own */ }
+      }
+    }
+  }
+
+  private originsOf(ids: readonly number[]): Map<number, MessageOrigin> {
+    const found = new Map<number, MessageOrigin>();
+    const wanted = [...new Set(ids.filter((id) => Number.isSafeInteger(id)))];
+    for (let at = 0; at < wanted.length; at += 500) {
+      const chunk = wanted.slice(at, at + 500);
+      for (const row of this.db.query<{ id: number; origin: MessageOrigin }, number[]>(`SELECT id, origin FROM messages WHERE id IN (${chunk.map(() => "?").join(",")})`).all(...chunk)) found.set(row.id, row.origin);
+    }
+    return found;
+  }
+}
+
+/** An agent's event as a turn's (`TurnEvent` without its message and time), or undefined for one no turn is told. */
+function turnEventOf(event: AgentEvent): { kind: "started" | "finished" | "failed" | "tool-failed"; text?: string } | undefined {
+  switch (event.kind) {
+    case "prompt-accepted": return { kind: "started" };
+    case "turn-finished": return { kind: "finished", text: event.text.slice(0, ANSWER_MAX) };
+    case "turn-failed": return { kind: "failed", text: event.error.slice(0, ERROR_MAX) };
+    case "tool-finished": return event.failed ? { kind: "tool-failed", text: event.tool.slice(0, TOOL_MAX) } : undefined;
+    default: return undefined;
+  }
+}

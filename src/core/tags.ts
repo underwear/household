@@ -17,12 +17,19 @@ export const ATTACHMENTS_TAG = "household-attachments";
 /** A scheduled task of the pet's own, firing: its header and its body, like a message. */
 export const TASK_TAG = "household-task";
 
+/** What an attribute's value may not hold as it is (it would end the value, the tag or the line), and its escape. */
+const ATTRIBUTE_ESCAPES: Readonly<Record<string, string>> = { "&": "&amp;", "\"": "&quot;", "<": "&lt;", ">": "&gt;", "\n": "&#10;", "\r": "&#13;" };
+
+/** An attribute's value as a block shows it: `&`, `"`, `<`, `>` and line breaks escaped, so no value ends its tag. */
+export const attributeValue = (value: string | number): string => String(value).replace(/[&"<>\r\n]/g, (character) => ATTRIBUTE_ESCAPES[character]!);
+
 /**
  * A block: the opening tag (with Household's own attributes: ids, counts), the lines inside, the closing tag,
- * each on a line of its own.
+ * each on a line of its own. Every attribute's value is escaped (`attributeValue`): whoever gave it (a plugin's task
+ * id, say), it never closes the tag or opens another.
  */
 export function block(tag: string, lines: string[], attributes: Record<string, string | number> = {}): string {
-  const shown = Object.entries(attributes).map(([name, value]) => ` ${name}="${value}"`).join("");
+  const shown = Object.entries(attributes).map(([name, value]) => ` ${name}="${attributeValue(value)}"`).join("");
   return [`<${tag}${shown}>`, ...lines, `</${tag}>`].join("\n");
 }
 

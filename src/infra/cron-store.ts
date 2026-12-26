@@ -1,5 +1,3 @@
-import type { AgentEvent } from "../core/agent-events";
-import { CronExpressionParser, CronDate } from "cron-parser";
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
@@ -7,21 +5,31 @@ import {
   cronFields,
   CRON_BODY_MAX,
   CRON_NAME_MAX,
-  taskPrompt,
   type CronJob,
   type CronView,
 } from "../core/cron";
-import type { Message } from "../core/message";
-import type { MessageStatusChange, MessageStatusListeners } from "./message-status";
+import type { Message, MessageStatus } from "../core/message";
+import type { TurnEvent } from "../core/plugin";
+import type { AfterCommit } from "./after-commit";
+import { scheduleLocal, scheduleNext } from "./schedule";
+import type { ScheduledTurns } from "./scheduled-turns";
+
+/** A run not finished yet: its message still queued, being typed, or with its bot. */
+const UNFINISHED = "('received','dispatching','delivered')";
 
 /**
- * Uses the daemon's SQLite connection: firing and its durable inbox entry are one transaction. A run follows its
- * message's status (`statusChanged`), in the transaction of the change.
+ * Core's scheduled tasks on scheduled turns' core side (p5-design.md §3.4, §4.2), as the `cron` plugin will be: a fire
+ * writes its run and asks `ScheduledTurns.schedule` for its message in one transaction (the turn admitted after it
+ * commits); a run follows its message's status and its agent's events as `ScheduledTurns.on` tells them, after commit
+ * and in a transaction of its own, never inside core's; `reconcile` catches a run up with the message's status (the
+ * truth) once a minute and before the one-unfinished-run check, so an event missed never wedges a job.
  */
 export class CronStore {
   private timezone: string;
-  constructor(private readonly db: Database, statuses: MessageStatusListeners) {
-    statuses.on("cron", (change) => this.statusChanged(change));
+  /** Who hears a run that could not follow its message (`reportFailures`): the scheduler's log; none until told. */
+  private failed: (error: unknown) => void = () => {};
+  constructor(private readonly db: Database, private readonly turns: Pick<ScheduledTurns, "schedule" | "status" | "on">, private readonly commits: Pick<AfterCommit, "run">) {
+    turns.on("cron", (event) => this.turnEvent(event), (error) => { try { this.failed(error); } catch { /* its report failing too */ } });
     this.timezone =
       db
         .query<{ value: string }, [string]>(
@@ -39,7 +47,7 @@ export class CronStore {
       for (const job of jobs) {
         const at = job.cron
           ? this.next(job.cron, timezone, now)
-          : new CronDate(job.localAt!, timezone).toISOString()!;
+          : scheduleLocal(job.localAt!, timezone);
         this.db.run(
           "UPDATE cron_jobs SET at=?,revision=revision+1,updated=? WHERE id=?",
           [at, new Date(now).toISOString(), job.id],
@@ -108,12 +116,7 @@ export class CronStore {
       };
     }
     if (!at) throw new CronError("Use either at or cron");
-    let date: number;
-    try {
-      date = new CronDate(at, this.timezone).getTime();
-    } catch {
-      throw new CronError("Invalid local date");
-    }
+    const date = Date.parse(scheduleLocal(at, this.timezone));
     if (!Number.isFinite(date) || date <= now)
       throw new CronError("at must be in the future");
     return {
@@ -124,43 +127,75 @@ export class CronStore {
       localAt: at,
     };
   }
+  /** The task's next due time after `now` (`scheduleNext`: Household's one reading of a schedule, `lib.schedule`'s too). */
   private next(cron: string, timezone: string, now: number): string {
-    if (cron.includes("H") || cron.trim().split(/\s+/).length !== 5)
-      throw new CronError(
-        "cron must have five fields: minute hour day-of-month month day-of-week",
-      );
-    try {
-      new Intl.DateTimeFormat("en", { timeZone: timezone }).format();
-      return CronExpressionParser.parse(cron, {
-        tz: timezone,
-        currentDate: now,
-      })
-        .next()
-        .toISOString()!;
-    } catch {
-      throw new CronError(
-        "Invalid cron schedule or IANA timezone (e.g. Europe/Madrid)",
-      );
-    }
+    return scheduleNext(cron, timezone, now);
+  }
+
+  /** A run that could not follow its message (its write failed) is told to `failed` (the scheduler's log); `reconcile` catches it up. */
+  reportFailures(failed: (error: unknown) => void): void {
+    this.failed = failed;
   }
 
   /**
-   * Its message's new status, on the run: `delivered` and `finished` stamped by SQLite's clock as it reaches delivered,
-   * answered or failed, and an event. What the trigger `cron_message_status` did until core's step 2 dropped it.
+   * Its message's new status, on the run, as of `at`: `delivered` and `finished` stamped as it reaches delivered,
+   * answered or failed, and an event (`detail`). What the trigger `cron_message_status` did until core's step 2 dropped
+   * it, and the store's in-transaction listener after it, now after commit.
    */
-  private statusChanged({ id, to }: MessageStatusChange): undefined {
+  private moved(message: number, to: MessageStatus, at: string, detail: string, caughtUp = false): void {
+    // Caught up straight to answered (its delivered missed): it was delivered too, by then at the latest.
     this.db.run(
       `UPDATE cron_runs SET status=?1,
-        delivered=CASE WHEN ?1='delivered' THEN strftime('%Y-%m-%dT%H:%M:%fZ') ELSE delivered END,
-        finished=CASE WHEN ?1 IN ('answered','failed') THEN strftime('%Y-%m-%dT%H:%M:%fZ') ELSE finished END
+        delivered=CASE WHEN ?1='delivered' OR (?4=1 AND ?1='answered' AND delivered IS NULL) THEN ?3 ELSE delivered END,
+        finished=CASE WHEN ?1 IN ('answered','failed') THEN ?3 ELSE finished END
         WHERE message=?2`,
-      [to, id],
+      [to, message, at, caughtUp ? 1 : 0],
     );
     this.db.run(
-      "INSERT INTO cron_events (job,at,kind,detail) SELECT job,strftime('%Y-%m-%dT%H:%M:%fZ'),?1,'Message ' || ?2 FROM cron_runs WHERE message=?2",
-      [to, id],
+      "INSERT INTO cron_events (job,at,kind,detail) SELECT job,?3,?1,?4 FROM cron_runs WHERE message=?2",
+      [to, message, at, detail],
     );
-    return undefined;
+  }
+
+  /**
+   * What `ScheduledTurns` tells of a task's message, on its run, in a transaction of its own (after core's committed):
+   * its status; its agent took it (`started`), finished with its answer, failed with its error, or a Household tool
+   * failed in it (the run goes on, but what the step was for may not have happened: said on it).
+   */
+  private turnEvent(event: TurnEvent): void {
+    this.commits.run(() => {
+      const id = event.message;
+      if (event.kind === "status") this.moved(id, event.to, event.at, `Message ${id}`);
+      else if (event.kind === "started") {
+        this.db.run("UPDATE cron_runs SET started=COALESCE(started,?) WHERE message=?", [event.at, id]);
+        this.db.run("INSERT INTO cron_events (job,at,kind,detail) SELECT job,?,'started','Agent accepted message ' || message FROM cron_runs WHERE message=?", [event.at, id]);
+      } else if (event.kind === "finished") {
+        this.db.run("UPDATE cron_runs SET result=? WHERE message=?", [(event.text ?? "").slice(0, 32_000), id]);
+      } else if (event.kind === "failed") {
+        this.db.run("UPDATE cron_runs SET error=? WHERE message=?", [(event.text ?? "").slice(0, 4000), id]);
+      } else {
+        const note = `${(event.text ?? "a Household tool").slice(0, 200)} failed`;
+        this.db.run("UPDATE cron_runs SET error=substr(CASE WHEN error IS NULL OR error='' THEN ? ELSE error || '; ' || ? END,1,4000) WHERE message=?", [note, note, id]);
+        this.db.run("INSERT INTO cron_events (job,at,kind,detail) SELECT job,?,'tool-failed',? FROM cron_runs WHERE message=?", [event.at, note, id]);
+      }
+    });
+  }
+
+  /**
+   * Unfinished runs caught up with their messages' statuses (`ScheduledTurns.status`, the truth): a status change whose
+   * event was missed (its listener failed) is written now, said so, as of `now`. Of one job, or of every job. How many moved.
+   */
+  reconcile(job?: string, now: number = Date.now()): number {
+    const runs = job === undefined
+      ? this.db.query<{ message: number; status: MessageStatus }, []>(`SELECT message, status FROM cron_runs WHERE status IN ${UNFINISHED}`).all()
+      : this.db.query<{ message: number; status: MessageStatus }, [string]>(`SELECT message, status FROM cron_runs WHERE job=? AND status IN ${UNFINISHED}`).all(job);
+    if (runs.length === 0) return 0;
+    const statuses = this.turns.status("cron", runs.map((run) => run.message));
+    const behind = runs.filter((run) => statuses[run.message] !== undefined && statuses[run.message] !== run.status);
+    if (behind.length === 0) return 0;
+    const at = new Date(now).toISOString();
+    this.commits.run(() => { for (const run of behind) this.moved(run.message, statuses[run.message]!, at, `Message ${run.message} (caught up)`, true); });
+    return behind.length;
   }
 
   private audit(id: string, kind: string, detail: string, now: number) {
@@ -266,35 +301,6 @@ export class CronStore {
     this.db.run(`DELETE FROM cron_runs WHERE job IN (${jobs})`, [house, pet]);
     this.db.run("DELETE FROM cron_jobs WHERE house=? AND pet=?", [house, pet]);
   }
-  event(ids: number[], event: AgentEvent): void {
-    for (const id of ids) {
-      if (event.kind === "prompt-accepted") {
-        this.db.run(
-          "UPDATE cron_runs SET started=COALESCE(started,strftime('%Y-%m-%dT%H:%M:%fZ')) WHERE message=?",
-          [id],
-        );
-        this.db.run(
-          "INSERT INTO cron_events (job,at,kind,detail) SELECT job,strftime('%Y-%m-%dT%H:%M:%fZ'),'started','Agent accepted message ' || message FROM cron_runs WHERE message=?",
-          [id],
-        );
-      } else if (event.kind === "turn-finished") {
-        this.db.run("UPDATE cron_runs SET result=? WHERE message=?", [
-          event.text.slice(0, 32_000),
-          id,
-        ]);
-      } else if (event.kind === "turn-failed") {
-        this.db.run("UPDATE cron_runs SET error=? WHERE message=?", [
-          event.error.slice(0, 4000),
-          id,
-        ]);
-      } else if (event.kind === "tool-finished" && event.failed) {
-        // The run goes on, but what the step was for may not have happened (a reply that reached nobody): said on it.
-        const note = `${event.tool.slice(0, 200)} failed`;
-        this.db.run("UPDATE cron_runs SET error=substr(CASE WHEN error IS NULL OR error='' THEN ? ELSE error || '; ' || ? END,1,4000) WHERE message=?", [note, note, id]);
-        this.db.run("INSERT INTO cron_events (job,at,kind,detail) SELECT job,strftime('%Y-%m-%dT%H:%M:%fZ'),'tool-failed',? FROM cron_runs WHERE message=?", [note, id]);
-      }
-    }
-  }
   due(now: number): CronJob[] {
     return this.db
       .query<CronJob, [string]>(
@@ -302,8 +308,12 @@ export class CronStore {
       )
       .all(new Date(now).toISOString());
   }
-  fire(job: CronJob, now: number): Message | undefined {
-    return this.db.transaction(() => {
+  /**
+   * Fires `job` if it is still as read and due: its run and its message in one transaction (`ScheduledTurns.schedule`
+   * joins it); `admit` given the message once that committed. The message, or undefined when nothing fired.
+   */
+  fire(job: CronJob, now: number, admit?: (message: Message) => void): Message | undefined {
+    return this.commits.run(() => {
       const current = this.get(job.house, job.pet, job.id);
       if (
         current.state !== "scheduled" ||
@@ -315,7 +325,9 @@ export class CronStore {
       const next = current.cron
         ? this.next(current.cron, this.timezone, now)
         : undefined;
-      // Keep at most one unfinished run of a recurring task. Missed occurrences are coalesced.
+      // Keep at most one unfinished run of a recurring task. Missed occurrences are coalesced. Its runs caught up with
+      // their messages first: one finished whose event was missed does not hold the task up.
+      if (next) this.reconcile(job.id, now);
       const active = this.db
         .query<{ n: number }, [string]>(
           "SELECT count(*) AS n FROM cron_runs WHERE job=? AND status IN ('received','dispatching','delivered')",
@@ -334,13 +346,9 @@ export class CronStore {
         );
         return;
       }
-      // The body is the pet's own prose, not a command executed by the scheduler.
-      const text = taskPrompt({ id: current.id, name: current.name, body: current.body, scheduled: current.at, timezone: this.timezone, repeat: current.cron, now });
-      const row = this.db
-        .query<{ id: number }, [string, string, string]>(
-          "INSERT INTO messages (house,pet,text,status,origin) VALUES (?,?,?,'received','cron') RETURNING id",
-        )
-        .get(job.house, job.pet, text)!;
+      // Its message written and framed by core (scheduled turns' core side), in this transaction; admitted after it.
+      const message = this.turns.schedule("cron", job.house, job.pet, { id: current.id, name: current.name, body: current.body, scheduled: current.at, repeat: current.cron, timezone: this.timezone, now }, admit);
+      const row = { id: message.id };
       this.db.run(
         "INSERT INTO cron_runs (job,name,body,scheduled,queued,message,status) VALUES (?,?,?,?,?,?,'received')",
         [job.id, current.name, current.body, current.at, date, row.id],
@@ -355,12 +363,7 @@ export class CronStore {
         `Message ${row.id}; scheduled for ${current.at}`,
         now,
       );
-      return {
-        id: row.id,
-        text,
-        status: "received",
-        origin: "cron",
-      } satisfies Message;
-    })();
+      return message;
+    });
   }
 }

@@ -1,6 +1,6 @@
-import { CronExpressionParser } from "cron-parser";
 import { CLOCK, type Clock } from "../core/clock";
 import { lifecycleCron, shutdownMessage, wakeUpMessage, type PetLifecycle } from "../core/lifecycle";
+import { scheduleNext } from "../infra/schedule";
 import type { RestartNotice } from "./environment";
 
 /** A pet whose lifecycle is on, as the applied config has it. */
@@ -26,9 +26,9 @@ export interface LifecycleOptions {
 /** The shortest grace period a scheduled restart gives, even when the daemon came up just before it. */
 const MIN_GRACE_MS = 30_000;
 
-/** The first time the schedule fires after `after`. */
+/** The first time the schedule fires after `after`: read as scheduled tasks and plugins read one (`scheduleNext`, `lib.schedule`). */
 export function nextRestart(lifecycle: PetLifecycle, timezone: string, after: number): number {
-  return CronExpressionParser.parse(lifecycleCron(lifecycle), { tz: timezone, currentDate: new Date(after) }).next().getTime();
+  return Date.parse(scheduleNext(lifecycleCron(lifecycle), timezone, after));
 }
 
 /**

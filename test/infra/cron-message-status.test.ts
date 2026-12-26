@@ -1,6 +1,8 @@
 // A scheduled task's run follows its message's status (F4): every status change of a cron message moves the run and
-// adds an event, in the transaction of the change. This table pins what the trigger `cron_message_status` did (v0.17)
-// and what the store's status listeners do now: the same, transition by transition.
+// adds an event. This table pins what the trigger `cron_message_status` did (v0.17) and what the run's listener does
+// now: the same, transition by transition. Since P5.3b the listener hears a change after it commits (scheduled turns'
+// core side, p5-design.md §3.4 M7), never inside core's transaction: a change rolled back is never heard, and one the
+// listener fails to follow stays committed, its run caught up by `reconcile`.
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
@@ -110,7 +112,8 @@ test("a status change rolled back leaves the run as it was", () => {
     const before = cronState(store);
     expect(() => store.transaction(() => {
       store.setStatus(cron.id, "delivered");
-      expect(cronState(store).runs[0]!.status).toBe("delivered");
+      // Not heard inside the transaction: only once it commits (P5.3b).
+      expect(cronState(store).runs[0]!.status).toBe("dispatching");
       throw new Error("the rest of the work failed");
     })).toThrow("the rest of the work failed");
     expect(store.unfinished("work", "a")[0]!.status).toBe("dispatching");
@@ -227,7 +230,7 @@ test("v0.17 refuses the upgraded database in plain words: as it opens and at a s
   expect(coreVersion(path)).toBe(2);
 });
 
-test("a listener that fails rolls the status change back, and nothing of it is written", () => {
+test("a listener that fails never rolls the status change back: nothing of its own is written, and reconcile catches the run up", () => {
   const path = join(tempDir(), "household.db");
   const store = new SqliteStore(path);
   try {
@@ -237,10 +240,17 @@ test("a listener that fails rolls the status change back, and nothing of it is w
     // The task's events refuse every write: its listener throws as it adds the event, after it moved the run.
     const db = new Database(path);
     db.run("CREATE TRIGGER no_events BEFORE INSERT ON cron_events BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    expect(store.setStatus(cron.id, "delivered", "dispatching")).toBe(true);
+    expect(store.unfinished("work", "a")[0]!.status).toBe("delivered");
+    const after = dump(path);
+    expect({ ...after, messages: before.messages }).toEqual(before);
+    // Its events writable again: the next check catches the run up, once, saying so.
+    db.run("DROP TRIGGER no_events");
     db.close();
-    expect(() => store.setStatus(cron.id, "delivered", "dispatching")).toThrow("disk full");
-    expect(dump(path)).toEqual(before);
-    expect(store.unfinished("work", "a")[0]!.status).toBe("dispatching");
+    expect(store.crons.reconcile()).toBe(1);
+    expect(store.crons.reconcile()).toBe(0);
+    expect(cronState(store).runs[0]).toMatchObject({ status: "delivered", delivered: T });
+    expect(cronState(store).events.at(-1)).toEqual({ kind: "delivered", detail: `Message ${cron.id} (caught up)`, at: T });
   } finally { store.close(); }
 });
 
