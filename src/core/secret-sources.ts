@@ -1,0 +1,102 @@
+import { CONNECTION_ID } from "./connect-flows";
+import { connectFlowsProblem, flowHandlersProblem, type ConnectHosts } from "./connector-contract";
+import type { CredentialSourceContribution, DescribedCredentialSource, SourceRef } from "./plugin";
+import { isSourceManaged, SOURCE_MARKER } from "./secrets";
+
+export { isSourceManaged, SOURCE_MARKER };
+
+/*
+ * Workspace secrets whose value comes from a plugin's credential source (p4-design.md §5.2): the marker that names one,
+ * the headers such a value may go in, what a source must describe and give, and what a value it publishes may be.
+ * Pure: the host runs the plugin's code, `app/source-values.ts` keeps the values.
+ *
+ * Only a value that starts with the marker's prefix is a source's: a literal secret (a personal token) is never read as
+ * one, never staged and never withdrawn.
+ */
+
+
+/** A source's id, as a manifest's `provides.credentialSources[].id` is (no colon: the marker splits on the first). */
+const SOURCE_ID = /^(?!.*--)[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
+
+
+/** The source and account a secret's value names, or undefined when it is not a source's, or is one Household can't read. */
+export function sourceMarker(value: string): { source: string; account: string } | undefined {
+  if (!isSourceManaged(value)) return undefined;
+  const rest = value.slice(SOURCE_MARKER.length);
+  const colon = rest.indexOf(":");
+  if (colon < 0) return undefined;
+  const source = rest.slice(0, colon), account = rest.slice(colon + 1);
+  return SOURCE_ID.test(source) && CONNECTION_ID.test(account) ? { source, account } : undefined;
+}
+
+/** A secret's value naming account `account` of source `source`. */
+export const sourceMarkerOf = (source: string, account: string): string => `${SOURCE_MARKER}${source}:${account}`;
+
+/**
+ * The headers a source's value may be filled into: never `host`, `cookie` or a proxy's, which would carry it somewhere
+ * else or into what a page keeps.
+ */
+export const SOURCE_HEADERS: readonly string[] = ["authorization", "x-api-key"];
+
+/** Why a secret with `value` may not use `header`, or undefined: a source's value goes only in `SOURCE_HEADERS`. */
+export function sourceHeaderProblem(value: string, header: string): string | undefined {
+  if (!isSourceManaged(value) || SOURCE_HEADERS.includes(header.trim().toLowerCase())) return undefined;
+  return `a secret whose value comes from a credential source goes in ${SOURCE_HEADERS.join(" or ")} only`;
+}
+
+/** The longest value a source may publish, and the shortest (what is shorter could not be redacted reliably). */
+export const SOURCE_VALUE_MAX = 16 * 1024;
+export const SOURCE_VALUE_MIN = 8;
+
+/** Why `value` can't be a source's value (it goes into a header as it is, and is redacted wherever it would show), or undefined. Never quotes it. */
+export function sourceValueProblem(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length === 0) return "it is not text";
+  if (value.length < SOURCE_VALUE_MIN) return `it is shorter than ${SOURCE_VALUE_MIN} characters`;
+  if (value.length > SOURCE_VALUE_MAX) return `it is longer than ${SOURCE_VALUE_MAX / 1024} KiB`;
+  if (!/^[\x21-\x7e]+$/.test(value)) return "it has spaces, line breaks or characters a header can't carry";
+  if (isSourceManaged(value)) return "it is a marker, not a value";
+  return undefined;
+}
+
+/** A ref as core keys it (its source's id first): one string per secret and account. */
+export const refKey = (source: string, ref: SourceRef): string => `${source}\n${ref.house}\n${ref.secret}\n${ref.account}`;
+
+/** `raw` as a ref, if it is one in shape (what a plugin hands back is checked before it is compared). */
+export function sourceRefOf(raw: unknown): SourceRef | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const { target, house, secret, account } = raw as Record<string, unknown>;
+  if (target !== "secret" || typeof house !== "string" || typeof secret !== "string" || typeof account !== "string") return undefined;
+  return { target, house, secret, account };
+}
+
+const line = (value: unknown, max: number) => typeof value === "string" && value.trim().length > 0 && value.length <= max && !/[\p{Cc}\p{Cf}]/u.test(value);
+
+/** Why a described credential source is refused, or undefined. `connect`: what its manifest names for its flows. */
+export function describedSourceProblem(raw: unknown, connect: ConnectHosts): string | undefined {
+  const source = raw && typeof raw === "object" ? (raw as Partial<DescribedCredentialSource>) : undefined;
+  if (!source || typeof source.id !== "string") return "a credential source it describes has no id";
+  const of = `its credential source ${source.id}`;
+  if (!line(source.label, 80)) return `${of} needs a label of one short line`;
+  if (source.target !== "secret") return `${of}'s target is "secret": its values fill workspace secrets`;
+  if (!Array.isArray(source.connect) || source.connect.length > 4) return `${of} has at most four ways to connect an account (connect), in a list`;
+  return connectFlowsProblem(of, source.connect, connect);
+}
+
+/** Why what `activate` gave for its credential sources does not match what it described, or undefined. */
+export function sourceContributionsProblem(raw: unknown, described: readonly DescribedCredentialSource[]): string | undefined {
+  if (!Array.isArray(raw)) return "its credential sources contribution is not a list";
+  const ids = new Set<string>();
+  for (const given of raw as unknown[]) {
+    const each = given && typeof given === "object" ? (given as Partial<CredentialSourceContribution>) : undefined;
+    const id = each?.id;
+    const spec = described.find((source) => source.id === id);
+    if (!each || typeof id !== "string" || !spec) return "it contributes a credential source it did not describe";
+    if (ids.has(id)) return `it contributes its credential source ${id} twice`;
+    ids.add(id);
+    for (const name of ["accounts", "keep"] as const) if (typeof each[name] !== "function") return `its credential source ${id} needs ${name}()`;
+    const flowProblem = flowHandlersProblem(`its credential source ${id}`, each.flows, spec.connect);
+    if (flowProblem) return flowProblem;
+  }
+  for (const spec of described) if (!ids.has(spec.id)) return `it describes its credential source ${spec.id} but does not contribute it`;
+  return undefined;
+}

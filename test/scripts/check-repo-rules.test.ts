@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { BASELINE_FILE, checkFile, dockerfileHits, NO_PLUGIN_NAMES, pluginNames, runCli, type Hit, type PluginNames } from "../../scripts/check-repo-rules";
+import { BASELINE_FILE, checkFile, dockerfileHits, NO_PLUGIN_NAMES, pinnedArgs, pluginNames, runCli, workflowBuildArgHits, type Hit, type PluginNames } from "../../scripts/check-repo-rules";
 import { tempDir } from "../helpers";
 
 function tree(files: Record<string, string>): string {
@@ -738,6 +738,63 @@ describe("plugin-image", () => {
       "RUN wget -qO- https://example.com/x | sudo bash",
       "RUN curl -fsSLo /tmp/x https://example.com/x && sha256sum -c x.sha256",
     ].join("\n")).map((h) => `${h.line} ${h.detail.split(":")[0]}`)).toEqual(["2 FROM without a digest", "4 FROM without a digest", "6 a download piped into a shell", "7 a download piped into a shell"]);
+  });
+
+  test("a FROM of a global ARG whose default is pinned by digest, declared once before the first FROM, is pinned; any other is not", () => {
+    const digest = "c".repeat(64);
+    const lines = (...text: string[]) => text.join("\n");
+    const froms = (src: string) => dockerfileHits("src/plugins/codex/image/Dockerfile", src).map((h) => `${h.line} ${h.detail.split(":")[0]}`);
+    // Both built-in images' way: `ARG BASE_IMAGE=<image>@sha256:<hex>`, then `FROM ${BASE_IMAGE}` (a stage of it too).
+    expect(froms(lines(`ARG BASE_IMAGE=debian:bookworm-slim@sha256:${digest}`, "FROM ${BASE_IMAGE} AS builder", "RUN true", "FROM $BASE_IMAGE", "COPY --from=builder /x /x"))).toEqual([]);
+    expect(pinnedArgs(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "FROM ${BASE_IMAGE}"))).toEqual(new Set(["BASE_IMAGE"]));
+    // Its default without a digest, declared after the first FROM, or declared twice: not pinned.
+    expect(froms(lines("ARG BASE_IMAGE=debian:bookworm-slim", "FROM ${BASE_IMAGE}"))).toEqual(["2 FROM without a digest"]);
+    expect(froms(lines(`FROM debian@sha256:${digest} AS first`, `ARG BASE_IMAGE=debian@sha256:${digest}`, "FROM ${BASE_IMAGE}"))).toEqual(["3 FROM without a digest"]);
+    expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "ARG BASE_IMAGE=debian:latest", "FROM ${BASE_IMAGE}"))).toEqual(["3 FROM without a digest"]);
+    expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "FROM ${BASE_IMAGE}", "ARG BASE_IMAGE", "FROM ${BASE_IMAGE}"))).toEqual(["2 FROM without a digest", "4 FROM without a digest"]);
+    // Continued lines are one instruction: a second declaration hidden after a `\` counts, also with `# escape=`.
+    expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "ARG \\", "  BASE_IMAGE=debian:latest", "FROM ${BASE_IMAGE}"))).toEqual(["4 FROM without a digest"]);
+    expect(froms(lines("# escape=`", `ARG BASE_IMAGE=debian@sha256:${digest}`, "ARG `", "  BASE_IMAGE=debian:latest", "FROM ${BASE_IMAGE}"))).toEqual(["5 FROM without a digest"]);
+    // Under another escape character, a trailing backslash continues nothing.
+    expect(froms(lines("# escape=`", `ARG BASE_IMAGE=debian@sha256:${digest}`, "RUN echo \\", "FROM ${BASE_IMAGE}"))).toEqual([]);
+    // A FROM continued over lines, and a comment line inside a continuation, are read as Docker reads them.
+    expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "FROM \\", "# the base", "  ${BASE_IMAGE} AS build"))).toEqual([]);
+    expect(froms(lines("FROM \\", "  debian:latest"))).toEqual(["1 FROM without a digest"]);
+    // A blank or whitespace-only line inside a continuation is skipped, as BuildKit skips it: it ends nothing.
+    expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "ARG \\", "", "   ", "  BASE_IMAGE=debian:latest", "FROM ${BASE_IMAGE}"))).toEqual(["6 FROM without a digest"]);
+    expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "FROM \\", "  ", "  debian:latest"))).toEqual(["2 FROM without a digest"]);
+    // Every name of a multi-name ARG counts.
+    expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "ARG X=1 BASE_IMAGE=debian:latest", "FROM ${BASE_IMAGE}"))).toEqual(["3 FROM without a digest"]);
+    expect(pinnedArgs(lines(`ARG X=1 BASE_IMAGE=debian@sha256:${digest}`, "FROM ${BASE_IMAGE}"))).toEqual(new Set(["BASE_IMAGE"]));
+    // A name no ARG gives, or a substitution with more around it, is no pinned image.
+    expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "FROM ${OTHER}", "FROM ${BASE_IMAGE}-slim"))).toEqual(["2 FROM without a digest", "3 FROM without a digest"]);
+  });
+
+  test("images.yml passing a build argument for a pinned ARG counts: it would replace the pinned default", () => {
+    const names = new Set(["BASE_IMAGE"]);
+    const workflow = (args: string) => ["      - uses: docker/build-push-action@x", "        with:", "          context: src/plugins/claude-code/image", args, "          push: true"].join("\n");
+    expect(workflowBuildArgHits(".github/workflows/images.yml", workflow("          build-args: BASE_IMAGE=debian:latest"), names).map((h) => h.line)).toEqual([4]);
+    expect(workflowBuildArgHits(".github/workflows/images.yml", workflow("          build-args: |\n            OTHER=1\n            BASE_IMAGE=debian:latest"), names).map((h) => h.line)).toEqual([6]);
+    expect(workflowBuildArgHits(".github/workflows/images.yml", workflow("          build-args: |\n            OTHER=1"), names)).toEqual([]);
+    expect(workflowBuildArgHits(".github/workflows/images.yml", workflow("          tags: x"), names)).toEqual([]);
+    // Anywhere in the file: an environment that sets it, a docker command that passes it.
+    expect(workflowBuildArgHits(".github/workflows/images.yml", workflow("          env:\n            BASE_IMAGE: x\n            OTHER: BASE_IMAGE=y"), names).map((h) => h.line)).toEqual([6]);
+    expect(workflowBuildArgHits(".github/workflows/images.yml", "        run: docker build --build-arg BASE_IMAGE src/plugins/x/image", names).map((h) => h.line)).toEqual([1]);
+    expect(workflowBuildArgHits(".github/workflows/images.yml", "        run: docker build --build-arg  BASE_IMAGE=debian:latest .", names).map((h) => h.line)).toEqual([1]);
+    expect(workflowBuildArgHits(".github/workflows/images.yml", "        run: echo MY_BASE_IMAGE=1 --build-arg BASE_IMAGES", names)).toEqual([]);
+    // The whole check reads the bundled harness images' Dockerfiles for their pinned ARGs, and images.yml for them.
+    const digest = "d".repeat(64);
+    const manifest = { name: "household-plugin-codex", version: "1.0.0", type: "module", household: { id: "codex", provides: { harnesses: [{ name: "codex-app-server", image: { context: "./image" } }] } } };
+    const root = tree({
+      "src/plugins/codex/package.json": JSON.stringify(manifest),
+      "src/plugins/codex/daemon.ts": "export {};\n",
+      "src/plugins/codex/image/Dockerfile": `ARG BASE_IMAGE=oven/bun@sha256:${digest}\nFROM \${BASE_IMAGE}\n`,
+      ".github/workflows/images.yml": workflow("          build-args: BASE_IMAGE=oven/bun:latest"),
+    });
+    const { code, output } = runCli([], root);
+    expect(code).toBe(1);
+    expect(output).toContain(".github/workflows/images.yml:4  a build argument for BASE_IMAGE");
+    expect(output).not.toContain("FROM without a digest");
   });
 
   test("the bundled plugins' manifests give the image folders; the whole check counts their files and Dockerfiles", () => {

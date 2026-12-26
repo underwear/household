@@ -17,6 +17,11 @@ export function writeSecrets(target: string, values: Record<string, string>): vo
   }
 }
 
+/** Deletes the value file `name` of `target`, if it is there (the gateway then has no value for it). */
+export function removeSecret(target: string, name: string): void {
+  rmSync(join(target, name), { force: true });
+}
+
 /** Where this install's own key is kept (`installKey`): in its state folder; a backup carries it (`app/backup.ts`). */
 export const installKeyFile = (stateDir: string) => join(stateDir, "credential-times.key");
 

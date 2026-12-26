@@ -5,11 +5,12 @@ import type { Allowance } from "../core/allowance";
 import { sameEndpoint } from "../core/network-policy";
 import type { PetKeys } from "./gateway";
 import type { KeyView, SecretView, SigninView } from "./web-views";
-import { formatHosts, secretPlaceholder } from "../core/secrets";
+import { formatHosts, isSourceManaged, secretPlaceholder } from "../core/secrets";
+import type { SourcedSecrets } from "./source-values";
 import { shownName } from "../core/names";
 import { keyKind, subscriptionOf, type Agents, type PlacedPet } from "./agents";
 import { keyUse, sourceUseOf } from "../core/agent";
-import { keySecret, ownSecret } from "./gateway";
+import { keySecret, ownSecret, unfilledSecret } from "./gateway";
 import type { CredentialRule } from "../core/egress";
 import { describeCredential, keyCredentialKind, keyScope, secretScope, type CredentialTimesView } from "./credentials";
 
@@ -23,9 +24,12 @@ const noTimes: CredentialTimesOf = () => ({ createdAt: null, updatedAt: null });
 /**
  * What the gateway needs to fill in the pets' keys: each pet's rules (its key's wire, naming the key's file, and
  * every credential header its agent sends to that host, to strip) and the values of the keys some pet runs on (no
- * other key goes to the gateway).
+ * other key goes to the gateway). An owner's secret whose value a credential source keeps (its config value a marker)
+ * gets that source's value staged now (`sourced`), never the marker: with none yet its file is absent, and its rules
+ * (`managed`) are built all the same, so the gateway holds or refuses its placeholder. On a host of the secret's its
+ * source gives no values for, its rule names a file that is never written (`unfilledSecret`): refused there.
  */
-export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: ReadonlyMap<string, string> = new Map(), houses: readonly Pick<House, "name" | "secrets">[] = []): PetKeys {
+export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: ReadonlyMap<string, string> = new Map(), houses: readonly Pick<House, "name" | "secrets">[] = [], sourced?: SourcedSecrets): PetKeys {
   const secrets: Record<string, string> = {};
   const pets = placed.map(({ house, pet, agent, key, keyUse, secrets: placedSecrets = [] }) => {
     let value = keys.find((each) => each.name === key)?.value;
@@ -46,6 +50,17 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
     for (const { name, hosts, header, placeholder } of placedSecrets) {
       const value = houses.find(each => each.name === house)?.secrets?.find(each => each.name === name)?.value;
       if (value === undefined) continue; // a secret gone since it was placed: its placeholder stays one
+      if (isSourceManaged(value)) {
+        const found = sourced?.of(house, name);
+        if (found?.value !== undefined) secrets[ownSecret(house, name)] = found.value;
+        for (const target of hosts) {
+          // A host the secret names that its source gives no values for: a file never written, said ended, so the gateway
+          // refuses its placeholder there (never the source's value, never the placeholder sent on).
+          const filled = !found || found.hosts.some((each) => sameEndpoint(each, target));
+          credentials.push({ target, header, prefix: "", secret: filled ? ownSecret(house, name) : unfilledSecret(house, name), strip: [], match: placeholder, managed: true });
+        }
+        continue;
+      }
       secrets[ownSecret(house, name)] = value;
       for (const target of hosts) credentials.push({ target, header, prefix: "", secret: ownSecret(house, name), strip: [], match: placeholder });
     }

@@ -148,9 +148,14 @@ export interface KeyKindSpec {
   kind: string;
   /** A value of this kind starts with `prefix` and is this long (in UTF-16 units), bounds included. */
   match: { prefix: string; minLength?: number; maxLength?: number };
-  /** The bot's environment for it: placeholders in the shape of such a key, never the value. */
+  /**
+   * The bot's environment for it: placeholders in the shape of such a key, never the value; beside them, fixed literals
+   * that say which kind of key the placeholder stands for (p6-design.md A.1).
+   */
   env: Readonly<Record<string, string>>;
   wire: readonly Wire[];
+  /** Where such a key comes from, in a few words (inline code at most): what its problem says after the prefix. */
+  help?: string;
 }
 
 /** How a harness runs on the keys of a credential source (its sign-ins), whose tokens Household keeps. */
@@ -195,8 +200,24 @@ export interface ModelsKey { provider: Provider; kind: string; account?: string 
 export interface KeyMatch { use: KeyUse; account?: string }
 
 const copyWire = (wire: readonly Wire[]) => wire.map(({ target, header, prefix }) => ({ target: { ...target }, header, prefix }));
-const fits = ({ prefix, minLength, maxLength }: KeyKindSpec["match"], value: string) =>
+/** Whether `value` has the shape of a key kind's values (`KeyKindSpec.match`): its prefix, within its lengths. */
+export const fitsKeyShape = ({ prefix, minLength, maxLength }: KeyKindSpec["match"], value: string) =>
   value.startsWith(prefix) && (minLength === undefined || value.length >= minLength) && (maxLength === undefined || value.length <= maxLength);
+
+/**
+ * What a key of one of `harness`'s providers that is none of its kinds or sign-ins is told (`AgentAdapter.keyProblem`),
+ * in core's words for every harness, built-in or a plugin's (p6-design.md A.4): each source it accepts (`uses`: the
+ * source's id and its marker's label) with the command that signs in through Household, then each of its key kinds
+ * with its prefix and its `help`. Never a value.
+ */
+export function keyProblemOf(harness: { label: string; keys: readonly Pick<KeyKindSpec, "kind" | "match" | "help">[] }, uses: readonly { source: string; label: string }[]): string {
+  const ways = [
+    ...uses.map(({ source, label }) => `${label} (sign in through Household: \`house key signin ${source} <name>\`, or Sign in on the admin's Keys page)`),
+    ...harness.keys.map(({ kind, match, help }) => `${kind} (${match.prefix}…${help ? `, ${help}` : ""})`),
+  ];
+  const listed = ways.length > 1 ? `${ways.slice(0, -1).join(", ")} or ${ways.at(-1)}` : ways[0];
+  return `not a key ${harness.label} runs on${listed ? `: ${listed}` : ""}`;
+}
 
 /**
  * How `agent` runs on a key of `provider` whose value is `value`, from what it declares: a sign-in of one of its
@@ -224,7 +245,7 @@ export function matchKey(agent: Pick<AgentAdapter, "name" | "providers" | "keys"
       account,
     };
   }
-  const kind = agent.keys.find((each) => each.provider === provider && fits(each.match, value));
+  const kind = agent.keys.find((each) => each.provider === provider && fitsKeyShape(each.match, value));
   if (kind) return { use: { kind: kind.kind, env: { ...kind.env }, wire: copyWire(kind.wire) } };
   return { problem: agent.keyProblem };
 }
@@ -382,7 +403,7 @@ export interface AgentAdapter {
   readonly accepts?: readonly SourceUse[];
   /**
    * What a key of one of its providers that is none of its kinds or sign-ins is told: what such a key looks like and
-   * where one comes from. Never a value.
+   * where one comes from, always in core's words (`keyProblemOf`). Never a value.
    */
   readonly keyProblem: string;
   /**
