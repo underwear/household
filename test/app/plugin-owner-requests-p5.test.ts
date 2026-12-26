@@ -109,6 +109,8 @@ interface Options {
   endedIs?: "noop"; legacy?: Record<string, LegacyGrant>;
   /** Core's dial, as the gateway does it (`PreviewGateway.open`): its probe, here as the test makes it. */
   open?: (signal: AbortSignal) => Promise<{ url: string; close(): Promise<void> }>;
+  /** Whether the asking agent's VM runs (core's inventory, which may take its while): here as the test makes it. */
+  ready?: () => Promise<boolean>;
 }
 
 const LEGACY: Record<string, LegacyGrant> = {
@@ -126,7 +128,7 @@ function setup(plugins: BundledPlugin[], options: Options = {}) {
   const dials: string[] = [], closes: string[] = [], told: string[] = [];
   const choose = async (card: OwnerCard<any>, signal: AbortSignal) => new Promise<any>((resolve) => { cards.push({ card, answer: resolve, signal }); signal.addEventListener("abort", () => resolve(undefined)); });
   const previews = new Previews({
-    house: () => world.house(), ready: async () => true,
+    house: () => world.house(), ready: options.ready ?? (async () => true),
     open: async (caller, port, _settings, signal) => { dials.push(`${caller.pet}:${port}`); if (options.open) return options.open(signal); return { url: `http://127.0.0.1:4${port}`, close: async () => { await Bun.sleep(100); closes.push(`${caller.pet}:${port}`); } }; },
     choose: (_caller, card, signal) => choose(card, signal),
     notify: (caller, text) => { told.push(`${caller.pet}: ${text}`); }, log: (_caller, text) => { lines.push(`preview ${text}`); },
@@ -561,5 +563,32 @@ describe("the press while the disable is still under way (Opus review)", () => {
     release();
     expect(await parked).toBe("plugin Shows is turned off");
     await disabling;
+  });
+});
+
+describe("a preview's VM readiness still being checked as its plugin goes (M2 follow-up)", () => {
+  test("turned off, or failed, while readiness is parked: the same port can be asked again at once, and the old request never dials", async () => {
+    for (const how of ["off", "failed"] as const) {
+      const parked = Promise.withResolvers<boolean>();
+      let parkedOnce = false;
+      const shows = askingPlugin("preview");
+      const { host, world, cards, dials } = setup([bundled("shows", shows.module, SHOWS)], { ready: () => { if (parkedOnce) return Promise.resolve(true); parkedOnce = true; return parked.promise; } });
+      await start(host, on("shows"));
+      await toolOf(host, "shows_ask").call(world.relayed("sibling"), PREVIEW);
+      await tick();
+      const pressed = press(cards, 0); // the owner's press: the VM's readiness is being checked, parked
+      await tick();
+      const began = Date.now();
+      if (how === "off") await host.reconcile(off("shows"));
+      else { expect(await host.strayError("shows", undefined)).toBe("failed"); await tick(); host.retry("shows"); }
+      expect(Date.now() - began).toBeLessThan(250);
+      await host.reconcile(on("shows"));
+      // Before the readiness check returns: a new request for the port is taken, never "This preview is closing".
+      expect(JSON.parse(await toolOf(host, "shows_ask").call(world.relayed("sibling"), PREVIEW))).toMatchObject({ port: 3000, status: "pending" });
+      parked.resolve(true);
+      await pressed;
+      await tick();
+      expect(dials).toEqual([]); // the old request never dials
+    }
   });
 });

@@ -331,3 +331,18 @@ test("through a plugin: cancelled while its folder is still being looked at, the
   s.decide("deny"); await s.requests.idle();
   expect(s.notified.filter((line) => line.includes("denied"))).toHaveLength(1);
 });
+
+test("its bot removed while its folder is still being looked at (forget, or a reload without it): the slot is free at once, and no card is raised; a plugin's end after it changes nothing", async () => {
+  const folder = await realpath(tempDir());
+  for (const remove of ["forget", "setPets"] as const) {
+    const s = setup(); const by = asking();
+    const parked = s.requests.request("work", "sibling", { name: "photos", path: folder, reason: "Sort" }, by.requester);
+    if (remove === "forget") s.requests.forget("work", "sibling");
+    else s.requests.setPets([{ house: "work", pet: "helper" }]);
+    s.requests.endPlugin("volume", OFF); // the plugin going off after it: nothing more to free
+    const next = s.requests.request("work", "helper", { name: "other", path: folder, reason: "Other" });
+    expect(await parked).toEqual({ status: "refused", message: "the bot that asked is gone, so this was cancelled; nothing changed" });
+    expect(await next).toMatchObject({ status: "pending" });
+    s.decide("deny"); await s.requests.idle();
+  }
+});

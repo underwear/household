@@ -261,10 +261,13 @@ async function features(paths: Paths, args: string[], values: ScoutValues): Prom
     });
   }
   const wanted = { ...view.features };
+  // Only the switches asked for are sent (the route keeps the others as written): a switch left at its default stays
+  // unset, and an address-only edit sends none (no scouts' first setup, say, from a switch merely read back).
+  const requested: Record<string, boolean> = {};
   for (const change of changes) {
     const [feature, state] = change.split("=");
     if (!feature || !(feature in wanted) || (state !== "on" && state !== "off")) throw new UsageError(`a feature change is <feature>=on|off, the features: ${Object.keys(wanted).join(", ")}`);
-    wanted[feature] = state === "on";
+    wanted[feature] = requested[feature] = state === "on";
   }
   // Who can open preview links: the address Household listens on and the host its links name (checked by the daemon).
   const preview = { bindAddress: values["preview-listen"] ?? view.preview.bindAddress, publicHost: values["preview-host"] ?? view.preview.publicHost };
@@ -277,10 +280,16 @@ async function features(paths: Paths, args: string[], values: ScoutValues): Prom
   const listed = changed.length ? await featureList() : [];
   const plugins = new Set(listed.filter((feature) => feature.plugin && !feature.kept).map((feature) => feature.name));
   const waiting = new Map(listed.filter((feature) => feature.kept && feature.off).map((feature) => [feature.name, feature.off!]));
-  await api(paths, "PUT", `${house(name)}/features`, { features: wanted, preview });
+  const answer = await api<{ house?: { preview?: { bindAddress: string; publicHost: string } }; applying?: true }>(paths, "PUT", `${house(name)}/features`, { features: requested, preview });
+  // What was saved, as the daemon normalized it, against what was there: links open now close only when it differs,
+  // and only once Household has applied it.
+  const saved = answer?.house?.preview ?? preview;
+  const linksMoved = saved.bindAddress !== view.preview.bindAddress || saved.publicHost !== view.preview.publicHost;
   return out(values, wanted, () => {
     if (changes.length) say(`workspace '${name}': ${Object.entries(wanted).map(([feature, on]) => `${feature} ${on ? "on" : "off"}`).join(", ")}`);
-    if (linksChanged) say(`workspace '${name}': preview links listen on ${preview.bindAddress}, links use ${preview.publicHost}; links open now are closed`);
+    if (linksChanged && !linksMoved) say(`workspace '${name}': preview links unchanged (listen on ${saved.bindAddress}, links use ${saved.publicHost}); links open now stay open`);
+    else if (linksChanged && answer?.applying) say(`workspace '${name}': preview links listen on ${saved.bindAddress}, links use ${saved.publicHost}; saved, and applied once Household finishes applying its changes: links open now close then`);
+    else if (linksChanged) say(`workspace '${name}': preview links listen on ${saved.bindAddress}, links use ${saved.publicHost}; links open now are closed`);
     for (const feature of changed.filter((each) => waiting.has(each))) say(`${feature}: ${waiting.get(feature)}; the switch is saved and applies once it is on again`);
     const told = changed.filter((feature) => !waiting.has(feature));
     if (running > 0 && told.some((feature) => !plugins.has(feature))) say(`its running bots (${running}) restart to be told, each once it is next idle (within 10 minutes)`);

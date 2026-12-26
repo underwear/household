@@ -30,6 +30,15 @@ export interface PreviewDeps {
   botErrors?: BotErrors;
   clock?: Clock;
 }
+/** `waiting`, or a refusal ("Request closed") the moment `signal` aborts, whichever comes first. */
+function untilCancelled<T>(waiting: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new HouseholdError("Request closed"));
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(new HouseholdError("Request closed"));
+    signal.addEventListener("abort", abort, { once: true });
+    waiting.then((value) => { signal.removeEventListener("abort", abort); resolve(value); }, (error: unknown) => { signal.removeEventListener("abort", abort); reject(error); });
+  });
+}
 const same = (a: PetIdentity, b: PetIdentity) => a.house === b.house && a.pet === b.pet;
 function text(value: unknown, name: string, max: number) {
   if (typeof value !== "string" || !value.trim() || value.length > max || /[\p{Cc}\p{Cf}]/u.test(value)) throw new HouseholdError(`${name} must be 1–${max} characters without control characters`);
@@ -118,7 +127,9 @@ export class Previews {
     entry.view.status = "opening";
     this.deps.log(entry.view, `approved ${entry.view.id} port ${entry.view.port}`);
     try {
-      if (!this.allowed(entry.view) || this.stopped || !await this.deps.ready(entry.view)) throw new HouseholdError("The VM is not running or previews are disabled");
+      // The VM's readiness (an inventory that may take its while) ends at once when the request is cancelled meanwhile
+      // (its plugin turned off or failed, closed by hand): a closing entry never holds its port waiting on it.
+      if (!this.allowed(entry.view) || this.stopped || !await untilCancelled(this.deps.ready(entry.view), entry.controller.signal)) throw new HouseholdError("The VM is not running or previews are disabled");
       if (entry.done) throw new HouseholdError("Request closed");
       const problem = entry.requester?.problem();
       if (problem !== undefined) throw new HouseholdError(problem);

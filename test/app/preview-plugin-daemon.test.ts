@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { runScouts } from "../../src/cli/scouts";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -185,3 +186,30 @@ test("with the plugin off, the bot is told nothing of previews (not that they ar
     await daemon.stop();
   }
 }, 40_000);
+
+test("`house features --preview-host` with a preview open: the same address leaves its link open and says so; another closes it and says so", async () => {
+  const f = await householdFixture();
+  await f.config.setHouseFeatures(FIXTURE.house, { features: { preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  f.runtime.output = () => "READY";
+  fakeDial(f, []);
+  const daemon = await f.start();
+  const said: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    await call(f, FIXTURE.bot, "preview_open", { port: 3000, title: "App", reason: "Review the page" });
+    await f.channel!.press(await cardFor(f, 3000), 0, "Open for 15 minutes");
+    await until(async () => ((await f.api("GET", PREVIEWS))!.body as PreviewView[]).some((view) => view.status === "active"));
+    const url = ((await f.api("GET", PREVIEWS))!.body as PreviewView[])[0]!.url!;
+    await runScouts(f.paths, "features", [FIXTURE.house], { "preview-host": "127.0.0.1" });
+    expect(said.at(-1)).toBe(`workspace '${FIXTURE.house}': preview links unchanged (listen on 127.0.0.1, links use 127.0.0.1); links open now stay open`);
+    expect(await listening(url)).toBe(true);
+    await runScouts(f.paths, "features", [FIXTURE.house], { "preview-host": "localhost" });
+    expect(said.at(-1)).toBe(`workspace '${FIXTURE.house}': preview links listen on 127.0.0.1, links use localhost; links open now are closed`);
+    await until(async () => !(await listening(url)), 2000);
+    expect((await f.api("GET", PREVIEWS))!.body).toEqual([]);
+  } finally {
+    log.mockRestore();
+    await daemon.stop();
+  }
+}, 30_000);

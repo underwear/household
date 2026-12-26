@@ -873,9 +873,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         const text = replacement === undefined ? undefined : line === undefined || said ? replacement : `${replacement}\n\n${card.format === "html" ? html(line) : line}`;
         const at = ref;
         const edits = postKey(house, spot.key, at);
-        if (text !== undefined && split) void this.editCard(edits, () => this.cardLine(house, who, channel, spot.place, at, line ?? (cancelled ? card.cancelledLine?.() : undefined) ?? "Request closed", headline, start));
-        else if (text !== undefined) void this.editCard(edits, () => channel.setChoices(at, [], undefined, { text, format: card.format }).catch(() => this.cardLine(house, who, channel, spot.place, at, line ?? "Request closed", headline, start)));
-        else void this.editCard(edits, () => this.resolve(house, spot.key, channel, at, line ?? "Request closed"));
+        // Where the whole replacement can't be shown (split over several posts, or its edit refused): a cancel's reason
+        // in one line, never a bare "Request closed".
+        const short = line ?? (cancelled ? card.cancelledLine?.() : undefined) ?? "Request closed";
+        if (text !== undefined && split) void this.editCard(edits, () => this.cardLine(house, who, channel, spot.place, at, short, headline, start));
+        else if (text !== undefined) void this.editCard(edits, () => channel.setChoices(at, [], undefined, { text, format: card.format }).catch(() => this.cardLine(house, who, channel, spot.place, at, short, headline, start)));
+        else void this.editCard(edits, () => this.resolve(house, spot.key, channel, at, short));
       }
     };
     const abort = () => { if (!settled) cancelled = true; finish(undefined, card.cancelledText?.()); };
@@ -900,9 +903,13 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         finish();
         // Cancelled while it was being posted: it ends as a cancel does, its own words (in one line on a split card),
         // never a bare "Request closed" that drops why. A reload that took the channel away ends it plainly.
-        const line = (cancelled ? card.cancelledLine?.() : undefined) ?? "Request closed";
+        // A reason in one line goes in a short notice of its own where the card can't take it (split: its last piece may
+        // have no room; its edit refused), so it is never dropped.
+        const reason = cancelled ? card.cancelledLine?.() : undefined;
+        const line = reason ?? "Request closed";
         const text = cancelled && !split ? card.cancelledText?.() : undefined;
-        if (!card.endedElsewhere) void (text === undefined ? this.resolve(house, spot.key, channel, ref, line) : this.editCard(followed, () => channel.setChoices(posted, [], undefined, { text, format: card.format }).catch(() => this.resolve(house, spot.key, channel, posted, line))));
+        const short = async (): Promise<void> => { if (reason !== undefined) await this.cardLine(house, who, channel, spot.place, posted, reason, headline, start); else await this.resolve(house, spot.key, channel, posted, line); };
+        if (!card.endedElsewhere) void (text !== undefined ? this.editCard(followed, () => channel.setChoices(posted, [], undefined, { text, format: card.format }).catch(() => short())) : split ? this.editCard(followed, short) : this.resolve(house, spot.key, channel, ref, line));
         // One whose end is written elsewhere still ends, buttons gone, unless that end already came (`posted` above).
         else if (!this.endedCards.has(followed)) {
           const text = card.cancelledText?.();

@@ -142,7 +142,7 @@ export class VolumeRequests {
     if (this.stopped) return refuse("Household is stopping.");
     // Checked again before its card is raised (its folder took a while to look at): the plugin it came through still on,
     // its caller still the one that asked; or the plugin's turning off cancelled it meanwhile.
-    const before = pending.cancelled ?? requester?.problem();
+    const before = pending.cancelled ?? (pending.controller.signal.aborted ? "the bot that asked is gone, so this was cancelled; nothing changed" : requester?.problem());
     if (before !== undefined) return refuse(before);
     const snapshot = existing ? structuredClone(existing) : null;
     let card: OwnerCard<Decision>;
@@ -255,12 +255,20 @@ export class VolumeRequests {
   endPlugin(plugin: string, words: string): void {
     for (const [house, pending] of this.pending) {
       if (pending.requester?.plugin !== plugin || pending.stage === "applying" || pending.controller.signal.aborted) continue;
-      pending.cancelled ??= words;
-      pending.controller.abort();
-      // Its folder still being looked at (no card yet): the workspace's slot is free at once, not when that returns
-      // (which then raises no card, the request cancelled). A card waiting frees it as its task ends, a moment later.
-      if (pending.stage === "inspecting") this.pending.delete(house);
+      this.cancel(house, pending, words);
     }
+  }
+
+  /**
+   * Cancels `pending` (of workspace `house`), every way a request is cancelled (its plugin's run ended, its bot removed):
+   * `words`, when given, are what its bot and card are told. Its folder still being looked at (no card yet), the
+   * workspace's slot is free at once, not when that returns (which then raises no card); a card waiting frees it as its
+   * task ends, a moment later; an approved write in progress keeps it (aborting stops no part of it).
+   */
+  private cancel(house: string, pending: Pending, words?: string): void {
+    if (words !== undefined) pending.cancelled ??= words;
+    pending.controller.abort();
+    if (pending.stage === "inspecting" && this.pending.get(house) === pending) this.pending.delete(house);
   }
 
   /** Lets the touched bots finish their turns, writes the change and reloads, then tells the asking bot. */
@@ -312,7 +320,7 @@ export class VolumeRequests {
   /** A deleted bot's requests go, whatever the config says now (a bot made again under its name asked none of them). */
   forget(house: string, pet: string): void { this.drop((h, p) => h === house && p === pet); }
   private drop(gone: (house: string, pet: string) => boolean): void {
-    for (const [house, pending] of this.pending) if (gone(house, pending.pet)) pending.controller.abort();
+    for (const [house, pending] of this.pending) if (gone(house, pending.pet)) this.cancel(house, pending);
   }
 
   /**
