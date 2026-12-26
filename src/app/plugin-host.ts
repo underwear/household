@@ -2753,7 +2753,8 @@ export class PluginHost {
             plugin: entry.id, label: entry.label,
             run: (what, fn) => this.call(entry.id, gen, `its harness ${described.name}'s ${what.replace(/^its /, "")}`, fn),
             alive: () => gen.alive,
-            degrade: (reason) => { if (gen.alive) { this.deps.log.warn(`plugin ${entry.label}: harness ${described.name}: ${reason}`); this.degrade(entry, reason); } },
+            // Said once per new reason (a launch refused for it comes again at every reload until the plugin changes).
+            degrade: (reason) => { if (!gen.alive) return; if (entry.reason !== reason) this.deps.log.warn(`plugin ${entry.label}: harness ${described.name}: ${reason}`); this.degrade(entry, reason); },
           }, context, (source) => markers.get(source)));
         }
         activation.harnesses = made;
