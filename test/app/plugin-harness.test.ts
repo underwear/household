@@ -1,4 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { digestPluginFolder } from "../../src/infra/plugin-sources";
+import { pluginsDir } from "../../src/app/plugin-host";
+import { bundledHarnesses } from "../../src/app/plugins";
 import { agentCheck, agentOf, knownAgents, knownCredentialSources, reservedEnvOf, takenProviders } from "../../src/app/agents";
 import { HarnessRegistry } from "../../src/app/harness-registry";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
@@ -21,12 +26,13 @@ import { ECHO_MANIFEST, EchoVm, echoBundled, type EchoBehaviour } from "../plugi
 const stops: (() => unknown)[] = [];
 afterEach(async () => { for (const stop of stops.splice(0).reverse()) await stop(); });
 
-interface Setup { kept?: string[]; sections?: Record<string, unknown>; bundled?: BundledPlugin[] }
+interface Setup { kept?: string[]; sections?: Record<string, unknown>; bundled?: BundledPlugin[]; local?: (stateDir: string, store: SqliteStore) => void }
 
-async function harnessHost(behaviour: EchoBehaviour = {}, { kept = [], sections = {}, bundled = [echoBundled(behaviour)] }: Setup = {}) {
+async function harnessHost(behaviour: EchoBehaviour = {}, { kept = [], sections = {}, bundled = [echoBundled(behaviour)], local }: Setup = {}) {
   const stateDir = tempDir();
   const store = new SqliteStore(":memory:");
   stops.push(() => store.close());
+  local?.(stateDir, store);
   const lines: string[] = [];
   const log = { info: (line: string) => lines.push(line), warn: (line: string) => lines.push(line), error: (line: string) => lines.push(line) };
   const host = new PluginHost({
@@ -94,7 +100,9 @@ test("a harness's exec handles and calls end with its activation: a handle kept 
   const { host, registry } = await harnessHost({ onExec: (exec) => { kept = exec; } });
   const agent = registry.agents.get("echo-harness")!;
   const vm = new EchoVm();
-  expect(await agent.isReady(vm.exec)).toEqual({ ready: true });
+  // A runtime that would run whatever it is given (it asks no guard): the handle itself refuses once the activation ended.
+  const careless: Exec = (command, stdin, _still, mark) => vm.exec(command, stdin, undefined, mark);
+  expect(await agent.isReady(careless)).toEqual({ ready: true });
   expect(kept).toBeDefined();
   await host.reconcile({ echo: { enabled: false } });
   const before = vm.calls.length;
@@ -249,4 +257,43 @@ test("reserved names: a harness of core's, one reserved for its bundled id, one 
     ["first", "active", undefined],
     ["second", "failed", "the harness twin-harness is plugin first's (installed, on or off)"],
   ]);
+});
+
+/** A local copy of an Echo-like plugin in the state dir (what `house plugin add` leaves), its record as added. */
+function localEcho(harnesses: Record<string, unknown>[], override: boolean) {
+  return (stateDir: string, store: SqliteStore) => {
+    const folder = join(pluginsDir(stateDir), "echo");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "package.json"), JSON.stringify({ ...ECHO_MANIFEST, engines: { household: ">=0.24.0 <0.25.0" }, household: { ...ECHO_MANIFEST.household, label: "Echo (mine)", provides: { harnesses } } }));
+    const described = "{ name: 'echo-harness', label: 'Echo (mine)', home: '/home/agent', files: {}, models: ['echo-1'], defaultModel: 'echo-1', keys: [{ provider: 'echo', kind: 'API key', match: { prefix: 'echo-k-' }, env: { ECHO_KEY_PLACEHOLDER: 'echo-k-household-placeholder' }, wire: [{ target: 'api.echo-fixture.net', header: 'authorization', prefix: 'Bearer ' }] }], credentialHeaders: [] }";
+    const driver = "{ name: 'echo-harness', env: () => ({ ECHO_MODE: 'mine' }), isReady: async () => ({ ready: true }), translate: () => [], send: async () => ({ status: 'sent' }), dialogVisible: async () => false }";
+    writeFileSync(join(folder, "daemon.ts"), `export const describe = () => ({ harnesses: [${described}] });\nexport const activate = () => ({ harnesses: [${driver}] });\n`);
+    store.plugins.put({ id: "echo", version: "1.0.0", digest: digestPluginFolder(folder), grants: ["harness"], override, addedAt: 1, harnesses: ["echo-harness"] });
+  };
+}
+
+test("a local plugin added in place of a bundled harness plugin (--override) runs on that one's image; one naming a harness the bundled one lacks is refused", async () => {
+  const declared = { name: "echo-harness", providers: ["echo"], wire: ["api.echo-fixture.net"], reservedEnv: ["ECHO_"] };
+  const { host, registry } = await harnessHost({}, { local: localEcho([declared], true), sections: { echo: { enabled: true } } });
+  expect(host.list()[0]).toMatchObject({ id: "echo", source: "local", override: true, state: "active" });
+  expect(host.list()[0]!.grants[0]!.words).toContain("from image household-agent-echo-harness (the one Household ships)");
+  const agent = registry.agents.get("echo-harness")!;
+  expect(agent.label).toBe("Echo (mine)");
+  expect(agent.imageContext.endsWith("test/fixtures/echo-harness/image")).toBe(true);
+  expect(agent.env(context())).toEqual({ ECHO_MODE: "mine" });
+  const other = await harnessHost({}, { local: localEcho([{ ...declared, name: "other-harness" }], true), sections: { echo: { enabled: true } } });
+  expect(other.host.list()[0]).toMatchObject({ state: "failed", reason: "the harness other-harness is not one of the plugin it replaces: a plugin added in place of Household's own runs on that one's image, so only its harnesses" });
+  // Without --override a local plugin is no harness at all (and may not take the bundled one's id).
+  const plain = await harnessHost({}, { local: localEcho([declared], false), bundled: [], sections: { echo: { enabled: true } } });
+  expect(plain.host.list()[0]).toMatchObject({ state: "failed", reason: "it provides a harness, and this Household runs harnesses only of its own plugins (or one added in place of one with --override)" });
+});
+
+test("the bundled plugins' harnesses count as installed from their manifests alone (the CLI, a daemon whose plugins have not started)", () => {
+  expect(bundledHarnesses([echoBundled()])).toEqual([{ name: "echo-harness", plugin: "echo", pluginLabel: "Echo", on: false, providers: ["echo"], reservedEnv: ["ECHO_"] }]);
+  const registry = new HarnessRegistry(knownAgents(), [echoBundled()]);
+  expect(agentOf(registry.agents, pet(), KEYS, "home")).toMatchObject({ needs: "plugin" });
+  expect(reservedEnvOf(registry.agents)).toEqual(expect.arrayContaining(["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "ECHO_"]));
+  // Today Household ships no harness plugin: knownAgents() has the built-in two, and the bundled plugins' harnesses (none).
+  expect([...knownAgents().keys()]).toEqual(["claude-code-tmux", "codex-app-server"]);
+  expect(knownAgents().installed?.()).toEqual([]);
 });
