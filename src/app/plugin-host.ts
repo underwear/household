@@ -1663,6 +1663,8 @@ export class PluginHost {
       // Its load and describe are over: a death while the next plugin loads or describes is not its own.
       this.deps.marker.leave(entry.id);
     }
+    // Their harnesses' key kinds, once every plugin has described (none's check depends on the order they described in).
+    this.recheckHarnesses();
     // Their data's owners (§3.2 step 9): each plugin described, in id order, its database copied aside first; each
     // leaves the phase once its own step is over, as above.
     for (const entry of this.sorted()) if (entry.describeGen?.alive) { this.migrateData(entry); this.deps.marker.leave(entry.id); }
@@ -1829,21 +1831,8 @@ export class PluginHost {
     if (harnesses !== undefined && !Array.isArray(harnesses)) return "its harnesses must be a list";
     const harnessList = (harnesses ?? []) as unknown[];
     if (!sameSet(harnessList.map((harness) => (harness as { name?: unknown } | null)?.name as string), (manifest.provides.harnesses ?? []).map((harness) => harness.name))) return "the harnesses it describes are not the ones its manifest provides";
-    const markers = this.deps.harnessSources?.() ?? new Map<string, SourceOfHarness>();
-    const sources = new Map([...markers].map(([id, source]) => [id, source.harness]));
-    // What its literals may not look like: every installed harness's key kinds (core's, and the plugins' described now),
-    // and the sources' markers (core's, and the plugins' sources' `household-source:`).
-    const otherKinds = [...this.entries.values()].filter((other) => other.id !== entry.id).flatMap((other) => (other.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : [])));
-    const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...otherKinds], markers: [...[...markers.values()].map((source) => source.marker.prefix), SOURCE_MARKER] };
-    const keyEnv = new Map<string, DeclaredKeyEnv>();
-    for (const harness of harnessList) {
-      const declared = manifest.provides.harnesses!.find((each) => each.name === (harness as { name: string }).name)!;
-      const found = declaredKeyEnv();
-      const problem = describedHarnessProblem(harness, declared, sources, found, known);
-      if (problem) return problem;
-      keyEnv.set(declared.name, found);
-    }
-    entry.harnessKeyEnv = keyEnv;
+    const harnessProblem = this.harnessesProblem(entry, harnessList);
+    if (harnessProblem) return harnessProblem;
     // Its credential sources (p4-design.md §5.2): exactly the ones its manifest provides, each by the contract's rules.
     const credentialSources: unknown = (described as Described).credentialSources;
     if (credentialSources !== undefined && !manifest.grants.includes("credential-source")) return "it describes credential sources without the grant credential-source";
@@ -1858,6 +1847,43 @@ export class PluginHost {
     const clash = this.nameClash(manifest, others);
     if (clash) entry.clashed = true;
     return clash;
+  }
+
+  /**
+   * Its described harnesses checked by the contract's rules (`describedHarnessProblem`), against what every other
+   * plugin described has: their key kinds (a literal or a placeholder suffix of its may fit none). Its key env as found
+   * is kept (`harnessKeyEnv`).
+   */
+  private harnessesProblem(entry: Entry, harnessList: readonly unknown[]): string | undefined {
+      const markers = this.deps.harnessSources?.() ?? new Map<string, SourceOfHarness>();
+      const sources = new Map([...markers].map(([id, source]) => [id, source.harness]));
+      // What its literals may not look like: every installed harness's key kinds (core's, and the plugins' described now),
+      // and the sources' markers (core's, and the plugins' sources' `household-source:`).
+      const otherKinds = [...this.entries.values()].filter((other) => other.id !== entry.id).flatMap((other) => (other.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : [])));
+      const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...otherKinds], markers: [...[...markers.values()].map((source) => source.marker.prefix), SOURCE_MARKER] };
+      const keyEnv = new Map<string, DeclaredKeyEnv>();
+      for (const harness of harnessList) {
+        const declared = entry.manifest!.provides.harnesses!.find((each) => each.name === (harness as { name: string }).name)!;
+        const found = declaredKeyEnv();
+        const problem = describedHarnessProblem(harness, declared, sources, found, known);
+        if (problem) return problem;
+        keyEnv.set(declared.name, found);
+      }
+      entry.harnessKeyEnv = keyEnv;
+      return undefined;
+  }
+
+  /**
+   * Every plugin described this start, its harnesses checked again once all have described: whether a literal looks
+   * like another plugin's key kind may not depend on which of them described first. One that now fails, fails.
+   */
+  private recheckHarnesses(): void {
+    for (const entry of this.sorted()) {
+      const harnesses = entry.described?.harnesses;
+      if (!entry.describeGen?.alive || !harnesses?.length) continue;
+      const problem = this.harnessesProblem(entry, harnesses);
+      if (problem) this.failRun(entry, problem);
+    }
   }
 
   /**

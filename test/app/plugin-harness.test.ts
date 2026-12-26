@@ -653,4 +653,12 @@ test("a fixed literal that looks like a key of any installed harness is refused 
   const { host } = await harnessHost({}, { bundled: [echoBundled(), two] });
   expect(host.list().find((each) => each.id === "echo")!.state).toBe("active");
   expect(host.list().find((each) => each.id === "echo-two")).toMatchObject({ state: "failed", reason: expect.stringContaining("its env's ECHOTWO_MODE looks like a key or a token") });
+  // Whatever order they describe in: Echo (described first, by id) whose literal has the shape of Echo two's kind
+  // (described after it) fails too, once every plugin has described.
+  const plainTwo = echoBundled({ describe: (described) => ({ ...described, name: "echo-two-harness", accepts: [], setup: undefined, keys: [{ ...described.keys[0]!, match: { prefix: "echo-two-" }, env: { ECHOTWO_PLACEHOLDER: "household-two" } }] }), driver: (driver) => ({ ...driver, name: "echo-two-harness" }) }, twoManifest);
+  const early = { describe: (described: DescribedHarness) => ({ ...described, keys: [{ ...described.keys[0]!, env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_MODE_X: "echo-two-0123456789" } }] }) };
+  const ordered = await harnessHost(early, { bundled: [echoBundled(early), plainTwo] });
+  expect(ordered.host.list().find((each) => each.id === "echo")).toMatchObject({ state: "failed", reason: expect.stringContaining("its env's ECHO_MODE_X looks like a key or a token") });
+  expect(ordered.host.list().find((each) => each.id === "echo-two")!.state).toBe("active");
+  expect(ordered.registry.agents.has("echo-harness")).toBe(false);
 });
