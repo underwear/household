@@ -46,9 +46,10 @@ export interface BundledRead {
 
 /**
  * Reads the bundled plugins against the config's `plugins` sections. `blocked`: those that can't start whatever their
- * section says, with why (`legacyBlocks`, as the daemon decides): not working, their section not read.
+ * section says, with why (`legacyBlocks`, as the daemon decides): not working, their section not read. `settings` false:
+ * their settings not judged (`bundledWanted`: a running Household's state says).
  */
-export async function readBundled(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[] = bundledPlugins(), blocked: ReadonlyMap<string, string> = new Map()): Promise<BundledRead[]> {
+export async function readBundled(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[] = bundledPlugins(), blocked: ReadonlyMap<string, string> = new Map(), settings = true): Promise<BundledRead[]> {
   const out: BundledRead[] = [];
   for (const each of bundled) {
     let manifest: PluginManifest;
@@ -62,7 +63,7 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
     } catch { continue; }
     // A section that cannot be read, or settings its manifest refuses, fail the plugin (the daemon's rule): not working,
     // never off.
-    const { on, problem } = bundledWanted(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined, manifest, blocked.get(manifest.id));
+    const { on, problem } = bundledWanted(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined, manifest, blocked.get(manifest.id), settings);
     const provides = manifest.provides;
     const read: BundledRead = {
       id: manifest.id, label: manifest.label, on,

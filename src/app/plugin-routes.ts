@@ -218,7 +218,10 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const fields = settingFields(manifest);
         if (request.method === "GET") {
           const raw = writtenSettings((await deps.config.load()).plugins?.[id]);
-          return json({ plugin: viewOf(id)!, fields, ...shownSettings(fields, raw), written: plainMap(raw) } satisfies PluginSettingsView);
+          // As JSON can carry them: settings that refer back to themselves through household.yaml's aliases are shown
+          // cut there, with what is wrong with them, never a failed answer.
+          const shown = shownSettings(fields, raw);
+          return json({ plugin: viewOf(id)!, fields, ...shown, values: jsonSafe(shown.values), written: jsonSafe(plainMap(raw)) } satisfies PluginSettingsView);
         }
         const body = settingsBody.safeParse(await request.json().catch(() => undefined));
         if (!body.success) return json({ error: "give the settings as a map of names to values" }, 400);
@@ -299,6 +302,18 @@ class SettingsRefused extends Error {
 const writtenSettings = (section: unknown): unknown => (section && typeof section === "object" && !Array.isArray(section) ? (section as { settings?: unknown }).settings : undefined);
 
 /** A map as written (anything else: none), copied. */
+/** `value` as JSON can carry it: a map or list met again inside itself (an alias's cycle) is written as words there. */
+function jsonSafe<T>(value: T): T {
+  const up: object[] = [];
+  const copy = (each: unknown): unknown => {
+    if (!each || typeof each !== "object" || each instanceof Date) return each;
+    if (up.includes(each)) return "(refers back to itself)";
+    up.push(each);
+    try { return Array.isArray(each) ? each.map(copy) : Object.fromEntries(Object.entries(each).map(([name, inner]) => [name, copy(inner)])); } finally { up.pop(); }
+  };
+  return copy(value) as T;
+}
+
 const plainMap = (raw: unknown): Record<string, unknown> => (raw && typeof raw === "object" && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {});
 
 class NotFound extends Error {

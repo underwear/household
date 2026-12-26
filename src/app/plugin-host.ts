@@ -228,6 +228,8 @@ function settingsKey(raw: unknown): string {
   const up: object[] = [];
   const write = (value: unknown): string => {
     if (value === null || value === undefined) return "null";
+    // A number JSON can't write (`.inf`, `.nan`) is told apart from none at all.
+    if (typeof value === "number" && !Number.isFinite(value)) return String(value);
     if (typeof value !== "object") return typeof value === "bigint" ? `${value}n` : JSON.stringify(value) ?? `"${typeof value}"`;
     const back = up.lastIndexOf(value);
     if (back !== -1) return `^${up.length - back}`;
@@ -1629,8 +1631,13 @@ export class PluginHost {
     // running goes on: no copy can be added meanwhile (only in place of it), so only a read that failed would say so.
     const blocked = entry.describeGen?.alive ? undefined : this.legacyBlocked(entry.id);
     if (blocked !== undefined && blocked !== entry.blocked) this.deps.log.warn(`plugin ${entry.label}: ${blocked}`);
-    if (blocked === undefined) delete entry.blocked;
-    else { entry.blocked = blocked; this.noteSection(entry, undefined); return { on: false, problem: blocked }; }
+    if (blocked !== undefined) { entry.blocked = blocked; this.noteSection(entry, undefined); return { on: false, problem: blocked }; }
+    if (entry.blocked !== undefined) {
+      delete entry.blocked;
+      // One the breaker stopped before: its stop says why again (the stop kept: only the owner's retry clears it).
+      const stopped = entry.breaker && entry.state === "failed" ? this.deps.marker.stopped(entry.id) : undefined;
+      if (stopped) entry.reason = stopped.reason;
+    }
     this.noteSection(entry, sectionWarning(raw));
     try {
       const section = pluginSection(raw);
@@ -3707,6 +3714,15 @@ export class PluginHost {
       if (!wanted.problem) delete entry.sectionProblem;
       if (running && !wanted.on) {
         await this.disable(entry);
+        // Stopped now, it is judged as one not running: an older Household's copy of its id (or no telling) keeps it
+        // from starting again, said so, never as off with a way to turn it on that would be refused.
+        const blocked = this.legacyBlocked(entry.id);
+        if (blocked !== undefined) {
+          if (blocked !== entry.blocked) this.deps.log.warn(`plugin ${entry.label}: ${blocked}`);
+          entry.blocked = blocked;
+          this.fail(entry, blocked);
+          entry.sectionProblem = true;
+        }
         done.push(`plugin ${entry.label} turned off`);
         continue;
       }
@@ -3992,7 +4008,7 @@ export class PluginHost {
         grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, manifest ? grantNamesOf(manifest) : {}) })),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
-        ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
+        ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker && entry.blocked === undefined ? { breaker: true as const } : {}), provides,
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(manifest?.grants.includes("outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),

@@ -15,7 +15,7 @@ import { bundledManifest, bundledPlugins } from "../../src/app/plugins";
 import { runPlugins } from "../../src/cli/plugins";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ConfigStore } from "../../src/infra/config-store";
-import { callControl } from "../../src/infra/control-socket";
+import { callControl, serveControl } from "../../src/infra/control-socket";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -339,3 +339,112 @@ test("a copy found while Claude Code is off (records unreadable at a reload): fa
     store.close();
   }
 }, 30_000);
+
+test("house doctor with Household running: a settings edit it refused leaves the plugin and its bot as they run, said apart as a problem for the next start", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nkeys: {}\nplugins:\n  claude-code: {settings: {theme: blue}}\n`);
+  const config = new ConfigStore(paths.configFile, withBundledKinds, []);
+  await config.addKey("claude", { provider: "anthropic", value: "sk-ant-oat01-doctor-test" });
+  await config.createHouse("work");
+  await config.addPet("work", "claude", { title: "Claude", agent: "claude-code-tmux", key: "claude" });
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  const control = await serveControl(paths.socket, { "/status": async () => ({ state: "running", subjects: [], pets: [{ house: "work", pet: "claude", agent: "claude-code-tmux", container: "household.work.claude", state: "running" }], plugins: [] }) });
+  try {
+    const texts = (await doctor({ paths, config, run: healthy, msb: healthy })).map(({ text }) => text);
+    expect(texts.find((text) => text.startsWith("images built here"))).toContain("claude-code-tmux,");
+    expect(texts.find((text) => text.startsWith("config: valid"))).toContain("bots: 1 (");
+    expect(texts).toContain(`plugin Claude Code: ${SETTINGS}: it runs on as it was, and fails at Household's next start until this is fixed`);
+    expect(texts.filter((text) => text.includes("failed: its settings"))).toEqual([]);
+  } finally { await control.stop(); }
+});
+
+test("settings that are a number JSON can't write (.inf): failed for them; the owner's empty replacement through the API starts it", async () => {
+  const f = await v0240("none", undefined);
+  writeFileSync(f.paths.configFile, `${readFileSync(f.paths.configFile, "utf8")}plugins:\n  claude-code:\n    settings: .inf\n`);
+  const daemon = await f.start();
+  try {
+    expect((await claudeView(f)).state).toBe("failed");
+    expect((await f.api("PUT", "/api/plugins/claude-code/settings", { settings: {} }))!.status).toBe(200);
+    expect((await claudeView(f)).state).toBe("active");
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("settings that refer to themselves: the settings view answers, cut where they refer back, with what is wrong", async () => {
+  const f = await v0240("none", undefined);
+  writeFileSync(f.paths.configFile, `${readFileSync(f.paths.configFile, "utf8")}plugins:\n  claude-code:\n    settings: &prefs {theme: *prefs}\n`);
+  const daemon = await f.start();
+  try {
+    const view = (await f.api("GET", "/api/plugins/claude-code/settings"))!;
+    expect(view.status).toBe(200);
+    expect(view.body).toMatchObject({ written: { theme: { theme: "(refers back to itself)" } }, problem: expect.stringContaining("theme") });
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("turned off while running as the records can't be read: failed with the refusal at that reload, never off with a way to turn it on", async () => {
+  const f = await v0240("none", undefined);
+  const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  let failing = false;
+  const records = new Proxy(store.plugins, { get: (target, name, receiver) => (name === "list" ? () => { if (failing) throw new Error("database is locked"); return target.list(); } : Reflect.get(target, name, receiver)) });
+  const daemon = await f.start({ plugins: { records } });
+  try {
+    expect((await claudeView(f)).state).toBe("active");
+    failing = true;
+    writeSection(f.paths.configFile, { enabled: false });
+    await f.reload();
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason: UNREADABLE });
+    expect(botProblem(await status(f))).toContain(UNREADABLE);
+  } finally {
+    await daemon.stop();
+    store.close();
+  }
+}, 30_000);
+
+test("a block that clears on a plugin the breaker stopped: the stop's reason again, the stop kept; while blocked, no retry advice the guard refuses", async () => {
+  const f = await v0240("none", undefined);
+  const marker = new StartMarker(markerPath(f.paths.stateDir));
+  marker.died("claude-code");
+  marker.died("claude-code");
+  const reason = marker.stopped("claude-code")!.reason;
+  const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  let failing = false;
+  const records = new Proxy(store.plugins, { get: (target, name, receiver) => (name === "list" ? () => { if (failing) throw new Error("database is locked"); return target.list(); } : Reflect.get(target, name, receiver)) });
+  const daemon = await f.start({ plugins: { records } });
+  try {
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason, breaker: true });
+    failing = true;
+    await f.reload();
+    const blocked = await claudeView(f);
+    expect({ reason: blocked.reason, breaker: blocked.breaker }).toEqual({ reason: UNREADABLE, breaker: undefined });
+    expect(pluginLine(blocked)).not.toContain("plugin enable");
+    failing = false;
+    await f.reload();
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason, breaker: true });
+    expect(marker.stopped("claude-code")).toBeDefined();
+  } finally {
+    await daemon.stop();
+    store.close();
+  }
+}, 30_000);
+
+test("house doctor never reads the blocking copy's manifest, whatever id it names; a folder whose manifest names another id counts for nothing, as the daemon has it", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nkeys: {}\n`);
+  const config = new ConfigStore(paths.configFile, withBundledKinds, []);
+  await config.createHouse("work");
+  await config.setHouseFeatures("work", { features: { notes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }, ["notes"]);
+  const store = new SqliteStore(paths.database);
+  try { localCopy(paths.stateDir, store, false); } finally { store.close(); }
+  const notes = (folder: string) => {
+    mkdirSync(join(pluginsDir(paths.stateDir), folder), { recursive: true });
+    writeFileSync(join(pluginsDir(paths.stateDir), folder, "package.json"), JSON.stringify({ name: "household-plugin-notes", version: "1.0.0", type: "module", engines: { household: ">=0.0.0" }, household: { id: "notes", label: "Notes", description: "Notes", entry: { daemon: "./daemon.ts" }, grants: [], provides: { switch: { label: "Notes", description: "Notes", default: true } } } }));
+  };
+  notes("claude-code");
+  notes("stray");
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  const findings = await doctor({ paths, config, run: healthy, msb: healthy });
+  expect(findings.filter((finding) => finding.text.includes("feature")).map(({ text }) => text)).toEqual(["workspace work: feature 'notes' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored"]);
+});

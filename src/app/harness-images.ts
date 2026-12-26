@@ -88,28 +88,30 @@ export interface HarnessImage { harness: string; image: string; context?: string
  * What the daemon makes of bundled plugin `manifest` from its section (`section`, as household.yaml has it), before any
  * of its code runs (plugin-host `wants` and its start): `blocked` (why it can't start: an older Household's local copy
  * of its id, app/plugin-inherited.ts), a section that can't be read and, wanted on, settings its manifest refuses fail
- * it, with why in its words; else on as its `enabled`, else its manifest's default.
+ * it, with why in its words; else on as its `enabled`, else its manifest's default. `settings` false: its settings are
+ * not judged (a running Household's plugin keeps the ones it had when an edit is refused: its own state says).
  */
-export function bundledWanted(section: unknown, manifest: Pick<PluginManifest, "defaultEnabled" | "settings">, blocked?: string): { on: boolean; problem?: string } {
+export function bundledWanted(section: unknown, manifest: Pick<PluginManifest, "defaultEnabled" | "settings">, blocked?: string, settings = true): { on: boolean; problem?: string } {
   if (blocked !== undefined) return { on: false, problem: blocked };
   let wanted: ReturnType<typeof pluginSection>;
   try { wanted = pluginSection(section); } catch (error) { return { on: false, problem: (error as Error).message }; }
-  if (!(wanted.enabled ?? manifest.defaultEnabled)) return { on: false };
+  if (!(wanted.enabled ?? manifest.defaultEnabled) || !settings) return { on: wanted.enabled ?? manifest.defaultEnabled };
   try { pluginSettings(manifest, wanted.settings); } catch (error) { return { on: false, problem: `its settings in household.yaml: ${(error as Error).message}` }; }
   return { on: true };
 }
 
 /**
  * Whether the config (`sections`: its `plugins`) has bundled plugin `id` on, or failed (`bundledWanted`). No sections
- * (no config to read): every one is on, but one that can't start (`blocked`, app/plugin-inherited.ts).
+ * (no config to read): every one is on, but one that can't start (`blocked`, app/plugin-inherited.ts). `settings` as
+ * `bundledWanted` has it.
  */
-export function pluginWantedOn(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, blocked: ReadonlyMap<string, string> = new Map()): (id: string) => boolean | "failed" {
+export function pluginWantedOn(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, blocked: ReadonlyMap<string, string> = new Map(), settings = true): (id: string) => boolean | "failed" {
   return (id) => {
     const manifest = bundled.map(manifestOf).find((each) => each?.id === id);
     if (blocked.has(id)) return "failed";
     if (!sections) return true;
     if (!manifest) return false;
-    const wanted = bundledWanted(Object.hasOwn(sections, id) ? sections[id] : undefined, manifest);
+    const wanted = bundledWanted(Object.hasOwn(sections, id) ? sections[id] : undefined, manifest, undefined, settings);
     return wanted.problem !== undefined ? "failed" : wanted.on;
   };
 }
