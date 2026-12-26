@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runConnectors } from "../../src/cli/connectors";
 import type { DashboardLink } from "../../src/app/daemon";
@@ -26,9 +26,46 @@ import {
 } from "./plugins-gate-p4-connector-fixture";
 
 /*
- * The step-4 gate's connector rows (p4-design.md §11), as P4.5 brings them: "Connect flows", through core's frame over
- * a fixture connector plugin (Ledger), from the admin (a signed-in browser) and the CLI (the control socket). P4.11b
- * adds the rows of the moved connectors to this file.
+ * The step-4 gate's connector rows (p4-design.md §11, P4.11b), each against the real daemon: Google, the Slack connector
+ * and Microsoft To Do as Household ships them (bundled plugins) over fakes of their providers, Email and WhatsApp
+ * core-side, on the connector seed (plugins-gate-p4-connector-fixture.ts: what Household 0.21 left, with main's own
+ * Google data and its waiting changes), and the fixture connector (Ledger) where the design uses one. Nothing reaches
+ * a real provider: the seed resolves no name but the three plugins' hosts, and dials nothing but the fakes.
+ *
+ *   §11 row                                 test(s)
+ *   Adoption (connectors)                   "Adoption: …" (the messengers' part: plugins-gate-p4-messengers.test.ts)
+ *   H2: downgrade, re-create, upgrade       "H2: downgrade, re-create, upgrade: …"
+ *   H2: downgrade, narrow, upgrade          "H2: downgrade, narrow, upgrade: …"
+ *   M6: shape                               "M6: shape: …"
+ *   N1: every writer guarded                "N1: every writer guarded: …"
+ *   H2: mark in v0.21's deletion            "H2: mark in 0.21's deletion: …"
+ *   H2: unreadable or missing lists         "H2: unreadable or missing lists: …"
+ *   H2: only binding fields                 "H2: only binding fields: …"
+ *   H2: bot without an incarnation          "H2: bot without an incarnation: …"
+ *   H1: reserved kinds                      "H1: reserved kinds: …"; a second bind, and a generated tool name taken, can't
+ *                                           be reached through a daemon (every way to them is refused first, as the row
+ *                                           shows): plugin-connectors.test.ts "an approval key another owner bound…",
+ *                                           "a tool name another provider serves already…"
+ *   Zero plugins                            "Zero plugins: …" (as v1: plugins-gate-rows.ts "zero plugins …")
+ *   Draining (the connectors')              "Draining: a Slack refresh …", "Draining: an approved Slack change cut off …"
+ *                                           (the host's: plugins-gate-p4-messengers.test.ts "Draining: …")
+ *   Narrowing (M3)                          "Narrowing (M3): a Google read …", "Narrowing (M3): a workspace removed …"
+ *   Connect flows                           "Connect flows: …" (Ledger, below)
+ *   Pins: update rows                       "Pins: update rows, through a local override of Google: …";
+ *                                           plugins-gate-p4-pins.test.ts "Carry-over: …"
+ *   Determinism heuristic                   "Determinism heuristic: …"
+ *   Execute harness                         connector-execute.test.ts (every bundled write, in a real plugin host and
+ *                                           core's frame)
+ *   Lifecycle states (M9)                   plugins-gate-p4-pins.test.ts "Lifecycle: …"; approvals-gate.test.ts (cards
+ *                                           closed at the start once their messenger is active)
+ *   Lock keys                               "Lock keys: …"
+ *   Policy, binding, result cap             "Policy, binding, result cap: …"
+ *   Redaction over uptime                   "Redaction over uptime: …" (the fake clock's: plugin-secrets-p4.test.ts)
+ *   connector-host failed                   "connector-host failed: …"
+ *   Breaker (as v1)                         plugins-gate-crash.test.ts
+ *   Release build (the connectors')         "Release build: …" (test/fixtures/plugin-release/connectors.ts; the
+ *                                           messengers': plugins-gate-p4-messengers.test.ts)
+ *   Linux container                         this file runs in CI's ubuntu-latest job too (bun test, every row)
  */
 
 const WAIT = 5_000;
@@ -292,9 +329,7 @@ test("Connect flows: a form's secret quoted by the plugin's failure reaches neit
 }, 60_000);
 
 /*
- * The moved connectors' rows (P4.11b), on the connector seed (plugins-gate-p4-connector-fixture.ts): Google, the Slack
- * connector and Microsoft To Do as Household ships them (bundled plugins) over fakes of their providers, Email and
- * WhatsApp core-side, over what Household 0.21 left.
+ * The moved connectors' rows, on the connector seed (plugins-gate-p4-connector-fixture.ts).
  */
 
 /** What a read's answer says first: what came back is the provider's, not the owner's. */
@@ -1039,3 +1074,50 @@ test("Release build: the compiled binary loads Household's bundled Google, Slack
   expect(shown.copies).toEqual(Object.fromEntries(ids.map((id) => [id, { scan: [], preview: expect.any(String) }])));
   expect(shown.attributed).toEqual(Object.fromEntries(ids.map((id) => [id, id])));
 }, 180_000);
+
+/** Google's folder copied as an owner adds it with --override, recorded as added (its files' digest), `edit` made to it first. */
+async function overrideGoogle(g: ConnectorGate, edit?: (operations: string) => string) {
+  const folder = join(pluginsDir(g.f.paths.stateDir), "google");
+  rmSync(folder, { recursive: true, force: true });
+  cpSync(join(REPO, "src", "plugins", "google"), folder, { recursive: true });
+  const manifest = JSON.parse(readFileSync(join(folder, "package.json"), "utf8")) as Record<string, unknown>;
+  writeFileSync(join(folder, "package.json"), JSON.stringify({ ...manifest, engines: { household: thisMinor() } }, null, 2));
+  if (edit) writeFileSync(join(folder, "operations.ts"), edit(readFileSync(join(folder, "operations.ts"), "utf8")));
+  g.f.read((store) => store.plugins.put({ id: "google", version: "1.0.0", digest: digestPluginFolder(folder), grants: ["connector", "outbound", "storage"], override: true, addedAt: 1 }));
+  // Turned on, as the owner does once it is added.
+  await g.f.config.setPlugin("google", { enabled: true });
+}
+const localBuild = (g: ConnectorGate) => `local:${digestPluginFolder(join(pluginsDir(g.f.paths.stateDir), "google"))}`;
+
+test("Pins: update rows, through a local override of Google: main's changes (no pin) under the local copy are cancelled, never carried; pinned under Household's own, a byte-identical copy carries them over (pinned to the copy); a copy one byte off in a request cancels that change alone, nothing sent", async () => {
+  // Before any start of this version: the owner's copy installed over Household's Google.
+  const legacy = await connectorGate();
+  await overrideGoogle(legacy);
+  let daemon = await run(legacy);
+  await waitFor(() => Object.values(WAITING).every((id) => recordOf(legacy.f, id).state === "cancelled"), GATE_WAIT);
+  for (const id of Object.values(WAITING)) expect([pinOf(recordOf(legacy.f, id).data), recordOf(legacy.f, id).detail]).toEqual([undefined, expect.stringMatching(/nothing was done/i)]);
+  await daemon.stop();
+
+  const g = await connectorGate();
+  daemon = await run(g);
+  const bundledPins = Object.fromEntries(Object.values(WAITING).map((id) => [id, pinOf(recordOf(g.f, id).data)!]));
+  await daemon.stop();
+  await overrideGoogle(g);
+  daemon = await run(g);
+  for (const id of Object.values(WAITING)) {
+    expect([id, recordOf(g.f, id).state, pinOf(recordOf(g.f, id).data)]).toEqual([id, "pending", { plugin: "google", build: localBuild(g), builtHash: bundledPins[id]!.builtHash }]);
+  }
+  await daemon.stop();
+  // Its Calendar insert's path one byte off: that change alone is cancelled, saying so; the others carried over. (Another
+  // install: a folder's module is loaded once a process, as Household loads it once a run.)
+  const h = await connectorGate();
+  daemon = await run(h);
+  await daemon.stop();
+  await overrideGoogle(h, (operations) => operations.replace("/events`, query: a => ({ sendUpdates: a.sendUpdates }), body", "/eventz`, query: a => ({ sendUpdates: a.sendUpdates }), body"));
+  daemon = await run(h);
+  await waitFor(() => recordOf(h.f, WAITING.event).state === "cancelled", GATE_WAIT);
+  expect(recordOf(h.f, WAITING.event).detail).toBe("Household updated the Google plugin since you were asked, and it would no longer send exactly what you approved. Nothing was done; ask again.");
+  for (const id of [WAITING.email, WAITING.draft, WAITING.upload]) expect([id, recordOf(h.f, id).state, pinOf(recordOf(h.f, id).data)?.build]).toEqual([id, "pending", localBuild(h)]);
+  expect(h.providers.google.calls.filter((call) => call.method !== "GET" && !call.url.includes("token"))).toEqual([]);
+  await daemon.stop();
+}, 90_000);

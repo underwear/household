@@ -201,7 +201,7 @@ export async function connectorGate() {
     const seen = lines.length;
     const daemon = await f.start({ connectorKinds: fakedKinds(mail, whatsapp), plugins: { bundled: extra.bundled ?? captured.bundled, hostEnv: HOST_ENV, timeouts: { devicePoll: 50, ...extra.timeouts } }, outbound: providers.outbound });
     try {
-      if (!extra.bundled) await waitFor(() => ["Google (google", "Slack connector (slack-connector", "Microsoft To Do (microsoft"].every((label) => lines.slice(seen).some((line) => line.includes(`plugin ${label}`) && line.includes("is on"))), WAIT);
+      if (!extra.bundled) await waitFor(() => ["Google (google", "Slack connector (slack-connector", "Microsoft To Do (microsoft"].every((label) => lines.slice(seen).some((line) => line.includes(`plugin ${label}`) && line.includes("is on"))), WAIT).catch((error: unknown) => { throw new Error(`${String(error)}: ${lines.slice(seen).filter((line) => line.includes("plugin")).join(" | ")}`); });
       await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === A) && f.gateway.policy.tokens.some((entry) => entry.pet === B), WAIT);
     } catch (error) { await daemon.stop(); throw error; }
     return daemon;
