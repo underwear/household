@@ -4743,3 +4743,56 @@ test("an email decided in the admin closes its chat card saying where it was dec
   expect(run.service.endedCard("other", card.channel, card.ref)).toBeUndefined();
   await run.run.chat.stop();
 }, 15_000);
+
+test("a card cancelled while its post is still being sent ends with its own words once the post is there; where the card can't take them (split, its edit refused), in a line of their own", async () => {
+  const REASON = "Cancelled: the HTTP previews plugin was turned off";
+  const cancelledCard = (text: string): OwnerCard<number> => ({ ...oneStep(text, [["Open", "Cancel"]]), format: "html", cancelledText: () => `${text}\n\n<b>Cancelled:</b> the HTTP previews plugin was turned off`, cancelledLine: () => REASON });
+  /** The short notices a card's end was written in: `→ <headline>: <line>`. */
+  const lines = (channel: { calls: string[] }) => channel.calls.filter((call) => call.includes(`: ${REASON}`) && call.includes("→ "));
+  for (const how of ["whole", "split", "edit refused"] as const) {
+    const { chat, opened } = setup();
+    await chat.setHouses([work()]);
+    const channel = opened[0]!;
+    if (how === "split") channel.splitNotices = 20; // its last piece has no room for an outcome
+    if (how === "edit refused") channel.editFailure = "message is too long";
+    let open!: () => void;
+    channel.noticeGate = new Promise<void>((resolve) => { open = resolve; });
+    const controller = new AbortController();
+    const answered = chat.ownerCard("work", "sibling", cancelledCard("A preview of port 3000, asked by Sibling"), controller.signal, KEY);
+    await waitFor(() => channel.noticing);
+    controller.abort(); // cancelled while the messenger is still posting it
+    expect(await answered).toBeUndefined();
+    open();
+    if (how === "whole") {
+      await waitFor(() => channel.replaced.length === 1);
+      expect(channel.replaced[0]!.text).toBe("A preview of port 3000, asked by Sibling\n\n<b>Cancelled:</b> the HTTP previews plugin was turned off");
+      expect(channel.calls.some((call) => call.includes("Request closed"))).toBe(false);
+    } else {
+      await waitFor(() => lines(channel).length === 1);
+      expect(channel.replaced).toEqual([]);
+      expect(channel.calls.some((call) => call.includes("Request closed"))).toBe(false);
+    }
+    await chat.stop();
+  }
+});
+
+test("a card cancelled once posted whose edit is refused, or that is split, says why in a line of its own, not \"Request closed\"", async () => {
+  const REASON = "Cancelled: the Folder requests plugin was turned off";
+  const card = (text: string): OwnerCard<number> => ({ ...oneStep(text, [["Approve", "Deny"]]), format: "html", cancelledText: () => `${text}\n\n<b>Cancelled:</b> the Folder requests plugin was turned off`, cancelledLine: () => REASON });
+  for (const how of ["edit refused", "split"] as const) {
+    const { chat, opened } = setup();
+    await chat.setHouses([work()]);
+    const channel = opened[0]!;
+    if (how === "split") channel.splitNotices = 20;
+    const controller = new AbortController();
+    const answered = chat.ownerCard("work", "sibling", card("Sibling asks to share a folder"), controller.signal, KEY);
+    await waitFor(() => channel.calls.some((call) => call.startsWith("notice ")));
+    await Bun.sleep(0);
+    if (how === "edit refused") channel.editFailure = "message can't be edited";
+    controller.abort();
+    expect(await answered).toBeUndefined();
+    await waitFor(() => channel.calls.some((call) => call.includes(`→ `) && call.includes(REASON)));
+    expect(channel.calls.some((call) => call.includes("Request closed"))).toBe(false);
+    await chat.stop();
+  }
+});

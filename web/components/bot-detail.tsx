@@ -1,5 +1,5 @@
 import { BotPreviews } from "./bot-previews";
-import { houseFeatures } from "../../src/core/house-features";
+import { houseFeatures, previewSwitch } from "../../src/core/house-features";
 import { closeWorkerDialog } from "./bot-sideworkers";
 import { BotUsage } from "./bot-monitoring";
 import { SkillsPage } from "./skills";
@@ -190,7 +190,7 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
               <BotResourceSummary pet={pet} sample={samples[pet.name]} disk />
             </Stat>
           </div>
-          <BotPreviews key={`${house.name}/${pet.name}`} house={house.name} pet={pet.name} enabled={houseFeatures(house).preview} />
+          <BotPreviews key={`${house.name}/${pet.name}`} house={house.name} pet={pet.name} enabled={previewSwitch(house)} />
           <Section>
             <span className="bot-state">
               <span className={`dot ${tone}`} />

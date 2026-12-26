@@ -34,9 +34,6 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -79,9 +76,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "4a9ea27ffa4a61211f184333177ded7e209384e574e4c9b22ebb0925899a4a40"
+      "sha256": "89dcae9c2dea17c28ec0356a3e74445d350fc526614a1c866126dac25b4d1ab4"
     },
     "sideworker": {
       "names": [
@@ -99,9 +99,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -132,9 +129,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
+      "sha256": "e087b39cb6e212827add00453bbcb074656ac456deaa7ce21bb2f1069c4452e7"
     },
     "unplaced": {
       "names": [],
@@ -177,9 +177,6 @@
         "inbox_list",
         "inbox_history",
         "inbox_search",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -222,9 +219,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "688c4751782e32a1842003e82a35249197becd5a35bb548a7a39c8e70598aa8d"
+      "sha256": "1d60882cc392d3a604fa2444799e1065d2d30a790e430c630efae316bec421ac"
     },
     "sideworker": {
       "names": [
@@ -242,9 +242,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -275,9 +272,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
+      "sha256": "e087b39cb6e212827add00453bbcb074656ac456deaa7ce21bb2f1069c4452e7"
     },
     "unplaced": {
       "names": [],
@@ -319,9 +319,6 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -364,9 +361,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "4a9ea27ffa4a61211f184333177ded7e209384e574e4c9b22ebb0925899a4a40"
+      "sha256": "89dcae9c2dea17c28ec0356a3e74445d350fc526614a1c866126dac25b4d1ab4"
     },
     "sideworker": {
       "names": [
@@ -384,9 +384,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -417,9 +414,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
+      "sha256": "e087b39cb6e212827add00453bbcb074656ac456deaa7ce21bb2f1069c4452e7"
     },
     "unplaced": {
       "names": [],
@@ -477,9 +477,6 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -522,18 +519,18 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "4a9ea27ffa4a61211f184333177ded7e209384e574e4c9b22ebb0925899a4a40"
+      "sha256": "89dcae9c2dea17c28ec0356a3e74445d350fc526614a1c866126dac25b4d1ab4"
     },
     "sideworker": {
       "names": [
         "reply",
         "react",
         "history",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -555,9 +552,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "ebe9af8064a716e8d94aee888c11b81a5ec5547f313b968cf842276a033598f8"
+      "sha256": "3229f2d560ff2e5fa6c983d4d842928e67032ab38dd9b82ee595833147929bd7"
     },
     "unplaced": {
       "names": [],
@@ -612,9 +612,6 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -657,9 +654,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "c59200ff865f688a241aad8b4b53d5cdb4c58b2e775db7ae19980eecb08429ca"
+      "sha256": "046f37b0a0fc1c792c81912b1b8cab4529ae32fc1e63d7908e982457ff65f822"
     },
     "sideworker": {
       "names": [
@@ -677,9 +677,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -710,9 +707,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
+      "sha256": "e087b39cb6e212827add00453bbcb074656ac456deaa7ce21bb2f1069c4452e7"
     },
     "unplaced": {
       "names": [],
@@ -770,9 +770,6 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -815,9 +812,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "4a9ea27ffa4a61211f184333177ded7e209384e574e4c9b22ebb0925899a4a40"
+      "sha256": "89dcae9c2dea17c28ec0356a3e74445d350fc526614a1c866126dac25b4d1ab4"
     },
     "sideworker": {
       "names": [
@@ -835,9 +835,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -868,9 +865,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
+      "sha256": "e087b39cb6e212827add00453bbcb074656ac456deaa7ce21bb2f1069c4452e7"
     },
     "unplaced": {
       "names": [],
@@ -910,9 +910,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -955,18 +952,18 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "20fa5ae7e9b4dee8768422a2b8a97b0d301c5bebf21d686578a686b035939805"
+      "sha256": "360820329e30d40ac8f94db62b50f7bf54413c9b36da7cd855cac2cd9059088e"
     },
     "sideworker": {
       "names": [
         "reply",
         "react",
         "history",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -988,9 +985,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "ebe9af8064a716e8d94aee888c11b81a5ec5547f313b968cf842276a033598f8"
+      "sha256": "3229f2d560ff2e5fa6c983d4d842928e67032ab38dd9b82ee595833147929bd7"
     },
     "unplaced": {
       "names": [],
@@ -1032,9 +1032,6 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -1071,9 +1068,12 @@
         "cron_get",
         "cron_create",
         "cron_update",
-        "cron_delete"
+        "cron_delete",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "c4e213b6b4e322aebd47e7ed162dda7a84dc8805476e175c4be22ba0e37b0b78"
+      "sha256": "8be9054e2a96da95c47b46f49fe0a17db1dca7db6f91877b002ddaebf3f5d69a"
     },
     "sideworker": {
       "names": [
@@ -1091,9 +1091,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -1118,9 +1115,12 @@
         "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
-        "household_connectors_slack_request"
+        "household_connectors_slack_request",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "ea177c661345a79da46b98416ba5a9f9da82625040511e11943a13965b6e2d9a"
+      "sha256": "a279fd58263a8c33785a3269556e725124670ca758624a0a5eb30195ba52a772"
     },
     "unplaced": {
       "names": [],
@@ -1178,9 +1178,6 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -1217,9 +1214,12 @@
         "cron_get",
         "cron_create",
         "cron_update",
-        "cron_delete"
+        "cron_delete",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "c4e213b6b4e322aebd47e7ed162dda7a84dc8805476e175c4be22ba0e37b0b78"
+      "sha256": "8be9054e2a96da95c47b46f49fe0a17db1dca7db6f91877b002ddaebf3f5d69a"
     },
     "sideworker": {
       "names": [
@@ -1237,9 +1237,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -1264,9 +1261,12 @@
         "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
-        "household_connectors_slack_request"
+        "household_connectors_slack_request",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "ea177c661345a79da46b98416ba5a9f9da82625040511e11943a13965b6e2d9a"
+      "sha256": "a279fd58263a8c33785a3269556e725124670ca758624a0a5eb30195ba52a772"
     },
     "unplaced": {
       "names": [],
@@ -1324,9 +1324,6 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -1364,9 +1361,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "82525ca0b696841d268de31a475ab9b66aab55426ef69cc3c045856366cc7b26"
+      "sha256": "5caa766dbaff18ed73bddc0e9594de7986183cb34b19ea0c6d78ca1af8514340"
     },
     "sideworker": {
       "names": [
@@ -1384,9 +1384,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -1417,9 +1414,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
+      "sha256": "e087b39cb6e212827add00453bbcb074656ac456deaa7ce21bb2f1069c4452e7"
     },
     "unplaced": {
       "names": [],
@@ -1477,9 +1477,6 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -1517,9 +1514,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "82525ca0b696841d268de31a475ab9b66aab55426ef69cc3c045856366cc7b26"
+      "sha256": "5caa766dbaff18ed73bddc0e9594de7986183cb34b19ea0c6d78ca1af8514340"
     },
     "sideworker": {
       "names": [
@@ -1537,9 +1537,161 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
+        "secret_request",
+        "workspace_resources",
+        "sideworkers",
+        "house_members",
+        "house_send",
+        "send_file",
+        "disk_status",
+        "edit_reply",
+        "places",
+        "place_create",
+        "channel_format",
+        "network_list",
+        "network_request",
+        "environment_setup",
+        "environment_on_start",
+        "environment_get",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
+        "household_connectors_slack_accounts",
+        "household_connectors_slack_operations",
+        "household_connectors_slack_request",
+        "memory_list",
+        "memory_search",
+        "memory_get",
+        "memory_set",
+        "memory_delete",
+        "memory_history",
         "preview_open",
         "preview_list",
-        "preview_close",
+        "preview_close"
+      ],
+      "sha256": "e087b39cb6e212827add00453bbcb074656ac456deaa7ce21bb2f1069c4452e7"
+    },
+    "unplaced": {
+      "names": [],
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    "scout": {
+      "names": [
+        "reply",
+        "react",
+        "parent_send",
+        "secret_ask",
+        "scout_finish",
+        "send_file",
+        "edit_reply",
+        "places",
+        "channel_format",
+        "network_list",
+        "network_request"
+      ],
+      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+    }
+  },
+  "preview plugin off": {
+    "bot": {
+      "names": [
+        "reply",
+        "react",
+        "history",
+        "household_connectors_write_status",
+        "household_connectors_cancel_write",
+        "household_connectors_mail_accounts",
+        "household_connectors_mail_operations",
+        "household_connectors_mail_request",
+        "household_connectors_mail_send_message",
+        "household_connectors_mail_send_status",
+        "household_connectors_mail_cancel_send",
+        "household_connectors_whatsapp_accounts",
+        "household_connectors_whatsapp_operations",
+        "household_connectors_whatsapp_request",
+        "inbox_list",
+        "inbox_history",
+        "inbox_search",
+        "scout_secret_escalate",
+        "capabilities",
+        "capability_draft",
+        "scout_draft",
+        "scouts",
+        "scouts_running",
+        "scout_spawn",
+        "scouts_ended",
+        "scout_thread_delete",
+        "scout_status",
+        "scout_cancel",
+        "scout_send",
+        "scout_file",
+        "scout_secret",
+        "scout_secret_refuse",
+        "secret_request",
+        "volume_request",
+        "workspace_resources",
+        "sideworker_spawn",
+        "sideworker_profiles",
+        "sideworkers",
+        "sideworker_close",
+        "house_members",
+        "house_send",
+        "send_file",
+        "disk_status",
+        "channel_tools",
+        "channel_tool",
+        "edit_reply",
+        "places",
+        "place_create",
+        "channel_format",
+        "network_list",
+        "network_request",
+        "environment_setup",
+        "environment_on_start",
+        "environment_get",
+        "environment_update",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
+        "household_connectors_slack_accounts",
+        "household_connectors_slack_operations",
+        "household_connectors_slack_request",
+        "cron_list",
+        "cron_get",
+        "cron_create",
+        "cron_update",
+        "cron_delete",
+        "memory_list",
+        "memory_search",
+        "memory_get",
+        "memory_set",
+        "memory_delete",
+        "memory_history"
+      ],
+      "sha256": "dadb0a06b177f2941c9f11303305c06d91ed06e0979d0f98abb520564fdd6cda"
+    },
+    "sideworker": {
+      "names": [
+        "reply",
+        "react",
+        "history",
+        "household_connectors_write_status",
+        "household_connectors_cancel_write",
+        "household_connectors_mail_accounts",
+        "household_connectors_mail_operations",
+        "household_connectors_mail_request",
+        "household_connectors_mail_send_message",
+        "household_connectors_mail_send_status",
+        "household_connectors_mail_cancel_send",
+        "household_connectors_whatsapp_accounts",
+        "household_connectors_whatsapp_operations",
+        "household_connectors_whatsapp_request",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -1572,7 +1724,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
+      "sha256": "e86131fc8b95d7d69397a3d3b4c80a035de651f751afe388409e316ebf012922"
     },
     "unplaced": {
       "names": [],
@@ -1616,9 +1768,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -1649,9 +1798,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
+      "sha256": "e087b39cb6e212827add00453bbcb074656ac456deaa7ce21bb2f1069c4452e7"
     },
     "unplaced": {
       "names": [],
@@ -1698,9 +1850,6 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -1734,18 +1883,18 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "eaf5ade172ef09fa0f38bddd05c5867113278fca3223d7cda356d2f3be8aa1ab"
+      "sha256": "becacc753f5ad0cd60da302dede6560f3d230277a294be0f67ec849497f08ffb"
     },
     "sideworker": {
       "names": [
         "reply",
         "react",
         "history",
-        "preview_open",
-        "preview_list",
-        "preview_close",
         "secret_request",
         "workspace_resources",
         "sideworkers",
@@ -1767,9 +1916,12 @@
         "memory_get",
         "memory_set",
         "memory_delete",
-        "memory_history"
+        "memory_history",
+        "preview_open",
+        "preview_list",
+        "preview_close"
       ],
-      "sha256": "ebe9af8064a716e8d94aee888c11b81a5ec5547f313b968cf842276a033598f8"
+      "sha256": "3229f2d560ff2e5fa6c983d4d842928e67032ab38dd9b82ee595833147929bd7"
     },
     "unplaced": {
       "names": [],

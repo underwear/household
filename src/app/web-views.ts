@@ -381,6 +381,11 @@ export interface WriteView {
   house?: HouseView;
   /** Saved, but Household is still applying it (a bot starting holds every reload); it goes on by itself. */
   applying?: true;
+  /**
+   * A workspace features save, once applied: how many of its previews (links open, cards waiting) the reload that applied
+   * it closed, as that reload counted them. None while it is still being applied.
+   */
+  previews?: { closed: number };
   /** Removed, but these bots' VMs could not be deleted yet: each reload tries again (Household's log says why). */
   deleting?: string[];
   /** What became of each deletion a removal asked, resource by resource. */

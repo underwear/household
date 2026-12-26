@@ -9,6 +9,7 @@ import google from "../plugins/google/package.json" with { type: "json" };
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
 import memory from "../plugins/memory/package.json" with { type: "json" };
 import microsoft from "../plugins/microsoft/package.json" with { type: "json" };
+import preview from "../plugins/preview/package.json" with { type: "json" };
 import slack from "../plugins/slack/package.json" with { type: "json" };
 import slackConnector from "../plugins/slack-connector/package.json" with { type: "json" };
 import telegram from "../plugins/telegram/package.json" with { type: "json" };
@@ -76,6 +77,7 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory"), guestRoot: () => bundledGuestRoot("memory") },
   { manifest: cron, load: () => import("../plugins/cron/daemon.ts"), files: () => bundledFiles("cron"), guestRoot: () => bundledGuestRoot("cron") },
   { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector"), guestRoot: () => bundledGuestRoot("slack-connector") },
+  { manifest: preview, load: () => import("../plugins/preview/daemon.ts"), files: () => bundledFiles("preview"), guestRoot: () => bundledGuestRoot("preview") },
   // Off by default (p4-design.md §5.3): its accounts hold GitHub App private keys, so it is the owner's to turn on.
   { manifest: githubApp, load: () => import("../plugins/github-app/daemon.ts"), files: () => bundledFiles("github-app"), guestRoot: () => bundledGuestRoot("github-app") },
 ];
@@ -166,6 +168,17 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   "slack-connector": {
     kv: { keys: ["house.connectors.slack.v1"] },
     env: ["HOUSEHOLD_SLACK_CLIENT_ID"],
+  },
+  // HTTP previews, as Household had them before they were a plugin (p5-design.md §4.5, D13, m1): the workspace switch
+  // household.yaml has always had (`preview`, still read by core's preview kind alone, which admits a request by it, so
+  // it gates none of the plugin's tools: a bot's sideworkers keep them) and that its section of the instructions follows,
+  // as it did; and the registry grant to ask the owner for previews, core's owner-request kind. The card, the listener,
+  // the dial into the VM and every check stay core's; its tools keep their names (`preview_*`).
+  preview: {
+    features: ["preview"],
+    promptSwitch: "preview",
+    grants: ["owner-requests"],
+    ownerRequests: ["preview"],
   },
 };
 

@@ -113,6 +113,40 @@ describe("preview isolation", () => {
     expect(probe.destroyed).toBe(true);
   });
 
+  test("aborting during a stalled VM probe ends the open at once and tells the dial; a probe connecting later is closed unused", async () => {
+    const abort = new AbortController();
+    let complete!: (socket: import("node:stream").Duplex) => void;
+    let told: AbortSignal | undefined;
+    const stalled = new PreviewGateway((_machine, _port, signal) => { told = signal; return new Promise(resolve => { complete = resolve; }); });
+    const opened = stalled.open({ ...target, signal: abort.signal });
+    await Bun.sleep(1);
+    expect(told).toBe(abort.signal);
+    const began = Date.now();
+    abort.abort();
+    await expect(opened).rejects.toThrow("Request closed");
+    expect(Date.now() - began).toBeLessThan(100); // never waits for the probe's own 10 s
+    const { PassThrough } = await import("node:stream");
+    const late = new PassThrough(); complete(late); await Bun.sleep(1);
+    expect(late.destroyed).toBe(true);
+  });
+
+  test("the VM dial (msb exec) is killed at once when its preview is cancelled while it connects", async () => {
+    const { dialPreviewVm } = await import("../../src/infra/preview-gateway");
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+    const abort = new AbortController();
+    const killed: string[] = [];
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stdin: new PassThrough(), stderr: new PassThrough(), kill: (signal: string) => { killed.push(signal); return true; } });
+    const dialing = dialPreviewVm("household.test.pet", 3000, () => child as never, abort.signal);
+    abort.abort();
+    await expect(dialing).rejects.toThrow("Request closed");
+    expect(killed).toEqual(["SIGKILL"]);
+    // Already cancelled: nothing is started.
+    let started = 0;
+    await expect(dialPreviewVm("household.test.pet", 3000, () => { started++; return child as never; }, abort.signal)).rejects.toThrow("Request closed");
+    expect(started).toBe(0);
+  });
+
   test("abort closes an existing listener", async () => {
     const app = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
     const abort = new AbortController();

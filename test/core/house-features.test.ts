@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { FeatureRegistry, featureEnabled, HOUSE_FEATURES, houseFeatures, inboxesSwitch, previewSettings, previewSettingsSchema } from "../../src/core/house-features";
+import { FeatureRegistry, featureEnabled, HOUSE_FEATURES, houseFeatures, inboxesSwitch, KEPT_SWITCHES, previewSettings, previewSettingsSchema, previewSwitch } from "../../src/core/house-features";
 
 test("feature defaults keep previews off", () => {
-  expect(houseFeatures({})).toEqual({ preview: false, sideworkers: true, scouts: false, inboxes: false });
+  expect(houseFeatures({})).toEqual({ sideworkers: true, scouts: false, inboxes: false });
+  expect(previewSwitch({})).toBe(false);
   expect(previewSettings({})).toEqual({ bindAddress: "127.0.0.1", publicHost: "127.0.0.1" });
 });
 
@@ -22,10 +23,10 @@ test("a workspace feature is on for a bot configured in a workspace that has it 
 test("the features registry: Household's own in the owner's order, then the plugins' on; a contributed name of Household's own is not taken", () => {
   let contributed = [{ name: "notes", label: "Notes", description: "Bots keep notes.", default: true, plugin: "notes" }, { name: "scouts", label: "Fake", description: "x", default: true, plugin: "fake" }];
   const registry = new FeatureRegistry(() => contributed);
-  expect(registry.names()).toEqual(["sideworkers", "scouts", "inboxes", "preview", "notes"]);
+  expect(registry.names()).toEqual(["sideworkers", "scouts", "inboxes", "notes", "preview"]);
   expect(registry.list().find((feature) => feature.name === "scouts")).toEqual({ name: "scouts", label: "Scouts", description: HOUSE_FEATURES.scouts.description, default: false });
-  expect(new Set(new FeatureRegistry().names())).toEqual(new Set(Object.keys(HOUSE_FEATURES)));
-  expect(registry.switches({ features: { scouts: true } })).toEqual({ ...houseFeatures({ features: { scouts: true } }), notes: true });
+  expect(new Set(new FeatureRegistry().names())).toEqual(new Set([...Object.keys(HOUSE_FEATURES), ...Object.keys(KEPT_SWITCHES)]));
+  expect(registry.switches({ features: { scouts: true } })).toEqual({ ...houseFeatures({ features: { scouts: true } }), notes: true, preview: false });
   expect(registry.switches({ features: { notes: false } })).toMatchObject({ notes: false });
   expect(registry.unknown({ features: { notes: true, teleport: true } })).toEqual(["teleport"]);
   expect(registry.settingsSchema().safeParse({ features: { notes: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }).success).toBe(true);
@@ -126,4 +127,29 @@ test("what an inbox watches, as its owner's admin shows it: its host with the pa
   // A bare user name is someone's name, not their address.
   for (const text of ["Alice mail", "alice-mail-1a2b3c"]) expect(namesAddress(text, { ...mailbox, username: "alice" })).toBe(false);
   expect(namesAddress("alice@corp.example inbox", { ...mailbox, username: "alice@corp.example" })).toBe(true);
+});
+
+test("a switch core keeps reading though a plugin brings it (preview): the plugin's while it is on; listed, writable and read by core while it is off, said so", () => {
+  const brought = { name: "preview", label: "HTTP previews", description: "The plugin's words.", default: false, plugin: "preview", botsOnly: true as const };
+  let contributed: typeof brought[] = [brought];
+  let owner: { id: string; label: string; failed?: true } | undefined;
+  const registry = new FeatureRegistry(() => contributed, (name) => (name === "preview" ? owner : undefined));
+  expect(registry.list().find((feature) => feature.name === "preview")).toEqual({ ...brought, kept: true });
+  // Its plugin off: core's words, the plugin named, a bot's only as before, still writable and still read.
+  contributed = []; owner = { id: "preview", label: "HTTP previews" };
+  expect(registry.list().find((feature) => feature.name === "preview")).toEqual({ name: "preview", label: KEPT_SWITCHES.preview.label, description: KEPT_SWITCHES.preview.description, default: false, botsOnly: true, kept: true, plugin: "preview", off: "plugin HTTP previews is off" });
+  expect(registry.settingsSchema().safeParse({ features: { preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }).success).toBe(true);
+  expect(registry.switches({ features: { preview: true } })).toMatchObject({ preview: true });
+  expect(registry.unknown({ features: { preview: true } })).toEqual([]);
+  owner = { id: "preview", label: "HTTP previews", failed: true };
+  expect(registry.list().find((feature) => feature.name === "preview")?.off).toBe("plugin HTTP previews is not working");
+  // Core's fixed reader, with the legacy default: off unless the workspace says otherwise.
+  expect([previewSwitch({}), previewSwitch({ features: { preview: true } }), previewSwitch({ features: { preview: false } })]).toEqual([false, true, false]);
+});
+
+test("a switch core keeps reading keeps core's legacy default whoever brings it: a plugin describing another can't show an unset workspace a state core does not read", () => {
+  const registry = new FeatureRegistry(() => [{ name: "preview", label: "HTTP previews", description: "An override's words.", default: true, plugin: "preview", botsOnly: true }]);
+  expect(registry.list().find((feature) => feature.name === "preview")).toMatchObject({ default: false, description: "An override's words." });
+  expect(registry.switches({}).preview).toBe(previewSwitch({}));
+  expect(registry.switches({ features: { preview: true } }).preview).toBe(true);
 });

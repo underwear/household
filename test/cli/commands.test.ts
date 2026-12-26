@@ -292,3 +292,27 @@ test("house channel set takes a new token as a secret (--token -), never its val
     { method: "PATCH", path: "/api/houses/work/channels/TTEST%3ADONE", body: { appToken: "xapp-new" } },
   ]);
 });
+
+test("`house bot previews` lists a bot's previews through core's route, as the admin's Previews do, and --close closes one there", async () => {
+  const at = "/api/houses/work/pets/sibling/previews";
+  const expires = new Date(Date.now() + 9.5 * 60_000).toISOString();
+  const rows = [
+    { house: "work", pet: "sibling", id: "p-1", port: 3000, title: "Website draft", status: "active", requested_at: "2026-12-26T10:00:00Z", url: "http://127.0.0.1:43210", expires_at: expires },
+    { house: "work", pet: "sibling", id: "p-2", port: 5173, title: "Docs", status: "pending", requested_at: "2026-12-26T10:01:00Z" },
+  ];
+  const { paths, calls, said } = await daemon({ [`GET ${at}`]: { body: rows }, [`DELETE ${at}/p-2`]: { body: { ok: true } } });
+  expect(await runMore(paths, "bot", ["previews", "work", "sibling"], {})).toBe(true);
+  expect(said).toEqual(["p-1  open, 10 min left  port 3000  Website draft  http://127.0.0.1:43210", "p-2  waiting for you in the chat  port 5173  Docs"]);
+  said.length = 0;
+  await runMore(paths, "bot", ["previews", "work", "sibling"], { json: true });
+  expect(JSON.parse(said.join("\n"))).toEqual(rows);
+  said.length = 0;
+  await runMore(paths, "bot", ["previews", "work", "sibling"], { close: "p-2" });
+  expect(calls.at(-1)).toEqual({ method: "DELETE", path: `${at}/p-2` });
+  expect(said).toEqual(["preview p-2 of work/sibling closed; the app in its VM keeps running"]);
+  // None open: said so. One unknown: core's words.
+  const none = await daemon({ [`GET ${at}`]: { body: [] }, [`DELETE ${at}/p-9`]: { status: 400, body: { error: "Unknown preview for this bot" } } });
+  await runMore(none.paths, "bot", ["previews", "work", "sibling"], {});
+  expect(none.said).toEqual(["no previews"]);
+  await expect(runMore(none.paths, "bot", ["previews", "work", "sibling"], { close: "p-9" })).rejects.toThrow("Unknown preview for this bot");
+});

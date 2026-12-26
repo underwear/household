@@ -93,6 +93,15 @@ their settings.
   on first (with it off and runs unfinished, `house status` and `house doctor` remind you): the older release's own
   scheduler runs the tasks again, and would take a run it never saw end as still running; its answers about a task also show a `target` field it doesn't know (an id, or empty), which
   means nothing to it.
+- **HTTP previews** lets bots ask to [show you a web app](../previews/) from their VM by a link. It is on by default,
+  and asks nothing new of you: the workspace switch **HTTP previews** is still yours (off until you turn it on), and
+  every preview still waits for your press on Household's own card. The plugin holds only what bots see: the
+  `preview_*` tools, their part of the bots' instructions and the `household-preview` skill. The card, the link, its
+  15-minute limit and what reaches the bot's app are Household's. Turned off, bots lose the tools at once, previews
+  waiting for you are cancelled ("the HTTP previews plugin was turned off, so this was cancelled; nothing changed"),
+  open links stop at once, and its skill is gone from each bot's next start. The switch stays listed and yours to set
+  meanwhile ("plugin HTTP previews is off"), the link's address settings stay, and the Previews page and
+  `house bot previews` still show and close what is open.
 - **GitHub App** fills [secrets](../network/#secrets) with short-lived tokens of a [GitHub App](../github-app/) you
   own, instead of a personal token. It is **off by default**: its accounts hold your App's private keys, so turning it
   on is your decision. It connects only to `api.github.com`, and its tokens go only to GitHub's own hosts. Turned off,
@@ -184,6 +193,19 @@ says what is missing. The copy is made again at every start, so backups leave it
 
 Household never adds a plugin from a folder a bot can write to (a shared folder a bot has write access to), from bots'
 own homes, or from Household's own folders.
+
+### A plugin that asks you for something bots request
+
+Some requests carry their own decision: a preview of a bot's app, a folder of this computer shared with bots. A plugin
+can ask you for these ("asks your approval to show you a web app from a bot's VM by a link") only through Household:
+the card is Household's, names the bot that asked and shows what it would open, and Household alone carries it out, on
+your press and within its own limits. Household checks the request again as you press: if the plugin was turned off
+since, or the bot that asked was deleted, made again or lost its access, the request is cancelled and nothing opens.
+Turning the plugin off cancels what still waits for you and closes what is open.
+
+Only Household's built-in plugins may ask for this, and a local plugin that replaces one of them with `--override`
+(and then only for what that built-in plugin asks for). Any other local plugin that asks for it is refused: "Household
+doesn't open this to other plugins yet".
 
 ### A plugin that connects accounts
 
@@ -278,6 +300,12 @@ A plugin that adds to what bots do may bring a switch of its own, listed with th
 workspace, that workspace's bots and their sideworkers lose its tools and what it adds to their instructions and
 messages; its data stays. Its tools come and go at once; the bots restart, between their turns, only if it adds to
 their instructions.
+
+The **HTTP previews** switch is different: it was Household's own before previews became a plugin, and Household
+still reads it. It hides no tools (a bot and its sideworkers keep them, and Household refuses a preview while it is
+off); it changes what the bots are told, so they restart between their turns, as for Household's own switches. While
+the HTTP previews plugin is off, the switch stays yours to set, and changes nothing for the bots until the plugin is on
+again.
 
 ## Turning a plugin off
 

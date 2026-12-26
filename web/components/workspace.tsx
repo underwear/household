@@ -5,7 +5,7 @@ import { WorkspaceConnectors } from "./workspace-connectors";
 import { WorkspaceInboxesPage } from "./workspace-inboxes";
 import { ScoutsPage } from "./scouts";
 import { CapabilitiesPage } from "./capabilities";
-import { houseFeatures } from "../../src/core/house-features";
+import { houseFeatures, previewSwitch } from "../../src/core/house-features";
 import { Link } from "./link";
 import { WorkspaceFeatureSettings, PreviewReachSettings } from "./workspace-features";
 import { WorkspacePreviews } from "./bot-previews";
@@ -94,7 +94,7 @@ export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh,
       )}
       {tab === "previews" && (
         <Page title="Previews">
-          {houseFeatures(house).preview ? (
+          {previewSwitch(house) ? (
             <>
               <WorkspacePreviews house={house} />
               <PreviewReachSettings key={JSON.stringify([house.name, house.preview])} house={house} refresh={refresh} notify={notify} />

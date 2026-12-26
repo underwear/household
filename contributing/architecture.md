@@ -110,7 +110,21 @@ web (own package) ──► /api of the daemon; types from src/
   `botIncarnation` are undefined (`ToolCaller.agentIncarnation` is optional, unlike p5-design.md's shape): it may bind
   its own agent, never a bot; any other caller without an incarnation binds nothing.
   `PluginTool.for: "bot"` narrows a tool to a workspace's bots within what each profile allows, and
-  `LegacyGrant.toolSwitch` gates a plugin's tools by a switch it keeps from before (Household's own rule: bots only).
+  `LegacyGrant.toolSwitch` gates a plugin's tools by a switch it keeps from before (Household's own rule: bots only);
+  `LegacyGrant.promptSwitch` has its prompt section follow one (for every role the section is for, as core's sections
+  follow their features): `preview`'s, so a workspace with previews off gets no previews section while the tools stay
+  ungated (m1). "Off in this workspace" names a kept switch only while its plugin is on (`PromptSections.unavailable`,
+  `PromptContext.unavailable`): with the plugin off or not working, agents are told nothing of it, as of any plugin off.
+  Owner requests (`ctx.ownerRequests`, registry grant `owner-requests`, p5-design.md §3.9): the kinds `preview` and
+  `folder` are core's services whole (`Previews`, `VolumeRequests`); each member is `strict` (refused from disable step
+  1) and `vouch`es a caller handle binding the agent, and the request carries a `Requester` (`app/owner-requests.ts`:
+  the plugin, and `problem()`, which `PluginHost.requestProblem` answers: the plugin on in the activation that asked,
+  the handle's caller still placed, admitted and at its incarnation). The services check it before raising the card and
+  at the press (the card's `act`, and again as the decision comes back), and cancel with its words; disable step 3 (and
+  a failure) calls `ownerRequests.ended`, which cancels what waits and closes the plugin's previews, awaited (bounded)
+  before the disable returns. The switches core keeps reading though a plugin brings them (`KEPT_SWITCHES`: `preview`)
+  have fixed readers (`previewSwitch`), and `FeatureRegistry` lists them while their plugin is off, writable, with
+  `off` naming it (`offOwner`).
   Names a plugin claims (D15): connector kinds and credential sources are refused at add and at every load when core
   has them, when Household keeps approvals or a list of the kind (`keptConnectorKinds`, owned by the plugin whose record
   names it, kept in its `grants` object; read at each check, claimed at add so one row alone names it, and no one's when
@@ -1239,7 +1253,13 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
   them (unless the owner marked the scout routine for that bot and it stays on listed hosts); text is masked for known
   secrets first.
 - **Previews** (`app/previews.ts`, `infra/preview-gateway.ts`): after owner approval, a separate temporary HTTP origin
-  that bridges to one port in the bot's VM; never persisted across restarts.
+  that bridges to one port in the bot's VM; never persisted across restarts. Core's owner-request kind `preview`: the
+  bots' tools, prompt section and skill are the bundled plugin `preview`'s (`src/plugins/preview/`), through
+  `ctx.ownerRequests.preview`; the owner's routes (`/api/houses/:h/pets/:p/previews`, the Previews page,
+  `house bot previews`) stay core's and work with the plugin off. A reload reconciles previews twice: as it cancels
+  what its config ends, and again once it has published that config (each preview is held to the settings it was shown
+  with, so one approved during placement never outlives the reload). Each pass counts what it closes per workspace; the
+  reload job adds them up (`jobPreviewsClosed`) and the features route reports that job's count.
 - **Memory** (`app/memory.ts`), **skills** (`infra/house-skills.ts`), **instructions** (`infra/pet-instructions.ts`),
   **volumes** (`app/volumes.ts`), **lifecycle restarts** (`app/lifecycle.ts`), **monitoring** (`app/monitoring.ts`).
 - **Backup** (`app/export.ts`, `app/import.ts`, `app/backup.ts`): one private `.tar.gz` with the config, a database
