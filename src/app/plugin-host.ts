@@ -55,8 +55,8 @@ import type { BotReservations } from "./bot-reservations";
 import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
 import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec, type SubscriptionMarker } from "../core/agent";
-import { declaredKeyEnv, describedHarnessProblem, type DeclaredKeyEnv } from "../core/harness-contract";
-import type { HarnessDriver, InboxSourceContribution, PluginFetchInit, PluginInboxes } from "../core/plugin";
+import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type DeclaredKeyEnv, type HarnessLiterals } from "../core/harness-contract";
+import type { DescribedHarness, HarnessDriver, InboxSourceContribution, PluginFetchInit, PluginInboxes } from "../core/plugin";
 import { describedInboxProblem } from "../core/inbox-kinds";
 import type { InboxSecretPaths } from "../core/redact";
 import { InboxDestinationError, type InboxSeam, type SourceProvider as InboxSourceProvider } from "./inbox-seam";
@@ -396,6 +396,8 @@ interface Entry {
   connectorSchemas?: Map<string, Map<string, unknown>>;
   /** Each harness's key env (its names, its source uses' literals) as its describe's check found it (a source use's `env` is asked once, there). */
   harnessKeyEnv?: Map<string, DeclaredKeyEnv>;
+  /** Its harnesses' fixed literals and placeholder suffixes as their check found them (`recheckHarnesses`). */
+  harnessLiterals?: HarnessLiterals[];
 }
 
 interface Activation {
@@ -1567,6 +1569,8 @@ export class PluginHost {
       // It runs on the bundled one's image, so its layout and its variables are that one's: adding or removing it
       // changes no bot's launch (p6-design.md A.2.1).
       if (JSON.stringify(canonicalFiles(harness.files)) !== JSON.stringify(canonicalFiles(original.files))) return `its harness ${harness.name} keeps its files elsewhere than the plugin it replaces (provides.harnesses[].files): a plugin added in place of Household's own runs on that one's image, so its files are that one's`;
+      // Its placeholders as that one declares them: how a typed one is refused is the same whichever runs.
+      if (JSON.stringify(harness.placeholders ?? null) !== JSON.stringify(original.placeholders ?? null)) return `its harness ${harness.name} declares its placeholders otherwise than the plugin it replaces (provides.harnesses[].placeholders): a plugin added in place of Household's own keeps that one's`;
       if (!sameNames(harness.envNames, original.envNames)) return `its harness ${harness.name} sets other variables than the plugin it replaces (provides.harnesses[].envNames): a plugin added in place of Household's own sets that one's`;
     }
     return undefined;
@@ -1787,6 +1791,8 @@ export class PluginHost {
       // Its load and describe are over: a death while the next plugin loads or describes is not its own.
       this.deps.marker.leave(entry.id);
     }
+    // Their harnesses' key kinds, once every plugin has described (none's check depends on the order they described in).
+    this.recheckHarnesses();
     // Their data's owners (§3.2 step 9): each plugin described, in id order, its database copied aside first; each
     // leaves the phase once its own step is over, as above.
     for (const entry of this.sorted()) if (entry.describeGen?.alive) { this.migrateData(entry); this.deps.marker.leave(entry.id); }
@@ -1954,21 +1960,8 @@ export class PluginHost {
     if (harnesses !== undefined && !Array.isArray(harnesses)) return "its harnesses must be a list";
     const harnessList = (harnesses ?? []) as unknown[];
     if (!sameSet(harnessList.map((harness) => (harness as { name?: unknown } | null)?.name as string), (manifest.provides.harnesses ?? []).map((harness) => harness.name))) return "the harnesses it describes are not the ones its manifest provides";
-    const markers = this.deps.harnessSources?.() ?? new Map<string, SourceOfHarness>();
-    const sources = new Map([...markers].map(([id, source]) => [id, source.harness]));
-    // What its literals may not look like: every installed harness's key kinds (core's, and the plugins' described now),
-    // and the sources' markers (core's, and the plugins' sources' `household-source:`).
-    const otherKinds = [...this.entries.values()].filter((other) => other.id !== entry.id).flatMap((other) => (other.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : [])));
-    const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...otherKinds], markers: [...[...markers.values()].map((source) => source.marker.prefix), SOURCE_MARKER] };
-    const keyEnv = new Map<string, DeclaredKeyEnv>();
-    for (const harness of harnessList) {
-      const declared = manifest.provides.harnesses!.find((each) => each.name === (harness as { name: string }).name)!;
-      const found = declaredKeyEnv();
-      const problem = describedHarnessProblem(harness, declared, sources, found, known);
-      if (problem) return problem;
-      keyEnv.set(declared.name, found);
-    }
-    entry.harnessKeyEnv = keyEnv;
+    const harnessProblem = this.harnessesProblem(entry, harnessList);
+    if (harnessProblem) return harnessProblem;
     // Its credential sources (p4-design.md §5.2): exactly the ones its manifest provides, each by the contract's rules.
     const credentialSources: unknown = (described as Described).credentialSources;
     if (credentialSources !== undefined && !manifest.grants.includes("credential-source")) return "it describes credential sources without the grant credential-source";
@@ -1995,6 +1988,60 @@ export class PluginHost {
     const clash = this.nameClash(manifest, others);
     if (clash) entry.clashed = true;
     return clash;
+  }
+
+  /**
+   * Its described harnesses checked by the contract's rules (`describedHarnessProblem`), against what every other
+   * plugin described has: their key kinds (a literal or a placeholder suffix of its may fit none). Its key env as found
+   * is kept (`harnessKeyEnv`).
+   */
+  private harnessesProblem(entry: Entry, harnessList: readonly unknown[]): string | undefined {
+    const markers = this.deps.harnessSources?.() ?? new Map<string, SourceOfHarness>();
+    const sources = new Map([...markers].map(([id, source]) => [id, source.harness]));
+    // What its literals may not look like: every installed harness's key kinds (core's, and the plugins' described now),
+    // and the sources' markers (core's, and the plugins' sources' `household-source:`).
+    const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...this.otherKinds(entry)], markers: [...[...markers.values()].map((source) => source.marker.prefix), SOURCE_MARKER] };
+    const keyEnv = new Map<string, DeclaredKeyEnv>();
+    const literals: HarnessLiterals[] = [];
+    for (const harness of harnessList) {
+      const declared = entry.manifest!.provides.harnesses!.find((each) => each.name === (harness as { name: string }).name)!;
+      const found = declaredKeyEnv();
+      const problem = describedHarnessProblem(harness, declared, sources, found, known);
+      if (problem) return problem;
+      keyEnv.set(declared.name, found);
+      // Its literals as found (its kinds' env is data; its uses' were asked once, above), and its suffix: for the
+      // check again once every plugin has described (`recheckHarnesses`), which runs none of its code.
+      const kinds = (harness as DescribedHarness).keys.flatMap((kind) => Object.entries(kind.env).filter(([, value]) => !/household/i.test(value)));
+      const uses = [...found.literals.values()].flatMap((each) => [...each.entries()]);
+      literals.push({ harness: declared.name, literals: [...kinds, ...uses], ...(declared.placeholders?.suffix === undefined ? {} : { suffix: declared.placeholders.suffix }) });
+    }
+    entry.harnessKeyEnv = keyEnv;
+    entry.harnessLiterals = literals;
+    return undefined;
+  }
+
+  /** The key kinds of every plugin described now but `entry`'s (read from what core kept of their describe: data). */
+  private otherKinds(entry: Entry): KeyKindSpec["match"][] {
+    return [...this.entries.values()].filter((other) => other.id !== entry.id).flatMap((other) => (other.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : [])));
+  }
+
+  /**
+   * Every plugin described this start, its harnesses' literals and placeholder suffix checked again once all have
+   * described, from what its first check recorded (`harnessLiterals`), running no plugin code: whether a literal looks
+   * like another plugin's key kind may not depend on which of them described first. One that now fails, fails alone.
+   */
+  private recheckHarnesses(): void {
+    for (const entry of this.sorted()) {
+      if (!entry.describeGen?.alive || !entry.harnessLiterals?.length) continue;
+      let problem: string | undefined;
+      try {
+        const kinds = this.otherKinds(entry);
+        for (const facts of entry.harnessLiterals) { problem = literalsProblem(facts, kinds); if (problem) break; }
+      } catch (error) {
+        problem = this.failureWords(entry, "checking its harnesses again", error);
+      }
+      if (problem) this.failRun(entry, problem);
+    }
   }
 
   /**
@@ -3862,6 +3909,7 @@ export class PluginHost {
       name: harness.name, plugin: entry.id, pluginLabel: entry.label, on: on.has(harness.name) && !!entry.activation?.harnesses?.has(harness.name),
       ...(entry.state === "failed" ? { failed: true, ...(entry.reason ? { problem: entry.reason } : {}) } : {}),
       providers: harness.providers, reservedEnv: harness.reservedEnv ?? [], envNames: harness.envNames, files: harness.files,
+      ...(harness.placeholders ? { placeholders: harness.placeholders } : {}),
     }))));
   }
 

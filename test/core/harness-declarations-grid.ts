@@ -9,8 +9,8 @@
  */
 
 import { PLACEHOLDER_API_KEY as CLAUDE_API_PLACEHOLDER, PLACEHOLDER_TOKEN as CLAUDE_TOKEN_PLACEHOLDER } from "../../src/plugins/claude-code/daemon";
-import { PLACEHOLDER_API_KEY as CODEX_API_PLACEHOLDER } from "../../src/agent-adapters/codex-app-server";
-import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
+import { PLACEHOLDER_API_KEY as CODEX_API_PLACEHOLDER } from "../../src/plugins/codex/daemon";
+import { createPlaceholderJwt } from "../../src/plugins/codex/daemon";
 
 export const HARNESSES = ["claude-code-tmux", "codex-app-server"] as const;
 export const PROVIDERS = ["anthropic", "openai", "other", "", "Anthropic"] as const;

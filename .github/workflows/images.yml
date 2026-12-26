@@ -130,7 +130,7 @@ jobs:
           - agent: claude-code-tmux
             context: src/plugins/claude-code/image
           - agent: codex-app-server
-            context: src/agent-adapters/codex-app-server
+            context: src/plugins/codex/image
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     env:
       IMAGE: household-agent-${{ matrix.agent }}

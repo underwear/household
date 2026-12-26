@@ -134,6 +134,21 @@ their settings.
   Household from before Claude Code was a plugin, its bots run there whatever you set here, as Claude Code was part of
   Household then. No other plugin may take its harness's name (`claude-code-tmux`) while it is installed, on or off.
 
+- **Codex** is the harness your Codex bots run on: OpenAI's agent, in each bot's VM, on a ChatGPT sign-in or an OpenAI
+  API key. Like Claude Code it is on by default, so a household whose bots ran Codex before keeps them as they were
+  configured: the same keys and sign-ins, models, reasoning efforts, modes, ChatGPT apps setting, homes and threads, and
+  what Codex is started with in them is the same (a VM may still be made anew at the update, its home and Docker disk
+  kept, as for Claude Code). As for Claude Code, a local plugin named `codex` still installed from an older Household
+  keeps Codex from starting until you remove it (`house plugin remove codex`), and turning Codex on or off, or its
+  settings, waits until then; otherwise a `plugins.codex` section is Codex's own, and one such a plugin left with
+  `enabled: false` keeps it off until you turn it on.
+  Its bots' keys go only to OpenAI's hosts (`chatgpt.com` for a ChatGPT sign-in, `api.openai.com` for an API key).
+  Turned off, its bots, their sideworkers and scout runs stop and are kept; your OpenAI keys and ChatGPT sign-ins stay
+  listed, and you can still sign in to ChatGPT, since Household's own Codex on this computer does that whether the
+  plugin is on or off. A ChatGPT sign-in is renewed only while a bot runs on it. Going back to a Household from before
+  Codex was a plugin, its bots run there whatever you set here. No other plugin may take its harness's name
+  (`codex-app-server`) while it is installed, on or off.
+
 ## What Household checks, and what it can't
 
 Household reads a local plugin's files before any of its code runs, at `house plugin add` (before you confirm) and
@@ -366,8 +381,10 @@ still change them: nothing about them is judged until the plugin is on again (a 
 Keys of its providers stay listed, sign-ins too: the Keys page still shows whose sign-in each is and until when, and
 still offers to sign in and to sign in again, so you can add a key before turning its harness on. Its image stays
 listed in `house images` (marked as its plugin's being off), since a sign-in boots that same image whether the plugin
-is on or off. What the other bots run on doesn't change when you turn it off or on. Turning it on again starts its
-bots on their VMs, and what waited for them is delivered.
+is on or off. What the other bots run on doesn't change when you turn it off or on. Setup (the admin's and `house
+onboard`) makes new bots only on harnesses that are on: it doesn't offer an off one's provider or saved keys, and with
+none on it says which to turn on. Turning it on again starts its bots on their VMs, and what waited for them is
+delivered.
 
 A harness plugin that fails is a different thing from one you turn off: only your own turning off stops its bots. See
 [When a plugin goes wrong](#when-a-plugin-goes-wrong).

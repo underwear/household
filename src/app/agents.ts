@@ -3,10 +3,9 @@ import type { ChannelKinds } from "../core/channels";
 import { houseFeatures, keptSwitches, type KeptSwitch } from "../core/house-features";
 import { setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { systemPrompt, type ContributedSection, type PromptRole } from "../core/prompts";
-import { codexAppServer } from "../agent-adapters/codex-app-server";
 import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
 import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
-import { DEFAULT_HARNESS, keyUse, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
+import { DEFAULT_HARNESS, keyUse, placeholderMatches, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
 import { namesSource, type CredentialSource } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
 import { HouseholdError } from "../core/errors";
@@ -40,6 +39,8 @@ export interface InstalledHarness {
   envNames: readonly string[];
   /** Where it keeps its files in the guest (its manifest's `files`): skill and instruction links are made for them, on or off. */
   files: HarnessFiles;
+  /** How its bots' placeholders are told (its manifest's `placeholders`): a typed one is refused, its plugin on, off or failed. */
+  placeholders?: { readonly values: readonly string[]; readonly suffix?: string; readonly segments?: number };
 }
 
 /**
@@ -104,13 +105,14 @@ export const withOwnLayout = (layouts: readonly HarnessLayout[], agent: HarnessL
 export const DEFAULT_AGENT = DEFAULT_HARNESS;
 
 /**
- * The adapters this build has in core (Codex's, until it is a plugin too). The bundled plugins' harnesses (Claude
- * Code's) come with what they describe while they are on (a running daemon's `HarnessRegistry`, the CLI's
- * `describedHarnesses`); here, as installed and off.
+ * The adapters this build has in core: none since every harness is a bundled plugin's (Claude Code's, Codex's: P6.6,
+ * P6.7). They come with what they describe while their plugin is on (a running daemon's `HarnessRegistry`, the CLI's
+ * `describedHarnesses`); here, as installed and off. Kept as the registries' core part (`HarnessRegistry`,
+ * `describedHarnesses`, `harnessImages`), so a harness core might have again needs no other seam.
  */
 export function knownAgents(): Agents {
   let installed: readonly InstalledHarness[] | undefined;
-  return Object.assign(new Map([[codexAppServer.name, codexAppServer]]), { installed: () => (installed ??= bundledHarnesses()) });
+  return Object.assign(new Map<string, AgentAdapter>(), { installed: () => (installed ??= bundledHarnesses()) });
 }
 
 /**
@@ -148,7 +150,7 @@ export const LEGACY_SIGNIN_WORDS: ReadonlyMap<string, string> = new Map([["claud
  * harness is not among them is offered as its installed harness's (its plugin's label).
  */
 export const setupCatalogOf = (agents: HarnessMap = knownAgents()): SetupCatalog =>
-  setupCatalog(agents.values(), knownCredentialSources(), (harness) => agents.get(harness)?.label ?? agents.installed?.().find((each) => each.name === harness)?.pluginLabel ?? harness);
+  setupCatalog(agents.values(), knownCredentialSources(), (harness) => agents.get(harness)?.label ?? agents.installed?.().find((each) => each.name === harness)?.pluginLabel ?? harness, (harness) => agents.installed?.().find((each) => each.name === harness)?.plugin);
 
 /** The environment variable name prefixes the harnesses of `agents` keep for themselves (`AgentAdapter.reservedEnv`), each once. */
 export const reservedEnvOf = (agents: HarnessMap = knownAgents()): string[] => [...new Set([...[...agents.values()].flatMap((agent) => agent.reservedEnv ?? []), ...(agents.installed?.() ?? []).flatMap((each) => each.reservedEnv)])];
@@ -609,14 +611,20 @@ export function subscriptionOf<A extends HarnessFacts>(agents: HarnessMap<A>, ke
  * Why a key's value the owner typed (`house key add`, the admin's Keys page, onboarding) is not one, or nothing: a
  * reference Household writes itself for a sign-in it keeps (the marker of any source it has, from the sources' table,
  * whatever harness runs: p6-design.md A.2.5), which only that sign-in may write; or the placeholder a bot holds in
- * place of a key (as the harnesses of `agents` say: one whose plugin is off says nothing). Either is refused as it is
+ * place of a key (as every installed harness's manifest declares them, its plugin on, off or failed, and as the
+ * harnesses of `agents` say). Either is refused as it is
  * typed, never left to fail once a bot runs on it.
  */
-export function typedKeyProblem(agents: HarnessMap, value: string, sources: readonly CredentialSource[] = knownCredentialSources()): string | undefined {
+export function typedKeyProblem(agents: HarnessMap, value: string, sources: readonly CredentialSource[] = knownCredentialSources(), bundled: readonly InstalledHarness[] = bundledHarnesses()): string | undefined {
   const typed = value.trim();
   const marked = markerSource(typed, sources);
   if (marked) return `that value is how Household refers to a ${marked.marker.label} it keeps itself, not a key: sign in through Household instead (on the Keys page of the admin, or with the sign-in command \`house help\` lists)`;
   const placeholder = "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself";
+  // Every installed harness's, as its manifest declares them, its plugin on, off or failed; and every bundled one's,
+  // whatever became of it this start (an override of it whose copy is missing reads as no manifest at all).
+  for (const each of [...(agents.installed?.() ?? []), ...bundled]) {
+    if (each.placeholders?.values.includes(typed) || placeholderMatches(each.placeholders, typed)) return placeholder;
+  }
   for (const agent of agents.values()) {
     // One made per account is no value the harness takes as a key: asked before its acceptance is.
     if (agent.isPlaceholder?.(typed)) return placeholder;

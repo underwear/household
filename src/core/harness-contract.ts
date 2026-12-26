@@ -133,6 +133,21 @@ function wireProblem(wire: unknown, hosts: ReadonlySet<string>, optional = false
 }
 
 /**
+ * A harness's fixed literals (its key kinds' and its source uses' at the probe) and its placeholder suffix, as its
+ * describe check found them: kept, so whether they look like another plugin's key kind can be asked again once every
+ * plugin has described, with no plugin code run twice.
+ */
+export interface HarnessLiterals { harness: string; literals: readonly (readonly [string, string])[]; suffix?: string }
+
+/** Why one of `facts`' literals or its suffix fits a key kind of `kinds` (other plugins'), or undefined. Pure. */
+export function literalsProblem(facts: HarnessLiterals, kinds: readonly KeyKindSpec["match"][]): string | undefined {
+  for (const [name, value] of facts.literals) if (kinds.some((kind) => fitsKeyShape(kind, value))) return `its harness ${facts.harness}: its env's ${name} looks like a key or a token, which a fixed literal may not`;
+  const suffix = facts.suffix;
+  if (suffix !== undefined && kinds.some((kind) => fitsKeyShape(kind, suffix))) return `its harness ${facts.harness}: its manifest's placeholders.suffix looks like a key or a sign-in's reference, so it could refuse a real one`;
+  return undefined;
+}
+
+/**
  * What a harness's key env declares, as its check found it: every placeholder's and literal's name (which its driver's
  * `env` may never set), and each source use's fixed literals by source id (what it must give for every real account).
  */
@@ -232,9 +247,13 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
   }
   if (harness.accepts !== undefined) {
     if (!isList(harness.accepts, 4)) return say("it accepts the sign-ins of at most 4 credential sources");
+    const used = new Set<string>();
     for (const use of harness.accepts as unknown[]) {
       if (!isRecord(use) || typeof use.source !== "string") return say("a source use of it names no credential source");
       const at = `its use of credential source ${use.source.slice(0, 40)}`;
+      // One use per source: a key matches the first, and what was found of each is kept by source.
+      if (used.has(use.source)) return say(`${at}: it is declared twice (one use per credential source)`);
+      used.add(use.source);
       if (!sources.has(use.source)) return say(`${at}: this Household has no such credential source`);
       // Its sign-ins' tokens are kept by harness until P6.2 (`SubscriptionKeys`): a bot on any other would get none.
       const reaches = sources.get(use.source);
@@ -257,6 +276,18 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
       declared.literals.set(use.source, literals);
     }
   }
+  // How a typed key is told to be one of its placeholders, its manifest's (read with the plugin on or off): every fixed
+  // placeholder of its kinds among them, and an end for those its sign-ins make per account that can refuse no real key
+  // or sign-in.
+  if (Object.hasOwn(harness, "placeholderSuffix")) return say("its placeholders are declared in the manifest (provides.harnesses[].placeholders)");
+  const unlisted = manifest.placeholders && (harness.keys as readonly { env: Record<string, string> }[]).flatMap((kind) => Object.values(kind.env)).find((value) => /household/i.test(value) && !manifest.placeholders!.values.includes(value));
+  if (unlisted) return say("its manifest's placeholders.values leave out a placeholder of its key kinds (provides.harnesses[].placeholders)");
+  const suffix = manifest.placeholders?.suffix;
+  if (suffix !== undefined && (rules.kinds.some((kind) => fitsKeyShape(kind, suffix)) || rules.markers.some((prefix) => suffix.startsWith(prefix)))) return say("its manifest's placeholders.suffix looks like a key or a sign-in's reference, so it could refuse a real one");
+  // Whether the account's connectors are on is core's variable (its manifest's `accountConnectors.env`): never one of its
+  // keys' or sign-ins' (their env comes after it in a launch and would replace core's decision), nor its driver's.
+  const connectorVariable = manifest.accountConnectors?.env;
+  if (connectorVariable !== undefined && declared.names.has(connectorVariable)) return say(`its manifest's accountConnectors.env names ${connectorVariable}, a variable of one of its keys or sign-ins: whether the account's connectors are on is Household's to say`);
   // What its driver sets is its manifest's (`envNames`): never a variable of its keys, which Household sets itself.
   const keyVariable = (manifest.envNames ?? []).find((name) => declared.names.has(name));
   if (keyVariable) return say(`its manifest's envNames names ${keyVariable}, a variable of one of its keys (a placeholder or a fixed literal), which Household sets itself`);

@@ -60,6 +60,13 @@ export interface ProviderOption {
   /** The harness its keys run, and its name for people. */
   harness: string;
   harnessLabel: string;
+  /**
+   * Whether that harness runs bots now (its plugin on): a new bot is set up only on a key of a runnable one. False:
+   * offered for its sign-ins alone (the Keys page lists every sign-in, whatever harness is on).
+   */
+  runnable: boolean;
+  /** The plugin that provides that harness, when one does (to say how to turn it on). */
+  plugin?: string;
 }
 
 /**
@@ -133,7 +140,7 @@ function signinSteps(flow: "code" | "device", service: string, harness: string, 
  * its source's service when no harness given offers it, never under a provider another harness offers; its steps name
  * its harness by `label`.
  */
-export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonly SetupSource[], label: (harness: string) => string = (harness) => harness): SetupCatalog {
+export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonly SetupSource[], label: (harness: string) => string = (harness) => harness, plugin: (harness: string) => string | undefined = () => undefined): SetupCatalog {
   const providers: ProviderOption[] = [];
   const methods: KeyMethod[] = [];
   const signin = (source: SetupSource & { setup: SigninSetup; connect: "code" | "device" }, harnessLabel: string): KeyMethod => ({
@@ -143,11 +150,12 @@ export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonl
     input: { kind: "signin", source: source.id, service: source.service, flow: source.connect, ...(source.setup.connectors ? { connectors: source.setup.connectors } : {}) },
     ...(source.setup.recommended ? { recommended: true as const } : {}),
   });
+  const withPlugin = (harness: string) => { const id = plugin(harness); return id === undefined ? {} : { plugin: id }; };
   const offersSignin = (source: SetupSource): source is SetupSource & { setup: SigninSetup; connect: "code" | "device" } => !!source.setup && !!source.connect;
   for (const harness of harnesses) {
     for (const offered of harness.setup ?? []) {
       if (providers.some((each) => each.id === offered.provider)) continue;
-      providers.push({ id: offered.provider, label: offered.label, description: offered.description, harness: harness.name, harnessLabel: harness.label });
+      providers.push({ id: offered.provider, label: offered.label, description: offered.description, harness: harness.name, harnessLabel: harness.label, runnable: true, ...withPlugin(harness.name) });
       for (const use of harness.accepts ?? []) {
         const source = sources.find((each) => each.id === use.source);
         if (!source || !offersSignin(source) || source.provider !== offered.provider) continue;
@@ -166,11 +174,29 @@ export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonl
     // Under a provider another harness offers, it would read as that harness's: offered only under its own harness's.
     const offered = providers.find((each) => each.id === source.provider);
     if (offered && offered.harness !== source.harness) continue;
-    if (!offered) providers.push({ id: source.provider, label: source.service, description: source.setup.description, harness: source.harness, harnessLabel: label(source.harness) });
+    if (!offered) providers.push({ id: source.provider, label: source.service, description: source.setup.description, harness: source.harness, harnessLabel: label(source.harness), runnable: false, ...withPlugin(source.harness) });
     methods.push(signin(source, label(source.harness)));
   }
   return { providers, methods };
 }
+
+/**
+ * The words for a setup that can make no bot: no harness runs now. Each installed one is named with how to turn it on
+ * (its plugin: Settings → Plugins, or `house plugin enable <id>`).
+ */
+export function noHarnessWords(setup: SetupCatalog): string {
+  const off = setup.providers.filter((each) => !each.runnable && each.plugin);
+  const named = [...new Map(off.map((each) => [each.plugin!, each.harnessLabel])).entries()];
+  if (!named.length) return "No harness runs bots now: turn one on in Settings → Plugins first.";
+  return `No harness runs bots now: turn ${named.map(([, label]) => label).join(" or ")} on in Settings → Plugins (${named.map(([id]) => `\`house plugin enable ${id}\``).join(" or ")}) first.`;
+}
+
+/** The words for a key whose harness runs no bots now, when a bot would be made on it: how to turn it on. */
+export const offHarnessWords = (offered: ProviderOption): string =>
+  `${offered.harnessLabel} does not run bots now: turn it on in Settings → Plugins${offered.plugin ? ` (\`house plugin enable ${offered.plugin}\`)` : ""}, then set up the bot.`;
+
+/** A setup's providers whose keys can run a new bot now (`ProviderOption.runnable`). */
+export const runnableProviders = (setup: SetupCatalog): ProviderOption[] => setup.providers.filter((each) => each.runnable);
 
 export type SetupChannelKind = "telegram-group" | "telegram-private" | "telegram-dm" | "slack-private";
 

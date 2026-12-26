@@ -1,3 +1,4 @@
+# household-image:codex (guest files and the two the daemon shares: the release binary holds only those two, test/scripts/release-build.test.ts)
 # Pet image for the codex-app-server adapter. The base by digest (the tag only names it): a rebuild starts from these
 # bytes until the digest is bumped.
 ARG BASE_IMAGE=oven/bun:1.4-debian@sha256:93d5032fe06d163427822dc1598f420363759bb18155c9cc90eb1be05a64a19e

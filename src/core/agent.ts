@@ -417,7 +417,7 @@ export interface AgentAdapter {
    * value goes (`placedKeyUse`). Absent (a built-in's): its setting with `needsAccountConnectors`, and its source uses'
    * `connectorWire`, as before.
    */
-  readonly accountConnectors?: { readonly setting: string; readonly hosts: readonly Endpoint[] };
+  readonly accountConnectors?: { readonly setting: string; readonly hosts: readonly Endpoint[]; readonly env?: string };
   /** How its provider reports a subscription's allowance; absent: it cannot be metered (nothing is refused). */
   readonly allowance?: AllowanceReader;
   /** The providers whose keys it runs on (a pet of it runs on one key of one of them). */
@@ -547,6 +547,17 @@ export function placedKeyUse(use: KeyUse, agent: Pick<AgentAdapter, "settings" |
 }
 
 /**
+ * The variable a harness declares for its account connectors (`accountConnectors.env`), as core sets it in a bot's
+ * environment: "true" only for a bot that turned the declared setting on, on a key whose account brings its connectors,
+ * and no scout; "false" otherwise. None when it declares none. Its driver never sets it.
+ */
+export function connectorEnv(agent: Pick<AgentAdapter, "accountConnectors">, settings: Record<string, string> | undefined, keyUse: Pick<KeyUse, "accountConnectors">, scout: boolean): Record<string, string> {
+  const declared = agent.accountConnectors;
+  if (!declared?.env) return {};
+  return { [declared.env]: !scout && keyUse.accountConnectors === true && settings?.[declared.setting] === "true" ? "true" : "false" };
+}
+
+/**
  * A kept placement's key use (its harness not working, the bot placed as it last was): the account connectors' hosts
  * withdrawn at once when the bot's current settings no longer turn them on (or it is a scout), from what its harness
  * declares (`accountConnectors`, its manifest's: no driver asked). Never widened: one turned on meanwhile waits for a
@@ -557,6 +568,15 @@ export function withdrawnKeyUse(use: KeyUse, agent: Pick<AgentAdapter, "accountC
   if (!declared || (!scout && settings?.[declared.setting] === "true")) return use;
   const connector = (target: Endpoint) => declared.hosts.some((host) => host.host === target.host && host.port === target.port);
   return { ...use, wire: use.wire.filter((each) => !connector(each.target)) };
+}
+
+/**
+ * Whether `value` is one of a harness's per-account placeholders, by its manifest's rule (`placeholders`): it ends with
+ * `suffix` and, when declared, has exactly `segments` dot-separated parts. The one matcher of typed keys, on or off.
+ */
+export function placeholderMatches(rule: { readonly suffix?: string; readonly segments?: number } | undefined, value: string): boolean {
+  if (rule?.suffix === undefined || !value.endsWith(rule.suffix)) return false;
+  return rule.segments === undefined || value.split(".").length === rule.segments;
 }
 
 export type SendResult =

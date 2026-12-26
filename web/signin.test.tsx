@@ -126,7 +126,7 @@ test("Sign in again, by the key's own source: a code sign-in starts with its lin
 
 test("the provider and way to sign in come from the catalog alone: another harness's words, none of the built-in ones", () => {
   const other: SetupCatalog = {
-    providers: [{ id: "p", label: "Provider P", description: "Runs on P.", harness: "h", harnessLabel: "Harness H" }],
+    providers: [{ id: "p", label: "Provider P", description: "Runs on P.", harness: "h", harnessLabel: "Harness H", runnable: true }],
     methods: [{ id: "s", provider: "p", name: "pkey", label: "Sign in to Service S", description: "Plans.", steps: ["One.", "Two."], input: { kind: "signin", source: "s", service: "Service S", flow: "device" } }],
   };
   const html = dialog({ setup: other });

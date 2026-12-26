@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import root from "../../package.json" with { type: "json" };
-import image from "../../src/agent-adapters/codex-app-server/codex/package.json" with { type: "json" };
+import image from "../../src/plugins/codex/image/codex/package.json" with { type: "json" };
 import { hostCodex } from "../../src/agent-adapters/codex-app-server/host-codex";
 import { tempDir } from "../helpers";
 
