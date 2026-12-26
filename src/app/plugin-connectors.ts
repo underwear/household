@@ -862,7 +862,11 @@ export class PluginConnectors {
       views = this.deps.bindings.connectionsOf(kind, house).map((binding) => this.connectionView(kind, house, binding.connection));
       trouble = `plugin ${found?.pluginLabel ?? kind} could not list its accounts (house plugin ls says why)`;
     }
-    const accounts: ConnectorAccount[] = views.map((view) => ({ id: view.id, account: view.account, bots: view.bots, access: view.access, needsReconnect: view.needsReconnect, ...(view.fields ? { fields: view.fields } : {}) }));
+    const accounts: ConnectorAccount[] = views.map((view) => ({
+      id: view.id, account: view.account, bots: view.bots, access: view.access, needsReconnect: view.needsReconnect, ...(view.fields ? { fields: view.fields } : {}),
+      // Its access may say Ask me first or Full access while its sign-in allows no change at all: said, so it misleads no one.
+      ...(view.services.length > 0 && view.writable.length === 0 ? { signInReadOnly: true as const } : {}),
+    }));
     const running = !!found?.active && !!found.described;
     return {
       kind, label: this.label(kind, found), ready: running, connect: "flows", accounts, flows: running ? flowViews(found!.described) : [], ...(found ? { plugin: found.plugin } : {}),

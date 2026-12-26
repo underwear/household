@@ -22,7 +22,8 @@ import { approvalRunFile } from "../../src/infra/approval-store";
 import { mailSendPreview } from "../../src/infra/mail/operations";
 import { WHATSAPP_APPROVAL_OPERATIONS } from "../../src/infra/whatsapp/operations";
 import { ApprovalBlobStore, approvalBlobsFile } from "../../src/infra/approval-blob-store";
-import { SLACK_APPROVAL_OPERATIONS } from "../../src/infra/slack/operations";
+import { slackOperations } from "../../src/plugins/slack-connector/operations.ts";
+import { pluginLib } from "../../src/app/plugin-host";
 import { FAKE_HARNESS, FIXTURE, FIXTURE_CHANNEL, FIXTURE_CONNECTION, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 const VM = `household.${FIXTURE.house}.${FIXTURE.bot}`;
@@ -501,7 +502,7 @@ test("a waiting Slack upload survives a restart with its file, decidable once ch
   await daemon.stop();
   const run = readFileSync(approvalRunFile(f.paths.stateDir), "utf8").trim();
   const id = "0b9b0e0c-6b8e-4d7a-9a51-000000000005", now = Date.now();
-  const upload = SLACK_APPROVAL_OPERATIONS.find((each) => each.id === "files.upload")!;
+  const upload = slackOperations(pluginLib()).SLACK_APPROVAL_OPERATIONS.find((each) => each.id === "files.upload")!;
   const bytes = new TextEncoder().encode("a report"), file = { name: "report.pdf", type: "application/octet-stream", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
   const content = { path: "report.pdf", channel_id: "C123" };
   f.read((store) => {
@@ -528,7 +529,8 @@ test("a waiting Slack upload survives a restart with its file, decidable once ch
     expect((await view()).checking).toBeUndefined();
   } finally { await daemon.stop(); }
   expect([f.read((store) => store.approvals.get(id)!.state), held()]).toEqual(["pending", 1]);
-  daemon = await f.start({ connectorKinds: (options) => connectorKinds(options).filter((kind) => kind.provider !== "slack") });
+  // The Slack connector's plugin not there at all (a copy of Household without it): its kind provided by nothing.
+  daemon = await f.start({ plugins: { bundled: bundledPlugins().filter((each) => (each.manifest as { household: { id: string } }).household.id !== "slack-connector") } });
   try {
     expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.state).toBe("running");
     expect(f.read((store) => store.approvals.get(id))).toMatchObject({ state: "cancelled", endReason: "no-provider" });

@@ -149,7 +149,7 @@ export async function microsoftKit(options: MicrosoftKitOptions = {}) {
     stateDir, version: "0.23.0", bundled: [microsoftBundled(options.files, (ctx) => { contexts.push(ctx); })], records: store.plugins, legacy: LEGACY_GRANTS,
     log: { info: (line) => lines.push(line), warn: (line) => lines.push(line), error: (line) => lines.push(line) }, redact: (text) => text,
     reservedIds: () => [], houses: () => houses, ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
-    coreNames: () => ({ kinds: [], platforms: [], connectors: ["slack", "mail", "whatsapp"], credentialSources: [] }),
+    coreNames: () => ({ kinds: [], platforms: [], connectors: ["mail", "whatsapp"], credentialSources: [] }),
     kv: store, connectorLists: new Map([...LEGACY_CONNECTOR_LISTS].map(([kind, shape]) => [legacyConnectorKey(kind), shape])),
     hostEnv: options.hostEnv ?? CLIENT_ENV, outbound: microsoft.outbound(), timeouts: { refreshWindow: 0 },
     connectors: { register: (plugin) => frame!.register(plugin, () => []), removed: (...args) => frame!.removed(...args), relabel: (...args) => frame!.relabel(...args), active: (plugin) => frame!.activated(plugin), ended: (plugin, how) => frame!.ended(plugin, how) },

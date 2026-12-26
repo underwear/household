@@ -3,8 +3,9 @@ import { bundledPlugins } from "../../src/app/plugins";
 import { MICROSOFT_SAMPLES } from "../infra/connector-operation-samples";
 import { microsoftKit } from "./microsoft-kit";
 import { frozenRequest, plainRequest, type ApprovalBlob, type ApprovalContext } from "../../src/core/approval-records";
-import { APPROVAL_SAMPLES, GOOGLE_SAMPLES, sampleSeed } from "../infra/connector-operation-samples";
+import { APPROVAL_SAMPLES, GOOGLE_SAMPLES, sampleSeed, SLACK_WRITE_SAMPLES } from "../infra/connector-operation-samples";
 import { googleKit, type Received } from "./google-kit";
+import { ALL_SCOPES, slackKit } from "./slack-connector-kit";
 
 /*
  * The execute harness (p4-design.md §3.7, M8): every write operation of every bundled connector plugin, run through its
@@ -96,6 +97,48 @@ const PLUGINS: Record<string, () => Promise<void>> = {
           expect({ name, followUps }).toEqual({ name, followUps: [{ method: "GET", url: `https://www.googleapis.com/gmail/v1/users/me/drafts/${draft}?format=minimal` }, { method: "DELETE", url: `https://www.googleapis.com/gmail/v1/users/me/drafts/${draft}` }] });
         } else expect({ name, followUps }).toEqual({ name, followUps: [] });
         for (const call of [first!, ...rest]) expect(new URL(call.url).host).toBe("www.googleapis.com");
+      }
+    }
+  },
+  "slack-connector": async () => {
+    const k = await slackKit();
+    kits.push(k);
+    k.slack.scopes = [...ALL_SCOPES];
+    const connection = await k.connect("auto");
+    const kind = k.kind();
+    const UPLOAD = "https://files.slack.com/upload/v1/harness-signed";
+    k.slack.api = (request) => request.url === "https://slack.com/api/files.getUploadURLExternal" ? Response.json({ ok: true, file_id: "F777", upload_url: UPLOAD })
+      : request.url === UPLOAD ? new Response("OK") : Response.json({ ok: true, ts: "1700000000.000300" });
+    const writes = kind.described!.approvals;
+    // Every write operation it declares has its approval here (none forgotten, none extra).
+    expect(writes.map((each) => each.id).sort()).toEqual(kind.described!.operations.filter((each) => each.access !== "read").map((each) => each.id).sort());
+    for (const descriptor of writes) {
+      const samples = APPROVAL_SAMPLES[`${descriptor.provider}/${descriptor.id}`] ?? SLACK_WRITE_SAMPLES[descriptor.id]!.map((params) => ({ content: params, blobs: [] as ApprovalBlob[] }));
+      for (const [index, sample] of samples.entries()) {
+        const content = descriptor.content.parse(sample.content);
+        const seed = sampleSeed(descriptor.id, index);
+        const built = frozenRequest(plainRequest(descriptor.request(content, seed, sample.blobs))) as { method: string; url: string; headers: Record<string, string>; body?: string } | { start: { method: string; url: string; headers: Record<string, string>; body: string }; complete: Record<string, unknown> };
+        const context: ApprovalContext = { id: seed, house: "home", agent: "alice", connection, accountId: "T123:U123", account: "Personal · igor" };
+        const before = k.slack.calls.length;
+        const run = kind.execute(() => kind.contribution!.write.execute(context, content, sample.blobs, built, new AbortController().signal), 30_000);
+        if ("off" in run) throw new Error("the Slack connector is off");
+        await run.promise;
+        const [first, ...rest] = k.slack.calls.slice(before);
+        const name = `${descriptor.id}#${index}`;
+        // The first request on the wire is the one built (an upload's: its start), byte for byte; its token the connection's own.
+        const main = "start" in built ? built.start : built;
+        expect({ name, wire: wireOf(first!) }).toEqual({ name, wire: builtOf(main) });
+        expect(first!.headers.authorization).toBe("Bearer xoxp-private-token");
+        // Then its declared follow-ups only: an upload's bytes to the URL Slack gave (no token), then its completion.
+        const followUps = rest.map((call) => ({ method: call.method, url: call.url, authorization: call.headers.authorization, body: call.url === UPLOAD ? [...call.body] : JSON.parse(call.text) as unknown }));
+        if ("start" in built) {
+          const { title, ...share } = built.complete;
+          expect({ name, followUps }).toEqual({ name, followUps: [
+            { method: "POST", url: UPLOAD, authorization: undefined, body: [...sample.blobs[0]!.bytes] },
+            { method: "POST", url: "https://slack.com/api/files.completeUploadExternal", authorization: "Bearer xoxp-private-token", body: { files: [{ id: "F777", title }], ...share } },
+          ] });
+        } else expect({ name, followUps }).toEqual({ name, followUps: [] });
+        for (const call of [first!, ...rest]) expect(["slack.com", "files.slack.com"]).toContain(new URL(call.url).host);
       }
     }
   },

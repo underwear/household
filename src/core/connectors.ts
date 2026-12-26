@@ -47,4 +47,9 @@ export interface ConnectorAccount {
   needsReconnect: boolean;
   /** A plugin's kind's: what a reconnect of it starts from (its reconnect flow's fields). */
   fields?: Record<string, unknown>;
+  /**
+   * A plugin's kind's: its sign-in at the provider lets nothing be changed (it has services, none of them writable), so
+   * whatever its access, bots change nothing through it until it is connected again allowing changes.
+   */
+  signInReadOnly?: true;
 }

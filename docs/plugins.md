@@ -41,8 +41,8 @@ their settings.
   and `wss-backup.slack.com`), so nothing of your app's tokens goes anywhere else. Turned off, its channels stay in your
   configuration and show that they need the plugin, owners on Slack are nobody's owner meanwhile, and cards waiting for
   you are decided in **Approvals** in the admin or with `house approvals`. The Slack connector, which lets bots read and
-  write in your Slack workspace with your account, is separate from it: turning the plugin off changes nothing there. No
-  other plugin may take its names (the `slack` owners, its kind of channel) while it is installed, on or off.
+  write in your Slack workspace with your account, is a plugin of its own: turning this one off changes nothing there.
+  No other plugin may take its names (the `slack` owners, its kind of channel) while it is installed, on or off.
 - **HTTP channel** brings [HTTP endpoints](../http-endpoints/): a voice shortcut or a script sends a bot text with a
   token and gets its answer back. It is on by default, so a household that had endpoints before keeps them, with the
   same tokens; it listens on a port only for an endpoint of a workspace whose **HTTP channels** feature is on, and
@@ -57,6 +57,15 @@ their settings.
   browser only to Google's sign-in page. Turned off, its bots lose its tools at once, its accounts stay listed (you can
   still take bots or access away), and changes waiting for your approval are cancelled. No other plugin may take its
   connector (`google`) while it is installed, on or off.
+- **Slack connector** brings the [Slack connector](../connectors/#slack): bots search and read Slack as a user you
+  connect, and post as them when their access allows. It is on by default, so a household that connected Slack users
+  before keeps them with nothing to change: the same tokens, the same bots and access, the same tool names for its bots,
+  and every change still waiting for your approval, which is sent exactly as you were shown it. It connects only to
+  Slack's own servers (`slack.com` and its file hosts), and sends your browser only to Slack's sign-in page. Turned off,
+  its bots lose its tools at once, its accounts stay listed (you can still take bots or access away), and changes
+  waiting for your approval are cancelled; a sign-in renewing itself at that moment still keeps its new keys. It is
+  separate from the Slack plugin, which is a chat channel. No other plugin may take its connector (`slack`) while it is
+  installed, on or off.
 - **Memory** keeps each bot's [memory](../instructions/#memory): durable notes across sessions, the `core` note it is
   given at every start and the topic notes it looks up. It is on by default and brings a workspace switch,
   **Memory**, also on by default. Turned off for a workspace, that workspace's bots and their sideworkers lose their

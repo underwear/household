@@ -8,6 +8,7 @@ import httpChannel from "../plugins/http-channel/package.json" with { type: "jso
 import memory from "../plugins/memory/package.json" with { type: "json" };
 import microsoft from "../plugins/microsoft/package.json" with { type: "json" };
 import slack from "../plugins/slack/package.json" with { type: "json" };
+import slackConnector from "../plugins/slack-connector/package.json" with { type: "json" };
 import telegram from "../plugins/telegram/package.json" with { type: "json" };
 
 import { join } from "node:path";
@@ -53,6 +54,7 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: google, load: () => import("../plugins/google/daemon.ts"), files: () => bundledFiles("google") },
   { manifest: microsoft, load: () => import("../plugins/microsoft/daemon.ts"), files: () => bundledFiles("microsoft") },
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory") },
+  { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector") },
 ];
 
 /**
@@ -87,7 +89,7 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   },
   // Slack's messenger, as Household kept it before it was a plugin (p4-design.md §4.11, §7.1): its records of each chat's
   // threads, cards and reactions (`slack.<team>.<chat>.…`) and of each bot's events seen (`slack.<team>.<bot>.seen`),
-  // adopted in place. Not the Slack connector's record (`house.connectors.slack.v1`), which stays core's.
+  // adopted in place. Not the Slack connector's record (`house.connectors.slack.v1`): that is plugin slack-connector's.
   slack: { kv: { prefixes: ["slack."] } },
   // Microsoft To Do, as Household kept it before it was a plugin (p4-design.md §3.4, §7.1): its connections' list (its
   // tokens, adopted in place; their bots and access are Household's records'), and the variable that names another OAuth
@@ -105,5 +107,13 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     kv: { keys: ["house.connectors.google.v1"] },
     env: ["HOUSEHOLD_GOOGLE_CLIENT_ID", "HOUSEHOLD_GOOGLE_CLIENT_SECRET"],
     lockPrefixes: ["gmail-draft:"],
+  },
+  // The Slack connector, as Household kept it before it was a plugin (p4-design.md §3.4, §7.1, D12: a plugin of its own,
+  // apart from the Slack messenger): its connections' list (users' tokens, rotating ones' refresh tokens, adopted in
+  // place; their bots and access are Household's records'), and the variable that names another Slack app (a source
+  // build's). No lock keys: none of its changes holds one. Its bots' tools keep their names: they are made from its kind.
+  "slack-connector": {
+    kv: { keys: ["house.connectors.slack.v1"] },
+    env: ["HOUSEHOLD_SLACK_CLIENT_ID"],
   },
 };

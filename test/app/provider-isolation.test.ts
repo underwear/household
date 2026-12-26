@@ -70,7 +70,7 @@ test("a connector whose update fails: the start and reloads succeed, the others 
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
     // Every other kind was told of the workspaces; Email failed alone.
-    expect(new Set(updated)).toEqual(new Set(["slack", "whatsapp"]));
+    expect(new Set(updated)).toEqual(new Set(["whatsapp"]));
     const reason = "its bots' access could not be updated, so none of its bots may use it";
     const report = (await status(f))!;
     expect(report.state).toBe("running");
@@ -98,7 +98,7 @@ test("a connector whose update fails: the start and reloads succeed, the others 
     // A reload while it still fails: it succeeds, the others updated again.
     updated.length = 0;
     await f.reload();
-    expect(new Set(updated)).toEqual(new Set(["slack", "whatsapp"]));
+    expect(new Set(updated)).toEqual(new Set(["whatsapp"]));
     expect((await status(f))!.degraded).toEqual([{ what: "connector Email", reason }]);
 
     // Working again: the next reload clears the mark, and its bot may use it.
