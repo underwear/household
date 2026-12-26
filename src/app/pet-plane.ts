@@ -8,7 +8,7 @@ import type { FolderSize } from "../infra/host-storage";
 import type { PetInstructions } from "../infra/pet-instructions";
 import type { EventLog } from "../infra/event-log";
 import { HouseSkills, GUEST_SKILLS, BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, PERSONAL_SKILLS } from "../infra/house-skills";
-import { knownAgents } from "./agents";
+import { harnessLayouts, knownAgents, type HarnessLayout } from "./agents";
 import { createHash, randomBytes } from "node:crypto";
 import type { AgentAdapter, Exec } from "../core/agent";
 import { Lapsed, type CommitGuard, type ContainerInfo, type ContainerRuntime, type ContainerSpec, type Mount, type PetRuntime } from "../infra/runtime";
@@ -322,6 +322,8 @@ export class PetPlane {
   readonly progress = new LifecycleProgress();
   /** Each agent's image, prepared once: two VMs booting at once wait for the same download, never start two. */
   private readonly images = new Map<string, ImageEntry>();
+  /** Every installed harness's layout, on or off, sorted by name (`harnessLayouts`): core's alone until the daemon says. */
+  private layouts: () => readonly HarnessLayout[] = () => harnessLayouts(knownAgents());
   private waiting = true;
   private resident: ContainerInfo[] = [];
   /** Whether `resident` has been read since this plane began (until then, every VM there is counts as live). */
@@ -446,6 +448,12 @@ export class PetPlane {
   lifecycleIdle(name: string): boolean { return this.settled(name) !== undefined; }
   /** The epoch of VM `name`'s lifecycle calls (`VmChanges`); undefined while one is in flight. */
   lifecycleEpoch(name: string): number | undefined { return this.settled(name); }
+
+  /**
+   * Where every installed harness keeps its files, on or off (the daemon's registry: core's and every installed plugin's
+   * manifest): the skill links a launch makes and the instruction links a bot retires.
+   */
+  useLayouts(layouts: () => readonly HarnessLayout[]): void { this.layouts = layouts; }
 
   constructor(
     private readonly runtime: ExecutionRuntime,
@@ -905,7 +913,7 @@ export class PetPlane {
     const target = petInstructionsPath(placed.agent);
     if (roleOf(placed) !== "bot" || !this.instructions || !target) return;
     const overrides = (placed.agent.instructionOverrides ?? []).map(file => `${PET_WORKSPACE}/${file}`);
-    const others = [...knownAgents().values()].flatMap(agent => [...(agent.formerInstructionsFiles ?? []), petInstructionsPath(agent)].filter(path => path !== undefined));
+    const others = this.layouts().flatMap(agent => [...(agent.formerInstructionsFiles ?? []), petInstructionsPath(agent)].filter(path => path !== undefined));
     try {
       const { retired = [] } = await this.instructions.read(placementHome(placed.house, placed.pet), target, overrides, [...new Set(others)]);
       if (retired.length) {
@@ -1232,7 +1240,7 @@ export class PetPlane {
       ...AGENT_TOOL_ENV,
       ...harnessEnv,
       ...keyUse.env,
-      ...(skillsPath ? skillLinks(agent.skillsDirectory!, roleOf(placed) === "bot") : {}),
+      ...(skillsPath ? skillLinks(agent.skillsDirectory!, roleOf(placed) === "bot", this.layouts()) : {}),
       HTTPS_PROXY: proxy,
       https_proxy: proxy,
       NO_PROXY: host,
@@ -1340,12 +1348,13 @@ function withLineage(spec: ContainerSpec, current: ContainerInfo | undefined, pl
 const mountedVolumes = (mounts: Mount[]) => mounts.filter(mount => mount.target.startsWith(`${VOLUMES_ROOT}/`)).map(mount => `${mount.target.slice(VOLUMES_ROOT.length + 1)}:${"readOnly" in mount && mount.readOnly ? "ro" : "rw"}`).join(",");
 
 /**
- * What the guest skills setup (infra/guest-skills.ts) links, for every harness Household knows, not only the pet's
- * own: a pet that changes agent finds its skills where the new one looks. A sideworker's directory is a project, not
- * its own: no personal skills are linked there.
+ * What the guest skills setup (infra/guest-skills.ts) links, for every installed harness (`layouts`, on or off, sorted by
+ * name: `harnessLayouts`), not only the pet's own: a pet that changes agent finds its skills where the new one looks,
+ * and turning a harness off changes no other bot's launch. A sideworker's directory is a project, not its own: no
+ * personal skills are linked there.
  */
-export function skillLinks(primary: string, personal: boolean): Record<string, string> {
-  const agents = [...knownAgents().values()];
+export function skillLinks(primary: string, personal: boolean, layouts: readonly HarnessLayout[] = harnessLayouts(knownAgents())): Record<string, string> {
+  const agents = layouts;
   const user = [...new Set(agents.flatMap((agent) => (agent.skillsDirectory ? [agent.skillsDirectory] : [])))];
   const workspace = [...new Set(agents.flatMap((agent) => (agent.workspaceSkillsDirectory ? [`work/${agent.workspaceSkillsDirectory}`] : [])))].filter((path) => path !== PERSONAL_SKILLS);
   return {

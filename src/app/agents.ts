@@ -77,6 +77,24 @@ export const offHarness = (agents: HarnessMap, name: string): InstalledHarness |
 /** The providers some harness takes, installed on or off: a key of any other is said to be of none. */
 export const takenProviders = (agents: HarnessMap): string[] => [...new Set([...[...agents.values()].flatMap((agent) => agent.providers), ...(agents.installed?.() ?? []).flatMap((each) => each.providers)])];
 
+/** Where a harness keeps its files in the guest: what skill and instruction links are made and retired for. */
+export type HarnessLayout = Pick<HarnessFacts, "name" | "skillsDirectory" | "workspaceSkillsDirectory" | "workspaceInstructionsFile" | "formerInstructionsFiles">;
+
+/**
+ * Every installed harness's layout, on or off (p6-design.md A.2.6): the harnesses of `agents` (core's, and the plugins'
+ * on), and each installed one's from its manifest (`files`), each once, sorted by name. A bot's launch depends on them
+ * (its skill links), so turning a harness's plugin off or on changes no other bot's launch.
+ */
+export function harnessLayouts(agents: HarnessMap): HarnessLayout[] {
+  const out = new Map<string, HarnessLayout>();
+  for (const each of agents.installed?.() ?? []) {
+    const { files } = each;
+    out.set(each.name, { name: each.name, ...(files.skills === undefined ? {} : { skillsDirectory: files.skills }), ...(files.workspaceSkills === undefined ? {} : { workspaceSkillsDirectory: files.workspaceSkills }), ...(files.instructions === undefined ? {} : { workspaceInstructionsFile: files.instructions }), ...(files.formerInstructions === undefined ? {} : { formerInstructionsFiles: files.formerInstructions }) });
+  }
+  for (const agent of agents.values()) if (!out.has(agent.name)) out.set(agent.name, agent);
+  return [...out.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 /** The agent of a pet whose config does not name one. */
 export const DEFAULT_AGENT = DEFAULT_HARNESS;
 
