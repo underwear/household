@@ -106,7 +106,7 @@ export class TurnTargetStore {
   targetlessPairs(from: AdoptFrom): { house: string; bot: string }[] {
     if (![from.table, from.house, from.bot, from.target].every((name) => typeof name === "string" && IDENTIFIER.test(name))) return [];
     try {
-      return this.db.query<{ house: string; bot: string }, []>(`SELECT DISTINCT [${from.house}] AS house, [${from.bot}] AS bot FROM [${from.table}] WHERE [${from.target}] IS NULL AND state = 'scheduled' ORDER BY 1, 2`).all();
+      return this.db.query<{ workspace: string; bot: string }, []>(`SELECT DISTINCT [${from.house}] AS workspace, [${from.bot}] AS bot FROM [${from.table}] WHERE [${from.target}] IS NULL AND state = 'scheduled' ORDER BY 1, 2`).all().map((row) => ({ house: row.workspace, bot: row.bot }));
     } catch {
       return [];
     }
