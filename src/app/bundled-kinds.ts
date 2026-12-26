@@ -1,9 +1,10 @@
 import type { MessengerDescription } from "../core/messenger";
-import { pluginSection, validateManifest, type ManifestHarness, type PluginManifest } from "../core/plugin-manifest";
+import { validateManifest, type ManifestHarness, type PluginManifest } from "../core/plugin-manifest";
+import { bundledWanted } from "./harness-images";
 import type { Described, DescribedHarness, DescribedKind, HouseholdPlugin } from "../core/plugin";
 import type { HarnessFacts } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem } from "../core/harness-contract";
-import { knownAgents, knownCredentialSources, type HarnessMap, type InstalledHarness } from "./agents";
+import { byHarnessName, knownAgents, knownCredentialSources, type HarnessMap, type InstalledHarness } from "./agents";
 import { liveMap } from "./kinds";
 import { harnessFacts } from "./plugin-harnesses";
 import { channelName, channelSecrets, type ChannelKinds } from "../core/channels";
@@ -43,8 +44,12 @@ export interface BundledRead {
   problem?: string;
 }
 
-/** Reads the bundled plugins against the config's `plugins` sections. */
-export async function readBundled(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[] = bundledPlugins()): Promise<BundledRead[]> {
+/**
+ * Reads the bundled plugins against the config's `plugins` sections. `blocked`: those that can't start whatever their
+ * section says, with why (`legacyBlocks`, as the daemon decides): not working, their section not read. `settings` false:
+ * their settings not judged (`bundledWanted`: a running Household's state says).
+ */
+export async function readBundled(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[] = bundledPlugins(), blocked: ReadonlyMap<string, string> = new Map(), settings = true): Promise<BundledRead[]> {
   const out: BundledRead[] = [];
   for (const each of bundled) {
     let manifest: PluginManifest;
@@ -56,10 +61,9 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
       // switch read as none this Household has.
       manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) });
     } catch { continue; }
-    let on: boolean;
-    let problem: string | undefined;
-    // A section that cannot be read fails the plugin (the daemon's rule, plugin-host `wants`): not working, never off.
-    try { on = pluginSection(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined).enabled ?? manifest.defaultEnabled; } catch (error) { on = false; problem = (error as Error).message; }
+    // A section that cannot be read, or settings its manifest refuses, fail the plugin (the daemon's rule): not working,
+    // never off.
+    const { on, problem } = bundledWanted(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined, manifest, blocked.get(manifest.id), settings);
     const provides = manifest.provides;
     const read: BundledRead = {
       id: manifest.id, label: manifest.label, on,
@@ -136,9 +140,9 @@ export function offBundled(read: readonly BundledRead[], what: "switch" | "kind"
  * daemon knows them), and the plugin each kind of one off needs. The config is read once first, with core's kinds only,
  * for its `plugins` sections; a config that cannot be read leaves the registry as it was (the caller's read says why).
  */
-export async function attachBundled(registry: ChannelRegistry, sections: () => Promise<Readonly<Record<string, unknown>> | undefined>, bundled: readonly BundledPlugin[] = bundledPlugins()): Promise<BundledRead[]> {
+export async function attachBundled(registry: ChannelRegistry, sections: () => Promise<Readonly<Record<string, unknown>> | undefined>, bundled: readonly BundledPlugin[] = bundledPlugins(), blocked: () => ReadonlyMap<string, string> = () => new Map()): Promise<BundledRead[]> {
   let read: BundledRead[];
-  try { read = await readBundled(await sections(), bundled); } catch { return []; }
+  try { read = await readBundled(await sections(), bundled, blocked()); } catch { return []; }
   const messengers = describedMessengers(read);
   registry.attach({ described: () => messengers, messengers: () => new Map(), needs: (kind) => offBundled(read, "kind", kind) });
   return read;
@@ -197,7 +201,7 @@ export function describedHarnesses(read: readonly BundledRead[], bundled: readon
     const broken = failed.has(harness.plugin) || plugin?.failed === true;
     return { ...harness, on: !broken && plugin?.on === true && facts.has(harness.name), ...(broken ? { failed: true, ...(problem ? { problem } : {}) } : {}) };
   });
-  return Object.assign(facts, { installed: () => installed });
+  return Object.assign(byHarnessName(facts), { installed: () => installed });
 }
 
 /**

@@ -1,4 +1,5 @@
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
+import { statSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
 import type { OwnerMigrations } from "./migration-registry";
 
@@ -41,6 +42,27 @@ export const PLUGIN_HOST_MIGRATIONS: readonly string[] = [
 ];
 
 export const pluginHostMigrations = (): OwnerMigrations => ({ owner: PLUGIN_HOST_OWNER, migrations: PLUGIN_HOST_MIGRATIONS });
+
+/**
+ * Whether the database at `path` has a local plugin `id` installed that was not added in place of a bundled one (its
+ * override flag decoded as the host decodes it: only 1 is one), read read-only for what has no daemon to ask: never
+ * migrated, never written. None installed only when that is known: no database there (looked up, not missing for a
+ * folder that can't be searched), or one from before the records (no version of their owner). Undefined when it can't
+ * tell: a lookup or read that fails, or the records' table gone while their owner's version says it is there.
+ */
+export function installedLocalCopy(path: string, id: string): boolean | undefined {
+  try { if (!statSync(path, { throwIfNoEntry: false })) return false; } catch { return undefined; }
+  let db: Database;
+  try { db = new Database(path, { readonly: true }); } catch { return undefined; }
+  try {
+    const table = (name: string) => db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
+    if (!table("plugins")) {
+      const version = table("owner_versions") ? db.query<{ version: number }, [string]>("SELECT version FROM owner_versions WHERE owner = ?").get(PLUGIN_HOST_OWNER)?.version : undefined;
+      return version ? undefined : false;
+    }
+    return db.query<Pick<Row, "override">, [string]>("SELECT override FROM plugins WHERE id = ? AND removed_at IS NULL").all(id).some((row) => row.override !== 1);
+  } catch { return undefined; } finally { db.close(); }
+}
 
 /** A local plugin as added: what the owner approved. */
 export interface PluginRecord {

@@ -8,7 +8,7 @@
  * `keyProblemOf`, P6.5c1), edited in the fixture by hand.
  */
 
-import { PLACEHOLDER_API_KEY as CLAUDE_API_PLACEHOLDER, PLACEHOLDER_TOKEN as CLAUDE_TOKEN_PLACEHOLDER } from "../../src/agent-adapters/claude-code-tmux";
+import { PLACEHOLDER_API_KEY as CLAUDE_API_PLACEHOLDER, PLACEHOLDER_TOKEN as CLAUDE_TOKEN_PLACEHOLDER } from "../../src/plugins/claude-code/daemon";
 import { PLACEHOLDER_API_KEY as CODEX_API_PLACEHOLDER } from "../../src/agent-adapters/codex-app-server";
 import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
 

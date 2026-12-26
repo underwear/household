@@ -10,14 +10,16 @@ import type { DescribedHarness } from "../../src/core/plugin";
 import type { ManifestHarness } from "../../src/core/plugin-manifest";
 import { envProblem } from "../../src/core/secrets";
 import { KEY_VALUES, PROVIDERS, SUBMISSIONS, tableOf, type Answers } from "./harness-declarations-grid";
+import { withClaudeCode } from "../plugins/claude-code-kit";
 
 /*
  * The table was recorded from the code before (commit "Record today's key matching…"): `useKey` of each adapter,
  * delivery's `sameText`, household-log's `EXPECTED_MISSES`, core/secrets' `RESERVED_ENV`. What the adapters declare
- * now, through core's matcher and helpers, must give it byte for byte.
+ * now, through core's matcher and helpers, must give it byte for byte: Claude Code's as its plugin declares it, composed
+ * as the daemon composes it (test/plugins/claude-code-kit.ts).
  */
 const TABLE = join(import.meta.dir, "harness-declarations-table.json");
-const agents = knownAgents();
+const agents = withClaudeCode(knownAgents());
 
 const answers: Answers = {
   keyUse: (harness, provider, value) => keyUse(agents.get(harness)!, provider, value),
@@ -84,7 +86,11 @@ function asPlugin(agent: AgentAdapter): { described: DescribedHarness; manifest:
   const wire = [...new Set([...targets, ...(agent.allowance ? [hostOf(agent.allowance.target)] : []), ...(agent.expectedMisses ?? []).map((miss) => miss.host)])];
   // Its files and the variables its driver sets are its manifest's (p6-design.md A.2.1).
   const files = Object.fromEntries(Object.entries({ skills: agent.skillsDirectory, workspaceSkills: agent.workspaceSkillsDirectory, instructions: agent.workspaceInstructionsFile, instructionOverrides: agent.instructionOverrides && [...agent.instructionOverrides], formerInstructions: agent.formerInstructionsFiles && [...agent.formerInstructionsFiles], session: agent.sessionFile }).filter(([, value]) => value !== undefined));
-  return { described, manifest: { name: agent.name, providers: [...agent.providers], wire, image: { context: "./image" }, reservedEnv: [...(agent.reservedEnv ?? [])], envNames: [...agent.envNames], files } };
+  // Its account connectors: the setting that turns them on, and the hosts only its uses' connectorWire reach.
+  const setting = agent.settings?.find((each) => each.needsAccountConnectors)?.key;
+  const connectorHosts = [...new Set(accepts.flatMap((use) => (use.connectorWire ?? []).map(({ target }) => hostOf(target))))].sort();
+  const accountConnectors = setting === undefined ? {} : { accountConnectors: { setting, hosts: connectorHosts } };
+  return { described, manifest: { name: agent.name, providers: [...agent.providers], wire, image: { context: "./image" }, reservedEnv: [...(agent.reservedEnv ?? [])], ...accountConnectors, envNames: [...agent.envNames], files } };
 }
 
 test("both built-in harnesses, written as plugin declarations, pass the describe check, and core's reading of their keys matches the same as they do", () => {

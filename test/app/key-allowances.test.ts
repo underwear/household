@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
+import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { KeyValueStore } from "../../src/infra/sqlite-store";
 import { KeyAllowances } from "../../src/app/key-allowances";
 import type { PlacedPet } from "../../src/app/agents";
-import { knownAgents } from "../../src/app/agents";
 
 const anthropic = { host: "api.anthropic.com", port: 443 };
-const claude = knownAgents().get("claude-code-tmux")!;
+const claude = claudeCodeTmux;
 /** An agent whose provider says nothing of allowances (no reader). */
 const mute: AgentAdapter = { ...claude, name: "mute", allowance: undefined };
 const placed = (pet: string, key: string, agent: AgentAdapter = claude) => ({ house: "work", pet, key, agent } as unknown as PlacedPet);

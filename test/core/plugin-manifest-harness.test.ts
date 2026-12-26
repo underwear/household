@@ -32,6 +32,9 @@ describe("a harness plugin's manifest", () => {
     expect(valid.unstable).toBe(true);
     expect(grantWords("harness", grantNamesOf(valid))).toBe("runs bots on echo-harness in VMs from image household-agent-echo-harness; their keys go to: api.echo-fixture.net, files.echo-fixture.net:8443");
     expect(grantWords("harness")).toBe("runs bots in VMs");
+    // Hosts only the account's connectors reach are said apart, with the setting that turns them on.
+    const connectors = validateManifest(manifest({ provides: { harnesses: [harness({ wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], accountConnectors: { setting: "connectors", hosts: ["connectors.echo-fixture.net"] } })] } }), bundled);
+    expect(grantWords("harness", grantNamesOf(connectors))).toBe("runs bots on echo-harness in VMs from image household-agent-echo-harness; their keys go to: api.echo-fixture.net, and connectors.echo-fixture.net only for bots whose owner turns on the account's connectors (setting connectors), never a scout");
   });
 
   test.each([
@@ -67,6 +70,10 @@ describe("a harness plugin's manifest", () => {
     ["a prefix too short", manifest({ provides: { harnesses: [harness({ reservedEnv: ["E_"] })] } }), "at least 4 characters"],
     ["Household's prefix", manifest({ provides: { harnesses: [harness({ reservedEnv: ["HOUSEHOLD_"] })] } }), "HOUSEHOLD_ is Household's own"],
     ["a prefix of Household's", manifest({ provides: { harnesses: [harness({ reservedEnv: ["HOUSE_"] })] } }), undefined],
+    ["account connectors on a host not its", manifest({ provides: { harnesses: [harness({ accountConnectors: { setting: "connectors", hosts: ["connectors.echo-fixture.net"] } })] } }), "provides.harnesses[0].accountConnectors.hosts names connectors.echo-fixture.net, which is not among its hosts (provides.harnesses[].wire)"],
+    ["account connectors' setting no key", manifest({ provides: { harnesses: [harness({ accountConnectors: { setting: "Connectors!", hosts: [] } })] } }), "provides.harnesses[0].accountConnectors.setting is a setting's key"],
+    ["account connectors on a wildcard", manifest({ provides: { harnesses: [harness({ wire: ["api.echo-fixture.net"], accountConnectors: { setting: "connectors", hosts: ["*.echo-fixture.net"] } })] } }), "accountConnectors.hosts: \"*.echo-fixture.net\" is a wildcard"],
+    ["account connectors on its own host", manifest({ provides: { harnesses: [harness({ wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], accountConnectors: { setting: "connectors", hosts: ["Connectors.Echo-Fixture.net:443"] } })] } }), undefined],
   ])("refused: %s", (_what, raw, words) => {
     if (words === undefined) { expect(() => validateManifest(raw, bundled)).not.toThrow(); return; }
     expect(refusal(raw)).toContain(words);

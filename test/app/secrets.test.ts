@@ -1,8 +1,9 @@
 import { Deletions } from "../../src/app/deletions";
+import { withClaudeCode } from "../plugins/claude-code-kit";
 import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents, placePets, reservedEnvOf } from "../../src/app/agents";
+import { placePets, reservedEnvOf } from "../../src/app/agents";
 import { channelChecks } from "../../src/app/channel-fields";
 import { petKeys } from "../../src/app/keys";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "../../src/app/credentials";
@@ -24,7 +25,7 @@ const CONFIG = `version: 4\nkeys:\n  claude: {provider: anthropic, value: ${KEY}
 function store(config = CONFIG) {
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, config);
-  return { config: new ConfigStore(path, withHttpKinds, [], configCheck(knownAgents(), undefined, withHttpPlatforms)), text: () => readFileSync(path, "utf8") };
+  return { config: new ConfigStore(path, withHttpKinds, [], configCheck(withClaudeCode(), undefined, withHttpPlatforms)), text: () => readFileSync(path, "utf8") };
 }
 
 test("the placeholder is swapped where it stands, or inside Basic credentials; nowhere else", () => {
@@ -85,7 +86,7 @@ test("a house's pets get its secrets: a placeholder in their VM, a gateway rule 
   const { config } = store();
   await config.addSecret("work", "github", { value: "ghp_real", hosts: ["github.com"], env: "GITHUB_TOKEN" });
   const household = await config.load();
-  const placed = placePets(knownAgents(), household).placed;
+  const placed = placePets(withClaudeCode(), household).placed;
   const sibling = placed.find(({ pet }) => pet === "sibling")!;
   expect(sibling.secrets).toEqual([{ name: "github", hosts: [{ host: "github.com", port: 443 }], header: "authorization", env: "GITHUB_TOKEN", placeholder: "household-secret-github" }]);
   expect(placed.find(({ pet }) => pet === "cat")!.secrets).toEqual([]); // another house
@@ -98,7 +99,7 @@ test("a house's pets get its secrets: a placeholder in their VM, a gateway rule 
 test("the web API lists, adds, changes and removes secrets; secret hosts do not appear as network grants", async () => {
   const { config } = store();
   const handler = webRoutes({
-    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: withClaudeCode(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
     checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
@@ -169,7 +170,7 @@ test("secret names and env variables are house-local; concurrent additions canno
   ]);
   expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
   const household = await config.load();
-  const credentials = petKeys(placePets(knownAgents(), household).placed, household.keys, new Map(), household.houses);
+  const credentials = petKeys(placePets(withClaudeCode(), household).placed, household.keys, new Map(), household.houses);
   expect(credentials.secrets["secret.work.github"]).toBe("first");
   expect(credentials.secrets["secret.home.github"]).toBe("second");
   expect(credentials.pets.find(pet => pet.house === "work")!.credentials.some(rule => rule.secret === "secret.home.github")).toBe(false);
@@ -201,7 +202,7 @@ test("keys and secrets carry when they were added and last replaced, as Househol
   // As the daemon does: noted at start and at every write, under the config's lock (never on a read).
   await reconcileCredentials(config, times, new GeneratedTokens(kv, new Uint8Array(32).fill(1), withHttpKinds)).now();
   const handler = webRoutes({
-    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: withClaudeCode(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
     checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
@@ -254,7 +255,7 @@ test("a slow write's answer never erases what a newer write noted: views only re
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const handler = webRoutes({
-    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: withClaudeCode(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
     checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: () => gate, applyWaitMs: 60_000, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),

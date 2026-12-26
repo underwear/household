@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { askRedactedDialog, redactAgentEvent } from "../../src/app/scout-redaction";
 import { PROFILES } from "../../src/core/agent-profile";
-import { answerFor } from "../../src/agent-adapters/claude-code-tmux/dialogs";
+import { answerFor } from "../../src/plugins/claude-code/dialogs";
 import type { DialogQuestion } from "../../src/core/dialog";
 const redact = (text: string) => text.replaceAll("secret-a", "[masked]").replaceAll("secret-b", "[masked]");
 

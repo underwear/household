@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readAnthropicAllowance } from "../../src/agent-adapters/claude-code-tmux/allowance";
+import { readAnthropicAllowance } from "../../src/plugins/claude-code/allowance";
 import { describeAllowance, spentWindow } from "../../src/core/allowance";
 
 // As api.anthropic.com answered a `claude setup-token` request on 2026-11-08 (values as seen, the 7d window near its end).

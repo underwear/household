@@ -141,7 +141,7 @@ export interface MicrosandboxOptions {
   cpus?: number;
   run?: MicrosandboxRun;
   /** Where an agent image comes from (`app/agent-images.ts`): pinned, built here, or not obtainable. None: built here. */
-  images?: (tag: string, contextDir: string) => Promise<ImageSource>;
+  images?: (tag: string, contextDir?: string) => Promise<ImageSource>;
   /** The wait before a pull's second try, doubled before its third. */
   pullRetryMs?: number;
   /** Where msb keeps its VMs' folders and its volumes (as resolved at the start, `storage`, unless a test says). */
@@ -400,17 +400,21 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
    * against it; or built here (a development checkout). A pinned image that cannot be had is refused with words: only
    * a checkout (`buildable`) builds instead; a compiled Household never builds and never pulls a tag.
    */
-  async prepareImage(tag: string, contextDir: string, fetching?: () => void): Promise<{ ref: string; id: string }> {
+  async prepareImage(tag: string, contextDir: string | undefined, fetching?: () => void): Promise<{ ref: string; id: string }> {
     await this.ready();
     const source = (await this.options.images?.(tag, contextDir)) ?? { kind: "build" };
-    // Built here (a development checkout): mostly cached, so not said to be a download.
-    if (source.kind === "build") return { ref: tag, id: await this.buildImage(tag, contextDir) };
+    // Built here (a development checkout): mostly cached, so not said to be a download. With no folder, nothing to build.
+    const buildHere = (): Promise<string> => {
+      if (contextDir === undefined) throw new HouseholdError(`no image context: Household doesn't know where the folder of ${tag} is, so it can't build it here`);
+      return this.buildImage(tag, contextDir);
+    };
+    if (source.kind === "build") return { ref: tag, id: await buildHere() };
     if (source.kind === "unavailable") throw new HouseholdError(source.reason);
     let pullError: Error;
     try { return { ref: source.pin.ref, id: await this.pullPinned(source.pin, fetching) }; }
     catch (error) { pullError = error as Error; }
     if (!source.buildable || pullError instanceof ImageMismatch || pullError instanceof ImageUnreadable) throw pullError;
-    try { return { ref: tag, id: await this.buildImage(tag, contextDir) }; }
+    try { return { ref: tag, id: await buildHere() }; }
     catch (error) { throw new Error(`${pullError.message}; building it here failed too: ${(error as Error).message}`); }
   }
 

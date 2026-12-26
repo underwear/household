@@ -342,7 +342,7 @@ export type HarnessFacts = Pick<AgentAdapter,
   | "attach" | "terminalSnapshot" | "models" | "defaultModel" | "acceptsModel" | "modelOptions"
   | "acceptsReasoningEffort" | "judgeFailures" | "modes" | "settings" | "allowance" | "providers" | "keys" | "accepts"
   | "keyProblem" | "reservedEnv" | "sameSubmission" | "expectedMisses" | "dialogWaitMs" | "isPlaceholder"
-  | "credentialHeaders"> & { readonly envNames: readonly string[] };
+  | "credentialHeaders" | "accountConnectors"> & { readonly envNames: readonly string[] };
 
 export interface AgentAdapter {
   readonly name: string;
@@ -363,8 +363,11 @@ export interface AgentAdapter {
   readonly description?: string;
   /** The providers setup offers for it, each with its keys pasted in (`core/onboarding.ts`); absent: setup offers none. */
   readonly setup?: readonly ProviderSetup[];
-  /** Docker build context with a Dockerfile. The image's entrypoint is the agent's main process. */
-  readonly imageContext: string;
+  /**
+   * Docker build context with a Dockerfile. The image's entrypoint is the agent's main process. None: Household has no
+   * folder for it (a release's bundled harness plugin), and its image comes from the release's image lock, by name.
+   */
+  readonly imageContext?: string;
   /** The agent user's home; Household keeps it on a per-pet volume so memory survives restarts. */
   readonly home: string;
   /** User skill discovery path relative to home; connected to the house directory. */
@@ -408,6 +411,13 @@ export interface AgentAdapter {
   readonly modes?: { readonly options: readonly { id: string; label: string; description?: string }[]; readonly default: string; readonly aliases?: Readonly<Record<string, string>> };
   /** Its own settings (`pets.<p>.settings`); absent: it has none. */
   readonly settings?: readonly AgentSetting[];
+  /**
+   * Its account connectors as its manifest declares them (a plugin harness's): the setting that turns them on for a bot,
+   * and the hosts only they reach. Core decides from this, never from its settings' flags or its wire, where a key's
+   * value goes (`placedKeyUse`). Absent (a built-in's): its setting with `needsAccountConnectors`, and its source uses'
+   * `connectorWire`, as before.
+   */
+  readonly accountConnectors?: { readonly setting: string; readonly hosts: readonly Endpoint[] };
   /** How its provider reports a subscription's allowance; absent: it cannot be metered (nothing is refused). */
   readonly allowance?: AllowanceReader;
   /** The providers whose keys it runs on (a pet of it runs on one key of one of them). */
@@ -518,13 +528,35 @@ export interface KeyUse {
 }
 
 /**
- * The key's use as the gateway applies it to one pet: its connector hosts (`KeyUse.connectorWire`) join its wire only
- * when the pet turned the account's connectors on and is no scout.
+ * The key's use as the gateway applies it to one pet: its account connectors' hosts join its wire only when the pet
+ * turned the account's connectors on and is no scout. For a harness that declares its connectors (`accountConnectors`,
+ * its manifest's), core decides it from that alone: the setting is the declared one, and a connector host reaches the
+ * value only through the use's `connectorWire` and only then, whatever else its driver declared.
  */
-export function placedKeyUse(use: KeyUse, agent: Pick<AgentAdapter, "settings">, settings: Record<string, string> | undefined, scout: boolean): KeyUse {
+export function placedKeyUse(use: KeyUse, agent: Pick<AgentAdapter, "settings" | "accountConnectors">, settings: Record<string, string> | undefined, scout: boolean): KeyUse {
   const { connectorWire, ...rest } = use;
-  const on = !scout && (agent.settings ?? []).some((setting) => setting.needsAccountConnectors && settings?.[setting.key] === "true");
-  return on && connectorWire?.length ? { ...rest, wire: [...rest.wire, ...connectorWire] } : rest;
+  const declared = agent.accountConnectors;
+  if (!declared) {
+    const on = !scout && (agent.settings ?? []).some((setting) => setting.needsAccountConnectors && settings?.[setting.key] === "true");
+    return on && connectorWire?.length ? { ...rest, wire: [...rest.wire, ...connectorWire] } : rest;
+  }
+  const connector = (target: Endpoint) => declared.hosts.some((host) => host.host === target.host && host.port === target.port);
+  const on = !scout && settings?.[declared.setting] === "true";
+  const wire = [...rest.wire.filter((each) => !connector(each.target)), ...(on ? (connectorWire ?? []).filter((each) => connector(each.target)) : [])];
+  return { ...rest, wire };
+}
+
+/**
+ * A kept placement's key use (its harness not working, the bot placed as it last was): the account connectors' hosts
+ * withdrawn at once when the bot's current settings no longer turn them on (or it is a scout), from what its harness
+ * declares (`accountConnectors`, its manifest's: no driver asked). Never widened: one turned on meanwhile waits for a
+ * placement of a working harness. A harness that declares none: its use as it was.
+ */
+export function withdrawnKeyUse(use: KeyUse, agent: Pick<AgentAdapter, "accountConnectors">, settings: Record<string, string> | undefined, scout: boolean): KeyUse {
+  const declared = agent.accountConnectors;
+  if (!declared || (!scout && settings?.[declared.setting] === "true")) return use;
+  const connector = (target: Endpoint) => declared.hosts.some((host) => host.host === target.host && host.port === target.port);
+  return { ...use, wire: use.wire.filter((each) => !connector(each.target)) };
 }
 
 export type SendResult =

@@ -1,6 +1,10 @@
-import { DIALOG_LIMITS, type DialogAnswer, type DialogQuestion, type Question } from "../../core/dialog";
-import { actionOf } from "./actions";
-import { DIALOG_TOOLS, fingerprint } from "./translate";
+import type { DialogAnswer, DialogQuestion } from "../../plugin-api/index.ts";
+import { actionOf } from "./actions.ts";
+import { DIALOG_LIMITS } from "./household.ts";
+import { DIALOG_TOOLS, fingerprint } from "./translate.ts";
+
+/** One question of a dialog, as Household puts it to a person. */
+type Question = Extract<DialogQuestion, { kind: "questions" }>["questions"][number];
 
 // Claude Code's dialogs as Household answers them: at the PermissionRequest hook, which fires for
 // AskUserQuestion and ExitPlanMode in bypass mode too, and for the permission dialogs of claude's own safety

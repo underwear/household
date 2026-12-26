@@ -1,5 +1,5 @@
-import type { ToolAction } from "../../core/agent-events";
-import { MCP_SERVER } from "../../core/instructions";
+import type { ToolAction } from "../../plugin-api/index.ts";
+import { MCP_SERVER } from "./household.ts";
 
 // What a Claude Code tool call does, in one table, in neutral terms (Household says it in the chat's words): its
 // kind, what it is on (a short path, the program, a pattern, a host), the agent's own words for it (Bash's and a
