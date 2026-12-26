@@ -11,8 +11,10 @@ import type { McpTool } from "../infra/mcp-server";
 import { ensureFolder, inspectFolder, overlapOf, volumeOverlap, type FolderInfo, type ProtectedFolder } from "../infra/volume-folders";
 import type { Admission, OwnerCard } from "./chat";
 import { botErrors, failureLog, type BotErrors } from "./bot-errors";
+import type { Requester } from "./owner-requests";
 
-type Decision = "waiting" | "approve" | "deny";
+/** `cancelled`: approved on a card whose request may no longer go on (the plugin it came through is off, say). */
+type Decision = "waiting" | "approve" | "deny" | "cancelled";
 type Action = "create" | "update" | "delete";
 
 export interface VolumeRequestOptions {
@@ -49,6 +51,13 @@ export interface VolumeRequestOptions {
   waitMs?: number;
 }
 
+/**
+ * A request waiting for its owner (one per house). `requester`: made through a plugin (`ctx.ownerRequests`); `cancelled`:
+ * why it was cancelled (that plugin's run ended, or it may no longer go on at the press), told to the bot and on the
+ * card. Once approved and past that check, nothing cancels it: aborting it then stops no part of its applying.
+ */
+interface Pending { pet: string; controller: AbortController; requester?: Requester; cancelled?: string }
+
 const WAIT_MS = 10 * 60_000;
 const HOUR = 60 * 60_000;
 const MAX_REQUESTS = 10;
@@ -59,7 +68,7 @@ const safeText = (text: string) => text.replace(/[\p{Cc}\p{Cf}<>]/gu, " ");
 export class VolumeRequests {
   private readonly clock: Clock;
   /** At most one request per house waits for its owner. */
-  private readonly pending = new Map<string, { pet: string; controller: AbortController }>();
+  private readonly pending = new Map<string, Pending>();
   private readonly rate = new Map<string, number[]>();
   private readonly tasks = new Set<Promise<void>>();
   private stopped = false;
@@ -70,7 +79,11 @@ export class VolumeRequests {
     this.botErrors = options.botErrors ?? botErrors(failureLog((text) => options.log(text)));
   }
 
-  async request(house: string, pet: string, args: { action?: unknown; name?: unknown; path?: unknown; access?: unknown; bots?: unknown; reason?: unknown }): Promise<Record<string, unknown>> {
+  /**
+   * A bot's request (`requester`: made through a plugin's `ctx.ownerRequests`, checked again before its card is raised,
+   * after its folder is looked at, and at the owner's press, and cancelled while it waits as that plugin's run ends).
+   */
+  async request(house: string, pet: string, args: { action?: unknown; name?: unknown; path?: unknown; access?: unknown; bots?: unknown; reason?: unknown }, requester?: Requester): Promise<Record<string, unknown>> {
     const at = this.options.admit?.(house, pet);
     const action = (args.action ?? "create") as Action;
     if (!["create", "update", "delete"].includes(action)) throw new HouseholdError("action must be create, update or delete");
@@ -103,7 +116,7 @@ export class VolumeRequests {
     // refused request counts toward the hour too.
     recent.push(this.clock.now());
     this.rate.set(house, recent);
-    const pending = { pet, controller: new AbortController() };
+    const pending: Pending = { pet, controller: new AbortController(), ...(requester ? { requester } : {}) };
     this.pending.set(house, pending);
     const refuse = (message: string) => {
       if (this.pending.get(house) === pending) this.pending.delete(house);
@@ -126,15 +139,30 @@ export class VolumeRequests {
       if (nested) return refuse(nested);
     }
     if (this.stopped) return refuse("Household is stopping.");
+    // Checked again before its card is raised (its folder took a while to look at): the plugin it came through still on,
+    // its caller still the one that asked; or the plugin's turning off cancelled it meanwhile.
+    const before = pending.cancelled ?? requester?.problem();
+    if (before !== undefined) return refuse(before);
     const snapshot = existing ? structuredClone(existing) : null;
     let card: OwnerCard<Decision>;
     try { card = this.card(configured, member.title ?? petDisplay(member), action, args.reason.trim(), snapshot ?? undefined, after, folder); }
     catch { return refuse("The request could not be shown to your human."); }
+    if (requester) card = this.checkedAtPress(card, pending);
     const cancelTimer = this.clock.after(this.options.waitMs ?? WAIT_MS, () => pending.controller.abort());
     const task = (async () => {
       try {
         const aborted = new Promise<undefined>(resolve => pending.controller.signal.addEventListener("abort", () => resolve(undefined), { once: true }));
-        const decision = await Promise.race([this.options.choose(house, pet, card, pending.controller.signal, at), aborted]);
+        let decision = await Promise.race([this.options.choose(house, pet, card, pending.controller.signal, at), aborted]);
+        // At the press: the plugin it came through still on in the run that asked, its caller still the one that asked.
+        if (decision === "approve" && requester && !pending.controller.signal.aborted) {
+          const problem = requester.problem();
+          if (problem !== undefined) { pending.cancelled = problem; decision = "cancelled"; }
+        }
+        if (pending.cancelled !== undefined && decision !== "deny") {
+          this.notify(house, pet, `Household: your request to ${action} folder ${name} was cancelled: ${pending.cancelled}.`);
+          this.options.log(`volume request cancelled: ${house}/${pet} ${action} ${name}: ${pending.cancelled}`);
+          return;
+        }
         if (decision !== "approve" || pending.controller.signal.aborted || this.stopped) {
           this.notify(house, pet, `Household: your request to ${action} folder ${name} was ${decision === "deny" ? "denied" : "not answered"}. Nothing changed.`);
           this.options.log(`volume request ${decision === "deny" ? "denied" : "expired"}: ${house}/${pet} ${action} ${name}`);
@@ -191,6 +219,41 @@ export class VolumeRequests {
       view: state => state === "waiting" ? { choices: [[action === "delete" ? "Stop sharing" : "Approve"], ["Deny"]] } : { outcome: state === "approve" ? "Approved" : "Denied" },
       press: (state, index) => state === "waiting" ? (index === 0 ? "approve" : index === 1 ? "deny" : state) : state,
     };
+  }
+
+  /**
+   * `card` with the press checked: an approval of a request that may no longer go on (`requester.problem`) cancels it
+   * there, the card saying why; and a card cancelled by its plugin's run ending says so.
+   */
+  private checkedAtPress(card: OwnerCard<Decision>, pending: Pending): OwnerCard<Decision> {
+    const checked: OwnerCard<Decision> = {
+      ...card,
+      view: (state) => state === "cancelled" ? { outcome: `Cancelled: ${pending.cancelled ?? "this request may no longer go on"}` } : card.view(state),
+      act: async (state, index) => {
+        const next = card.press(state, index);
+        if (next !== "approve") return next;
+        const problem = pending.requester?.problem();
+        if (problem === undefined) return next;
+        pending.cancelled = problem;
+        return "cancelled";
+      },
+    };
+    // Read as it is cancelled: one its plugin's run ended says why; any other (a time-out) ends as every card does.
+    Object.defineProperty(checked, "cancelledText", { enumerable: true, get: () => (pending.cancelled === undefined ? undefined : () => `${card.text}\n\n<b>Cancelled:</b> ${html(pending.cancelled!)}`) });
+    return checked;
+  }
+
+  /**
+   * Plugin `plugin`'s run ended (turned off, failed): its request still waiting for the owner is cancelled with `words`,
+   * the card closed and the bot told. One already approved and being applied finishes: it is one write under the
+   * config's lock.
+   */
+  endPlugin(plugin: string, words: string): void {
+    for (const pending of this.pending.values()) {
+      if (pending.requester?.plugin !== plugin || pending.controller.signal.aborted) continue;
+      pending.cancelled ??= words;
+      pending.controller.abort();
+    }
   }
 
   /** Lets the touched bots finish their turns, writes the change and reloads, then tells the asking bot. */

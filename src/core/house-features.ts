@@ -28,6 +28,13 @@ export const isHouseFeature = (name: string): name is HouseFeature => Object.has
  */
 export const inboxesSwitch = (house: { features?: FeatureSwitches }): boolean =>
   (house.features && Object.hasOwn(house.features, "inboxes") ? house.features.inboxes : undefined) ?? false;
+/**
+ * The workspace's `preview` switch as core reads it itself (p5-design.md §3.2, n3, m1): whether its bots may ask for HTTP
+ * previews is the owner's decision core's preview kind admits by (`Previews`), whether the plugin that offers the tools
+ * is on or not. A fixed reader with its legacy default (off).
+ */
+export const previewSwitch = (house: { features?: FeatureSwitches }): boolean =>
+  (house.features && Object.hasOwn(house.features, "preview") ? house.features.preview : undefined) ?? false;
 /** The workspace's features this build has: each as its config sets it, else its registered default. */
 export const houseFeatures = (house: { features?: FeatureSwitches }): HouseFeatures =>
   Object.fromEntries(FEATURE_NAMES.map((name) => [name, (house.features && Object.hasOwn(house.features, name) ? house.features[name] : undefined) ?? HOUSE_FEATURES[name].default])) as HouseFeatures;

@@ -16,7 +16,7 @@ function setup(volumes: Volume[] = [], protectedDirs: string[] = [], failWrite?:
   const clock = fakeClock();
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling", title: "Sibling" }, { name: "helper" }, { name: "w1", sideworker: { parent: "sibling", cwd: "/x" } }], people: { owners: [] }, channels: [], volumes };
   const notified: string[] = [], written: unknown[][] = [], prepared: string[] = [], released: string[] = [], logs: string[] = [];
-  let card: OwnerCard<"waiting" | "approve" | "deny"> | undefined;
+  let card: OwnerCard<"waiting" | "approve" | "deny" | "cancelled"> | undefined;
   let decide!: (value: "waiting" | "approve" | "deny" | undefined) => void;
   const requests = new VolumeRequests({
     clock, waitMs: 1000, protectedDirs: () => { inspecting?.(); return protectedDirs; },
@@ -233,4 +233,85 @@ test("a share's bots are taken as the request comes in, before its folder is loo
   s.decide("approve"); await s.requests.idle();
   expect(s.written).toEqual([]);
   expect(s.logs.some((line) => line.includes("helper was deleted (or another bot made under its name) since this was asked"))).toBe(true);
+});
+
+/*
+ * P5.10 (p5-design.md §3.9, D13, M4, M6): a folder request made through a plugin's `ctx.ownerRequests` carries its
+ * requester, checked again after its folder is looked at (before its card) and at the owner's press, and cancelled
+ * while it waits as that plugin's run ends; one already approved and being applied finishes.
+ */
+const OFF = "the Folder requests plugin was turned off, so this was cancelled; nothing changed";
+const asking = (plugin = "volume") => { let problem: string | undefined; return { requester: { plugin, problem: () => problem }, set: (words: string | undefined) => { problem = words; } }; };
+
+test("through a plugin: checked after its folder is looked at, before any card", async () => {
+  const folder = await realpath(tempDir());
+  const by = asking();
+  let looked = 0;
+  const s = setup([], [], undefined, undefined, () => { if (looked++ === 0) by.set(OFF); }); // off while the folder is first looked at
+  expect(await s.requests.request("work", "sibling", { name: "photos", path: folder, reason: "Sort" }, by.requester)).toEqual({ status: "refused", message: OFF });
+  expect(s.written).toEqual([]);
+  // Nothing waits: another request is not busy.
+  by.set(undefined);
+  expect(await s.requests.request("work", "sibling", { name: "photos", path: folder, reason: "Sort" }, by.requester)).toMatchObject({ status: "pending" });
+  s.decide("deny"); await s.requests.idle();
+});
+
+test("through a plugin: checked at the press; the card says why it was cancelled and nothing is written", async () => {
+  const folder = await realpath(tempDir());
+  // Pressed on the card (its `act`): the card shows the cancellation, the decision carries it.
+  const s = setup(); const by = asking();
+  await s.requests.request("work", "sibling", { name: "photos", path: folder, reason: "Sort" }, by.requester);
+  by.set(OFF);
+  const pressed = await s.card().act!("waiting", 0);
+  expect(pressed).toBe("cancelled");
+  expect(s.card().view(pressed)).toEqual({ outcome: `Cancelled: ${OFF}` });
+  s.decide(pressed as "approve"); await s.requests.idle();
+  expect(s.written).toEqual([]); expect(s.prepared).toEqual([]);
+  expect(s.notified.at(-1)).toBe(`sibling: Household: your request to create folder photos was cancelled: ${OFF}.`);
+  // Approved however the press came (a decision that reached core without the card's check): checked all the same.
+  const t = setup(); const again = asking();
+  await t.requests.request("work", "sibling", { name: "photos", path: folder, reason: "Sort" }, again.requester);
+  again.set("bot sibling is no longer the one that called (deleted, made again, or without access since), so this was cancelled; nothing changed");
+  t.decide("approve"); await t.requests.idle();
+  expect(t.written).toEqual([]);
+  expect(t.notified.at(-1)).toContain("was cancelled: bot sibling is no longer the one that called");
+  // A deny is still a deny.
+  const u = setup(); const denied = asking();
+  await u.requests.request("work", "sibling", { name: "photos", path: folder, reason: "Sort" }, denied.requester);
+  denied.set(OFF);
+  expect(await u.card().act!("waiting", 1)).toBe("deny");
+  u.decide("deny"); await u.requests.idle();
+  expect(u.notified.at(-1)).toContain("denied");
+});
+
+test("through a plugin: its run ending cancels the request waiting, card closed with the words; another plugin's and core's stay", async () => {
+  const folder = await realpath(tempDir());
+  const s = setup(); const by = asking();
+  await s.requests.request("work", "sibling", { name: "photos", path: folder, reason: "Sort" }, by.requester);
+  s.requests.endPlugin("other", "nope"); // not its plugin
+  s.requests.endPlugin("volume", OFF);
+  await s.requests.idle();
+  expect(s.written).toEqual([]);
+  expect(s.card().cancelledText!()).toContain(`<b>Cancelled:</b> ${OFF}`);
+  expect(s.notified.at(-1)).toBe(`sibling: Household: your request to create folder photos was cancelled: ${OFF}.`);
+  // A request core's own tool made (no requester) is never a plugin's to cancel; a card timing out ends as before.
+  const t = setup();
+  await t.requests.request("work", "sibling", { name: "photos", path: folder, reason: "Sort" });
+  t.requests.endPlugin("volume", OFF);
+  expect(t.card().cancelledText).toBeUndefined();
+  t.decide("deny"); await t.requests.idle();
+  expect(t.notified.at(-1)).toContain("denied");
+});
+
+test("through a plugin: an approved change already being applied finishes when the plugin goes off", async () => {
+  const folder = await realpath(tempDir());
+  const s = setup(); const by = asking();
+  await s.requests.request("work", "sibling", { name: "photos", path: folder, reason: "Sort" }, by.requester);
+  s.decide("approve");
+  // The press passed its check: off now, while the bots finish their turns and the change is written.
+  await Bun.sleep(0);
+  s.requests.endPlugin("volume", OFF);
+  await s.requests.idle();
+  expect(s.written).toHaveLength(1);
+  expect(s.notified.at(-1)).toContain("mounted at /volumes/photos");
 });

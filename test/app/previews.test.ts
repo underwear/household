@@ -76,3 +76,76 @@ describe("HTTP previews", () => {
     await f.service.stop();
   });
 });
+
+/*
+ * P5.10 (p5-design.md §3.9, D13, M4, M6): a request made through a plugin's `ctx.ownerRequests` carries its requester,
+ * checked again before its card is raised and at the owner's press (its plugin still on in the run that asked, its
+ * caller still the one that asked), and cancelled as that plugin's run ends.
+ */
+describe("HTTP previews asked through a plugin", () => {
+  const OFF = "the HTTP previews plugin was turned off, so this was cancelled; nothing changed";
+  const by = (plugin = "preview") => { let problem: string | undefined; return { requester: { plugin, problem: () => problem }, set: (words: string | undefined) => { problem = words; } }; };
+
+  test("checked before its card: a request whose plugin went off meanwhile raises none", async () => {
+    const f = fixture(); const asking = by(); asking.set(OFF);
+    f.service.request(caller, input, asking.requester); await tick();
+    expect(f.cards.length).toBe(0); expect(f.service.list(caller)).toEqual([]);
+    expect(f.notices.at(-1)).toContain(OFF); await f.service.stop();
+  });
+
+  test("checked at the press: approved after its plugin went off (or its caller was made again), nothing is dialed", async () => {
+    for (const words of [OFF, "sideworker w1 is no longer the one that called (deleted, made again, or without access since), so this was cancelled; nothing changed"]) {
+      const f = fixture(); const asking = by();
+      f.service.request(caller, input, asking.requester); await tick();
+      expect(f.cards.length).toBe(1);
+      asking.set(words);
+      const result = await f.decide();
+      expect(result.text).toBe(`<b>Not opened.</b>\n\n${words}`);
+      expect(f.opened).toBe(0); expect(f.service.list(caller)).toEqual([]);
+      expect(f.notices.at(-1)).toContain(words); await f.service.stop();
+    }
+  });
+
+  test("a problem that comes while the VM is checked, or while the listener opens, closes what opened", async () => {
+    const asking = by();
+    let readyGate = Promise.withResolvers<boolean>();
+    let card: OwnerCard<any> | undefined, opened = 0, closed = 0;
+    const house: House = { name: "work", features: { preview: true }, network: { kind: "allowlist", allow: [] }, pets: [{ name: "pet" }], channels: [], people: { owners: [] } };
+    const service = new Previews({ house: () => house, ready: () => readyGate.promise,
+      open: async () => { opened++; asking.set(OFF); return { url: "http://127.0.0.1:1", close: async () => { closed++; } }; },
+      choose: async (_, c, signal) => { card = c; return new Promise(resolve => { answer = resolve; signal.addEventListener("abort", () => resolve(undefined)); }); }, notify: () => {}, log: () => {} });
+    let answer: (state: any) => void = () => {};
+    service.request(caller, input, asking.requester); await tick();
+    // Off while the VM is being checked: never dialed.
+    const first = card!.act!(card!.start, 0); await tick(); asking.set(OFF); readyGate.resolve(true);
+    const firstResult = await first; answer(firstResult);
+    expect(firstResult.text).toContain(OFF); expect(opened).toBe(0);
+    // Off while the listener opens: what opened is closed again, the link never given.
+    asking.set(undefined); readyGate = Promise.withResolvers<boolean>(); readyGate.resolve(true);
+    service.request(caller, input, asking.requester); await tick();
+    const second = await card!.act!(card!.start, 0); answer(second);
+    expect(second.text).toContain("could not be opened"); expect(opened).toBe(1); expect(closed).toBe(1);
+    expect(service.list(caller)).toEqual([]); await service.stop();
+  });
+
+  test("its plugin's run ending cancels its pending requests and closes its open previews, ports freed; another plugin's stay", async () => {
+    const f = fixture(); const ours = by(), theirs = by("other");
+    f.service.request(caller, input, ours.requester); await tick(); await f.decide(); // open
+    const pending = f.service.request(caller, { ...input, port: 3001 }, ours.requester); await tick();
+    const other = f.service.request({ house: "work", pet: "other" }, { ...input, port: 3002 }, theirs.requester); await tick();
+    expect(f.service.list(caller).map((view) => view.status).sort()).toEqual(["active", "pending"]);
+    await f.service.endPlugin("preview", { pending: OFF, open: "the HTTP previews plugin was turned off" });
+    expect(f.closed).toBe(1); expect(f.service.list(caller)).toEqual([]);
+    expect(f.notices).toContainEqual(expect.stringContaining(`Preview ${pending.id} closed: ${OFF}.`));
+    expect(f.notices).toContainEqual(expect.stringContaining("closed: the HTTP previews plugin was turned off."));
+    // The card of the pending one is closed with the words, not answered.
+    expect(f.cards[1]!.card.cancelledText!()).toContain(OFF);
+    expect(f.service.list({ house: "work", pet: "other" }).map((view) => view.id)).toEqual([other.id]);
+    await f.service.stop();
+  });
+
+  test("the switch is read with its legacy default: a workspace that never set it has previews off", async () => {
+    const f = fixture(); f.house.features = {};
+    expect(() => f.service.request(caller, input)).toThrow("disabled"); await f.service.stop();
+  });
+});
