@@ -387,6 +387,9 @@ test("a write the daemon saved but could not apply is done, with a warning; any 
 });
 
 test("a save into a workspace that stays paused is done, and the toast says it stays paused, and why", async () => {
+  // An inbox's address whose class could not be kept (P5.5): said alone, and once beside "still applying".
+  expect(await written(Promise.resolve({ house: {}, destinationProblem: "not kept" }))).toBe("not kept");
+  expect(await written(Promise.resolve({ house: {}, applying: true, destinationProblem: "not kept" }))).toBe("Saved. Household is still applying it (a bot is starting): give it a minute. not kept");
   expect(await written(Promise.resolve({ house: {}, paused: "its enabled bots take 2 vCPU, more than its budget of 1 vCPU" }))).toBe("Saved. This workspace is paused: its enabled bots take 2 vCPU, more than its budget of 1 vCPU. Its bots wait; fix it and it starts.");
   expect(await written(Promise.resolve({ house: {} }))).toBeUndefined();
   // The plugins that keep bots' data and can't run now: one off, one whose code was removed (said so, never off).
