@@ -27,12 +27,14 @@ An **account** is one installation of your App in one workspace: its App ID, the
 key, and what its tokens are narrowed to (some repositories, some permissions; left empty, everything the installation
 was granted). When you add one, Household signs a request with the key and asks GitHub for a token as a proof: if GitHub
 refuses (a wrong key, an installation that doesn't have those repositories), nothing is kept and you are told GitHub's
-reason. An installation a workspace has already can't be added there again: change its repositories and permissions
-(the account's **Change** in the Secrets list, or `house secret source set <workspace> github-app <installation> --set
-repositories=…`), or, for a new key, remove it and add it again. A change touches only what you change: lifting a
-restriction (every repository again) is its own choice (**lift its restriction**, or `--clear repositories`), never an
-empty box. While a change is under way, and if Household couldn't record it afterwards (it says so), that installation's
-secrets get no token until its next change goes through.
+reason. An account is never changed in place, and an installation a workspace has already can't be added there again.
+To change its repositories, its permissions or its key: remove the secrets that use it, remove the account, then add it
+again as you want it now (and the secrets). Its secrets never get a token made for what it was before.
+
+While an account is being added or removed, its secrets get no token. If Household couldn't record the outcome
+afterwards (for example, a full disk), it says so on the account's row, in `house status` and in `house doctor`
+("Household's records of account … could not be written"), and that account's secrets get nothing until it is removed
+and added again. A change cut short by a stop or a crash is looked at again the next time the plugin starts.
 
 A **secret from the App** names one account of its own workspace, instead of holding a token. Everything else about it
 is as for any secret: bots get a placeholder in its variable, and Household's gateway puts the current token in its
@@ -67,8 +69,8 @@ The App's private key is the one secret here that lasts: whoever has it can act 
 choose to keep it on Household's side, in its database, and so in its [backups](../backup/). Household treats it as it
 treats the secrets it already holds:
 
-- **Write-only.** You enter it once. It is never shown again, in the admin, the API or `house` output; to change it, add
-  the installation again. In the terminal it is pasted when asked (hidden) or piped in, never typed on the command line,
+- **Write-only.** You enter it once. It is never shown again, in the admin, the API or `house` output; to change it,
+  remove the installation (and the secrets that use it) and add it again. In the terminal it is pasted when asked (hidden) or piped in, never typed on the command line,
   where the shell's history and the process list would keep it.
 - **Never sent.** Only signatures made with it go to GitHub, to `api.github.com` alone. It never enters a bot's,
   sideworker's or scout's VM.
@@ -100,10 +102,14 @@ refuses to create a workspace of that name (in the admin, setup, `house workspac
 starts with accounts it didn't add. To keep them on purpose, add the workspace back to household.yaml by hand.
 
 Every change Household makes to a workspace's accounts or secrets is bound to the workspace as you saw it: a form or
-a confirmation opened before a workspace of that name was deleted and made again, or before the account was changed, is
-refused, never applied to what is there now. Look again, and choose again. While a change of a workspace's accounts is
-under way, its lists wait for it; past a moment, Household answers that it is busy: try again shortly. If GitHub
-is slow, the answer may say the account "may have been added or changed": look again before trying again.
+a confirmation opened before a workspace of that name was deleted and made again, or before the account was removed and
+added again, is refused, never applied to what is there now. Look again, and choose again. While a change of a
+workspace's accounts is under way, its lists wait for it; past a moment, Household answers that it is busy: try again
+shortly. The same holds for deleting a workspace with **Remove its accounts** while Household is applying another
+change (a bot starting, say): it waits a moment, then answers that it is busy; if its accounts were removed already,
+the answer says which, and that the workspace was not deleted: try again. A deletion that removes no account waits for
+that change in the background, as any deletion does. If GitHub is slow, the answer may say the account "may have been
+added": look again before trying again.
 
 **What this does not cover.** Editing household.yaml by hand is deliberate: a workspace removed and added back under
 the same name by hand keeps its accounts, as does one deleted and made again with an older Household (remove a

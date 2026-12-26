@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ArrowRightLeft, ChevronRight, TriangleAlert } from "lucide-react";
 import { capabilityApi } from "../scout-api";
 import { api, type AllowView, type SecretFields, type SecretView, type SourceSummary } from "../api";
-import { SourceAccountChangeDialog, SourceAccountsSection, SourceLine, SourceSecretDialog } from "./source-secrets";
+import { SourceAccountsSection, SourceLine, SourceSecretDialog } from "./source-secrets";
 import { DEFAULT_SECRET_HEADER, SECRET_MOVED, SECRET_PRESETS, envProblem, secretHost, secretMoves, secretPlaceholder } from "../../src/core/secrets";
 import { covers, parseAllowEntry } from "../../src/core/network-policy";
 import { workspacePath } from "../router";
@@ -50,7 +50,6 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
   const [sources, setSources] = useState<SourceSummary[]>([]);
   const [fromSource, setFromSource] = useState<SourceSummary>();
   const [sourcesError, setSourcesError] = useState<string>();
-  const [changing, setChanging] = useState<{ source: SourceSummary; account: string }>();
   const dialog = useDialog();
   const load = useCallback(() => Promise.all([
     api.secrets(house).then(setSecrets, (e: Error) => setError(e.message)),
@@ -175,12 +174,7 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
           <button type="button" className="text-btn plain text-link" onClick={() => void load()}>Try again</button>
         </p>
       )}
-      <SourceAccountsSection sources={sources} onRemove={removeAccount} onChange={(source, account) => setChanging({ source, account })} />
-      {changing && (
-        <SourceAccountChangeDialog house={house} source={changing.source} account={changing.account} onClose={() => setChanging(undefined)}
-          changed={async (warning) => { notify(warning ?? `${changing.source.label} account ${changing.account} changed`, warning !== undefined); await load(); }}
-          failed={async () => { await load(); }} />
-      )}
+      <SourceAccountsSection sources={sources} onRemove={removeAccount} />
       {fromSource && (
         <SourceSecretDialog
           house={house}

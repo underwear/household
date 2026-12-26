@@ -61,7 +61,7 @@ test("house secret add --from: refused while its plugin is off (and how to turn 
   await expect(add("gh", { from: "github-app", env: "GH_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`, "repositories=web,api"] })).rejects.toThrow("secret 'gh' already exists");
   expect(github.mints().length).toBe(mints);
   // The same installation added again, by another secret's form: refused (changed by `secret source set`, or removed first).
-  await expect(add("gh9", { from: "github-app", env: "GH9_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`, "repositories=web"] })).rejects.toThrow(`installation ${INSTALLATION} is already connected in workspace ${FIXTURE.house}: change it, or remove it first`);
+  await expect(add("gh9", { from: "github-app", env: "GH9_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`, "repositories=web"] })).rejects.toThrow(`installation ${INSTALLATION} is already connected in workspace ${FIXTURE.house}: to change it (its key, repositories or permissions), remove the secrets that use it and the installation, then add it again`);
   // At a terminal, what --set leaves out is asked (the key hidden, by its own reader): another installation of the App.
   github.installations.set("2000003", { ...github.installations.get(INSTALLATION)! });
   const asked: string[] = [];
@@ -84,19 +84,6 @@ test("house secret add --from: refused while its plugin is off (and how to turn 
     `  ${INSTALLATION}  acme (installation ${INSTALLATION})  secrets: gh, gh3`,
     "  2000003  acme (installation 2000003)  secrets: gh2",
   ]);
-  // Changed: only what the source lets change, bound to it as listed now.
-  await expect(runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], ["appId=1"])).rejects.toThrow("GitHub App changes only repositories, permissions");
-  await runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], ["repositories=docs"]);
-  expect(said.at(-1)).toBe(`account ${INSTALLATION} of github-app changed in workspace '${FIXTURE.house}': its secrets get tokens as it is now`);
-  // Its repositories changed, its permissions as they were.
-  expect(github.mints().at(-1)!.body).toMatchObject({ repositories: ["docs"] });
-  // H16: only its permissions named: its repositories kept; an empty value refused; a restriction lifted by --clear only.
-  await runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], ["permissions=contents:read"]);
-  expect(github.mints().at(-1)!.body).toEqual({ repositories: ["docs"], permissions: { contents: "read" } });
-  await expect(runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], ["repositories="])).rejects.toThrow("Repositories is empty: to lift its restriction, say --clear repositories");
-  await expect(runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], ["privateKey=x"])).rejects.toThrow("GitHub App changes only repositories, permissions");
-  await runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], [], ["repositories"]);
-  expect(github.mints().at(-1)!.body).toEqual({ permissions: { contents: "read" } });
   await expect(runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", INSTALLATION])).rejects.toThrow(`GitHub App account ${INSTALLATION} is used by secrets gh, gh3: remove them first`);
   for (const name of ["gh", "gh3"]) expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/secrets/${name}`))!.status).toBe(200);
   await runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", INSTALLATION]);
@@ -171,4 +158,24 @@ test("house workspace delete: refused while a credential source has accounts in 
   expect(said.slice(-2)).toEqual([`pruning GitHub App: account ${INSTALLATION}`, `removed github-app ${INSTALLATION}`]);
   expect((await f.api("POST", "/api/houses", { name: "den" }))!.status).toBe(201);
   await expect(del("x", { "remove-accounts": true, "keep-accounts": true })).rejects.toThrow("--remove-accounts or --keep-accounts, not both");
+  // m10: removed, then not deleted (a reload held past the wait): the outcome said once, in the error's words; nothing
+  // warned twice beside it.
+  expect((await f.api("POST", "/api/houses", { name: "hut" }))!.status).toBe(201);
+  await addSecretFrom(f.paths, "hut", "gh", { from: "github-app", env: "GH_TOKEN", set: fields }, piped(pem));
+  const warned: string[] = [];
+  const spied = spyOn(console, "warn").mockImplementation((text: string) => void warned.push(text));
+  const gateway = f.gateway as unknown as { reconcile: (...args: unknown[]) => Promise<unknown> };
+  const reconcile = gateway.reconcile.bind(f.gateway);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  gateway.reconcile = async (...args: unknown[]) => { await gate; return reconcile(...args); };
+  try {
+    const refused = await del("hut", { "remove-accounts": true }).catch((error: Error) => error);
+    expect((refused as Error).message).toBe(`removed github-app ${INSTALLATION}; secret gh now names an account that is gone; workspace hut was not deleted: Household is applying a change now; try again in a moment`);
+    expect(warned.filter((line) => line.includes("removed"))).toEqual([]);
+  } finally {
+    release();
+    gateway.reconcile = reconcile;
+    spied.mockRestore();
+  }
 }, 60_000);

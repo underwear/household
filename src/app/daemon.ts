@@ -1080,14 +1080,12 @@ export async function startDaemon(deps: DaemonDeps) {
   // The binding of a source's secret (its workspace, account and secret as they are now: G1 v4.1), once the accounts'
   // frame exists below; until then none can be told, and none is served.
   let sourceBinding: (provider: { plugin: string; id: string }, house: string, secret: string, account: string) => string = () => { throw new HouseholdError("not ready"); };
-  let sourceServable: (provider: { plugin: string; id: string }, house: string, account: string) => boolean = () => false;
   // Every workspace name's revision as the config was last applied (`reconcile`): a secret of a workspace made again
   // under its name is never merged into what its earlier namesake's bots still run with (`applySecrets`).
   let appliedRevisions = new Map<string, string>();
   const sourceValues = new SourceValues({
     directory: paths.gatewaySecretsDir,
     binding: (provider, house, secret, account) => sourceBinding(provider, house, secret, account),
-    servable: (provider, house, account) => sourceServable(provider, house, account),
     sources: () => plugins.credentialSources(),
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
     mark: (plugin, slot, value, expiresAt) => plugins.markFor(plugin, slot, value, expiresAt),
@@ -1466,7 +1464,9 @@ export async function startDaemon(deps: DaemonDeps) {
       ended: (plugin, how) => pluginConnectors?.ended(plugin, how),
     },
     // Plugins' credential sources (p4-design.md §5.2): their values count once each is on, and go the moment its run ends.
-    credentialSources: { register: (plugin) => sourceValues.register(plugin), ended: (plugin, how) => sourceValues.ended(plugin, how) },
+    // Its accounts left unsettled by an earlier run (a call its activation outlived, a stop) settled as its lists say,
+    // before its sources count as on.
+    credentialSources: { register: (plugin) => { sourceAccounts.reconcile(plugin); sourceValues.register(plugin); }, ended: (plugin, how) => sourceValues.ended(plugin, how) },
     // Core's owner-request kinds (p5-design.md §3.9): previews and folder requests, whole, wired below (`wireRequests`);
     // reached only once a plugin is on. A plugin's run ending cancels what it asked for and closes its previews.
     ownerRequests: {
@@ -1512,9 +1512,10 @@ export async function startDaemon(deps: DaemonDeps) {
     // Asked only to refuse an add to a workspace not in the config (or no longer the one asked of): never to delete anything.
     houseExists: (house, guard) => config.withCurrent((household) => { guard?.(); return household.houses.some(({ name }) => name === house); }),
     changing: (plugin, source, house, account) => sourceValues.changing(plugin, source, house, account),
+    // A change settled (however it ended): its secrets applied again, so a rule made while it was pending recovers.
+    refresh: () => { if (appliedHousehold) void applySecrets().catch(() => undefined); },
   });
   sourceBinding = (provider, house, secret, account) => sourceAccounts.binding(provider, house, secret, account);
-  sourceServable = (provider, house, account) => sourceAccounts.servable(provider, house, account);
   /**
    * Status's lines on credential source accounts: orphans against household.yaml as it is now (never a config applied
    * earlier), or why they can't be listed; and plugin calls holding a workspace's turn.
@@ -1529,7 +1530,7 @@ export async function startDaemon(deps: DaemonDeps) {
     } catch (error) {
       orphans = [`credential source accounts of workspaces not in household.yaml can't be listed now (${error instanceof HouseholdError ? error.message : "it can't be read"}); a workspace can't be created or deleted through Household meanwhile`];
     }
-    return [...orphans, ...sourceAccounts.held()];
+    return [...orphans, ...sourceAccounts.held(), ...sourceAccounts.unsettledLines()];
   };
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
@@ -2229,6 +2230,15 @@ export async function startDaemon(deps: DaemonDeps) {
     deletions, exclusive: (job) => enqueue(async () => { await pets.inventory(); return job(); }), kept: keptVms,
     outcome: (id, pet) => outcomeOf(pet, deletions.all().find((intent) => intent.id === id), endedOutcomes.get(id)),
     busy: () => queued > 0, vm: (house, pet) => pets.vmOf(house, pet),
+    idleWithin: async (ms) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const out = new Promise<"out">((resolve) => { timer = setTimeout(() => resolve("out"), ms); });
+      try {
+        // Each job queued meanwhile waited for too, until none is left or the time is out.
+        while (queued > 0) if (await Promise.race([queue.then(() => "done" as const), out]) === "out") return false;
+        return true;
+      } finally { clearTimeout(timer); }
+    },
     // By the placement its VM was launched for; else by a worker's record or a run under the name; else a bot's.
     roleOf: (house, pet) => {
       const recorded = pets.vmOf(house, pet)?.placement?.split("/")[0];

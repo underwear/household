@@ -509,7 +509,7 @@ async function main(argv: string[]): Promise<void> {
     for (const line of await addSecretFrom(paths, args[1]!, args[2]!, { from: values.from, account: values.account, hosts: values.hosts ?? values.host, env: values.env, header: values.header, note: values.note, value: values.value, set: values.set })) say(line);
     return;
   }
-  if (command === "secret" && args[0] === "source" && await runSecretSources(paths, args.slice(1), values.set ?? [], values.clear ?? [])) return;
+  if (command === "secret" && args[0] === "source" && await runSecretSources(paths, args.slice(1))) return;
   if (command === "secret" && args[0] === "add" && args.length === 3 && values.host && values.env) {
     // A variable a harness sets itself, or under a prefix one keeps: refused in the words bots get, naming the harness.
     const harnesses = await facts();

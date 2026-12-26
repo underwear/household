@@ -2,10 +2,10 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { SourceSummary } from "./api";
 import { FlowField } from "./components/connect-flow";
-import { changeOf, committedAccount, SourceAccountsSection, SourceLine, SourceSecretDialog } from "./components/source-secrets";
+import { committedAccount, SourceAccountsSection, SourceLine, SourceSecretDialog } from "./components/source-secrets";
 import { api, ApiError } from "./api";
 import { sourceAccountSeen } from "./components/secrets";
-import { deleteWorkspaceState } from "./components/workspace";
+import { deleteWorkspaceState, deletionError } from "./components/workspace";
 
 /*
  * Secrets → Add from <source> (G2): a secret whose value a plugin's credential source gives, from an account the
@@ -125,15 +125,13 @@ test("H14: the delete dialog stays bound to the workspace it opened on: a page r
   expect([moved.blocked, renderToStaticMarkup(<>{moved.more}</>)]).toEqual([true, expect.stringContaining("changed while this dialog was open")]);
 });
 
-test("an account changed sends only what its source lets change, with the workspace's revision and the account's version as they were when the dialog opened", async () => {
-  expect(await sent(() => api.changeSourceAccount("work", "github-app", "2000002", { revision: "r1", version: "v2" }, { repositories: "web" }))).toEqual([{ method: "PATCH", url: "/api/houses/work/sources/github-app/accounts/2000002" }]);
-});
 
-test("H16: the Change dialog sends only what the owner edited, lifts a restriction only by its own choice, and never a field it couldn't show", () => {
-  const initial = { repositories: "web,api", permissions: "contents:write" };
-  expect(changeOf(initial, { ...initial, permissions: "contents:read" }, [])).toEqual({ permissions: "contents:read" });
-  expect(changeOf(initial, initial, [])).toEqual({});
-  expect(changeOf(initial, { ...initial, repositories: "" }, ["repositories"])).toEqual({ repositories: null });
-  // A value the view couldn't show (empty in the box): never sent, whatever the box holds.
-  expect(changeOf({ repositories: "", permissions: "contents:write" }, { repositories: "", permissions: "contents:read" }, [], ["repositories"])).toEqual({ permissions: "contents:read" });
+test("m10: a workspace deletion's refusal says what was done once, in the daemon's words; only what is left of its accounts is added", () => {
+  const words = "removed vault acct-1; vault acct-2 could not be removed: it failed; workspace work was not deleted";
+  const failed = deletionError(new ApiError(words, 409, { outcome: { removed: [{ source: "vault", account: "acct-1" }], failed: { source: "vault", account: "acct-2", why: "it failed" }, left: { sources: [{ source: "vault", label: "Vault", plugin: "vault", accounts: [{ id: "acct-2", account: "Vault acct-2" }] }], unknown: [] } } })) as Error;
+  expect(failed.message).toBe(`${words}. Left: Vault: account acct-2.`);
+  expect(failed.message.split("removed vault acct-1")).toHaveLength(2);
+  // Nothing left: its words as they are.
+  const done = new ApiError("removed vault acct-1; workspace work was not deleted: Household is applying a change now; try again in a moment", 409, { outcome: { removed: [{ source: "vault", account: "acct-1" }] } });
+  expect(deletionError(done)).toBe(done);
 });

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describedSourceProblem, isSourceManaged, updatableFields, sourceContributionsProblem, sourceHeaderProblem, sourceMarker, sourceMarkerOf, sourceValueProblem, SOURCE_VALUE_MAX } from "../../src/core/secret-sources";
+import { describedSourceProblem, isSourceManaged, sourceContributionsProblem, sourceHeaderProblem, sourceMarker, sourceMarkerOf, sourceValueProblem, SOURCE_VALUE_MAX } from "../../src/core/secret-sources";
 import { hostsOutside, scoutVmSecret, type Secret } from "../../src/core/secrets";
 import { configSchemas } from "../../src/infra/config-schema";
 
@@ -92,12 +92,3 @@ test("the hosts a source gives no values for, compared as endpoints: an explicit
   expect(hostsOutside(["api.github.com:8443", "raw.githubusercontent.com"], declared)).toEqual(["api.github.com:8443", "raw.githubusercontent.com"]);
 });
 
-test("M22: updatable fields are resolved from the form flow itself: none without one, never a field the form keeps secret, whatever another flow says", () => {
-  const device = { kind: "device", label: "Sign in", fields: [{ key: "scope", label: "Scope", type: "string" }] };
-  const form = { kind: "form", label: "Add", fields: [{ key: "name", label: "Name", type: "string" }, { key: "scope", label: "Scope", type: "string", secret: true }] };
-  const hosts = { browserHosts: ["login.vault-fixture.com"], pasteRedirects: [] } as never;
-  expect(describedSourceProblem({ id: "vault", label: "Vault", target: "secret", connect: [device], updatable: ["scope"] }, hosts)).toBe("its credential source vault declares updatable fields but has no form flow");
-  expect(describedSourceProblem({ id: "vault", label: "Vault", target: "secret", connect: [form], updatable: ["scope"] }, hosts)).toBe("its credential source vault's updatable fields are non-secret fields of its form");
-  expect(updatableFields({ connect: [device, form] as never, updatable: ["scope", "name"] }).map((field) => field.key)).toEqual(["name"]);
-  expect(updatableFields({ connect: [device] as never, updatable: ["scope"] })).toEqual([]);
-});

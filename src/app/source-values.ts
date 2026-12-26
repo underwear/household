@@ -1,5 +1,6 @@
 import type { House } from "../core/household";
 import { timerMs } from "../core/clock";
+import { HouseholdError } from "../core/errors";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
 import type { CredentialSourceContribution, DescribedCredentialSource, PluginState, SourceOut, SourceRef } from "../core/plugin";
 import { refKey, sourceMarker, sourceRefOf, sourceValueProblem } from "../core/secret-sources";
@@ -67,8 +68,6 @@ export interface SourceValuesDeps {
    * one binding for all (tests of other things).
    */
   binding?(provider: Pick<SourceProvider, "plugin" | "id">, house: string, secret: string, account: string): string;
-  /** Whether account `account`'s value may be served now (`SourceAccounts.servable`), asked at every request. None: always. */
-  servable?(provider: Pick<SourceProvider, "plugin" | "id">, house: string, account: string): boolean;
   /** Told each value as it comes: the owner's log keeps it out of its lines once it has rotated too. */
   seen?(value: string): void;
   now?(): number;
@@ -106,10 +105,11 @@ interface Resolved {
   binding?: string;
   /** Its account's scope (`scopeOf`: plugin, source, workspace, account): its epoch's, likewise. */
   scope?: string;
-  /** Its source and account, likewise: whether its value may be served is asked at every request (`servable`). */
+  /** Its source, account, workspace and secret, likewise: its binding as it is now is asked at every request. */
   source?: string;
   account?: string;
   house?: string;
+  secret?: string;
 }
 
 /**
@@ -250,9 +250,10 @@ export class SourceValues {
     const outside = secret.hosts.filter((host) => !hosts.includes(host));
     if (outside.length) problems.push(`secret ${at}: ${provider.label} gives values only for ${formatHosts(declared).join(", ")}: it is not filled in on ${formatHosts(outside).join(", ")}`);
     let binding: string | undefined;
-    try { binding = this.deps.binding?.(provider, house, secret.name, marker.account); } catch { return refused("Household's records of its source's accounts can't be read now", provider); }
+    // Its account unsettled, or the records unreadable: refused in those very words.
+    try { binding = this.deps.binding?.(provider, house, secret.name, marker.account); } catch (error) { return refused(error instanceof HouseholdError ? error.message : "Household's records of its source's accounts can't be read now", provider); }
     const ref: SourceRef = { target: "secret", house, secret: secret.name, account: marker.account };
-    return { entry: { ...base, plugin: provider.plugin, label: provider.label, key: refKey(provider.id, ref), hosts, ...(binding === undefined ? {} : { binding }), scope: scopeOf(provider, house, marker.account), source: provider.id, account: marker.account, house }, handed: { provider, ref, ...(binding === undefined ? {} : { binding }) } };
+    return { entry: { ...base, plugin: provider.plugin, label: provider.label, key: refKey(provider.id, ref), hosts, ...(binding === undefined ? {} : { binding }), scope: scopeOf(provider, house, marker.account), source: provider.id, account: marker.account, house, secret: secret.name }, handed: { provider, ref, ...(binding === undefined ? {} : { binding }) } };
   }
 
   /** The `out` of generation `generation` of `provider`, for the refs it was handed. */
@@ -499,9 +500,14 @@ export class SourceValues {
     // A rule of another binding than the one in force (the secret moved to another account, the account replaced, the
     // workspace made again under its name; a request held across that): ended, never served what the file holds now.
     if (binding !== entry.binding) return { ended: true };
-    // Its account changing now, or its last change not settled in Household's records: nothing served for it, asked at
-    // this very request (never a binding cached at the last apply), until a change of it settles.
-    if (entry.account !== undefined && entry.source !== undefined && entry.house !== undefined && this.deps.servable && !this.deps.servable({ plugin: entry.plugin, id: entry.source }, entry.house, entry.account)) return { none: true };
+    // The rule in force bound to the account as it is settled now, asked at this very request (never a binding cached at
+    // the last apply; equal file contents never skip it): an account changing, unsettled, removed and added again, or a
+    // rule committed while it was pending gets nothing until a binding for its settled revision is in force.
+    if (this.deps.binding && entry.account !== undefined && entry.source !== undefined && entry.house !== undefined && entry.secret !== undefined) {
+      let now: string | undefined;
+      try { now = this.deps.binding({ plugin: entry.plugin, id: entry.source }, entry.house, entry.secret, entry.account); } catch { now = undefined; }
+      if (now === undefined || now !== entry.binding) return { none: true };
+    }
     // A value is staged for this binding: the file is used while it holds that value, or an earlier one of this same
     // binding and epoch not expired yet (a write of the new one failing meanwhile). An expired file, or one from before
     // its account was replaced (its key, its narrowing), is never read: as if none, while the write is retried.

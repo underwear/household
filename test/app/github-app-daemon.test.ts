@@ -74,13 +74,15 @@ test("the daemon: the GitHub App off by default, then a secret from one of its i
     const secret = await call("POST", `${at}/secrets`, { name: "gh", from: { source: "github-app", revision, account: INSTALLATION, version }, env: "GH_TOKEN" });
     expect(secret.status).toBe(201);
     expect((secret.body as { secrets: SecretView[] }).secrets.find((each) => each.name === "gh")!.source).toEqual({ source: "github-app", label: PLUGIN, account: INSTALLATION, accountLabel: `acme (installation ${INSTALLATION})` });
-    await waitFor(() => file("secret.work.gh") === GitHubFake.token(1), 10_000);
+    // One of the tokens GitHub minted (the add's proof mints one too, dropped once the account settles).
+    await waitFor(() => file("secret.work.gh") !== undefined && file("secret.work.gh") === GitHubFake.token(github.minted), 10_000);
+    const first = file("secret.work.gh")!;
     // Filled by managed rules on GitHub's four hosts (the source's, as the secret took them), only where its placeholder stands.
     expect(rules().filter((rule) => rule.match === "household-secret-gh")).toEqual(["api.github.com", "github.com", "uploads.github.com", "codeload.github.com"].map((host) => ({ target: { host, port: 443 }, header: "authorization", prefix: "", secret: "secret.work.gh", strip: [], match: "household-secret-gh", managed: true, binding: expect.any(String) })));
     sameLiteral();
     // Never a VM's: the bot's VM holds no key, token or marker; a scout's in-VM key is never this secret's value.
     const vm = JSON.stringify([...f.runtime.containers.values()]);
-    for (const part of [...keyParts(pem), GitHubFake.token(1), "household-source:"]) expect(vm).not.toContain(part);
+    for (const part of [...keyParts(pem), first, "household-source:"]) expect(vm).not.toContain(part);
     const house = (await f.config.load()).houses.find((each) => each.name === FIXTURE.house)!;
     expect(scoutVmSecret(house.secrets ?? [], { secret: "gh", via: "vm", env: "GH_TOKEN", capability: "deploy" } as never)).toBeUndefined();
     // The gateway's files: no key, no marker.
@@ -95,7 +97,7 @@ test("the daemon: the GitHub App off by default, then a secret from one of its i
     sameLiteral();
     expect(((await call("GET", `${at}/secrets`)).body as SecretView[]).find((each) => each.name === "gh")!.source!.unavailable).toBe(`not available: needs plugin ${PLUGIN} (off); its accounts' data (private keys included) is kept`);
     expect((await call("POST", "/api/plugins/github-app/enable")).status).toBe(200);
-    await waitFor(() => file("secret.work.gh") === GitHubFake.token(2), 10_000);
+    await waitFor(() => file("secret.work.gh") !== undefined && file("secret.work.gh") !== first && file("secret.work.gh") === GitHubFake.token(github.minted), 10_000);
     expect(((await call("GET", `${at}/sources`)).body as SourceSummary[])[0]!.accounts.map((each) => each.id)).toEqual([INSTALLATION]);
     // Failed: withdrawn at once.
     await daemon.strayError("github-app", "abcd1234");
@@ -132,7 +134,7 @@ async function appOn() {
   github.installations.set(INSTALLATION, { appId: APP_ID, publicKey: createPublicKey(pem), login: "acme" });
   const f = await householdFixture();
   const daemon = await f.start({ plugins: { bundled: [githubAppBundled()] }, outbound: github.outbound() });
-  const ok = async (method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown) => {
+  const ok = async (method: "GET" | "POST" | "DELETE", path: string, body?: unknown) => {
     const answer = (await f.api(method, path, body ?? (method === "POST" ? {} : undefined)))!;
     if (answer.status >= 300) throw new Error(`${method} ${path}: ${answer.status} ${JSON.stringify(answer.body)}`);
     return answer.body;
@@ -149,8 +151,11 @@ async function appOn() {
   const add = async (house: string, fields: Record<string, unknown> = form) => ok("POST", `/api/houses/${house}/sources/github-app/accounts`, { revision: await rev(house), fields });
   /** The version of `house`'s installation `account`, as the list shows it now. */
   const version = async (house: string, account = INSTALLATION) => ((await ok("GET", `/api/houses/${house}/sources`)) as SourceSummary[])[0]!.accounts.find((each) => each.id === account)!.version;
-  /** An installation's narrowing changed, as the admin changes it (its version as listed now). */
-  const change = async (house: string, fields: Record<string, unknown>, account = INSTALLATION) => ok("PATCH", `/api/houses/${house}/sources/github-app/accounts/${account}`, { revision: await rev(house), version: await version(house, account), fields });
+  /** An installation's narrowing changed, the only way there is: removed (its version as listed now), then added again. */
+  const change = async (house: string, fields: Record<string, unknown>, account = INSTALLATION) => {
+    await ok("DELETE", `/api/houses/${house}/sources/github-app/accounts/${account}?revision=${encodeURIComponent(await rev(house))}&version=${encodeURIComponent(await version(house, account))}`);
+    return add(house, { ...form, installationId: account, ...fields });
+  };
   await ok("POST", "/api/plugins/github-app/enable");
   await waitFor(() => f.lines.some((line) => line.includes(`plugin ${PLUGIN} (github-app 1.0.0) is on`)), 10_000);
   return { f, daemon, ok, rows, accounts, rev, add, change, version, github, pem, form };
@@ -260,11 +265,12 @@ test("the daemon: a workspace with App accounts is never deleted as it is: remov
     expect(plain.status).toBe(409);
     expect((plain.body as { error: string }).error).toBe(`workspace lab still has credential source accounts (${PLUGIN}: account ${INSTALLATION}): remove them first (house workspace delete lab --remove-accounts, or the delete dialog), or delete it keeping them as orphans (--keep-accounts): nothing was deleted`);
     expect(rows("lab")).toBe(1);
-    // Reviewed, then changed (its narrowing) before the removal: refused, nothing removed. Added again: refused.
+    // Reviewed, then changed (removed and added again, narrower) before the removal: refused, nothing removed. Added
+    // again as it is: refused, saying how to change it.
     const reviewed = await view("lab");
     expect(reviewed.sources).toEqual([{ source: "github-app", label: PLUGIN, plugin: "github-app", accounts: [{ id: INSTALLATION, account: `acme (installation ${INSTALLATION})` }] }]);
     const readded = (await f.api("POST", "/api/houses/lab/sources/github-app/accounts", { revision: await rev("lab"), fields: form }))!;
-    expect([readded.status, JSON.stringify(readded.body)]).toEqual([400, expect.stringContaining("is already connected in workspace lab: change it, or remove it first")]);
+    expect([readded.status, JSON.stringify(readded.body)]).toEqual([400, expect.stringContaining("is already connected in workspace lab: to change it (its key, repositories or permissions), remove the secrets that use it and the installation, then add it again")]);
     await change("lab", { repositories: "web" });
     const stale = (await f.api("DELETE", `/api/houses/lab?files=keep&accounts=remove&revision=${encodeURIComponent(reviewed.revision)}&consent=${encodeURIComponent(reviewed.consent)}`))!;
     expect([stale.status, (stale.body as { outcome: unknown }).outcome]).toEqual([409, { removed: [] }]);
@@ -324,7 +330,7 @@ test("the daemon: requests bound to the workspace as the owner saw it: a form op
     }
     expect(github.mints().length).toBe(mints);
     expect(rows("lab")).toBe(0);
-    // H10: a Remove confirmation open across a change of the account, and across a remade workspace: refused, nothing removed.
+    // H10: a Remove confirmation open across a change of the account (removed and added again), and across a remade workspace: refused, nothing removed.
     await add("lab");
     const listed = ((await ok("GET", "/api/houses/lab/sources")) as SourceSummary[])[0]!;
     const chosen = `?revision=${encodeURIComponent(listed.revision)}&version=${encodeURIComponent(listed.accounts[0]!.version)}`;
@@ -332,9 +338,6 @@ test("the daemon: requests bound to the workspace as the owner saw it: a form op
     // A secret from the account as chosen before its change (M19): refused, nothing saved.
     const staleSecret = (await f.api("POST", "/api/houses/lab/secrets", { name: "gh", env: "GH_TOKEN", from: { source: "github-app", revision: listed.revision, account: INSTALLATION, version: listed.accounts[0]!.version } }))!;
     expect([staleSecret.status, JSON.stringify(staleSecret.body)]).toEqual([409, expect.stringContaining("changed since you looked")]);
-    // A change bound to the version seen before it: refused too.
-    const stale = (await f.api("PATCH", `/api/houses/lab/sources/github-app/accounts/${INSTALLATION}`, { revision: listed.revision, version: listed.accounts[0]!.version, fields: { repositories: "api" } }))!;
-    expect([stale.status, JSON.stringify(stale.body)]).toEqual([409, expect.stringContaining("changed since you looked")]);
     const replaced = (await f.api("DELETE", `/api/houses/lab/sources/github-app/accounts/${INSTALLATION}${chosen}`))!;
     expect([replaced.status, JSON.stringify(replaced.body)]).toEqual([409, expect.stringContaining("changed since you looked")]);
     const current = ((await ok("GET", "/api/houses/lab/sources")) as SourceSummary[])[0]!;

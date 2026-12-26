@@ -43,11 +43,6 @@ export class VaultService {
   readonly disconnects: string[] = [];
   /** Its form replaces an account the workspace has (a plugin breaking the contract) while set. */
   replaces = false;
-  /** By `<workspace>/<account>`, the scope its update last set; each update asked, in order. */
-  readonly scopes = new Map<string, string>();
-  readonly updates: string[] = [];
-  /** Its update waits for this while set. */
-  updateHold?: Promise<void>;
   /** Its disconnect of this account (`<workspace>/<account>`) fails after it deleted it, while set. */
   failAfterDisconnect?: string;
   /** Its disconnect of this account (`<workspace>/<account>`) fails while set. */
@@ -86,7 +81,7 @@ export interface VaultOptions {
 export function vaultPlugin(service: VaultService, options: VaultOptions = {}): HouseholdPlugin {
   return {
     describe(lib: PluginLib) {
-      const right = { id: "vault", label: "Vault", target: "secret", connect: [{ kind: "form", label: "Add a vault account", fields: [{ key: "name", label: "Account", type: "string", maxLength: 40 }, { key: "secret", label: "Its secret", type: "string", secret: true, multiline: true }, { key: "scope", label: "Scope", type: "string", maxLength: 40 }] }], updatable: ["scope"] };
+      const right = { id: "vault", label: "Vault", target: "secret", connect: [{ kind: "form", label: "Add a vault account", fields: [{ key: "name", label: "Account", type: "string", maxLength: 40 }, { key: "secret", label: "Its secret", type: "string", secret: true, multiline: true }, { key: "scope", label: "Scope", type: "string", maxLength: 40 }] }] };
       return { credentialSources: [(options.described?.(lib) ?? right) as never] };
     },
     activate(ctx: PluginContext) {
@@ -109,12 +104,6 @@ export function vaultPlugin(service: VaultService, options: VaultOptions = {}): 
         accounts: (house: string) => {
           if (service.failAccounts) throw new Error("the vault's account list can't be read");
           return (service.accounts.get(house) ?? []).map((id) => ({ id, account: `Vault ${id}`, accountId: id, services: [], writable: [], ...service.view(house, id) }));
-        },
-        update: async (house: string, account: string, fields: Record<string, unknown>) => {
-          service.updates.push(`${house}/${account}`);
-          if (service.updateHold) await service.updateHold;
-          if (!(service.accounts.get(house) ?? []).includes(account)) throw new Error(`no ${account}`);
-          service.scopes.set(`${house}/${account}`, String(fields.scope ?? ""));
         },
         ...(service.noDisconnect ? {} : {
           disconnect: async (house: string, account: string) => {
@@ -143,4 +132,16 @@ export function vaultBundled(service: VaultService, options: VaultOptions = {}, 
     manifest: { name: "household-plugin-vault", version: "1.0.0", type: "module", household: { ...VAULT_MANIFEST, ...household } },
     load: async () => vaultPlugin(service, options),
   };
+}
+
+/**
+ * The fixture's accounts as Household settled them (each added through it, as every real one is): written into the
+ * records of the database at `path` for every account `service` has now (its own accounts are made by hand, not added).
+ */
+export async function settleVault(path: string, service: VaultService): Promise<void> {
+  const { Database } = await import("bun:sqlite");
+  const db = new Database(path);
+  try {
+    for (const [house, ids] of service.accounts) for (const id of ids) db.run("INSERT INTO source_account_revisions (owner, source, house, account, revision) VALUES ('vault', 'vault', ?, ?, ?) ON CONFLICT (owner, source, house, account) DO UPDATE SET revision = excluded.revision", [house, id, `settled-${house}-${id}`]);
+  } finally { db.close(); }
 }

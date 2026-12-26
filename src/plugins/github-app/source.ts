@@ -177,7 +177,7 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
     flows: {
       form: {
         /**
-         * An installation added in `house` (refused when the workspace has it: changed by `update`, or removed first): the key checked, redacted, a token
+         * An installation added in `house` (refused when the workspace has it: removed first, then added again): the key checked, redacted, a token
          * minted with it as a proof (what GitHub refuses is said, nothing is kept), the account kept with the label GitHub
          * gives the installation's owner.
          */
@@ -195,9 +195,9 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
           // One at a time per account: two forms for the same installation never leave the key's slots another's.
           return serially(keyOf(house, installationId), async () => {
             const id = installationId;
-            // An add only adds: an installation the workspace has is changed by its update, or removed first (Household binds
-            // what the owner chose to the account as it was; a replacement in place would slip under it).
-            if (accounts.get(house, id)) throw ctx.lib.userError(`installation ${installationId} is already connected in workspace ${house}: change it, or remove it first`);
+            // An add only adds: an installation the workspace has is removed first, then added again (Household binds what
+            // the owner chose to the account as it was; a replacement in place would slip under it).
+            if (accounts.get(house, id)) throw ctx.lib.userError(`installation ${installationId} is already connected in workspace ${house}: to change it (its key, repositories or permissions), remove the secrets that use it and the installation, then add it again`);
             const draft: Account = { house, id, appId, installationId, privateKey, narrowing: narrowing as Narrowing, label: `installation ${installationId}` };
             markKey(draft);
             try {
@@ -264,42 +264,6 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
         if (state.minting) for (const ref of refsOf(house, id)) out.renewing(ref, state.minting);
       }
     },
-    /**
-     * An installation's narrowing changed by the owner (`repositories`, `permissions`): checked as an add checks it (the
-     * owner a repository names, a token minted with it as a proof), kept within this call, its new token published.
-     */
-    update: async (house, id, fields, signal) => serially(keyOf(house, id), async () => {
-      const before = accounts.get(house, id);
-      if (!before) throw ctx.lib.userError(`no installation ${id} in workspace ${house}`);
-      // An explicit patch: a field named is changed (null: its restriction lifted, every repository or permission the
-      // installation has); one not named keeps what is stored, never read back from what was shown.
-      const given = narrowingOf(fields.repositories ?? "", fields.permissions ?? "");
-      if ("problem" in given) throw ctx.lib.userError(given.problem);
-      const owners = fields.repositories === undefined ? [] : given.owners;
-      const narrowing: Narrowing = {
-        repositories: fields.repositories === undefined ? before.narrowing.repositories : given.repositories,
-        permissions: fields.permissions === undefined ? before.narrowing.permissions : given.permissions,
-      };
-      const draft: Account = { ...before, narrowing };
-      const about = await asApp(draft, "GET", `/app/installations/${before.installationId}`, undefined, signal).catch(() => undefined);
-      if (about && [401, 403, 404].includes(about.status)) throw refusal(`installation ${before.installationId}`, about.status, about.answer);
-      const login = about?.status === 200 ? oneLine((about.answer as { account?: { login?: unknown } } | undefined)?.account?.login, 100) : "";
-      if (owners.length && !login) throw ctx.lib.userError(`GitHub did not say whom installation ${before.installationId} is on, so repositories named owner/name can't be checked: name them without their owner`);
-      const stranger = owners.find((owner) => owner.toLowerCase() !== login.toLowerCase());
-      if (stranger) throw ctx.lib.userError(`installation ${before.installationId} is on ${login}, not ${stranger.slice(0, 40)}: its tokens reach only ${login}'s repositories`);
-      const token = await mint(draft, signal);
-      // Past Household's deadline: nothing changed (the owner was told it may have been).
-      if (signal?.aborted) throw ctx.lib.userError(`installation ${before.installationId} was not changed: Household stopped waiting for it`);
-      accounts.put(draft, new Date(clock.now()).toISOString());
-      forget(house, id);
-      const state: Live = { token };
-      live.set(keyOf(house, id), state);
-      if (refsOf(house, id).length) {
-        publish(house, id, token);
-        schedule(house, id, untilRenewal(token));
-      }
-      ctx.log.info(`installation ${id} changed in workspace ${house}`);
-    }),
     /** An account removed by the owner: its row (its key) deleted at once, its token withdrawn and forgotten. */
     disconnect: async (house, id) => {
       const account = accounts.get(house, id);

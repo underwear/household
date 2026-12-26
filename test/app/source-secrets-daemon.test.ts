@@ -11,7 +11,7 @@ import type { AgentEvent } from "../../src/core/agent-events";
 import type { ChatPageView } from "../../src/core/chat-view";
 import { callControl } from "../../src/infra/control-socket";
 import { waitFor } from "../helpers";
-import { vaultBundled, VaultService } from "../plugins/fixture-source";
+import { settleVault, vaultBundled, VaultService } from "../plugins/fixture-source";
 import { FAKE_HARNESS, FIXTURE, fakeHarness, householdFixture } from "./household-fixture";
 
 /*
@@ -36,6 +36,8 @@ test("the daemon: a source's secret filled from its plugin, withdrawn when it is
   const service = new VaultService();
   const f = await householdFixture();
   const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
+  // Its accounts as the fixture has them, settled as an add through Household leaves them.
+  await settleVault(f.paths.database, service);
   // A source's secret through its own path (`from`): a marker typed as a value is refused (only Household writes one).
   const secret = async (name: string, value: string, hosts: string[]) => f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name, ...(value.startsWith("household-source:vault:") ? { from: await chosen(f, value.slice("household-source:vault:".length)) } : { value }), hosts, env: `${name.toUpperCase()}_TOKEN` });
   const dir = f.paths.gatewaySecretsDir;
@@ -133,6 +135,8 @@ test("the daemon: the sources' files follow the gateway from the moment it appli
   const service = new VaultService();
   const f = await householdFixture();
   const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
+  // Its accounts as the fixture has them, settled as an add through Household leaves them.
+  await settleVault(f.paths.database, service);
   const dir = f.paths.gatewaySecretsDir;
   const file = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : undefined);
   const secret = async (name: string) => f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name, from: await chosen(f, "acct-1"), hosts: ["api.vault-fixture.com"], env: `${name.toUpperCase()}_TOKEN` });
@@ -178,6 +182,8 @@ test("the daemon: a bot's words that echo a source's value are masked in its eve
   // The bot's harness hands its events on as they come (the fixture's own gives none).
   f.agents.set(FAKE_HARNESS, { ...fakeHarness(), translate: (payload) => [payload as AgentEvent] });
   const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
+  // Its accounts as the fixture has them, settled as an add through Household leaves them.
+  await settleVault(f.paths.database, service);
   const dir = f.paths.gatewaySecretsDir;
   const file = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : undefined);
   try {

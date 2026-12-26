@@ -19,10 +19,11 @@ import type { OwnerMigrations } from "./migration-registry";
  *   Household, so a request bound to one never lands on a workspace made again under its name. A name never created or
  *   deleted through Household is at `INITIAL_REVISION` (nothing written for it). A bump whose edit was not written is
  *   taken back (`restore`, only while nothing replaced it since), so a refused edit moves nothing.
- * - Account revisions (`source_account_revisions`): per account, a random token replaced before a call changes that very
- *   account (an update, a removal) and again once it settled, and once one is added: what its version and its gateway
- *   bindings are made of, so a sibling's change never touches them, and nothing published while the change was pending
- *   carries the settled one.
+ * - Account revisions (`source_account_revisions`): per account incarnation, a pending token written before a call
+ *   changes that very account (a removal) or as soon as an add names it, and a settled one once that call settled; none
+ *   (`INITIAL_REVISION`) until then, and forgotten once the account is gone. What its version and its gateway bindings
+ *   are made of: an account is served only at a settled revision, a sibling's change never touches it, and nothing
+ *   published while a change was pending carries the settled one.
  */
 
 export const SOURCE_HOST_OWNER = "source-host";
@@ -77,6 +78,10 @@ export interface SourceHouseStore {
    * (written before the plugin's call: nothing is served for it until a settled one replaces it), else settled.
    */
   bumpAccount(owner: string, source: string, house: string, account: string, pending?: boolean): void;
+  /** The account is gone: its revision forgotten (one added again later starts unsettled, inheriting nothing). */
+  forgetAccount(owner: string, source: string, house: string, account: string): void;
+  /** Every account whose revision is pending (`PENDING_PREFIX`): what activation reconciles, status says. */
+  pendingAccounts(): { owner: string; source: string; house: string; account: string }[];
 }
 
 /** The revision of a name or an account Household never created, deleted, added or removed: never one a bump makes. */
@@ -149,6 +154,14 @@ export class SqliteSourceHouseStore implements SourceHouseStore {
   bumpAccount(owner: string, source: string, house: string, account: string, pending = false): void {
     this.db.run("INSERT INTO source_account_revisions (owner, source, house, account, revision) VALUES (?, ?, ?, ?, ?) ON CONFLICT (owner, source, house, account) DO UPDATE SET revision = excluded.revision", [owner, source, house, account, `${pending ? PENDING_PREFIX : ""}${newRevision()}`]);
   }
+
+  forgetAccount(owner: string, source: string, house: string, account: string): void {
+    this.db.run("DELETE FROM source_account_revisions WHERE owner = ? AND source = ? AND house = ? AND account = ?", [owner, source, house, account]);
+  }
+
+  pendingAccounts(): { owner: string; source: string; house: string; account: string }[] {
+    return this.db.query<{ owner: string; source: string; house: string; account: string }, [string]>("SELECT owner, source, house, account FROM source_account_revisions WHERE revision LIKE ? || '%' ORDER BY house, source, account").all(PENDING_PREFIX);
+  }
 }
 
 /** The same records held in memory (tests, and a Household with no database). */
@@ -174,6 +187,10 @@ export class MemorySourceHouseStore implements SourceHouseStore {
   private readonly accounts = new Map<string, string>();
   accountRevision(owner: string, source: string, house: string, account: string): string { return this.accounts.get(`${owner}\n${source}\n${house}\n${account}`) ?? INITIAL_REVISION; }
   bumpAccount(owner: string, source: string, house: string, account: string, pending = false): void { this.accounts.set(`${owner}\n${source}\n${house}\n${account}`, `${pending ? PENDING_PREFIX : ""}${newRevision()}`); }
+  forgetAccount(owner: string, source: string, house: string, account: string): void { this.accounts.delete(`${owner}\n${source}\n${house}\n${account}`); }
+  pendingAccounts(): { owner: string; source: string; house: string; account: string }[] {
+    return [...this.accounts].filter(([, revision]) => revision.startsWith(PENDING_PREFIX)).map(([key]) => { const [owner, source, house, account] = key.split("\n") as [string, string, string, string]; return { owner, source, house, account }; });
+  }
 }
 
 /**

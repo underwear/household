@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createPublicKey, generateKeyPairSync } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { grantNamesOf, validateManifest } from "../../src/core/plugin-manifest";
@@ -14,7 +14,7 @@ import { migrations as accountMigrations, TABLE } from "../../src/plugins/github
 import { githubAppSource } from "../../src/plugins/github-app/source.ts";
 import { HouseholdError } from "../../src/core/errors";
 import type { PluginContext } from "../../src/core/plugin";
-import { tempDir, waitFor } from "../helpers";
+import { tempDir } from "../helpers";
 import { APP_ID, appKey, GitHubFake, githubKit, INSTALLATION, settle, type GitHubKit } from "./github-app-kit";
 
 /*
@@ -251,25 +251,21 @@ test("removing an account deletes its key at once: no row, no key in a backup ma
   expect(kit.clock.pending()).toEqual([]);
 });
 
-test("its accounts are per workspace: one of another workspace is never minted for; an installation the workspace has is never replaced by its form, only changed by its update (its narrowing) or removed first", async () => {
+test("its accounts are per workspace: one of another workspace is never minted for; an installation the workspace has is never replaced by its form: removed first, then added again", async () => {
   kit = await githubKit();
   const first = kit.installation();
   await kit.add("work", form(first.pem));
   expect(kit.accounts.summariesNow("play", [])[0]!.accounts).toEqual([]);
   // Added again in the same workspace (a new key, other repositories): refused, nothing sent to GitHub, nothing changed.
   const mints = kit.github.mints().length;
-  await expect(kit.add("work", form(appKey().pem, { repositories: "docs", permissions: "" }))).rejects.toThrow(`installation ${INSTALLATION} is already connected in workspace work: change it, or remove it first`);
+  await expect(kit.add("work", form(appKey().pem, { repositories: "docs", permissions: "" }))).rejects.toThrow(`installation ${INSTALLATION} is already connected in workspace work: to change it (its key, repositories or permissions), remove the secrets that use it and the installation, then add it again`);
   expect(kit.github.mints().length).toBe(mints);
-  // Its narrowing changed by its update: checked with a mint as a proof, kept; its key as it was.
-  await kit.update("work", INSTALLATION, { repositories: "docs", permissions: null });
-  expect(kit.accounts.summariesNow("work", [])[0]!.accounts.map((each) => each.fields)).toEqual([{ appId: APP_ID, installationId: INSTALLATION, repositories: "docs", permissions: "" }]);
-  expect(kit.github.mints().at(-1)!.body).toEqual({ repositories: ["docs"] });
-  await expect(kit.update("work", INSTALLATION, { repositories: "someone-else/api" })).rejects.toThrow(`installation ${INSTALLATION} is on acme, not someone-else`);
-  await expect(kit.update("work", INSTALLATION, { appId: "999" })).rejects.toThrow("only repositories, permissions can be changed");
-  // A new key: removed, then added again.
+  // Another narrowing, or a new key: removed, then added again.
   await kit.remove("work", INSTALLATION);
   const second = kit.installation();
-  await kit.add("work", form(second.pem));
+  await kit.add("work", form(second.pem, { repositories: "docs", permissions: "" }));
+  expect(kit.accounts.summariesNow("work", [])[0]!.accounts.map((each) => each.fields)).toEqual([{ appId: APP_ID, installationId: INSTALLATION, repositories: "docs", permissions: "" }]);
+  expect(kit.github.mints().at(-1)!.body).toEqual({ repositories: ["docs"] });
   const db = new Database(kit.database, { readonly: true });
   try { expect(db.query<{ key: string }, []>(`SELECT private_key AS key FROM ${TABLE}`).all().map((row) => row.key)).toEqual([second.pem.trim()]); } finally { db.close(); }
 });
@@ -478,7 +474,7 @@ test("v4 (5): a form past Household's deadline keeps nothing: its signal is chec
   db.close();
 });
 
-test("v4.1 (4), m7: every write of its accounts is made within Household's call, before it resolves: each one recorded as SQLite makes it, none after a call (renewals, reloads, timers), a change of its narrowing an update within its call", async () => {
+test("v4.1 (4), m7: every write of its accounts is made within Household's call, before it resolves: each one recorded as SQLite makes it, none after a call (renewals, reloads, timers), an add and a removal each within its call", async () => {
   kit = await githubKit();
   const { pem } = kit.installation();
   // Every change of its table, as SQLite makes it: the test's own triggers, into a table named as the plugin's (so its guard lets them run), in order.
@@ -504,43 +500,35 @@ test("v4.1 (4), m7: every write of its accounts is made within Household's call,
     await secretFrom(kit, "work", "gh");
     // Renewals of its token, its secret applied: no write.
     expect(await during(async () => undefined)).toEqual([]);
-    // The same installation narrowed otherwise (its update): one update, within its call.
-    expect(await during(() => kit!.update("work", INSTALLATION, { repositories: "web" }))).toEqual([`update work/${INSTALLATION}`]);
     await kit.config.removeSecret("work", "gh");
     expect(await during(() => kit!.remove("work", INSTALLATION, []))).toEqual([`delete work/${INSTALLATION}`]);
   } finally { raw.close(); }
 });
 
-test("H15: a reload while an installation's change is pending keeps its old token under a binding the settled change never takes: a narrower token whose write fails never lets the broader file be served", async () => {
+test("H17: a reload held between prepare and commit around an add, and around a removal and an add again with another narrowing: the earlier token, its file still there, is never served", async () => {
   kit = await githubKit();
   const { pem } = kit.installation();
-  await kit.add("work", form(pem));
   await secretFrom(kit, "work", "gh");
+  // Prepared before the account exists (the secret names none yet), committed after it was added: nothing served from
+  // that rule until a binding for the settled account is in force.
+  const before = await kit.prepare();
+  await kit.add("work", form(pem));
+  await before.commit();
+  expect(kit.outlook("secret.work.gh")).not.toEqual({});
   await kit.apply();
   const broad = kit.file("secret.work.gh")!;
-  expect(broad).toBe(GitHubFake.token(1));
-  // The change pending (GitHub not answering yet): nothing served for the account at once, under the rules in force; a
-  // reload meanwhile binds nothing to it either.
-  let release!: () => void;
-  kit.github.gate = new Promise<void>((resolve) => { release = resolve; });
-  const dialed = kit.github.dialed;
-  const changing = kit.update("work", INSTALLATION, { repositories: "web" });
-  await waitFor(() => kit!.github.dialed > dialed, 5000);
-  expect(kit.outlook("secret.work.gh")).toEqual({ none: true });
-  await kit.apply();
+  expect(kit.outlook("secret.work.gh")).toEqual({});
+  // Prepared with the broader account, which is then removed and added again narrower, committed after: its file still
+  // the broader token, never served (the rule's binding is the earlier incarnation's).
+  const held = await kit.prepare();
+  await kit.config.removeSecret("work", "gh");
+  await kit.remove("work", INSTALLATION);
+  await kit.add("work", form(pem, { repositories: "web" }));
+  await secretFrom(kit, "work", "gh");
+  writeFileSync(join(kit.directory, "secret.work.gh"), broad);
+  await held.commit();
   expect(kit.outlook("secret.work.gh")).not.toEqual({});
-  // Settled, the narrower token's write fails: the broader one is never what the gateway is told to use.
-  const blocker = join(kit.directory, ".secret.work.gh.tmp");
-  mkdirSync(blocker, { recursive: true });
-  try {
-    release();
-    kit.github.gate = undefined;
-    await changing;
-    // Under the rules in force (no reload since): the broader file is never served.
-    expect(kit.file("secret.work.gh") === broad && JSON.stringify(kit.outlook("secret.work.gh")) === "{}").toBe(false);
-    expect(kit.outlook("secret.work.gh")).not.toEqual({});
-  } finally { rmSync(blocker, { recursive: true, force: true }); }
-  // Written, and the rules bound to the account as it is now: the narrower one.
+  // Applied again: the narrower token, served.
   await kit.apply();
   expect(kit.file("secret.work.gh")).not.toBe(broad);
   expect(kit.outlook("secret.work.gh")).toEqual({});
@@ -565,45 +553,49 @@ test("M18: an account's gateway binding is its own: a sibling added, changed or 
   kit.github.gate = undefined;
 });
 
-test("H16: a permissions-only change keeps every repository of a list at the form's limit (shown back within it); lifting the restriction is its own explicit clear", async () => {
+test("H16: an installation's repositories at the form's limit are shown back whole, within it (never dropped from its view)", async () => {
   kit = await githubKit();
   const { pem } = kit.installation();
-  // 420 repositories, as typed within the form's 4000 characters.
   const names = Array.from({ length: 420 }, (_, n) => `repo${String(n).padStart(4, "0")}`);
   const typed = names.join(",");
   expect(typed.length).toBeLessThanOrEqual(4000);
   await kit.add("work", form(pem, { repositories: typed, permissions: "contents:write" }));
-  // Shown back whole, as the form takes it (never dropped from the view).
   const [shown] = kit.accounts.summariesNow("work", [])[0]!.accounts;
   expect(shown!.unshown).toBeUndefined();
   expect((shown!.fields!.repositories as string).split(/[ ,]+/)).toEqual(names);
   expect((shown!.fields!.repositories as string).length).toBeLessThanOrEqual(4000);
-  // Only its permissions changed: its repositories as they were (the mint says it).
-  await kit.update("work", INSTALLATION, { permissions: "contents:read" });
-  expect(kit.github.mints().at(-1)!.body).toEqual({ repositories: names, permissions: { contents: "read" } });
-  // An empty value is refused; lifting the restriction is its explicit clear.
-  await expect(kit.update("work", INSTALLATION, { repositories: "" })).rejects.toThrow("repositories is empty: to lift its restriction, clear it explicitly");
-  await kit.update("work", INSTALLATION, { repositories: null });
-  expect(kit.github.mints().at(-1)!.body).toEqual({ permissions: { contents: "read" } });
 });
 
-test("M21: a change committed whose settled record can't be written: the secret's live rule refuses at once (no reload needed), until a change of the account settles", async () => {
+test("M21: an installation added, or added again, whose settlement can't be written: its secret's live rule refuses at once, and stays cut until it is settled", async () => {
   kit = await githubKit();
   const { pem } = kit.installation();
+  const store = kit.store.sourceHouses;
+  const bump = store.bumpAccount.bind(store);
+  let failing: "all" | "settled" | undefined = "all";
+  store.bumpAccount = (owner, source, house, account, pending) => { if (failing === "all" || (failing === "settled" && !pending)) throw new Error("disk full"); return bump(owner, source, house, account, pending); };
+  // A failed first add (no record of it written at all: never the store's first revision taken as settled): the account
+  // kept, the owner told, nothing served.
+  expect((await kit.add("work", form(pem))).warning).toBe(`Household's records of account ${INSTALLATION} could not be written after it changed: its secrets get nothing until it is changed again (or removed)`);
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  expect(kit.outlook("secret.work.gh")).not.toEqual({});
+  // Settled (removed and added again): served.
+  failing = undefined;
+  await kit.config.removeSecret("work", "gh");
+  await kit.remove("work", INSTALLATION);
   await kit.add("work", form(pem));
   await secretFrom(kit, "work", "gh");
   await kit.apply();
   expect(kit.outlook("secret.work.gh")).toEqual({});
-  const store = kit.store.sourceHouses;
-  const bump = store.bumpAccount.bind(store);
-  store.bumpAccount = (owner, source, house, account, pending) => { if (!pending) throw new Error("disk full"); return bump(owner, source, house, account, pending); };
-  expect(await kit.update("work", INSTALLATION, { repositories: "web" })).toEqual({ account: INSTALLATION, warning: `Household's records of account ${INSTALLATION} could not be written after it changed: its secrets get nothing until it is changed again (or removed)` });
-  // No apply since: the live rule refuses already.
-  expect(kit.outlook("secret.work.gh")).toEqual({ none: true });
-  store.bumpAccount = bump;
-  await kit.update("work", INSTALLATION, { repositories: "api" });
+  // A failed re-add: never the first incarnation's settled revision; the live rule refuses at once (no reload).
+  failing = "settled";
+  await kit.config.removeSecret("work", "gh");
+  await kit.remove("work", INSTALLATION);
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
   await kit.apply();
-  expect(kit.outlook("secret.work.gh")).toEqual({});
+  expect(kit.outlook("secret.work.gh")).not.toEqual({});
+  store.bumpAccount = bump;
 });
 
 test("M18: a sibling removed while an account's renewal can't be written: its earlier token, still valid, stays in use (the epoch is the account's own)", async () => {

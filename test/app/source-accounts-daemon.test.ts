@@ -224,7 +224,7 @@ test("M13: a removal of a workspace's accounts that stops half-way says exactly 
   } finally { await daemon.stop(); }
 }, 60_000);
 
-test("M25: behind a reload under way, a workspace's deletion is refused before anything is done; after the edit, a reload that fails or is slow keeps what was removed of its accounts beside its warning", async () => {
+test("M25/mb: behind a reload under way, a workspace's deletion that would remove accounts is refused before anything is done (one that removes none queues behind it); after the edit, a reload that fails or is slow keeps what was removed of its accounts beside its warning", async () => {
   const service = new VaultService();
   const f = await householdFixture();
   const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
@@ -243,11 +243,19 @@ test("M25: behind a reload under way, a workspace's deletion is refused before a
   const view = async () => (await f.api("GET", `${at}/source-accounts`))!.body as { revision: string; consent: string };
   const deletion = async () => { const v = await view(); return f.api("DELETE", `${at}?files=keep&accounts=remove&revision=${encodeURIComponent(v.revision)}&consent=${encodeURIComponent(v.consent)}`); };
   try {
-    // A reload held: refused up front, nothing removed.
+    // A workspace with no accounts, to delete behind the reload.
+    expect((await f.api("POST", "/api/houses", { name: "spare" }))!.status).toBe(201);
+    // A reload held: refused up front (past a short wait), nothing removed.
     const slow = f.reload().catch(() => undefined);
     await waitFor(() => stalled, 10_000);
     const busy = (await deletion())!;
     expect([busy.status, JSON.stringify(busy.body)]).toEqual([400, expect.stringContaining("Household is applying a change now")]);
+    expect(service.disconnects).toEqual([]);
+    // One that removes no account (none there, or kept as orphans): queued behind it, as any removal is.
+    const spare = (await f.api("DELETE", "/api/houses/spare?files=keep"))!;
+    expect([spare.status, spare.body]).toEqual([202, { queued: true }]);
+    const kept = (await f.api("DELETE", "/api/houses/play?files=keep&accounts=keep"))!;
+    expect([kept.status, kept.body]).toEqual([202, { queued: true }]);
     expect(service.disconnects).toEqual([]);
     release();
     await slow;
@@ -264,7 +272,7 @@ test("M25: behind a reload under way, a workspace's deletion is refused before a
   }
 }, 60_000);
 
-test("M25: a workspace deleted after its accounts' removal, its reload slow: the answer says it is still applying, and which accounts were removed", async () => {
+test("mb: a workspace whose accounts were removed, a reload then held past the wait: not deleted (never a wait without end), and the answer says which accounts were removed and to try again", async () => {
   const service = new VaultService();
   const f = await householdFixture();
   const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
@@ -277,8 +285,10 @@ test("M25: a workspace deleted after its accounts' removal, its reload slow: the
     const v = (await f.api("GET", `${at}/source-accounts`))!.body as { revision: string; consent: string };
     gateway.reconcile = async (...args: unknown[]) => { await gate; return reconcile(...args); };
     const answer = (await f.api("DELETE", `${at}?files=keep&accounts=remove&revision=${encodeURIComponent(v.revision)}&consent=${encodeURIComponent(v.consent)}`))!;
-    expect(answer.status).toBe(200);
-    expect(answer.body).toMatchObject({ applying: true, accounts: { removed: [{ source: "vault", account: "acct-1" }, { source: "vault", account: "acct-2" }] } });
+    expect(answer.status).toBe(409);
+    expect(answer.body).toEqual({ error: "removed vault acct-1, vault acct-2; workspace work was not deleted: Household is applying a change now; try again in a moment", outcome: { removed: [{ source: "vault", account: "acct-1" }, { source: "vault", account: "acct-2" }] } });
+    expect(service.accounts.get(FIXTURE.house)).toEqual([]);
+    expect(((await f.api("GET", "/api/houses"))!.body as { name: string }[]).map((each) => each.name)).toContain(FIXTURE.house);
   } finally {
     release();
     gateway.reconcile = reconcile;

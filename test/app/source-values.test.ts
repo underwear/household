@@ -8,6 +8,7 @@ import { petKeys } from "../../src/app/keys";
 import { SourceValues, type SourceProvider, type SourceValuesDeps } from "../../src/app/source-values";
 import type { CredentialSourceContribution, SourceOut, SourceRef } from "../../src/core/plugin";
 import type { Household } from "../../src/core/household";
+import { HouseholdError } from "../../src/core/errors";
 import { ConfigStore } from "../../src/infra/config-store";
 import { pruneSecrets, writeSecrets } from "../../src/infra/secrets";
 import { withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
@@ -570,4 +571,29 @@ test("a failed rotation never serves an expired file: the old one is used only w
   out.withdraw(REF);
   expect(f.values.outlook(GH)).toEqual({ none: true });
   f.values.stop();
+});
+
+test("H17: the live rule is served only while its binding is the account's as it is now (a staged value and a file both); an account unsettled is said as such, never as records that can't be read", async () => {
+  const b = bindings();
+  let unsettled = false;
+  const binding: SourceValuesDeps["binding"] = (provider, house, secret, account) => {
+    if (unsettled) throw new HouseholdError(`Household's records of account ${account} could not be written after it changed: its secrets get nothing until it is changed again (or removed)`);
+    return b.binding(provider, house, secret, account);
+  };
+  const f = frame({ binding });
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const rule = f.apply(config).pets.flatMap((pet) => pet.credentials).find((each) => each.secret === GH)!.binding;
+  f.keeps[0]!.out.publish(REF, "vault-token-broad-0123456789");
+  expect(f.values.outlook(GH, undefined, rule)).toEqual({});
+  // The account removed and added again (another incarnation), no apply since: its staged value and its file, though
+  // equal to what the rule was made for, never served.
+  b.replace("acct-1");
+  expect(f.file(GH)).toBe("vault-token-broad-0123456789");
+  expect(f.values.outlook(GH, undefined, rule)).toEqual({ none: true });
+  // Unsettled: refused at once, and said in its own words.
+  unsettled = true;
+  expect(f.values.outlook(GH, undefined, rule)).toEqual({ none: true });
+  f.apply(config);
+  expect(f.values.warnings().join("\n")).toContain("could not be written after it changed");
+  expect(f.values.warnings().join("\n")).not.toContain("can't be read now");
 });

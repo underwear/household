@@ -204,7 +204,7 @@ export async function githubKit(options: { enabled?: boolean; hostClock?: boolea
     directory, sources: () => host.credentialSources(),
     log: { info: (text) => lines.push(text), warn: (text) => lines.push(text) },
     mark: (plugin, slot, value, expiresAt) => { marks.push({ slot, value, ...(expiresAt === undefined ? {} : { expiresAt }) }); host.markFor(plugin, slot, value, expiresAt); },
-    now: clock.now, binding: (provider, house, secret, account) => accounts!.binding(provider, house, secret, account), servable: (provider, house, account) => accounts!.servable(provider, house, account),
+    now: clock.now, binding: (provider, house, secret, account) => accounts!.binding(provider, house, secret, account),
   });
   accounts = new SourceAccounts({
     sources: () => host.credentialSources(),
@@ -220,18 +220,28 @@ export async function githubKit(options: { enabled?: boolean; hostClock?: boolea
   writeFileSync(configPath, CONFIG);
   const config = new ConfigStore(configPath, withHttpKinds, [], configCheck(withClaudeCode(), undefined, withHttpPlatforms));
   let applied: ReturnType<typeof petKeys> | undefined;
-  /** One apply as the daemon does it: prepare, the credentials, the gateway's files written and pruned, then the commit. */
-  const apply = async (household?: Household) => {
+  /**
+   * One apply as the daemon does it, in two steps (a reload held between them): prepare and the credentials, then the
+   * gateway's files written and pruned, and the commit.
+   */
+  const prepare = async (household?: Household) => {
     const now = household ?? await config.load();
     const stage = values!.prepare(now.houses);
     const credentials = petKeys(placePets(withClaudeCode(), now).placed, now.keys, new Map(), now.houses, stage);
-    writeSecrets(directory, credentials.secrets);
-    pruneSecrets(directory, Object.keys(credentials.secrets));
-    stage.commit(credentials);
-    applied = credentials;
-    await settle();
-    return credentials;
+    return {
+      credentials,
+      commit: async () => {
+        writeSecrets(directory, credentials.secrets);
+        pruneSecrets(directory, Object.keys(credentials.secrets));
+        stage.commit(credentials);
+        applied = credentials;
+        await settle();
+        return credentials;
+      },
+    };
   };
+  /** One apply as the daemon does it: prepare, the credentials, the gateway's files written and pruned, then the commit. */
+  const apply = async (household?: Household) => (await prepare(household)).commit();
   /** What the gateway asks of file `file` for a request under the rules last applied (their binding). */
   const outlook = (file: string, signal?: AbortSignal) => values!.outlook(file, signal, applied?.pets.flatMap((pet) => pet.credentials).find((rule) => rule.secret === file)?.binding);
   const file = (name: string) => (existsSync(join(directory, name)) ? readFileSync(join(directory, name), "utf8") : undefined);
@@ -243,11 +253,9 @@ export async function githubKit(options: { enabled?: boolean; hostClock?: boolea
   };
   /** An installation added to `house` by the source's form, as the admin and the CLI add it. */
   const add = (house: string, fields: Record<string, unknown>) => accounts!.connect("github-app", house, { flow: "form", fields }, accounts!.revision(house));
-  /** An account changed by the owner (its narrowing), as the admin and the CLI change it. */
-  const update = (house: string, account: string, fields: Record<string, unknown>) => accounts!.update("github-app", house, account, { fields }, accounts!.revision(house), accounts!.summariesNow(house, [])[0]!.accounts.find((each) => each.id === account)?.version ?? "none");
   /** An account removed by the owner, as the admin and the CLI remove it. */
   const remove = (house: string, account: string, users: readonly string[] = []) => accounts!.remove("github-app", house, account, users, accounts!.revision(house), accounts!.summariesNow(house, [])[0]!.accounts.find((each) => each.id === account)?.version ?? "none");
   const stop = async () => { values!.stop(); await host.stopAll(); store.close(); };
-  return { clock, github, host, values, accounts: accounts!, config, store, database, directory, lines, marks, contexts, apply, outlook, file, installation, add, update, remove, stop };
+  return { clock, github, host, values, accounts: accounts!, config, store, database, directory, lines, marks, contexts, prepare, apply, outlook, file, installation, add, remove, stop };
 }
 export type GitHubKit = Awaited<ReturnType<typeof githubKit>>;

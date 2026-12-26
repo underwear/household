@@ -997,8 +997,7 @@ function copySource(raw: unknown): unknown {
   if (!raw || typeof raw !== "object") return raw;
   const own = raw as Record<string, unknown>;
   const disconnect = bound(raw, "disconnect");
-  const update = bound(raw, "update");
-  return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows), ...(disconnect === undefined ? {} : { disconnect }), ...(update === undefined ? {} : { update }) });
+  return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows), ...(disconnect === undefined ? {} : { disconnect }) });
 }
 
 /** A harness driver's members (`HarnessDriver`): read once each, functions bound to their object. */

@@ -27,13 +27,10 @@ export const SOURCE_USAGE = `  house secret add <workspace> <name> --from <sourc
   house secret source ls <workspace>
                                  the credential sources, whether each can be used, and each account the workspace has
                                  with the secrets that use it
-  house secret source set <workspace> <source> <account> [--set <field>=<value>]... [--clear <field>]...
-                                 change an account (a GitHub App installation's repositories and permissions): only the
-                                 fields named change; --clear lifts a field's restriction (all repositories, say). Only
-                                 what its source lets change; anything else, remove it and add it again
   house secret source rm <workspace> <source> <account>
                                  remove an account: what its plugin keeps for it (a private key) is deleted at once;
-                                 refused while a secret uses it
+                                 refused while a secret uses it. To change one (its key, repositories, permissions),
+                                 remove the secrets that use it and the account, then add it again
   house secret source prune <workspace>
                                  delete the accounts of a workspace name that is not in household.yaml (deleted keeping
                                  them, or removed by hand; house doctor lists them): exactly those listed now. A
@@ -162,8 +159,8 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   ];
 }
 
-/** `house secret source ls|rm|set|prune`; false when `args` is none of them. `set`: an update's `--set` pairs. */
-export async function runSecretSources(paths: Paths, args: readonly string[], set: readonly string[] = [], clear: readonly string[] = []): Promise<boolean> {
+/** `house secret source ls|rm|prune`; false when `args` is none of them. */
+export async function runSecretSources(paths: Paths, args: readonly string[]): Promise<boolean> {
   const [verb, house, source, account] = args;
   if (verb === "ls" && house && args.length === 2) {
     const sources = await api<SourceSummary[]>(paths, "GET", `/api/houses/${enc(house)}/sources`);
@@ -191,39 +188,6 @@ export async function runSecretSources(paths: Paths, args: readonly string[], se
     if (!chosen) throw new HouseholdError(`no ${inline(listed.label)} account ${inline(account)} in workspace '${inline(house)}' (house secret source ls ${house})`);
     await api(paths, "DELETE", `/api/houses/${enc(house)}/sources/${enc(source)}/accounts/${enc(account)}?revision=${enc(listed.revision)}&version=${enc(chosen.version)}`);
     say(`account ${account} of ${source} removed from workspace '${house}': what it kept for it is deleted`);
-    return true;
-  }
-  if (verb === "set" && house && source && account && args.length === 4) {
-    // An account changed: only the fields its source lets change, as `--set <field>=<value>`; bound to it as listed now.
-    const listed = await sourceOf(paths, house, source);
-    const chosen = listed.accounts.find((each) => each.id === account);
-    if (!chosen) throw new HouseholdError(`no ${inline(listed.label)} account ${inline(account)} in workspace '${inline(house)}' (house secret source ls ${house})`);
-    const updatable = listed.updatable ?? [];
-    if (!updatable.length) throw new HouseholdError(`${inline(listed.label)}'s accounts can't be changed: remove one (house secret source rm) and add it again`);
-    const formFields = listed.flows[0]?.fields ?? [];
-    const fields: Record<string, unknown> = {};
-    const fieldOf = (key: string) => {
-      const field = formFields.find((each) => each.key === key);
-      if (!field || !updatable.includes(key) || isSecret(field)) throw new UsageError(`${inline(listed.label)} changes only ${updatable.join(", ")}: for anything else, remove the account and add it again`);
-      return field;
-    };
-    // An explicit patch: what is named changes, the rest stays; a restriction is lifted only by --clear, never by an empty value.
-    for (const pair of set) {
-      const at = pair.indexOf("=");
-      if (at <= 0) throw new UsageError("a field is --set <field>=<value>");
-      const key = pair.slice(0, at), value = pair.slice(at + 1);
-      const field = fieldOf(key);
-      if (!value.trim()) throw new UsageError(`${inline(field.label)} is empty: to lift its restriction, say --clear ${key}`);
-      fields[key] = fieldValue(field, value);
-    }
-    for (const key of clear) {
-      fieldOf(key);
-      if (Object.hasOwn(fields, key)) throw new UsageError(`${key}: --set or --clear, not both`);
-      fields[key] = null;
-    }
-    if (!Object.keys(fields).length) throw new UsageError(`say what changes: --set <field>=<value> or --clear <field> (${updatable.join(", ")})`);
-    const answer = await api<{ warning?: string }>(paths, "PATCH", `/api/houses/${enc(house)}/sources/${enc(source)}/accounts/${enc(account)}`, { revision: listed.revision, version: chosen.version, fields });
-    say(`account ${account} of ${source} changed in workspace '${house}': ${answer.warning ? inline(answer.warning) : "its secrets get tokens as it is now"}`);
     return true;
   }
   return false;

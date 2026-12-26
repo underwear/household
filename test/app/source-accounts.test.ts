@@ -32,6 +32,8 @@ function kit(options: KitOptions = {}) {
   const troubles: string[] = [];
   const lines: string[] = [];
   const changes: string[] = [];
+  /** The workspaces whose secrets were asked to be applied again (`refresh`), in order. */
+  const refreshes: string[] = [];
   let on = options.active ?? true;
   let state: PluginState = options.state ?? "active";
   /** What `accounts` gives in place of the plugin's list, while set (a misbehaving plugin). */
@@ -60,21 +62,30 @@ function kit(options: KitOptions = {}) {
     log: (line) => lines.push(line),
     houses,
     changing: (pluginOf, source, house, account) => changes.push(`${pluginOf}/${source}/${house}/${account}`),
+    refresh: (house) => { refreshes.push(house); },
     ...(options.checkpoint ? { checkpoint: options.checkpoint } : {}),
     ...(options.houseExists ? { houseExists: options.houseExists } : {}),
     ...(options.deadlineMs ? { deadlineMs: options.deadlineMs } : {}),
     ...(options.readWaitMs ? { readWaitMs: options.readWaitMs } : {}),
     ...(boot ? { boot } : {}),
   });
+  // The fixture's own accounts as if each was added through Household (as every real one is): settled.
+  for (const [house, ids] of service.accounts) for (const id of ids) { try { houses.bumpAccount("vault", "vault", house, id); } catch { /* a test's failing store */ } }
   const accounts = make();
   const rev = (house: string) => accounts.revision(house);
   return {
-    service, accounts, houses, marks, released, troubles, lines, changes, rev, restarted: () => make(`another run ${Math.random()}`),
+    service, accounts, houses, marks, released, troubles, lines, changes, refreshes, rev, restarted: () => make(`another run ${Math.random()}`),
     connect: (house: string, fields: Record<string, unknown>, revision = rev(house)) => accounts.connect("vault", house, { fields }, revision),
     /** The version of account `account` of `house` as the list shows it now. */
     version: (house: string, account: string) => accounts.summariesNow(house, [])[0]!.accounts.find((each) => each.id === account)?.version ?? "none",
-    /** Account `account`'s scope changed (the fixture's updatable field), as the list shows it now unless given. */
-    update: (house: string, account: string, scope: string, revision = rev(house), version?: string) => accounts.update("vault", house, account, { fields: { scope } }, revision, version ?? accounts.summariesNow(house, [])[0]!.accounts.find((each) => each.id === account)?.version ?? "none"),
+    /**
+     * Account `account` changed as an owner changes one now: removed (as listed now, unless given), then added again with
+     * its new scope (a new incarnation).
+     */
+    update: async (house: string, account: string, scope: string, revision = rev(house), version?: string) => {
+      await accounts.remove("vault", house, account, [], revision, version ?? accounts.summariesNow(house, [])[0]!.accounts.find((each) => each.id === account)?.version ?? "none");
+      return accounts.connect("vault", house, { fields: { name: account, scope } }, rev(house));
+    },
     remove: (house: string, account: string, users: readonly string[] = [], revision = rev(house), version?: string) => accounts.remove("vault", house, account, users, revision, version ?? accounts.summariesNow(house, [])[0]!.accounts.find((each) => each.id === account)?.version ?? "none"),
     off: (how: PluginState = "disabled") => { on = false; state = how; }, on: () => { on = true; state = "active"; },
     list: (given: (() => unknown) | undefined) => { list = given; },
@@ -109,7 +120,6 @@ test("an account added by a source's form: its fields checked by key, its secret
   k.service.view = () => ({ fields: { name: "shown", secret: SECRET, unknown: "dropped" }, trouble: `no token: ${SECRET}` });
   const [summary] = k.accounts.summariesNow("work", [{ name: "gh", value: "household-source:vault:acct-3" }, { name: "mine", value: "ghp_literal-token" }]);
   expect(summary!.flows).toEqual([{ kind: "form", label: "Add a vault account", fields: [{ key: "name", label: "Account", type: "string", maxLength: 40 }, { key: "secret", label: "Its secret", type: "string", secret: true, multiline: true }, { key: "scope", label: "Scope", type: "string", maxLength: 40 }] }]);
-  expect(summary!.updatable).toEqual(["scope"]);
   expect(summary!.accounts.find((each) => each.id === "acct-3")).toEqual({ id: "acct-3", account: "Vault acct-3", fields: { name: "shown" }, trouble: "no token: [redacted]", secrets: ["gh"], version: expect.any(String) });
   expect(summary!.revision).toBe(k.rev("work"));
   expect(JSON.stringify(summary)).not.toContain(SECRET.slice(30, 60));
@@ -347,7 +357,8 @@ test("v4.1 (2): \"remove these accounts\": exactly those the consent names; refu
   const refused = await k.accounts.exclusive("work", (locked) => locked.removeAll(view.consent)).catch((error: unknown) => error);
   expect(refused).toBeInstanceOf(SourceAccountsRefusal);
   expect((refused as SourceAccountsRefusal).outcome).toEqual({ removed: [] });
-  expect(k.service.disconnects).toEqual([]);
+  // Only the change's own removal (removed, added again): nothing of the refused one.
+  expect(k.service.disconnects).toEqual(["work/acct-2"]);
   // As they are now: each removed through the plugin, then the record cleared.
   const now = k.accounts.inventoryNow("work");
   expect(await k.accounts.exclusive("work", (locked) => locked.removeAll(now.consent))).toEqual({ removed: [{ source: "vault", account: "acct-1" }, { source: "vault", account: "acct-2" }] });
@@ -502,7 +513,8 @@ test("the binding of a gateway rule: the workspace's revision, the plugin, the a
   expect(k.accounts.binding(provider, "work", "gh", "acct-1")).toBe(first);
   expect(k.accounts.binding(provider, "work", "gh2", "acct-1")).not.toBe(first);
   expect(k.accounts.binding(provider, "work", "gh", "acct-2")).not.toBe(first);
-  expect(k.accounts.binding({ plugin: "other", id: "vault" }, "work", "gh", "acct-1")).not.toBe(first);
+  // Another plugin's account of that id: none this Household settled, bound to nothing.
+  expect(() => k.accounts.binding({ plugin: "other", id: "vault" }, "work", "gh", "acct-1")).toThrow("could not be written");
   // A sibling added, changed or removed: this one's binding as it was (M18).
   await k.connect("work", { name: "acct-4" });
   await k.update("work", "acct-2", "narrower");
@@ -531,18 +543,19 @@ test("H10: a removal or a change carries the account as the owner chose it (its 
   expect(replaced).toBeInstanceOf(StaleWorkspaceError);
   expect((replaced as Error).message).toBe("Vault account acct-3 changed since you looked (changed, removed and added again, or Household restarted): nothing was removed; look again");
   await expect(k.update("work", "acct-3", "broader", opened, chosen)).rejects.toThrow("changed since you looked");
-  expect(k.service.scopes.get("work/acct-3")).toBe("narrower");
-  expect(k.service.kept.get("work/acct-3")).toBe(SECRET);
+  // Its new incarnation, added without a secret field: the first one's secret is gone with it.
+  expect(k.service.kept.has("work/acct-3")).toBe(false);
+  const disconnectsBefore = k.service.disconnects.length;
   // The workspace remade (by hand, keeping its accounts) with an account of the same id: the old revision refuses it, and
   // the account's version taken before is another's.
   const now = k.version("work", "acct-3");
   k.accounts.deleteGuard("work", k.rev("work"), true).beforeWrite();
   await expect(k.remove("work", "acct-3", [], opened, now)).rejects.toThrow(StaleWorkspaceError);
   await expect(k.remove("work", "acct-3", [], k.rev("work"), now)).rejects.toThrow("changed since you looked");
-  expect(k.service.disconnects).toEqual([]);
+  expect(k.service.disconnects.length).toBe(disconnectsBefore);
   // As listed now: removed.
   await k.remove("work", "acct-3");
-  expect(k.service.kept.has("work/acct-3")).toBe(false);
+  expect(k.service.accounts.get("work")).not.toContain("acct-3");
 });
 
 test("H12: the source's mutation revision is replaced before the plugin is called: a record that can't be written refuses the call, and a consent taken before an uncertain add names nothing any more", async () => {
@@ -556,22 +569,20 @@ test("H12: the source's mutation revision is replaced before the plugin is calle
   // An add, a change and a removal, the record not writable: refused before the plugin is called; the consent stands.
   fail = true;
   await expect(k.connect("work", { name: "acct-7", secret: "another" })).rejects.toThrow("Household's records of Vault accounts can't be written now; nothing was added");
-  await expect(k.update("work", "acct-1", "narrower")).rejects.toThrow("Household's records of Vault accounts can't be written now; nothing was changed");
   await expect(k.remove("work", "acct-2")).rejects.toThrow("Household's records of Vault accounts can't be written now; nothing was removed");
   expect(k.service.submitted).toHaveLength(1);
-  expect(k.service.updates).toEqual([]);
   expect(k.service.disconnects).toEqual([]);
   expect(k.accounts.inventoryNow("work").consent).toBe(before);
-  // Writable again, the change uncertain (past its deadline, its result unknown): the consent taken before it names nothing.
+  // Writable again, a removal uncertain (past its deadline, its result unknown): the consent taken before it names nothing.
   fail = false;
   const held = gate();
-  k.service.updateHold = held.promise;
-  await expect(k.update("work", "acct-1", "narrower")).rejects.toThrow("Vault did not answer in time: account acct-1 may have been changed");
+  k.service.disconnectHold = held.promise;
+  await expect(k.remove("work", "acct-1")).rejects.toThrow("Vault did not answer in time: account acct-1 may have been removed");
   expect(k.accounts.inventoryNow("work").consent).not.toBe(before);
   held.release();
-  k.service.updateHold = undefined;
+  k.service.disconnectHold = undefined;
   await expect(k.accounts.exclusive("work", (locked) => locked.removeAll(before))).rejects.toThrow("changed since you looked");
-  expect(k.service.disconnects).toEqual([]);
+  expect(k.service.disconnects).toEqual(["work/acct-1"]);
 });
 
 test("M12: what a call gives after its activation finished is no one's: nothing is written or said of it, and a later operation's consent stays", async () => {
@@ -649,32 +660,33 @@ test("H13: what the owner chooses from (accounts with versions, consent, orphans
   const k = kit({ readWaitMs: 40, deadlineMs: 20 });
   await k.connect("work", { name: "acct-3", secret: SECRET });
   const held = gate();
-  k.service.updateHold = held.promise;
-  const changing = k.update("work", "acct-3", "narrower");
+  k.service.disconnectHold = held.promise;
+  const changing = k.remove("work", "acct-3");
   await Bun.sleep(5);
   // During the change: no list, no consent, no orphan's consent: busy (the change goes on).
-  for (const read of [() => k.accounts.summaries("work", []), () => k.accounts.inventory("work")]) await expect(read()).rejects.toThrow("Household is still changing the credential source accounts of workspace work: try again in a moment");
+  for (const read of [() => k.accounts.summaries("work", []), () => k.accounts.inventory("work")]) await expect(read()).rejects.toThrow("Household is still changing the credential source accounts of workspace work: nothing was done; try again in a moment");
   // Past its deadline (uncertain): still busy, until it settles.
-  await expect(changing).rejects.toThrow("may have been changed");
+  await expect(changing).rejects.toThrow("may have been removed");
   await expect(k.accounts.summaries("work", [])).rejects.toThrow("still changing");
   held.release();
-  k.service.updateHold = undefined;
+  k.service.disconnectHold = undefined;
   // Settled: the list and the consent as they are now, and what is chosen from them holds.
   const [listed] = await k.accounts.summaries("work", []);
-  const version = listed!.accounts.find((each) => each.id === "acct-3")!.version;
+  expect(listed!.accounts.map((each) => each.id)).not.toContain("acct-3");
+  const version = listed!.accounts.find((each) => each.id === "acct-1")!.version;
   const view = await k.accounts.inventory("work");
-  await k.remove("work", "acct-3", [], k.rev("work"), version);
-  expect(k.service.kept.has("work/acct-3")).toBe(false);
+  await k.remove("work", "acct-1", [], k.rev("work"), version);
   expect(view.consent).not.toBe(k.accounts.inventoryNow("work").consent);
   // Orphans likewise.
   await k.connect("lab", { name: "acct-8" });
+  await k.connect("lab", { name: "acct-9" });
   const hold2 = gate();
-  k.service.updateHold = hold2.promise;
-  const changing2 = k.update("lab", "acct-8", "narrower").catch(() => undefined);
+  k.service.disconnectHold = hold2.promise;
+  const changing2 = k.remove("lab", "acct-8").catch(() => undefined);
   await Bun.sleep(5);
   await expect(k.accounts.orphans(["work"])).rejects.toThrow("still changing the credential source accounts of workspace lab");
   hold2.release();
-  k.service.updateHold = undefined;
+  k.service.disconnectHold = undefined;
   await changing2;
   expect((await k.accounts.orphans(["work"])).map((each) => each.house)).toEqual(["lab"]);
 });
@@ -691,56 +703,134 @@ test("M13: a removal is read back once its call settled: an account gone though 
   expect(k.service.accounts.get("play")).toEqual([]);
 });
 
-test("an add never replaces: a plugin whose form replaced an account the workspace had is said, and degraded; an account whose settled revision can't be written is bound to nothing until the next change", async () => {
+test("an add never replaces: a plugin whose form replaced an account the workspace had is said, and degraded; an account whose settled revision can't be written is bound to nothing until it is added again", async () => {
   const store = new MemorySourceHouseStore();
   const k = kit({ houses: store });
   k.service.replaces = true;
   await expect(k.connect("work", { name: "acct-1", secret: "replacement" })).rejects.toThrow("Vault account acct-1 was there already, and plugin Vault plugin replaced it through its form: look again (refresh)");
   expect(k.troubles).toEqual(["its form replaced an account the workspace had"]);
   k.service.replaces = false;
-  // Its settled revision not writable after a change: nothing is bound to it, nor chosen from it, until the next.
+  // Its settled revision not writable after its add: nothing is bound to it until it is settled.
   const bump = store.bumpAccount.bind(store);
-  let calls = 0;
-  store.bumpAccount = (...args) => { if (++calls === 2) throw new Error("disk full"); return bump(...args); };
-  await k.update("work", "acct-2", "narrower");
-  expect(() => k.accounts.binding({ plugin: "vault", id: "vault" }, "work", "gh", "acct-2")).toThrow("could not be written after it changed");
+  store.bumpAccount = (owner, source, house, account, pending) => { if (!pending) throw new Error("disk full"); return bump(owner, source, house, account, pending); };
+  expect((await k.connect("work", { name: "acct-7" })).warning).toBe("Household's records of account acct-7 could not be written after it changed: its secrets get nothing until it is changed again (or removed)");
+  expect(() => k.accounts.binding({ plugin: "vault", id: "vault" }, "work", "gh", "acct-7")).toThrow("could not be written after it changed");
   expect(k.accounts.binding({ plugin: "vault", id: "vault" }, "work", "gh", "acct-1")).toEqual(expect.any(String));
+  // Said on its row, and in status.
+  expect(k.accounts.summariesNow("work", [])[0]!.accounts.find((each) => each.id === "acct-7")!.trouble).toBe("Household's records of account acct-7 could not be written after it changed: its secrets get nothing until it is changed again (or removed)");
+  expect(k.accounts.unsettledLines()).toEqual(["workspace work: Vault: Household's records of account acct-7 could not be written after it changed: its secrets get nothing until it is changed again (or removed)"]);
   store.bumpAccount = bump;
-  // Changed again, its revision written: bound again.
-  await k.update("work", "acct-2", "narrower still");
-  expect(k.accounts.binding({ plugin: "vault", id: "vault" }, "work", "gh", "acct-2")).toEqual(expect.any(String));
+  // Removed and added again, its revision written: bound again.
+  await k.update("work", "acct-7", "again");
+  expect(k.accounts.binding({ plugin: "vault", id: "vault" }, "work", "gh", "acct-7")).toEqual(expect.any(String));
+  expect(k.accounts.unsettledLines()).toEqual([]);
 });
 
-test("H16: a change is an explicit patch: an empty value never lifts a restriction (only an explicit clear, null, does); a field not named is left alone", async () => {
-  const k = kit();
-  await expect(k.accounts.update("vault", "work", "acct-1", { fields: { scope: "" } }, k.rev("work"), k.version("work", "acct-1"))).rejects.toThrow("Check the Vault change: scope is empty: to lift its restriction, clear it explicitly");
-  await expect(k.accounts.update("vault", "work", "acct-1", { fields: {} }, k.rev("work"), k.version("work", "acct-1"))).rejects.toThrow("it names no field to change");
-  expect(k.service.updates).toEqual([]);
-  await k.accounts.update("vault", "work", "acct-1", { fields: { scope: null } }, k.rev("work"), k.version("work", "acct-1"));
-  expect(k.service.scopes.get("work/acct-1")).toBe("");
-});
-
-test("M21: a change that commits but whose settled record can't be written: never the same version twice, nothing served for the account until a change of it settles, and the owner told", async () => {
+test("M27/M28: a settled refusal asks the same refresh a success does; the account's warning travels with any error; a settlement that can't be written is said on every path", async () => {
   const store = new MemorySourceHouseStore();
   const k = kit({ houses: store });
+  // An add whose form replaced an account (refused once settled): its secrets refreshed as after a success.
+  k.service.replaces = true;
+  await expect(k.connect("work", { name: "acct-1", secret: "replacement" })).rejects.toThrow("replaced it through its form");
+  expect(k.refreshes).toEqual(["work"]);
+  // The same with its settlement not writable: the refusal carries the warning too.
   const bump = store.bumpAccount.bind(store);
-  let failSettled = true;
-  store.bumpAccount = (owner, source, house, account, pending) => { if (!pending && failSettled) throw new Error("disk full"); return bump(owner, source, house, account, pending); };
+  store.bumpAccount = (owner, source, house, account, pending) => { if (!pending) throw new Error("disk full"); return bump(owner, source, house, account, pending); };
+  const both = await k.connect("work", { name: "acct-2", secret: "replacement" }).catch((error: Error) => error);
+  expect((both as Error).message).toContain("replaced it through its form");
+  expect((both as Error).message).toContain("Household's records of account acct-2 could not be written after it changed");
+  k.service.replaces = false;
+  // A removal refused on time (the account still there): refreshed, and said unsettled when its record can't be written.
+  k.service.failDisconnect = "work/acct-1";
+  const refused = await k.remove("work", "acct-1").catch((error: Error) => error);
+  expect((refused as Error).message).toContain("Household's records of account acct-1 could not be written after it changed");
+  expect(k.refreshes.length).toBeGreaterThanOrEqual(3);
+  store.bumpAccount = bump;
+  k.service.failDisconnect = undefined;
+});
+
+test("mb: only the wait for a workspace's turn is bounded: work that runs past it gives its own answer, never busy", async () => {
+  const k = kit({ readWaitMs: 20 });
+  expect(await k.accounts.exclusiveWithin("work", async () => { await new Promise((resolve) => setTimeout(resolve, 60)); return "done"; })).toBe("done");
+  // A turn not reached in time: busy, and the work never runs.
+  let ran = false;
+  const held = gate();
+  const holding = k.accounts.exclusive("work", () => held.promise);
+  await expect(k.accounts.exclusiveWithin("work", async () => { ran = true; })).rejects.toThrow("still changing the credential source accounts of workspace work: nothing was done");
+  held.release();
+  await holding;
+  expect(ran).toBe(false);
+});
+
+test("M21: an incarnation is bound only once its own settlement is written: never the store's first revision, never an earlier one's of the id; no version twice", async () => {
+  const store = new MemorySourceHouseStore();
+  const k = kit({ houses: store });
+  const provider = { plugin: "vault", id: "vault" };
+  // A new account no settlement was written for (its pending and settled writes both failing): unbound.
+  const bump = store.bumpAccount.bind(store);
+  let fail: "settled" | "all" | undefined = "all";
+  store.bumpAccount = (owner, source, house, account, pending) => { if (fail === "all" || (fail === "settled" && !pending)) throw new Error("disk full"); return bump(owner, source, house, account, pending); };
+  await k.connect("work", { name: "acct-5" });
+  expect(store.accountRevision("vault", "vault", "work", "acct-5")).toBe(INITIAL_REVISION);
+  expect(() => k.accounts.binding(provider, "work", "gh", "acct-5")).toThrow("could not be written");
+  // A re-add of a settled account whose new settlement fails: never the first incarnation's settled revision.
+  fail = undefined;
   const first = k.version("work", "acct-1");
-  expect(await k.update("work", "acct-1", "narrower")).toEqual({ account: "acct-1", warning: "Household's records of account acct-1 could not be written after it changed: its secrets get nothing until it is changed again (or removed)" });
+  fail = "settled";
+  await k.update("work", "acct-1", "narrower");
   const second = k.version("work", "acct-1");
   await k.update("work", "acct-1", "narrower still");
   const third = k.version("work", "acct-1");
   expect(new Set([first, second, third]).size).toBe(3);
-  expect(k.accounts.servable({ plugin: "vault", id: "vault" }, "work", "acct-1")).toBe(false);
-  expect(k.accounts.servable({ plugin: "vault", id: "vault" }, "work", "acct-2")).toBe(true);
+  expect(() => k.accounts.binding(provider, "work", "gh", "acct-1")).toThrow("could not be written");
+  // An account gone behind Household's back (its settled row still there), then added again with nothing writable:
+  // never the earlier incarnation's settled revision, never the store's first.
+  fail = undefined;
+  expect(k.accounts.binding(provider, "work", "gh", "acct-2")).toEqual(expect.any(String));
+  k.service.accounts.set("work", k.service.accounts.get("work")!.filter((id) => id !== "acct-2"));
+  fail = "all";
+  await k.connect("work", { name: "acct-2" });
+  expect(() => k.accounts.binding(provider, "work", "gh", "acct-2")).toThrow("could not be written");
   // A removal chosen from the first listing: refused (the account changed twice since).
-  failSettled = false;
+  fail = undefined;
+  const disconnects = k.service.disconnects.length;
   await expect(k.remove("work", "acct-1", [], k.rev("work"), first)).rejects.toThrow("changed since you looked");
-  expect(k.service.kept.size + k.service.disconnects.length).toBe(0);
-  // Its next change settles: served again.
-  await k.update("work", "acct-1", "settled");
-  expect(k.accounts.servable({ plugin: "vault", id: "vault" }, "work", "acct-1")).toBe(true);
+  expect(k.service.disconnects.length).toBe(disconnects);
+});
+
+test("Ma/M26: an add or a removal past its deadline settles however it ends (a failure too) while its activation owns it; marks left by an earlier run settle at the next activation, and are said until then", async () => {
+  const k = kit({ deadlineMs: 20 });
+  const provider = { plugin: "vault", id: "vault" };
+  // A late failed removal: the account still there, settled again (served).
+  k.service.failDisconnect = "work/acct-1";
+  const held = gate();
+  k.service.disconnectHold = held.promise;
+  await expect(k.remove("work", "acct-1")).rejects.toThrow("may have been removed");
+  expect(() => k.accounts.binding(provider, "work", "gh", "acct-1")).toThrow("could not be written");
+  held.release();
+  k.service.disconnectHold = undefined;
+  await k.accounts.exclusive("work", async () => undefined);
+  expect(k.accounts.binding(provider, "work", "gh", "acct-1")).toEqual(expect.any(String));
+  k.service.failDisconnect = undefined;
+  // A late failed add: nothing named, nothing left pending.
+  k.service.failSubmit = () => new Error("refused late");
+  const add = gate();
+  k.service.hold = add.promise;
+  await expect(k.connect("work", { name: "acct-6" })).rejects.toThrow("did not answer in time");
+  add.release();
+  k.service.hold = undefined;
+  await k.accounts.exclusive("work", async () => undefined);
+  expect(k.houses.pendingAccounts()).toEqual([]);
+  k.service.failSubmit = undefined;
+  // A mark an earlier run left (a crash mid-removal): said, then settled as the plugin's list says at its activation.
+  k.houses.bumpAccount("vault", "vault", "work", "acct-2", true);
+  k.houses.bumpAccount("vault", "vault", "work", "gone-one", true);
+  expect(k.accounts.unsettledLines()).toHaveLength(2);
+  expect(k.accounts.summariesNow("work", [])[0]!.accounts.find((each) => each.id === "acct-2")!.trouble).toContain("could not be written after it changed");
+  k.accounts.reconcile("vault");
+  expect(k.accounts.unsettledLines()).toEqual([]);
+  expect(k.accounts.binding(provider, "work", "gh", "acct-2")).toEqual(expect.any(String));
+  expect(k.houses.accountRevision("vault", "vault", "work", "gone-one")).toBe(INITIAL_REVISION);
 });
 
 test("M23: core's replacement check holds on every path: no whole list before the add, no add; a late add that replaced is said and degraded", async () => {

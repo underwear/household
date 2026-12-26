@@ -611,6 +611,8 @@ export interface RemovalDeps {
   outcome(id: string, pet: string): DeletionOutcome;
   /** Whether a reload (or another removal) runs now: a removal waits for it. */
   busy?(): boolean;
+  /** Whether the reloads queued or running now finish within `ms` (none left then): waited for, never longer. */
+  idleWithin?(ms: number): Promise<boolean>;
   /** Why the name cannot be a new bot now (in use by a helper, or a deletion of it recorded); undefined when it can. */
   nameInUse(house: string, name: string): string | undefined;
   /** The name's live incarnation, if any (`IncarnationStore`): what a deletion asked now targets. */

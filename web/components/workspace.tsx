@@ -309,6 +309,16 @@ function DeleteSection({ house, refresh, notify }: DeleteProps) {
 }
 
 /**
+ * A workspace deletion's refusal as the dialog says it: its words already say what was done (once, as the daemon formats
+ * it); only what is left of its accounts is added from the outcome.
+ */
+export function deletionError(error: unknown): unknown {
+  const outcome = error instanceof ApiError ? (error.data as { outcome?: AccountsOutcome } | undefined)?.outcome : undefined;
+  const left = outcome ? outcomeLines(outcome).find((line) => line.startsWith("left: ")) : undefined;
+  return left ? new Error(`${error instanceof Error ? error.message : ""}. ${left[0]!.toUpperCase()}${left.slice(1)}.`) : error;
+}
+
+/**
  * Deleting a workspace: one choice for all its bots' files, keeping them (archived) preselected; and while a credential
  * source (a GitHub App) has accounts in it, what becomes of them, chosen deliberately: removed first (exactly those
  * listed), or kept as orphans (a workspace of its name can't be created until they are pruned). It can be confirmed only
@@ -337,10 +347,7 @@ export function DeleteWorkspaceDialog({ house, onClose, onDeleted }: { house: Wo
       try {
         return await onDeleted(await written(api.deleteWorkspace(pinned.name, files, view, choice)));
       } catch (error) {
-        // What a refusal after its accounts' removal began did, exactly (`AccountsOutcome`), beside its words.
-        const outcome = error instanceof ApiError ? (error.data as { outcome?: AccountsOutcome } | undefined)?.outcome : undefined;
-        if (outcome && (outcome.removed.length || outcome.failed || outcome.uncertain?.length)) throw new Error(`${outcomeLines(outcome).join("; ")}. ${error instanceof Error ? error.message : ""}`);
-        throw error;
+        throw deletionError(error);
       }
     }}
   />;

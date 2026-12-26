@@ -1202,14 +1202,12 @@ removed; the accounts a consent names, removed before the workspace is deleted; 
 workspace deletion and no plugin's activation deletes anything. Safety across workspaces of one name comes from
 refusals:
 
-- **No replacement.** An add only adds: an account the workspace has is refused by the form (the contract on `submit`;
-  core degrades a plugin that replaces one anyway). A change is its own request (`PATCH …/accounts/<id>`,
-  `SourceAccounts.update`, the contribution's optional `update`, only the fields `DescribedCredentialSource.updatable`
-  names, resolved from its form flow by `updatableFields`, never a secret one), bound to the account's version: an
-  explicit patch (a field not named is kept, a restriction lifted only by `null`, never an empty value).
+- **No replacement, no change in place.** An add only adds: an account the workspace has is refused by the form (the
+  contract on `submit`; core degrades a plugin that replaces one anyway). There is no update: changing an account (its
+  narrowing, its key) is removing the secrets that use it and the account, then adding it again, a new incarnation.
 - **Records** (owner `source-host`, `infra/source-house-store.ts`; steps 2–5 rewritten before release, a development
   build's database is not upgraded): `source_houses (owner, source, house, revision)` is written before every call that
-  may change a source's accounts in a name (`submit`, `update`, `disconnect`), its mutation revision replaced each time
+  may change a source's accounts in a name (`submit`, `disconnect`), its mutation revision replaced each time
   (a write that fails refuses the call), bound to the plugin that keeps the accounts as well
   as the source's id, and cleared only by that same plugin's whole, valid, empty list inside the workspace's turn
   (`SourceAccounts.strictly`: an invalid entry, a throw, an off plugin or another plugin claiming the id keeps it).
@@ -1218,12 +1216,15 @@ refusals:
   of `GET /api/houses/<ws>/source-accounts` (`WorkspaceAccountsView.consent`: a hash of this run's boot token, the
   workspace's revision, each source's mutation revision, each account's id and own revision, and the unknown sources),
   one by one, each read back from its plugin's whole list once its call settled (gone though the call failed: removed;
-  past its deadline or the list unreadable: `uncertain`), then deletes only if none is left. Behind a reload under way the
-  route refuses a workspace's deletion up front ("busy"); after the edit, a slow or failed reload's answer keeps the
-  accounts removed beside its warning. Every exit once removal began is answered by one builder
+  past its deadline or the list unreadable: `uncertain`), then deletes only if none is left. A deletion that removes
+  accounts waits for the workspace's turn and for a reload under way `READ_WAIT_MS` at most each (`exclusiveWithin`, only
+  the wait for the turn bounded; `RemovalDeps.idleWithin`): before removing, past it, busy and nothing done; after
+  removing, past it, refused with what was removed and "the workspace was not deleted: try again". One that removes none
+  (`accounts=keep`, or no accounts) queues behind the reload as any removal does (202). After the edit, a slow or failed
+  reload's answer keeps the accounts removed beside its warning. Every exit once removal began is answered by one builder
   (`deleteWithAccounts`' `refusal`: 409 with `AccountsOutcome`: what was removed, what failed, what is left, the secrets
-  whose markers broke, or that household.yaml couldn't be read to tell), said line by line by both clients
-  (`outcomeLines`). `accounts=keep` records every source listed with accounts (`keepRecords`), then deletes it and keeps
+  whose markers broke, or that household.yaml couldn't be read to tell), its words formatted once by the daemon
+  (`outcomeLines`); the clients add only the `left:` line. `accounts=keep` records every source listed with accounts (`keepRecords`), then deletes it and keeps
   them as orphans. The config edit's `beforeWrite` (`deleteGuard`) checks the revision and that no record is left (unless
   kept), then bumps the revision, taken back (`notWritten`, `restore`) when the edit is not written after all. The
   web dialog can be confirmed only once its accounts' view was read for the page's revision (`HouseView.revision`), and
@@ -1237,7 +1238,7 @@ refusals:
   (`SourceSummary.revision` for a form, pinned when it opens: a list read again for another revision ends the form;
   `HouseView.revision`; the CLI fetches it before prompting) or, for a deletion without one, takes it at route entry before
   any await; it is checked in the turn (`locked.expect`) and again in the config edit it makes (`stillGuard` on the
-  marker's `addSecret`, `deleteGuard`). Removing or changing one account, and a secret from an existing one, require its
+  marker's `addSecret`, `deleteGuard`). Removing one account, and a secret from an existing one, require its
   `SourceAccountView.version` (boot, workspace revision, the account and its own revision in `source_account_revisions`,
   replaced before a call changes it and again once it settled; never by a sibling's) beside the revision, checked in the
   turn. What hands out versions or consent (`summaries`, `inventory`, `orphans`) is read in the workspace's turn, so
@@ -1252,11 +1253,19 @@ refusals:
   its signal fired, never compensated, and the next turn waits until it settles or its activation finishes
   (`SourceProvider.finished`, the host's `gen.onFinish`: its storage closed); what it gives after that is ignored. A call
   holding a turn for over a minute is said in status and doctor (`SourceAccounts.held`: turn the plugin off and on).
+- **Settlement**: an account's revision is `pending:`… from before the plugin's call that may change it (for a new
+  account, as soon as its id is known, a late answer included) until its settled one is written; a gone account's row is
+  forgotten. Never settled (the store's `INITIAL_REVISION`, a pending mark, or an earlier incarnation's row, which a new
+  one's pending replaces) is `UNSETTLED`: `binding` throws it, and the account's row, status and doctor say it
+  (`unsettledLines`). Every late outcome while its activation owns the call (a rejection too) settles from the plugin's
+  strict list; marks left by an activation that ended or a crash are settled at the next activation
+  (`SourceAccounts.reconcile`, from `credentialSources.register`): listed, a fresh settled revision; gone, forgotten.
+  Every settlement, a refusal's included, asks `refresh` (an `applySecrets`); its warning travels with any error.
 - **Gateway bindings (G1)**: a managed rule carries `binding` (`SourceAccounts.binding`: the workspace's revision, the
-  plugin, the account and its own revision, the secret: stable across a sibling's change; one whose settled revision
-  can't be written is served nothing until the next). While a change of an account is under way (its revision `pending:`…
-in the records, from before the plugin's call until its settled one is written), `SourceValues.outlook` serves it
-nothing at each request (`SourceAccounts.servable`), never trusting a binding cached at the last apply. `SourceValues.outlook` ends a rule of another binding (a waiter
+  plugin, the account and its own settled revision, the secret: stable across a sibling's change). `SourceValues.outlook`
+  checks the live rule against `binding` as it is now at every request, on every path (a waiter, a staged value, the
+  disk), equal file contents included: a rule committed for an earlier incarnation, or while it was pending, gets nothing
+  until a binding for the settled one is applied, never trusting a binding cached at the last apply. It ends a rule of another binding (a waiter
   held across a rebind or a remade workspace), a value staged for another binding is never taken by an apply or written,
   and the disk fallback serves an earlier file only of the same binding and epoch (`changing`, when a change of that account
   settles, never a sibling's: a value republished while it was pending carries neither the settled binding nor the new epoch, so a

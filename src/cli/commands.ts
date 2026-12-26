@@ -517,7 +517,9 @@ async function deletion(paths: Paths, path: string): Promise<WriteView> {
   if (!answer) throw new HouseholdError("daemon not running; start it with `house start`");
   const body = (answer.body ?? {}) as { error?: string; outcome?: AccountsOutcome };
   if (answer.status >= 400) {
-    if (body.outcome && (body.outcome.removed.length || body.outcome.failed || body.outcome.uncertain?.length || body.outcome.broken?.length || body.outcome.configUnreadable)) for (const line of outcomeLines(body.outcome)) warn(line);
+    // Its words say what was done (once); what is left of its accounts is said beside them.
+    const left = body.outcome ? outcomeLines(body.outcome).find((line) => line.startsWith("left: ")) : undefined;
+    if (left) warn(left);
     throw new HouseholdError(body.error ?? `daemon: HTTP ${answer.status}`);
   }
   return answer.body as WriteView;

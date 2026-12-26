@@ -4,7 +4,7 @@ import { api, ApiError, NotApplied, type AllowView, type SecretSourceView, type 
 import { DEFAULT_SECRET_HEADER, envProblem, hostsOutside, secretPlaceholder } from "../../src/core/secrets";
 import { Dialog } from "./dialog";
 import { FlowField, initialFields } from "./connect-flow";
-import { ChoiceList, Switch, TextField } from "./fields";
+import { ChoiceList, TextField } from "./fields";
 import { Cell, FormGrid, List, ListRow, Section } from "./layout";
 import { blockedHosts } from "./secrets";
 
@@ -181,69 +181,8 @@ export function SourceSecretDialog({ house, source, opened, allow, taken = [], n
   );
 }
 
-/**
- * An account changed: the fields its source lets change (`SourceSummary.updatable`), shown as the account has them now;
- * sent with the account's version and the workspace's revision as they were when the dialog opened (refused once either
- * moved).
- */
-export function SourceAccountChangeDialog({ house, source, account, onClose, changed, failed }: { house: string; source: SourceSummary; account: string; onClose: () => void; changed: (warning?: string) => Promise<void>; /** A change refused: the list read again (reopened, the dialog starts from what it says then). */ failed?: () => Promise<void> }) {
-  const [seen] = useState(() => {
-    const chosen = source.accounts.find((each) => each.id === account);
-    return { revision: source.revision, version: chosen?.version ?? "", fields: chosen?.fields ?? {}, unshown: chosen?.unshown ?? [] };
-  });
-  const fields = (source.flows[0]?.fields ?? []).filter((field) => source.updatable?.includes(field.key));
-  const initial = Object.fromEntries(fields.map((field) => [field.key, seen.fields[field.key] ?? ""]));
-  const [values, setValues] = useState<Record<string, unknown>>(initial);
-  const [cleared, setCleared] = useState<string[]>([]);
-  return (
-    <Dialog
-      onClose={onClose}
-      spec={{
-        title: `Change ${source.label} account ${account}`,
-        body: `Only ${fields.map((field) => field.label).join(" and ")} change here: for anything else, remove the account and add it again. What you leave as it is stays as it is.`,
-        confirmLabel: "Change",
-        onConfirm: async () => {
-          const patch = changeOf(initial, values, cleared, seen.unshown);
-          if (!Object.keys(patch).length) throw new Error("Nothing was changed.");
-          const answer = await api.changeSourceAccount(house, source.id, account, seen, patch).catch(async (error: unknown) => {
-            if (error instanceof NotApplied) return { applyWarning: error.message };
-            // Refused: the list read again, so the account is chosen again as it is now.
-            await failed?.();
-            throw error;
-          });
-          await changed("applyWarning" in answer ? answer.applyWarning : answer.warning);
-          onClose();
-          return "stay";
-        },
-        children: <>{fields.map((field) => seen.unshown.includes(field.key)
-          ? <p key={field.key} className="hint">{field.label}: its value can't be shown here; it stays as it is.</p>
-          : (
-            <div key={field.key}>
-              {!cleared.includes(field.key) && <FlowField field={field} value={values[field.key]} onChange={(value) => setValues({ ...values, [field.key]: value })} />}
-              <Switch label={`${field.label}: lift its restriction (all of them)`} on={cleared.includes(field.key)} onChange={(on) => setCleared(on ? [...cleared, field.key] : cleared.filter((key) => key !== field.key))} />
-            </div>
-          ))}</>,
-      }}
-    />
-  );
-}
-
-/**
- * What a change sends: only the fields the owner edited (an untouched one stays as it is), a restriction lifted only by
- * its explicit choice (null), never a field whose value couldn't be shown.
- */
-export function changeOf(initial: Record<string, unknown>, values: Record<string, unknown>, cleared: readonly string[], unshown: readonly string[] = []): Record<string, unknown> {
-  const patch: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(values)) {
-    if (unshown.includes(key)) continue;
-    if (cleared.includes(key)) { patch[key] = null; continue; }
-    if (JSON.stringify(value) !== JSON.stringify(initial[key])) patch[key] = value;
-  }
-  return patch;
-}
-
 /** The workspace's accounts of each source, with the secrets that use them; one removed with what its plugin keeps for it. */
-export function SourceAccountsSection({ sources, onRemove, onChange }: { sources: SourceSummary[]; onRemove: (source: SourceSummary, account: string, label: string) => void; /** An account changed (what its source lets change). */ onChange?: (source: SourceSummary, account: string) => void }) {
+export function SourceAccountsSection({ sources, onRemove }: { sources: SourceSummary[]; onRemove: (source: SourceSummary, account: string, label: string) => void }) {
   const listed = sources.filter((source) => source.accounts.length > 0);
   if (!listed.length) return null;
   return (
@@ -252,10 +191,7 @@ export function SourceAccountsSection({ sources, onRemove, onChange }: { sources
         <Section key={source.id} title={`${source.label} accounts`} hint={`Secrets from ${source.label} name one of these. Removing one deletes what Household keeps for it (its private key) at once.`}>
           <List columns="minmax(0, 1.4fr) minmax(0, 1fr) auto">
             {source.accounts.map((account) => (
-              <ListRow key={account.id} actions={<>
-                {onChange && source.updatable?.length ? <button type="button" className="text-btn plain text-link" onClick={() => onChange(source, account.id)}>Change</button> : null}
-                <button type="button" className="text-btn plain text-link danger" disabled={account.secrets.length > 0} title={account.secrets.length ? `Used by ${account.secrets.join(", ")}: remove those secrets first` : undefined} onClick={() => onRemove(source, account.id, account.account)}>Remove</button>
-              </>}>
+              <ListRow key={account.id} actions={<button type="button" className="text-btn plain text-link danger" disabled={account.secrets.length > 0} title={account.secrets.length ? `Used by ${account.secrets.join(", ")}: remove those secrets first` : undefined} onClick={() => onRemove(source, account.id, account.account)}>Remove</button>}>
                 <Cell lines>
                   <span className="strong ellipsis">{account.account}</span>
                   <span className="faint mono">{account.id}</span>
