@@ -72,9 +72,10 @@ export interface InterceptorOptions {
  * in again), refused at once (403); else one may come: with `renewal` while one is under way (settling once it has its
  * outcome, or `signal` given to `tokenComing` aborts), the request is held until then, never past `holdMs`, then read
  * again; still none, 503 with when to try again. `none`: whoever keeps it has no value for it now, so a file of it the
- * gateway still finds (one whose deletion failed) is not used.
+ * gateway still finds (one whose deletion failed) is not used. `elsewhere` (with `ended`): an owner's secret whose source
+ * gives no value for this host at all, refused with its own words.
  */
-export type TokenOutlook = { ended: true } | { renewal?: Promise<void>; none?: true };
+export type TokenOutlook = { ended: true; elsewhere?: true } | { renewal?: Promise<void>; none?: true };
 
 /** What a request on a managed key without a token now is told (503), fixed: it names no key, file or secret. */
 export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it is being renewed); try again shortly";
@@ -87,6 +88,8 @@ export const SIGNIN_ENDED = "the key's sign-in has ended: it gets no token until
 export const SOURCE_VALUE_UNAVAILABLE = "the secret's value from its source isn't here right now (it may be being renewed); try again shortly";
 /** What one is told when its source isn't available: off, not working, or not this workspace's account (403), fixed. */
 export const SOURCE_UNAVAILABLE = "the secret's source isn't available";
+/** What one is told on a host the secret names that its source gives no values for (403), fixed: no secret, source or file. */
+export const SOURCE_NOT_FOR_HOST = "the secret's source gives no value for this host";
 /** When a client told so may try again, in seconds. */
 export const TOKEN_RETRY_AFTER_S = 10;
 const HOLD_MS = 5_000;
@@ -207,12 +210,13 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             // sent with the placeholder, never with anything else in its place.
             const hold = new AbortController();
             const outlook = options.tokenComing?.(credential.secret, hold.signal) ?? {};
-            if ("ended" in outlook) { hold.abort(); return refuse(SOURCE_UNAVAILABLE); }
+            const ended = (said: TokenOutlook) => refuse("elsewhere" in said && said.elsewhere ? SOURCE_NOT_FOR_HOST : SOURCE_UNAVAILABLE);
+            if ("ended" in outlook) { hold.abort(); return ended(outlook); }
             value = outlook.none ? undefined : options.readSecret(credential.secret);
             if (value === undefined && outlook.renewal) {
               await held([outlook.renewal], hold);
               const after = options.tokenComing?.(credential.secret, hold.signal) ?? {};
-              if ("ended" in after) return refuse(SOURCE_UNAVAILABLE);
+              if ("ended" in after) return ended(after);
               value = after.none ? undefined : options.readSecret(credential.secret);
             }
             hold.abort();

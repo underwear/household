@@ -347,15 +347,17 @@ export class SourceValues {
 
   /**
    * What the gateway may do with the secret in gateway file `file` (`TokenOutlook`), asked before it reads the file: ended
-   * when its source isn't available (off, failed, not this workspace's account); `none` when nothing is staged for it now
-   * (a file left behind, its deletion failed, is not used), and, while a renewal is under way, what settles once it is
-   * over, a value comes, or `signal` aborts.
+   * when its source isn't available (off, failed, not this workspace's account; `elsewhere`, a host it gives no values
+   * for); `none` when nothing is staged for it now, or it is no source's secret the rules in force name (a file left
+   * behind, its deletion failed, is not used), and, while a renewal is under way, what settles once it is over, a value
+   * comes, or `signal` aborts.
    */
-  outlook(file: string, signal?: AbortSignal): { ended: true } | { renewal?: Promise<void>; none?: true } {
+  outlook(file: string, signal?: AbortSignal): { ended: true; elsewhere?: true } | { renewal?: Promise<void>; none?: true } {
     // A host of the secret's its source gives no values for: refused there, whatever the source has.
-    if (isUnfilledSecret(file)) return { ended: true };
+    if (isUnfilledSecret(file)) return { ended: true, elsewhere: true };
     const entry = this.live.get(file);
-    if (!entry) return {};
+    // A managed file the rules in force don't name as a source's: nothing staged for it, so no file of it is used.
+    if (!entry) return { none: true };
     if (entry.key === undefined || entry.plugin === undefined || this.withdrawn.has(entry.plugin)) return { ended: true };
     if (this.staged.has(entry.key)) return {};
     const renewal = this.renewals.get(entry.key);

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { petCredentials } from "../../src/app/gateway";
 import type { SubjectRule } from "../../src/core/egress";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { SIGNIN_ENDED, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
+import { SIGNIN_ENDED, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
 import type { GatewayPolicy } from "../../src/infra/gateway-policy";
 import { startProxy, type ProxyLogEntry } from "../../src/infra/proxy-server";
 import { tempDir } from "../helpers";
@@ -483,6 +483,14 @@ test("an owner's secret a credential source keeps: held while a value is under w
     expect(await answer(`token ${SOURCED}`)).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SOURCE_UNAVAILABLE}\n` });
     coming = () => ({ none: true });
     expect(await answer(`token ${SOURCED}`)).toEqual(unavailable);
+    // Its source ends while the request is held for a renewal: asked again after the hold, 403, the file never read.
+    let asks = 0;
+    coming = () => (asks++ === 0 ? { none: true, renewal: Bun.sleep(20) } : { ended: true });
+    expect(await answer(`token ${SOURCED}`)).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SOURCE_UNAVAILABLE}\n` });
+    expect(asks).toBe(2);
+    // A host the secret names that its source gives no values for: its own words, naming no secret, source or file.
+    coming = () => ({ ended: true, elsewhere: true });
+    expect(await answer(`token ${SOURCED}`)).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SOURCE_NOT_FOR_HOST}\n` });
     expect(seen).toEqual([]);
   } finally {
     coming = undefined;
@@ -490,8 +498,8 @@ test("an owner's secret a credential source keeps: held while a value is under w
     at("sibling");
   }
   const requests = logs.filter((e) => e.kind === "request");
-  expect(requests.map((e) => e.status)).toEqual([503, 503, 403, 200, 200, 200, 200, 403, 503]);
-  expect(requests.map((e) => (e as { swapped: boolean }).swapped)).toEqual([false, false, false, false, false, true, true, false, false]);
+  expect(requests.map((e) => e.status)).toEqual([503, 503, 403, 200, 200, 200, 200, 403, 503, 403, 403]);
+  expect(requests.map((e) => (e as { swapped: boolean }).swapped)).toEqual([false, false, false, false, false, true, true, false, false, false, false]);
   // The log never names the value, the secret's file or its source.
   expect(JSON.stringify(logs)).not.toContain("MINTED");
   expect(JSON.stringify(logs)).not.toContain("secret.work.vault");

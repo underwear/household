@@ -9,7 +9,7 @@ import { AGENT_API_SECRET } from "../../src/app/gateway";
 import type { PetKeys, SubjectSpec } from "../../src/app/gateway";
 import { ensureCertificates } from "../../src/infra/certificates";
 import { PetTokenRegistry } from "../../src/infra/pet-token-registry";
-import { SOURCE_UNAVAILABLE } from "../../src/infra/mitm-server";
+import { SOURCE_NOT_FOR_HOST } from "../../src/infra/mitm-server";
 import { petKeys } from "../../src/app/keys";
 import type { PlacedPet } from "../../src/app/agents";
 import { SourceValues, type SourceProvider } from "../../src/app/source-values";
@@ -613,7 +613,7 @@ test("a source's secret through the gateway: filled on the hosts its source name
     env.seen.length = 0;
     expect((await env.call(env.sibling, "/near", { authorization: "Bearer household-secret-near" })).status).toBe(200);
     const refused = await env.call(env.sibling, "/far", { authorization: "Bearer household-secret-far" });
-    expect([refused.status, await refused.text()]).toEqual([403, `Household gateway: ${SOURCE_UNAVAILABLE}\n`]);
+    expect([refused.status, await refused.text()]).toEqual([403, `Household gateway: ${SOURCE_NOT_FOR_HOST}\n`]);
     expect(env.seen.map(({ path, headers }) => `${path} ${headers.authorization}`)).toEqual(["/near Bearer near-token-0123456789"]);
     // Its rule on its source's own host names its real file; the one here, a file never written.
     const rules = credentials.pets[0]!.credentials.filter((rule) => rule.match === "household-secret-far");

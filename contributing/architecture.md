@@ -1004,9 +1004,11 @@ through its `run`):
 - **The gateway** (`infra/mitm-server.ts`): an owned rule with `managed`, where the request carries its placeholder,
   asks `tokenComing` before it reads the file (the daemon routes `secret.*` and `unfilled.*` files to
   `SourceValues.outlook`), so what the frame holds in memory wins over a file whose deletion failed. Its source not
-  available (off, failed, not installed, another workspace's account, a host it doesn't name): 403 `SOURCE_UNAVAILABLE`.
-  Nothing staged for it now (`none`): the file is not used; held while a renewal is under way (`HOLD_MS`), then 503
-  `SOURCE_VALUE_UNAVAILABLE` with `retry-after: 10`. A request without the placeholder passes untouched.
+  available (off, failed, not installed, another workspace's account): 403 `SOURCE_UNAVAILABLE`, asked again after a
+  hold too; a host its source gives no values for (`elsewhere`): 403 `SOURCE_NOT_FOR_HOST`. Nothing staged for it now,
+  or a managed file the rules in force don't name as a source's (`none`): the file is not used; held while a renewal is
+  under way (`HOLD_MS`), then 503 `SOURCE_VALUE_UNAVAILABLE` with `retry-after: 10`. A request without the placeholder
+  passes untouched.
 - **Withdrawal** (`PluginHostDeps.credentialSources.ended`, at the start of the host's disable or failure, before anything
   drains: N3): its staged values dropped and its files deleted at once; its `out`s ignored from then on; registered again
   (`register`) when it is next on. A scout's key inside its VM is never a source's secret (`scoutVmSecret`).

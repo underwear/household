@@ -85,7 +85,7 @@ test("a source's secret: its staged value, never the marker; its rules managed, 
   // On the secret's host its source gives no values for: a rule naming a file that is never written, said ended, so the
   // gateway refuses its placeholder there (never the value, never the placeholder sent on).
   expect(rules.filter((rule) => rule.match === "household-secret-gh" && rule.secret !== GH)).toEqual([{ target: { host: "github.com", port: 443 }, header: "authorization", prefix: "", secret: "unfilled.work.gh", strip: [], match: "household-secret-gh", managed: true }]);
-  expect(f.values.outlook("unfilled.work.gh")).toEqual({ ended: true });
+  expect(f.values.outlook("unfilled.work.gh")).toEqual({ ended: true, elsewhere: true });
   expect(rules.find((rule) => rule.secret === "secret.work.npm")).toEqual({ target: { host: "registry.npmjs.org", port: 443 }, header: "authorization", prefix: "", secret: "secret.work.npm", strip: [], match: "household-secret-npm" });
   expect(f.file(GH)).toBeUndefined();
   expect(f.values.warnings()).toEqual(["secret work/gh: Vault gives values only for api.vault-fixture.com, uploads.vault-fixture.com: it is not filled in on github.com"]);
@@ -93,7 +93,9 @@ test("a source's secret: its staged value, never the marker; its rules managed, 
   f.keeps[0]!.out.publish(REF, "vault-token-one-0123456789", 2_000_000);
   expect(f.file(GH)).toBe("vault-token-one-0123456789");
   expect(f.file("unfilled.work.gh")).toBeUndefined();
-  expect(f.values.outlook("unfilled.work.gh")).toEqual({ ended: true });
+  expect(f.values.outlook("unfilled.work.gh")).toEqual({ ended: true, elsewhere: true });
+  // A managed file the rules in force don't name as a source's (none Household makes today): fail closed, no file used.
+  expect(f.values.outlook("secret.work.unnamed")).toEqual({ none: true });
   expect(f.marks).toEqual([{ plugin: "vault", slot: "source/vault/work/gh", value: "vault-token-one-0123456789", expiresAt: 2_000_000 }]);
   // The marker is in no file, ever.
   for (const name of readdirSync(f.directory)) expect(readFileSync(join(f.directory, name), "utf8")).not.toContain("household-source:");
