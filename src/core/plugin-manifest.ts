@@ -35,6 +35,18 @@ export const RESERVED_PLUGIN_IDS: readonly string[] = ["core", "household", "hou
 /** The reserved ids that are no tag's name: never anyone's, a legacy grant or not. */
 const RESERVED_NAMES = new Set(RESERVED_PLUGIN_IDS.filter((id) => !CORE_TAG_NAMES.includes(id)));
 
+/** The most programs a plugin declares (`household.processes`, p5-design.md §3.8, n7). */
+export const PROCESS_IDS_MAX = 4;
+/** The most a declared script may be: it is read whole, once, and written into each run's folder. */
+export const SCRIPT_MAX_BYTES = 512 * 1024;
+/** The interpreters a program may run on: a closed list. */
+export const PROCESS_RUNNERS = ["python3"] as const;
+/** How many runs of one program may go at once: unless it says, and at most. */
+export const PROCESS_CONCURRENCY_DEFAULT = 2;
+export const PROCESS_CONCURRENCY_MAX = 4;
+/** A program's id: lower case, a letter first, at most 30 characters. */
+const PROCESS_ID = /^[a-z][a-z0-9-]{0,29}$/;
+
 /** Fields a later Household reads: refused here, so no plugin believes it got them. */
 const FUTURE_FIELDS = ["hosts", "mounts", "env"] as const;
 
@@ -287,6 +299,13 @@ const householdSchema = z.strictObject({
   data: z.strictObject({ tables: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/)).max(50).optional(), backup: backupSchema.optional(), keeps: text(80).optional(), holdsSecrets: z.boolean().optional() }).optional(),
   // What it gives bots' VMs (grant `guest-skills`): its skills' folders, which core copies into its own (p5-design.md §3.1).
   guest: z.strictObject({ skills: z.array(z.string().max(200)).min(1).max(GUEST_SKILLS_MAX, `at most ${GUEST_SKILLS_MAX} skills`) }).optional(),
+  // The programs it runs (grant `process`, `ctx.process`): each an interpreter of a closed list and a script of its own.
+  processes: z.array(z.strictObject({
+    id: z.string().max(40),
+    run: z.enum(PROCESS_RUNNERS),
+    script: z.string().max(200),
+    concurrency: z.number().int().min(1).max(PROCESS_CONCURRENCY_MAX).optional(),
+  })).min(1).max(PROCESS_IDS_MAX, `at most ${PROCESS_IDS_MAX} programs`).optional(),
 });
 
 /** The keys a plugin's package.json may have (H2): no `imports`, `exports`, `main`, dependencies or scripts. */
@@ -331,11 +350,21 @@ export interface PluginManifest {
   guest?: { skills: GuestSkill[] };
   /** What it asks the owner's approval for (`household.ownerRequests`); with the registry's grant `owner-requests` only. */
   ownerRequests?: OwnerRequestKind[];
+  /** The programs it runs (`household.processes`, grant `process`): each with its concurrency (the default filled in). */
+  processes?: ManifestProcess[];
   /**
    * It may use what is not frozen yet: a messenger whose channels offer tools for bots (`Channel.tools`, @unstable), which
    * are taken only from a plugin made for one minor version (its `engines` range within it; a bundled one always).
    */
   unstable: boolean;
+}
+
+/** A program a plugin runs (`household.processes`): its id, its interpreter, its script (`./driver.py`), how many at once. */
+export interface ManifestProcess {
+  id: string;
+  run: (typeof PROCESS_RUNNERS)[number];
+  script: string;
+  concurrency: number;
 }
 
 /** A skill a plugin gives bots: its name (its folder's last part) and its folder, relative to the plugin's (`./skills/household-notes`). */
@@ -710,6 +739,7 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
     }
   }
   const guest = guestOf(own.guest, grants, id, context);
+  const processes = processesOf(own.processes, grants, guest);
   // The messenger contract is frozen (`messenger@1`): any range. Only its channels' tools are not (`Channel.tools`,
   // @unstable): taken from a plugin made for one minor version (a bundled one ships with Household, so always).
   const unstable = (grants.includes("messenger") || grants.includes("harness")) && (range === undefined || withinOneMinor(range));
@@ -717,9 +747,39 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
     name, version, ...(range === undefined ? {} : { engines: { household: range } }), id, label: own.label, description: own.description,
     defaultEnabled: context.bundled ? own.defaultEnabled ?? false : false,
     entry: own.entry, grants, provides: { ...withoutHarnesses(provides), ...(credentialSources.length ? { credentialSources } : {}), ...(harnesses.length ? { harnesses } : {}) }, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), ...(outbound ? { outbound } : {}),
-    ...(connect ? { connect } : {}), ...(hostEnv.length ? { hostEnv } : {}), ...(guest ? { guest } : {}), ...(ownerRequests.length ? { ownerRequests } : {}), unstable,
+    ...(connect ? { connect } : {}), ...(hostEnv.length ? { hostEnv } : {}), ...(guest ? { guest } : {}), ...(ownerRequests.length ? { ownerRequests } : {}), ...(processes ? { processes } : {}), unstable,
   };
 }
+
+/**
+ * Its programs (`household.processes`, p5-design.md §3.8), checked as far as a manifest alone can tell: with the grant
+ * `process` (and that grant with programs), at most `PROCESS_IDS_MAX`, each id once, each script a `.py` file inside the
+ * plugin's folder, outside its skills' folders (data for bots). Whether the file is there, and its size, is the scan's.
+ */
+function processesOf(given: z.infer<typeof householdSchema>["processes"], grants: readonly PluginGrant[], guest: PluginManifest["guest"]): ManifestProcess[] | undefined {
+  if (!given) {
+    if (grants.includes("process")) throw new ManifestError("it asks for the grant process without declaring its programs (household.processes)");
+    return undefined;
+  }
+  if (!grants.includes("process")) throw new ManifestError("it declares programs (household.processes) without the grant process");
+  const ids = new Set<string>();
+  return given.map((each) => {
+    const shown = JSON.stringify(each.id.slice(0, 40));
+    if (!PROCESS_ID.test(each.id)) throw new ManifestError(`household.processes: the id ${shown} must be lower case letters, digits and -, a letter first, at most 30 characters`);
+    if (ids.has(each.id)) throw new ManifestError(`household.processes names the id ${each.id} twice`);
+    ids.add(each.id);
+    const script = JSON.stringify(each.script.slice(0, 80));
+    const problem = relativeProblem(each.script, true);
+    if (problem) throw new ManifestError(`household.processes: the script ${script} ${problem.replace("a folder of the plugin's", "a file of the plugin's")}`);
+    if (!each.script.endsWith(".py")) throw new ManifestError(`household.processes: the script ${script} must be a .py file (python3 runs it)`);
+    const rest = each.script.slice(2);
+    if ((guest?.skills ?? []).some((skill) => rest.startsWith(`${skill.path.slice(2)}/`))) throw new ManifestError(`household.processes: the script ${script} is in one of its skills' folders, which hold data for bots only`);
+    return { id: each.id, run: each.run, script: each.script, concurrency: each.concurrency ?? PROCESS_CONCURRENCY_DEFAULT };
+  });
+}
+
+/** A program as the owner is shown it: its interpreter and its script's file name (`python3 driver.py`). */
+export const programWords = (program: Pick<ManifestProcess, "run" | "script">) => `${program.run} ${program.script.split("/").at(-1)}`;
 
 /**
  * Its skills (`household.guest.skills`), checked as far as a manifest alone can tell: with the grant `guest-skills` (and
@@ -762,7 +822,7 @@ export const harnessImageWords = (harness: Pick<ManifestHarness, "name" | "image
   !harness.image ? `household-agent-${harness.name} (the one Household ships)` : "ref" in harness.image ? harness.image.ref : `household-agent-${harness.name}`;
 
 /** What a manifest names that its grants' words show (`grantWords`). */
-export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect" | "guest" | "ownerRequests">): GrantNames => ({
+export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect" | "guest" | "ownerRequests" | "processes">): GrantNames => ({
   harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire, ...(harness.accountConnectors ? { accountConnectors: harness.accountConnectors } : {}), envNames: harness.envNames, files: harnessFilesWords(harness.files) })),
   outbound: (manifest.outbound ?? []).map(formatOutboundEntry),
   connectors: manifest.provides.connectors ?? [],
@@ -771,6 +831,7 @@ export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provid
   pasteRedirects: manifest.connect?.pasteRedirects ?? [],
   skills: (manifest.guest?.skills ?? []).map((skill) => skill.name),
   ownerRequests: manifest.ownerRequests ?? [],
+  processes: (manifest.processes ?? []).map(programWords),
 });
 
 /**
