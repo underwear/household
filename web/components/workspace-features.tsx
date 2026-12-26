@@ -54,16 +54,21 @@ export function WorkspaceFeatureSettings({ house, refresh, notify, known }: { ho
     api.features().then((list) => { if (live) setListed(list); }, (failure: Error) => { if (live) setError(failure.message); });
     return () => { live = false; };
   }, [known]);
-  const FEATURES = (listed ?? []).map((feature) => ({ value: feature.name, label: feature.label, description: feature.description, ...PAGES[feature.name] }));
+  // A switch Household keeps reading while the plugin that brings it is off says so (`off`): it stays yours to set.
+  const FEATURES = (listed ?? []).map((feature) => ({ value: feature.name, label: feature.label, description: feature.off ? `${feature.description} (${feature.off}.)` : feature.description, ...PAGES[feature.name] }));
   const changed = JSON.stringify(features) !== JSON.stringify(saved);
   const running = house.pets.filter((pet) => pet.state === "running" || pet.state === "restarting").length;
-  // A plugin's switch changes bots' instructions only if the plugin adds to them: then no restart is promised.
-  const plugins = new Set((listed ?? []).filter((feature) => feature.plugin).map((feature) => feature.name));
+  // A plugin's switch that gates its tools changes bots' instructions only if the plugin adds to them: then no restart
+  // is promised. One Household keeps reading (HTTP previews) gates no tools: it changes what bots are told, as
+  // Household's own do, while its plugin is on; with its plugin off it changes nothing for them until it is on again.
+  const plugins = new Set((listed ?? []).filter((feature) => feature.plugin && !feature.kept).map((feature) => feature.name));
+  const waiting = new Set((listed ?? []).filter((feature) => feature.kept && feature.off).map((feature) => feature.name));
   const toggled = Object.keys(features).filter((name) => features[name] !== saved[name]);
-  const pluginsOnly = toggled.length > 0 && toggled.every((name) => plugins.has(name));
+  const waitingOnly = toggled.length > 0 && toggled.every((name) => waiting.has(name));
+  const pluginsOnly = !waitingOnly && toggled.length > 0 && toggled.every((name) => plugins.has(name) || waiting.has(name));
   const save = async () => {
     setBusy(true); setError(undefined);
-    try { await saveFeatures(house, { features }, refresh, notify, running > 0 && !pluginsOnly ? "Workspace features saved: its bots restart once each is idle" : "Workspace features saved"); }
+    try { await saveFeatures(house, { features }, refresh, notify, running > 0 && !pluginsOnly && !waitingOnly ? "Workspace features saved: its bots restart once each is idle" : "Workspace features saved"); }
     catch (failure) { setError((failure as Error).message); }
     finally { setBusy(false); }
   };
@@ -71,7 +76,9 @@ export function WorkspaceFeatureSettings({ house, refresh, notify, known }: { ho
     <Section width="narrow" title="Features" hint="Bots are told which ones are on. One that is off leaves the sidebar.">
       {/* Their instructions change with them: a running bot restarts to get them, never mid-turn. */}
       <p className="hint" role={changed && running > 0 ? "alert" : undefined}>
-        {pluginsOnly
+        {waitingOnly
+          ? <>Its plugin is off: the switch is saved, and applies once the plugin is on again. Nothing changes for the bots now.</>
+          : pluginsOnly
           ? <>A plugin's tools come and go at once. This workspace's running bots{running > 0 ? ` (${running})` : ""} restart, each once it is next idle, only if the plugin adds to their instructions.</>
           : <>Saving a change restarts this workspace's running bots{running > 0 ? ` (${running})` : ""}, each once it is next idle (within 10 minutes), so they are told. Messages still reach them meanwhile; they show as restarting.</>}
       </p>
