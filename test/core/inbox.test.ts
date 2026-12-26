@@ -215,3 +215,86 @@ test("what was handed out leaves the queue by id: withdrawn meanwhile, or someth
   expect(inbox.size).toBe(2);
   expect(drain(inbox, 25).map(([ids]) => ids)).toEqual([[3], [2]]);
 });
+
+/*
+ * The hold mask (p5-design.md §3.4, N1): the messages of a held origin (its plugin off or failed) stay waiting, in place;
+ * `next` passes over them for the first message, the batch and the digest.
+ */
+const scheduled = (id: number): Message => ({ id, text: `task ${id}`, status: "received", origin: "cron" });
+/** An inbox event of `source` for place `place`, as an inbox queues it. */
+const event = (id: number, source = "alerts", place = "p1"): Message => ({
+  id, text: `event ${id}`, status: "received", origin: "inbox", place,
+  header: { event: { kind: "message", id: `e${id}` }, from: { id: `source-${source}`, name: source, trust: "guest" }, channel: { id: "c1", kind: "telegram-private", name: "x", audience: "private", meta: { inbox: source } } },
+});
+
+test("a held message never stands at the head: what waits behind it goes, first in first out, and it goes once released", () => {
+  const inbox = new PetInbox();
+  inbox.hold("cron");
+  inbox.push(scheduled(1));
+  inbox.push(message(2, "two"));
+  inbox.push(message(3, "three"));
+  expect([inbox.size, inbox.deliverable]).toEqual([3, 2]);
+  expect(texts(inbox)).toEqual(["two"]);
+  inbox.delivered(inbox.next(25).messages);
+  // Busy: the rule that a scheduled task waits for idle is the first unheld message's; a held one holds nothing back.
+  inbox.observe({ kind: "prompt-accepted", text: "two" });
+  expect(texts(inbox)).toEqual(["three"]);
+  inbox.delivered(inbox.next(25).messages);
+  expect([inbox.size, inbox.deliverable, inbox.next(25)]).toEqual([1, 0, { messages: [], complete: true }]);
+  inbox.release("cron");
+  expect(inbox.deliverable).toBe(1);
+  expect(texts(inbox)).toEqual([]); // still busy: it waits for idle as ever
+  inbox.observe({ kind: "turn-finished", text: "done" });
+  expect(texts(inbox)).toEqual(["task 1"]);
+});
+
+test("a batch is built from unheld messages only; a boundary after a held message stays a boundary", () => {
+  const inbox = new PetInbox();
+  inbox.hold("cron");
+  inbox.push(chat(1));
+  inbox.push(scheduled(2));
+  inbox.push(chat(3));
+  expect(inbox.next(25)).toMatchObject({ messages: [{ id: 1 }, { id: 3 }], complete: false });
+  inbox.push(scheduled(4));
+  inbox.close(); // a message refused after 4: 5 joins nothing before it
+  inbox.push(chat(5));
+  expect(drain(inbox, 25)).toEqual([[[1, 3], true], [[5], false]]);
+  expect(inbox.queued().map((m) => m.id)).toEqual([2, 4]);
+  // A boundary after a held message at the head bounds nothing before it.
+  const second = new PetInbox();
+  second.hold("cron");
+  second.push(scheduled(1));
+  second.close();
+  second.push(chat(2));
+  second.push(chat(3));
+  expect(second.next(25)).toMatchObject({ messages: [{ id: 2 }, { id: 3 }], complete: false });
+});
+
+test("the inbox digest is built from unheld messages only, and a held inbox gives none", () => {
+  const inbox = new PetInbox();
+  inbox.hold("cron");
+  inbox.push(event(1), true);
+  inbox.push(scheduled(2));
+  inbox.push(event(3), true);
+  expect(inbox.next(25)).toMatchObject({ messages: [{ id: 1 }, { id: 3 }], complete: true, digest: true });
+  inbox.hold("inbox");
+  expect([inbox.deliverable, inbox.next(25)]).toEqual([0, { messages: [], complete: true }]);
+  inbox.release("inbox");
+  inbox.release("cron");
+  // Released, the scheduled task is back in its place: it ends the digest before it.
+  expect(inbox.next(25)).toMatchObject({ messages: [{ id: 1 }], digest: true });
+});
+
+test("withdrawal takes held messages as ever, and `masks` says when a pick holds a held one", () => {
+  const inbox = new PetInbox();
+  inbox.push(event(1));
+  inbox.push(message(2, "two"));
+  const picked = inbox.next(25).messages;
+  inbox.hold("inbox");
+  expect(inbox.masks(picked)).toBe(true);
+  expect(inbox.masks([message(2, "two")])).toBe(false);
+  expect(inbox.withdraw((m) => m.origin === "inbox").map((m) => m.id)).toEqual([1]);
+  expect([inbox.size, inbox.deliverable]).toEqual([1, 1]);
+  inbox.release("inbox");
+  expect(inbox.masks(picked)).toBe(false);
+});

@@ -366,6 +366,8 @@ test("port validation and durable state preserve legacy443 without accepting mal
     // Never restored: without the addresses it was screened at, or pinned off the public internet.
     { ...grant, port: 8443, addresses: undefined }, { ...grant, port: 8443, addresses: [] }, { ...grant, port: 8443, addresses: ["127.0.0.1"] },
     { ...grant, port: 8443, addresses: ["2606:4700::1111"] },
+    // Cloud metadata, though unique local (AWS, Google Cloud, Oracle Cloud).
+    ...["fd00:ec2:0:0:0:0:0:254", "fd20:ce:0:0:0:0:0:254", "fd00:c1:0:0:0:0:a9fe:a9fe"].map((address) => ({ ...grant, port: 8443, addresses: [address] })),
   ])]]);
   const restored = setup(saved, env.clock);
   await restored.service.start();
