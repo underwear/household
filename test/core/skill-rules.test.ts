@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { grantWords } from "../../src/core/plugin";
 import { grantNamesOf, ManifestError, validateManifest, type ManifestContext } from "../../src/core/plugin-manifest";
-import { frontMatterName, GUEST_SKILLS_MAX, pluginSkillNameProblem, skillEntryProblem, skillFileProblem } from "../../src/core/skill-rules";
+import { frontMatterName, frontMatterNames, GUEST_SKILLS_MAX, pluginSkillNameProblem, skillEntryProblem, skillFileProblem } from "../../src/core/skill-rules";
 
 /*
  * A plugin's skills (p5-design.md §3.1): the manifest's `household.guest.skills`, the names they may have, and what a
@@ -86,6 +86,17 @@ describe("a skill's files", () => {
     expect(skillFileProblem("household-notes", "SKILL.md", text("# no front matter\nname: household-notes\n"))).toContain("front matter");
     expect(frontMatterName("\uFEFF---\r\nname: x\r\n---\r\n")).toBe("x");
     expect(frontMatterName("---\ndescription: y\n---\nname: x\n")).toBeUndefined(); // after the front matter: not its name
+  });
+
+  test("its front matter gives one name: a second, its key quoted or not, is refused (a harness may read the last)", () => {
+    for (const second of ["name: household-memory", "name: household-notes", '"name": household-memory', "'name': household-memory", "name : household-memory", "name:household-memory"]) {
+      const body = `---\nname: household-notes\ndescription: x\n${second}\n---\n# Notes\n`;
+      expect([second, skillFileProblem("household-notes", "SKILL.md", text(body))]).toEqual([second, "its front matter gives more than one name"]);
+    }
+    expect(skillFileProblem("household-notes", "SKILL.md", text('---\n"name": household-notes\n---\n'))).toBeUndefined();
+    expect(skillFileProblem("household-notes", "SKILL.md", text("---\nname: household-notes\ndescription: the name: of it\n---\nname: x\n"))).toBeUndefined();
+    expect(frontMatterNames("---\nname: a\n'name': b\n---\n")).toEqual(["a", "b"]);
+    expect(frontMatterName("---\nname: a\nname: b\n---\n")).toBeUndefined();
   });
 
   test("text carrying a Household tag, in any disguise and in any text type, is refused; ordinary text and angle brackets are not", () => {

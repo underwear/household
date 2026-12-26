@@ -70,16 +70,26 @@ export function skillEntryProblem(rel: string, directory: boolean): string | und
   return undefined;
 }
 
-/** The `name` its front matter gives (`---` lines at the top of a SKILL.md), or undefined when it gives none. */
-export function frontMatterName(text: string): string | undefined {
+/**
+ * Each `name` its front matter gives (`---` lines at the top of a SKILL.md), in order, its key quoted or not
+ * (`name:`, `"name":`, `'name' :`): more than one is refused, since a harness may read the last where Household read the first.
+ */
+export function frontMatterNames(text: string): string[] {
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
-  if (lines[0] !== "---") return undefined;
+  if (lines[0] !== "---") return [];
+  const names: string[] = [];
   for (const line of lines.slice(1, 60)) {
-    if (line === "---") return undefined;
-    const match = /^name:\s*(.*?)\s*$/.exec(line);
-    if (match) return match[1]!.replace(/^(["'])(.*)\1$/, "$2");
+    if (line === "---") break;
+    const match = /^(?:name|"name"|'name')\s*:\s*(.*?)\s*$/.exec(line);
+    if (match) names.push(match[1]!.replace(/^(["'])(.*)\1$/, "$2"));
   }
-  return undefined;
+  return names;
+}
+
+/** The one `name` its front matter gives, or undefined when it gives none or more than one. */
+export function frontMatterName(text: string): string | undefined {
+  const names = frontMatterNames(text);
+  return names.length === 1 ? names[0] : undefined;
 }
 
 /**
@@ -154,6 +164,7 @@ export function skillFileProblem(name: string, rel: string, bytes: Uint8Array): 
   }
   if (extension === ".svg" && /<!ENTITY/i.test(text)) return "an SVG of a skill declares no entities";
   if ((extension === ".md" || extension === ".svg") && carriesAnyHouseholdTag(decodeCharacterReferences(text))) return TAGGED;
+  if (rel === SKILL_FILE && frontMatterNames(text).length > 1) return "its front matter gives more than one name";
   if (rel === SKILL_FILE && frontMatterName(text) !== name) return `its front matter must name it ${name} (name: ${name})`;
   return undefined;
 }
