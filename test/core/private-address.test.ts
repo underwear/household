@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { canonicalAddress, inSubnet, isLanAddress, isLocalName, isPublicAddress, parseIpv6 } from "../../src/core/private-address";
+import { canonicalAddress, inSubnet, isLanAddress, isLocalName, isPrivateNetworkAddress, isPublicAddress, parseIpv6, unwrapV4 } from "../../src/core/private-address";
 
 describe("isPublicAddress", () => {
   test.each(["93.184.215.14", "1.1.1.1", "8.8.8.8", "100.63.255.255", "100.128.0.1", "172.32.0.1", "2606:4700::1111", "2a00:1450:4001::200e", "::ffff:93.184.215.14", "::ffff:5db8:d70e", "64:ff9b::808:808", "2002:808:808::1"])(
@@ -66,8 +66,50 @@ describe("isLocalName", () => {
 });
 
 describe("isLanAddress", () => {
-  test.each(["10.0.0.5", "172.16.0.1", "172.31.255.255", "192.168.2.120", "::ffff:192.168.1.1", "fd00::1", "fc00::1"])("%p is on a local network", (address) => expect(isLanAddress(address)).toBe(true));
-  test.each(["127.0.0.1", "0.0.0.0", "169.254.169.254", "100.64.1.1", "172.32.0.1", "8.8.8.8", "::1", "fe80::1", "2606:4700::1111", "::ffff:127.0.0.1", "printer.local"])("%p is not", (address) => expect(isLanAddress(address)).toBe(false));
+  test.each(["10.0.0.5", "172.16.0.1", "172.31.255.255", "192.168.2.120", "::ffff:192.168.1.1", "fd00::1", "fc00::1", "::ffff:c0a8:101", "::FFFF:C0A8:0101", "0:0:0:0:0:ffff:c0a8:101"])("%p is on a local network", (address) => expect(isLanAddress(address)).toBe(true));
+  test.each(["127.0.0.1", "0.0.0.0", "169.254.169.254", "100.64.1.1", "172.32.0.1", "8.8.8.8", "::1", "fe80::1", "2606:4700::1111", "::ffff:127.0.0.1", "::ffff:7f00:1", "64:ff9b::7f00:1", "2002:a9fe:a9fe::", "printer.local", "::c0a8:101", "64:ff9b::a00:5", "64:ff9b::192.168.1.1", "2002:c0a8:101::1", "::ffff:0:c0a8:101"])("%p is not (NAT64, 6to4, compatible and translated forms of RFC 1918 reach no local network)", (address) => expect(isLanAddress(address)).toBe(false));
+});
+
+describe("unwrapV4: every IPv6 form that carries an IPv4 address gives it, dotted", () => {
+  test.each([
+    ["10.0.0.1", "10.0.0.1", "IPv4 itself"],
+    ["::ffff:192.168.64.2", "192.168.64.2", "mapped"],
+    ["::ffff:c0a8:4002", "192.168.64.2", "mapped, in hex"],
+    ["::FFFF:C0A8:4002", "192.168.64.2", "mapped, in hex, uppercase"],
+    ["0:0:0:0:0:ffff:c0a8:4002", "192.168.64.2", "mapped, written out"],
+    ["0000:0000:0000:0000:0000:ffff:c0a8:4002", "192.168.64.2", "mapped, zero-padded"],
+    ["[::ffff:c0a8:4002]", "192.168.64.2", "mapped, bracketed"],
+    ["::ffff:c0a8:4002%en0", "192.168.64.2", "mapped, with a zone"],
+    ["::ffff:0:c0a8:4002", "192.168.64.2", "translated (SIIT)"],
+    ["::192.168.64.2", "192.168.64.2", "compatible"],
+    ["::c0a8:4002", "192.168.64.2", "compatible, in hex"],
+    ["::0.0.0.2", "0.0.0.2", "compatible, low"],
+    ["64:ff9b::192.168.64.2", "192.168.64.2", "NAT64, well-known prefix, mixed notation"],
+    ["64:ff9b::c0a8:4002", "192.168.64.2", "NAT64, in hex"],
+    ["64:FF9B:0:0:0:0:C0A8:4002", "192.168.64.2", "NAT64, written out, uppercase"],
+    ["2002:c0a8:4002::", "192.168.64.2", "6to4"],
+    ["2002:c0a8:4002:1:2:3:4:5", "192.168.64.2", "6to4 with a subnet and host"],
+    ["2002:a9fe:a9fe::1", "169.254.169.254", "6to4 of the metadata address"],
+  ])("%p carries %p (%s)", (address, v4) => expect(unwrapV4(address)).toBe(v4));
+  test.each([
+    ["::", "unspecified: IPv6's own"],
+    ["::1", "loopback: IPv6's own"],
+    ["::0.0.0.1", "the same address as ::1"],
+    ["fd00::1", "plain IPv6"],
+    ["2606:4700::1111", "plain IPv6"],
+    ["64:ff9b:1::c0a8:4002", "local-use NAT64: where it embeds IPv4 is the network's (refused by the screen)"],
+    ["2001:0:4136:e378:8000:63bf:3fff:fdd2", "Teredo: not unwrapped (refused by the screen)"],
+    ["::ffff:010.0.0.1", "an octal-looking tail: not an address"],
+    ["127.1", "a short form: not an address"],
+    ["0x7f.0.0.1", "hex: not an address"],
+    ["2130706433", "a number: not an address"],
+    ["localhost", "a name"],
+  ])("%p carries none (%s)", (address) => expect(unwrapV4(address)).toBeUndefined());
+});
+
+describe("isPrivateNetworkAddress: RFC 1918, unique local and CGNAT, plain or mapped", () => {
+  test.each(["10.0.0.5", "172.16.0.1", "192.168.1.5", "100.64.0.1", "100.101.102.103", "100.127.255.255", "fd12:3456::1", "fc00::1", "::ffff:6465:6667", "::ffff:192.168.1.5"])("%p is private", (address) => expect(isPrivateNetworkAddress(address)).toBe(true));
+  test.each(["8.8.8.8", "100.63.255.255", "100.128.0.1", "127.0.0.1", "169.254.169.254", "192.0.2.1", "198.18.0.1", "::1", "fe80::1", "2606:4700::1111", "::ffff:7f00:1", "64:ff9b::6440:1", "2002:6465:6667::", "::6465:6667", "::ffff:0:a00:1"])("%p is not", (address) => expect(isPrivateNetworkAddress(address)).toBe(false));
 });
 
 test("inSubnet: by prefix, IPv4 and IPv6, never across families or on a malformed subnet", () => {

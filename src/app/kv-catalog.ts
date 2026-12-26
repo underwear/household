@@ -42,6 +42,7 @@ export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "credentials.", scope: "global", forget: kept("when keys and tokens changed, and which Household made: no bot's") },
   { prefix: "cron.timezone", scope: "global", forget: kept("the scheduled tasks' timezone") },
   { prefix: "deletions.", scope: "global", forget: kept("the deletions themselves: each ends with what it deletes") },
+  { prefix: "destinations.v1.", scope: "workspace", forget: kept("the class of each address the owner typed for an inbox or a connection, fixed when the owner saved it: no bot's") },
   { prefix: "homes.attributed.v1", scope: "global", forget: kept("whether the homes from before owners were recorded were attributed (D-38): no bot's") },
   { prefix: "house.connectors.", scope: "workspace", forget: forgets("connector bindings") },
   { prefix: "house.connectors.mail.sends.", scope: "incarnation", forget: forgets("connector bindings") }, // as kept before the approvals' table: core's fifth step moves it there
