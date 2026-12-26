@@ -20,6 +20,8 @@ import { connectionList, MARK, type Connection } from "./store.ts";
 export const slackClientId = (env: Readonly<Record<string, string | undefined>> = {}) => env.HOUSEHOLD_SLACK_CLIENT_ID ?? "12549799067478.12553676041489";
 /** What Slack answers when a connection's token no longer works: it needs connecting again. */
 const RECONNECT = ["invalid_grant", "invalid_refresh_token", "invalid_auth", "token_revoked", "token_expired", "account_inactive", "not_authed"];
+/** What a rotated token's lifetime is taken as when Slack's answer gives none (or none of its shape): an hour. */
+const ROTATED_LIFETIME_S = 3600;
 /** Every scope a connection's token may have: the documented ones (and `identify`, which every sign-in carries). */
 const ALLOWED_SCOPES: readonly string[] = [...SLACK_READ_SCOPES, ...SLACK_WRITE_SCOPES, "identify"];
 /** Whether a token's scopes let it change anything: what writing needs besides the owner's access. */
@@ -119,9 +121,10 @@ export function slackConnector(ctx: PluginContext): ConnectorContribution {
           ctx.secrets.mark(`slack/${id}/refresh`, data.refresh_token);
           const items = list.read(), current = items.find((each) => each.id === id);
           if (!current) throw refuse("Slack connection was removed");
-          const expiresAt = expiry(data.expires_in);
-          if (!expiresAt) throw new SlackReadError("invalid_refresh_token");
-          current.token = data.access_token; current.refreshToken = data.refresh_token; current.expiresAt = expiresAt;
+          // Slack rotated the pair already: kept whatever else its answer says. A lifetime it leaves out, or gives in
+          // another shape, is taken as an hour's, so the token is refreshed again soon rather than lost.
+          const lifetime = typeof data.expires_in === "number" && Number.isFinite(data.expires_in) && data.expires_in > 0 ? data.expires_in : ROTATED_LIFETIME_S;
+          current.token = data.access_token; current.refreshToken = data.refresh_token; current.expiresAt = Date.now() + lifetime * 1000;
           list.write(items);
           markTokens(current);
           return current.token;
@@ -224,6 +227,9 @@ export function slackConnector(ctx: PluginContext): ConnectorContribution {
           const token = typeof fields.token === "string" ? fields.token.trim() : "";
           if (!/^xoxp-[A-Za-z0-9-]+$/.test(token) || token.length > 4096) throw refuse("Enter a Slack User OAuth Token (xoxp-)");
           const id = randomUUID();
+          // Redacted under its connection's slot from now on, as a sign-in's token is (Household's mark of the form's
+          // field lasts only as long as the flow).
+          markTokens({ id, token });
           let kept = false;
           try {
             const { identity, scopes } = await identify(token, signal);

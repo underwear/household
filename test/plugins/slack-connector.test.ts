@@ -786,6 +786,23 @@ test("a rotating token's refresh is single-flight and durable, its new tokens ne
   expect(k.frame.connectionsIn("slack", "home")[0]!.needsReconnect).toBe(true);
 });
 
+test("a rotated pair is kept whatever lifetime Slack's answer gives it (none, or one of another shape is taken as an hour): never thrown away once Slack rotated it", async () => {
+  const k = await setup();
+  const id = await k.signIn();
+  for (const [index, expires] of [undefined, "43200", -5, null].entries()) {
+    k.expire(`xoxe-before-${index}`);
+    k.slack.oauth = () => Response.json({ ok: true, token_type: "user", access_token: `xoxp-rotated-${index}`, refresh_token: `xoxe-rotated-${index}`, ...(expires === undefined ? {} : { expires_in: expires }) });
+    const before = Date.now();
+    await k.request(caller, id, "search.messages", { query: "hi" });
+    const kept = k.stored()[0]!;
+    expect({ index, token: kept.token, refreshToken: kept.refreshToken }).toEqual({ index, token: `xoxp-rotated-${index}`, refreshToken: `xoxe-rotated-${index}` });
+    expect(kept.expiresAt as number).toBeGreaterThanOrEqual(before + 3_600_000);
+    expect(kept.expiresAt as number).toBeLessThanOrEqual(Date.now() + 3_600_000);
+    expect(k.slack.calls.at(-1)!.headers.authorization).toBe(`Bearer xoxp-rotated-${index}`);
+  }
+  expect(k.frame.connectionsIn("slack", "home")[0]!.needsReconnect).toBe(false);
+});
+
 test("a disconnect during a refresh can't bring the connection back, nor send the read", async () => {
   const k = await setup();
   const id = await k.signIn();
