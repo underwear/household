@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 
@@ -187,4 +187,20 @@ test("an export into a folder that isn't there, or isn't a folder, says so plain
   const file = join(tempDir(), "a-file");
   writeFileSync(file, "x");
   await expect(exportHousehold(deps, join(file, "house.tar.gz"))).rejects.toThrow(`${file} is not a folder`);
+});
+
+test("an export into a folder reached by a link is written there; into a folder it can't write, said so", async () => {
+  const { paths, deps } = blank();
+  await new ConfigStore(paths.configFile, knownChannelKinds, []).createHouse("work");
+  new SqliteStore(paths.database).close();
+  const real = tempDir();
+  const link = join(tempDir(), "link");
+  symlinkSync(real, link);
+  const done = await exportHousehold(deps, join(link, "house.tar.gz"));
+  expect(done.bytes).toBeGreaterThan(0);
+  const locked = tempDir();
+  chmodSync(locked, 0o500);
+  try {
+    await expect(exportHousehold(deps, join(locked, "house.tar.gz"))).rejects.toThrow(`${locked} can't be written to (no permission)`);
+  } finally { chmodSync(locked, 0o700); }
 });

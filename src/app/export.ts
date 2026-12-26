@@ -2,7 +2,7 @@ import { HostHomeStorage, MAX_HOME, validateTar } from "../infra/home-storage";
 import { MAX_UNPACKED_BYTES } from "./import";
 import { houseSkillsRoot } from "../infra/house-skills";
 import { dropArchive, dropStaging, finishArchive, newStaging, partialArchive } from "../infra/backup-lock";
-import { lstatSync, readdirSync, readFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, constants as fsConstants, lstatSync, readdirSync, readFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { BackupHolds, targetWords, type HoldTarget } from "./backup-holds";
 import { dirname, join, resolve } from "node:path";
@@ -125,11 +125,16 @@ async function exportHeld(
   const household = await householdConfig(paths.configFile).load();
   const exists = () => new HouseholdError(`${target} exists; give another file name`);
   // Its folder must be there (and be one): said plainly, never as the file system's error.
+  // Followed if it is a link (/tmp is one on macOS): the folder it leads to is the one written in.
   const folder = dirname(target);
-  let folderStat: ReturnType<typeof lstatSync>;
-  try { folderStat = lstatSync(folder, { throwIfNoEntry: false }); } catch { folderStat = undefined; }
-  if (!folderStat) throw new HouseholdError(`no folder ${folder}: make it first, or give a file in a folder that exists; nothing was written`);
+  let folderStat: ReturnType<typeof statSync>;
+  try { folderStat = statSync(folder); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM") throw new HouseholdError(`${folder} can't be reached (no permission): give a file in a folder you can write; nothing was written`);
+    throw new HouseholdError(`no folder ${folder}: make it first, or give a file in a folder that exists; nothing was written`);
+  }
   if (!folderStat.isDirectory()) throw new HouseholdError(`${folder} is not a folder: give a file in a folder that exists; nothing was written`);
+  try { accessSync(folder, fsConstants.W_OK); } catch { throw new HouseholdError(`${folder} can't be written to (no permission): give a file in a folder you can write; nothing was written`); }
   if (lstatSync(target, { throwIfNoEntry: false })) throw exists();
   // Written beside it until whole, made here by this process only, never readable by others (private history): one
   // killed midway leaves nothing under the destination's name, and the next export, import or start removes its part.
