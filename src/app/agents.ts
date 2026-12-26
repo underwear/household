@@ -214,6 +214,18 @@ export interface Effective extends Placement {
   kept: KeptPet[];
 }
 
+/**
+ * Of the workspace secrets a kept bot was placed with (`last`), those its workspace's config (`house`) still gives it as
+ * they were: a bot's or sideworker's only those for every agent (`houseSecrets`: none restricted to capabilities); a
+ * scout run's only those of its capabilities. A secret removed, changed or restricted since goes at once.
+ */
+export function keptSecrets(last: PlacedPet, house: Pick<House, "secrets"> | undefined): PlacedSecret[] {
+  const configured = house?.secrets ?? [];
+  const scout = last.scout;
+  const allowed = scout ? configured.filter((secret) => !!secret.onlyForCapabilities?.some((capability) => scout.capabilities?.includes(capability))) : houseSecrets(configured);
+  return (last.secrets ?? []).filter((secret) => allowed.some((now) => now.name === secret.name && JSON.stringify([now.hosts, now.header, now.env]) === JSON.stringify([secret.hosts, secret.header, secret.env])));
+}
+
 /** A bot of the config kept as it is, and why; `label`: its harness's, as people know it. */
 export interface KeptPet {
   house: string;

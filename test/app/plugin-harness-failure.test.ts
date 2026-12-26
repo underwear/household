@@ -127,3 +127,88 @@ test("a harness plugin's stray errors degrade it and its bot works on; its break
     await daemon.stop();
   }
 }, 60_000);
+
+/** The fixture with its bot on Echo (its VM's commands to `vm`), and its helpers. */
+async function echoFixture() {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const vm = new EchoVm();
+  withEcho(f, vm);
+  // Echo keeps a session in the bot's home: a disabled bot's is reset.
+  Object.assign(f.runtime, { resetSession: async (volume: string, file: string) => { f.runtime.calls.push(`reset ${volume} ${file}`); } });
+  echoKey(f.paths.configFile);
+  await f.config.updatePet(FIXTURE.house, FIXTURE.bot, { agent: "echo-harness", key: "echo" });
+  const status = async () => (await callControl<StatusReport>(f.paths.socket, "/status"))!;
+  const statusWhen = async (check: (report: StatusReport) => boolean, ms = 5000) => {
+    const deadline = Date.now() + ms;
+    for (let report = await status(); ; report = await status()) {
+      if (check(report)) return report;
+      if (Date.now() > deadline) throw new Error(`status never came to it: ${JSON.stringify(report.keptBots ?? [])}`);
+      await Bun.sleep(20);
+    }
+  };
+  const keptPets = (report: StatusReport) => (report.keptBots ?? []).map(({ pet }) => pet);
+  const lifecycle = (from: number) => f.runtime.calls.slice(from).filter((call) => call.endsWith(` ${VM}`) && !call.startsWith("label "));
+  return { f, vm, status, statusWhen, keptPets, lifecycle };
+}
+
+test("a bot kept with no placement in this run (its harness failed as Household started) has its running VM left as it is; its owner disabling it stops it", async () => {
+  const { f, vm, statusWhen, keptPets, lifecycle } = await echoFixture();
+  let daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), echoBundled()] } });
+  try {
+    await waitFor(() => f.runtime.containers.get(VM)?.state === "running" && vm.submitted.length > 0, 5000);
+    await daemon.stop();
+    // Started again with its harness failing to turn on: the bot is kept, its VM (running on) neither stopped nor restarted.
+    const calls = f.runtime.calls.length;
+    daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), echoBundled({ driver: () => { throw new Error("echo cannot start"); } })] } });
+    const report = await statusWhen((each) => keptPets(each).includes(FIXTURE.bot));
+    expect(report.plugins?.find((each) => each.id === "echo")).toMatchObject({ state: "failed" });
+    expect(report.pets.find((pet) => pet.pet === FIXTURE.bot)?.state).toBe("kept");
+    expect(f.runtime.containers.get(VM)?.state).toBe("running");
+    expect(lifecycle(calls)).toEqual([]);
+    await f.reload();
+    expect(lifecycle(calls)).toEqual([]);
+    // Disabled by its owner: stopped, as any disabled bot is; kept no more.
+    await f.config.updatePet(FIXTURE.house, FIXTURE.bot, { enabled: false });
+    await f.reload();
+    await waitFor(() => f.runtime.containers.get(VM)?.state === "stopped", 5000);
+    expect(keptPets(await statusWhen(() => true))).not.toContain(FIXTURE.bot);
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);
+
+test("a bot kept as it was placed: held from the start of the reload that keeps it (nothing goes to its harness's ended run); its owner disabling it stops it, kept no more", async () => {
+  const { f, vm, statusWhen, keptPets, lifecycle } = await echoFixture();
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), echoBundled()] } });
+  const gate = Promise.withResolvers<void>();
+  try {
+    await waitFor(() => f.runtime.containers.get(VM)?.state === "running" && vm.submitted.length > 0, 5000);
+    vm.busy = false;
+    for (let stray = 1; stray <= 4; stray++) daemon.strayError("echo", `ref${stray}`);
+    await waitFor(() => f.lines.filter((line) => line.includes("it works on, with errors")).length === 4, 5000);
+    // The reload the fifth queues is held as it publishes (the gateway's reconcile): the bot is held by then.
+    let blocked = false;
+    const publish = f.gateway.reconcile.bind(f.gateway);
+    f.gateway.reconcile = async (...args: Parameters<typeof publish>) => { if (!blocked && f.lines.some((line) => line.includes("plugin Echo is off"))) { blocked = true; await gate.promise; } return publish(...args); };
+    daemon.strayError("echo", "ref5");
+    await waitFor(() => blocked, 5000);
+    const calls = f.runtime.calls.length;
+    await callControl(f.paths.socket, "/send", { house: FIXTURE.house, pet: FIXTURE.bot, text: "during the reload" });
+    await callControl(f.paths.socket, "/status");
+    expect(f.lines.filter((line) => line.includes(`bot ${FIXTURE.house}/${FIXTURE.bot}: message kept in queue`))).toEqual([]);
+    gate.resolve();
+    await statusWhen((each) => keptPets(each).includes(FIXTURE.bot));
+    expect(lifecycle(calls)).toEqual([]);
+    // Disabled by its owner: stopped, as any disabled bot is; kept no more, and not shown so.
+    await f.config.updatePet(FIXTURE.house, FIXTURE.bot, { enabled: false });
+    await f.reload();
+    await waitFor(() => f.runtime.containers.get(VM)?.state === "stopped", 5000);
+    expect(keptPets(await statusWhen(() => true))).not.toContain(FIXTURE.bot);
+    const view = (await f.api("GET", `/api/houses/${FIXTURE.house}`))!.body as HouseView;
+    expect(view.pets.find((pet) => pet.name === FIXTURE.bot)?.availability ?? null).toBeNull();
+  } finally {
+    gate.resolve();
+    await daemon.stop();
+  }
+}, 60_000);

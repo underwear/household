@@ -3342,7 +3342,9 @@ export class PluginHost {
     if (!entry) return undefined;
     const came = `an error nothing handled came from its code${ref ? ` (ref ${ref})` : ""}`;
     let reason = `${came}; turn it on again to try it once more`;
-    if (entry.manifest?.grants.includes("harness") && (entry.state === "active" || entry.state === "degraded")) {
+    if (entry.manifest?.grants.includes("harness")) {
+      // One not running now (off, failed already): a late error of its old run's leaves it as it is.
+      if (entry.state !== "active" && entry.state !== "degraded") { this.deps.log.warn(`plugin ${entry.label}: ${came}, from a run of it that is over; it stays as it is`); return undefined; }
       const now = this.now();
       entry.strays = [...(entry.strays ?? []).filter((at) => now - at < STRAY_WINDOW_MS), now];
       if (entry.strays.length < STRAY_FAILURES) {

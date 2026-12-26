@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { knownAgents, placedOrRefused, placeEffective, placePets, readiness, subscriptionOf, withHeldWorkspaces, type Agents, type LastGood } from "../../src/app/agents";
+import { keptSecrets, knownAgents, placedOrRefused, placeEffective, placePets, readiness, subscriptionOf, withHeldWorkspaces, type Agents, type LastGood } from "../../src/app/agents";
 import { petKeys } from "../../src/app/keys";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { AgentKey } from "../../src/core/keys";
@@ -242,4 +242,16 @@ describe("kept as it is (p6-design.md §2.10)", () => {
     expect(held.kept).toEqual([]);
     expect(held.unavailable.map(({ pet, state }) => `${pet}: ${state.needs}`).sort()).toEqual(["good: workspace", "plugged: workspace"]);
   });
+});
+
+test("a kept bot keeps of its workspace secrets only those its config still gives it as they were: never one restricted to capabilities; a scout run only its capabilities'", () => {
+  const placed = (secrets: { name: string; hosts?: unknown }[]) => secrets.map((each) => ({ name: each.name, hosts: [{ host: "api.example.com", port: 443 }], header: "authorization", env: `${each.name.toUpperCase()}_TOKEN`, placeholder: `household-${each.name}` }));
+  const configured = (name: string, extra: Record<string, unknown> = {}) => ({ name, value: "v", hosts: [{ host: "api.example.com", port: 443 }], header: "authorization", env: `${name.toUpperCase()}_TOKEN`, ...extra });
+  const last = { house: "work", pet: "kept", agent: fake, model: "small", key: "claude", keyUse: { kind: "API key", env: {}, wire: [] }, secrets: placed([{ name: "same" }, { name: "gone" }, { name: "moved" }, { name: "restricted" }]) } as unknown as Parameters<typeof keptSecrets>[0];
+  const house = { secrets: [configured("same"), configured("moved", { hosts: [{ host: "elsewhere.example.com", port: 443 }] }), configured("restricted", { onlyForCapabilities: ["meter"] })] } as unknown as Parameters<typeof keptSecrets>[1];
+  expect(keptSecrets(last, house).map(({ name }) => name)).toEqual(["same"]);
+  expect(keptSecrets(last, undefined)).toEqual([]);
+  // A scout run of capability meter: only the secrets restricted to it.
+  const scout = { ...last, scout: { capabilities: ["meter"] } } as unknown as Parameters<typeof keptSecrets>[0];
+  expect(keptSecrets(scout, house).map(({ name }) => name)).toEqual(["restricted"]);
 });

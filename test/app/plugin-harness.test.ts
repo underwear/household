@@ -483,3 +483,63 @@ test("the breaker: a harness plugin's stray errors degrade it and its harness wo
   expect(await again.send(vm.exec, "back?", () => true)).toEqual({ status: "sent" });
   expect(await host.strayError("echo", "r7")).toBe("degraded");
 });
+
+test("a send whose driver loops on reads after its caller no longer wants it (its canWait false) is cut after its bound: stuck once typed, the plugin degraded; one its caller still wants goes on", async () => {
+  let reads = 0;
+  const looping: EchoBehaviour = { driver: (driver) => ({ ...driver, send: async (exec: Exec, text: string, _canSubmit: () => boolean, wait?: { canWait(): boolean }) => {
+    await exec(["echo", "type"], text, undefined, { writes: true });
+    // Ignores its caller: reads for ever (each read resets the bound with nothing running).
+    for (;;) { reads++; await exec(["echo", "status"]); await new Promise((done) => setTimeout(done, 2)); void wait; }
+  } }) };
+  const { host, registry } = await harnessHost(looping, { bounds: { writes: 60 }, inFlight: 20 });
+  const vm = new EchoVm();
+  let wanted = true;
+  const wait = { canWait: () => wanted, accepted: () => false, recoverIdle: async () => {} };
+  const started = Date.now();
+  let settled = false;
+  const sending = registry.agents.get("echo-harness")!.send(vm.exec, "hello", () => false, wait).finally(() => { settled = true; });
+  // Still wanted well past its bound: it goes on (it runs commands, and its caller wants it).
+  await waitFor(() => Date.now() - started > 200 && reads > 10);
+  expect(settled).toBe(false);
+  wanted = false;
+  expect(await sending).toEqual({ status: "stuck", reason: "its harness went on after it was no longer wanted once typing had begun" });
+  expect(host.list().find((each) => each.id === "echo")).toMatchObject({ state: "degraded", reason: "its send went on for 0 s after it was no longer wanted, and was given up" });
+});
+
+test("a driver's call is never cut for being late while a command of it runs (the runtime's own bound holds that)", async () => {
+  const { host, registry } = await harnessHost({}, { bounds: { writes: 30, reads: 30 } });
+  const vm = new EchoVm();
+  let release!: () => void;
+  const slow: Exec = async (command, stdin, still, mark) => {
+    if (command[1] === "type") await new Promise<void>((done) => { release = done; });
+    return vm.exec(command, stdin, still, mark);
+  };
+  const started = Date.now();
+  const sending = registry.agents.get("echo-harness")!.send(slow, "hello", () => true);
+  await waitFor(() => release !== undefined && Date.now() - started > 150);
+  release();
+  expect(await sending).toEqual({ status: "sent" });
+  expect(vm.submitted).toEqual(["hello"]);
+  expect(host.list().find((each) => each.id === "echo")?.state).toBe("active");
+});
+
+test("whether a placed harness is the one running now (harnessActive): core's always; a plugin's only while the run it was placed with is on", async () => {
+  const { host, registry } = await harnessHost();
+  const first = registry.agents.get("echo-harness")!;
+  expect(registry.active(first)).toBe(true);
+  expect(registry.active(knownAgents().get("claude-code-tmux")!)).toBe(true);
+  await host.reconcile({ echo: { enabled: false } });
+  expect(registry.active(first)).toBe(false);
+  await host.reconcile({ echo: { enabled: true } });
+  const second = registry.agents.get("echo-harness")!;
+  expect(registry.active(first)).toBe(false);
+  expect(registry.active(second)).toBe(true);
+});
+
+test("a late stray error of a harness plugin that is off leaves it off, never failed", async () => {
+  const { host, lines } = await harnessHost();
+  await host.reconcile({ echo: { enabled: false } });
+  expect(await host.strayError("echo", "late")).toBeUndefined();
+  expect(host.list().find((each) => each.id === "echo")?.state).toBe("disabled");
+  expect(lines.some((line) => line.includes("from a run of it that is over; it stays as it is"))).toBe(true);
+});

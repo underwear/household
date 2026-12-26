@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { sendOutcome, sendRecord, type CallRecord, type Exec, type ExecResult } from "../../src/core/agent";
+import { sameDriver, sendOutcome, sendRecord, type AgentAdapter, type CallRecord, type Exec, type ExecResult } from "../../src/core/agent";
 import { choiceDecided, interruptCut, interruptDecided, sendCut, sendDecided } from "../../src/core/harness-contract";
 
 const RAN: ExecResult = { ok: true, output: "" };
@@ -118,3 +118,15 @@ test("a plugin's stop and dialog answer as core decides them: fenced while nothi
 
 /** A record that says only whether something written was spawned (nothing refused). */
 const recordOf = (typed: boolean): CallRecord => ({ exec: async () => RAN, retrySafe: () => undefined, typed: () => typed, refusedAny: () => undefined });
+
+test("two adapters drive alike when they are one object, or the same harness of the same run of its plugin's code; never across runs", () => {
+  const base = { name: "echo-harness" } as AgentAdapter;
+  expect(sameDriver(base, base)).toBe(true);
+  // Core's own (no run): by identity only.
+  expect(sameDriver(base, { ...base })).toBe(false);
+  const run1 = { ...base, generation: 1 } as AgentAdapter;
+  expect(sameDriver(run1, { ...base, generation: 1 } as AgentAdapter)).toBe(true);
+  expect(sameDriver(run1, { ...base, generation: 2 } as AgentAdapter)).toBe(false);
+  expect(sameDriver(run1, { ...base, name: "other", generation: 1 } as AgentAdapter)).toBe(false);
+  expect(sameDriver(run1, base)).toBe(false);
+});

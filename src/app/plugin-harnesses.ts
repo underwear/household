@@ -57,22 +57,36 @@ export function boundExec(exec: Exec, alive: () => boolean): Exec {
   };
 }
 
-/** Why core stopped waiting for a driver's call: its activation ended, or it went on too long with no command running. */
-type Cut = "ended" | "late";
+/**
+ * Why core stopped waiting for a driver's call: its activation ended, it went on too long with no command running
+ * (`late`), or too long after its caller no longer wanted it (`unwanted`: a send's `canWait`, a stop's guard).
+ */
+type Cut = "ended" | "late" | "unwanted";
 
 /**
  * Runs one call of the driver (`fn`) with an exec handle that lives only while the call does (p6-design.md §2.8, "made
  * per call"): bound to the activation, and closed once the call settles, so a handle a driver kept can never run a
  * command later, whatever the bot has become since (moved to another harness, deleted and made again under its name).
  * Every command goes through the call's record (`sendRecord`): what was marked as writing input, spawned, refused. The
- * call is raced against its activation's end and against `idleMs` with none of its commands running (`DriverBounds`):
- * cut off by either, it settles at once on `cut` (decided from the record), its exec handle closed, its own promise left
- * to itself. So a promise of a driver that never settles holds nothing up, a bot's mailbox included.
+ * call is raced against its activation's end, against `idleMs` with none of its commands running (`DriverBounds`), and
+ * against `idleMs` with its caller no longer wanting it (`unwanted`, asked every so often, whatever the driver's
+ * commands: one that loops on reads ignoring its guard is cut too): cut off by any, it settles at once on `cut`
+ * (decided from the record), its exec handle closed, its own promise left to itself. So a promise of a driver that never
+ * settles holds nothing up, a bot's mailbox included.
  */
-function scoped<T>(given: Exec, alive: () => boolean, ending: Set<() => void>, idleMs: number, fn: (record: CallRecord) => Promise<T>, cut: (record: CallRecord, why: Cut) => T | Promise<T>): Promise<T> {
+function scoped<T>(given: Exec, alive: () => boolean, ending: Set<() => void>, idleMs: number, fn: (record: CallRecord) => Promise<T>, cut: (record: CallRecord, why: Cut) => T | Promise<T>, unwanted?: () => boolean): Promise<T> {
   let open = true, running = 0, ended = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const stopped = Promise.withResolvers<Cut>();
+  let since: number | undefined;
+  const watch = unwanted && setInterval(() => {
+    let no = true;
+    try { no = unwanted(); } catch { /* a guard that throws wants nothing more */ }
+    if (!no) { since = undefined; return; }
+    since ??= Date.now();
+    if (Date.now() - since >= idleMs) stopped.resolve("unwanted");
+  }, Math.min(1000, Math.max(5, Math.floor(idleMs / 5))));
+  if (watch) watch.unref?.();
   const arm = () => {
     clearTimeout(timer);
     if (!open || running > 0) return;
@@ -100,11 +114,11 @@ function scoped<T>(given: Exec, alive: () => boolean, ending: Set<() => void>, i
   own.catch(() => {});
   return Promise.race([own.then((value) => ({ value })), stopped.promise.then((why) => ({ why }))])
     .then((settled) => ("why" in settled ? cut(record, settled.why) : settled.value))
-    .finally(() => { open = false; clearTimeout(timer); ending.delete(end); });
+    .finally(() => { open = false; clearTimeout(timer); if (watch) clearInterval(watch); ending.delete(end); });
 }
 
 /** What a cut-off call is said to be, after "…": its activation ended, or its driver gave no answer in time. */
-const cutWords = (why: Cut) => (why === "ended" ? "its harness stopped" : "its harness gave no answer in time");
+const cutWords = (why: Cut) => (why === "ended" ? "its harness stopped" : why === "late" ? "its harness gave no answer in time" : "its harness went on after it was no longer wanted");
 
 /** A described function's answer, or `fallback` when it throws (the plugin was degraded by its wrapper already). */
 function quietly<T>(fn: () => T, fallback: T): T {
@@ -125,14 +139,17 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
   const ending = new Set<() => void>();
   run.onEnd(() => { for (const end of [...ending]) end(); });
   /** A call cut off for being late degrades its plugin (its own code held it up); one its activation's end cut off does not. */
-  const late = (what: string, why: Cut, kind: keyof DriverBounds) => { if (why === "late") run.degrade(`its ${what} went on for ${Math.round(bounds[kind] / 1000)} s with nothing running, and was given up`); };
+  const late = (what: string, why: Cut, kind: keyof DriverBounds) => {
+    if (why === "late") run.degrade(`its ${what} went on for ${Math.round(bounds[kind] / 1000)} s with nothing running, and was given up`);
+    if (why === "unwanted") run.degrade(`its ${what} went on for ${Math.round(bounds[kind] / 1000)} s after it was no longer wanted, and was given up`);
+  };
   /** A read: its answer, or `fallback` once cut off. */
   const per = <T>(what: string, given: Exec, fn: (exec: Exec) => Promise<T>, fallback: () => T): Promise<T> =>
     // Asked of an activation over already: refused as any call into its code is then, nothing run.
     !run.alive() ? Promise.resolve().then(() => fn(boundExec(given, () => false))) : scoped(given, run.alive, ending, bounds.reads, (record) => fn(record.exec), (_record, why) => { late(what, why, "reads"); return fallback(); });
   /** What writes: decided from its record (`sendDecided` and the rest) whatever its driver says, cut off or not. */
-  const writing = <T>(what: string, given: Exec, fn: (record: CallRecord) => Promise<T>, cut: (record: CallRecord, why: Cut) => T): Promise<T> =>
-    scoped(given, run.alive, ending, bounds.writes, fn, (record, why) => { late(what, why, "writes"); return cut(record, why); });
+  const writing = <T>(what: string, given: Exec, fn: (record: CallRecord) => Promise<T>, cut: (record: CallRecord, why: Cut) => T, unwanted?: () => boolean): Promise<T> =>
+    scoped(given, run.alive, ending, bounds.writes, fn, (record, why) => { late(what, why, "writes"); return cut(record, why); }, unwanted);
   /** The driver's answer, shaped, or undefined when it threw (its plugin degraded by `run`). */
   const answer = async <T>(fn: () => Promise<unknown>, shape: (value: unknown) => T): Promise<T | undefined> => {
     try { return shape(await fn()); } catch { return undefined; }
@@ -209,16 +226,18 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
     // queued; anything typed is never typed again).
     send: (given, text, canSubmit, wait) => writing("send", given,
       async (record) => sendDecided(await answer(() => call("its send", () => driver.send(record.exec, text, canSubmit, wait)), sendResultOf), record),
-      (record, why) => sendCut(record, cutWords(why))),
+      (record, why) => sendCut(record, cutWords(why)),
+      // No longer wanted: it may wait (for its agent to be idle) while its caller says so, else not submit at all.
+      () => (wait ? !wait.canWait() : !canSubmit())),
     ...(driver.interrupt ? { interrupt: (given: Exec, still?: () => boolean) => writing("interrupt", given,
       async (record) => interruptDecided(await answer(() => call("its interrupt", () => driver.interrupt!(record.exec, still)), interruptOf), record),
-      (record) => interruptCut(record)) } : {}),
+      (record) => interruptCut(record), still && (() => !still())) } : {}),
     async dialogVisible(given) { const seen = await per("dialogVisible", given, (exec) => call("its dialogVisible", () => driver.dialogVisible(exec)), () => undefined); return seen === true ? true : seen === false ? false : undefined; },
     ...(driver.screenDialog ? { screenDialog: {
       read: async (given: Exec) => screenDialogOf(await per("screen dialog's read", given, (exec) => call("its screen dialog's read", () => driver.screenDialog!.read(exec)), () => undefined)),
       choose: (given: Exec, dialog: Parameters<NonNullable<HarnessDriver["screenDialog"]>["choose"]>[1], key: string, still?: () => boolean) => writing("screen dialog's choose", given,
         async (record) => choiceDecided(await answer(() => call("its screen dialog's choose", () => driver.screenDialog!.choose(record.exec, dialog, key, still)), screenChoiceOf), record),
-        (record) => choiceDecided(undefined, record)),
+        (record) => choiceDecided(undefined, record), still && (() => !still())),
     } } : {}),
     ...(driver.listModels ? { listModels: async (given: Exec, key: { provider: string; kind: string; account?: string }): Promise<AgentModel[]> => {
       // From the bot's VM, where the bot can forge it: a picker only, each id one it accepts (checked again at placement).

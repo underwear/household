@@ -52,7 +52,7 @@ export function placementLines(report: { unavailable?: PlacementProblem[]; onLas
     // A workspace's agents unavailable for their workspace: said once, for the workspace, above.
     ...(report.unavailable ?? []).filter(({ needs }) => needs !== "workspace").map(({ house, pet, needs, reason }) => `bot ${house}/${pet}: unavailable: needs its ${needs}: ${reason} (stopped; its messages, memory and grants are kept until this is fixed)`),
     ...(report.onLast ?? []).map(({ house, pet, needs, reason }) => `bot ${house}/${pet}: runs on its last working settings: its ${needs} as configured is wrong: ${reason}`),
-    ...(report.keptBots ?? []).map(({ house, pet, reason }) => `bot ${house}/${pet}: not working: ${reason} (kept as it is: its VM is left alone and its messages wait until that works again)`),
+    ...(report.keptBots ?? []).map(({ house, pet, reason }) => `bot ${house}/${pet}: kept as it is: ${reason} (its VM is left alone, and its messages wait until that works again)`),
   ];
 }
 

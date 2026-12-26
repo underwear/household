@@ -114,7 +114,7 @@ import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, too
 import { cronTools } from "./cron-tools";
 import { sourceUseOf, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
-import { DEFAULT_AGENT, harnessVariableClashes, keptFence, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, harnessVariableClashes, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -1411,9 +1411,6 @@ export async function startDaemon(deps: DaemonDeps) {
     }
     return { placed: out, spared };
   };
-  /** Of the workspace secrets a kept bot was placed with, those its workspace's config (`house`) still has as they were. */
-  const keptSecrets = (last: PlacedPet, house: House | undefined) => (last.secrets ?? []).filter((secret) =>
-    (house?.secrets ?? []).some((now) => now.name === secret.name && JSON.stringify([now.hosts, now.header, now.env]) === JSON.stringify([secret.hosts, secret.header, secret.env])));
   /**
    * Pauses the agents `held` at once (before the caller's next await): the start of a placement transition, which
    * `applyPlacement` completes, or rolls back if it fails. One already held is not this transition's to let go.
@@ -2524,11 +2521,13 @@ export async function startDaemon(deps: DaemonDeps) {
       const effective = withHeldWorkspaces(placeEffective(agents, household, channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house)), holding);
       // Kept as they are, what they run on not working (§2.10): on their last committed placement, their delivery held
       // from this moment (what was being typed settles as ever), no lifecycle call (the launch gate asks the hold).
+      // One its owner disabled meanwhile is disabled (stopped as any disabled bot is), not kept.
       const keeping = keepAsPlaced(effective.kept, household);
-      const keptName = new Set(effective.kept.map(({ house, pet }) => `${house}/${pet}`));
+      const enabledKept = effective.kept.filter((each) => household.houses.find((house) => house.name === each.house)?.pets.find((pet) => pet.name === each.pet)?.enabled !== false);
+      let keptName = new Set(enabledKept.map(({ house, pet }) => `${house}/${pet}`));
       const isKept = (each: { house: string; pet: string }) => keptName.has(`${each.house}/${each.pet}`);
       const fenceOf = (each: { house: string; pet: string }) => keptFence(effective.kept.find((item) => same(item, each))!.state.reason);
-      const keptHolds = effective.kept.map((each) => delivery.hold(each.house, each.pet, fenceOf(each)));
+      const keptHolds = enabledKept.map((each) => delivery.hold(each.house, each.pet, fenceOf(each)));
       const pausing = pauseFor(effective.unavailable);
       /**
        * The workspaces paused until now (by the last reload, or for the inbox service still: a recovery that has not
@@ -2587,6 +2586,9 @@ export async function startDaemon(deps: DaemonDeps) {
       }
       const wanted = await applyPlacement(household, configuredWanted, effective.unavailable, { grow: true, pausing, paused: frozen });
       await Promise.all(keptHolds);
+      // Kept, unless found unready meanwhile (its sign-in's token gone: unavailable, as any bot is): one state each.
+      const stillKept = enabledKept.filter((each) => !unavailable.some((other) => same(other, each)));
+      keptName = new Set(stillKept.map(({ house, pet }) => `${house}/${pet}`));
       onLast = effective.onLast; // only once what it says is in force
       // What may act through a connection now (an unavailable bot keeps its saved bindings, but is no caller, and work
       // under way for it stops) was followed as the placement was published (`applyPlacement`).
@@ -2606,7 +2608,7 @@ export async function startDaemon(deps: DaemonDeps) {
       delivery.setPets(wanted.filter((pet) => !isKept(pet)), [...unavailable.map(({ house, pet }) => {
         const agent = agentNamed(household, house, pet);
         return { house, pet, ...(agent ? { agent } : {}) };
-      }), ...effective.kept.map((each) => {
+      }), ...stillKept.map((each) => {
         const agent = wanted.find((pet) => same(pet, each))?.agent;
         return { house: each.house, pet: each.pet, ...(agent ? { agent } : {}), fence: fenceOf(each), runsOn: true as const };
       })], { flush: false, frozen, eligible: (house, pet, message) => {
@@ -2620,12 +2622,12 @@ export async function startDaemon(deps: DaemonDeps) {
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses, frozen));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       // Each bot kept as it is is told so in its chat, once each time it is kept; never a helper (told with its bot).
-      for (const each of effective.kept) {
+      for (const each of stillKept) {
         const name = `${each.house}/${each.pet}`;
         if (keptTold.has(name) || roleWord(household, each.house, each.pet) !== "bot") continue;
         void chat.notice(each.house, each.pet, keptNotice(lifecycleTitle(each.house, each.pet), each.label), "notice", "home").catch(() => {});
       }
-      keptTold = new Set(effective.kept.map(({ house, pet }) => `${house}/${pet}`));
+      keptTold = new Set(stillKept.map(({ house, pet }) => `${house}/${pet}`));
       // What waited from the run before is checked once, now that the bots are placed: one whose bot is gone, replaced,
       // not running or revoked, or whose connection is gone, is cancelled; the rest wait again, decidable from now on.
       // (What the bots were answering as Household stopped is told after the reconcile: `delivery.tellInterrupted` below.)
@@ -2654,7 +2656,7 @@ export async function startDaemon(deps: DaemonDeps) {
         // A held workspace's agents: said once, for the workspace.
         ...unavailable.filter(({ state }) => state.needs !== "workspace").map(({ house, pet, state }) => `workspace ${house}: ${roleWord(household, house, pet)} ${pet} is unavailable: needs its ${state.needs}: ${state.reason}`),
         ...onLast.map(({ house, pet, state }) => `workspace ${house}: bot ${pet} runs on its last working ${state.needs}: ${state.reason}`),
-        ...effective.kept.map(({ house, pet, state }) => `workspace ${house}: ${roleWord(household, house, pet)} ${pet} is kept as it is: ${state.reason}; its VM is left as it is, and messages to it wait until that works again`),
+        ...stillKept.map(({ house, pet, state }) => `workspace ${house}: ${roleWord(household, house, pet)} ${pet} is kept as it is: ${state.reason}; its VM is left as it is, and messages to it wait until that works again`),
       ];
       for (const warning of placementWarnings) events.error(warning);
       const warnings = [...unused, ...clashes, ...deletionWarnings, ...guarded.warnings, ...placementWarnings, ...homes, ...running(houses).flatMap((house) =>
@@ -2698,7 +2700,7 @@ export async function startDaemon(deps: DaemonDeps) {
       }
       // Relaunched (or no longer to be): delivery goes on, into the new session once it is ready.
       awaitRelaunches(deferred);
-      keptNow = effective.kept;
+      keptNow = stillKept;
       failedOn = undefined;
       return warnings;
   };
@@ -3233,7 +3235,7 @@ export async function startDaemon(deps: DaemonDeps) {
     return harnessMayRecover({
       placed: !!watched, held: delivery.isHeld(house, pet), workspacePaused: heldHouses.has(house),
       // Its harness as placement found it, still the one the registry runs: core's own always; a plugin's while that run is on.
-      harnessActive: !!watched && harnessRegistry.described(watched.agent.name) === watched.agent,
+      harnessActive: !!watched && harnessRegistry.active(watched.agent),
       backup: holds?.blocksAgent(house, pet) ?? false, restarting: relaunches.has(`${house}/${pet}`) || (environment.isRestarting?.(house, pet) ?? false),
       workerBusy: !!worker?.starting || !!worker?.closing, active: active.name(house, pet), storageMoved: !!pets.storageMoved(),
     });

@@ -35,7 +35,7 @@ export const workerCount = (n: number) => (n === 0 ? undefined : `${n} sideworke
 export function availabilityText(pet: { problem: string | null; availability?: { state: "unavailable" | "last-working" | "kept"; needs: string; reason: string } | null }): string | undefined {
   const { availability } = pet;
   if (!availability) return undefined;
-  if (availability.state === "kept") return `Not working: ${availability.reason}. It is kept as it is: its VM is left alone, and its messages wait until its harness works again.`;
+  if (availability.state === "kept") return `Kept as it is: ${availability.reason}. Its VM is left alone, and its messages wait until its harness works again.`;
   const why = pet.problem ? "" : `: ${availability.reason}`;
   return availability.state === "unavailable"
     ? `Unavailable: needs its ${availability.needs}${why}. It is stopped; its messages, memory and grants are kept, and it starts again once this is fixed.`

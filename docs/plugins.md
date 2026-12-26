@@ -292,9 +292,13 @@ in the plugin's tables, and a new bot of the same name may see it once the plugi
   it off, deleting it, or pausing its workspace. `house plugin enable <id>` (or the toggle in the admin) tries the
   plugin again, as a restart of Household does. Once it works, its bots are picked up as they run; before anything that
   waited is typed into one, Household looks at it: a dialog on its screen is for you to answer first, and a bot at work
-  finishes its turn first, so nothing is typed into the middle of something else.
+  finishes its turn first, so nothing is typed into the middle of something else. What it was answering when its
+  harness stopped working may get no reply: if it is seen idle without one, its person is told to write again; a
+  scheduled task's run under way then is failed, not run again. One never seen idle for a quarter of an hour is said
+  to you once, and looked at still.
 - **A harness that doesn't answer** (a message it was given, a stop) is not waited for forever: once it has been
-  quiet for a while with nothing of its own running in the VM, Household gives up on it, the plugin is shown as working
+  quiet for a while with nothing of its own running in the VM, or goes on a while after Household no longer wants
+  it to (a dialog opened, the bot held), Household gives up on it, the plugin is shown as working
   with errors, and that bot's queue goes on. Whatever happens, a message that may already be in the bot's input is never
   typed again: it is marked as not delivered and you are told, and `house bot attach` shows what is there.
 - **A plugin whose timer throws** (one it set through Household) has the error logged, with a ref, and goes on
