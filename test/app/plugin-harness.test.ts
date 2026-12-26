@@ -202,7 +202,7 @@ test("what it describes is checked against its manifest: a wire outside it, a pl
     ["setup javascript", (d) => ({ ...d, setup: [{ ...(d.setup as Record<string, unknown>[])[0], keys: [{ ...((d.setup as Record<string, unknown>[])[0]!.keys as object[])[0], steps: ["Open [x](javascript:alert(1))"] }] }] }), "may link only to https pages"],
     ["setup control", (d) => ({ ...d, setup: [{ ...(d.setup as Record<string, unknown>[])[0], label: "Echo\u0007" }] }), "must be printable text on one line"],
     ["setup too long", (d) => ({ ...d, setup: [{ ...(d.setup as Record<string, unknown>[])[0], description: "x".repeat(401) }] }), "setup.0.description"],
-    ["label control", (d) => ({ ...d, label: "Echo‮" }), "its label is printable text"],
+    ["label control", (d) => ({ ...d, label: "Echo\u202e" }), "its label is printable text"],
     ["home relative", (d) => ({ ...d, home: "home/agent" }), "its home is an absolute path"],
     ["skills climbing", (d) => ({ ...d, files: { skills: "../../etc" } }), "its files.skills is a relative path that stays inside"],
     ["source", (d) => ({ ...d, accepts: [{ source: "nobody-signin", kind: "sign-in", env: () => ({ X: "household" }), wire: [{ target: "api.echo-fixture.net", header: "authorization", prefix: "Bearer " }], withoutToken: "empty" }] }), "this Household has no such credential source"],

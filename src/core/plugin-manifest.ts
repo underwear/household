@@ -176,14 +176,20 @@ const harnessSchema = z.strictObject({
   name: z.string().regex(HARNESS_NAME, "a harness's name is 3 to 41 lower-case letters, digits and dashes, starting with a letter"),
   providers: z.array(z.string().regex(PROVIDER_NAME, "a provider is 2 to 31 lower-case letters, digits and dashes, starting with a letter")).min(1).max(8),
   wire: z.array(z.string().max(300)).min(1).max(HARNESS_WIRE_MAX, `at most ${HARNESS_WIRE_MAX} hosts`),
-  image: z.union([
-    z.strictObject({ context: z.string().max(200), shared: z.array(z.string().max(200)).max(IMAGE_SHARED_MAX, `at most ${IMAGE_SHARED_MAX} shared files`).optional() }),
-    z.strictObject({ ref: z.string().max(400) }),
-  ]).optional(),
+  // A folder of the plugin's (`context`, with the files its daemon shares, `shared`), or an image by its digest (`ref`).
+  image: z.strictObject({ context: z.string().max(200).optional(), shared: z.array(z.string().max(200)).max(IMAGE_SHARED_MAX, `at most ${IMAGE_SHARED_MAX} shared files`).optional(), ref: z.string().max(400).optional() }).optional(),
   reservedEnv: z.array(z.string().max(40)).max(RESERVED_ENV_MAX).optional(),
 });
 /** A harness its manifest provides (`provides.harnesses`), checked and canonical. */
-export type ManifestHarness = z.infer<typeof harnessSchema>;
+export interface ManifestHarness {
+  name: string;
+  providers: string[];
+  /** Exact hosts, canonical (`host`, `host:port` when not 443). */
+  wire: string[];
+  /** None: a local plugin in place of a bundled one, on that one's image. */
+  image?: { context: string; shared?: string[] } | { ref: string };
+  reservedEnv?: string[];
+}
 /** The grants no harness plugin may have (p6-design.md §2.1): it talks to its provider only from inside the VM, through the gateway. */
 export const HARNESS_REFUSED_GRANTS: readonly PluginGrant[] = ["bot-tools", "connector", "messenger", "outbound", "listen"];
 const providesSchema = z.strictObject({
@@ -238,7 +244,7 @@ const packageSchema = z.strictObject({
   household: householdSchema,
 });
 
-export type PluginProvides = z.infer<typeof providesSchema>;
+export type PluginProvides = Omit<z.infer<typeof providesSchema>, "harnesses"> & { harnesses?: ManifestHarness[] };
 
 /** A manifest that passed (`validateManifest`). */
 export interface PluginManifest {
@@ -316,7 +322,7 @@ function relativeProblem(path: string, dotSlash: boolean): string | undefined {
  * digest never a tag, reserved prefixes of its own. Only a bundled plugin, or a local one in place of one (`--override`,
  * which runs on the bundled one's image and so declares none), is a harness in this Household (p6-design.md §3.4).
  */
-function harnessesOf(list: readonly ManifestHarness[], context: ManifestContext): ManifestHarness[] {
+function harnessesOf(list: readonly z.infer<typeof harnessSchema>[], context: ManifestContext): ManifestHarness[] {
   const names = new Set<string>();
   return list.map((harness, index) => {
     const at = `provides.harnesses[${index}]`;
@@ -328,7 +334,10 @@ function harnessesOf(list: readonly ManifestHarness[], context: ManifestContext)
       if ("refused" in entry) throw new ManifestError(entry.refused.replace("household.outbound.hosts", `${at}.wire`));
       return formatOutboundEntry(entry);
     }))];
-    const image = harness.image;
+    const given = harness.image;
+    if (given && (given.ref === undefined) === (given.context === undefined)) throw new ManifestError(`${at}.image names either its folder (context) or an image by its digest (ref)`);
+    if (given?.ref !== undefined && given.shared !== undefined) throw new ManifestError(`${at}.image.shared is for an image built from the plugin's folder (context)`);
+    const image: ManifestHarness["image"] = given === undefined ? undefined : given.ref !== undefined ? { ref: given.ref } : { context: given.context!, ...(given.shared ? { shared: given.shared } : {}) };
     if (image && "ref" in image) {
       if (!IMAGE_REF.test(image.ref)) {
         throw new ManifestError(/@sha256:/.test(image.ref) ? `${at}.image.ref is not an image by its digest (<registry>/<name>@sha256:<64 hex digits>)` : `${at}.image.ref names a tag, which can be moved: name the image by its digest (<registry>/<name>@sha256:…)`);
@@ -353,6 +362,9 @@ function harnessesOf(list: readonly ManifestHarness[], context: ManifestContext)
     return { name: harness.name, providers: [...harness.providers], wire, ...(image ? { image: "context" in image ? { context: image.context, ...(image.shared ? { shared: [...image.shared] } : {}) } : image } : {}), ...(harness.reservedEnv ? { reservedEnv: [...new Set(harness.reservedEnv)] } : {}) };
   });
 }
+
+/** `provides` as parsed, without its harnesses (they are kept as `harnessesOf` made them canonical). */
+const withoutHarnesses = ({ harnesses: _given, ...rest }: z.infer<typeof providesSchema>) => rest;
 
 /** A manifest refused: the plugin's own failure, said in a sentence. */
 export class ManifestError extends HouseholdError {}
@@ -526,7 +538,7 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   return {
     name, version, ...(range === undefined ? {} : { engines: { household: range } }), id, label: own.label, description: own.description,
     defaultEnabled: context.bundled ? own.defaultEnabled ?? false : false,
-    entry: own.entry, grants, provides: { ...provides, ...(credentialSources.length ? { credentialSources } : {}), ...(harnesses.length ? { harnesses } : {}) }, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), ...(outbound ? { outbound } : {}),
+    entry: own.entry, grants, provides: { ...withoutHarnesses(provides), ...(credentialSources.length ? { credentialSources } : {}), ...(harnesses.length ? { harnesses } : {}) }, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), ...(outbound ? { outbound } : {}),
     ...(connect ? { connect } : {}), ...(hostEnv.length ? { hostEnv } : {}), unstable,
   };
 }

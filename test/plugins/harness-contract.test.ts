@@ -1,0 +1,119 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
+import { knownAgents, knownCredentialSources } from "../../src/app/agents";
+import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
+import { PluginHost, PortBook } from "../../src/app/plugin-host";
+import { loadLocalPlugin } from "../../src/app/plugin-loader";
+import { LEGACY_GRANTS } from "../../src/app/plugins";
+import type { AgentAdapter, Exec } from "../../src/core/agent";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { tempDir } from "../helpers";
+import { echoBundled, EchoVm } from "./fixture-harness";
+import { harnessContract, type FakeAgent } from "./harness-contract";
+
+/* The harness contract suite (./harness-contract.ts) on Claude Code, Codex and the fixture plugin harness Echo. */
+
+// ---- Claude Code: a fake tmux pane ------------------------------------------------------------------------------
+
+const READY = ` ▐▛███▜▌   Claude Code v2.1.296
+──────────────────────────────
+❯
+──────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents`;
+const screen = (name: string) => readFileSync(join(import.meta.dir, "..", "agent-adapters", "screens", `${name}.txt`), "utf8");
+
+function claudePane(): FakeAgent {
+  let shown = READY, buffer = "", pasted = false;
+  const calls: string[][] = [], submitted: string[] = [];
+  const busy = screen("busy-queued");
+  const exec: Exec = async (command, stdin) => {
+    calls.push(command);
+    if (command.includes("load-buffer")) buffer = stdin ?? "";
+    if (command.includes("paste-buffer")) pasted = true;
+    if (command.includes("send-keys") && command.includes("Enter") && pasted) { submitted.push(buffer); pasted = false; buffer = ""; shown = busy; }
+    if (command.includes("send-keys") && command.includes("Escape") && shown === busy) shown = READY;
+    const output = command.includes("capture-pane") ? (pasted && shown === READY ? READY.replace("❯\n", `❯ ${buffer.replace(/\n/g, "\n  ")}\n`) : shown) : command.includes("display-message") ? "0" : "";
+    return { ok: true, output };
+  };
+  return {
+    exec, calls: () => calls, submitted: () => submitted,
+    ready: () => { shown = READY; }, busy: () => { shown = busy; }, dialog: () => { shown = screen("ask"); },
+    isWriter: (command) => command.includes("paste-buffer") || command.includes("send-keys"),
+  };
+}
+
+// ---- Codex: a fake control bridge -------------------------------------------------------------------------------
+
+function codexBridge(): FakeAgent & { account?: string } {
+  const state = { ready: true, busy: false, dialog: false };
+  const calls: string[][] = [], submitted: string[] = [];
+  const fake: FakeAgent & { account?: string } = {
+    exec: async (command, stdin) => {
+      calls.push(command);
+      const action = command.at(-1);
+      if (action === "status") return { ok: true, output: JSON.stringify(state) };
+      if (action === "send") {
+        if (!state.ready || state.dialog) return { ok: true, output: JSON.stringify({ sent: false }) };
+        submitted.push((JSON.parse(stdin ?? "{}") as { text: string }).text); state.busy = true;
+        return { ok: true, output: JSON.stringify({ sent: true }) };
+      }
+      if (action === "interrupt") { const was = state.busy; state.busy = false; return { ok: true, output: JSON.stringify({ status: was ? "stopped" : "idle" }) }; }
+      if (action === "models") return { ok: true, output: JSON.stringify({ authType: fake.account ? "chatgpt" : "apiKey", accountId: fake.account ?? null, models: [{ id: "gpt-6.1-terra", label: "Terra" }] }) };
+      return { ok: false, output: "" };
+    },
+    calls: () => calls, submitted: () => submitted,
+    ready: () => { Object.assign(state, { ready: true, busy: false, dialog: false }); },
+    busy: () => { Object.assign(state, { ready: true, busy: true, dialog: false }); },
+    dialog: () => { Object.assign(state, { ready: true, busy: true, dialog: true }); },
+    isWriter: (command) => ["send", "interrupt"].includes(command.at(-1) ?? ""),
+  };
+  return fake;
+}
+
+// ---- Echo: the fixture plugin's harness, through the plugin host ---------------------------------------------
+
+function echoAgent(vm: EchoVm): FakeAgent {
+  return {
+    exec: vm.exec, calls: () => vm.calls.map((call) => call.command), submitted: () => vm.submitted,
+    ready: () => { vm.ready = true; vm.busy = false; vm.dialog = undefined; vm.input = ""; },
+    busy: () => { vm.ready = true; vm.busy = true; },
+    dialog: () => { vm.dialog = { question: "Go on?", options: [{ key: "1", label: "Yes" }] }; },
+    isWriter: (command) => ["type", "enter", "escape", "key"].includes(command[1] ?? ""),
+  };
+}
+
+/** The Echo harness as core runs it: the fixture plugin turned on in a plugin host, its composed adapter. */
+async function echoHarness(): Promise<AgentAdapter> {
+  const stateDir = tempDir();
+  const store = new SqliteStore(":memory:");
+  const host = new PluginHost({
+    stateDir, version: "0.24.0", bundled: [echoBundled()], legacy: LEGACY_GRANTS, records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (value) => value,
+    reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], harnesses: knownAgents().keys() }), houses: () => [], ports: new PortBook(),
+    marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
+    harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source.marker])),
+  });
+  host.discover();
+  await host.prepare({});
+  host.parsed();
+  await host.activateAll();
+  return host.harnessAdapters().get("echo-harness")!;
+}
+
+harnessContract("Claude Code", {
+  agent: () => claudeCodeTmux, fake: claudePane, typesThenSubmits: true,
+  payloads: [{ hook_event_name: "Stop", last_assistant_message: "done", session_id: "s" }, { hook_event_name: "SessionStart", source: "startup", model: "opus" }],
+});
+
+harnessContract("Codex", {
+  agent: () => codexAppServer, fake: codexBridge, typesThenSubmits: false,
+  models: { own: { provider: "openai", kind: "subscription", account: "acct-1" }, other: { provider: "openai", kind: "subscription", account: "acct-2" }, answering: (fake) => { (fake as ReturnType<typeof codexBridge>).account = "acct-1"; } },
+  payloads: [{ method: "household/failed", params: {} }],
+});
+
+harnessContract("Echo (a plugin's harness)", {
+  agent: echoHarness, fake: () => { const vm = new EchoVm(); return Object.assign(echoAgent(vm), { vm }); }, typesThenSubmits: true,
+  models: { own: { provider: "echo", kind: "sign-in", account: "acct-1" }, other: { provider: "echo", kind: "sign-in", account: "acct-2" }, answering: (fake) => { (fake as FakeAgent & { vm: EchoVm }).vm.account = "acct-1"; } },
+  payloads: [{ type: "said", text: "hi" }, { type: "started" }],
+});
