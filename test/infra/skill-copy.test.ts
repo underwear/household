@@ -124,6 +124,14 @@ describe("reading a plugin's skill", () => {
     const folder = plugin({ "assets/a.md": "mine" });
     expect(refused(() => readSkill(folder.dir, swapping((rel, path) => { if (rel === "assets") { renameSync(path, `${path}.moved`); symlinkSync(outside, path); } }, folder.dir)))).toBe("assets: it changed while it was read");
   });
+
+  test("a hard link made to a file after the listing looked at it, before it is opened, refuses it", () => {
+    const outside = tempDir();
+    const { dir } = plugin({ "assets/a.md": "mine" });
+    const rules: SkillRules = { maxFiles: 64, maxBytes: 1 << 20, maxDepth: 2, entry: (rel) => { if (rel === "assets/a.md") linkSync(join(dir, rel), join(outside, "second-name.md")); return undefined; } };
+    expect(refused(() => readSkill(dir, rules))).toBe("assets/a.md: it changed while it was read");
+    expect(statSync(join(dir, "assets", "a.md")).nlink).toBe(2);
+  });
 });
 
 describe("the folder VMs mount", () => {
@@ -226,6 +234,66 @@ describe("the folder VMs mount", () => {
       expect(out.bad).toEqual([]);
       expect(out.reads).toBeGreaterThan(10);
       expect(swaps).toBeGreaterThan(10);
+    } finally {
+      reader.kill();
+      await reader.exited;
+    }
+  }, 15_000);
+
+  test("a file already there where a copy is written is never written over: the copy is refused whole", () => {
+    const folder = new GuestSkillsFolder(join(tempDir(), "guest", "skills"));
+    folder.ensure();
+    const first = copy({ "assets/a.md": "one" });
+    folder.place("household-notes", first);
+    // The same path twice: the second write finds the first's file there.
+    const twice = { files: [...first.files, { rel: "assets/a.md", bytes: new TextEncoder().encode("over") }], digest: "sha256:twice" };
+    expect(() => folder.place("household-notes", twice)).toThrow("EEXIST");
+    expect(readFileSync(join(folder.root, "household-notes", "assets", "a.md"), "utf8")).toBe("one");
+    expect(folder.entries()).toEqual(["household-notes"]); // its half-written copy removed
+  });
+
+  test("a reader looking while a skill is removed and placed again and again sees it whole or not at all: never half of one", async () => {
+    const folder = new GuestSkillsFolder(join(tempDir(), "guest", "skills"));
+    folder.ensure();
+    const assets = Array.from({ length: 60 }, (_, index) => `f${String(index).padStart(2, "0")}.md`);
+    const whole = copy(Object.fromEntries(assets.map((name) => [`assets/${name}`, "x".repeat(2048)])));
+    folder.place("household-notes", whole);
+    const script = join(tempDir(), "reader.ts");
+    writeFileSync(script, `
+      import { readdirSync } from "node:fs";
+      const root = process.argv[2];
+      const assets = ${JSON.stringify(assets.join(","))};
+      const bad = [];
+      let reads = 0;
+      const until = Date.now() + 1500;
+      while (Date.now() < until) {
+        try {
+          const top = readdirSync(root + "/household-notes").sort().join(",");
+          if (top !== "SKILL.md,assets") bad.push("top: " + top);
+          reads++;
+        } catch (error) { if (error.code !== "ENOENT") bad.push(String(error.code)); }
+        try {
+          const names = readdirSync(root + "/household-notes/assets").sort().join(",");
+          if (names !== assets) bad.push("assets: " + names.split(",").length);
+        } catch (error) { if (error.code !== "ENOENT") bad.push(String(error.code)); }
+      }
+      console.log(JSON.stringify({ bad: bad.slice(0, 5), reads }));
+    `);
+    const reader = Bun.spawn([process.execPath, script, folder.root], { stdout: "pipe", stderr: "pipe" });
+    try {
+      const started = Date.now();
+      let removals = 0;
+      while (Date.now() - started < 1200) {
+        folder.remove("household-notes");
+        removals++;
+        await Bun.sleep(1);
+        folder.place("household-notes", whole);
+        await Bun.sleep(1);
+      }
+      const out = JSON.parse(await new Response(reader.stdout).text()) as { bad: string[]; reads: number };
+      expect(out.bad).toEqual([]);
+      expect(out.reads).toBeGreaterThan(10);
+      expect(removals).toBeGreaterThan(10);
     } finally {
       reader.kill();
       await reader.exited;
