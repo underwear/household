@@ -280,7 +280,7 @@ export function gateRows(source: Source): void {
         expect(() => oldMemory.ctx.storage!.query("SELECT count(*) AS n FROM pet_memory").all()).toThrow();
         // Its raw tool and route, as its code captured them, reach nothing: what they use is refused.
         const tool = oldMemory.contributions.tools!.tools().find((each) => each.name === "memory_get")!;
-        await expect(tool.call({ house: FIXTURE.house, bot: A, agent: A, role: "bot", signal: new AbortController().signal }, { key: "core" })).rejects.toThrow();
+        await expect(tool.call({ house: FIXTURE.house, bot: A, agent: A, role: "bot", agentIncarnation: undefined, botIncarnation: undefined, signal: new AbortController().signal }, { key: "core" })).rejects.toThrow();
         const route = oldMemory.contributions.routes!.find((each) => each.method === "GET" && each.path.endsWith("/:key"))!;
         await expect(Promise.resolve().then(() => route.handle(new Request("http://admin/"), { house: FIXTURE.house, pet: A, key: "core" }))).rejects.toThrow();
         expect(await live(g)).toEqual(LIVE);

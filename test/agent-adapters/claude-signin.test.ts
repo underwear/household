@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
 import { keyUse, placedKeyUse } from "../../src/core/agent";
+import { HouseholdError } from "../../src/core/errors";
 import {
   checkCode, credentialsFile, finishLogin, parseCredentials, parseSigninMarker, parseStatus, renew, SIGNIN_SCOPES, startLogin,
   type ClaudeCredentials, type VmExec,
@@ -84,6 +85,15 @@ test("sign-in: Claude's refusal of a code is said, and no link means no sign-in"
   await expect(finishLogin(refused.exec, "Abcdefgh1234#Ijklmnop5678", fast)).rejects.toThrow("Claude did not take that code (Login failed: invalid_grant)");
   const silent = vm({ "tmux capture-pane": () => ({ ok: true, output: "Opening browser…" }) });
   await expect(startLogin(silent.exec, fast)).rejects.toThrow("printed no sign-in link");
+  // A code Claude Code never finishes with (mistyped, say), its session ended without saving: plain words for the owner
+  // (a HouseholdError, so the admin answers them, never "internal error").
+  const ended = vm({ "tmux send-keys": () => ({ ok: true, output: "" }), "tmux capture-pane": () => ({ ok: false, output: "" }), "cat": () => ({ ok: false, output: "" }) });
+  const failure = await finishLogin(ended.exec, "Abcdefgh1234#Ijklmnop5678", fast).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(HouseholdError);
+  expect((failure as Error).message).toBe("Claude did not finish the sign-in with that code (mistyped, or used already?). Start the sign-in again: each link works once.");
+  for (const refusal of [() => finishLogin(refused.exec, "Abcdefgh1234#Ijklmnop5678", fast), () => startLogin(silent.exec, fast), async () => checkCode("short")]) {
+    expect(await refusal().catch((error: unknown) => error)).toBeInstanceOf(HouseholdError);
+  }
 });
 
 test("renewal: Claude Code's own refresh login, the refresh token by stdin only, the new tokens saved before anything else, then whose", async () => {

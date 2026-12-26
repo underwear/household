@@ -21,7 +21,7 @@ import { basisPreview, type StoredApproval } from "../infra/approval-store";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorProvider, ConnectorWrites } from "./connector-writes";
-import type { ConnectorBindings } from "./connector-host";
+import { BindingsUnavailable, type ConnectorBindings } from "./connector-host";
 import type { CallerGate } from "./revocations";
 import type { ToolProvider } from "./agent-routes";
 import { ProviderHealth, connectorKey, toolsKey } from "./provider-health";
@@ -253,6 +253,8 @@ export function buildConnectors(options: ConnectorOptions, kinds: readonly Conne
  * tells it of the workspaces again and it takes them: that clears its mark. One that could not be made is made again
  * at each reload. A failure to forget a deleted bot, or to say which bots its accounts have, is said to the one that
  * asked too (after every connector was asked: `everyConnector`), so nothing concludes from what it could not read.
+ * Household's connector records unreadable (`BindingsUnavailable`) are not its failure: said to the one that asked, it
+ * is not marked (doctor reports the records once, for every connector).
  */
 function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth, report: (text: string, error: unknown, secrets: () => readonly string[]) => void): Connector {
   const key = connectorKey(kind.provider);
@@ -324,11 +326,13 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
       try {
         service.setHouses(houses);
         health.recover(key);
-      } catch (error) { degrade(TROUBLE.callers, error); }
+      } catch (error) { if (!(error instanceof BindingsUnavailable)) degrade(TROUBLE.callers, error); }
     },
+    // Household's records unreadable are their own trouble (doctor's), not the connector's: none of its accounts for a
+    // bot meanwhile, its tools still listed, each call answering why.
     accounts: (caller) => {
       if (!built || closed()) return [];
-      try { return built.accounts(caller); } catch (error) { degrade(TROUBLE.accounts, error); return []; }
+      try { return built.accounts(caller); } catch (error) { if (!(error instanceof BindingsUnavailable)) degrade(TROUBLE.accounts, error); return []; }
     },
     // Not made: its tool provider fails, and is asked again at the next reload (`agentRoutes`).
     tools: () => {
@@ -338,11 +342,11 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     routes,
     boundBots: (house) => {
       if (!built) throw notWorking();
-      try { return built.boundBots(house); } catch (error) { degrade(TROUBLE.bound, error); throw notWorking(); }
+      try { return built.boundBots(house); } catch (error) { if (error instanceof BindingsUnavailable) throw error; degrade(TROUBLE.bound, error); throw notWorking(); }
     },
     forgetBot: (house, pet, incarnation) => {
       if (!built) throw notWorking();
-      try { built.forgetBot(house, pet, incarnation); } catch (error) { degrade(TROUBLE.forget, error); throw notWorking(); }
+      try { built.forgetBot(house, pet, incarnation); } catch (error) { if (error instanceof BindingsUnavailable) throw error; degrade(TROUBLE.forget, error); throw notWorking(); }
     },
     // Through the same check as its own log lines: one that cannot say them says why (`HouseholdError`).
     secretValues: secrets,

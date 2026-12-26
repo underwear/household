@@ -5,7 +5,7 @@ import { channelName, channelSecrets, type ChannelKinds } from "../core/channels
 import type { House } from "../core/household";
 import { redactValues, sanitizeDescription } from "../core/redact";
 import type { ChannelRegistry } from "./kinds";
-import { pluginLib } from "./plugin-host";
+import { legacyContext, pluginLib } from "./plugin-host";
 import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { VERSION } from "./version";
 
@@ -46,7 +46,7 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
       // Validated with everything it keeps from before (its tables, switches, context tag, environment), as the host
       // validates it: without its tag, memory's manifest (its `household-memory` context) would be refused, and its
       // switch read as none this Household has.
-      manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) });
+      manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) });
     } catch { continue; }
     let on: boolean;
     let problem: string | undefined;

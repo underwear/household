@@ -317,7 +317,7 @@ function MemoryNote({ house, pet, initial, changed, lock }: { house: string; pet
       if (draft?.revision === revision && draft?.value === value) sessionStorage.removeItem(draftKey);
       saved(result);
     } catch (e) {
-      setError(`${(e as Error).message} Your draft is kept.`);
+      setError(`${(e as Error).message.replace(/\.?$/, ".")} Your draft is kept.`);
     } finally {
       saving.current = false;
       setBusy(false);

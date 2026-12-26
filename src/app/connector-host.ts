@@ -79,6 +79,14 @@ export interface LegacyLists {
 /** Why a bindings' change is refused now: its records can't be read, or were not taken in yet. */
 export const BINDINGS_UNAVAILABLE = "Household's connector records can't be read now, so no bot can use any connector (house doctor says why); nothing was changed";
 
+/**
+ * `BINDINGS_UNAVAILABLE`, thrown: the records' trouble, which doctor reports once, never a connector's own. A connector
+ * that meets it keeps working (its tools listed, each call answering these words), and is not marked not working.
+ */
+export class BindingsUnavailable extends HouseholdError {
+  constructor() { super(BINDINGS_UNAVAILABLE); }
+}
+
 /** An in-memory store of the records: for a connector made alone (tests), and nothing else. */
 export class MemoryConnectorBindingStore implements ConnectorBindingStore {
   private readonly rows = new Map<string, StoredBinding>();
@@ -192,7 +200,7 @@ export class ConnectorBindings {
    * deletion clears. Throws while its records can't be read (never taken for "none").
    */
   names(provider: string, house: string): string[] {
-    if (!this.store || !this.readable()) throw new HouseholdError(BINDINGS_UNAVAILABLE);
+    if (!this.store || !this.readable()) throw new BindingsUnavailable();
     return [...new Set(this.store.list(provider).filter((row) => row.house === house).flatMap((row) => row.pets.map((pet) => pet.name)))];
   }
 
@@ -224,7 +232,7 @@ export class ConnectorBindings {
 
   /** Throws unless its records can be read and were taken in: a change made now would be taken from a stale record. */
   private writable(): ConnectorBindingStore {
-    if (!this.usable()) throw new HouseholdError(BINDINGS_UNAVAILABLE);
+    if (!this.usable()) throw new BindingsUnavailable();
     return this.store!;
   }
 
@@ -253,7 +261,7 @@ export class ConnectorBindings {
 
   /** A connection disconnected (or replaced): its binding goes. Always allowed while its records can be read: it only narrows. */
   remove(provider: string, house: string, connection: string): void {
-    if (!this.store || !this.readable()) throw new HouseholdError(BINDINGS_UNAVAILABLE);
+    if (!this.store || !this.readable()) throw new BindingsUnavailable();
     this.store.delete(provider, house, connection);
   }
 
@@ -264,7 +272,7 @@ export class ConnectorBindings {
   forget(provider: string, house: string, pet: string): string[] {
     if (!this.store || !this.readable()) {
       this.forgetInLists(provider, house, pet);
-      throw new HouseholdError(BINDINGS_UNAVAILABLE);
+      throw new BindingsUnavailable();
     }
     const store = this.store;
     return store.atomically(() => {
@@ -351,7 +359,7 @@ export class ConnectorBindings {
 
   /** One of them forgotten (its plugin's `forget` ran, or the owner chose to go on without it). */
   forgotten(provider: string, house: string, connection: string): void {
-    if (!this.store || !this.readable()) throw new HouseholdError(BINDINGS_UNAVAILABLE);
+    if (!this.store || !this.readable()) throw new BindingsUnavailable();
     this.store.deletePending(provider, house, connection);
   }
 

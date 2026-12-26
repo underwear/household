@@ -1250,7 +1250,7 @@ export async function startDaemon(deps: DaemonDeps) {
         const extra: PluginStatus[] = [...(unknown ? [{ id: "local", label: "local plugins", state: "failed", reason: `unknown until the plugin records can be read (${unknown})` }] : []), ...(loop ? [{ id: "local", label: "local plugins", state: "failed", reason: START_LOOP_WORDS }] : [])];
         return shown.length || extra.length ? { plugins: [...shown, ...extra] } : {};
       })(),
-      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
+      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key), (key) => subscriptionKeys.hasEnded(key)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };
@@ -1282,7 +1282,10 @@ export async function startDaemon(deps: DaemonDeps) {
     records: pluginRecords,
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
-    reservedIds: () => [...Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()), ...coreToolPrefixes],
+    // Core tools' prefixes, and Household's own switches' names: a plugin's id may be one of those only when its legacy
+    // grant gives it that switch (`featureNames`, p5-design.md §3.2), and never while a core tool has its prefix.
+    reservedIds: () => coreToolPrefixes,
+    featureNames: () => Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()),
     coreNames: () => ({
       kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys(),
       // The connector kinds core runs, and its sign-ins (their ids and their markers' names): no plugin may provide one.
@@ -1322,6 +1325,10 @@ export async function startDaemon(deps: DaemonDeps) {
       const agent = placed.find((each) => each.house === caller.house && each.pet === caller.pet);
       return agent ? { bot: memoryOwnerIn(placed, caller.house, caller.pet), role: roleOf(agent) } : undefined;
     },
+    // What a plugin's caller handles bind and are checked against at each use (p5-design.md M6): the live incarnations,
+    // and the revocations every tool call is fenced by.
+    incarnationOf: (house, name) => records.incarnations.current(house, name)?.id,
+    gate: revocations,
     ...(deps.plugins?.timeouts ? { timeouts: (({ devicePoll: _, ...host }) => host)(deps.plugins.timeouts) } : {}),
     // A plugin turned on while its previous run was still finishing (p4-design.md §2.6 c): a reload turns it on.
     windowClosed: () => { void reload().catch((error: unknown) => logFailure(() => `plugins: the reload that turns a plugin on failed: ${loggable(error)}`)); },
@@ -1654,10 +1661,11 @@ export async function startDaemon(deps: DaemonDeps) {
         // Whichever step found it gone (this one, or a reload or grant meanwhile): their chats are told, never holding up
         // the queue (a messenger slow or failing). A bot of a paused workspace is said to be paused instead, not this.
         const gone = lapseNoticeTargets(waiting(), heldHouses);
-        const label = (pet: PlacedPet) => sourceUseOf(pet.agent, household.keys.find((each) => each.name === key)?.value ?? "")?.marker.label ?? "sign-in";
+        const use = (pet: PlacedPet) => sourceUseOf(pet.agent, household.keys.find((each) => each.name === key)?.value ?? "");
+        const label = (pet: PlacedPet) => use(pet)?.marker.label ?? "sign-in";
         for (const pet of gone) {
           events.info(`bot ${pet.house}/${pet.pet}: unavailable: key '${key}' (${label(pet)}) has no token; its chat is told`);
-          void chat.notice(pet.house, pet.pet, signinLapsedNotice(lifecycleTitle(pet.house, pet.pet), key, label(pet)), "notice", "home")
+          void chat.notice(pet.house, pet.pet, signinLapsedNotice(lifecycleTitle(pet.house, pet.pet), key, label(pet), use(pet)?.source), "notice", "home")
             .catch((error) => logFailure(() => `bot ${pet.house}/${pet.pet}: the notice that it is unavailable was not sent: ${loggable(error)}`));
         }
       }).catch((error) => logFailure(() => `key ${key}: its bots could not be held for want of its token: ${loggable(error)}`));

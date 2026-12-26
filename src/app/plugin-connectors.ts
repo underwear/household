@@ -14,7 +14,7 @@ import type { McpTool } from "../infra/mcp-server";
 import { storableName } from "../infra/pet-inbox";
 import type { ToolProvider } from "./agent-routes";
 import { APPROVAL_CAPS, NOT_WHAT_WAS_SHOWN } from "./approvals";
-import { BINDINGS_UNAVAILABLE, type ConnectorBindings } from "./connector-host";
+import { BindingsUnavailable, type ConnectorBindings } from "./connector-host";
 import type { ConnectorWrites, DurableWrite } from "./connector-writes";
 import type { Connector, ConnectorFiles, ConnectorRoutes } from "./connectors";
 import type { PluginConnectorKind, RunEnd } from "./plugin-host";
@@ -545,7 +545,7 @@ export class PluginConnectors {
    * yet), every bot's call is refused in doctor's words, never as if its bot were not bound.
    */
   private recordsReadable(): void {
-    if (!this.deps.bindings.usable()) throw new HouseholdError(BINDINGS_UNAVAILABLE);
+    if (!this.deps.bindings.usable()) throw new BindingsUnavailable();
   }
 
   private accountsFor(kind: string, caller: PetIdentity) {

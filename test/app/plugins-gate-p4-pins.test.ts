@@ -210,6 +210,8 @@ test("Lifecycle: the owner turns the plugin off: a waiting change is cancelled w
     expect(recordOf(f, waiting.record.id).detail).toBe(words);
     expect(recordOf(f, held.record.id)).toMatchObject({ state: "cancelled", detail: words });
     expect(JSON.stringify(answer!.body)).toContain(words);
+    // The bot's call that waited is told how it ended, each sentence closed.
+    for (const call of [waiting.call, held.call]) expect(JSON.stringify(await call)).toContain("The Ledger plugin was turned off, so this change was cancelled; nothing was done. Do not retry with a new clientRequestId");
     expect(service.sent).toEqual([]);
   } finally { await daemon.stop(); }
 }, 60_000);

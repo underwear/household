@@ -19,12 +19,12 @@ import { describedSourceProblem, sourceContributionsProblem } from "../core/secr
 import type { KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
-import type { RegisteredFeature } from "../core/house-features";
+import { isHouseFeature, type RegisteredFeature } from "../core/house-features";
 import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
+import { grantWords, type OwnerRequestKind, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -38,6 +38,8 @@ import type { BundledPlugin } from "./plugins";
 import type { LocalLoad } from "./plugin-loader";
 import type { StartMarker } from "./plugin-breaker";
 import { pluginSwitch, type ToolProvider } from "./agent-routes";
+import { handleProblem, HandleSet, type Binds, type HandleChecks, type Vouched } from "./plugin-handles";
+import type { CallerGate } from "./revocations";
 import type { BotDataHook } from "./bot-data";
 import type { BotReservations } from "./bot-reservations";
 import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
@@ -133,6 +135,8 @@ export class Generation {
   release(how: RunEnd): void { this.endedHow ??= how; this.letGo.resolve(this.endedHow); }
   private readonly finishers: (() => void)[] = [];
   readonly controller = new AbortController();
+  /** The caller handles and route bot handles handed its code, while each one's call runs (p5-design.md D5): emptied at its end. */
+  readonly handles = new HandleSet();
   constructor(readonly id: number) {}
   /** Not ended: its code may be entered. */
   get alive(): boolean { return this.live; }
@@ -147,6 +151,8 @@ export class Generation {
     if (!this.live) return;
     this.live = false;
     this.endedAt = at;
+    // From step 1 no member that acts for a caller acts (M4): every handle of it dies now.
+    this.handles.end();
     for (const fn of this.enders.splice(0)) { try { fn(); } catch { /* a resource that will not close: nothing more to do */ } }
   }
   /** Step 6: its signal fires, everything still open closes. */
@@ -287,7 +293,8 @@ export const drainWords = (id: string, why: string) =>
 export interface OwnerRoute {
   method: string;
   segments: RouteSegment[];
-  handle(request: Request, params: Record<string, string>): Promise<Response>;
+  /** `bot`: the bot a route under a bot's own path is for, as core resolved it (handed to the plugin as a `RouteBot`). */
+  handle(request: Request, params: Record<string, string>, bot?: { house: string; bot: string }): Promise<Response>;
 }
 
 /** One plugin the host knows. */
@@ -440,6 +447,37 @@ export interface LegacyGrant {
    * plugin added in its place with `--override` may), while core still does too.
    */
   harnesses?: readonly string[];
+  /**
+   * The registry grants of its id (`REGISTRY_GRANTS`: `bot-turns`, `inbox-delivery`, `owner-requests`, p5-design.md
+   * D17): the only way a plugin has one, the bundled plugin of the id or a local one added over it with `--override`.
+   */
+  grants?: readonly PluginGrant[];
+  /**
+   * The origins of messages it owns (`cron`, `inbox`): what core reads to know a plugin's part (its holds, its turns),
+   * never its id. No two ids own one.
+   */
+  origins?: readonly string[];
+  /** The owner-request kinds it may ask for (`preview`, `folder`): its manifest's `household.ownerRequests` is a subset. */
+  ownerRequests?: readonly OwnerRequestKind[];
+  /**
+   * The workspace switch kept from before it was a plugin that gates its tools (`inboxes`): one of Household's own or of
+   * its `features`, with Household's own switches' rule (a workspace's bots only, D-71). A plugin of the id then has no
+   * switch of its own (refused at add and at load). None: its own switch, if it has one (`provides.switch`), gates them.
+   */
+  toolSwitch?: string;
+}
+
+/**
+ * What a manifest of an id is checked with of its legacy grant (`ManifestContext`'s `legacy…`): its tables, context tag
+ * and variables; and, with `registry` (the bundled plugin of the id, or a local one added over a bundled one), the
+ * switches it keeps, the one that gates its tools, its registry grants, origins and owner-request kinds (D17).
+ */
+export function legacyContext(legacy: LegacyGrant | undefined, registry: boolean) {
+  return {
+    ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}),
+    ...(registry && legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(registry && legacy?.toolSwitch ? { legacyToolSwitch: legacy.toolSwitch } : {}),
+    ...(registry && legacy?.grants ? { legacyGrants: legacy.grants } : {}), ...(registry && legacy?.origins ? { legacyOrigins: legacy.origins } : {}), ...(registry && legacy?.ownerRequests ? { legacyOwnerRequests: legacy.ownerRequests } : {}),
+  };
 }
 
 /**
@@ -535,6 +573,18 @@ export interface PluginHostDeps {
   coreToolNames?(): Iterable<string>;
   /** Who calls a tool: whose bot-scoped data, and the role. */
   callerOf?: CallerOf;
+  /**
+   * The name's live incarnation now (`IncarnationStore.current`): what a caller handle carries for its bot, and what a
+   * handle is checked against at each use (p5-design.md M6). None: no handle binds any incarnation (each use refused).
+   */
+  incarnationOf?(house: string, name: string): string | undefined;
+  /** Who has lost access (`Revocations`): a caller handle carries its caller's admission, checked again at each use. */
+  gate?: Pick<CallerGate, "admit" | "admitted">;
+  /**
+   * The features registry's names (Household's own switches): no plugin's id, but the one its legacy grant gives that
+   * name to (`LegacyGrant.features`). None: only `reservedIds` reserves ids.
+   */
+  featureNames?(): Iterable<string>;
   /**
    * The host's bounds: `inFlight` is the drain deadline (calls entered before a disable drain that long at most);
    * `refreshWindow`, how long after it a plugin's own token stores still take its writes (§2.6 b), and a re-enable waits.
@@ -1169,7 +1219,11 @@ export class PluginHost {
     // What an id kept from before it was a plugin is the bundled plugin's, or a local one's added explicitly over it
     // (`--override`): never a local plugin's that merely took the id.
     const legacy = id && (bundled || override) ? this.deps.legacy?.[id] : undefined;
-    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(override ? { override } : {}), ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) };
+    // Acting in another's name (D17) only for the plugin of a bundled id, or one added over a bundled one: never for an
+    // override record whose id no plugin of Household's own has any more.
+    const registry = !!id && (bundled || (override && this.isBundled(id)));
+    const featureNames = this.deps.featureNames ? new Set(this.deps.featureNames()) : undefined;
+    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(featureNames ? { featureNames } : {}), ...(override ? { override } : {}), ...legacyContext(legacy, registry) };
   }
 
   /** A manifest's `household.id` before it is validated (for the legacy grants of its id). */
@@ -1185,6 +1239,25 @@ export class PluginHost {
    */
   private legacyOf(entry: Entry): LegacyGrant | undefined {
     return entry.source === "bundled" || entry.record?.override === true ? this.deps.legacy?.[entry.id] : undefined;
+  }
+
+  /**
+   * The origins of messages plugin `id` owns (`LegacyGrant.origins`), as Household's registry gives them: to the bundled
+   * plugin of the id, or a local one added over it with `--override`; none to any other. What core asks to know a
+   * plugin's part, never its id (p5-design.md §2).
+   */
+  originsOf(id: string): readonly string[] {
+    const entry = this.entries.get(id);
+    return (entry && this.registryOf(entry)?.origins) ?? [];
+  }
+
+  /**
+   * `entry`'s legacy grant as far as it decides what the plugin does in Household's name or under Household's switches
+   * (its registry grants, origins, kept switches, the switch gating its tools): the bundled plugin's, or a local one's
+   * added over a plugin that is bundled now; never an override record's whose id no plugin of Household's own has any more.
+   */
+  private registryOf(entry: Entry): LegacyGrant | undefined {
+    return entry.source === "bundled" || (entry.record?.override === true && this.isBundled(entry.id)) ? this.deps.legacy?.[entry.id] : undefined;
   }
 
   /** Validates a manifest for this host (bundled or local), with its id's legacy grants. */
@@ -2548,10 +2621,14 @@ export class PluginHost {
     return this.sorted().flatMap((entry) => {
       const activation = entry.activation;
       if (!activation?.gen.alive || !activation.contributions.tools) return [];
+      // A switch kept from before it was a plugin gates its tools when the registry says so (`toolSwitch`), with
+      // Household's own switches' rule; else its own switch, if it has one.
+      const kept = this.registryOf(entry)?.toolSwitch;
+      const feature = kept !== undefined ? (isHouseFeature(kept) ? kept : pluginSwitch(kept)) : entry.manifest?.provides.switch ? pluginSwitch(entry.id) : undefined;
       activation.provider ??= {
         id: `plugin:${entry.id}`,
         label: `plugin ${entry.label}'s tools`,
-        ...(entry.manifest?.provides.switch ? { feature: pluginSwitch(entry.id) } : {}),
+        ...(feature !== undefined ? { feature } : {}),
         tools: () => this.toolsOf(entry, activation),
       };
       return [activation.provider];
@@ -2586,36 +2663,92 @@ export class PluginHost {
       names.add(tool.name);
       if (typeof tool.call !== "function" || typeof tool.description !== "string") return `its tool ${tool.name} has no call or description`;
       if (!tool.inputSchema || tool.inputSchema.type !== "object") return `its tool ${tool.name}'s input is not an object schema`;
+      if (tool.for !== undefined && tool.for !== "bot" && tool.for !== "bot-and-helpers") return `its tool ${tool.name} is for "bot" or "bot-and-helpers"`;
       const identity = identityProperty(tool.inputSchema);
       if (identity) return `its tool ${tool.name} takes ${JSON.stringify(identity.slice(0, 40))}: who calls comes from Household, never from a tool's arguments`;
     }
     return undefined;
   }
 
-  private wrapTool(entry: Entry, gen: Generation, tool: PluginTool): McpTool<{ house: string; pet: string }> {
+  private wrapTool(entry: Entry, gen: Generation, tool: PluginTool): McpTool<{ house: string; pet: string; incarnation?: string }> {
     const callerOf = this.deps.callerOf;
+    // Read once, as it is wrapped: a bot's only narrows what the caller's profile allows (`mayUseTool`), never widens it.
+    const botsOnly = tool.for === "bot";
+    const offered = (caller: { house: string; pet: string }) => {
+      const who = callerOf?.(caller);
+      return who && (!botsOnly || who.role === "bot") ? who : undefined;
+    };
     return {
       name: tool.name,
       description: tool.description,
       inputSchema: tool.inputSchema,
       // Its plugin's switch is its provider's (`feature`); here, only that it is still on and the caller one core placed.
-      available: (caller) => gen.alive && callerOf?.(caller) !== undefined,
+      available: (caller) => gen.alive && offered(caller) !== undefined,
       call: async (caller, args, signal) => {
         if (!gen.alive) throw new HouseholdError(offWords(entry.label));
-        const who = callerOf?.(caller);
+        const who = offered(caller);
         if (!who) throw new HouseholdError("this tool is not offered to you");
         const controller = new AbortController();
         const abort = () => controller.abort();
         signal?.addEventListener("abort", abort, { once: true });
         gen.controller.signal.addEventListener("abort", abort, { once: true });
+        // Its caller handle (D5, M6): frozen, recorded in this generation for this call only. The agent's incarnation is
+        // the relay's; its bot's, the live one (the agent's own, for a bot).
+        const botIncarnation = who.bot === caller.pet ? caller.incarnation : this.deps.incarnationOf?.(caller.house, who.bot);
+        const admission = this.deps.gate?.admit({ house: caller.house, pet: caller.pet });
+        const handle = gen.handles.caller({ house: caller.house, agent: caller.pet, bot: who.bot, role: who.role, agentIncarnation: caller.incarnation, botIncarnation, signal: controller.signal }, admission);
         try {
-          return await this.call(entry.id, gen, `its tool ${tool.name}`, () => tool.call({ house: caller.house, agent: caller.pet, bot: who.bot, role: who.role, signal: controller.signal }, args));
+          return await this.call(entry.id, gen, `its tool ${tool.name}`, () => tool.call(handle, args));
         } finally {
+          gen.handles.forget(handle);
           signal?.removeEventListener("abort", abort);
           gen.controller.signal.removeEventListener("abort", abort);
         }
       },
     };
+  }
+
+  /** What a handle is checked against at each use: the placement, the incarnations and the admissions now. */
+  private handleChecks(): HandleChecks {
+    return {
+      callerOf: (house, agent) => this.deps.callerOf?.({ house, pet: agent }),
+      incarnationOf: (house, name) => this.deps.incarnationOf?.(house, name),
+      configured: (house, bot) => this.deps.houses().some((each) => each.name === house && each.pets.some((pet) => pet.name === bot)),
+      ...(this.deps.gate ? { gate: this.deps.gate } : {}),
+    };
+  }
+
+  /**
+   * The caller (or the owner route's bot) plugin `id` names with `given`, as every member of its `ctx` that acts for one
+   * takes it (p5-design.md §3.2, D5, M6): a handle core handed its activation now for a call or request still running,
+   * nothing else (a copy, one from an earlier call or activation, another plugin's, one built from arguments), its
+   * caller still placed and admitted and the incarnation `binds` names still live. From its disable's first step it
+   * refuses (M4). Throws, in words the plugin may pass on; what it gives core keeps for a later check (`recheck`).
+   */
+  vouch(id: string, given: unknown, binds: Binds): Vouched {
+    const entry = this.entries.get(id);
+    const gen = entry?.activation?.gen;
+    if (!entry || !gen?.alive) throw new HouseholdError(offWords(entry?.label ?? id));
+    const record = gen.handles.recordOf(given);
+    if (!record) throw new HouseholdError(`plugin ${entry.label} named a caller Household did not give it`);
+    const vouched: Vouched = record.kind === "caller"
+      ? { kind: "caller", plugin: id, generation: gen.id, caller: record.caller, ...(record.admission ? { admission: record.admission } : {}) }
+      : { kind: "owner", plugin: id, generation: gen.id, bot: record.bot };
+    this.recheck(vouched, binds);
+    return vouched;
+  }
+
+  /**
+   * A caller vouched for before (`vouch`), checked again now (before a card is raised, at the owner's press): its plugin
+   * still on in the activation that vouched for it, its caller still placed and admitted, the incarnation `binds` names
+   * still live. Throws when not.
+   */
+  recheck(vouched: Vouched, binds: Binds): void {
+    const entry = this.entries.get(vouched.plugin);
+    const gen = entry?.activation?.gen;
+    if (!entry || !gen?.alive || gen.id !== vouched.generation) throw new HouseholdError(offWords(entry?.label ?? vouched.plugin));
+    const problem = handleProblem(vouched, binds, this.handleChecks());
+    if (problem) throw new HouseholdError(problem);
   }
 
   /**
@@ -3122,7 +3255,16 @@ export class PluginHost {
     return (activation.contributions.routes ?? []).map((route) => ({
       method: route.method,
       segments: routeSegments(entry.id, route.path) as RouteSegment[],
-      handle: (request, params) => this.call(entry.id, activation.gen, `its route ${route.method} ${route.path}`, () => route.handle(request, params)),
+      handle: async (request, params, bot) => {
+        if (!bot) return this.call(entry.id, activation.gen, `its route ${route.method} ${route.path}`, () => route.handle(request, params));
+        // A bot route's bot handle (§3.2): frozen, recorded in this generation for this request only.
+        const handed = activation.gen.handles.routeBot({ house: bot.house, bot: bot.bot, botIncarnation: this.deps.incarnationOf?.(bot.house, bot.bot) });
+        try {
+          return await this.call(entry.id, activation.gen, `its route ${route.method} ${route.path}`, () => route.handle(request, params, handed));
+        } finally {
+          activation.gen.handles.forget(handed);
+        }
+      },
     }));
   }
 
