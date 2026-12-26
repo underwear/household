@@ -1080,7 +1080,8 @@ source that needs them (G2).
   index), made only from a bot's caller handle or a route bot handle through `vouch`; `ready`, `schedule` and `status`
   take a target issued in this activation (by identity) or its id, and a row of another plugin, a bot without
   scheduled tasks or an incarnation no longer live is `gone`. `adopt` (rows from before targets, named by
-  `LegacyGrant.adoptFrom`, read only) works inside the plugin's `turns.afterDrain` alone; the host calls that after
+  `LegacyGrant.adoptFrom`, read only) works inside the plugin's `turns.afterDrain` call alone (its call record, which
+  its continuations carry: not a timer firing while it awaits); the host calls that after
   the drain of deleted bots' data and before the origin's release and registration, under the activation's time (a
   throw fails the plugin, the hold kept). `target`, `adopt` and `schedule` refuse from disable step 1. A bot's deletion
   removes its targets (`forgetBot`), and the start sweeps those of incarnations no longer live (dormant ones kept).

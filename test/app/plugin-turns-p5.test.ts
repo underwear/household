@@ -255,6 +255,26 @@ describe("adopt (N2): inside turns.afterDrain only, for a configured bot that st
     expect(lines.filter((line) => line.includes("taken over"))).toEqual(["plugin Tasks: the scheduled tasks of work/sibling are taken over (a turn target issued)"]);
   });
 
+  test("an afterDrain that awaits: a timer firing meanwhile is refused adopt; afterDrain itself, after its await, may", async () => {
+    const tried: string[] = [];
+    let adopted: string | undefined;
+    const hooks: Hooks = {
+      activate: (ctx) => {
+        ctx.storage!.run("INSERT INTO p_tasks__jobs (id, house, pet, target, state) VALUES ('j1', 'work', 'sibling', NULL, 'scheduled')");
+        ctx.timers.timeout(() => { tried.push(caught(() => ctx.turns!.adopt(HOUSE, "sibling"))); }, 5);
+      },
+      afterDrain: async (ctx) => {
+        await Bun.sleep(40);
+        adopted = ctx.turns!.adopt(HOUSE, "sibling")?.id;
+      },
+    };
+    const { host } = setup({ bundled: [bundled("tasks", plugin("tasks", hooks).module)] });
+    await start(host, on("tasks"));
+    expect(view(host, "tasks").state).toBe("active");
+    expect(tried).toEqual(["plugin Tasks: ctx.turns.adopt is only for turns.afterDrain, as it is turned on"]);
+    expect(adopted).toMatch(/^tt_/);
+  });
+
   test("the re-enable order: the drain purges a deleted bot's rows first, so the bot made again under its name adopts nothing and gets no turn", async () => {
     let adopted: TurnTarget | undefined | "not tried" = "not tried";
     const hooks: Hooks = {

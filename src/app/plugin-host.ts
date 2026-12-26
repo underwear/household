@@ -376,8 +376,11 @@ interface Activation {
   sourcesRegistered?: true;
   /** Its harnesses as core runs them (`harnessAdapters`): one adapter per harness for the activation. */
   harnesses?: Map<string, AgentAdapter>;
-  /** Its `turns.afterDrain()` runs now: the only time `ctx.turns.adopt` is let through. */
-  afterDraining?: true;
+  /**
+   * Its `turns.afterDrain()` call while it runs (its record, which its continuations carry): the only code `ctx.turns.adopt`
+   * lets through, never a timer or anything else of it running meanwhile.
+   */
+  afterDrain?: CallRecord;
   /** Its listeners of the household's timezone (`ctx.household.onTimezone`), and the zone they were last told (or read). */
   timezoneListeners: ((timezone: string) => void)[];
   toldTimezone?: string;
@@ -2002,14 +2005,13 @@ export class PluginHost {
     // its unfinished runs, starting its scheduler; within the activation's time. Its origin stays held until it returned
     // (released just before it registers, below); a throw or a timeout fails it, the hold kept, nothing registered.
     if (copy.turns) {
-      activation.afterDraining = true;
       try {
-        await timed(Promise.resolve().then(() => this.call(entry.id, gen, "turns.afterDrain", () => copy.turns!.afterDrain())), this.timeout("activate"), "turns.afterDrain did not finish within its time");
+        await timed(Promise.resolve().then(() => this.call(entry.id, gen, "turns.afterDrain", () => copy.turns!.afterDrain(), { record: (record) => { activation.afterDrain = record; } })), this.timeout("activate"), "turns.afterDrain did not finish within its time");
       } catch (error) {
         this.failRun(entry, error instanceof TimedOut ? `its turns.afterDrain did not finish within ${this.timeout("activate") / 1000} s` : reasonOf(error));
         return;
       } finally {
-        delete activation.afterDraining;
+        delete activation.afterDrain;
       }
       if (!gen.alive) return;
     }
@@ -2557,7 +2559,10 @@ export class PluginHost {
       },
       adopt: (house: string, bot: string): TurnTarget | undefined => {
         strict();
-        if (!activation.afterDraining) throw refused("ctx.turns.adopt is only for turns.afterDrain, as it is turned on");
+        // Only from inside its afterDrain call (its own record, carried by its continuations): not activate, a tool, a
+        // route, nor a timer that fires while an afterDrain that awaits is still running.
+        const current = this.calls.getStore();
+        if (!activation.afterDrain || current !== activation.afterDrain || current.settled) throw refused("ctx.turns.adopt is only for turns.afterDrain, as it is turned on");
         const from = this.registryOf(entry)?.adoptFrom;
         if (!from) throw refused("Household's registry names no rows of it to take over");
         if (typeof house !== "string" || typeof bot !== "string") throw refused("ctx.turns.adopt takes a workspace's name and a bot's");
