@@ -2136,3 +2136,35 @@ test("an inbox's destination is kept only with the inbox written: a refused edit
   expect((await s.call("PUT", `${path}/feed`, { ...body, source: { kind: "rss", url: "https://other.example.com/rss" } })).status).toBe(200);
   expect(JSON.parse(kv.get("destinations.v1.inbox:work/feed")!)).toMatchObject({ host: "other.example.com", addresses: ["93.184.215.15"] });
 });
+
+test("pausing an inbox changes only that and asks nothing of its address: it works while its name does not resolve; resuming checks it again (P5.5 review)", async () => {
+  const { InboxDestinations } = await import("../../src/app/inbox-destinations");
+  const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
+  const { PortBook } = await import("../../src/app/plugin-host");
+  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const kv = new SqliteStore(":memory:");
+  const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"] };
+  const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
+  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
+  await s.signIn();
+  const path = "/api/houses/work/inboxes";
+  const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], intervalSeconds: 600, source: { kind: "rss", url: "https://feeds.example.com/rss", headers: { Authorization: "Bearer keep-me" } } };
+  expect((await s.call("POST", path, body)).status).toBe(201);
+  const record = kv.get("destinations.v1.inbox:work/feed");
+  delete table["feeds.example.com"]; // the outage: its name resolves no more
+  // A full save would be refused now (it classifies again); the pause goes through, nothing else changed.
+  expect((await s.call("PUT", `${path}/feed`, { ...body, enabled: false })).status).toBe(400);
+  expect((await s.call("PUT", `${path}/feed/enabled`, { enabled: false })).status).toBe(200);
+  const paused = (await s.store.load()).houses.find((house) => house.name === "work")!.inboxes![0]!;
+  expect(paused).toMatchObject({ enabled: false, intervalSeconds: 600, pets: ["sibling"], source: { url: "https://feeds.example.com/rss", headers: { Authorization: "Bearer keep-me" } } });
+  expect(kv.get("destinations.v1.inbox:work/feed")).toBe(record);
+  // Resuming checks the address first: refused while it does not resolve, the inbox still paused.
+  expect((await s.call("PUT", `${path}/feed/enabled`, { enabled: true })).status).toBe(400);
+  expect((await s.store.load()).houses.find((house) => house.name === "work")!.inboxes![0]!.enabled).toBe(false);
+  table["feeds.example.com"] = ["93.184.215.14"];
+  const resumed = await s.call("PUT", `${path}/feed/enabled`, { enabled: true });
+  expect(resumed.status).toBe(200);
+  expect((await resumed.json()).destination).toEqual({ state: "classified", class: "public", addresses: ["93.184.215.14"] });
+  expect((await s.store.load()).houses.find((house) => house.name === "work")!.inboxes![0]!.enabled).toBe(true);
+});

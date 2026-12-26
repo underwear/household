@@ -1417,6 +1417,25 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         return withDestination(await written(household, house!, `updated inbox ${name}`), staged?.view);
       });
     }],
+    ["PUT", at("/inboxes/([^/]+)/enabled"), async ({ request, params: [house, name] }) => {
+      if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
+      const { enabled } = await bodyOf(request, z.strictObject({ enabled: z.boolean() }));
+      return deps.houseInboxes.edit(house!, name!, async () => {
+        // Pausing changes nothing else and asks nothing of its address: an inbox whose source is down or no longer
+        // resolves can always be silenced, its queue and its destination's record kept. Resuming checks its address
+        // again, as a save does (§3.6), and keeps its class once written.
+        const saved = (findHouse(await config.load(), house!)?.inboxes ?? []).find((each) => each.name === name);
+        if (!saved) throw new NotFoundError("Inbox not found");
+        const staged = enabled ? await deps.inboxDestinations?.stage(house!, saved) : undefined;
+        const household = await config.putInbox(house!, { name: name!, resolve: (current) => {
+          if (!current) throw new NotFoundError("Inbox not found");
+          if (enabled && deps.inboxDestinations && !deps.inboxDestinations.sameReach(house!, saved, current)) throw new HouseholdError("This inbox changed while it was saved: save it again");
+          return { ...current, enabled };
+        } });
+        staged?.commit();
+        return withDestination(await written(household, house!, `${enabled ? "resumed" : "paused"} inbox ${name}`), staged?.view);
+      });
+    }],
     ["PUT", at("/inboxes/([^/]+)/subscribers/([^/]+)"), async ({ request, params: [house, name, pet] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
       const subscriber = await bodyOf(request, inboxSubscriberSchema);

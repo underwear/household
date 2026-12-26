@@ -21,6 +21,8 @@ export const INBOX_USAGE = `  house inbox ls <workspace>     its inboxes: id, na
   house inbox set <workspace> <id> [<file>]
                                  change it from JSON (as show prints it); a password, token or header value left
                                  empty stays as saved
+  house inbox pause <workspace> <id>   stop checking it; its settings and waiting events stay
+  house inbox resume <workspace> <id>  check it again (its address is checked again first)
   house inbox rm <workspace> <id>   remove it; its history stays
   house inbox run <workspace> <id>  check it now`;
 
@@ -80,6 +82,11 @@ export async function runInboxes(paths: Paths, command: string | undefined, args
     if (fields.name !== undefined && fields.name !== id) throw new UsageError("an inbox's id cannot be changed: leave name out, or give its own");
     const answer = await api<WriteView>(paths, "PUT", `${inboxes(house)}/${enc(id)}`, sent({ ...fields, name: id }));
     say(`inbox ${id} of workspace '${house}' changed${answer.destination ? `; ${destinationWords(answer.destination)}` : ""}`);
+    return true;
+  }
+  if ((verb === "pause" || verb === "resume") && house && id && args.length === 3) {
+    const answer = await api<WriteView>(paths, "PUT", `${inboxes(house)}/${enc(id)}/enabled`, { enabled: verb === "resume" });
+    say(verb === "pause" ? `inbox ${id} of workspace '${house}' paused: nothing is checked or delivered until it is resumed` : `inbox ${id} of workspace '${house}' resumed${answer.destination ? `; ${destinationWords(answer.destination)}` : ""}`);
     return true;
   }
   if (verb === "rm" && house && id && args.length === 3) {

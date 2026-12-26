@@ -176,7 +176,7 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                     <button className="text-btn plain" disabled={working} onClick={() => setEditing(view)}>
                       Edit
                     </button>
-                    <button className="text-btn plain" disabled={working} onClick={() => void action(inbox.name, () => written(api.updateInbox(house.name, { ...inbox, enabled: !inbox.enabled })))}>
+                    <button className="text-btn plain" disabled={working} onClick={() => void action(inbox.name, () => written(api.setInboxEnabled(house.name, inbox.name, !inbox.enabled)))}>
                       {inbox.enabled ? "Pause" : "Resume"}
                     </button>
                     <button
@@ -352,7 +352,7 @@ export function BotInboxes({ house, pet, inboxes: { items, error, refresh }, not
   const pause = async (inbox: WorkspaceInbox) => {
     setBusy(inbox.name);
     try {
-      const warning = await written(api.updateInbox(house.name, { ...inbox, enabled: !inbox.enabled }));
+      const warning = await written(api.setInboxEnabled(house.name, inbox.name, !inbox.enabled));
       notify(warning ?? `${inbox.title} ${inbox.enabled ? "paused: nothing is checked or delivered until it is resumed" : "resumed"}`, warning !== undefined);
     } catch (e) {
       notify((e as Error).message, true);

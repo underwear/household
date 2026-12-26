@@ -43,6 +43,8 @@ An inbox reaches its address as it was when you saved it. Household checks the a
 
 So a name that later starts pointing somewhere else can't turn an inbox against your router, a service on this computer or your bots: Household refuses a name that now points from the internet into your network, and a local name that moved to another address. If a local service really moved, save the inbox again: Household checks the new address and shows it.
 
+Pausing an inbox always works, even while its address is down or its name doesn't resolve: it changes nothing else and keeps what is waiting. Resuming it checks its address again, as saving does.
+
 Some addresses are never reached, whatever you type: Household's own ports, your bots' VMs, cloud-metadata addresses, and a name that points both to the internet and to your network. Saving such an inbox is refused with the reason. A check never follows a redirect.
 
 Inboxes you had before this version were checked once at the upgrade, as if you had saved them then. Each one pinned to a local address is listed by `house doctor` with the address, so you can see what was decided without you; one the new rules refuse shows as unavailable until you save it with an address Household can reach; and one whose name didn't resolve at the time (Household started before the network) waits for its address and is checked once the name resolves.
