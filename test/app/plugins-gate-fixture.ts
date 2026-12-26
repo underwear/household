@@ -21,6 +21,7 @@ import { text } from "./fake-channel";
 import type { AgentEvent } from "../../src/core/agent-events";
 import type { Contributions, HouseholdPlugin, PluginContext } from "../../src/core/plugin";
 import { FAKE_HARNESS, FIXTURE, FIXTURE_CONNECTION, fakeHarness, fixtureDatabase, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { cronsOf } from "../cron-rows";
 
 /*
  * The step-3 gate's seed and snapshots (p3-design.md §10), on the B0 fixture (household-fixture.ts, as
@@ -205,6 +206,20 @@ export async function freePort(): Promise<number> {
   return port;
 }
 
+/**
+ * A port for the fixture's endpoint that no `listen(0)` can be handed: free now, and below every system's ephemeral range
+ * (Linux 32768+, macOS 49152+) and Household's gateway range (20000–32000). A port probed with `freePort` is released
+ * before the daemon starts, and on Linux the daemon's own servers on port 0 (the web admin, the agent API) were sometimes
+ * given that very port first: the endpoint could not listen, and the web admin answered its POST with 403 (CI, ubuntu).
+ */
+export function quietPort(): number {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const port = 10_000 + Math.floor(Math.random() * 10_000);
+    try { Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } }).stop(true); return port; } catch { /* taken: another */ }
+  }
+  throw new Error("no free port below the ephemeral range for the fixture's endpoint");
+}
+
 export type Gate = Awaited<ReturnType<typeof gateFixture>>;
 /** Where the pilots come from: Household's own (bundled), or local copies of them added with --override. */
 export type Source = "bundled" | "local";
@@ -216,7 +231,9 @@ export type Source = "bundled" | "local";
 export async function gateFixture(options: { source?: Source } = {}) {
   const registry = new ChannelRegistry();
   const f = await householdFixture({ database: FROM_MAIN, channels: registry, gatewayPorts: true });
-  const port = await freePort();
+  const port = quietPort();
+  // Never one a listen(0) of the daemon's could be handed before the endpoint listens (`quietPort`).
+  if (port >= 20_000) throw new Error(`the fixture's endpoint port ${port} is one the daemon's own servers could be given`);
   // Its harness says what its agent does as the test tells it (`answer`): a prompt taken, a turn finished.
   f.agents.set(FAKE_HARNESS, { ...fakeHarness(), translate: (payload) => (payload as { events?: AgentEvent[] }).events ?? [] });
   await f.config.addPet(FIXTURE.house, B, { title: "Other", agent: "fake-harness", key: "fake" });
@@ -341,8 +358,10 @@ export async function gateFixture(options: { source?: Source } = {}) {
     /** The plugins as the API lists them: id → state (and why, when not working). */
     // The step-3 gate's plugins (the pilots and the test's own), not the bundled messengers moved in step 4 (Telegram's:
     // the fixture's chat is its, on throughout; Slack's, on and idle), nor the connectors moved in step 4 (Google's, the
-    // Slack connector's and Microsoft To Do's: on throughout, unused here).
-    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).filter(({ id }) => id !== "telegram" && id !== "slack" && id !== "google" && id !== "slack-connector" && id !== "microsoft" && id !== "github-app" && id !== "claude-code").map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
+    // Slack connector's and Microsoft To Do's: on throughout, unused here), nor HTTP previews (a plugin since P5.10, its
+    // rows in its own tests), nor Scheduled tasks (P5.4: on throughout), nor Claude Code (a harness plugin since P6.6:
+    // on throughout).
+    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).filter(({ id }) => id !== "telegram" && id !== "slack" && id !== "google" && id !== "slack-connector" && id !== "microsoft" && id !== "github-app" && id !== "preview" && id !== "cron" && id !== "claude-code").map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
     status: async () => (await callControl<StatusReport>(f.paths.socket, "/status"))!,
     /** The owner writes to `pet` in the web chat: resolves once it is kept, to its record's id. */
     webWrite: async (pet: string, words: string) => {
@@ -430,7 +449,7 @@ export function snapshot(f: Gate) {
     config: configSnapshot(f),
     memory: memorySnapshot(f.database),
     ...f.read((store) => ({
-      crons: [A, B].flatMap((pet) => store.crons.view(FIXTURE.house, pet).jobs.map(({ name, cron }) => `${pet} ${name} ${cron}`)),
+      crons: [A, B].flatMap((pet) => cronsOf(store).view(FIXTURE.house, pet).jobs.map(({ name, cron }) => `${pet} ${name} ${cron}`)),
       grants: store.get("network.temporary-grants.v1") ?? null,
     })),
     ...rows(f.database),

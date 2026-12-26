@@ -111,7 +111,7 @@ said in the log.
 | `src/infra` | IO: config, SQLite, the network gateway, the VM runtime, provider clients |
 | `src/app` | services, the daemon (`daemon.ts`), web API routes, bot tools |
 | `src/agent-adapters` | one folder per harness still in core (Codex), and the Claude sign-in |
-| `src/plugins` | the bundled plugins: messengers, connectors, memory, the Claude Code harness |
+| `src/plugins` | the bundled plugins: messengers, connectors, memory, scheduled tasks, previews, the Claude Code harness |
 | `src/channel-adapters` | one folder per messenger |
 | `src/cli` | the `house` command |
 | `src/builtin-skills`, `src/builtin-capabilities` | skills every bot gets; scout capability templates |

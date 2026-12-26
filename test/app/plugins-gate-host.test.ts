@@ -54,7 +54,8 @@ test("failure isolation: plugins whose activate or describe throws or hangs, who
       activate: (): Contributions => ({ messenger: { reconcile: () => { throw new Error("reconcile broke at /Users/someone"); } } }),
     }, { grants: ["messenger"], provides: { platforms: ["echo"], channelKinds: ["echo-room"] } }),
     fixturePlugin("no-grant", { activate: (): Contributions => ({ tools: { tools: () => [] } }) }),
-    fixturePlugin("cron", { activate: () => undefined }),
+    // An id that is the prefix of core's own tools (network_list, network_request).
+    fixturePlugin("network", { activate: () => undefined }),
     // A tool named as another's (memory's): its tools must be its own (<id>_*); memory_get stays memory's.
     fixturePlugin("clasher", { activate: (): Contributions => ({ tools: { tools: () => [tool("memory_get", async () => "the clasher's")] } }) }, { grants: ["bot-tools"] }),
     fixturePlugin("nested", { activate: (): Contributions => ({ tools: { tools: () => [tool("nested_go", async () => "ok", { where: { type: "object", properties: { house: { type: "string" } } } })] } }) }, { grants: ["bot-tools"] }),
@@ -81,7 +82,7 @@ test("failure isolation: plugins whose activate or describe throws or hangs, who
       "no-grant": "failed: it contributes tools without the grant bot-tools",
       nested: expect.stringMatching(/^degraded: .*takes "house"/),
       "echo-room": expect.stringMatching(/^degraded: its messenger's reconcile failed \(ref [0-9a-f]{8}\)$/),
-      cron: "failed: its manifest: the id cron is reserved for Household",
+      network: "failed: its manifest: the id network is reserved for Household",
       "bad-key": "failed: its manifest: household.hosts is not supported by this Household",
       "bad-entry": "failed: its manifest: entry.daemon must start with ./ (a file in the plugin's folder)",
       unknown: "failed: its manifest: name: is not a package name", // Bad_Id: no valid id to list it by

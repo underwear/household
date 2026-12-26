@@ -20,12 +20,12 @@ import { describedSourceProblem, sourceContributionsProblem } from "../core/secr
 import type { KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
-import { isHouseFeature, type RegisteredFeature } from "../core/house-features";
+import { isHouseFeature, isKeptSwitch, KEPT_SWITCHES, type RegisteredFeature } from "../core/house-features";
 import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, type OwnerRequestKind, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
+import { grantWords, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type HarnessFiles, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -43,9 +43,13 @@ import type { StartMarker } from "./plugin-breaker";
 import { pluginSwitch, type ToolProvider } from "./agent-routes";
 import { handleProblem, HandleSet, type Binds, type HandleChecks, type Vouched } from "./plugin-handles";
 import { scheduleLocal, scheduleNext } from "../infra/schedule";
+import type { LegacyBotRows } from "../infra/legacy-bot-rows";
 import type { AdoptFrom } from "../infra/turn-targets";
 import type { Turns } from "./turns";
 import type { CallerGate } from "./revocations";
+import { endedWords, type Requester, type RequestsEnd } from "./owner-requests";
+import type { Previews } from "./previews";
+import type { VolumeRequests } from "./volumes";
 import type { BotDataHook } from "./bot-data";
 import type { BotReservations } from "./bot-reservations";
 import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
@@ -320,8 +324,13 @@ export const drainWords = (id: string, why: string) =>
 export interface OwnerRoute {
   method: string;
   segments: RouteSegment[];
-  /** `bot`: the bot a route under a bot's own path is for, as core resolved it (handed to the plugin as a `RouteBot`). */
-  handle(request: Request, params: Record<string, string>, bot?: { house: string; bot: string }): Promise<Response>;
+  /** "parent": answered for a sideworker's path too, as its parent's (the route's data is theirs to share, memory's). */
+  helpers?: "parent";
+  /**
+   * `bot`: the bot a route under a bot's own path is for, as core resolved it (handed to the plugin as a `RouteBot`), and
+   * its incarnation as bound when the request came in (`null`: none): refused when the name is another bot's by now.
+   */
+  handle(request: Request, params: Record<string, string>, bot?: { house: string; bot: string; incarnation?: string | null }): Promise<Response>;
 }
 
 /** One plugin the host knows. */
@@ -404,6 +413,8 @@ interface Activation {
    * lets through, never a timer or anything else of it running meanwhile.
    */
   afterDrain?: CallRecord;
+  /** Its `turns.adopt()` call while it runs (Household's adoption pass at a reload): where `ctx.turns.adopt` works too. */
+  adopting?: CallRecord;
   /** Its listeners of the household's timezone (`ctx.household.onTimezone`), and the zone they were last told (or read). */
   timezoneListeners: ((timezone: string) => void)[];
   toldTimezone?: string;
@@ -512,11 +523,30 @@ export interface LegacyGrant {
    */
   adoptFrom?: AdoptFrom;
   /**
+   * Where its tables from before it was a plugin name their bot (`LegacyBotRows`): rows an older Household still reads
+   * by name, so the records count them as the bot's (a deletion's leftovers, whether it is on or not) and delete them at
+   * the bot's deletion, at once, on or off (P5.4 review, H1, H2). Its bots' data is then wholly there: it keeps no
+   * `botData` of its own, and a deletion leaves it no pending row.
+   */
+  botRows?: readonly LegacyBotRows[];
+  /**
+   * Rows of its tables from before that an older Household reads as still running (cron: runs `received`, `dispatching`
+   * or `delivered`): while it is not on, they may not follow their messages any more, so status and `house doctor` say
+   * to turn it on before going back to an older release (P5.4 re-review, M7).
+   */
+  unfinished?: { table: string; column: string; values: readonly string[] };
+  /**
    * The workspace switch kept from before it was a plugin that gates its tools (`inboxes`): one of Household's own or of
    * its `features`, with Household's own switches' rule (a workspace's bots only, D-71). A plugin of the id then has no
    * switch of its own (refused at add and at load). None: its own switch, if it has one (`provides.switch`), gates them.
    */
   toolSwitch?: string;
+  /**
+   * The workspace switch kept from before it was a plugin that its prompt section follows (`preview`), as Household's own
+   * sections followed it, for every role the section is for (a bot's sideworkers too): one of its `features`. Its tools
+   * stay ungated unless `toolSwitch` says otherwise (p5-design.md m1).
+   */
+  promptSwitch?: string;
 }
 
 /**
@@ -729,9 +759,20 @@ export interface PluginHostDeps {
    * Scheduled turns, core's side (app/turns.ts): what `ctx.turns` asks of core for a plugin with the registry grant
    * `bot-turns` and an origin Household's registry gives it. None: such a plugin fails as it is turned on.
    */
-  turns?: Pick<Turns, "ready" | "hasTurns" | "schedule" | "status" | "on" | "issue" | "resolve" | "adopt">;
+  turns?: Pick<Turns, "ready" | "hasTurns" | "schedule" | "status" | "on" | "issue" | "resolve" | "adopt" | "replay" | "adoptable">;
   /** The household's timezone as applied now (`ctx.household.timezone`); UTC when not given. */
   timezone?(): string;
+  /**
+   * Core's owner-request kinds (p5-design.md §3.9, D13): what `ctx.ownerRequests` carries a request to, for a plugin
+   * with the registry grant `owner-requests` and the kinds its manifest names; `ended` as such a plugin's run ends
+   * (turned off, its disable's third step; failed): its requests waiting are cancelled and its previews closed, resolved
+   * once their ports are free. None: such a plugin gets no `ctx.ownerRequests`, and its members are not there.
+   */
+  ownerRequests?: {
+    preview?: Pick<Previews, "request" | "list" | "close">;
+    folder?: Pick<VolumeRequests, "request">;
+    ended(plugin: string, label: string, how: RequestsEnd): Promise<void>;
+  };
 }
 
 /**
@@ -800,6 +841,8 @@ export const pluginLib = (): PluginLib => {
   sanitizeDescription,
   redact: (text: string, values: Iterable<string>) => redactValues(String(text), [...values].filter((value) => typeof value === "string")),
   schedule: Object.freeze({ next: (cron: string, timezone: string, after: number) => scheduleNext(cron, timezone, after), local: (localAt: string, timezone: string) => scheduleLocal(localAt, timezone) }),
+  carriesHouseholdTag: (text: string) => carriesAnyHouseholdTag(String(text)),
+  tagFreeJson: (value: unknown) => tagFreeJson(value),
   RateLimited, StatusGone, DownloadRefused, NotDone, MayHaveHappened, DoneThen,
   });
 };
@@ -818,6 +861,13 @@ async function settledWithin(promises: readonly Promise<unknown>[], ms: number):
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); timer.unref?.(); });
   await Promise.race([Promise.allSettled(promises), late]).finally(() => clearTimeout(timer));
+}
+
+/** Whether `promise` settled within `ms` (false: it is still running when the time is up). */
+async function settledInTime(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), ms); timer.unref?.(); });
+  try { return await Promise.race([promise.then(() => true as const, () => true as const), late]); } finally { clearTimeout(timer); }
 }
 
 /** The values of a channel config's secret fields, by its kind as the plugin described it (its token among them). */
@@ -900,11 +950,11 @@ function copyContributions(raw: unknown): Contributions {
       const lines = (field: unknown) => (typeof field === "string" ? field.replace(/\r\n?/g, "\n") : field);
       out.prompt = Object.freeze({ title: lines(bound(value, "title")), for: bound(value, "for"), text: lines(bound(value, "text")) });
     }
-    else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle") })) : value;
+    else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle"), ...(bound(route, "helpers") === "parent" ? { helpers: "parent" as const } : {}) })) : value;
     else if (key === "connectors") out.connectors = Array.isArray(value) ? [...value].map(copyConnector) : value;
     else if (key === "harnesses") out.harnesses = Array.isArray(value) ? [...value].map(copyDriver) : value;
     else if (key === "credentialSources") out.credentialSources = Array.isArray(value) ? [...value].map(copySource) : value;
-    else if (key === "turns") out.turns = value && typeof value === "object" ? Object.freeze({ afterDrain: bound(value, "afterDrain") }) : value;
+    else if (key === "turns") out.turns = value && typeof value === "object" ? Object.freeze({ afterDrain: bound(value, "afterDrain"), ...((value as { adopt?: unknown }).adopt !== undefined ? { adopt: bound(value, "adopt") } : {}), ...((value as { beforeOff?: unknown }).beforeOff !== undefined ? { beforeOff: bound(value, "beforeOff") } : {}) }) : value;
     else out[key] = value;
   }
   return out as Contributions;
@@ -1203,6 +1253,8 @@ export class PluginHost {
     if (entry.activation?.gen.alive) { this.sourcesEnded(entry, "failed"); this.connectorsEnded(entry, "failed"); }
     // Its messages wait, held, until it is on again (a failure is never the owner's decision about them).
     this.markOrigins(entry, "hold");
+    // What it asked the owner for is cancelled, its previews closed (p5-design.md §3.9: a failed plugin as one turned off).
+    if (entry.activation?.gen.alive) void this.ownerRequestsEnded(entry, "failed");
     entry.activation?.gen.endAndRelease();
     entry.describeGen?.end();
     entry.state = "failed";
@@ -1347,6 +1399,29 @@ export class PluginHost {
   originsOf(id: string): readonly string[] {
     const entry = this.entries.get(id);
     return (entry && this.registryOf(entry)?.origins) ?? [];
+  }
+
+  /** The plugin Household's registry gives origin `origin` (`LegacyGrant.origins`), as it is installed here; none when not. */
+  private ownerOf(origin: string): Entry | undefined {
+    return this.sorted().find((entry) => this.registryOf(entry)?.origins?.includes(origin) === true);
+  }
+
+  /**
+   * Whether the plugin that owns origin `origin` is on and running (its activation alive): what core says of that origin
+   * while it is (the `household-task` frame's meaning for `cron`, p5-design.md m7), by origin, never by a plugin's id.
+   */
+  originActive(origin: string): boolean {
+    return !!this.ownerOf(origin)?.activation?.gen.alive;
+  }
+
+  /**
+   * Whether the workspace `house` (as last applied) has the switch of the plugin that owns origin `origin` on: its own
+   * switch (`provides.switch`) as the config sets it, else its default; on when it has none. The owner's decision whether
+   * that workspace's bots get the origin's turns now (Scheduled tasks off in a workspace: its tasks wait).
+   */
+  originSwitchOn(origin: string, house: Pick<House, "features"> | undefined): boolean {
+    const owner = this.ownerOf(origin);
+    return owner === undefined || this.switchOn(owner, house);
   }
 
   /**
@@ -1987,7 +2062,25 @@ export class PluginHost {
     const grant = this.legacyOf(entry);
     const tables = (entry.manifest?.data?.tables ?? []).filter((table) => !table.startsWith(prefix) && grant?.tables?.includes(table));
     const legacy = tables.length ? [...tables, ...(grant?.objects ?? [])] : [];
-    return { label: entry.label, prefix, own: ownership(prefix, legacy) };
+    const rows = this.botRowTables(entry);
+    return { label: entry.label, prefix, own: ownership(prefix, legacy), ...(rows.length ? { noTriggers: new Set(rows) } : {}) };
+  }
+
+  /** The tables of `entry`'s legacy rows core deletes a bot's rows of (`LegacyGrant.botRows`, their dependents too). */
+  private botRowTables(entry: Entry): string[] {
+    return (this.legacyOf(entry)?.botRows ?? []).flatMap((rows) => [rows.table, ...(rows.dependents ?? []).map((dependent) => dependent.table)]).map((table) => table.toLowerCase());
+  }
+
+  /**
+   * A trigger on a table core deletes a bot's rows of (`botRows`): it would run inside core's deletion, which the storage
+   * guard never judges, so the plugin fails as it comes on, its data left as it is, until the trigger is dropped.
+   */
+  private triggerProblem(entry: Entry): string | undefined {
+    const tables = this.botRowTables(entry);
+    if (!tables.length || !this.deps.storage) return undefined;
+    let found: string[];
+    try { found = this.deps.storage.triggersOn(tables); } catch (error) { return this.failureWords(entry, "reading which triggers hang on its tables from before", error); }
+    return found.length ? `the trigger${found.length === 1 ? "" : "s"} ${found.join(", ")} hang${found.length === 1 ? "s" : ""} on its tables from before, which Household deletes a bot's rows of itself: drop ${found.length === 1 ? "it" : "them"} (an older copy of it may have made ${found.length === 1 ? "it" : "them"}), then turn it on again` : undefined;
   }
 
   /**
@@ -2009,7 +2102,11 @@ export class PluginHost {
       this.failRun(entry, this.failureWords(entry, "reading its data's version", error));
       return false;
     }
-    if (version === migrations.length) return true;
+    if (version === migrations.length) {
+      const triggers = this.triggerProblem(entry);
+      if (triggers) { this.failRun(entry, triggers); return false; }
+      return true;
+    }
     if (version < migrations.length) {
       try {
         const where = storage.snapshot(entry.id);
@@ -2028,6 +2125,8 @@ export class PluginHost {
     }
     if (problem) { this.failRun(entry, problem.kind === "newer" ? newerDataWords(problem) : problem.error.message); return false; }
     this.deps.log.info(`plugin ${entry.label}: its data upgraded to version ${migrations.length}`);
+    const triggers = this.triggerProblem(entry);
+    if (triggers) { this.failRun(entry, triggers); return false; }
     return true;
   }
 
@@ -2092,6 +2191,18 @@ export class PluginHost {
     // Its scheduled turns' part after the drain (p5-design.md §3.4, N2): adopting its rows from before targets, reconciling
     // its unfinished runs, starting its scheduler; within the activation's time. Its origin stays held until it returned
     // (released just before it registers, below); a throw or a timeout fails it, the hold kept, nothing registered.
+    // What its turns' agents did while it was off (their answers, failures, a failed tool), kept by core: told to its
+    // listeners now, each with its acknowledgement, before its afterDrain reconciles their statuses (P5.4 review, H3; M8).
+    // Whatever it contributes: until they are told, new events are kept behind them (m4).
+    const turnOrigin = entry.manifest?.grants.includes("bot-turns") ? this.turnOriginOf(entry) : undefined;
+    // One that can't be told fails the activation, its origin still held, nothing registered: the next one tells them all,
+    // in order (P5.4 re-review, M11), rather than run on while new events pile up behind them.
+    if (turnOrigin) {
+      try { this.deps.turns?.replay(turnOrigin); } catch (error) {
+        this.failRun(entry, reasonOf(error));
+        return;
+      }
+    }
     if (copy.turns) {
       try {
         await timed(Promise.resolve().then(() => this.call(entry.id, gen, "turns.afterDrain", () => copy.turns!.afterDrain(), { record: (record) => { activation.afterDrain = record; } })), this.timeout("activate"), "turns.afterDrain did not finish within its time");
@@ -2177,6 +2288,8 @@ export class PluginHost {
     if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
     if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
     if (given.turns !== undefined && typeof given.turns?.afterDrain !== "function") return "its turns contribution has no afterDrain()";
+    if (given.turns?.adopt !== undefined && typeof given.turns.adopt !== "function") return "its turns contribution's adopt is not a function";
+    if (given.turns?.beforeOff !== undefined && typeof given.turns.beforeOff !== "function") return "its turns contribution's beforeOff is not a function";
     // Its scheduled turns' part needs core's side of them (`ctx.turns`): a Household that runs none, or an origin the
     // registry does not give it as one of messages', has nothing for it to adopt, reconcile or schedule.
     if (given.turns !== undefined && (!this.deps.turns || !this.turnOriginOf(entry))) return "it contributes turns, and this Household runs no scheduled turns for it";
@@ -2338,6 +2451,7 @@ export class PluginHost {
       ...(manifest.grants.includes("connector") ? { connectors: this.connectorEvents(entry, live) } : {}),
       household: this.householdOf(entry, activation, live, strict),
       ...(manifest.grants.includes("bot-turns") && this.deps.turns && this.turnOriginOf(entry) ? { turns: this.turnsOf(entry, activation, live, strict) } : {}),
+      ...(manifest.grants.includes("owner-requests") && this.deps.ownerRequests ? { ownerRequests: this.ownerRequestsOf(entry, strict) } : {}),
     };
     return ctx;
   }
@@ -2567,6 +2681,27 @@ export class PluginHost {
     });
   }
 
+  /**
+   * What status and `house doctor` say before a downgrade (P5.4 re-review, M7): each plugin not on now whose tables from
+   * before hold rows an older Household reads as still running (`LegacyGrant.unfinished`), one line each.
+   */
+  downgradeWarnings(): string[] {
+    const storage = this.deps.storage;
+    if (!storage) return [];
+    return this.sorted().flatMap((entry) => {
+      const unfinished = this.legacyOf(entry)?.unfinished;
+      if (!unfinished || entry.activation?.gen.alive) return [];
+      let count = 0;
+      try { count = storage.countIn(unfinished.table, unfinished.column, unfinished.values); } catch { return []; }
+      return count ? [`plugin ${entry.label} is off with ${count} unfinished run${count === 1 ? "" : "s"} in its records: turn ${entry.label} on before going back to an older release, which would take ${count === 1 ? "it" : "them"} as still running (\`house plugin enable ${entry.id}\`)`] : [];
+    });
+  }
+
+  /** The live incarnation of `bot` of `house` (`null`: none), as the owner API binds a bot route's request to it (M6). */
+  botIncarnation(house: string, bot: string): string | null {
+    return this.deps.incarnationOf?.(house, bot) ?? null;
+  }
+
   /** The household's timezone as applied now (UTC when the daemon gives none). */
   private timezoneNow(): string {
     try { return this.deps.timezone?.() ?? "UTC"; } catch { return "UTC"; }
@@ -2586,6 +2721,32 @@ export class PluginHost {
         activation.timezoneListeners.push(listener);
       },
     });
+  }
+
+  /**
+   * Household's adoption pass (P5.4 review, M4), at a reload after its deletions are cleared: each plugin on with a
+   * `turns.adopt` whose registry table (`adoptFrom`) has rows without a target of a bot that has scheduled tasks now (a
+   * bot put back in household.yaml, a dormant one revived) is called to take them over, under its generation and the
+   * activation's time; `ctx.turns.adopt` works there. The rows a deletion left were deleted with it (`botRows`), so
+   * those left are the name's own. One that throws makes only its plugin not work fully.
+   */
+  async adoptTargetless(): Promise<void> {
+    for (const entry of this.sorted()) {
+      const activation = entry.activation;
+      const adopt = activation?.contributions.turns?.adopt;
+      const from = this.registryOf(entry)?.adoptFrom;
+      if (!activation?.gen.alive || !adopt || !from || !this.deps.turns) continue;
+      let waiting = false;
+      try { waiting = this.deps.turns.adoptable(from); } catch { continue; }
+      if (!waiting) continue;
+      try {
+        await timed(Promise.resolve().then(() => this.call(entry.id, activation.gen, "turns.adopt", () => adopt(), { record: (record) => { activation.adopting = record; } })), this.timeout("activate"), "turns.adopt did not finish within its time");
+      } catch (error) {
+        if (activation.gen.alive) this.degrade(entry, error instanceof TimedOut ? `its turns.adopt did not finish within ${this.timeout("activate") / 1000} s` : reasonOf(error));
+      } finally {
+        delete activation.adopting;
+      }
+    }
   }
 
   /**
@@ -2653,7 +2814,8 @@ export class PluginHost {
         // Only from inside its afterDrain call (its own record, carried by its continuations): not activate, a tool, a
         // route, nor a timer that fires while an afterDrain that awaits is still running.
         const current = this.calls.getStore();
-        if (!activation.afterDrain || current !== activation.afterDrain || current.settled) throw refused("ctx.turns.adopt is only for turns.afterDrain, as it is turned on");
+        const inside = (record: CallRecord | undefined) => !!record && current === record && !record.settled;
+        if (!inside(activation.afterDrain) && !inside(activation.adopting)) throw refused("ctx.turns.adopt is only for turns.afterDrain, as it is turned on, and for turns.adopt, Household's adoption pass");
         const from = this.registryOf(entry)?.adoptFrom;
         if (!from) throw refused("Household's registry names no rows of it to take over");
         if (typeof house !== "string" || typeof bot !== "string") throw refused("ctx.turns.adopt takes a workspace's name and a bot's");
@@ -2678,6 +2840,15 @@ export class PluginHost {
         if (!Array.isArray(ids)) throw refused("ctx.turns.status takes a list of message ids");
         return turns.status(origin, ids);
       },
+      paused: (handle: ToolCaller | RouteBot) => {
+        live();
+        // Only the workspace is read, from a handle core gave in this generation; no incarnation is checked (a bot
+        // configured with none yet still has its tasks listed, re-review Opus 2). Any other: undefined.
+        const record = gen.handles.recordOf(handle);
+        const house = record?.kind === "caller" ? record.caller.house : record?.bot.house;
+        if (house === undefined) return undefined;
+        return this.originSwitchOn(origin, this.deps.houses().find((each) => each.name === house)) ? undefined : "switch" as const;
+      },
       on: (listener: (event: TurnEvent) => void) => {
         strict();
         if (typeof listener !== "function") throw refused("ctx.turns.on takes a function");
@@ -2687,7 +2858,11 @@ export class PluginHost {
           try {
             const result: unknown = this.call(entry.id, gen, "its turn events' listener", () => listener({ ...event }));
             if (result && typeof (result as { then?: unknown }).then === "function") (result as Promise<unknown>).then(undefined, (error: unknown) => { if (gen.alive) this.degrade(entry, reasonOf(error)); });
-          } catch (error) { this.degrade(entry, reasonOf(error)); }
+          } catch (error) {
+            this.degrade(entry, reasonOf(error));
+            // Told on: a live event's teller drops it (status() is the truth); a replayed one stays kept (M8).
+            throw error;
+          }
         });
         gen.onEnd(stop);
       },
@@ -3080,6 +3255,84 @@ export class PluginHost {
   }
 
   /**
+   * `ctx.ownerRequests` (registry grant `owner-requests`, p5-design.md §3.9, D13, M4, M6): the kinds its manifest names
+   * (`household.ownerRequests`, a subset of those Household's registry gives its id), each carried to core's service.
+   * Every member refuses from the disable's first step (`strict`), whatever the drain allows, and takes a caller handle
+   * core handed this activation for a call still running (`vouch`, binding the agent): never an owner route's bot, a copy,
+   * one from an earlier call or activation, or one built from arguments. The request carries who asked through it
+   * (`Requester`), so core checks it again before its card and at the owner's press, and cancels it as the plugin's run
+   * ends. Arguments are core's to validate; the plugin is given copies of core's views.
+   */
+  private ownerRequestsOf(entry: Entry, strict: () => void): PluginOwnerRequests {
+    const kinds = entry.manifest?.ownerRequests ?? [];
+    const core = this.deps.ownerRequests!;
+    const asking = (handle: unknown) => {
+      strict();
+      const vouched = this.vouch(entry.id, handle, "agent");
+      // `vouch` binding the agent refuses an owner route's bot already: a caller's handle is all that is left.
+      if (vouched.kind !== "caller") throw new HouseholdError(`plugin ${entry.label}: an owner's request names a bot, not an agent`);
+      const { house, agent, agentIncarnation } = vouched.caller;
+      const requester: Requester = { plugin: entry.id, problem: () => this.requestProblem(vouched) };
+      return { who: { house, pet: agent, ...(agentIncarnation !== undefined ? { incarnation: agentIncarnation } : {}) }, requester };
+    };
+    const preview = kinds.includes("preview") ? core.preview : undefined;
+    const folder = kinds.includes("folder") ? core.folder : undefined;
+    return Object.freeze({
+      ...(preview ? {
+        preview: Object.freeze({
+          open: (handle: ToolCaller, request: { port: unknown; title: unknown; reason: unknown }) => {
+            const { who, requester } = asking(handle);
+            return { ...preview.request(who, { port: request?.port, title: request?.title, reason: request?.reason }, requester) };
+          },
+          list: (handle: ToolCaller) => preview.list(asking(handle).who).map((view) => ({ ...view })),
+          close: async (handle: ToolCaller, id: string) => {
+            const { who } = asking(handle);
+            if (typeof id !== "string") throw new HouseholdError("id is required");
+            await preview.close(who, id);
+          },
+        }),
+      } : {}),
+      ...(folder ? {
+        folder: Object.freeze({
+          request: async (handle: ToolCaller, request: { action?: unknown; name: unknown; path?: unknown; access?: unknown; bots?: unknown; reason: unknown }) => {
+            const { who, requester } = asking(handle);
+            return { ...(await folder.request(who.house, who.pet, { action: request?.action, name: request?.name, path: request?.path, access: request?.access, bots: request?.bots, reason: request?.reason }, requester)) };
+          },
+        }),
+      } : {}),
+    });
+  }
+
+  /**
+   * Why a request made through a plugin may no longer go on (before its card, at the owner's press), in the words its card
+   * and its bot are told; undefined when it may: its plugin still on in the activation that asked, its caller still
+   * placed and admitted, the agent still at the incarnation that asked.
+   */
+  private requestProblem(vouched: Vouched): string | undefined {
+    const entry = this.entries.get(vouched.plugin);
+    const gen = entry?.activation?.gen;
+    if (!entry || !gen?.alive || gen.id !== vouched.generation) return endedWords(entry?.label ?? vouched.plugin, entry?.state === "failed" ? "failed" : "off").pending;
+    const problem = handleProblem(vouched, "agent", this.handleChecks());
+    return problem === undefined ? undefined : `${problem}, so this was cancelled; nothing changed`;
+  }
+
+  /**
+   * Tells core's owner-request kinds that `entry`'s run ends (turned off, failed): its requests waiting cancelled, its
+   * previews open closed. Resolves once they are (never rejects); none for a plugin without the grant, or as Household
+   * stops (core's services close everything then).
+   */
+  private ownerRequestsEnded(entry: Entry, how: "off" | "failed" | "stop"): Promise<void> | undefined {
+    if (how === "stop" || !entry.manifest?.grants.includes("owner-requests") || !this.deps.ownerRequests) return undefined;
+    const words = how === "off" ? "was turned off" : "failed";
+    try {
+      return this.deps.ownerRequests.ended(entry.id, entry.label, how).catch((error: unknown) => { this.deps.log.error(`plugin ${entry.label}: what it asked the owner for could not all be cancelled as it ${words} (${error instanceof Error ? error.message : "error"})`); });
+    } catch (error) {
+      this.deps.log.error(`plugin ${entry.label}: what it asked the owner for could not all be cancelled as it ${words} (${error instanceof Error ? error.message : "error"})`);
+      return undefined;
+    }
+  }
+
+  /**
    * The messenger of a plugin on (`Contributions.messenger`), wrapped for core's `openChannels` (core/messenger.ts
    * `MessengerContribution`), the same object for its whole activation (core holds what it opened by that identity):
    * refused once its activation ends, its throw the plugin's (degraded), and what it gives back taken only as far as it
@@ -3466,8 +3719,22 @@ export class PluginHost {
   promptSections(house: Pick<House, "features">): ContributedSection[] {
     return this.sorted().flatMap((entry) => {
       const prompt = entry.activation?.gen.alive ? entry.activation.contributions.prompt : undefined;
-      return prompt && this.switchOn(entry, house) ? [{ title: prompt.title, for: prompt.for, text: prompt.text }] : [];
+      return prompt && this.switchOn(entry, house) && this.promptSwitchOn(entry, house) ? [{ title: prompt.title, for: prompt.for, text: prompt.text }] : [];
     });
+  }
+
+  /**
+   * Whether the switch kept from before it was a plugin that its prompt section follows (`LegacyGrant.promptSwitch`:
+   * `preview`) is on in `house`, as Household's own sections follow their features, for every role the section is for:
+   * as the workspace sets it, else its default (core's for a switch it keeps reading; else what the plugin described,
+   * else off). On for a plugin with none.
+   */
+  private promptSwitchOn(entry: Entry, house: Pick<House, "features">): boolean {
+    const name = this.registryOf(entry)?.promptSwitch;
+    if (name === undefined) return true;
+    const set = house.features && Object.hasOwn(house.features, name) ? house.features[name] : undefined;
+    // One core keeps reading (`KEPT_SWITCHES`) has core's legacy default, whatever the plugin described.
+    return set ?? (isKeptSwitch(name) ? KEPT_SWITCHES[name].default : entry.described?.features?.find((feature) => feature.name === name)?.default ?? false);
   }
 
   /**
@@ -3588,10 +3855,15 @@ export class PluginHost {
     return (activation.contributions.routes ?? []).map((route) => ({
       method: route.method,
       segments: routeSegments(entry.id, route.path) as RouteSegment[],
+      ...(route.helpers === "parent" ? { helpers: "parent" as const } : {}),
       handle: async (request, params, bot) => {
         if (!bot) return this.call(entry.id, activation.gen, `its route ${route.method} ${route.path}`, () => route.handle(request, params));
+        // Bound as the request came in, before its body was read (P5.4 review, M6): a bot deleted and made again under the
+        // name meanwhile is another bot, never handed the old request.
+        const live = this.deps.incarnationOf?.(bot.house, bot.bot);
+        if (bot.incarnation !== undefined && bot.incarnation !== (live ?? null)) throw Object.assign(new HouseholdError(`bot ${bot.bot} of workspace ${bot.house} was deleted or made again while this request came in; nothing was done`), { status: 409 });
         // A bot route's bot handle (§3.2): frozen, recorded in this generation for this request only.
-        const handed = activation.gen.handles.routeBot({ house: bot.house, bot: bot.bot, botIncarnation: this.deps.incarnationOf?.(bot.house, bot.bot) });
+        const handed = activation.gen.handles.routeBot({ house: bot.house, bot: bot.bot, botIncarnation: live });
         try {
           return await this.call(entry.id, activation.gen, `its route ${route.method} ${route.path}`, () => route.handle(request, params, handed));
         } finally {
@@ -3881,6 +4153,14 @@ export class PluginHost {
     // What waits on its connector kinds follows the lifecycle (p4-design.md §3.7), before anything of it is let go: the
     // owner's turning off cancels it (one being decided by its decision's own check), a failure leaves it waiting.
     // Its credential sources' values are withdrawn first, at once: a value has no work in flight to drain (N3).
+    // Its scheduled turns' part first, while everything of it still works (turned off or a stop, never a failure): what
+    // an older Household reads of its rows brought in line (P5.4 review, M7). Its failure is said; the disable goes on.
+    const beforeOff = own.activation?.gen.alive && how !== "failed" ? own.activation.contributions.turns?.beforeOff : undefined;
+    if (beforeOff && own.activation) {
+      const gen = own.activation.gen;
+      try { await timed(Promise.resolve().then(() => this.call(own.id, gen, "turns.beforeOff", () => beforeOff())), this.timeout("deactivate"), "turns.beforeOff did not finish within its time"); }
+      catch (error) { this.deps.log.warn(`plugin ${own.label}: ${this.failureWords(own, "bringing its rows in line as it is turned off", error)}`); }
+    }
     if (own.activation?.gen.alive) { own.activation.gen.endedHow ??= how; this.sourcesEnded(own, how); this.connectorsEnded(own, how); }
     // A failure (an error nothing handled) ends it at once: nothing drains, nothing is exempt, no window (§2.6 is for
     // the owner's turning off). A daemon stop drains within its bound, but exempts nothing and leaves no window.
@@ -3898,6 +4178,9 @@ export class PluginHost {
     own.describeGen?.endDraining(endedAt);
     // Step 2: the messages of the origins it owns are held from now on, kept queued and stored (never withdrawn).
     this.markOrigins(own, "hold");
+    // Step 3 (p5-design.md §3.9, M4): what it asked the owner for is cancelled, its previews closed and their ports freed,
+    // at once (a call still draining raises no card: its members refuse from step 1).
+    const requestsEnded = hadActivation ? this.ownerRequestsEnded(own, how) : undefined;
     if (hadActivation && how !== "failed") {
       // Draining: until every call that holds it open has settled (a request to its own server does not), or the deadline.
       const draining = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drains && !record.settled);
@@ -3906,6 +4189,9 @@ export class PluginHost {
       const deadline = () => (executing(activation?.gen) ? Math.max(until, endedAt + this.timeout("executeDrain")) : until);
       while ((draining(activation?.gen) || draining(own.describeGen)) && this.now() < deadline()) await Bun.sleep(20);
     }
+    // Waited for within what is left of the in-flight bound (a second at least); one that takes longer goes on closing
+    // after the disable returns, and says so: a timeout is never taken for a cleanup that finished.
+    if (requestsEnded && !(await settledInTime(requestsEnded, Math.max(until - this.now(), 1000)))) this.deps.log.warn(`plugin ${own.label}: what it asked the owner for is still being closed after it ${how === "off" ? "was turned off" : "failed"}; it goes on closing`);
     // Step 5: what its grants gave is taken back. Its skills leave the folder bots' VMs mount (a VM sees that at its
     // next start).
     if (own.manifest?.guest?.skills.length) { try { this.deps.skillsGone?.(own.id); } catch { /* the next reload's build removes them */ } }

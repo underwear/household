@@ -64,3 +64,8 @@ test("`house status` says what data the database's migration left as it was, and
   expect(dataLines({})).toEqual([]);
   expect(dataLines({ outboundOverrides: ["api.example.org"] })).toEqual(["outbound overrides are on: api.example.org go to local test servers (HOUSEHOLD_OUTBOUND_ORIGINS)"]);
 });
+
+test("house status says a plugin off whose records an older Household would misread (P5.4 re-review M7)", () => {
+  const line = "plugin Scheduled tasks is off with 2 unfinished runs in its records: turn Scheduled tasks on before going back to an older release, which would take them as still running (`house plugin enable cron`)";
+  expect(dataLines({ downgrade: [line] })).toEqual([line]);
+});

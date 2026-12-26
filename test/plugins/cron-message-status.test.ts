@@ -1,8 +1,9 @@
 // A scheduled task's run follows its message's status (F4): every status change of a cron message moves the run and
 // adds an event. This table pins what the trigger `cron_message_status` did (v0.17) and what the run's listener does
 // now: the same, transition by transition. Since P5.3b the listener hears a change after it commits (scheduled turns'
-// core side, p5-design.md §3.4 M7), never inside core's transaction: a change rolled back is never heard, and one the
-// listener fails to follow stays committed, its run caught up by `reconcile`.
+// core side, p5-design.md §3.4 M7), never inside core's transaction; since P5.4 it is the scheduled tasks plugin's
+// (src/plugins/cron), told through `ctx.turns.on`: a change rolled back is never heard, and one the listener fails to
+// follow stays committed, its run caught up by `reconcile`.
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
@@ -13,25 +14,29 @@ import { CORE_OWNER, MigrationRegistry } from "../../src/infra/migration-registr
 import { CORE_MIGRATIONS } from "../../src/infra/sqlite-schema";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
+import { cronKit, tasksAt, type CronKit } from "./cron-kit";
 
-const START = Date.parse("2026-11-05T12:00:00Z");
 const TASK = { name: "Check build", body: "Inspect yesterday's build.", at: "2026-11-05T12:01:00" };
 /** A time SQLite wrote (`strftime('%Y-%m-%dT%H:%M:%fZ')`), or what a column holds. */
 const TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
 const time = (value: string | null) => (value !== null && TIME.test(value) ? "<time>" : value);
 
-/** A store with one fired task of `a` (its message: `cron`), a chat message of `a` and a fired task of `b`. */
-function seeded() {
-  const store = new SqliteStore(":memory:");
-  const cron = store.crons.fire(store.crons.create("work", "a", TASK, START), START + 60_000)!;
-  const chat = store.add("work", "a", { text: "hi", origin: "chat" });
-  const other = store.crons.fire(store.crons.create("work", "b", TASK, START), START + 60_000)!;
-  return { store, cron, chat, other };
+/** A kit (on the database at `path`) with one fired task of `a` (its message: `cron`), a chat message of `a` and a fired task of `b`. */
+async function seeded(path?: string) {
+  const kit = cronKit(path ? { path } : {});
+  await kit.start();
+  await kit.call("cron_create", "a", TASK);
+  await kit.call("cron_create", "b", TASK);
+  kit.tick(60_000);
+  const cron = kit.admitted.find((each) => each.bot === "a")!.message;
+  const other = kit.admitted.find((each) => each.bot === "b")!.message;
+  const chat = kit.store.add("work", "a", { text: "hi", origin: "chat" });
+  return { kit, store: kit.store, cron, chat, other };
 }
 
 /** What the task's view holds of pet `pet`'s runs and events (times as `<time>`, events oldest first). */
-function cronState(store: SqliteStore, pet = "a") {
-  const { runs, events } = store.crons.view("work", pet);
+async function cronState(kit: CronKit, pet = "a") {
+  const { runs, events } = (await kit.api("GET", tasksAt(pet))).body as { runs: { status: string; delivered: string | null; started: string | null; finished: string | null; result: string | null; error: string | null; message: number }[]; events: { kind: string; detail: string; at: string }[] };
   return {
     // A run's status is its message's, `rejected` too (wider than `CronRun`'s type says).
     runs: runs.map(({ status, delivered, started, finished, result, error, message }) => ({ message, status: status as string, delivered: time(delivered), started, finished: time(finished), result, error })),
@@ -70,57 +75,50 @@ const ROWS: Row[] = [
 ];
 
 for (const row of ROWS) {
-  test(`a cron message's status change moves its run: ${row.name}`, () => {
-    const { store, cron, chat, other } = seeded();
-    try {
-      const before = cronState(store, "b");
-      const set = row.steps.map(({ status, expected, on = "cron" }) => store.setStatus(on === "cron" ? cron.id : on === "chat" ? chat.id : 999, status, expected));
-      expect(set).toEqual(row.set);
-      expect(cronState(store)).toEqual({
-        runs: [{ message: cron.id, status: row.status, delivered: row.delivered, started: null, finished: row.finished, result: null, error: null }],
-        events: row.events.map((kind) => ({ kind, detail: `Message ${cron.id}`, at: T })),
-      });
-      // Another task's run never moves with it.
-      expect(cronState(store, "b")).toEqual(before);
-      expect(other.id).not.toBe(cron.id);
-    } finally {
-      store.close();
-    }
+  test(`a cron message's status change moves its run: ${row.name}`, async () => {
+    const { kit, store, cron, chat, other } = await seeded();
+    const before = await cronState(kit, "b");
+    const set = row.steps.map(({ status, expected, on = "cron" }) => store.setStatus(on === "cron" ? cron.id : on === "chat" ? chat.id : 999, status, expected));
+    expect(set).toEqual(row.set);
+    expect(await cronState(kit)).toEqual({
+      runs: [{ message: cron.id, status: row.status, delivered: row.delivered, started: null, finished: row.finished, result: null, error: null }],
+      events: row.events.map((kind) => ({ kind, detail: `Message ${cron.id}`, at: T })),
+    });
+    // Another task's run never moves with it.
+    expect(await cronState(kit, "b")).toEqual(before);
+    expect(other.id).not.toBe(cron.id);
   });
 }
 
-test("a deleted bot's queue fails with its scheduled tasks gone; another bot's run stays", () => {
-  const { store, cron, other } = seeded();
-  try {
-    store.setStatus(cron.id, "dispatching");
-    store.setStatus(other.id, "delivered");
-    const before = cronState(store, "b");
-    store.forgetBot("work", "a");
-    expect(store.unfinished("work", "a")).toEqual([]);
-    expect(cronState(store)).toEqual({ runs: [], events: [] });
-    expect(cronState(store, "b")).toEqual(before);
-    expect(before.runs[0]).toMatchObject({ status: "delivered", delivered: T });
-  } finally {
-    store.close();
-  }
+test("a deleted bot's queue fails with its scheduled tasks gone, in the records' own deletion (legacy rows, P5.4 review H2); another bot's run stays", async () => {
+  const { kit, store, cron, other } = await seeded();
+  store.setStatus(cron.id, "dispatching");
+  store.setStatus(other.id, "delivered");
+  const before = await cronState(kit, "b");
+  expect(store.botsWithRecords("work").sort()).toEqual(["a", "b"]);
+  // The plugin keeps no bots' data hook of its own: its rows are the records' to count and delete.
+  expect(kit.host.botDataHooks().find((each) => each.plugin === "cron")).toBeUndefined();
+  store.forgetBot("work", "a");
+  expect(store.unfinished("work", "a")).toEqual([]);
+  expect([store.hasBotRecords("work", "a"), store.hasBotRecords("work", "b")]).toEqual([false, true]);
+  expect(await cronState(kit)).toEqual({ runs: [], events: [] });
+  expect(await cronState(kit, "b")).toEqual(before);
+  expect(before.runs[0]).toMatchObject({ status: "delivered", delivered: T });
 });
 
-test("a status change rolled back leaves the run as it was", () => {
-  const { store, cron } = seeded();
-  try {
-    store.setStatus(cron.id, "dispatching");
-    const before = cronState(store);
-    expect(() => store.transaction(() => {
-      store.setStatus(cron.id, "delivered");
-      // Not heard inside the transaction: only once it commits (P5.3b).
-      expect(cronState(store).runs[0]!.status).toBe("dispatching");
-      throw new Error("the rest of the work failed");
-    })).toThrow("the rest of the work failed");
-    expect(store.unfinished("work", "a")[0]!.status).toBe("dispatching");
-    expect(cronState(store)).toEqual(before);
-  } finally {
-    store.close();
-  }
+test("a status change rolled back leaves the run as it was", async () => {
+  const { kit, store, cron } = await seeded();
+  store.setStatus(cron.id, "dispatching");
+  const before = await cronState(kit);
+  const runStatus = () => (store as unknown as { db: Database }).db.query<{ status: string }, [number]>("SELECT status FROM cron_runs WHERE message=?").get(cron.id)!.status;
+  expect(() => store.transaction(() => {
+    store.setStatus(cron.id, "delivered");
+    // Not heard inside the transaction: only once it commits (P5.3b).
+    expect(runStatus()).toBe("dispatching");
+    throw new Error("the rest of the work failed");
+  })).toThrow("the rest of the work failed");
+  expect(store.unfinished("work", "a")[0]!.status).toBe("dispatching");
+  expect(await cronState(kit)).toEqual(before);
 });
 
 /** Household's core as v0.17 knows it: the agents' records moved (step 1), the trigger still there. */
@@ -146,9 +144,16 @@ const dump = (path: string) => read(path, (db) => {
  */
 function v017Database(path: string): number[] {
   const seed = new SqliteStore(path, v017Registry());
-  const ids = (["received", "dispatching", "delivered", "answered", "failed", "rejected"] as const).map((_, at) =>
-    seed.crons.fire(seed.crons.create("work", "a", { ...TASK, name: `Task ${at}` }, START), START + 60_000)!.id);
-  seed.add("work", "a", { text: "hi", origin: "chat" });
+  // Six fired tasks, as v0.17 fired one: the task, its message (origin cron) and its run, in one go.
+  const ids = (["received", "dispatching", "delivered", "answered", "failed", "rejected"] as const).map((_, at) => {
+    const message = seed.add("work", "a", { text: `Task ${at}`, origin: "cron" });
+    const db = (seed as unknown as { db: Database }).db;
+    db.run("INSERT INTO cron_jobs (id,house,pet,name,body,at,cron,localAt,revision,state,created,updated) VALUES (?,?,?,?,?,?,NULL,?,2,'fired',?,?)",
+      [`job-${at}`, "work", "a", `Task ${at}`, TASK.body, "2026-11-05T12:01:00.000Z", TASK.at, "2026-11-05T12:00:00.000Z", "2026-11-05T12:01:00.000Z"]);
+    db.run("INSERT INTO cron_runs (job,name,body,scheduled,queued,message,status) VALUES (?,?,?,?,?,?,'received')", [`job-${at}`, `Task ${at}`, TASK.body, "2026-11-05T12:01:00.000Z", "2026-11-05T12:01:00.000Z", message.id]);
+    db.run("INSERT INTO cron_events (job,at,kind,detail) VALUES (?,?,'queued',?)", [`job-${at}`, "2026-11-05T12:01:00.000Z", `Message ${message.id}`]);
+    return message.id;
+  });
   seed.close();
   const db = new Database(path);
   try {
@@ -177,10 +182,9 @@ test("core's step 2 drops the trigger of a v0.17 database with data, its rows as
     expect(hasTrigger(path)).toBe(false);
     expect(coreVersion(path)).toBe(2);
     expect(dump(path)).toEqual(before);
-    // The run moves once, by its listener only: one event, one stamp.
+    // With no trigger, a status change moves the message alone (the plugin's listener moves the run: the rows above).
     expect(store.setStatus(ids[2]!, "answered", "delivered")).toBe(true);
-    const events = store.crons.view("work", "a").events.filter(({ detail }) => detail === `Message ${ids[2]}`);
-    expect(events.map(({ kind }) => kind)).toEqual(["answered", "delivered", "dispatching"]);
+    expect(read(path, (db) => db.query("SELECT status FROM cron_runs WHERE message = ?").get(ids[2]!))).toEqual({ status: "delivered" });
   } finally { store.close(); }
 
   const after = dump(path);
@@ -230,28 +234,28 @@ test("v0.17 refuses the upgraded database in plain words: as it opens and at a s
   expect(coreVersion(path)).toBe(2);
 });
 
-test("a listener that fails never rolls the status change back: nothing of its own is written, and reconcile catches the run up", () => {
+test("a listener that fails never rolls the status change back: nothing of its own is written, and reconcile catches the run up", async () => {
   const path = join(tempDir(), "household.db");
-  const store = new SqliteStore(path);
-  try {
-    const cron = store.crons.fire(store.crons.create("work", "a", TASK, START), START + 60_000)!;
-    store.setStatus(cron.id, "dispatching");
-    const before = dump(path);
-    // The task's events refuse every write: its listener throws as it adds the event, after it moved the run.
-    const db = new Database(path);
-    db.run("CREATE TRIGGER no_events BEFORE INSERT ON cron_events BEGIN SELECT RAISE(ABORT, 'disk full'); END");
-    expect(store.setStatus(cron.id, "delivered", "dispatching")).toBe(true);
-    expect(store.unfinished("work", "a")[0]!.status).toBe("delivered");
-    const after = dump(path);
-    expect({ ...after, messages: before.messages }).toEqual(before);
-    // Its events writable again: the next check catches the run up, once, saying so.
-    db.run("DROP TRIGGER no_events");
-    db.close();
-    expect(store.crons.reconcile()).toBe(1);
-    expect(store.crons.reconcile()).toBe(0);
-    expect(cronState(store).runs[0]).toMatchObject({ status: "delivered", delivered: T });
-    expect(cronState(store).events.at(-1)).toEqual({ kind: "delivered", detail: `Message ${cron.id} (caught up)`, at: T });
-  } finally { store.close(); }
+  const { kit, store, cron } = await seeded(path);
+  store.setStatus(cron.id, "dispatching");
+  const before = dump(path);
+  // The task's events refuse every write: its listener throws as it adds the event, after it moved the run.
+  const db = new Database(path);
+  db.run("CREATE TRIGGER no_events BEFORE INSERT ON cron_events BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  expect(store.setStatus(cron.id, "delivered", "dispatching")).toBe(true);
+  expect(store.unfinished("work", "a")[0]!.status).toBe("delivered");
+  const after = dump(path);
+  expect({ ...after, messages: before.messages }).toEqual(before);
+  // Its listener failing makes the plugin not work fully; it goes on.
+  expect(kit.host.list().find((each) => each.id === "cron")!.state).toBe("degraded");
+  // Its events writable again: the next check (once a minute) catches the run up, once, saying so.
+  db.run("DROP TRIGGER no_events");
+  db.close();
+  kit.tick(60_000);
+  expect((await cronState(kit)).runs[0]).toMatchObject({ status: "delivered", delivered: T });
+  expect((await cronState(kit)).events.at(-1)).toEqual({ kind: "delivered", detail: `Message ${cron.id} (caught up)`, at: T });
+  kit.tick(60_000);
+  expect((await cronState(kit)).events.filter((each) => each.kind === "delivered")).toHaveLength(1);
 });
 
 test("status listeners hear their own origin's changes only, in the order they were registered", () => {

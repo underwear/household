@@ -7,10 +7,10 @@ import { isPetLogSource, PET_LOG_SOURCES, type PetLogView } from "../app/pet-log
 import type { ChatWatchStartView, ChatWatchView, HouseView, KeyView, SecretView } from "../app/web-views";
 import { keptVmLine, outcomeLine, type KeptVm } from "../app/deletions";
 import type { WriteView } from "../app/web-views";
-import { runOutcome, type CronJob, type CronRun } from "../core/cron";
 import { credentialDates } from "../core/credentials";
 import { HouseholdError } from "../core/errors";
 import type { MemoryEntry, MemoryPage } from "../plugins/memory/api-types.ts";
+import type { CronJob, CronView } from "../plugins/cron/api-types.ts";
 import { storageRows, type MetricSample } from "../core/metrics";
 import { petResources, type PetResources, type WorkspaceBudget } from "../core/resources";
 import { pausedWords } from "../core/resource-state";
@@ -70,6 +70,9 @@ export const MORE_USAGE = `  house workspace show <workspace>             a work
                                  schedule a prompt (from stdin without --text), in the Household timezone
   house bot tasks set <workspace> <bot> <id> [--name <name>] [--at <time> | --cron <expression>] [--text <prompt>]
   house bot tasks rm <workspace> <bot> <id>
+  house bot previews <workspace> <bot> [--close <id>]
+                                 its HTTP previews (each link, waiting for you or open, until when); with --close,
+                                 close one, or cancel its card (the app in its VM keeps running)
   house bot memory <workspace> <bot> [--grep <words>] [--deleted]  its memory keys, each with the start of its value
   house bot memory get|set|rm <workspace> <bot> <key> [--value <text>]
                                  one entry: show it, write it (from stdin without --value), delete it
@@ -96,6 +99,7 @@ export interface MoreValues {
   cron?: string;
   text?: string;
   grep?: string;
+  close?: string;
   deleted?: boolean;
   source?: string;
   lines?: string;
@@ -359,13 +363,45 @@ async function showEnvironment(paths: Paths, house: string, pet: string): Promis
 const timeIn = (at: string, timezone: string) =>
   new Intl.DateTimeFormat("sv-SE", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(at));
 
+/** A bot's scheduled tasks under its API path: the scheduled tasks plugin's. */
+const tasksAt = (bot: string) => `${bot}/plugins/cron/tasks`;
+
 async function showTasks(paths: Paths, house: string, pet: string): Promise<void> {
-  const view = await api<{ timezone: string; jobs: CronJob[]; runs: CronRun[] }>(paths, "GET", `${petPath(house, pet)}/crons`);
+  const view = await api<CronView>(paths, "GET", tasksAt(petPath(house, pet)));
+  if (view.paused === "switch") say(`Scheduled tasks are off in workspace ${house}: these tasks wait, and each one due fires once, late, when it is on again (house features ${house} cron=on)`);
   const live = view.jobs.filter((job) => job.state !== "deleted");
   if (live.length === 0) say("no scheduled tasks");
   for (const job of live) say(`${job.id}  ${job.state.padEnd(9)}  ${job.cron ? `cron ${job.cron}` : `at ${job.localAt ?? job.at}`}  ${job.name}`);
   if (view.runs.length) say(`\nrecent runs (${view.timezone}):`);
-  for (const run of view.runs.slice(0, 10)) say(`  ${timeIn(run.queued, view.timezone)}  ${runOutcome(run).label.padEnd(19)}  ${run.name}${run.error ? `  (${run.error})` : ""}`);
+  for (const run of view.runs.slice(0, 10)) say(`  ${timeIn(run.queued, view.timezone)}  ${run.outcome.label.padEnd(19)}  ${run.name}${run.error ? `  (${run.error})` : ""}`);
+}
+
+/** A bot's HTTP preview as core's `/api/houses/:h/pets/:p/previews` gives it. */
+interface PreviewRow { id: string; port: number; title: string; status: "pending" | "opening" | "active"; url?: string; expires_at?: string }
+
+/** A preview's state in the owner's words, as the admin's Previews show it. */
+function previewState(row: PreviewRow, now: number): string {
+  if (row.status === "pending") return "waiting for you in the chat";
+  if (row.status === "opening") return "opening";
+  return `open, ${Math.max(0, Math.ceil((Date.parse(row.expires_at ?? "") - now) / 60_000))} min left`;
+}
+
+/**
+ * `house bot previews`: the bot's HTTP previews, through core's route (the admin's Previews read the same), whether the
+ * HTTP previews plugin is on or not; `--close <id>` closes one (or cancels its card), as the admin's Close does.
+ */
+async function previews(paths: Paths, house: string, pet: string, values: MoreValues): Promise<void> {
+  const at = `${petPath(house, pet)}/previews`;
+  if (values.close !== undefined) {
+    await api(paths, "DELETE", `${at}/${enc(values.close)}`);
+    say(`preview ${values.close} of ${house}/${pet} closed; the app in its VM keeps running`);
+    return;
+  }
+  const rows = await api<PreviewRow[]>(paths, "GET", at);
+  if (values.json) { sayJson(rows); return; }
+  if (rows.length === 0) say("no previews");
+  const now = Date.now();
+  for (const row of rows) say(`${row.id}  ${previewState(row, now)}  port ${row.port}  ${row.title}${row.url ? `  ${row.url}` : ""}`);
 }
 
 /** A bot's memory under its API path: the memory plugin's notes. */
@@ -621,15 +657,15 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
   if (verb === "tasks" && rest.length === 0) return showTasks(paths, house, pet).then(() => true);
   if (verb === "tasks" && sub === "add" && subRest.length === 0) {
     if (!values.name || (!values.at && !values.cron)) throw new UsageError("a task needs --name and --at or --cron");
-    const job = await api<CronJob>(paths, "POST", `${subAt}/crons`, { name: values.name, body: values.text ?? (await textFrom(undefined)), ...(values.at ? { at: values.at } : {}), ...(values.cron ? { cron: values.cron } : {}) });
+    const job = await api<CronJob>(paths, "POST", tasksAt(subAt), { name: values.name, body: values.text ?? (await textFrom(undefined)), ...(values.at ? { at: values.at } : {}), ...(values.cron ? { cron: values.cron } : {}) });
     say(`task ${job.id} scheduled: ${job.cron ? `cron ${job.cron}` : `at ${job.localAt ?? job.at}`}`);
     return true;
   }
   if (verb === "tasks" && (sub === "set" || sub === "rm") && subRest.length === 1) {
-    const view = await api<{ jobs: CronJob[] }>(paths, "GET", `${subAt}/crons`);
+    const view = await api<CronView>(paths, "GET", tasksAt(subAt));
     const job = view.jobs.find((each) => each.id === subRest[0]);
     if (!job) throw new HouseholdError(`no task '${subRest[0]}' of ${subHouse}/${subPet}`);
-    const path = `${subAt}/crons/${enc(job.id)}`;
+    const path = `${tasksAt(subAt)}/${enc(job.id)}`;
     if (sub === "rm") {
       await api(paths, "DELETE", path, { revision: job.revision });
       say(`task ${job.id} deleted`);
@@ -640,6 +676,7 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
     say(`task ${job.id} changed`);
     return true;
   }
+  if (verb === "previews" && rest.length === 0) return previews(paths, house, pet, values).then(() => true);
   if (verb === "memory" && rest.length === 0) {
     const query = new URLSearchParams({ ...(values.grep ? { query: values.grep } : {}), ...(values.deleted ? { deleted: "true" } : {}) });
     const page = await api<MemoryPage>(paths, "GET", `${memoryAt(at)}?${query}`);

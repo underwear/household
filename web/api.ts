@@ -26,7 +26,7 @@ import type { InstructionFile } from "../src/infra/pet-instructions";
 export type { InstructionFile };
 import type { MemoryEntry, MemoryPage, MemorySummary } from "../src/plugins/memory/api-types.ts";
 export type { MemoryEntry, MemoryPage, MemorySummary };
-import type { CronFields, CronJob, CronView } from "../src/core/cron";
+import type { CronFields, CronJob, CronView } from "../src/plugins/cron/api-types.ts";
 export type { CronFields, CronJob, CronView };
 import type { BuiltinSkill, SkillEntry, SkillFile } from "../src/infra/house-skills";
 export type { BuiltinSkill, SkillEntry, SkillFile };
@@ -187,6 +187,8 @@ export async function call<T>(method: string, path: string, body?: unknown, sign
 
 const housePath = (name: string) => `/api/houses/${encodeURIComponent(name)}`;
 const under = (house: string, what: string, id: string) => `${housePath(house)}/${what}/${encodeURIComponent(id)}`;
+/** A bot's scheduled tasks in the API: the scheduled tasks plugin's, under the bot's own path. */
+const tasksPath = (house: string, pet: string) => `${under(house, "pets", pet)}/plugins/cron/tasks`;
 /** A bot's memory in the API: the memory plugin's notes, under the bot's own path. */
 const memoryPath = (house: string, pet: string) => `${under(house, "pets", pet)}/plugins/memory/entries`;
 const chatPath = (house: string, pet: string) => `${under(house, "pets", pet)}/chat`;
@@ -243,10 +245,11 @@ export const api = {
   saveMemory: (house:string,pet:string,key:string,value:string,revision:number)=>call<MemoryEntry>("PUT",memoryPath(house,pet),{key,value,revision}),
   deleteMemory: (house:string,pet:string,key:string,revision:number)=>call<MemoryEntry>("DELETE",memoryPath(house,pet),{key,revision}),
   memoryHistory: (house:string,pet:string,key:string,before?:number)=>call<MemoryEntry[]>("GET",`${memoryPath(house,pet)}/${encodeURIComponent(key)}/history${before===undefined?"":`?before=${before}`}`),
-  crons: (house: string, pet: string) => call<CronView>("GET", `${under(house, "pets", pet)}/crons`),
-  createCron: (house: string, pet: string, fields: CronFields) => call<CronJob>("POST", `${under(house, "pets", pet)}/crons`, fields),
-  updateCron: (house: string, pet: string, id: string, revision: number, fields: CronFields) => call<CronJob>("PUT", `${under(house, "pets", pet)}/crons/${encodeURIComponent(id)}`, {...fields, revision}),
-  deleteCron: (house: string, pet: string, id: string, revision: number) => call<CronJob>("DELETE", `${under(house, "pets", pet)}/crons/${encodeURIComponent(id)}`, {revision}),
+  // A bot's scheduled tasks: the scheduled tasks plugin's routes (its old paths answer too, for one release).
+  crons: (house: string, pet: string) => call<CronView>("GET", tasksPath(house, pet)),
+  createCron: (house: string, pet: string, fields: CronFields) => call<CronJob>("POST", tasksPath(house, pet), fields),
+  updateCron: (house: string, pet: string, id: string, revision: number, fields: CronFields) => call<CronJob>("PUT", `${tasksPath(house, pet)}/${encodeURIComponent(id)}`, {...fields, revision}),
+  deleteCron: (house: string, pet: string, id: string, revision: number) => call<CronJob>("DELETE", `${tasksPath(house, pet)}/${encodeURIComponent(id)}`, {revision}),
   petSkills: (house: string, pet: string) => call<{ path: string; entries: SkillEntry[] }>("GET", `${under(house, "pets", pet)}/skills`),
   petSkillFile: (house: string, pet: string, path: string) => call<SkillFile>("GET", `${under(house, "pets", pet)}/skills/file?path=${encodeURIComponent(path)}`),
   saveBotSkillFile: (house: string, pet: string, path: string, content: string, revision: string | null) => call<SkillFile>("PUT", `${under(house, "pets", pet)}/skills/file`, { path, content, revision }),

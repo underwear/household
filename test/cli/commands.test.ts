@@ -78,14 +78,14 @@ test("environment scripts and instructions from a file; an empty script removes 
 test("tasks are changed and removed at their current revision; the API's errors are the command's", async () => {
   const job = { id: "j1", name: "Digest", body: "Summarize", at: "2026-11-07T08:00:00.000Z", localAt: "2026-11-07T09:00", cron: "0 9 * * *", revision: 4, state: "scheduled" };
   const { paths, calls } = await daemon({
-    "GET /api/houses/work/pets/sibling/crons": { body: { timezone: "Europe/Madrid", jobs: [job], runs: [] } },
+    "GET /api/houses/work/pets/sibling/plugins/cron/tasks": { body: { timezone: "Europe/Madrid", jobs: [job], runs: [] } },
     "PUT /api/timezone": { status: 400, body: { error: "Expected an IANA timezone" } },
   });
   await runMore(paths, "pet", ["tasks", "set", "work", "sibling", "j1"], { text: "Summarize the day" });
   await runMore(paths, "pet", ["tasks", "rm", "work", "sibling", "j1"], {});
   expect(calls.filter((call) => call.method !== "GET")).toEqual([
-    { method: "PUT", path: "/api/houses/work/pets/sibling/crons/j1", body: { name: "Digest", body: "Summarize the day", cron: "0 9 * * *", revision: 4 } },
-    { method: "DELETE", path: "/api/houses/work/pets/sibling/crons/j1", body: { revision: 4 } },
+    { method: "PUT", path: "/api/houses/work/pets/sibling/plugins/cron/tasks/j1", body: { name: "Digest", body: "Summarize the day", cron: "0 9 * * *", revision: 4 } },
+    { method: "DELETE", path: "/api/houses/work/pets/sibling/plugins/cron/tasks/j1", body: { revision: 4 } },
   ]);
   await expect(runMore(paths, "timezone", ["Mars/Base"], {})).rejects.toThrow("Expected an IANA timezone");
   await expect(runMore(paths, "pet", ["tasks", "rm", "work", "sibling", "nope"], {})).rejects.toThrow("no task 'nope'");
@@ -218,10 +218,18 @@ test("house bot show says the room left in the home only of the VM's current boo
 
 test("a task's recent runs are in the timezone their header names", async () => {
   const { paths, said } = await daemon({
-    "GET /api/houses/work/pets/sibling/crons": { body: { timezone: "Europe/Madrid", jobs: [], runs: [{ id: 1, job: "j1", name: "Digest", body: "", scheduled: "2026-12-19T00:04:00.000Z", queued: "2026-12-19T00:04:00.450Z", message: 3, status: "answered", started: null, delivered: null, error: null }, { id: 2, job: "j1", name: "Digest", body: "", scheduled: "2026-12-18T00:04:00.000Z", queued: "2026-12-18T00:04:00.450Z", message: 2, status: "answered", started: null, delivered: null, error: "household.reply failed" }] } },
+    "GET /api/houses/work/pets/sibling/plugins/cron/tasks": { body: { timezone: "Europe/Madrid", jobs: [], runs: [{ id: 1, job: "j1", name: "Digest", body: "", scheduled: "2026-12-19T00:04:00.000Z", queued: "2026-12-19T00:04:00.450Z", message: 3, status: "answered", started: null, delivered: null, error: null, outcome: { label: "Done", tone: "idle" } }, { id: 2, job: "j1", name: "Digest", body: "", scheduled: "2026-12-18T00:04:00.000Z", queued: "2026-12-18T00:04:00.450Z", message: 2, status: "answered", started: null, delivered: null, error: "household.reply failed", outcome: { label: "Done, a step failed", tone: "danger" } }] } },
   });
   await runMore(paths, "bot", ["tasks", "work", "sibling"], {});
   expect(said).toEqual(["no scheduled tasks", "\nrecent runs (Europe/Madrid):", "  2026-12-19 01:04  Done                 Digest", "  2026-12-18 01:04  Done, a step failed  Digest  (household.reply failed)"]);
+});
+
+test("tasks of a workspace with Scheduled tasks switched off: said first (Opus minor 2)", async () => {
+  const { paths, said } = await daemon({
+    "GET /api/houses/work/pets/sibling/plugins/cron/tasks": { body: { timezone: "UTC", paused: "switch", jobs: [], runs: [] } },
+  });
+  await runMore(paths, "bot", ["tasks", "work", "sibling"], {});
+  expect(said).toEqual(["Scheduled tasks are off in workspace work: these tasks wait, and each one due fires once, late, when it is on again (house features work cron=on)", "no scheduled tasks"]);
 });
 
 test("house channel chats: the groups a channel's bot sees, from the daemon's one route, the list ended once printed", async () => {
@@ -283,4 +291,28 @@ test("house channel set takes a new token as a secret (--token -), never its val
     { method: "PATCH", path: "/api/houses/work/channels/100200300", body: { note: "rotated", token: "4242:new-token" } },
     { method: "PATCH", path: "/api/houses/work/channels/TTEST%3ADONE", body: { appToken: "xapp-new" } },
   ]);
+});
+
+test("`house bot previews` lists a bot's previews through core's route, as the admin's Previews do, and --close closes one there", async () => {
+  const at = "/api/houses/work/pets/sibling/previews";
+  const expires = new Date(Date.now() + 9.5 * 60_000).toISOString();
+  const rows = [
+    { house: "work", pet: "sibling", id: "p-1", port: 3000, title: "Website draft", status: "active", requested_at: "2026-12-26T10:00:00Z", url: "http://127.0.0.1:43210", expires_at: expires },
+    { house: "work", pet: "sibling", id: "p-2", port: 5173, title: "Docs", status: "pending", requested_at: "2026-12-26T10:01:00Z" },
+  ];
+  const { paths, calls, said } = await daemon({ [`GET ${at}`]: { body: rows }, [`DELETE ${at}/p-2`]: { body: { ok: true } } });
+  expect(await runMore(paths, "bot", ["previews", "work", "sibling"], {})).toBe(true);
+  expect(said).toEqual(["p-1  open, 10 min left  port 3000  Website draft  http://127.0.0.1:43210", "p-2  waiting for you in the chat  port 5173  Docs"]);
+  said.length = 0;
+  await runMore(paths, "bot", ["previews", "work", "sibling"], { json: true });
+  expect(JSON.parse(said.join("\n"))).toEqual(rows);
+  said.length = 0;
+  await runMore(paths, "bot", ["previews", "work", "sibling"], { close: "p-2" });
+  expect(calls.at(-1)).toEqual({ method: "DELETE", path: `${at}/p-2` });
+  expect(said).toEqual(["preview p-2 of work/sibling closed; the app in its VM keeps running"]);
+  // None open: said so. One unknown: core's words.
+  const none = await daemon({ [`GET ${at}`]: { body: [] }, [`DELETE ${at}/p-9`]: { status: 400, body: { error: "Unknown preview for this bot" } } });
+  await runMore(none.paths, "bot", ["previews", "work", "sibling"], {});
+  expect(none.said).toEqual(["no previews"]);
+  await expect(runMore(none.paths, "bot", ["previews", "work", "sibling"], { close: "p-9" })).rejects.toThrow("Unknown preview for this bot");
 });

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { MessageCircle, KeyRound, Gauge, AppWindow, Compass, BookOpen, Archive, ChevronDown, Globe, Building2, LayoutDashboard, LayoutList, LogOut, Menu, Plus, MessagesSquare, Moon, Bot, Settings, SlidersHorizontal, Stamp, Sun, Pickaxe, X, HardDrive, type LucideIcon } from "lucide-react";
 import type { WorkspaceView, MeView } from "../api";
-import { houseFeatures } from "../../src/core/house-features";
+import { houseFeatures, previewSwitch } from "../../src/core/house-features";
 import { pausedWords } from "../../src/core/resource-state";
 import { workspacePath, isCurrent, botPath, approvalsPath, type WorkspaceTab } from "../router";
 import type { Theme } from "../theme";
@@ -38,7 +38,7 @@ const houseNav = (house: string, view?: WorkspaceView, waiting?: number): NavEnt
     { label: "Shared Skills", icon: BookOpen, path: workspacePath(house, "skills") },
     ...(on.sideworkers ? [{ label: "Sideworkers", icon: Pickaxe, path: workspacePath(house, "sideworkers") }] : []),
     ...(on.scouts ? [{ label: "Scouts", icon: Compass, path: workspacePath(house, "scouts"), also: [workspacePath(house, "capabilities")] }] : []),
-    ...(on.preview ? [{ label: "Previews", icon: AppWindow, path: workspacePath(house, "previews") }] : []),
+    ...(previewSwitch(view ?? {}) ? [{ label: "Previews", icon: AppWindow, path: workspacePath(house, "previews") }] : []),
     { label: "Network", icon: Globe, path: workspacePath(house, "network") },
     { label: "Resources", icon: Gauge, path: workspacePath(house, "resources") },
     { label: "Secrets", icon: KeyRound, path: workspacePath(house, "secrets") },

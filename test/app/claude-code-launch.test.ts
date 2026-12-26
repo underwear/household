@@ -15,7 +15,9 @@ import { FakeRuntime } from "./fake-runtime";
  * byte-equality"): for each way a Claude bot's launch differs (its key's kind, a sign-in with and without the account's
  * connectors, model, effort, mode, settings, a scout, a sideworker), its VM's environment, labels (the launch and env
  * hashes, its placement) and mounts equal the fixture, which was written from the release before the move, when Claude
- * Code was core's own adapter. Nothing real: a fake runtime, no VM booted.
+ * Code was core's own adapter. Recorded again once P5.4 moved the instructions' Schedules section into the cron plugin
+ * (its prompt, given through the plugin host, which this plane alone doesn't run): that section and the hashes that
+ * cover it were the only difference, every launch otherwise equal. Nothing real: a fake runtime, no VM booted.
  */
 
 const FIXTURE = join(import.meta.dir, "..", "fixtures", "claude-code-launch.json");

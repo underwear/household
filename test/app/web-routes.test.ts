@@ -13,7 +13,7 @@ import { pluginOwnerApi } from "../../src/app/plugin-routes";
 import { LEGACY_GRANTS } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
 import { memoryHost } from "./memory-plugin";
-import { Crons } from "../../src/app/crons";
+import { cronKit, World } from "../plugins/cron-kit";
 import { HouseSkills, PetSkills } from "../../src/infra/house-skills";
 import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
 import { afterEach, expect, test } from "bun:test";
@@ -95,7 +95,7 @@ const CONFIG =
   `# my household\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work: # the rich house\n    network:\n      allow: [github.com] # keep me\n    pets:\n      sibling:\n        key: claude\n` +
   `    people: {owners: {telegram: [100200300]}}\n    channels:\n      - {kind: telegram-private, name: DM, token: "${BOT}", chat: 100200300, pets: [sibling]}\n`;
 
-function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests"], modelCatalog?: WebRoutesDeps["modelCatalog"], environment?: (store: ConfigStore) => PetEnvironment, terminalSnapshot?: WebRoutesDeps["terminalSnapshot"], crons?: Crons, ownerApi?: WebRoutesDeps["pluginOwnerApi"], monitoring?: WebRoutesDeps["monitoring"], sideworkers?: WebRoutesDeps["sideworkers"], onboarding?: (store: ConfigStore, telegramApi: string) => Onboarding, currentBoot?: WebRoutesDeps["currentBoot"], more?: (telegramApi: string, store: ConfigStore) => Partial<WebRoutesDeps>) {
+function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests"], modelCatalog?: WebRoutesDeps["modelCatalog"], environment?: (store: ConfigStore) => PetEnvironment, terminalSnapshot?: WebRoutesDeps["terminalSnapshot"], _scheduler?: undefined, ownerApi?: WebRoutesDeps["pluginOwnerApi"], monitoring?: WebRoutesDeps["monitoring"], sideworkers?: WebRoutesDeps["sideworkers"], onboarding?: (store: ConfigStore, telegramApi: string) => Onboarding, currentBoot?: WebRoutesDeps["currentBoot"], more?: (telegramApi: string, store: ConfigStore) => Partial<WebRoutesDeps>) {
   const dir = tempDir();
   const telegram = fakeTelegram(BOT, BOT_NEW, OTHER_BOT);
   servers.push({ stop: async () => telegram.stop() });
@@ -147,7 +147,6 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       sideworkers,
       monitoring,
       currentBoot,
-      crons,
       ...(ownerApi ? { pluginOwnerApi: ownerApi } : {}),
       instructions: guardedHomes(new HomeAccess(new HomeLocks(), () => undefined, async () => {}), async () => {}, new PetInstructions(join(dir, "homes")), new PetSkills(join(dir, "homes"))).instructions,
       skills: new HouseSkills(join(dir, "house-skills")),
@@ -974,22 +973,21 @@ test("the built-in skills listed are the ones VMs get (the assembled folder's), 
   expect(listed.map((entry) => entry.path)).toEqual(["review", "review/SKILL.md"]);
 });
 
-test("per-pet scheduled tasks require web auth and validate revisions and schedules", async () => {
-  const db=new SqliteStore(":memory:");
-  const crons=new Crons(db.crons,{acceptScheduled:()=>{}},(house,pet)=>house==="work"&&pet==="sibling",()=>{});
-  const {call,signIn,applied}=setup(CONFIG,undefined,undefined,undefined,undefined,crons);
-  const path="/api/houses/work/pets/sibling/crons";
-  const fields={name:"Reminder",body:"Check status",at:new Date(Date.now()+3600_000).toISOString().slice(0,-1)};
-  expect((await call("POST",path,fields)).status).toBe(401);
-  await signIn();
-  const response=await call("POST",path,fields);expect(response.status).toBe(201);const job=await response.json();
-  expect((await call("GET","/api/houses/work/pets/other/crons")).status).toBe(404);
-  expect((await call("POST",path,{...fields,at:"yesterday"})).status).toBe(400);
-  expect((await call("PUT",`${path}/${job.id}`,{...fields,revision:99})).status).toBe(409);
-  expect((await call("PUT",`${path}/${job.id}`,{name:"Daily",body:"Check",cron:"0 9 * * *",revision:1})).status).toBe(200);
-  expect((await call("DELETE",`${path}/${job.id}`,{revision:2})).status).toBe(200);
-  const view=await (await call("GET",path)).json();expect(view.jobs[0].state).toBe("deleted");expect(view.events).toHaveLength(3);
-  expect(applied).toHaveLength(0);db.close();
+test("per-pet scheduled tasks (the scheduled tasks plugin's routes, and their old paths) require web auth and validate revisions and schedules", async () => {
+  const kit=cronKit({world:new World([{house:"work",pet:"sibling"}])});await kit.start();
+  const {call,signIn,applied}=setup(CONFIG,undefined,undefined,undefined,undefined,undefined,kit.owner);
+  for (const path of ["/api/houses/work/pets/sibling/plugins/cron/tasks","/api/houses/work/pets/sibling/crons"]) {
+    const fields={name:"Reminder",body:"Check status",at:new Date(kit.clock.now+3600_000).toISOString().slice(0,-1)};
+    if (path.endsWith("tasks")) { expect((await call("POST",path,fields)).status).toBe(401); await signIn(); }
+    const response=await call("POST",path,fields);expect(response.status).toBe(201);const job=await response.json();
+    expect((await call("GET",path.replace("sibling","other"))).status).toBe(404);
+    expect((await call("POST",path,{...fields,at:"yesterday"})).status).toBe(400);
+    expect((await call("PUT",`${path}/${job.id}`,{...fields,revision:99})).status).toBe(409);
+    expect((await call("PUT",`${path}/${job.id}`,{name:"Daily",body:"Check",cron:"0 9 * * *",revision:1})).status).toBe(200);
+    expect((await call("DELETE",`${path}/${job.id}`,{revision:2})).status).toBe(200);
+    const view=await (await call("GET",path)).json();expect(view.jobs.find((each:{id:string})=>each.id===job.id).state).toBe("deleted");
+  }
+  expect(applied).toHaveLength(0);
 });
 
 test("Household timezone is a global setting, validated and applied once", async()=>{
@@ -1342,8 +1340,9 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect((await env.call("GET", "/api/features")).status).toBe(401);
   await env.signIn();
   const listed = await (await env.call("GET", "/api/features")).json() as { name: string; plugin?: string }[];
-  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "preview", "notes"]);
-  expect(listed.at(-1)).toEqual(contributed[0]!);
+  // Then the switch Household keeps reading though a plugin brings it (`preview`), its plugin not on here.
+  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "notes", "preview"]);
+  expect(listed.at(-2)).toEqual(contributed[0]!);
   const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
   expect((await house()).features).toMatchObject({ notes: true, sideworkers: true });
   const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
@@ -1358,6 +1357,20 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect((await refused.json()).error).toContain('Unrecognized key: "notes"');
   expect((await house()).features).not.toHaveProperty("notes");
   expect((await env.store.load()).houses[0]!.features).toMatchObject({ notes: false });
+});
+
+test("a preview switch an override describes as on by default: an unset workspace still reads off everywhere, and saving another switch writes it off, as core reads it", async () => {
+  const override = [{ name: "preview", label: "HTTP previews", description: "An override's words.", default: true, plugin: "preview", botsOnly: true as const }];
+  const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ features: new FeatureRegistry(() => override) }));
+  await env.signIn();
+  const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
+  expect((await env.store.load()).houses[0]!.features?.preview).toBeUndefined();
+  const before = await house();
+  expect(before.features!.preview).toBe(false);
+  expect(((await (await env.call("GET", "/api/features")).json()) as { name: string; default: boolean }[]).find((feature) => feature.name === "preview")!.default).toBe(false);
+  // `house features <ws> scouts=on` and the admin send the whole map back: preview goes as core reads it, off.
+  expect((await env.call("PUT", "/api/houses/work/features", { features: { ...before.features!, scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
+  expect((await env.store.load()).houses[0]!.features).toMatchObject({ scouts: true, preview: false });
 });
 
 test("Slack onboarding requires a session and rejects invalid credentials without changing config", async () => {
@@ -1884,6 +1897,41 @@ test("a write answers once its reload is done, or after a short wait that it is 
   const answer = await env.call("POST", "/api/houses", { name: "slow" });
   expect(answer.status).toBe(201);
   expect(await answer.json()).toMatchObject({ applying: true, house: { name: "slow" } });
+  release();
+});
+
+test("a features save answers how many of the workspace's previews the reload applying it closed, as that reload counted them; while still applying, nothing", async () => {
+  // The reload's own count, per workspace (`Previews.reconcile`, as the daemon's job adds it up); its bots' status slow.
+  let counts = new Map([["work", 1], ["home", 3]]);
+  let gate: Promise<void> = Promise.resolve();
+  let statusGate: Promise<void> = Promise.resolve();
+  let applies = 0, statusAsked = 0;
+  const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({
+    apply: async () => { await gate; applies++; return { previewsClosed: counts }; },
+    petStates: async () => { statusAsked++; await statusGate; return []; },
+  }));
+  await env.signIn();
+  const save = async (preview = { bindAddress: "127.0.0.1", publicHost: "localhost" }) => (await env.call("PUT", "/api/houses/work/features", { features: {}, preview })).json() as Promise<Record<string, unknown>>;
+  expect(await save()).toMatchObject({ previews: { closed: 1 } }); // this workspace's, never another's
+  // A slow status lookup after the reload changes nothing of what the reload counted.
+  let releaseStatus!: () => void;
+  statusGate = new Promise<void>((resolve) => { releaseStatus = resolve; });
+  const [appliedBefore, askedBefore] = [applies, statusAsked];
+  const slow = save();
+  while (applies === appliedBefore || statusAsked === askedBefore) await Bun.sleep(1); // its reload done, its view's status asked
+  counts = new Map(); // a later reload's count is not this one's
+  releaseStatus();
+  expect(await slow).toMatchObject({ previews: { closed: 1 } });
+  expect(await save()).toMatchObject({ previews: { closed: 0 } });
+  // Still applying (a bot starting holds the reload): nothing said of previews, a repeated save while the first waits likewise.
+  let release!: () => void;
+  gate = new Promise<void>((resolve) => { release = resolve; });
+  const first = await save({ bindAddress: "127.0.0.1", publicHost: "mac-mini.local" });
+  expect(first).toMatchObject({ applying: true });
+  expect(first).not.toHaveProperty("previews");
+  const second = await save({ bindAddress: "127.0.0.1", publicHost: "mac-mini.local" });
+  expect(second).toMatchObject({ applying: true });
+  expect(second).not.toHaveProperty("previews");
   release();
 });
 

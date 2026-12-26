@@ -28,7 +28,8 @@ import { Revocations } from "../../src/app/revocations";
  * helper service knew was answered as a bot, and both got the bot's 39 tools that need no binding or feature of
  * their own. A sign-in VM runs Claude Code's `auth login` and `auth status` only, with no MCP server, so it needs none.
  * Google's three tools come after Household's own since Google is a plugin (P4.7: core's frame makes them, in its words
- * with Google's notes), before the other plugins' tools. `PIN_TOOLS=1 bun test <this file>` writes the file again from
+ * with Google's notes), before the other plugins' tools. The `cron_*` tools come with the plugins' since scheduled tasks
+ * are a plugin (P5.4: in id order, before memory's), their descriptors unchanged. `PIN_TOOLS=1 bun test <this file>` writes the file again from
  * what the daemon answers now: only for a change that means to change a list.
  */
 const BASELINE_FILE = join(import.meta.dir, "fixtures", "tools-list-head.json");
@@ -148,16 +149,16 @@ test("the profile is asked first: a tool's own condition is never asked for a ca
     [["work", "sibling"], ["work", "sw-one"], [UTILITY_SUBJECT, "u-1"]].map(([house, pet]) => ({ house: house!, pet: pet!, placement: placements[pet!], sha256: `digest-${pet}` })));
   const events: string[] = [];
   const routes = agentRoutes({ delivery: { onPayload: async (_house, pet) => { events.push(pet); return { taken: true }; } },
-    profileOfCaller: (caller) => directory.profileOfCaller(caller), providers: [{ id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) }, { id: "test", tools: () => [tool("cron_list"), tool("memory_get")] }] });
+    profileOfCaller: (caller) => directory.profileOfCaller(caller), providers: [{ id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) }, { id: "test", tools: () => [tool("environment_update"), tool("memory_get")] }] });
   const rpc = async (house: string, pet: string, body: object) => (await (await routes({ house, pet, placement: placements[pet], generation: `digest-${pet}` } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...body }) }))).json()) as { result?: { tools: Tools }; error?: { code: number } };
   const listed = async (house: string, pet: string) => (await rpc(house, pet, { method: "tools/list" })).result!.tools.map((each) => each.name);
-  expect(await listed("work", "sibling")).toEqual(["reply", "react", "history", "cron_list", "memory_get"]);
+  expect(await listed("work", "sibling")).toEqual(["reply", "react", "history", "environment_update", "memory_get"]);
   expect(await listed("work", "sw-one")).toEqual(["reply", "react", "history", "memory_get"]);
   for (const [house, pet] of [["work", "ghost"], [UTILITY_SUBJECT, "u-1"], ["home", "sibling"]] as const) {
     expect(await listed(house, pet)).toEqual([]);
     expect((await rpc(house, pet, { method: "tools/call", params: { name: "memory_get", arguments: {} } })).error?.code).toBe(unknownTool);
   }
-  expect((await rpc("work", "sw-one", { method: "tools/call", params: { name: "cron_list", arguments: {} } })).error?.code).toBe(unknownTool);
+  expect((await rpc("work", "sw-one", { method: "tools/call", params: { name: "environment_update", arguments: {} } })).error?.code).toBe(unknownTool);
   // A tool gets the caller's identity alone, not the placement it was authorized by.
   expect((await rpc("work", "sibling", { method: "tools/call", params: { name: "memory_get", arguments: {} } })) as unknown).toMatchObject({ result: { content: [{ text: '{"house":"work","pet":"sibling"}' }] } });
   // Hook events: taken from a caller with a profile, answered {} without acting for one without.
@@ -167,7 +168,7 @@ test("the profile is asked first: a tool's own condition is never asked for a ca
   expect(await post("home", "sibling")).toEqual({});
   expect(events).toEqual(["sibling"]);
   // Asked for the bot's two and the sideworker's one, never for a tool its profile denies or a caller with none.
-  expect([...new Set(asked)].sort()).toEqual(["sibling cron_list", "sibling memory_get", "sw-one memory_get"]);
+  expect([...new Set(asked)].sort()).toEqual(["sibling environment_update", "sibling memory_get", "sw-one memory_get"]);
 });
 
 test("a provider's workspace feature is asked after the profile and before the tool's own condition; providers list in their order", async () => {

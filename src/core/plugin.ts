@@ -27,6 +27,7 @@ export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
 export const REGISTRY_GRANTS: readonly PluginGrant[] = ["bot-turns", "inbox-delivery", "owner-requests"];
 
 /** What a plugin may ask the owner's approval for (`household.ownerRequests`, grant `owner-requests`): core carries each out. */
+// plugin-ids: core's closed list of owner-request kinds (p5-design.md §5.4), each core's service; `preview` names the kind, not the plugin.
 export const OWNER_REQUEST_KINDS = ["preview", "folder"] as const;
 export type OwnerRequestKind = (typeof OWNER_REQUEST_KINDS)[number];
 
@@ -142,6 +143,14 @@ export interface PluginLib {
    * is a `lib.userError` in the words scheduled tasks use. Its behaviour is part of the plugin API (cron-parser, pinned).
    */
   schedule: { next(cron: string, timezone: string, after: number): string; local(localAt: string, timezone: string): string };
+  /**
+   * Whether text a bot wrote, kept and given back raw later (a scheduled task's name and body), carries any tag named for
+   * Household at all (`<household…>` and its disguises, any plugin's included): Household's one guard against a forged
+   * block, which a copy would miss a disguise of.
+   */
+  carriesHouseholdTag(text: string): boolean;
+  /** `value` as one line of JSON that never holds a tag (`<` and `>` escaped), as Household writes what a bot reads back. */
+  tagFreeJson(value: unknown): string;
   /** The errors core reads by their brand (never by `instanceof`): a channel's refusals, an executor's outcomes. */
   RateLimited: typeof RateLimited;
   StatusGone: typeof StatusGone;
@@ -816,10 +825,60 @@ export interface PluginContext {
   readonly messenger?: PluginMessenger;
   /** Grant `connector`: what it may tell core of its kinds' connections (`PluginConnectors`). */
   readonly connectors?: PluginConnectors;
+  /**
+   * Registry grant `owner-requests`: the owner-request kinds its manifest names (`household.ownerRequests`), each core's
+   * (`PluginOwnerRequests`). None for a plugin without that grant.
+   */
+  readonly ownerRequests?: PluginOwnerRequests;
   /** The household as a whole, read-only, no grant: its timezone (`PluginHousehold`). */
   readonly household: PluginHousehold;
   /** Registry grant `bot-turns`, with an origin Household's registry gives it: bots' scheduled turns (`PluginTurns`). */
   readonly turns?: PluginTurns;
+}
+
+/**
+ * A preview as core keeps it and shows it (p5-design.md §3.9): of the agent that asked (`house`, `pet`; its incarnation
+ * as the relay vouched for it, when it has one), its port and title, and where it is: waiting for the owner, opening, or
+ * open at `url` until `expires_at`.
+ */
+export interface OwnerPreview {
+  house: string;
+  pet: string;
+  incarnation?: string;
+  id: string;
+  port: number;
+  title: string;
+  status: "pending" | "opening" | "active";
+  requested_at: string;
+  url?: string;
+  expires_at?: string;
+}
+
+/**
+ * Owner requests (p5-design.md §3.9, D13; registry grant `owner-requests`): host capabilities a bot asks for, which core
+ * checks, shows on its own card naming the agent that asked, and carries out only on the owner's press, with its own
+ * deadlines. Each member takes a caller handle core handed this activation for a call still running (an owner route's
+ * bot is refused: these act for an agent), and binds the agent at the relay's incarnation. Core validates every value as
+ * given (a plugin passes its tool's arguments as they came), checks the request again before the card is raised and at
+ * the press (the plugin still on in the activation that asked, the agent still the one that asked), and cancels what is
+ * waiting, and closes the previews open, as the plugin is turned off or fails. Every member refuses from the plugin's
+ * disable's first step. The plugin sees views and results only.
+ */
+export interface PluginOwnerRequests {
+  /** Kind `preview`: a port of the asking agent's own VM shown to the owner by a link, each time for 15 minutes at most. */
+  preview?: {
+    /** Asks the owner (pending at once; the agent is told the outcome); the same port asked again gives the one waiting or open. */
+    open(caller: ToolCaller, request: { port: unknown; title: unknown; reason: unknown }): OwnerPreview;
+    /** The asking agent's previews waiting or open. */
+    list(caller: ToolCaller): OwnerPreview[];
+    /** Closes one of the asking agent's previews (its connections too), or cancels its card. */
+    close(caller: ToolCaller, id: string): Promise<void>;
+  };
+  /** Kind `folder`: a folder of this computer shared with bots of the asking bot's workspace (create, update, delete). */
+  folder?: {
+    /** Asks the owner; resolves what the asking bot is told (`status`: pending, busy or refused, and its words). */
+    request(caller: ToolCaller, request: { action?: unknown; name: unknown; path?: unknown; access?: unknown; bots?: unknown; reason: unknown }): Promise<Record<string, unknown>>;
+  };
 }
 
 /**
@@ -896,6 +955,11 @@ export interface PluginTurns {
   status(ids: readonly number[]): Record<number, TurnStatus>;
   /** `listener` hears each `TurnEvent` of this plugin's origin from now on, while this activation lives. */
   on(listener: (event: TurnEvent) => void): void;
+  /**
+   * "switch" when the bot the handle names (a caller handle or a route bot handle) is in a workspace whose switch of this
+   * plugin is off: its turns wait until it is on again (what a view of its tasks says); undefined otherwise.
+   */
+  paused(handle: ToolCaller | RouteBot): "switch" | undefined;
 }
 
 /**
@@ -954,6 +1018,11 @@ export interface RouteBot {
 export interface PluginRoute {
   method: "GET" | "POST" | "PUT" | "DELETE";
   path: string;
+  /**
+   * A bot route's: "parent", answered for a sideworker's path too, handed its parent (data they share, as memory's).
+   * Without it, only a bot of the workspace's own path is answered (a sideworker's is 404).
+   */
+  helpers?: "parent";
   handle(request: Request, params: Record<string, string>, bot?: RouteBot): Promise<Response>;
 }
 
@@ -1029,7 +1098,22 @@ export interface Contributions {
    * time. There, and only there, it may `ctx.turns.adopt`; it reconciles its unfinished runs against `ctx.turns.status`
    * and starts its scheduler. Core lets its origin's held messages go once it returns. A throw fails the activation.
    */
-  turns?: { afterDrain(): void | Promise<void> };
+  turns?: {
+    afterDrain(): void | Promise<void>;
+    /**
+     * Household's adoption pass (P5.4 review, M4): called at a reload while it is on, after that reload's deletions are
+     * cleared, when Household's registry table of its rows has rows without a target of a bot that has scheduled tasks
+     * now (a bot put back in household.yaml, say). There too, as in `afterDrain`, it may `ctx.turns.adopt`.
+     */
+    adopt?(): void | Promise<void>;
+    /**
+     * Called as it is turned off and as Household stops (never as it fails), before anything of it ends, within the
+     * deactivate time: it brings what an older Household reads of its rows in line with core's messages (cron: its
+     * unfinished runs' statuses), so a downgrade meanwhile finds no run still running whose message has ended (P5.4
+     * review, M7).
+     */
+    beforeOff?(): void | Promise<void>;
+  };
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */
