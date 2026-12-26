@@ -11,7 +11,7 @@ import { HouseSkills, GUEST_SKILLS, BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, PERSON
 import { harnessLayouts, knownAgents, withOwnLayout, type HarnessLayout } from "./agents";
 import { harnessImageName, type UtilityImage } from "./harness-images";
 import { createHash, randomBytes } from "node:crypto";
-import type { AgentAdapter, Exec } from "../core/agent";
+import { connectorEnv, type AgentAdapter, type Exec } from "../core/agent";
 import { Lapsed, type CommitGuard, type ContainerInfo, type ContainerRuntime, type ContainerSpec, type Mount, type PetRuntime } from "../infra/runtime";
 import type { PlacedPet } from "./agents";
 import { VOLUMES_ROOT, volumeTarget, type Volume } from "../core/volumes";
@@ -1231,7 +1231,10 @@ export class PetPlane {
     // its kind (its value is the gateway's): another key of the same kind changes nothing. Its house's secrets as
     // placeholders, under what Household and the agent set (their names cannot clash: core/secrets.ts reserves those).
     // A secret's value changes only on the gateway.
-    const harnessEnv = agent.env({ additionalDirectories: (placed.volumes ?? []).map(volume => volumeTarget(volume.name)), ...(placed.scout ? { home: agent.home, workspace: "/work", scout: true } : {}), ...(placed.sideworker ? { home: effectivePetHome(placed, agent.home), workspace: placed.sideworker.cwd } : {}), caCertPath: PET_CA_CERT, eventsUrl: `${relay}/events`, mcpUrl: `${relay}/mcp`, instructions: placed.instructions ?? "", model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(mode === undefined ? {} : { mode }), ...(settings === undefined ? {} : { settings }) });
+    // Whether the account's connectors are on is core's to say (its manifest's `accountConnectors.env`), decided before
+    // its driver is asked anything; the driver gets a copy of the settings, so nothing it does changes what core read.
+    const connectors = connectorEnv(agent, settings, keyUse, roleOf(placed) === "scout");
+    const harnessEnv = agent.env({ additionalDirectories: (placed.volumes ?? []).map(volume => volumeTarget(volume.name)), ...(placed.scout ? { home: agent.home, workspace: "/work", scout: true } : {}), ...(placed.sideworker ? { home: effectivePetHome(placed, agent.home), workspace: placed.sideworker.cwd } : {}), caCertPath: PET_CA_CERT, eventsUrl: `${relay}/events`, mcpUrl: `${relay}/mcp`, instructions: placed.instructions ?? "", model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(mode === undefined ? {} : { mode }), ...(settings === undefined ? {} : { settings: { ...settings } }) });
     // A variable of its harness's that is also one of its secrets' or capability keys' keeps today's precedence (the
     // harness's wins): an existing config launches as it did. Status and doctor say it (`harnessVariableClashes`), and
     // an edit that adds one is refused.
@@ -1240,6 +1243,8 @@ export class PetPlane {
       ...Object.fromEntries(secrets.map(({ env, placeholder }) => [env, placeholder])),
       // Where root's installs of per-user tools went (Playwright's browsers, rustup's toolchains).
       ...AGENT_TOOL_ENV,
+      // Whether the account's connectors are on, core's (above), first: where it always was in a launch's environment.
+      ...connectors,
       ...harnessEnv,
       ...keyUse.env,
       ...(skillsPath ? skillLinks(agent.skillsDirectory!, roleOf(placed) === "bot", withOwnLayout(this.layouts(), agent)) : {}),
@@ -1249,6 +1254,9 @@ export class PetPlane {
       no_proxy: host,
       HOUSEHOLD_PET_TOKEN: token,
     };
+    // Core's decision is what the bot gets: nothing after it (its driver's env, its key's) may have replaced it. The
+    // checks of the driver's names and of its declaration keep it so; this holds it at the launch itself.
+    for (const [variable, value] of Object.entries(connectors)) if (env[variable] !== value) throw new HouseholdError(`${agent.label} would launch ${house}/${pet} with ${variable} other than Household decided (whether the account's connectors are on is Household's to say)`);
     const labels = { [LABEL.owner]: this.owner, [LABEL.house]: house, [LABEL.pet]: pet };
     // The disk its VM mounts now, kept by a recreation; a new VM gets one named for this instance (`diskOf`).
     const disk = current && ownerOf(current) === this.owner ? diskOf(current, house, pet) : petScopedDisk(house, pet, this.owner);

@@ -19,6 +19,7 @@
         "image": { "context": "./image" },
         "reservedEnv": ["ANTHROPIC_", "CLAUDE_"],
         "accountConnectors": { "setting": "claudeAiConnectors", "hosts": ["mcp-proxy.anthropic.com"] },
+        "placeholders": {"values": ["sk-ant-oat01-household-placeholder-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxAA", "sk-ant-api03-household-placeholder-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxAA"]},
         "envNames": [
           "HOUSEHOLD_ADDITIONAL_DIRECTORIES", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT",
           "CLAUDE_CODE_DISABLE_CRON", "ENABLE_CLAUDEAI_MCP_SERVERS", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_FAST_MODE", "DISABLE_TELEMETRY",

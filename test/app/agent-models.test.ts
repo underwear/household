@@ -3,7 +3,7 @@ import { withClaudeCode } from "../plugins/claude-code-kit";
 import { expect, test } from "bun:test";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
+import { codexAppServer } from "../plugins/codex-kit";
 import { AgentModels } from "../../src/app/agent-models";
 import { agentOf, placePets } from "../../src/app/agents";
 import type { AgentModel } from "../../src/core/agent";

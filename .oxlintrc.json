@@ -61,8 +61,8 @@
       "excludeFiles": [
         "src/cli/main.ts",
         "src/app/daemon.ts",
-        "src/agent-adapters/codex-app-server/entrypoint.ts",
-        "src/agent-adapters/codex-app-server/control.ts",
+        "src/plugins/codex/image/entrypoint.ts",
+        "src/plugins/codex/image/control.ts",
         "**/*.test.ts",
         "**/*.test.tsx",
         "**/*.d.ts"
@@ -82,8 +82,8 @@
       "files": ["src/**"],
       "excludeFiles": [
         "src/cli/**",
-        "src/agent-adapters/codex-app-server/entrypoint.ts",
-        "src/agent-adapters/codex-app-server/control.ts",
+        "src/plugins/codex/image/entrypoint.ts",
+        "src/plugins/codex/image/control.ts",
         "**/*.test.ts",
         "**/*.test.tsx",
         "**/*.d.ts"
@@ -101,7 +101,13 @@
     },
     {
       "files": ["src/plugins/**"],
-      "excludeFiles": ["**/*.test.ts", "**/*.test.tsx", "**/*.d.ts"],
+      "excludeFiles": [
+        "src/plugins/codex/image/entrypoint.ts",
+        "src/plugins/codex/image/control.ts",
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.d.ts"
+      ],
       "rules": {
         "house/plugin-ctx-only": "error"
       }

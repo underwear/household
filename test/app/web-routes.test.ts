@@ -19,7 +19,7 @@ import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { reservedEnvOf, setupCatalogOf } from "../../src/app/agents";
+import { knownAgents, reservedEnvOf, setupCatalogOf, type Agents } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
 import { SourceAccounts } from "../../src/app/source-accounts";
 import type { SourceProvider } from "../../src/app/source-values";
@@ -27,7 +27,7 @@ import { outcomeLines, type AccountsOutcome } from "../../src/core/secret-source
 import type { CredentialSourceContribution, DescribedCredentialSource, PluginContext, PluginLib } from "../../src/core/plugin";
 import { VAULT_HOSTS, vaultPlugin, VaultService } from "../plugins/fixture-source";
 import type { CodeSignin, DeviceSignin } from "../../src/core/credential-source";
-import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
+import { createPlaceholderJwt } from "../../src/plugins/codex/daemon";
 import { channelChecks, fieldRefusal } from "../../src/app/channel-fields";
 import { ConfigInvalid } from "../../src/infra/config-schema";
 import { configCheck, ownerProblem } from "../../src/app/kinds";
@@ -414,6 +414,9 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     // A ChatGPT subscription's placeholder is made per account: no value the harness takes as a key, refused all the same.
     ["POST", "/api/keys", { name: "typed", provider: "openai", value: createPlaceholderJwt("acct-1") }, 400, "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself"],
     ["PATCH", "/api/keys/claude", { value: "claude-signin:org-1" }, 400, "that value is how Household refers to a Claude sign-in it keeps itself"],
+    // Codex's placeholders written over a key's value: refused too (the API key's by its value, a sign-in's by its suffix).
+    ["PATCH", "/api/keys/claude", { value: ` ${createPlaceholderJwt("acct-2")} ` }, 400, "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself"],
+    ["POST", "/api/keys", { name: "typed", provider: "openai", value: "sk-household-codex-placeholder-not-a-real-key" }, 400, "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself"],
     ["PATCH", "/api/keys/nope", { note: "x" }, 404, "unknown key 'nope'"],
     ["DELETE", "/api/keys/claude", undefined, 400, "key 'claude' is in use by work/sibling: give it another key first"], // one check, the store's
     ["POST", "/api/houses/work/pets", { name: "chair", key: "nope" }, 400, "bot work/chair: unknown key 'nope' (one of: claude)"],
@@ -1696,6 +1699,75 @@ test("setup: core's onboarding routes reach only waits of core's onboarding kind
   }
   // Still there: none of those reached it.
   expect(made!.bot(plugin).kind).toBe("rooms-chat");
+});
+
+test("setup makes a bot only on a harness that runs bots now: a key of one whose plugin is off is refused at creation, nothing written", async () => {
+  // Claude Code on, Codex off (as the registry has it while its plugin is off): setup reads that, and checks it again.
+  const claudeOnly = withClaudeCode(knownAgents() as never) as unknown as Agents;
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, () => ({ agents: claudeOnly, setup: () => setupCatalogOf(claudeOnly) }));
+  await signIn();
+  await store.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
+  const refused = await call("POST", "/api/onboarding/setup", setupOf(null, { key: "openai" }));
+  expect(refused.status).toBe(400);
+  expect(await refused.json()).toEqual({ error: "Codex does not run bots now: turn it on in Settings → Plugins (`house plugin enable codex`), then set up the bot." });
+  expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
+  // The same with a key pasted for it: neither the key nor the workspace is written.
+  const pasted = await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "fresh", provider: "openai", value: "sk-proj-fresh-0123456789" } }));
+  expect(pasted.status).toBe(400);
+  expect((await store.load()).keys.map((key) => key.name)).toEqual(["claude", "openai"]);
+  // A key of the harness that runs: made.
+  expect((await call("POST", "/api/onboarding/setup", setupOf(null))).status).toBe(201);
+});
+
+test("setup asks again whether the harness runs: Codex going off during the messenger's checks, or while the workspace is written, makes no bot and leaves nothing", async () => {
+  for (const when of ["messenger", "writes"] as const) {
+    const agents = withClaudeCode() as unknown as Agents & Map<string, unknown>;
+    let storeRef: ConfigStore | undefined;
+    const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, (_api, made) => {
+      storeRef = made;
+      return { agents, setup: () => setupCatalogOf(agents), ...(when === "messenger" ? { kindRefusal: () => { agents.delete("codex-app-server"); return undefined; } } : {}) };
+    });
+    await signIn();
+    await store.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
+    if (when === "writes") {
+      const write = storeRef!.setWorkspaceResources.bind(storeRef);
+      storeRef!.setWorkspaceResources = async (...args: Parameters<ConfigStore["setWorkspaceResources"]>) => { agents.delete("codex-app-server"); return write(...args); };
+    }
+    const listen = await (await call("POST", "/api/onboarding/telegram", { house: "lab", kind: "telegram-dm", token: OTHER_BOT })).json() as { id: string };
+    const refused = await call("POST", "/api/onboarding/setup", setupOf({ telegram: { listen: listen.id, owner: "555" } }, { key: "openai" }));
+    expect({ when, status: refused.status, body: await refused.json() }).toEqual({ when, status: 400, body: { error: "Codex does not run bots now: turn it on in Settings → Plugins (`house plugin enable codex`), then set up the bot." } });
+    // Nothing of it stays: no workspace (setup's rollback after a write), no bot, the saved key as it was.
+    const after = await store.load();
+    expect({ when, houses: after.houses.map((house) => house.name), keys: after.keys.map((key) => key.name) }).toEqual({ when, houses: ["work"], keys: ["claude", "openai"] });
+  }
+});
+
+test("setup's check is bound to the bot's write: a disable another editor commits first (two config stores on one file) refuses the bot, setup rolled back", async () => {
+  const agents = withClaudeCode() as unknown as Agents & Map<string, unknown>;
+  const { call, signIn, store, configFile } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, () => ({ agents, setup: () => setupCatalogOf(agents) }));
+  await signIn();
+  await store.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
+  // Another editor (the CLI, say) on the same file: its disable is queued just as setup writes the bot, and commits first.
+  const other = new ConfigStore(configFile, withHttpKinds, []);
+  const addPet = store.addPet.bind(store);
+  store.addPet = async (...args: Parameters<ConfigStore["addPet"]>) => { await other.setPlugin("codex", { enabled: false }); return addPet(...args); };
+  const refused = await call("POST", "/api/onboarding/setup", setupOf(null, { key: "openai" }));
+  // The registry hasn't heard yet (Codex still in it): the config the bot would be written into says off.
+  expect(agents.has("codex-app-server")).toBe(true);
+  expect({ status: refused.status, body: await refused.json() }).toEqual({ status: 400, body: { error: "Codex does not run bots now: turn it on in Settings → Plugins (`house plugin enable codex`), then set up the bot." } });
+  const after = await store.load();
+  expect({ houses: after.houses.map((house) => house.name), codex: after.plugins?.codex }).toEqual({ houses: ["work"], codex: { enabled: false } });
+});
+
+test("setup: a pasted Codex placeholder (a ChatGPT sign-in's, made for its account) is refused as typed, and nothing is written", async () => {
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
+  await signIn();
+  const refused = await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "openai", provider: "openai", value: createPlaceholderJwt("acct-1") } }));
+  expect(refused.status).toBe(400);
+  expect(await refused.json()).toEqual({ error: "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself" });
+  const after = await store.load();
+  expect(after.houses.map((house) => house.name)).toEqual(["work"]);
+  expect(after.keys.map((key) => key.name)).toEqual(["claude"]);
 });
 
 test("setup: a pasted key is saved with the rest; a write that fails takes back the workspace and the key", async () => {

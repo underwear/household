@@ -1,4 +1,4 @@
-import { keyProblemOf, probeContexts, sendRecord, type AgentAdapter, type AgentModel, type CallRecord, type Exec, type HarnessFacts, type SourceUse, type SubscriptionMarker } from "../core/agent";
+import { keyProblemOf, placeholderMatches, probeContexts, sendRecord, type AgentAdapter, type AgentModel, type CallRecord, type Exec, type HarnessFacts, type SourceUse, type SubscriptionMarker } from "../core/agent";
 import { HouseholdError } from "../core/errors";
 import { allowanceOf, choiceDecided, dialogOf, eventsOf, harnessKeys, type DeclaredKeyEnv, harnessTarget, interruptCut, interruptDecided, interruptOf, modelsOf, readyOf, screenChoiceOf, screenDialogOf, sendCut, sendDecided, sendResultOf } from "../core/harness-contract";
 import { CORE_LAUNCH_NAMES, envSnapshot, harnessEnvProblem } from "../core/harness-env";
@@ -130,6 +130,9 @@ function quietly<T>(fn: () => T, fallback: T): T {
   try { return fn(); } catch { return fallback; }
 }
 
+/** Whether a value is one of a harness's per-account placeholders, by its manifest's rule (`placeholderMatches`). */
+const placeholderOf = (rule: NonNullable<ManifestHarness["placeholders"]>) => (value: string): boolean => placeholderMatches(rule, value);
+
 /**
  * What core knows of plugin harness `described` (checked against `manifest`) without its driver (p6-design.md A.2.2):
  * its static half, the one maker for the daemon's composed adapter (`composeHarness`) and for daemonless code
@@ -178,9 +181,11 @@ export function harnessFacts(described: DescribedHarness, manifest: ManifestHarn
     ...(described.sameSubmission ? { sameSubmission: (typed: string, accepted: string) => quietly(() => described.sameSubmission!(typed, accepted) === true, false) } : {}),
     ...(described.expectedMisses === undefined ? {} : { expectedMisses: described.expectedMisses.map((miss) => ({ ...miss })) }),
     ...(described.dialogWaitMs === undefined ? {} : { dialogWaitMs: described.dialogWaitMs }),
+    // A typed key that is its own placeholder (`typedKeyProblem`): the declared fixed end, matched by core.
+    ...(manifest.placeholders?.suffix === undefined ? {} : { isPlaceholder: placeholderOf(manifest.placeholders) }),
     credentialHeaders: declared.credentialHeaders,
     // Its account connectors are its manifest's (an override's equal the bundled one's): core places by them alone.
-    ...(manifest.accountConnectors ? { accountConnectors: { setting: manifest.accountConnectors.setting, hosts: manifest.accountConnectors.hosts.map(harnessTarget) } } : {}),
+    ...(manifest.accountConnectors ? { accountConnectors: { setting: manifest.accountConnectors.setting, hosts: manifest.accountConnectors.hosts.map(harnessTarget), ...(manifest.accountConnectors.env === undefined ? {} : { env: manifest.accountConnectors.env }) } } : {}),
     envNames: [...manifest.envNames],
   };
 }
@@ -265,8 +270,11 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
     } } : {}),
     ...(driver.listModels ? { listModels: async (given: Exec, key: { provider: string; kind: string; account?: string }): Promise<AgentModel[]> => {
       // From the bot's VM, where the bot can forge it: a picker only, each id one it accepts (checked again at placement).
-      const models = modelsOf(await per("listModels", given, (exec) => call("its listModels", () => driver.listModels!(exec, { ...key })), () => undefined), acceptsModel);
+      const answered = await per("listModels", given, (exec) => call("its listModels", () => driver.listModels!(exec, { ...key })), () => undefined);
+      const models = modelsOf(answered, acceptsModel);
       if (!models) throw new HouseholdError(`${described.label} gave no list of models`);
+      // A list none of whose models passed is no catalog: never one to replace what the picker had (a cached one).
+      if (models.length === 0 && Array.isArray(answered) && answered.length > 0) throw new HouseholdError(`${described.label} gave a list of models none of which Household could read`);
       return models;
     } } : {}),
   };

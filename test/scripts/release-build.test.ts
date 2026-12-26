@@ -31,6 +31,12 @@ test("the release compiles house in production mode with no development builds o
   expect(inputs(join(out, "meta.json")).filter((path) => path.startsWith("src/plugins/claude-code/image/"))).toEqual([]);
   expect(readFileSync(join(REPO, "src/plugins/claude-code/image/Dockerfile"), "utf8")).toStartWith("# household-image:claude-code ");
   expect(binary.includes("household-image:claude-code")).toBe(false);
+  // The Codex plugin's too, and of its image folder exactly the two files its manifest shares with the guest
+  // (`image.shared`: IO-free, imported by its daemon); never a guest-only file (its Dockerfile's sentinel, its bridge).
+  expect(inputs(join(out, "meta.json"))).toContain("src/plugins/codex/daemon.ts");
+  expect(inputs(join(out, "meta.json")).filter((path) => path.startsWith("src/plugins/codex/image/")).sort()).toEqual(["src/plugins/codex/image/models.ts", "src/plugins/codex/image/modes.ts"]);
+  expect(readFileSync(join(REPO, "src/plugins/codex/image/Dockerfile"), "utf8")).toStartWith("# household-image:codex ");
+  expect(binary.includes("household-image:codex")).toBe(false);
 }, 60_000);
 
 test("with the release's flags and environment a package resolves to its production build; under another NODE_ENV it would not", () => {

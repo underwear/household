@@ -57,7 +57,8 @@ import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
-import { DEFAULT_BOT, SETUP_FEATURES, defaultBotSize, setupCatalog, type SetupCatalog } from "../core/onboarding";
+import { DEFAULT_BOT, SETUP_FEATURES, defaultBotSize, offHarnessWords, setupCatalog, type SetupCatalog } from "../core/onboarding";
+import { harnessWantedIn } from "./bundled-kinds";
 import { assertName } from "../core/names";
 import type { AlsoChannel } from "../infra/config-store";
 import type { Allowance } from "../core/allowance";
@@ -842,8 +843,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (!newKey && !provider) throw new NotFoundError(`no key '${keyName}'`);
     if (newKey && household.keys.some((key) => key.name === keyName)) throw new HouseholdError(`key '${keyName}' exists already`);
     const setup = setupNow();
-    const agent = setup.providers.find((each) => each.id === provider)?.harness;
+    const offered = setup.providers.find((each) => each.id === provider);
+    const agent = offered?.harness;
     if (!agent) throw new HouseholdError(`Setup adds keys for ${setup.providers.map((each) => each.label).join(" or ") || "no provider"} only, not ${shownName(provider ?? "", "provider")}`);
+    // Its harness runs bots now (checked again here, at creation: a plugin may have gone off since the page was read).
+    if (!offered.runnable || !deps.agents.has(agent)) throw new HouseholdError(offHarnessWords(offered));
     // The channel, checked with its service before anything is written.
     let channel: { fields: { kind: string; chat: string } & Record<string, string>; also: AlsoChannel[]; owner: { platform: string; id: string }; listen?: string } | undefined;
     if (body.channel && "telegram" in body.channel) {
@@ -871,6 +875,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { own, also, found, platform } = await memberChat(household, house, kind, { token, appToken }, member);
       channel = { fields: { kind, ...own, chat: found.chat }, also, owner: { platform, id: found.owner } };
     }
+    // Its harness asked again as the bot is written (under the config's lock, `addPet`'s precondition), the messenger's
+    // checks done (a plugin may have gone off meanwhile), inside setup's rollback: what was written of it goes.
+    const runsNow = () => deps.agents.has(agent) && setupNow().providers.some((each) => each.id === provider && each.harness === agent && each.runnable);
     let keyAdded = false;
     let houseMade = false;
     let after: Household;
@@ -887,7 +894,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       houseMade = true;
       await config.setWorkspaceResources(house, budget);
       if (channel) await config.addChannel(house, channel.fields, channel.also, channel.owner);
-      await config.addPet(house, pet, { agent, key: keyName, title: DEFAULT_BOT.title, ...defaultBotSize(budget), lifecycle: DEFAULT_LIFECYCLE }, channel ? [channel.fields.chat] : []);
+      await config.addPet(house, pet, { agent, key: keyName, title: DEFAULT_BOT.title, ...defaultBotSize(budget), lifecycle: DEFAULT_LIFECYCLE }, channel ? [channel.fields.chat] : [], {
+        // Under the config's lock, with the config this edit writes: an off committed first counts before the registry hears of it.
+        precondition: (locked) => (runsNow() && harnessWantedIn(locked.plugins, agent) ? undefined : offHarnessWords(offered)),
+      });
       // Setup's helpers on (scouts going on seed the workspace's General scout).
       const written = findHouse(await config.load(), house)!;
       after = await config.setHouseFeatures(house, { features: { ...houseFeatures(written), ...SETUP_FEATURES }, preview: previewSettings(written) });

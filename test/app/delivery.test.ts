@@ -10,7 +10,7 @@ import type { Header } from "../../src/core/header";
 import type { Message } from "../../src/core/message";
 import type { DialogAnswer, DialogQuestion } from "../../src/core/dialog";
 import { claudeCodeTmux } from "../plugins/claude-code-kit";
-import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
+import { codexAppServer } from "../plugins/codex-kit";
 import { Delivery, PAUSED_FENCE, type AskPerson, type DeliveryUpdate } from "../../src/app/delivery";
 import type { AttachmentFetcher } from "../../src/app/attachments";
 import type { Attachment, FileRef } from "../../src/core/attachment";
@@ -1883,7 +1883,7 @@ test("presentation redaction does not change inbox correlation or native event i
 
 test("a provider's 401 that echoes a refused key's ends reaches the owner's log without any piece of the key", async () => {
   const { logSafeAgentEvent } = await import("../../src/app/scout-redaction");
-  const { translatePacket } = await import("../../src/agent-adapters/codex-app-server/translate");
+  const { translatePacket } = await import("../plugins/codex-kit");
   const stored = "sk-qa12fAbCdEfGhIjKlMnOpQrStUvWxYz3333";
   const { delivery, send, post, sent, lines } = setup({ sanitizeEvent: (_h, _p, event) => logSafeAgentEvent(event, text => text, () => [stored]) });
   try {
