@@ -1,12 +1,17 @@
 import type { MessengerDescription } from "../core/messenger";
-import { pluginSection, validateManifest, type PluginManifest } from "../core/plugin-manifest";
-import type { Described, DescribedKind, HouseholdPlugin } from "../core/plugin";
+import { pluginSection, validateManifest, type ManifestHarness, type PluginManifest } from "../core/plugin-manifest";
+import type { Described, DescribedHarness, DescribedKind, HouseholdPlugin } from "../core/plugin";
+import type { HarnessFacts } from "../core/agent";
+import { declaredKeyEnv, describedHarnessProblem } from "../core/harness-contract";
+import { knownAgents, knownCredentialSources, type HarnessMap, type InstalledHarness } from "./agents";
+import { liveMap } from "./kinds";
+import { harnessFacts } from "./plugin-harnesses";
 import { channelName, channelSecrets, type ChannelKinds } from "../core/channels";
 import type { House } from "../core/household";
 import { redactValues, sanitizeDescription } from "../core/redact";
 import type { ChannelRegistry } from "./kinds";
 import { legacyContext, pluginLib } from "./plugin-host";
-import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
+import { bundledHarnesses, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { VERSION } from "./version";
 
 /*
@@ -26,6 +31,8 @@ export interface BundledRead {
   kinds: string[];
   platforms: string[];
   switches: string[];
+  /** Its harnesses as its manifest provides them (checked): what core knows of them on or off. */
+  harnesses?: ManifestHarness[];
   described?: Described;
   /**
    * Not working (the daemon would have it failed, or has): its section in household.yaml cannot be read, or, wanted on,
@@ -55,7 +62,7 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
     const provides = manifest.provides;
     const read: BundledRead = {
       id: manifest.id, label: manifest.label, on,
-      kinds: provides.channelKinds ?? [], platforms: provides.platforms ?? [], switches: [...(provides.switch ? [manifest.id] : []), ...(provides.features ?? [])],
+      kinds: provides.channelKinds ?? [], platforms: provides.platforms ?? [], switches: [...(provides.switch ? [manifest.id] : []), ...(provides.features ?? [])], harnesses: provides.harnesses ?? [],
       ...(problem === undefined ? {} : { failed: true as const, problem }),
     };
     if (on) {
@@ -134,4 +141,79 @@ export async function attachBundled(registry: ChannelRegistry, sections: () => P
   const messengers = describedMessengers(read);
   registry.attach({ described: () => messengers, messengers: () => new Map(), needs: (kind) => offBundled(read, "kind", kind) });
   return read;
+}
+
+/** A described function threw as core checked it: the check's words, never what the plugin's error says. */
+const CHECK_FAILED = "a check it gave failed";
+
+/**
+ * The harnesses daemonless code judges with (p6-design.md A.2.3): core's built-ins' facts, and for each bundled plugin
+ * `read` has on, each harness it describes, checked as the daemon checks it (`describedHarnessProblem`, against its
+ * manifest entry and core's sources by id) and made into facts by the daemon's own maker (`harnessFacts`), its markers
+ * resolved by source id. Its functions run as they are (a bundled plugin is Household's code, its describe static), a
+ * throw in one caught by the same wrappers as in the daemon. A plugin whose describe fails the check reads as failed,
+ * with the check's words. `installed()`: every bundled harness from its manifest, on or off, failed with why. No driver:
+ * nothing here can launch or talk to a bot, and a local plugin's harness (an override included) is not read here (its
+ * code runs only in the daemon): the bundled one's stands for it.
+ */
+export function describedHarnesses(read: readonly BundledRead[], bundled: readonly BundledPlugin[] = bundledPlugins(), core: HarnessMap = knownAgents()): HarnessMap<HarnessFacts> {
+  const sources = knownCredentialSources();
+  const reaches = new Map(sources.map((source) => [source.id, source.harness]));
+  const markers = new Map(sources.map((source) => [source.id, source.marker]));
+  const facts = new Map<string, HarnessFacts>(core);
+  const failed = new Map<string, string>();
+  const on = read.filter((plugin) => plugin.on && !plugin.failed);
+  // What a plugin's literals may not look like: every installed harness's key kinds (core's, and the others described here).
+  const kindsOf = (plugin: BundledRead) => (plugin.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness?.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : []));
+  for (const plugin of on) {
+    const described: unknown = plugin.described?.harnesses;
+    const provided = plugin.harnesses ?? [];
+    if (described === undefined && provided.length === 0) continue;
+    const list = Array.isArray(described) ? described as DescribedHarness[] : [];
+    const names = list.map((harness) => harness?.name);
+    if (names.length !== provided.length || !provided.every((harness) => names.filter((name) => name === harness.name).length === 1)) { failed.set(plugin.id, "the harnesses it describes are not the ones its manifest provides"); continue; }
+    const known = { kinds: [...[...core.values()].flatMap((agent) => agent.keys.map((kind) => kind.match)), ...on.filter((other) => other !== plugin).flatMap(kindsOf)], markers: sources.map((source) => source.marker.prefix) };
+    const made = new Map<string, HarnessFacts>();
+    let problem: string | undefined;
+    for (const harness of list) {
+      const manifest = provided.find((each) => each.name === harness.name)!;
+      const declared = declaredKeyEnv();
+      try {
+        problem = describedHarnessProblem(harness, manifest, reaches, declared, known);
+        if (!problem) made.set(harness.name, harnessFacts(harness, manifest, (id) => markers.get(id), declared));
+      } catch { problem = `its harness ${manifest.name}: ${CHECK_FAILED}`; }
+      if (problem) break;
+    }
+    if (problem) { failed.set(plugin.id, problem); continue; }
+    // A plugin's harness never replaces one of core's (the daemon refuses its name).
+    for (const [name, each] of made) if (!facts.has(name)) facts.set(name, each);
+  }
+  const installed = bundledHarnesses(bundled).map((harness): InstalledHarness => {
+    const plugin = read.find((each) => each.id === harness.plugin);
+    const problem = failed.get(harness.plugin) ?? plugin?.problem;
+    const broken = failed.has(harness.plugin) || plugin?.failed === true;
+    return { ...harness, on: !broken && plugin?.on === true && facts.has(harness.name), ...(broken ? { failed: true, ...(problem ? { problem } : {}) } : {}) };
+  });
+  return Object.assign(facts, { installed: () => installed });
+}
+
+/**
+ * The harness facts one CLI process judges with, filled once by its one read of the bundled plugins (`withPlugins`,
+ * cli/main.ts). Read before it is filled is a programming error (a check that ran before the read), never a judgement
+ * with core's harnesses alone.
+ */
+export class HarnessHolder {
+  private facts: HarnessMap<HarnessFacts> | undefined;
+
+  fill(facts: HarnessMap<HarnessFacts>): void { this.facts = facts; }
+
+  get filled(): boolean { return this.facts !== undefined; }
+
+  private current(): HarnessMap<HarnessFacts> {
+    if (!this.facts) throw new Error("the harnesses were read before the bundled plugins were (await withPlugins first)");
+    return this.facts;
+  }
+
+  /** The facts as a live map: every read goes to what the one read filled. */
+  readonly agents: HarnessMap<HarnessFacts> = Object.assign(liveMap(() => this.current()), { installed: () => this.current().installed?.() ?? [] });
 }

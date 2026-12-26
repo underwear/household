@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import type { Server } from "bun";
-import { join, sep } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
 import { brandOf, HouseholdError } from "../core/errors";
 import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel, type SeenChat } from "../core/channel";
@@ -49,6 +49,7 @@ import { declaredKeyEnv, describedHarnessProblem, type DeclaredKeyEnv } from "..
 import type { HarnessDriver } from "../core/plugin";
 import type { InstalledHarness } from "./agents";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
+import { bundledHarnessImage } from "./harness-images";
 import { ownAddresses, systemResolve } from "../infra/public-resolve";
 
 /*
@@ -2947,19 +2948,8 @@ export class PluginHost {
    * `image.context`; for a local plugin in place of a bundled one (which declares no image), the bundled one's.
    */
   private imageContextOf(entry: Entry, name: string): string | { problem: string } {
-    const bundled = this.deps.bundled.find((each) => PluginHost.idOf(each.manifest) === entry.id);
-    const manifest = entry.source === "bundled" ? entry.manifest : this.bundledManifest(entry.id);
-    const image = manifest?.provides.harnesses?.find((harness) => harness.name === name)?.image;
-    if (!image || !("context" in image)) return { problem: `its harness ${name} has no image folder Household knows` };
-    const folder = bundled?.folder?.();
-    if (!folder) return { problem: `Household does not know where its harness ${name}'s image folder is` };
-    // The folder as it really is on disk: a link out of the plugin's folder is no image of the plugin's.
-    const context = join(folder, image.context.slice(2));
-    try {
-      const real = realpathSync(context), root = realpathSync(folder);
-      if (real === root || !real.startsWith(`${root}${sep}`)) return { problem: `its harness ${name}'s image folder leads out of the plugin's folder` };
-    } catch { return { problem: `its harness ${name}'s image folder is missing` }; }
-    return context;
+    // The bundled plugin of its id, read as this host reads it (an override's is the bundled one's).
+    return bundledHarnessImage(name, this.deps.bundled, (plugin) => (PluginHost.idOf(plugin.manifest) === entry.id ? (entry.source === "bundled" ? entry.manifest : this.bundledManifest(entry.id)) : undefined), entry.id);
   }
 
   /**

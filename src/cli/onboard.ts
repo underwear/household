@@ -1,4 +1,4 @@
-import { knownAgents, typedKeyProblem } from "../app/agents";
+import { knownAgents, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { roleOf } from "../core/agent-profile";
 import { shownKind } from "../core/channels";
 import { HouseholdError } from "../core/errors";
@@ -28,6 +28,8 @@ export interface OnboardDeps {
   checkGroup(token: string, chat: string, house: string, kind: string): Promise<FoundGroup>;
   /** What setup offers for a model, from the harnesses' and credential sources' declarations (`setupCatalogOf`). */
   setup: SetupCatalog;
+  /** The harnesses a typed key's placeholders are known by (the CLI's one read of the bundled plugins); core's by default. */
+  agents?: HarnessMap;
   /** Key `name` signed in through source `source`, by the daemon (it makes every sign-in), at `terminal`. */
   signin(source: string, name: string, terminal: Terminal): Promise<void>;
   capacity: HostCapacity;
@@ -224,7 +226,7 @@ async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): P
   await until(t, () => t.secret(`${input.label} (hidden): `), async (value) => {
     if (!value.startsWith(input.prefix)) throw new Error(input.wrong);
     // A value only Household writes (a bot's placeholder in a key's shape): refused, asked again.
-    const problem = typedKeyProblem(knownAgents(), value);
+    const problem = typedKeyProblem(deps.agents ?? knownAgents(), value);
     if (problem) throw new Error(problem);
     await config.addKey(name, { provider: method.provider, value, note: method.label });
   });

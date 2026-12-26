@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { knownAgents } from "../app/agents";
+import { knownAgents, type HarnessMap } from "../app/agents";
 import { configCheck, householdConfig } from "../app/kinds";
 import { backUpBeforeMigrating, inspectMigrations, listBackups, migrateHousehold, restoreBackup, type MigrationReport } from "../app/migrations";
 import { HouseholdError } from "../core/errors";
@@ -48,7 +48,11 @@ async function migrationLock(paths: Paths): Promise<InstanceLock> {
   return lock;
 }
 
-export async function runMigrate(paths: Paths, command: string | undefined, args: string[], values: { json?: boolean }): Promise<boolean> {
+/**
+ * `harnesses`: what the config check judges bots with, and `prepare`, the read that makes them (the CLI's one read of
+ * the bundled plugins), awaited before any edit; core's by default.
+ */
+export async function runMigrate(paths: Paths, command: string | undefined, args: string[], values: { json?: boolean }, harnesses: { agents: HarnessMap; prepare?: () => Promise<unknown> } = { agents: knownAgents() }): Promise<boolean> {
   if (command !== "migrate") return false;
   const [verb, name, ...rest] = args;
   if (!verb) {
@@ -70,7 +74,7 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
       if (!values.json) say(`config and database copied to ${dir}`);
       const store = new SqliteStore(paths.database); // its schema migrates as it opens
       try {
-        const ran = await migrateHousehold({ config: householdConfig(paths.configFile, configCheck(knownAgents())), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : say });
+        const ran = await migrateHousehold({ config: householdConfig(paths.configFile, configCheck(harnesses.agents), undefined, undefined, harnesses.prepare), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : say });
         const dataProblems = store.dataProblems.map((problem) => problem.error.message);
         if (values.json) sayJson({ backup: dir, ran: ran.map(({ id, name, store }) => ({ id, name, store })), database: report.database, ...(dataProblems.length ? { dataProblems } : {}) });
         else {

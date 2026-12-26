@@ -5,16 +5,18 @@ import { isHouseFeature } from "../core/house-features";
 import { outboundOverridesLine } from "../core/outbound";
 import { parseManifestText, PLUGIN_ID, pluginSection, sectionWarning } from "../core/plugin-manifest";
 import { readPluginManifest } from "../infra/plugin-sources";
-import { bundledPlugins, type BundledPlugin } from "./plugins";
+import { bundledManifest, bundledPlugins, type BundledPlugin } from "./plugins";
 import { channelName, channelProblemLine } from "../core/channels";
 import type { Household } from "../core/household";
 import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
-import { placePets, reservedEnvOf, signedOutLine, type Agents, type PlacedPet } from "./agents";
+import { knownAgents, placePets, reservedEnvOf, signedOutLine, type Agents, type PlacedPet } from "./agents";
+import { harnessImages } from "./harness-images";
+import type { HarnessFacts } from "../core/agent";
 import { unavailableWords } from "./channels";
 import { ChannelRegistry, configWarnings, workspaceOwnerProblems } from "./kinds";
-import { readBundled, describedMessengers, offBundled, pluginDoctorFindings, type BundledRead } from "./bundled-kinds";
+import { readBundled, describedHarnesses, describedMessengers, offBundled, pluginDoctorFindings, type BundledRead } from "./bundled-kinds";
 import { budgetProblems } from "../core/resources";
 import { workspaceProblems } from "../core/workspace-problems";
 import { pausedWords } from "../core/resource-state";
@@ -26,7 +28,6 @@ import { unreadableApprovalsLine } from "./approval-routes";
 import { troubleLine } from "./provider-health";
 import { imageStatusLine, imageStatuses } from "./agent-images";
 import type { ImageSource } from "../core/image-lock";
-import { agentImage } from "./pet-plane";
 import { parkedFindings } from "./parked";
 import { backupFindings } from "./backup-guard";
 import { microvmRuntime, standaloneMsbIsolation } from "./runtime-services";
@@ -47,7 +48,8 @@ export interface Finding {
 export interface DoctorDeps {
   paths: Paths;
   config: ConfigStore;
-  agents: Agents;
+  /** Core's harnesses (`knownAgents`); the bundled plugins' come from what the config wants on (`describedHarnesses`). */
+  agents?: Agents;
   /** Runs a command: its stdout, or why it failed in `stderr`. */
   run: (command: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
   /** Where each agent image comes from (`imageSources`); all are built here when absent. */
@@ -119,10 +121,10 @@ const firstLine = (text: string) => text.split("\n")[0]!.trim();
  * Checks what Household needs, in plain words: Docker (only to build images the release does not publish), openssl, the config (only its owner may read it: it holds
  * the keys and bot tokens; each pet has a key), each configured bot with its messenger (the only network calls), the daemon.
  */
-export async function doctor({ paths, config, agents, run, images = async () => ({ kind: "build" }), microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services }: DoctorDeps): Promise<Finding[]> {
+export async function doctor({ paths, config, agents = knownAgents(), run, images = async () => ({ kind: "build" }), microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services }: DoctorDeps): Promise<Finding[]> {
   const findings: Finding[] = [];
   // Each harness's image: pinned (and whether msb holds it, verified), built here, or not obtainable.
-  const statuses = await imageStatuses([...agents.values()].map((agent) => ({ harness: agent.name, image: agentImage(agent), context: agent.imageContext })), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
+  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
   findings.push(...statuses.filter((status) => status.source.kind !== "build").map(imageStatusLine));
   const built = statuses.filter((status) => status.source.kind === "build").map((status) => status.harness);
   if (built.length) {
@@ -183,7 +185,9 @@ export async function doctor({ paths, config, agents, run, images = async () => 
     const kinds = registry.kinds(), platforms = registry.platforms();
     // Read again with them, as the daemon reads it: an HTTP endpoint's fields are checked too, not kept unread.
     if (describedHere.length) household = await new ConfigStore(paths.configFile, () => kinds, reservedEnvOf()).load().catch(() => household!);
-    const { placed: pets, unavailable } = placePets(agents, household, kinds);
+    // Its bots judged as the daemon judges them: core's harnesses and the bundled plugins' on (their facts), from this read.
+    const facts = describedHarnesses(bundledRead, bundled, agents);
+    const { placed: pets, unavailable } = placePets(facts, household, kinds);
     const houses = household.houses.map((house) => house.name).join(", ") || "none";
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });
     // A workspace whose config cannot apply holds up no other: said on its own (what the daemon did with it, below,
@@ -211,7 +215,7 @@ export async function doctor({ paths, config, agents, run, images = async () => 
     const known = new Set([...platforms.keys(), ...installed.filter((each) => each.on).flatMap((each) => each.platforms)]);
     // A plugin's own section (`plugins.<id>`) is read by the host, as the daemon says: only the others are kept unread.
     const sections = household.pluginSections?.filter((id) => !installed.some((each) => each.id === id));
-    for (const text of configWarnings(known, agents, { ...household, pluginSections: sections }, features)) findings.push({ ok: true, warning: true, text });
+    for (const text of configWarnings(known, facts, { ...household, pluginSections: sections }, features)) findings.push({ ok: true, warning: true, text });
     // Words a plugin's own section holds that Household does not read (a typo, a newer release's): the plugin works on.
     for (const each of installed) {
       const warning = sectionWarning(household.plugins && Object.hasOwn(household.plugins, each.id) ? household.plugins[each.id] : undefined);
@@ -396,7 +400,7 @@ export const heldFindings = (status: Pick<StatusReport, "workspacesHeld">): Find
   (status.workspacesHeld ?? []).map(({ house, reason }): Finding => ({ ok: false, text: `workspace ${house} ${pausedWords(reason)}` }));
 
 /** The keys the pets run on, each with its pets. */
-function keyUsers(pets: PlacedPet[]): { key: string; kind: string; pets: string[] }[] {
+function keyUsers(pets: PlacedPet<HarnessFacts>[]): { key: string; kind: string; pets: string[] }[] {
   const users = new Map<string, { kind: string; pets: string[] }>();
   for (const { house, pet, key, keyUse } of pets) {
     const entry = users.get(key) ?? users.set(key, { kind: keyUse.kind, pets: [] }).get(key)!;
