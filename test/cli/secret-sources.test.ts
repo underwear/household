@@ -3,6 +3,7 @@ import { createPublicKey } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { addSecretFrom, runSecretSources, type FormIo } from "../../src/cli/sources";
+import { runMore } from "../../src/cli/commands";
 import { blockReader } from "../../src/cli/terminal";
 import { keyParts } from "../../src/plugins/github-app/jwt.ts";
 import { tempDir, waitFor } from "../helpers";
@@ -83,10 +84,11 @@ test("house secret add --from: refused while its plugin is off (and how to turn 
   for (const name of ["gh", "gh2", "gh3"]) expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/secrets/${name}`))!.status).toBe(200);
   await runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", INSTALLATION]);
   expect(said.at(-1)).toBe(`account ${INSTALLATION} of github-app removed from workspace '${FIXTURE.house}': what it kept for it is deleted`);
-  // A workspace no longer in the config: pruned on the owner's word (none left here); one the config has: refused.
-  await runSecretSources(f.paths, ["prune", "gone-by-hand"]);
-  expect(said.at(-1)).toBe("workspace 'gone-by-hand' had no source accounts left");
-  await expect(runSecretSources(f.paths, ["prune", FIXTURE.house])).rejects.toThrow(`workspace ${FIXTURE.house} is in the config`);
+  // A name with no orphaned accounts (none, or a workspace the config has): nothing pruned, said.
+  for (const name of ["gone-by-hand", FIXTURE.house]) {
+    await runSecretSources(f.paths, ["prune", name]);
+    expect(said.at(-1)).toBe(`no credential source accounts of a workspace '${name}' that is not in the config`);
+  }
   // Nothing the CLI said or was answered carries the key.
   for (const part of keyParts(pem)) {
     expect([...said, ...lines].join("\n")).not.toContain(part);
@@ -123,3 +125,30 @@ test("house secret add|set: a variable under a harness's prefix is refused in pl
   expect(said).toMatch(/CLAUDE_X starts with CLAUDE_, which harness [^:]+ keeps for itself: choose another variable/);
   expect(said).not.toContain("invalid config");
 });
+
+test("house workspace delete: refused while a credential source has accounts in it; --remove-accounts removes exactly those listed, --keep-accounts keeps them as orphans; house workspace create is refused while they are, house secret source prune frees the name", async () => {
+  const { f, pem, said } = await running();
+  expect((await f.api("POST", "/api/plugins/github-app/enable", {}))!.status).toBe(200);
+  await waitFor(() => f.lines.some((line) => line.includes("plugin GitHub App (github-app 1.0.0) is on")), 10_000);
+  const fields = [`appId=${APP_ID}`, `installationId=${INSTALLATION}`, "repositories=web"];
+  for (const name of ["lab", "den"]) {
+    expect((await f.api("POST", "/api/houses", { name }))!.status).toBe(201);
+    await addSecretFrom(f.paths, name, "gh", { from: "github-app", env: "GH_TOKEN", set: fields }, piped(pem));
+  }
+  const del = (name: string, flags: Record<string, boolean> = {}) => runMore(f.paths, "workspace", ["delete", name], { "keep-files": true, ...flags });
+  // As it is: refused, saying how.
+  await expect(del("lab")).rejects.toThrow("workspace lab still has credential source accounts (GitHub App: account 2000002): remove them first (house workspace delete lab --remove-accounts, or the delete dialog)");
+  // Removed first, then deleted: said exactly.
+  await del("lab", { "remove-accounts": true });
+  expect(said.slice(-3)).toEqual([`removing GitHub App: account ${INSTALLATION}, then the workspace`, `credential source accounts removed: github-app ${INSTALLATION}`, "workspace 'lab' deleted"]);
+  expect((await f.api("POST", "/api/houses", { name: "lab" }))!.status).toBe(201);
+  // Kept as orphans: the name can't be made again (the daemon's create) until they are pruned.
+  await del("den", { "keep-accounts": true });
+  expect(said.at(-1)).toBe("workspace 'den' deleted (its credential source accounts kept as orphans: house secret source prune deletes them)");
+  const created = (await f.api("POST", "/api/houses", { name: "den" }))!;
+  expect([created.status, JSON.stringify(created.body)]).toEqual([400, expect.stringContaining("a workspace named den was deleted keeping its accounts of GitHub App: prune them first")]);
+  await runSecretSources(f.paths, ["prune", "den"]);
+  expect(said.slice(-2)).toEqual([`pruning GitHub App: account ${INSTALLATION}`, `removed github-app ${INSTALLATION}`]);
+  expect((await f.api("POST", "/api/houses", { name: "den" }))!.status).toBe(201);
+  await expect(del("x", { "remove-accounts": true, "keep-accounts": true })).rejects.toThrow("--remove-accounts or --keep-accounts, not both");
+}, 60_000);
