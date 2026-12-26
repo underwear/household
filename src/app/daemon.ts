@@ -1251,7 +1251,6 @@ export async function startDaemon(deps: DaemonDeps) {
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
     reservedIds: () => [...Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()), ...coreToolPrefixes],
-    coreToolPrefixes: () => coreToolPrefixes,
     coreNames: () => ({
       kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys(),
       // The connector kinds core runs, and its sign-ins (their ids and their markers' names): no plugin may provide one.
