@@ -28,7 +28,7 @@ import { A, B, C, CRON_TOOLS, GHOST, RETRY_WINDOW, S, VM_OF, W1, W2, headerOf, p
  * own clock. Rows of P5.12b (inboxes, previews, Telegram) and P5.12c (process, mail, volume) are theirs.
  *
  *   §9 row                                   test(s)
- *   Adoption (cron)                          "Adoption (cron): …" (+ a todo: the in-flight run across the restart)
+ *   Adoption (cron)                          "Adoption (cron): …" (two: the takeover; a run in flight across a restart)
  *   Zero plugins (cron, turns)               "Zero plugins (cron): …"
  *   Holds as a mask (P5.12a)                 "Holds as a mask: …" (two)
  *   Re-enable order (N2)                     "Re-enable order (N2): …"
@@ -122,7 +122,38 @@ test("Adoption (cron): the first start takes every task over in place: counts an
   expect(g.job(g.seeded.ghost)).toMatchObject({ state: "scheduled", target: null });
 }, 120_000);
 
-test.todo("Adoption (cron): the run in flight at the upgrade (its turn `delivered`) reconciles to `answered` once its turn ends — the code fails it as interrupted at the start instead (delivery.ts `open`: a cron run is never taken up again; P5.4 review M3)");
+test("Adoption (cron): a run in flight when Household stops (its turn delivered) ends failed as interrupted at the next start, said once, never delivered again; its recurring task's next occurrence fires as ever (P5.4 review M3)", async () => {
+  const g = await p5Gate();
+  let daemon = kept(await p5Started(g));
+  g.tick(65_000);
+  const turn = g.turns(A).find((each) => headerOf(each.text).name === "Look at the meters")!;
+  await g.finish(A, RENT);
+  // A takes the recurring task's turn (delivered); Household stops before it ends.
+  await waitFor(() => g.given(METERS) === 1, 10_000);
+  await g.eventsAs(W1, A, [{ kind: "prompt-accepted", text: METERS, turn: METERS }]);
+  await waitFor(() => g.runs(g.seeded.meters)[0]?.status === "delivered", 10_000);
+  await stopped(daemon);
+  daemon = kept(await g.start());
+  await waitFor(() => g.runs(g.seeded.meters)[0]?.status === "failed", 10_000);
+  // Said once, in the run's history and its outcome as the owner's route gives it (a scheduled turn has no one waiting
+  // for an answer, so no chat notice); the seed's run in flight at the first start the same.
+  expect(g.query("SELECT kind, detail FROM cron_events WHERE job = ? AND kind = 'failed'", g.seeded.meters)).toEqual([{ kind: "failed", detail: `Message ${turn.id}` }]);
+  const view = (await g.api("GET", `/api/houses/${W1}/pets/${A}/plugins/cron/tasks`))!.body as { runs: { message: number; status: string; outcome: { label: string; tone: string } }[] };
+  for (const message of [turn.id, g.seeded.inFlight]) expect(view.runs.find((run) => run.message === message)).toMatchObject({ status: "failed", outcome: { label: "Failed", tone: "danger" } });
+  expect(g.query("SELECT kind FROM cron_events WHERE job = ? AND kind = 'failed'", g.seeded.coffee)).toHaveLength(1);
+  expect(g.turns(A).find((each) => each.id === turn.id)!.status).toBe("failed");
+  // Never delivered again (a chat message's round trip after the start as the point to look).
+  await send(g, A, "after the restart");
+  await g.answer(A, "after the restart", "Answered.");
+  expect([g.given(METERS), g.given("Make the morning coffee.")]).toEqual([1, 0]);
+  // Its next occurrence fires as ever: the failed run is no unfinished one, so nothing is skipped.
+  g.tick(60_000);
+  expect(g.runs(g.seeded.meters).map((run) => run.status)).toEqual(["failed", "received"]);
+  expect(g.query("SELECT kind FROM cron_events WHERE job = ? AND kind = 'skipped'", g.seeded.meters)).toEqual([]);
+  await g.finish(A, METERS);
+  expect(g.given(METERS)).toBe(2);
+  await waitFor(() => g.runs(g.seeded.meters).at(-1)!.status === "answered", 10_000);
+}, 120_000);
 
 test("Zero plugins (cron): none bundled, and Scheduled tasks and HTTP previews off in household.yaml: Household runs, its API, admin, status, doctor and export work; a chat message queued behind A's held turn is answered within one turn; no cron_* for A, S or R; house_send unchanged; A and B answer in the web chat; nothing lost, on again the held turn goes once", async () => {
   const g = await p5Gate();
