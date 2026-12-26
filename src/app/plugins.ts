@@ -118,8 +118,8 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     botRows: [{ table: "cron_jobs", house: "house", bot: "pet", key: "id", dependents: [{ table: "cron_runs", column: "job" }, { table: "cron_events", column: "job" }] }],
     // Runs v0.23 and earlier take as still running: said while the plugin is off, before a downgrade (re-review M7).
     unfinished: { table: "cron_runs", column: "status", values: ["received", "dispatching", "delivered"] },
-    // TODO(v0.25.0): drop this alias of the old /crons paths: they answer for the one release scheduled tasks became a
-    // plugin in (v0.24.0), the web and the CLI using the plugin's paths already.
+    // TODO(v0.26.0): drop this alias of the old /crons paths: they answer for the one release scheduled tasks became a
+    // plugin in (v0.25.0), the web and the CLI using the plugin's paths already.
     botRoutes: [{ from: "crons", to: "plugins/cron/tasks" }],
   },
   // Telegram, as Household kept it before it was a plugin (p4-design.md §4.10, §7.1): its records of each bot's offset
