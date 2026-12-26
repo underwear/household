@@ -75,7 +75,7 @@ import { CLOCK, type Clock } from "../core/clock";
 import { harnessMayRecover, HarnessWatch, HARNESS_RECOVERIES, HARNESS_WINDOW_MS, type Recovery } from "./harness-watch";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
-import { chatSecrets, householdSecrets, redactSecrets, secretMemory } from "../core/redact";
+import { chatSecrets, householdSecrets, redactSecrets, secretMemory, type InboxSecretPaths } from "../core/redact";
 import { chatRoutes } from "./chat-routes";
 import { botErrors, describeError, failureLog } from "./bot-errors";
 import { withheldDetails } from "../infra/failures";
@@ -97,7 +97,6 @@ import { pinnedDialer } from "../infra/outbound";
 import { householdPorts, OwnerDestinations } from "./owner-destinations";
 import { InboxDestinations } from "./inbox-destinations";
 import { coreInboxKind } from "../core/inbox-kinds";
-import type { DescribedInboxSource } from "../core/plugin";
 import type { OutboundDialer } from "../infra/outbound";
 import { outboundOverridesLine, parseOutboundOrigins, type OutboundOrigin } from "../core/outbound";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
@@ -681,7 +680,7 @@ export async function startDaemon(deps: DaemonDeps) {
   // What a bot may be told of a failure, and the owner's log of the rest: every secret Household holds or has seen taken out.
   /** Every secret saved in the config, whether published or not: what logs and errors mask. */
   /** The plugins' inbox source kinds' descriptions (their credential paths), once their host exists below. */
-  let describeInboxKind: (kind: string) => DescribedInboxSource | undefined = () => undefined;
+  let describeInboxKind: (kind: string) => InboxSecretPaths | undefined = () => undefined;
   const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold, channelRegistry.kinds(), describeInboxKind) : [], ...lastRead ? householdSecrets(lastRead, channelRegistry.kinds(), describeInboxKind) : []];
   /**
    * Every secret value seen since the start (bounded): the config's as each one is read or applied, the sign-ins' tokens
@@ -1470,7 +1469,7 @@ export async function startDaemon(deps: DaemonDeps) {
     credentialSources: { register: async (plugin) => { await sourceAccounts.registered(plugin); sourceValues.register(plugin); }, ended: (plugin, how) => sourceValues.ended(plugin, how) },
   });
   // Inbox secrets by each kind's described credential paths: a plugin's kinds too, while it is on (p5-design.md §3.7 a).
-  describeInboxKind = (kind) => plugins.inboxProviders().get(kind)?.described;
+  describeInboxKind = (kind) => plugins.inboxSecretPaths(kind);
   pluginConnectors = new PluginConnectors({
     kinds: () => plugins.connectorKinds(), bindings: connectorBindings, writes: connectorWrites, gate: revocations, files: connectorOptions.files, incarnation: incarnationOf,
     webOrigin: () => (web ? `http://127.0.0.1:${web.port}` : undefined),
@@ -3025,7 +3024,7 @@ export async function startDaemon(deps: DaemonDeps) {
             .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent })),
           // As the logs' redactor has them: the workspace's, its scout runs' (in their VMs), live sign-in tokens, the
           // values credential sources keep now.
-          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, channelRegistry.kinds(), [...lastRead ? chatSecrets(lastRead, channelRegistry.kinds()) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens(), ...liveSourceValues()]) : [],
+          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, channelRegistry.kinds(), [...lastRead ? chatSecrets(lastRead, channelRegistry.kinds(), [], describeInboxKind) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens(), ...liveSourceValues()], describeInboxKind) : [],
         }),
         scoutRoutes: scoutRoutes({config,storage:scoutStorage,scouts,capabilities,drafts:scoutDrafts,tests:capabilityTests,apply:applyConfig,applySecrets,
           vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,

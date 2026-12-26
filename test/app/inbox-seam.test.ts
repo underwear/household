@@ -358,3 +358,24 @@ test("a mailbox's server is screened before its helper runs: a rebinding onto th
   expect(helper).toBe(1);
   await service.stop();
 });
+
+test("with pending events, a source change is refused while its kind's provider is off, though its fingerprint can't be read (Opus re-check minor 3)", async () => {
+  const store = new SqliteStore(":memory:");
+  const provider: SourceProvider = {
+    owner: "fixture",
+    described: { kind: "notes", label: "Notes", schema: z.strictObject({ server: z.string(), token: z.string() }), credentials: ["token"], identity: { omit: ["token"] } },
+    poll: async () => ({ items: [{ id: "n1", title: "note", text: "x" }] }),
+  };
+  const providers = new Map<string, SourceProvider>([["notes", provider]]);
+  const service = new HouseInboxes(store, { post: async () => { throw new Error("channel down"); }, pet: () => {} }, async () => ({ items: [] }), () => 1_000_000, undefined, KEY, undefined, undefined, { plugins: () => providers });
+  const latest = { ...notes, initial: "latest" as const };
+  service.setHouses([work([latest])]);
+  await service.run("work", "notes");
+  expect(service.list("work")[0]!.status.pendingCount).toBe(1);
+  providers.clear();
+  const moved = { ...latest, source: { kind: "notes", server: "other.example.com", token: "notes-token-55" } } as unknown as HouseInbox;
+  expect(() => service.assertChange("work", moved)).toThrow("Deliver pending events before changing the source");
+  // The same source (its title edited): allowed.
+  expect(() => service.assertChange("work", { ...latest, title: "Notes 2" })).not.toThrow();
+  await service.stop();
+});

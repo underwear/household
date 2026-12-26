@@ -125,4 +125,8 @@ test("inbox secrets for redaction come from each kind's described credential pat
   expect(householdSecrets(house([notes]), knownChannelKinds(), (kind) => (kind === "notes" ? described : undefined))).toContain("notes-api-key-9876");
   // Its provider off: no description, its credential field unknown by name.
   expect(householdSecrets(house([notes]), knownChannelKinds())).not.toContain("notes-api-key-9876");
+  // The web chat's masking takes the descriptions the same way.
+  const { chatSecrets } = await import("../../src/core/redact");
+  expect(chatSecrets(house([notes]), knownChannelKinds(), [], (kind) => (kind === "notes" ? described : undefined))).toContain("notes-api-key-9876");
+  expect(chatSecrets(house([notes]), knownChannelKinds())).not.toContain("notes-api-key-9876");
 });

@@ -54,6 +54,7 @@ import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec,
 import { declaredKeyEnv, describedHarnessProblem, type DeclaredKeyEnv } from "../core/harness-contract";
 import type { HarnessDriver, InboxSourceContribution, PluginFetchInit, PluginInboxes } from "../core/plugin";
 import { describedInboxProblem } from "../core/inbox-kinds";
+import type { InboxSecretPaths } from "../core/redact";
 import { InboxDestinationError, type InboxSeam, type SourceProvider as InboxSourceProvider } from "./inbox-seam";
 import { ownedFetch, type OwnedTarget } from "./owned-fetch";
 import type { InstalledHarness } from "./agents";
@@ -1093,6 +1094,8 @@ export class PluginHost {
    * has to say as it lets go (its abort handlers, `deactivate`). Closed once the protocol is over, and at once on a failure.
    */
   private readonly disabling = new Set<Activation>();
+  /** The last description of each inbox kind a plugin provided since Household started: its secret paths (`inboxSecretPaths`). */
+  private readonly knownInboxKinds = new Map<string, InboxSecretPaths>();
   /** The plugins whose pending rows are being drained now (`drainOnce`). */
   private readonly draining = new Set<string>();
   private readonly lib = pluginLib();
@@ -2433,6 +2436,8 @@ export class PluginHost {
    */
   private inboxProvidersOf(entry: Entry, activation: Activation, sources: readonly InboxSourceContribution[]): Map<string, InboxSourceProvider> {
     const { gen } = activation;
+    // Where each kind's credentials are, kept past its run: what redaction reads of an inbox of it while it is off.
+    for (const described of entry.described?.inboxSources ?? []) this.knownInboxKinds.set(described.kind, { credentials: [...described.credentials], ...(described.messengerBot ? { messengerBot: described.messengerBot } : {}), ...(described.destination ? { destination: { ...described.destination } } : {}) });
     const signalOf = (signal: AbortSignal) => AbortSignal.any([signal, gen.controller.signal]);
     return new Map(sources.flatMap((source): [string, InboxSourceProvider][] => {
       const described = entry.described?.inboxSources?.find((each) => each.kind === source.kind);
@@ -2466,6 +2471,14 @@ export class PluginHost {
    * The inbox source kinds of the plugins on now, by kind (core's seam's `plugins`): a plugin's from the moment it counts
    * as on until its run ends (disable step 1, or its failure): from then on its kinds are unavailable and never called.
    */
+  /**
+   * Where an inbox kind's credentials are (`InboxSecretPaths`), for redaction: its provider's description while it is
+   * on, the last one known since Household started while it is off; none for a kind never described here.
+   */
+  inboxSecretPaths(kind: string): InboxSecretPaths | undefined {
+    return this.inboxProviders().get(kind)?.described ?? this.knownInboxKinds.get(kind);
+  }
+
   inboxProviders(): ReadonlyMap<string, InboxSourceProvider> {
     const out = new Map<string, InboxSourceProvider>();
     for (const entry of this.sorted()) {

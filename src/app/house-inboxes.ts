@@ -292,7 +292,10 @@ export class HouseInboxes {
   }
   assertChange(house: string, input: HouseInbox) {
     const old = this.config(house, input.name, true);
-    if ((this.state(house, old).pending.length || this.state(house, old).notifications?.length) && (input.channel !== old.channel || this.seam.fingerprint(input.source) !== this.seam.fingerprint(old.source)))
+    // A kind no one describes now (its provider off) has no fingerprint to compare: any change of its source counts.
+    const described = this.seam.described(old.source.kind) && this.seam.described(input.source.kind);
+    const sourceChanged = described ? this.seam.fingerprint(input.source) !== this.seam.fingerprint(old.source) : JSON.stringify(input.source) !== JSON.stringify(old.source);
+    if ((this.state(house, old).pending.length || this.state(house, old).notifications?.length) && (input.channel !== old.channel || sourceChanged))
       throw new HouseholdError("Deliver pending events before changing the source or channel, or remove this inbox to discard its pending events.");
   }
   /** The owner's "Test connection" of a draft of workspace `house`'s (its address classified for this call alone, §3.6). */

@@ -341,3 +341,21 @@ describe("review minors", () => {
     expect(polls).toHaveLength(0);
   });
 });
+
+describe("redaction of an off plugin kind (Opus re-check minor 3)", () => {
+  test("its secret paths are the last description known, after its provider is off", async () => {
+    const s = setup();
+    await start(s.host);
+    expect(s.host.inboxSecretPaths("notes")).toMatchObject({ credentials: ["token"], destination: { url: "url" } });
+    await s.host.disable("notesrc");
+    expect(s.host.inboxProviders().size).toBe(0);
+    expect(s.host.inboxSecretPaths("notes")).toEqual({ credentials: ["token"], destination: { url: "url" } });
+    expect(s.host.inboxSecretPaths("never")).toBeUndefined();
+    const { householdSecrets, chatSecrets } = await import("../../src/core/redact");
+    const { knownChannelKinds } = await import("../../src/app/kinds");
+    const household = { keys: [], houses: [{ name: "work", channels: [], inboxes: [{ source: { kind: "notes", url: "https://notes.example.com/api/list", token: "notes-token-1234abcd" } }] }] } as never;
+    expect(householdSecrets(household, knownChannelKinds(), (kind) => s.host.inboxSecretPaths(kind))).toContain("notes-token-1234abcd");
+    // The web chat's path takes the descriptions too.
+    expect(chatSecrets(household, knownChannelKinds(), [], (kind) => s.host.inboxSecretPaths(kind))).toContain("notes-token-1234abcd");
+  });
+});
