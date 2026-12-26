@@ -71,20 +71,56 @@ export function isPublicAddress(text: string): boolean {
   return !(a === 0x2001 && (b < 0x200 || b === 0xdb8));
 }
 
+/** CGNAT, `100.64.0.0/10`: Tailscale's and other overlay networks' addresses. */
+const CGNAT_V4 = parseCidr("100.64.0.0/10")!;
+
+/**
+ * The IPv4 address an IPv6 one carries, dotted, judged as that IPv4 address before any check: mapped `::ffff:a.b.c.d`
+ * (also written in hex, `::ffff:c0a8:4002`), translated `::ffff:0:a.b.c.d`, compatible `::a.b.c.d` (not `::` or
+ * `::1`), NAT64's well-known prefix `64:ff9b::/96`, and 6to4 `2002::/16`. A plain IPv4 address is itself (in its one
+ * spelling); a plain IPv6 address, or text that is not an address, is undefined.
+ */
+export function unwrapV4(text: string): string | undefined {
+  const dotted = (ip: number) => [ip >>> 24, (ip >>> 16) & 255, (ip >>> 8) & 255, ip & 255].join(".");
+  if (!text.includes(":")) {
+    const v4 = parseIpv4(text);
+    return v4 === undefined ? undefined : dotted(v4);
+  }
+  const groups = parseIpv6(text);
+  if (!groups) return undefined;
+  const [a, b, c, d, e, f, g, h] = groups as [number, number, number, number, number, number, number, number];
+  const zeros = (...parts: number[]) => parts.every((part) => part === 0);
+  const low = g * 0x10000 + h;
+  if (zeros(a, b, c, d, e) && f === 0xffff) return dotted(low); // mapped
+  if (zeros(a, b, c, d) && e === 0xffff && f === 0) return dotted(low); // translated (SIIT)
+  if (zeros(a, b, c, d, e, f) && !(g === 0 && h <= 1)) return dotted(low); // compatible; `::` and `::1` are IPv6's own
+  if (a === 0x64 && b === 0xff9b && zeros(c, d, e, f)) return dotted(low); // NAT64, well-known prefix
+  if (a === 0x2002) return dotted(b * 0x10000 + c); // 6to4
+  return undefined;
+}
+
 /**
  * Whether an address is on a local network (RFC 1918, or an IPv6 unique local one, `fc00::/7`): another device
- * there, such as a printer or a NAS. Never loopback, link-local (cloud metadata) or a reserved range. That it is
- * not this machine's own address is the caller's to check (`screenHost`).
+ * there, such as a printer or a NAS. Never loopback, link-local (cloud metadata) or a reserved range. An IPv6 address
+ * that carries an IPv4 one is judged by it (`unwrapV4`). That it is not this machine's own address is the caller's to
+ * check (`screenHost`).
  */
 export function isLanAddress(text: string): boolean {
-  const lanV4 = (ip: number) => LAN_V4.some((cidr) => cidrContains(cidr, ip));
-  const v4 = parseIpv4(text);
-  if (v4 !== undefined) return lanV4(v4);
+  const v4 = unwrapV4(text);
+  if (v4 !== undefined) return LAN_V4.some((cidr) => cidrContains(cidr, parseIpv4(v4)!));
   const groups = parseIpv6(text);
-  if (!groups) return false;
-  const [a, b, c, d, e, f, g, h] = groups as [number, number, number, number, number, number, number, number];
-  if ([a, b, c, d, e].every((part) => part === 0) && f === 0xffff) return lanV4(g * 0x10000 + h); // ::ffff:a.b.c.d
-  return (a & 0xfe00) === 0xfc00;
+  return !!groups && (groups[0]! & 0xfe00) === 0xfc00;
+}
+
+/**
+ * Whether an address is "private" to an owner destination's `local` class: RFC 1918, IPv6 unique local `fc00::/7`, or
+ * CGNAT `100.64.0.0/10` (Tailscale and other overlay networks), judged after `unwrapV4`. The always-refused addresses
+ * among them (`100.100.100.200`, `fd00:ec2::254`) are the destination screen's to refuse, before this.
+ */
+export function isPrivateNetworkAddress(text: string): boolean {
+  const v4 = unwrapV4(text);
+  if (v4 !== undefined) return isLanAddress(v4) || cidrContains(CGNAT_V4, parseIpv4(v4)!);
+  return isLanAddress(text);
 }
 
 /** Whether `address` lies in `subnet` (`192.168.64.0/24`, `fd00:1::/64`; the address part need not be the network's). */
