@@ -280,16 +280,16 @@ async function features(paths: Paths, args: string[], values: ScoutValues): Prom
   const listed = changed.length ? await featureList() : [];
   const plugins = new Set(listed.filter((feature) => feature.plugin && !feature.kept).map((feature) => feature.name));
   const waiting = new Map(listed.filter((feature) => feature.kept && feature.off).map((feature) => [feature.name, feature.off!]));
-  const answer = await api<{ house?: { preview?: { bindAddress: string; publicHost: string } }; applying?: true }>(paths, "PUT", `${house(name)}/features`, { features: requested, preview });
-  // What was saved, as the daemon normalized it, against what was there: links open now close only when it differs,
-  // and only once Household has applied it.
-  const saved = answer?.house?.preview ?? preview;
-  const linksMoved = saved.bindAddress !== view.preview.bindAddress || saved.publicHost !== view.preview.publicHost;
-  return out(values, wanted, () => {
-    if (changes.length) say(`workspace '${name}': ${Object.entries(wanted).map(([feature, on]) => `${feature} ${on ? "on" : "off"}`).join(", ")}`);
-    if (linksChanged && !linksMoved) say(`workspace '${name}': preview links unchanged (listen on ${saved.bindAddress}, links use ${saved.publicHost}); links open now stay open`);
-    else if (linksChanged && answer?.applying) say(`workspace '${name}': preview links listen on ${saved.bindAddress}, links use ${saved.publicHost}; saved, and applied once Household finishes applying its changes: links open now close then`);
-    else if (linksChanged) say(`workspace '${name}': preview links listen on ${saved.bindAddress}, links use ${saved.publicHost}; links open now are closed`);
+  const answer = await api<{ house?: { features?: Record<string, boolean>; preview?: { bindAddress: string; publicHost: string } }; applying?: true; previews?: { closed: number; open: number } }>(paths, "PUT", `${house(name)}/features`, { features: requested, preview });
+  // What was saved, as the daemon answers it (a switch another edit changed meanwhile included); what became of open
+  // previews only as the daemon reports it once applied, never worked out here from the config.
+  const saved = answer?.house?.features ?? wanted;
+  const links = answer?.house?.preview ?? preview;
+  return out(values, saved, () => {
+    if (changes.length) say(`workspace '${name}': ${Object.entries(saved).map(([feature, on]) => `${feature} ${on ? "on" : "off"}`).join(", ")}`);
+    if (linksChanged) say(`workspace '${name}': preview links listen on ${links.bindAddress}, links use ${links.publicHost}`);
+    if (answer?.applying) say("saved; Household is still applying its changes, and goes on by itself");
+    else if (answer?.previews && answer.previews.closed + answer.previews.open > 0) say(`previews: ${answer.previews.closed} closed, ${answer.previews.open} still open or waiting for you`);
     for (const feature of changed.filter((each) => waiting.has(each))) say(`${feature}: ${waiting.get(feature)}; the switch is saved and applies once it is on again`);
     const told = changed.filter((feature) => !waiting.has(feature));
     if (running > 0 && told.some((feature) => !plugins.has(feature))) say(`its running bots (${running}) restart to be told, each once it is next idle (within 10 minutes)`);

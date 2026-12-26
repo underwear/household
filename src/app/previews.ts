@@ -55,6 +55,8 @@ export class Previews {
     this.clock = deps.clock ?? CLOCK;
     this.botErrors = deps.botErrors ?? botErrors(failureLog((text, failure) => deps.log({ house: failure.house, pet: failure.pet }, text)));
   }
+  /** The ids of workspace `house`'s previews waiting for the owner or open now (any bot's). */
+  of(house: string): string[] { return [...this.entries.values()].filter(e => !e.done && e.view.house === house).map(e => e.view.id); }
   list(caller: PetIdentity): PreviewView[] { return [...this.entries.values()].filter(e => !e.done && same(e.view, caller)).map(e => ({ ...e.view })); }
   private allowed(caller: PetIdentity) {
     const house = this.deps.house(caller.house);

@@ -125,7 +125,7 @@ export interface WebRoutesDeps {
   pluginOwnerApi?: (request: Request) => Promise<Response | undefined>;
   /** The messenger plugins' setup, served by core at `/api/plugins/<id>/setup/*` (`messengerSetupRoutes`): before their own routes. */
   setupRoutes?: (request: Request) => Promise<Response | undefined>;
-  previews?: Pick<Previews, "list" | "close">;
+  previews?: Pick<Previews, "list" | "close" | "of">;
   sideworkers?: Pick<Sideworkers, "list" | "closeForOwner" | "expanded">;
   auth: WebAuth;
   skills?: HouseSkills;
@@ -865,7 +865,14 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["GET", /^\/api\/features$/, async () => json(featureRegistry.list() satisfies FeatureView[])],
     ["PUT", at("/features"), async ({ request, params: [house] }) => {
       const settings = await bodyOf(request, featureRegistry.settingsSchema());
-      return written(await config.setHouseFeatures(house!, settings, featureRegistry.names()), house!, "features changed");
+      // What became of the workspace's previews (a switch or the links' address changed closes them, as the reload that
+      // applies it decides): taken from the previews themselves once it is applied, never worked out from the config.
+      const before = deps.previews?.of(house!) ?? [];
+      const household = await config.setHouseFeatures(house!, settings, featureRegistry.names());
+      events.info(`web: workspace ${house!} features changed`);
+      const state = await applied();
+      const after = state.applying || !deps.previews ? undefined : new Set(deps.previews.of(house!));
+      return json({ house: await viewOf(household, house!), ...state, ...pausedAfter(household, house!), ...(after ? { previews: { closed: before.filter((id) => !after.has(id)).length, open: after.size } } : {}) } satisfies WriteView);
     }],
     ["GET", at("/sideworkers"), async ({ params: [house] }) => {
       if (!findHouse(await config.load(), house!)) throw new NotFoundError("workspace not found");

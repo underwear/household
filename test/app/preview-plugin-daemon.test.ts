@@ -187,7 +187,7 @@ test("with the plugin off, the bot is told nothing of previews (not that they ar
   }
 }, 40_000);
 
-test("`house features --preview-host` with a preview open: the same address leaves its link open and says so; another closes it and says so", async () => {
+test("`house features` with a preview open says only what became of it, as the daemon reports it once applied", async () => {
   const f = await householdFixture();
   await f.config.setHouseFeatures(FIXTURE.house, { features: { preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
   f.runtime.output = () => "READY";
@@ -195,19 +195,33 @@ test("`house features --preview-host` with a preview open: the same address leav
   const daemon = await f.start();
   const said: string[] = [];
   const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
+  const openOne = async (port: number) => {
+    await call(f, FIXTURE.bot, "preview_open", { port, title: "App", reason: "Review the page" });
+    await f.channel!.press(await cardFor(f, port), 0, "Open for 15 minutes");
+    await until(async () => ((await f.api("GET", PREVIEWS))!.body as PreviewView[]).some((view) => view.port === port && view.status === "active"));
+    return ((await f.api("GET", PREVIEWS))!.body as PreviewView[]).find((view) => view.port === port)!.url!;
+  };
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
-    await call(f, FIXTURE.bot, "preview_open", { port: 3000, title: "App", reason: "Review the page" });
-    await f.channel!.press(await cardFor(f, 3000), 0, "Open for 15 minutes");
-    await until(async () => ((await f.api("GET", PREVIEWS))!.body as PreviewView[]).some((view) => view.status === "active"));
-    const url = ((await f.api("GET", PREVIEWS))!.body as PreviewView[])[0]!.url!;
+    // The reviewer's case: household.yaml says another link host than the running one (an edit not applied yet); the CLI
+    // restores the running one. Nothing changes for the open link, and nothing is said to have closed.
+    const url = await openOne(3000);
+    await f.config.setHouseFeatures(FIXTURE.house, { features: {}, preview: { bindAddress: "127.0.0.1", publicHost: "localhost" } });
     await runScouts(f.paths, "features", [FIXTURE.house], { "preview-host": "127.0.0.1" });
-    expect(said.at(-1)).toBe(`workspace '${FIXTURE.house}': preview links unchanged (listen on 127.0.0.1, links use 127.0.0.1); links open now stay open`);
+    expect(said.slice(-2)).toEqual([`workspace '${FIXTURE.house}': preview links listen on 127.0.0.1, links use 127.0.0.1`, "previews: 0 closed, 1 still open or waiting for you"]);
     expect(await listening(url)).toBe(true);
+    // Previews turned off with the address unchanged: the link closes, and that is what is said.
+    await runScouts(f.paths, "features", [FIXTURE.house, "preview=off"], { "preview-host": "127.0.0.1" });
+    expect(said).toContain("previews: 1 closed, 0 still open or waiting for you");
+    expect(said.some((line) => line.includes("stay open"))).toBe(false);
+    expect(await listening(url)).toBe(false);
+    // On again, another link host: the open link closes, reported.
+    await runScouts(f.paths, "features", [FIXTURE.house, "preview=on"], {});
+    const next = await openOne(3001);
     await runScouts(f.paths, "features", [FIXTURE.house], { "preview-host": "localhost" });
-    expect(said.at(-1)).toBe(`workspace '${FIXTURE.house}': preview links listen on 127.0.0.1, links use localhost; links open now are closed`);
-    await until(async () => !(await listening(url)), 2000);
-    expect((await f.api("GET", PREVIEWS))!.body).toEqual([]);
+    expect(said.at(-1)).toBe("previews: 1 closed, 0 still open or waiting for you");
+    expect(said.filter((line) => line === "previews: 1 closed, 0 still open or waiting for you")).toHaveLength(2);
+    expect(await listening(next)).toBe(false);
   } finally {
     log.mockRestore();
     await daemon.stop();
