@@ -383,6 +383,8 @@ interface Activation {
    * lets through, never a timer or anything else of it running meanwhile.
    */
   afterDrain?: CallRecord;
+  /** Its `turns.adopt()` call while it runs (Household's adoption pass at a reload): where `ctx.turns.adopt` works too. */
+  adopting?: CallRecord;
   /** Its listeners of the household's timezone (`ctx.household.onTimezone`), and the zone they were last told (or read). */
   timezoneListeners: ((timezone: string) => void)[];
   toldTimezone?: string;
@@ -713,7 +715,7 @@ export interface PluginHostDeps {
    * Scheduled turns, core's side (app/turns.ts): what `ctx.turns` asks of core for a plugin with the registry grant
    * `bot-turns` and an origin Household's registry gives it. None: such a plugin fails as it is turned on.
    */
-  turns?: Pick<Turns, "ready" | "hasTurns" | "schedule" | "status" | "on" | "issue" | "resolve" | "adopt" | "replay">;
+  turns?: Pick<Turns, "ready" | "hasTurns" | "schedule" | "status" | "on" | "issue" | "resolve" | "adopt" | "replay" | "adoptable">;
   /** The household's timezone as applied now (`ctx.household.timezone`); UTC when not given. */
   timezone?(): string;
 }
@@ -890,7 +892,7 @@ function copyContributions(raw: unknown): Contributions {
     else if (key === "connectors") out.connectors = Array.isArray(value) ? [...value].map(copyConnector) : value;
     else if (key === "harnesses") out.harnesses = Array.isArray(value) ? [...value].map(copyDriver) : value;
     else if (key === "credentialSources") out.credentialSources = Array.isArray(value) ? [...value].map(copySource) : value;
-    else if (key === "turns") out.turns = value && typeof value === "object" ? Object.freeze({ afterDrain: bound(value, "afterDrain") }) : value;
+    else if (key === "turns") out.turns = value && typeof value === "object" ? Object.freeze({ afterDrain: bound(value, "afterDrain"), ...((value as { adopt?: unknown }).adopt !== undefined ? { adopt: bound(value, "adopt") } : {}) }) : value;
     else out[key] = value;
   }
   return out as Contributions;
@@ -2175,6 +2177,7 @@ export class PluginHost {
     if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
     if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
     if (given.turns !== undefined && typeof given.turns?.afterDrain !== "function") return "its turns contribution has no afterDrain()";
+    if (given.turns?.adopt !== undefined && typeof given.turns.adopt !== "function") return "its turns contribution's adopt is not a function";
     // Its scheduled turns' part needs core's side of them (`ctx.turns`): a Household that runs none, or an origin the
     // registry does not give it as one of messages', has nothing for it to adopt, reconcile or schedule.
     if (given.turns !== undefined && (!this.deps.turns || !this.turnOriginOf(entry))) return "it contributes turns, and this Household runs no scheduled turns for it";
@@ -2587,6 +2590,32 @@ export class PluginHost {
   }
 
   /**
+   * Household's adoption pass (P5.4 review, M4), at a reload after its deletions are cleared: each plugin on with a
+   * `turns.adopt` whose registry table (`adoptFrom`) has rows without a target of a bot that has scheduled tasks now (a
+   * bot put back in household.yaml, a dormant one revived) is called to take them over, under its generation and the
+   * activation's time; `ctx.turns.adopt` works there. The rows a deletion left were deleted with it (`botRows`), so
+   * those left are the name's own. One that throws makes only its plugin not work fully.
+   */
+  async adoptTargetless(): Promise<void> {
+    for (const entry of this.sorted()) {
+      const activation = entry.activation;
+      const adopt = activation?.contributions.turns?.adopt;
+      const from = this.registryOf(entry)?.adoptFrom;
+      if (!activation?.gen.alive || !adopt || !from || !this.deps.turns) continue;
+      let waiting = false;
+      try { waiting = this.deps.turns.adoptable(from); } catch { continue; }
+      if (!waiting) continue;
+      try {
+        await timed(Promise.resolve().then(() => this.call(entry.id, activation.gen, "turns.adopt", () => adopt(), { record: (record) => { activation.adopting = record; } })), this.timeout("activate"), "turns.adopt did not finish within its time");
+      } catch (error) {
+        if (activation.gen.alive) this.degrade(entry, error instanceof TimedOut ? `its turns.adopt did not finish within ${this.timeout("activate") / 1000} s` : reasonOf(error));
+      } finally {
+        delete activation.adopting;
+      }
+    }
+  }
+
+  /**
    * The household's timezone may have changed (a reload applied household.yaml): each plugin on whose listeners were told
    * (or which read) another one is told the new one, each listener under its generation; one that throws makes only its
    * plugin not work fully.
@@ -2651,7 +2680,8 @@ export class PluginHost {
         // Only from inside its afterDrain call (its own record, carried by its continuations): not activate, a tool, a
         // route, nor a timer that fires while an afterDrain that awaits is still running.
         const current = this.calls.getStore();
-        if (!activation.afterDrain || current !== activation.afterDrain || current.settled) throw refused("ctx.turns.adopt is only for turns.afterDrain, as it is turned on");
+        const inside = (record: CallRecord | undefined) => !!record && current === record && !record.settled;
+        if (!inside(activation.afterDrain) && !inside(activation.adopting)) throw refused("ctx.turns.adopt is only for turns.afterDrain, as it is turned on, and for turns.adopt, Household's adoption pass");
         const from = this.registryOf(entry)?.adoptFrom;
         if (!from) throw refused("Household's registry names no rows of it to take over");
         if (typeof house !== "string" || typeof bot !== "string") throw refused("ctx.turns.adopt takes a workspace's name and a bot's");

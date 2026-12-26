@@ -245,7 +245,7 @@ describe("adopt (N2): inside turns.afterDrain only, for a configured bot that st
     await start(host, on("tasks"));
     expect(view(host, "tasks").state).toBe("active");
     await Bun.sleep(20);
-    const REFUSED = "plugin Tasks: ctx.turns.adopt is only for turns.afterDrain, as it is turned on";
+    const REFUSED = "plugin Tasks: ctx.turns.adopt is only for turns.afterDrain, as it is turned on, and for turns.adopt, Household's adoption pass";
     expect(tried).toEqual([REFUSED, REFUSED]);
     expect(JSON.parse(await callTool(host, world, "tasks_go", "sibling"))).toBe(REFUSED);
     const api = pluginOwnerApi({ host, config: { load: async () => ({ houses: world.configured() }) as never }, helperOf: () => undefined });
@@ -275,7 +275,7 @@ describe("adopt (N2): inside turns.afterDrain only, for a configured bot that st
     const { host } = setup({ bundled: [bundled("tasks", plugin("tasks", hooks).module)] });
     await start(host, on("tasks"));
     expect(view(host, "tasks").state).toBe("active");
-    expect(tried).toEqual(["plugin Tasks: ctx.turns.adopt is only for turns.afterDrain, as it is turned on"]);
+    expect(tried).toEqual(["plugin Tasks: ctx.turns.adopt is only for turns.afterDrain, as it is turned on, and for turns.adopt, Household's adoption pass"]);
     expect(adopted).toMatch(/^tt_/);
   });
 

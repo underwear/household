@@ -16,7 +16,7 @@ export type TurnReadiness = "ready" | "waiting" | "gone";
 
 export interface TurnsDeps {
   store: Pick<ScheduledTurns, "schedule" | "status" | "on" | "replay">;
-  targets: Pick<TurnTargetStore, "issue" | "get" | "targetless">;
+  targets: Pick<TurnTargetStore, "issue" | "get" | "targetless" | "targetlessPairs">;
   /**
    * The bot's side (today's predicate, `daemon.ts`): `gone` unless it is configured with scheduled tasks (a bot, placed
    * or unavailable); `waiting` unless it is placed, enabled, not suspended or held, and its name active; else `ready`.
@@ -110,6 +110,11 @@ export class Turns {
     if (!row || row.plugin !== plugin) return undefined;
     if (!this.hasTurns(row.house, row.bot) || this.deps.incarnationOf(row.house, row.bot) !== row.incarnation) return undefined;
     return { house: row.house, bot: row.bot };
+  }
+
+  /** Whether rows of `from` are waiting for a target that `adopt` would give now: a pair of a bot with scheduled tasks. */
+  adoptable(from: AdoptFrom): boolean {
+    return this.deps.targets.targetlessPairs(from).some(({ house, bot }) => this.hasTurns(house, bot));
   }
 
   /**

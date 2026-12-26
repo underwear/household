@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import type { AgentAdapter } from "../../src/core/agent";
 import { callControl } from "../../src/infra/control-socket";
+import { join } from "node:path";
 import { waitFor } from "../helpers";
 import { FAKE_HARNESS, FIXTURE, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
 
@@ -20,8 +21,8 @@ const TASK = { id: "job-daemon", name: "Water the plants", body: "Water the plan
 const tasksAt = `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}/plugins/cron/tasks`;
 
 /** The fixture with a harness that says when its bot is idle (`idle.now`, the test's): what a scheduled turn waits for. */
-async function fixture() {
-  const f = await householdFixture();
+async function fixture(database?: string) {
+  const f = await householdFixture(database ? { database } : {});
   f.runtime.output = () => "READY";
   const idle = { now: false };
   const harness: AgentAdapter = { ...fakeHarness(), isIdle: async () => idle.now };
@@ -102,6 +103,28 @@ test("the workspace's Scheduled tasks switch off: a task due meanwhile waits unf
     await Bun.sleep(1500);
     const fired = f.read((store) => (store as unknown as { db: { query(sql: string): { get(): { n: number } } } }).db.query("SELECT count(*) AS n FROM messages WHERE origin = 'cron' AND text LIKE '%Count the meters.%'").get().n);
     expect(fired).toBe(1);
+  } finally {
+    await daemon.stop();
+  }
+}, 40_000);
+
+test("a bot put back in household.yaml gets its tasks from before targets at that reload, the plugin never turned off and on (P5.4 review M4)", async () => {
+  const { f } = await fixture(join(import.meta.dir, "..", "fixtures", "cron-upgrade", "v0.23.1.db"));
+  const daemon = await f.start();
+  const ghost = () => f.read((store) => (store as unknown as { db: { query(sql: string): { get(): { target: string | null; state: string } } } }).db.query("SELECT target, state FROM cron_jobs WHERE pet = 'ghost'").get());
+  try {
+    await waitFor(() => f.lines.some((line) => line.includes(`the scheduled tasks of ${FIXTURE.house}/${FIXTURE.bot} are taken over`)), 10_000);
+    await Bun.sleep(1500);
+    expect(ghost().target).toBeNull();
+    // Said once that it waits for a bot to take it over.
+    expect(f.lines.filter((line) => line.includes("waits: no bot ghost with scheduled tasks is configured"))).toHaveLength(1);
+    // The ghost put back (by hand in household.yaml), a reload.
+    await f.config.addPet(FIXTURE.house, "ghost", { title: "Ghost", agent: FAKE_HARNESS, key: "fake" });
+    await callControl(f.paths.socket, "/reload");
+    await waitFor(() => f.lines.some((line) => line.includes(`the scheduled tasks of ${FIXTURE.house}/ghost are taken over`)), 10_000);
+    expect(String(ghost().target)).toMatch(/^tt_/);
+    // And its overdue task's catch-up fires, once.
+    await waitFor(() => f.read((store) => (store as unknown as { db: { query(sql: string): { get(): { n: number } } } }).db.query("SELECT count(*) AS n FROM messages WHERE origin = 'cron' AND pet = 'ghost'").get().n) === 1, 10_000);
   } finally {
     await daemon.stop();
   }

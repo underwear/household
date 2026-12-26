@@ -32,8 +32,13 @@ export class CronScheduler {
       if (caught > 0) this.log.info(`${caught} run${caught === 1 ? "" : "s"} caught up with ${caught === 1 ? "its message" : "their messages"}`);
     }
     for (const job of this.store.due(now)) {
-      // A task from before turn targets whose bot was not configured when the plugin came on waits for the next time it does.
-      if (job.target === null) continue;
+      // A task from before turn targets whose bot is not configured waits until Household takes it over (as it comes on,
+      // or at a reload that configures its bot); said once.
+      if (job.target === null) {
+        if (!this.told.has(job.id)) this.log.warn(`task ${job.id} of ${job.house}/${job.pet} waits: no bot ${job.pet} with scheduled tasks is configured in workspace ${job.house} to take it over`);
+        this.told.add(job.id);
+        continue;
+      }
       const ready = this.turns.ready(job.target);
       if (ready === "waiting") continue;
       if (ready === "gone") {

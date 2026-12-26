@@ -2757,6 +2757,9 @@ export async function startDaemon(deps: DaemonDeps) {
       timezone = householdTimezone(household.timezone);
       plugins.timezoneChanged();
       appliedHousehold = household;
+      // Rows of plugins' scheduled tasks without a target of a bot configured now (put back, revived): taken over now,
+      // as applied, this reload's deletions cleared first (P5.4 review, M4).
+      await plugins.adoptTargetless();
       seeConfig(household);
       heldHouses = holding;
       events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);

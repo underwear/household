@@ -1026,7 +1026,15 @@ export interface Contributions {
    * time. There, and only there, it may `ctx.turns.adopt`; it reconciles its unfinished runs against `ctx.turns.status`
    * and starts its scheduler. Core lets its origin's held messages go once it returns. A throw fails the activation.
    */
-  turns?: { afterDrain(): void | Promise<void> };
+  turns?: {
+    afterDrain(): void | Promise<void>;
+    /**
+     * Household's adoption pass (P5.4 review, M4): called at a reload while it is on, after that reload's deletions are
+     * cleared, when Household's registry table of its rows has rows without a target of a bot that has scheduled tasks
+     * now (a bot put back in household.yaml, say). There too, as in `afterDrain`, it may `ctx.turns.adopt`.
+     */
+    adopt?(): void | Promise<void>;
+  };
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */

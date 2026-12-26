@@ -62,20 +62,26 @@ export function activateWith(ctx: PluginContext, clock: CronClock = { now: () =>
   // A run follows its message from now on: each status change and what the bot did with its turn, after commit.
   turns.on((event) => store.turnEvent(event));
   const scheduler = new CronScheduler(store, turns, ctx.log, () => clock.now());
+  /** Each bot's tasks without a target taken over, when Household issues one (a bot configured with scheduled tasks). */
+  const adoptAll = () => {
+    for (const { house, pet } of store.targetless()) {
+      const target = turns.adopt(house, pet);
+      if (target) store.adopted(house, pet, target.id);
+    }
+  };
   return {
     tools: { tools: () => cronTools(store, { target: (caller) => turns.target(caller).id, now: () => clock.now(), tagFreeJson: ctx.lib.tagFreeJson }) },
     prompt: { ...CRON_PROMPT },
     routes: cronRoutes(store, { target: (bot) => turns.target(bot).id, now: () => clock.now() }, refuse),
     turns: {
+      // Household's adoption pass at a reload: tasks from before targets of a bot configured since (put back, revived).
+      adopt: () => adoptAll(),
       // As it comes on, after Household cleared the deleted bots' tasks (its drain): the tasks from before turn targets
       // taken over for each bot still configured, the plan made again if the household's timezone changed meanwhile, the
       // runs caught up with their messages, and the scheduler started. Its first tick is the catch-up: each task that fell
       // due meanwhile fires once, marked late, as soon as its bot may get a turn.
       afterDrain: () => {
-        for (const { house, pet } of store.targetless()) {
-          const target = turns.adopt(house, pet);
-          if (target) store.adopted(house, pet, target.id);
-        }
+        adoptAll();
         store.setTimezone(ctx.household.timezone(), clock.now());
         ctx.household.onTimezone((timezone) => store.setTimezone(timezone, clock.now()));
         store.reconcile(undefined, clock.now());
