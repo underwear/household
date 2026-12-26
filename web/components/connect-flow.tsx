@@ -16,9 +16,12 @@ import { ChoiceList, FormGroup, SwitchList, TextField } from "./fields";
 export const beginLabel = (flow: ConnectFlowView, label: string): string =>
   flow.kind === "oauth" ? `Continue to ${label}` : flow.kind === "paste" ? "Open the sign-in page" : flow.kind === "device" ? "Get a code" : "Connect";
 
-/** A flow's fields as the form starts them: an empty text, no options chosen, off. */
-export const initialFields = (fields: readonly FormField[]): Record<string, unknown> =>
-  Object.fromEntries(fields.map((field) => [field.key, field.type === "string" ? "" : field.type === "enums" ? [] : field.type === "boolean" ? false : field.options[0]?.value ?? ""]));
+/**
+ * A flow's fields as the form starts them: what the connection reconnected has (`existing`, its own fields), else each
+ * field's default, else an empty text, no options chosen, off.
+ */
+export const initialFields = (fields: readonly FormField[], existing: Record<string, unknown> = {}): Record<string, unknown> =>
+  Object.fromEntries(fields.map((field) => [field.key, Object.hasOwn(existing, field.key) && !(field.type === "string" && field.secret) ? existing[field.key] : field.default ?? (field.type === "string" ? "" : field.type === "enums" ? [] : field.type === "boolean" ? false : field.options[0]?.value ?? "")]));
 
 /** What the form sends: its fields as given (an empty text left out), the bots, the access, and the account it reconnects. */
 export const flowInput = (flow: ConnectFlowView, fields: Record<string, unknown>, pets: string[], writePolicy: ConnectorWritePolicy, reconnects?: string) => ({
@@ -58,7 +61,7 @@ export function ConnectFlow({ house, kind, existing, onClose, saved, navigate = 
   const flows = (kind.flows ?? []).filter((flow) => !existing || flow.reconnect);
   const [chosen, setChosen] = useState<ConnectFlowView | undefined>(flows.length === 1 ? flows[0] : undefined);
   const [choice, setChoice] = useState(flows[0]?.kind ?? "");
-  const [fields, setFields] = useState<Record<string, unknown>>(() => initialFields(chosen?.fields ?? []));
+  const [fields, setFields] = useState<Record<string, unknown>>(() => initialFields(chosen?.fields ?? [], existing?.fields));
   const [pets, setPets] = useState<string[]>(existing?.bots ?? []);
   const [access, setAccess] = useState<ConnectorWritePolicy>(existing?.access ?? "disabled");
   const [flow, setFlow] = useState<FlowView>();
@@ -86,7 +89,7 @@ export function ConnectFlow({ house, kind, existing, onClose, saved, navigate = 
     return (
       <Dialog onClose={close} spec={{
         title, step: "flow-choice", confirmLabel: "Next",
-        onConfirm: async () => { const next = flows.find((each) => each.kind === choice); setChosen(next); setFields(initialFields(next?.fields ?? [])); return "stay"; },
+        onConfirm: async () => { const next = flows.find((each) => each.kind === choice); setChosen(next); setFields(initialFields(next?.fields ?? [], existing?.fields)); return "stay"; },
         children: <ChoiceList label="How to connect" value={choice} onChange={setChoice} options={flows.map((each) => ({ value: each.kind, label: each.label }))} />,
       }} />
     );

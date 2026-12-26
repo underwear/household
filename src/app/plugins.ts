@@ -3,6 +3,7 @@
  * literal JSON import of its manifest and a literal `import()` thunk of its daemon entry: a plugin turned off never
  * has its top-level code run, and the bundler sees every file. Only this module imports a plugin (AGENTS.md, Layers).
  */
+import google from "../plugins/google/package.json" with { type: "json" };
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
 import memory from "../plugins/memory/package.json" with { type: "json" };
 import slack from "../plugins/slack/package.json" with { type: "json" };
@@ -48,6 +49,7 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: telegram, load: () => import("../plugins/telegram/daemon.ts"), files: () => bundledFiles("telegram") },
   { manifest: httpChannel, load: () => import("../plugins/http-channel/daemon.ts"), files: () => bundledFiles("http-channel") },
   { manifest: slack, load: () => import("../plugins/slack/daemon.ts"), files: () => bundledFiles("slack") },
+  { manifest: google, load: () => import("../plugins/google/daemon.ts"), files: () => bundledFiles("google") },
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory") },
 ];
 
@@ -85,4 +87,13 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   // threads, cards and reactions (`slack.<team>.<chat>.…`) and of each bot's events seen (`slack.<team>.<bot>.seen`),
   // adopted in place. Not the Slack connector's record (`house.connectors.slack.v1`), which stays core's.
   slack: { kv: { prefixes: ["slack."] } },
+  // Google, as Household kept it before it was a plugin (p4-design.md §3.4, §3.7, §7.1): its connections' list (its
+  // tokens, adopted in place; their bots and access are Household's records'), the variables that name another OAuth
+  // client (a source build's), and its drafts' lock keys (`gmail-draft:<account>/<draft>`), kept byte for byte so a draft
+  // waiting since before still blocks a second card. Its bots' tools keep their names: they are made from its kind.
+  google: {
+    kv: { keys: ["house.connectors.google.v1"] },
+    env: ["HOUSEHOLD_GOOGLE_CLIENT_ID", "HOUSEHOLD_GOOGLE_CLIENT_SECRET"],
+    lockPrefixes: ["gmail-draft:"],
+  },
 };

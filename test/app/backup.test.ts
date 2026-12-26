@@ -146,7 +146,7 @@ test("export: one archive (mode 600) of the manifest, the config (keys and token
     "tls: ca.crt, ca.key",
     `bot work/sibling: home ${HOME} (paused while saved)`,
     "bot work/stool: no home yet, skipped",
-    expect.stringMatching(/^plugins: http-channel \S+ \(bundled, data version \d+\), memory \S+ \(bundled, data version \d+\), slack \S+ \(bundled, data version \d+\), telegram \S+ \(bundled, data version \d+\); a local plugin's code is never in a backup$/),
+    expect.stringMatching(/^plugins: google \S+ \(bundled, data version \d+\), http-channel \S+ \(bundled, data version \d+\), memory \S+ \(bundled, data version \d+\), slack \S+ \(bundled, data version \d+\), telegram \S+ \(bundled, data version \d+\); a local plugin's code is never in a backup$/),
   ]);
   const dir = tempDir();
   await unpackFile(file, dir, 1e9);

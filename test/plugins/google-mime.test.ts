@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { decodeBytes, parseAddressList, parseContentType } from "../../src/core/mime";
+import { decodeBytes, parseAddressList, parseContentType } from "../../src/plugins/google/mime.ts";
 
 test("an address list reads mailboxes only: names, quoted strings and comments never add an address; anything else is not read", () => {
   expect(parseAddressList('Ann <ann@example.org>, "Smith, Bob" <bob@example.org>, carol@example.org (Carol <x@y.z>)')).toEqual(["ann@example.org", "bob@example.org", "carol@example.org"]);

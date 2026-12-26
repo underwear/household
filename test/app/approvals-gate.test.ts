@@ -7,9 +7,6 @@ import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import type { DashboardLink, StatusReport } from "../../src/app/daemon";
 import { connector, connectorKinds, type ConnectorKind, type ConnectorOptions } from "../../src/app/connectors";
-import { GoogleConnectors } from "../../src/app/google-connectors";
-import { googleConnectorRoutes } from "../../src/app/google-connector-routes";
-import { googleConnectorTools } from "../../src/app/google-connector-tools";
 import { MailConnectors } from "../../src/app/mail-connectors";
 import { mailConnectorRoutes } from "../../src/app/mail-connector-routes";
 import { mailConnectorTools } from "../../src/app/mail-connector-tools";
@@ -20,8 +17,10 @@ import { mailConnectionSchema } from "../../src/core/mail-connectors";
 import { SLACK_READ_SCOPES, SLACK_WRITE_SCOPES } from "../../src/core/slack-connectors";
 import { callControl } from "../../src/infra/control-socket";
 import type { StoredApproval } from "../../src/infra/approval-store";
-import type { GoogleFetch } from "../../src/infra/google/client";
-import { boundaryOf } from "../../src/infra/google/operations";
+import { boundaryOf } from "../../src/plugins/google/operations.ts";
+import { bundledPlugins } from "../../src/app/plugins";
+import { CLIENT_ENV, GoogleFake } from "../plugins/google-kit";
+import { telegramOrigins } from "../plugins/telegram-kit";
 import { mailDriver, type MailDriver } from "../../src/infra/mail/client";
 import { MAIL_APPROVAL_OPERATIONS, type MailSendWire } from "../../src/infra/mail/operations";
 import type { SlackFetch } from "../../src/infra/slack/client";
@@ -47,16 +46,17 @@ function gmailWritable(f: HouseholdFixture) {
   });
 }
 
-/** The real kinds of connector, Google's over a fetcher that records every request it is given in `received`. */
+/**
+ * Google's plugin (bundled, as every daemon has it) with Google faked under `ctx.net`: every request it sends recorded in
+ * `received` as it went on the wire; Telegram's host still where nothing answers.
+ */
 function withGoogle(received: Received[]) {
-  const fetcher: GoogleFetch = async (url, init) => {
-    received.push({ url: String(url), method: init?.method, headers: init?.headers, body: init?.body });
+  const google = new GoogleFake();
+  google.api = (request) => {
+    received.push({ url: request.url, method: request.method, headers: request.headers, body: request.text });
     return Response.json({ id: "m-1", threadId: "th-1", labelIds: ["SENT"] });
   };
-  return (options: ConnectorOptions): ConnectorKind[] => connectorKinds(options).map((kind) => kind.provider !== "google" ? kind : {
-    ...kind,
-    build: (gate) => connector(new GoogleConnectors(options.store, { client: { id: "client-id", secret: "client-secret" }, fetcher, writes: options.writes, files: options.files(), incarnation: options.incarnation, gate, bindings: options.bindings }), googleConnectorRoutes, googleConnectorTools),
-  });
+  return { plugins: { bundled: bundledPlugins(), hostEnv: CLIENT_ENV }, outbound: { ...google.outbound(), origins: telegramOrigins("http://127.0.0.1:1") } };
 }
 
 /** The bot's MCP call, as its VM makes it: never awaited (it waits for the owner); its answer kept once it comes. */
@@ -119,8 +119,8 @@ test("Gmail across a restart, through the real chat: the old card closed, a fres
   f.runtime.output = () => "READY";
   gmailWritable(f);
   const received: Received[] = [];
-  const kinds = withGoogle(received);
-  let daemon = await f.start({ connectorKinds: kinds });
+  const google = withGoogle(received);
+  let daemon = await f.start(google);
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), WAIT);
     const call = botCalls(f, "household_connectors_google_request", { connection: FIXTURE_CONNECTION, operation: "gmail.messages.send", clientRequestId: "gate-gmail-1", params: GOOGLE_SAMPLES["gmail.messages.send"][1] });
@@ -141,7 +141,7 @@ test("Gmail across a restart, through the real chat: the old card closed, a fres
 
     // The next run keeps it (the sweep found its bot as it was); its old card is closed pointing to a fresh one, posted
     // exactly where the old one was, showing the same.
-    daemon = await f.start({ connectorKinds: kinds });
+    daemon = await f.start(google);
     await waitFor(() => record(f, asked!.id).cards.length === 2 && record(f, asked!.id).cards[0]!.closed === true, WAIT);
     await checked(f, asked!.id);
     const kept = record(f, asked!.id);
@@ -171,7 +171,7 @@ test("Gmail across a restart, through the real chat: the old card closed, a fres
 
     // And after another restart, on both cards (now both from runs before): nothing moves, nothing is sent.
     await daemon.stop();
-    daemon = await f.start({ connectorKinds: kinds });
+    daemon = await f.start(google);
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), WAIT);
     for (const ref of [first.ref, fresh.ref]) expect(await f.channel!.press(ref, 0, "Send")).toBe("Already answered");
     await Bun.sleep(100);
@@ -385,9 +385,10 @@ test("the gate: with every messenger kind gone the daemon runs, and a change wai
   gmailWritable(f);
   const received: Received[] = [];
   const withIt = withGoogle(received);
-  const without = (options: ConnectorOptions) => withIt(options).filter((kind) => kind.provider !== "google");
+  // Google's plugin not there at all (a copy of Household without it): its kind provided by nothing.
+  const without = { ...withIt, plugins: { ...withIt.plugins, bundled: withIt.plugins.bundled.filter((each) => (each.manifest as { household: { id: string } }).household.id !== "google") } };
   // An earlier run: the bot asks for two emails, each card put to the owner in its chat.
-  let daemon = await f.start({ connectorKinds: withIt });
+  let daemon = await f.start(withIt);
   let a: StoredApproval, b: StoredApproval;
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), WAIT);
@@ -403,7 +404,7 @@ test("the gate: with every messenger kind gone the daemon runs, and a change wai
   // No messenger: the daemon runs; both wait, decidable in the admin once checked (no fresh card: nowhere to post one).
   messengers(f, false);
   const posted = f.channel!.calls.length;
-  daemon = await f.start({ connectorKinds: withIt });
+  daemon = await f.start(withIt);
   try {
     expect(await running(f)).toBe("running");
     for (const id of [a.id, b.id]) await checked(f, id);
@@ -419,7 +420,7 @@ test("the gate: with every messenger kind gone the daemon runs, and a change wai
   } finally { await daemon.stop(); }
 
   // Google gone at a start, the messengers still gone: the daemon runs, the change still waiting is cancelled.
-  daemon = await f.start({ connectorKinds: without });
+  daemon = await f.start(without);
   try {
     expect(await running(f)).toBe("running");
     expect(record(f, b.id)).toMatchObject({ state: "cancelled", endReason: "no-provider", detail: "Google is not available, so this change was cancelled; nothing was done." });
@@ -429,7 +430,7 @@ test("the gate: with every messenger kind gone the daemon runs, and a change wai
   // Everything back: nothing revives it, the admin is refused, and the old cards (closed now, saying how each ended)
   // do nothing when pressed: nothing is sent again.
   messengers(f, true);
-  daemon = await f.start({ connectorKinds: withIt });
+  daemon = await f.start(withIt);
   try {
     expect(await running(f)).toBe("running");
     await waitFor(() => record(f, a.id).cards[0]!.closed === true && record(f, b.id).cards[0]!.closed === true, WAIT);
@@ -453,7 +454,7 @@ test("every messenger kind gone at a reload cancels nothing: the change waits on
   f.runtime.output = () => "READY";
   gmailWritable(f);
   const received: Received[] = [];
-  const daemon = await f.start({ connectorKinds: withGoogle(received) });
+  const daemon = await f.start(withGoogle(received));
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), WAIT);
     const call = botCalls(f, "household_connectors_google_request", { connection: FIXTURE_CONNECTION, operation: "gmail.messages.send", clientRequestId: "gate-reload", params: GOOGLE_SAMPLES["gmail.messages.send"][1] });
@@ -487,8 +488,8 @@ test("a fresh card still waiting as Household stops is left for the next run, wh
   f.runtime.output = () => "READY";
   gmailWritable(f);
   const received: Received[] = [];
-  const kinds = withGoogle(received);
-  let daemon = await f.start({ connectorKinds: kinds });
+  const google = withGoogle(received);
+  let daemon = await f.start(google);
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), WAIT);
     botCalls(f, "household_connectors_google_request", { connection: FIXTURE_CONNECTION, operation: "gmail.messages.send", clientRequestId: "gate-fresh", params: GOOGLE_SAMPLES["gmail.messages.send"][0] });
@@ -498,13 +499,13 @@ test("a fresh card still waiting as Household stops is left for the next run, wh
     for (const cards of [2, 3, 4]) {
       await daemon.stop();
       expect(record(f, asked!.id).cards.map((card) => card.closed ?? false)).toEqual(Array.from({ length: cards - 1 }, (_, i) => i < cards - 2));
-      daemon = await f.start({ connectorKinds: kinds });
+      daemon = await f.start(google);
       await waitFor(() => record(f, asked!.id).cards.length === cards && record(f, asked!.id).cards.slice(0, -1).every((card) => card.closed === true), WAIT);
       await checked(f, asked!.id);
     }
     // One more: no fresh card; the last one says to decide in the admin.
     await daemon.stop();
-    daemon = await f.start({ connectorKinds: kinds });
+    daemon = await f.start(google);
     await checked(f, asked!.id);
     await waitFor(() => record(f, asked!.id).cards.every((card) => card.closed === true), WAIT);
     const cards = record(f, asked!.id).cards;

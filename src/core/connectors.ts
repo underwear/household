@@ -45,4 +45,6 @@ export interface ConnectorAccount {
   bots: string[];
   access: ConnectorWritePolicy;
   needsReconnect: boolean;
+  /** A plugin's kind's: what a reconnect of it starts from (its reconnect flow's fields). */
+  fields?: Record<string, unknown>;
 }

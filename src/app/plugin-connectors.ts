@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { frozenRequest, MayHaveHappened, NotDone, pinOf, plainRequest, requestDigest, RESTART_DETAIL, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalPin } from "../core/approval-records";
 import { connectorOwner, profileOf } from "../core/agent-profile";
 import { chosenIncarnations, connectionCallers, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
-import { callbackParams, callbackPath, checkedAuthorizeUrl, checkedDeviceStart, checkedNewConnection, checkedPaste, CONNECTION_ID, CONNECTOR_KIND_SEGMENT, FLOW_CAP, FLOW_TTL_MS, flowFieldsSchema, oauthCookie, pasteRedirectOf, oauthCookieName, secretFieldKeys, type ConnectFlowView, type FlowView, type PluginConnectionView } from "../core/connect-flows";
+import { callbackParams, callbackPath, checkedAuthorizeUrl, checkedDeviceStart, checkedNewConnection, checkedPaste, CONNECTION_ID, CONNECTOR_KIND_SEGMENT, FLOW_CAP, FLOW_TTL_MS, flowFieldsSchema, flowFieldsWithDefaults, oauthCookie, pasteRedirectOf, oauthCookieName, secretFieldKeys, type ConnectFlowView, type FlowView, type PluginConnectionView } from "../core/connect-flows";
 import { CONNECTOR_DEADLINES_MS, DEFAULT_CALLS_PER_MINUTE, DEFAULT_MAX_RESULT_BYTES } from "../core/connector-contract";
 import { connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { ConnectorAccount, ConnectorSummary } from "../core/connectors";
@@ -65,6 +65,8 @@ export interface PluginConnectorsDeps {
   now?: () => number;
   /** The memory caps full-access changes' files count against (`APPROVAL_CAPS` unless given: tests). */
   byteCaps?: { workspaceBytes: number; totalBytes: number };
+  /** Shorter deadlines of calls into plugins than `CONNECTOR_DEADLINES_MS` (tests). */
+  deadlines?: Partial<Record<keyof typeof CONNECTOR_DEADLINES_MS, number>>;
   /** How long between a device flow's polls, when not the provider's interval (tests). */
   devicePollMs?: number;
   /**
@@ -197,6 +199,11 @@ export class PluginConnectors {
     this.now = deps.now ?? Date.now;
   }
 
+  /** A call's deadline (`CONNECTOR_DEADLINES_MS`, or a test's shorter one). */
+  private deadline(name: keyof typeof CONNECTOR_DEADLINES_MS): number {
+    return this.deps.deadlines?.[name] ?? CONNECTOR_DEADLINES_MS[name];
+  }
+
   // ---- the kinds ---------------------------------------------------------------------------------------------------
 
   private kind(kind: string): PluginConnectorKind | undefined {
@@ -236,6 +243,7 @@ export class PluginConnectors {
       views.push({
         id: view.id, account: shown(view.account) || view.accountId.slice(0, 200), accountId: view.accountId, services: names(view.services), writable: names(view.writable),
         ...(view.needsReconnect === true ? { needsReconnect: true } : {}), ...(shown(view.trouble, 300) ? { trouble: shown(view.trouble, 300) } : {}),
+        ...(reconnectFields(found.described, view.fields) ?? {}),
       });
     }
     return views;
@@ -302,9 +310,9 @@ export class PluginConnectors {
       // Its plugin's code runs: registered, or registering now (`only`: its own kind, forgotten before it counts as on).
       if (!found?.contribution || (only === undefined && !found.active)) continue;
       const contribution = found.contribution;
-      const signal = AbortSignal.timeout(CONNECTOR_DEADLINES_MS.forget);
+      const signal = AbortSignal.timeout(this.deadline("forget"));
       try {
-        await found.run(contribution.forget ? "forget" : "disconnect", () => (contribution.forget ? contribution.forget(row.house, row.connection, signal) : contribution.disconnect(row.house, row.connection, signal)), CONNECTOR_DEADLINES_MS.forget);
+        await found.run(contribution.forget ? "forget" : "disconnect", () => (contribution.forget ? contribution.forget(row.house, row.connection, signal) : contribution.disconnect(row.house, row.connection, signal)), this.deadline("forget"));
       } catch (error) {
         // As it is turned on, a failure fails it (its rows kept); at a reload, the row waits for the next one.
         if (only !== undefined) throw error;
@@ -580,13 +588,18 @@ export class PluginConnectors {
     const role = profileOf(me).role === "sideworker" ? "sideworker" : "bot";
     return this.holding(kind, caller.house, connection, caller.pet, async (held) => {
       const callSignal = AbortSignal.any([held, ...(signal ? [signal] : []), ...(found.signal ? [found.signal] : [])]);
+      // A read's deadline: a whole file's (`transfer`) is longer, and its passing is no fault of the plugin's. Either way
+      // the call's signal is aborted with it, so nothing goes on once the bot is told it failed.
+      const transfer = spec.files === "download";
+      const readMs = transfer ? this.deadline("transfer") : this.deadline("read");
       const call: OperationCall = Object.freeze({
         caller: Object.freeze({ house: caller.house, bot, agent: caller.pet, role }), connection, accountId: view.accountId, signal: callSignal,
         ...(spec.files ? { files: this.filesFor(caller) } : {}),
       });
       // 6. A read: the plugin's answer, capped and fenced.
       if (spec.access === "read") {
-        const data: unknown = await found.run("read", () => found.contribution.read(call, operation, parsed.data), CONNECTOR_DEADLINES_MS.read);
+        const bounded: OperationCall = Object.freeze({ ...call, signal: AbortSignal.any([callSignal, AbortSignal.timeout(readMs)]) });
+        const data: unknown = await found.run(transfer ? "file transfer" : "read", () => found.contribution.read(bounded, operation, parsed.data), readMs, { transfer });
         callSignal.throwIfAborted();
         const max = found.described.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES;
         if (jsonBytes(data) > max) throw new HouseholdError(`The ${label} answer is too large (over ${Math.round(max / 1024)} KiB); narrow the request`);
@@ -645,7 +658,7 @@ export class PluginConnectors {
     };
     const prepare = async (preparing: AbortSignal) => {
       if (!write.prepare) return { content: params, blobs: [] as ApprovalBlob[], review: params as Record<string, unknown> };
-      const given: unknown = await found.run("prepare", () => write.prepare!({ ...call, signal: AbortSignal.any([call.signal, preparing]) }, spec.id, params), CONNECTOR_DEADLINES_MS.prepare);
+      const given: unknown = await found.run("prepare", () => write.prepare!({ ...call, signal: AbortSignal.any([call.signal, preparing, AbortSignal.timeout(this.deadline("prepare"))]) }, spec.id, params), this.deadline("prepare"));
       return preparedOf(given, found.pluginLabel);
     };
     const base = { caller, gate: this.deps.gate, provider: kind, connection: view.id, account: view.account, operation: spec.id, params, label, clientRequestId, signal, validate: still };
@@ -727,7 +740,7 @@ export class PluginConnectors {
       // Stopped before it started (narrowed, withdrawn): nothing was sent.
       const executing = AbortSignal.any([signal, held]);
       if (executing.aborted) throw new NotDone(`The ${label} change was stopped before anything was sent (its bot's access changed). Nothing was done.`);
-      const run = found.execute(() => found.contribution.write.execute(context, content, blobs, built, executing), CONNECTOR_DEADLINES_MS.execute);
+      const run = found.execute(() => found.contribution.write.execute(context, content, blobs, built, executing), this.deadline("execute"));
       // Its plugin's run was over before it could start: nothing of it ran, nothing was sent.
       if ("off" in run) throw new NotDone(PINNED_WORDS.cutOff(label, run.off, false));
       // Cut off (its plugin turned off, failed, or Household stopping, and let go) while it ran: its ledger says whether
@@ -775,7 +788,7 @@ export class PluginConnectors {
       recheck: async (context, content, signal) => {
         const found = this.running(kind);
         const recheck = found.contribution.write.recheck;
-        if (recheck) await found.run("recheck", () => recheck(context, content, signal), CONNECTOR_DEADLINES_MS.recheck);
+        if (recheck) await found.run("recheck", () => recheck(context, content, signal), this.deadline("recheck"));
       },
       // The pin (§3.7): carried out only under the build it was pinned to, and only if the request rebuilt now is the
       // one the owner approved, byte for byte (by its digest).
@@ -828,7 +841,7 @@ export class PluginConnectors {
     const access = this.deps.bindings.policy(kind, house, id);
     return {
       id, account: view?.account ?? binding?.account ?? id, services: view?.services ?? [], writable: view?.writable ?? [], bots: this.deps.bindings.bots(kind, house, id), access,
-      needsReconnect: view?.needsReconnect === true, ...(view?.trouble ? { trouble: view.trouble } : {}),
+      needsReconnect: view?.needsReconnect === true, ...(view?.trouble ? { trouble: view.trouble } : {}), ...(view?.fields ? { fields: view.fields } : {}),
     };
   }
 
@@ -849,7 +862,7 @@ export class PluginConnectors {
       views = this.deps.bindings.connectionsOf(kind, house).map((binding) => this.connectionView(kind, house, binding.connection));
       trouble = `plugin ${found?.pluginLabel ?? kind} could not list its accounts (house plugin ls says why)`;
     }
-    const accounts: ConnectorAccount[] = views.map((view) => ({ id: view.id, account: view.account, bots: view.bots, access: view.access, needsReconnect: view.needsReconnect }));
+    const accounts: ConnectorAccount[] = views.map((view) => ({ id: view.id, account: view.account, bots: view.bots, access: view.access, needsReconnect: view.needsReconnect, ...(view.fields ? { fields: view.fields } : {}) }));
     const running = !!found?.active && !!found.described;
     return {
       kind, label: this.label(kind, found), ready: running, connect: "flows", accounts, flows: running ? flowViews(found!.described) : [], ...(found ? { plugin: found.plugin } : {}),
@@ -868,7 +881,7 @@ export class PluginConnectors {
     const label = found.described.label;
     this.deps.writes.connectionRemoved(kind, house, id, label);
     this.abort(kind, house, id);
-    await found.run("disconnect", () => found.contribution.disconnect(house, id, AbortSignal.timeout(CONNECTOR_DEADLINES_MS.disconnect)), CONNECTOR_DEADLINES_MS.disconnect);
+    await found.run("disconnect", () => found.contribution.disconnect(house, id, AbortSignal.timeout(this.deadline("disconnect"))), this.deadline("disconnect"));
     this.deps.bindings.remove(kind, house, id);
   }
 
@@ -942,7 +955,11 @@ export class PluginConnectors {
     const body = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
     const spec = found.described.connect.find((each) => each.kind === body.flow);
     if (!spec) throw new HouseholdError(`${label} connects by ${found.described.connect.map((each) => each.kind).join(", ")}`);
-    const fields = flowFieldsSchema(spec.fields).safeParse(body.fields ?? {});
+    // What was given, over what the connection reconnected has (`ConnectionView.fields`) and the fields' defaults: a
+    // reconnect asks for what its connection has unless the owner said otherwise, never more.
+    const given = body.fields && typeof body.fields === "object" && !Array.isArray(body.fields) ? (body.fields as Record<string, unknown>) : body.fields === undefined ? {} : body.fields;
+    const reconnected = typeof body.reconnects === "string" && spec.reconnect ? this.connectionsOf(found, house).find((view) => view.id === body.reconnects)?.fields : undefined;
+    const fields = flowFieldsSchema(spec.fields).safeParse(given && typeof given === "object" && !Array.isArray(given) ? flowFieldsWithDefaults(spec.fields, given as Record<string, unknown>, reconnected) : given);
     if (!fields.success) throw new HouseholdError(`Check the ${label} form: ${fields.error.issues.map((issue) => `${issue.path.join(".") || "its fields"}: ${issue.message}`).join("; ").slice(0, 500)}`);
     const access = connectorWritePolicySchema.safeParse(body.writePolicy ?? "disabled");
     if (!access.success) throw new HouseholdError("Access is read only, ask me first or full access");
@@ -1030,7 +1047,7 @@ export class PluginConnectors {
   /** `device`: the plugin's start checked (an https page on a declared host), then core polls it at its pace. */
   private async beginDevice(found: PluginConnectorKind & { described: DescribedConnector; contribution: ConnectorContribution }, flow: Flow): Promise<FlowView> {
     const handlers = found.contribution.flows.device!;
-    const given: unknown = await found.run("device flow's start", () => handlers.start!({ house: flow.house, fields: { ...flow.fields }, access: flow.writePolicy, signal: flow.controller.signal }), CONNECTOR_DEADLINES_MS.flow);
+    const given: unknown = await found.run("device flow's start", () => handlers.start!({ house: flow.house, fields: { ...flow.fields }, access: flow.writePolicy, signal: flow.controller.signal }), this.deadline("flow"));
     const checked = checkedDeviceStart(given, found.connect.browserHosts);
     if ("refused" in checked) {
       this.deps.trouble(found.plugin, `its device sign-in was refused: ${checked.refused}`);
@@ -1060,7 +1077,7 @@ export class PluginConnectors {
     if (!found?.active || !found.contribution || found.generation !== flow.generation) { this.fail(flow, `The sign-in ended: plugin ${found?.pluginLabel ?? flow.plugin} was turned off`); return; }
     const contribution = found.contribution;
     try {
-      const given: unknown = await found.run("device flow's poll", () => contribution.flows.device!.poll!(flow.device!.handle, flow.controller.signal), CONNECTOR_DEADLINES_MS.flow);
+      const given: unknown = await found.run("device flow's poll", () => contribution.flows.device!.poll!(flow.device!.handle, flow.controller.signal), this.deadline("flow"));
       if (given === "pending") { if (flow.status === "pending") this.schedulePoll(flow); return; }
       await this.finish(found as PluginConnectorKind & { described: DescribedConnector; contribution: ConnectorContribution }, flow, given);
     } catch (error) {
@@ -1073,7 +1090,7 @@ export class PluginConnectors {
     flow.session = flow.creator;
     flow.used = true;
     const handlers = found.contribution.flows.form!;
-    const given: unknown = await found.run("form flow's submit", () => handlers.submit!({ house: flow.house, fields: { ...flow.fields }, signal: flow.controller.signal }), CONNECTOR_DEADLINES_MS.flow);
+    const given: unknown = await found.run("form flow's submit", () => handlers.submit!({ house: flow.house, fields: { ...flow.fields }, signal: flow.controller.signal }), this.deadline("flow"));
     await this.finish(found, flow, given);
     return this.flowView(flow);
   }
@@ -1172,7 +1189,7 @@ export class PluginConnectors {
       const found = this.running(kind);
       if (found.generation !== flow.generation) throw new HouseholdError(`plugin ${found.pluginLabel} was turned off meanwhile`);
       const handlers = found.contribution.flows.oauth!;
-      const given: unknown = await found.run("oauth flow's exchange", () => handlers.exchange!({ house: flow.house, fields: { ...flow.fields }, code: params.code, verifier: flow.verifier!, redirectUri: flow.redirectUri!, signal: flow.controller.signal }), CONNECTOR_DEADLINES_MS.flow);
+      const given: unknown = await found.run("oauth flow's exchange", () => handlers.exchange!({ house: flow.house, fields: { ...flow.fields }, code: params.code, verifier: flow.verifier!, redirectUri: flow.redirectUri!, signal: flow.controller.signal }), this.deadline("flow"));
       await this.finish(found, flow, given);
       return new Response(null, { status: 303, headers: { location: `/houses/${encodeURIComponent(flow.house)}/connectors?connected=${encodeURIComponent(kind)}`, "cache-control": "no-store", "referrer-policy": "no-referrer", "set-cookie": clear } });
     } catch (error) {
@@ -1199,7 +1216,7 @@ export class PluginConnectors {
       const found = this.running(kind);
       if (found.generation !== flow.generation) throw new HouseholdError(`plugin ${found.pluginLabel} was turned off meanwhile`);
       const handlers = found.contribution.flows.paste!;
-      const given: unknown = await found.run("paste flow's exchange", () => handlers.exchange!({ house: flow.house, fields: { ...flow.fields }, code: checked.code, verifier: flow.verifier!, redirectUri: flow.redirectUri!, signal: flow.controller.signal }), CONNECTOR_DEADLINES_MS.flow);
+      const given: unknown = await found.run("paste flow's exchange", () => handlers.exchange!({ house: flow.house, fields: { ...flow.fields }, code: checked.code, verifier: flow.verifier!, redirectUri: flow.redirectUri!, signal: flow.controller.signal }), this.deadline("flow"));
       await this.finish(found, flow, given);
     } catch (error) {
       this.fail(flow, this.wordsOf(error, this.kind(kind)));
@@ -1262,6 +1279,19 @@ export class PluginConnectors {
     }
     return refuse(405, "method not allowed");
   });
+}
+
+/**
+ * The fields a connection says a reconnect of it starts from (`ConnectionView.fields`), kept only as its kind's
+ * reconnect flow takes them (its keys, its values, never a secret's): `{ fields }`, or undefined when none hold.
+ */
+function reconnectFields(described: DescribedConnector | undefined, raw: unknown): { fields: Record<string, unknown> } | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const flow = described?.connect.find((each) => each.reconnect);
+  if (!flow?.fields?.length) return undefined;
+  const kept = flowFieldsWithDefaults(flow.fields, {}, raw as Record<string, unknown>);
+  for (const field of flow.fields) if ((field as { default?: unknown }).default !== undefined && !Object.hasOwn(raw, field.key)) delete kept[field.key];
+  return Object.keys(kept).length ? { fields: JSON.parse(JSON.stringify(kept)) as Record<string, unknown> } : undefined;
 }
 
 /** The kind's label a record keeps (`data.label`, as its card named it), if it is one short line. */

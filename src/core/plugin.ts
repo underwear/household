@@ -142,12 +142,14 @@ export type ConnectFlowKind = "oauth" | "paste" | "device" | "form";
 /**
  * A field of a connect flow, as core renders it in the admin and asks it in the terminal, and checks it before the
  * plugin is given it. A `secret` string is write-only: never shown again, never logged, never in a command's arguments.
+ * `default`: what a new connection's form starts with, and what a flow begun without the field is given (a secret has
+ * none). A reconnect starts from its connection's own `ConnectionView.fields` instead.
  */
 export type FormField = { key: string; label: string; hint?: string } & (
-  | { type: "string"; secret?: true; multiline?: true; maxLength?: number }
-  | { type: "enum"; options: { value: string; label: string }[] }
-  | { type: "enums"; options: { value: string; label: string }[] }
-  | { type: "boolean" });
+  | { type: "string"; secret?: true; multiline?: true; maxLength?: number; default?: string }
+  | { type: "enum"; options: { value: string; label: string }[]; default?: string }
+  | { type: "enums"; options: { value: string; label: string }[]; default?: string[] }
+  | { type: "boolean"; default?: boolean });
 
 /**
  * One way a kind connects an account. `reconnect`: offered on a connection's row, to sign in to it again. `redirect`
@@ -238,6 +240,11 @@ export interface ConnectionView {
   needsReconnect?: boolean;
   /** What is wrong with it, in the owner's words (one short line). */
   trouble?: string;
+  /**
+   * The fields a reconnect of it starts from (its reconnect flow's, by key: the services it shares, say), so signing in
+   * again asks for what it has, never more unless the owner ticks it. Checked against that flow's fields; others dropped.
+   */
+  fields?: Record<string, unknown>;
 }
 
 /** Who calls an operation, and through which connection, as core resolved it (the relay's identity, never arguments). */
@@ -555,7 +562,11 @@ export interface PluginContext {
    * replaces stays redacted until `expiresAt` (ms since the epoch) when given, else for an hour. Values shorter than 8
    * characters are ignored; a mark never fails.
    */
-  readonly secrets: { mark(slot: string, value: string, expiresAt?: number): void };
+  readonly secrets: {
+    mark(slot: string, value: string, expiresAt?: number): void;
+    /** Lets go of `slot` (its connection gone, a sign-in failed): its value stays redacted for an hour more, then is dropped. */
+    release(slot: string): void;
+  };
   /** The daemon's environment variables its manifest names (`household.hostEnv`) that are set: each one redacted. */
   readonly hostEnv?: Readonly<Record<string, string>>;
   /** Grant `storage`: Household's database, its own tables only; refused once this activation ends. */

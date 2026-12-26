@@ -15,9 +15,11 @@ export const DEFAULT_MAX_RESULT_BYTES = 256 * 1024;
 export const MAX_RESULT_BYTES = 1024 * 1024;
 /**
  * How long each async call into a connector may take (§3.1: deadlines on async calls only; synchronous ones are timed
- * for the log, never cut off). Flows' provider steps (authorize is synchronous) share `flow`.
+ * for the log, never cut off). Flows' provider steps (authorize is synchronous) share `flow`. A read that moves a whole
+ * file (`files: "download"`) has `transfer`: its deadline passing is the file's size or the link's speed, never a sign
+ * the plugin is broken, so it does not make the plugin degraded. Each deadline also aborts the call's signal.
  */
-export const CONNECTOR_DEADLINES_MS = { read: 120_000, prepare: 120_000, recheck: 30_000, execute: 300_000, flow: 30_000, disconnect: 30_000, forget: 30_000 } as const;
+export const CONNECTOR_DEADLINES_MS = { read: 120_000, transfer: 300_000, prepare: 120_000, recheck: 30_000, execute: 300_000, flow: 30_000, disconnect: 30_000, forget: 30_000 } as const;
 
 /** The longest `notes` a kind may add to its tools' descriptions. */
 export const NOTES_MAX = 1000;

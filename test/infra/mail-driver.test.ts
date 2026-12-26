@@ -1,5 +1,5 @@
 import { MAIL_APPROVAL_OPERATIONS, type MailSendWire } from "../../src/infra/mail/operations";
-import { boundaryOf } from "../../src/infra/google/operations";
+import { boundaryOf } from "../../src/plugins/google/operations.ts";
 import { APPROVAL_SAMPLES, sampleSeed } from "./connector-operation-samples";
 import pinnedCompose from "./fixtures/mail-compose.json";
 import { createHash } from "node:crypto";

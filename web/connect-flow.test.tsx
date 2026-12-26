@@ -66,7 +66,7 @@ test("what the form sends: its own fields (an empty text left out), the bots, th
 });
 
 test("Add connector lists the plugins' kinds beside Household's own", () => {
-  const html = renderToStaticMarkup(<ConnectorSetup house={house} ready plugins={[ledger]} onClose={() => {}} onSlack={() => {}} onMicrosoft={() => {}} onMail={() => {}} onWhatsApp={() => {}} />);
+  const html = renderToStaticMarkup(<ConnectorSetup plugins={[ledger]} onClose={() => {}} onSlack={() => {}} onMicrosoft={() => {}} onMail={() => {}} onWhatsApp={() => {}} />);
   expect(html).toContain("Ledger");
   expect(html).toContain("Sign in on Ledger · Sign in and paste the address");
 });
@@ -100,4 +100,22 @@ test("its calls are core's frame's routes: begin, follow, paste, cancel, list, a
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("a reconnect's form starts from what its connection has; a new one from each field's default", () => {
+  const fields = [{ key: "services", label: "Services", type: "enums" as const, options: [{ value: "gmail", label: "Gmail" }, { value: "drive", label: "Drive" }], default: ["gmail", "drive"] }, { key: "token", label: "Token", type: "string" as const, secret: true as const }];
+  expect(initialFields(fields)).toEqual({ services: ["gmail", "drive"], token: "" });
+  expect(initialFields(fields, { services: ["gmail"], token: "never-shown" })).toEqual({ services: ["gmail"], token: "" });
+});
+
+test("M1 in the admin: reconnecting a Gmail-only account opens with Gmail alone ticked, a new one with all three", () => {
+  const services = { key: "services", label: "Services", type: "enums" as const, options: [{ value: "gmail", label: "Gmail" }, { value: "drive", label: "Drive" }, { value: "calendar", label: "Calendar" }], default: ["gmail", "drive", "calendar"] };
+  const google: ConnectorSummary = { kind: "google", label: "Google", ready: true, connect: "flows", plugin: "google", accounts: [], flows: [{ kind: "oauth", label: "Sign in with Google", fields: [services], reconnect: true }] };
+  /** Each service's switch as rendered: whether it is on. */
+  const ticked = (html: string) => Object.fromEntries(services.options.map(({ label }) => [label, new RegExp(`>${label}</span></span><input[^>]*checked=""`).test(html)]));
+  const again = renderToStaticMarkup(<ConnectFlow house={house} kind={google} existing={{ id: "g1", account: "me@example.com", services: ["gmail"], writable: [], bots: [], access: "disabled", needsReconnect: false, fields: { services: ["gmail"] } }} onClose={() => {}} saved={async () => {}} />);
+  expect(again).toContain("Reconnect me@example.com");
+  expect(ticked(again)).toEqual({ Gmail: true, Drive: false, Calendar: false });
+  const fresh = renderToStaticMarkup(<ConnectFlow house={house} kind={google} onClose={() => {}} saved={async () => {}} />);
+  expect(ticked(fresh)).toEqual({ Gmail: true, Drive: true, Calendar: true });
 });

@@ -16,6 +16,7 @@ import { ConfigStore } from "../../src/infra/config-store";
 import { waitFor } from "../helpers";
 import { createHash } from "node:crypto";
 import { connectorKinds } from "../../src/app/connectors";
+import { bundledPlugins } from "../../src/app/plugins";
 import { basisOf } from "../../src/core/approval-records";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { mailSendPreview } from "../../src/infra/mail/operations";
@@ -36,7 +37,8 @@ async function owned(f: HouseholdFixture) {
   return {
     vm: f.runtime.containers.get(VM)?.state,
     disk: f.runtime.disks.has(petScopedDisk(FIXTURE.house, FIXTURE.bot, "test")),
-    bindings: (google!.body as { connections: { id: string; pets: string[] }[] }).connections.map(({ id, pets }) => ({ id, pets })),
+    // Google's accounts as core's frame lists a plugin's kind: each with its bots.
+    bindings: (google!.body as { connections: { id: string; bots: string[] }[] }).connections.map(({ id, bots }) => ({ id, pets: bots })),
     lastPlace: f.read((store) => store.get(LAST_PLACE)),
     crons: f.read((store) => store.crons.view(FIXTURE.house, FIXTURE.bot).jobs.map(({ name, state }) => ({ name, state }))),
   };
@@ -400,7 +402,8 @@ test("a waiting Google change survives a restart, decidable once checked; with G
   } finally { await daemon.stop(); }
   // Stopped with it waiting: a durable change stays waiting.
   expect(f.read((store) => store.approvals.get(id)!.state)).toBe("pending");
-  daemon = await f.start({ connectorKinds: (options) => connectorKinds(options).filter((kind) => kind.provider !== "google") });
+  // Google's plugin not there at all (a copy of Household without it): its kind provided by nothing.
+  daemon = await f.start({ plugins: { bundled: bundledPlugins().filter((each) => (each.manifest as { household: { id: string } }).household.id !== "google") } });
   try {
     expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.state).toBe("running");
     expect(f.read((store) => store.approvals.get(id))).toMatchObject({ state: "cancelled", endReason: "no-provider" });
