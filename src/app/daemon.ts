@@ -456,6 +456,8 @@ export interface StatusReport {
   outboundOverrides?: string[];
   /** Workspace secrets' and capability keys' variables a harness sets itself, one line each (`variableClashWarning`). */
   variableClashes?: string[];
+  /** Plugins off whose records an older Household would misread: turn each on before going back (`downgradeWarnings`). */
+  downgrade?: string[];
   /**
    * What Household's records of who uses each connection say (`connectorRecordLines`): why no bot can use any
    * connector (`problem`), a list it could not read or connections waiting to be forgotten (`warnings`), the bindings
@@ -1311,6 +1313,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
+      ...(() => { const lines = plugins.downgradeWarnings(); return lines.length ? { downgrade: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
       ...(() => { const lines = [...harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning), ...reservedVariableClashes(agents, appliedHousehold?.houses ?? []).map(reservedVariableWarning)]; return lines.length ? { variableClashes: lines } : {}; })(),

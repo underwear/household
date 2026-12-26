@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 
 import type { AgentAdapter } from "../../src/core/agent";
 import { callControl } from "../../src/infra/control-socket";
+import { doctor } from "../../src/app/doctor";
+import type { StatusReport } from "../../src/app/daemon";
 import { join } from "node:path";
 import { waitFor } from "../helpers";
 import { FAKE_HARNESS, FIXTURE, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
@@ -146,3 +148,25 @@ test("a sideworker's path is no bot's for scheduled tasks, by the plugin's paths
     await daemon.stop();
   }
 }, 30_000);
+
+test("Scheduled tasks off with unfinished runs in its records: status and house doctor say to turn it on before going back to an older release (P5.4 re-review M7)", async () => {
+  const { f } = await fixture(join(import.meta.dir, "..", "fixtures", "cron-upgrade", "v0.23.1.db"));
+  const daemon = await f.start();
+  const said = async () => (await callControl<StatusReport>(f.paths.socket, "/status"))!.downgrade ?? [];
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  const warned = async () => (await doctor({ paths: f.paths, config: f.config, agents: f.agents, run: healthy, msb: healthy })).filter(({ text }) => text.includes("before going back to an older release"));
+  try {
+    await waitFor(() => f.lines.some((line) => line.includes("reconciled: ")), 10_000);
+    // On: nothing to say (its runs follow their messages).
+    expect(await said()).toEqual([]);
+    expect((await f.api("POST", "/api/plugins/cron/disable", {}))!.status).toBe(200);
+    const lines = await said();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^plugin Scheduled tasks is off with \d+ unfinished runs? in its records: turn Scheduled tasks on before going back to an older release/);
+    expect((await warned()).map(({ ok, warning }) => [ok, warning])).toEqual([[true, true]]);
+    expect((await f.api("POST", "/api/plugins/cron/enable", {}))!.status).toBe(200);
+    expect(await said()).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 40_000);

@@ -854,6 +854,8 @@ export interface PluginStorage {
   open(scope: SqlScope, closed: () => string): GuardedSql;
   /** The triggers that hang on any of `tables` (their names, lower case). */
   triggersOn(tables: readonly string[]): string[];
+  /** How many rows of `table` have `column` among `values` (0 for a table not there; names plain identifiers only). */
+  countIn(table: string, column: string, values: readonly string[]): number;
 }
 
 /** Plugins' data in `household.db` (the daemon's own connection), with how a copy is taken aside. */
@@ -875,6 +877,13 @@ export class SqlitePluginStorage implements PluginStorage {
   reader(): SqlReader { return oneShot(this.db); }
 
   open(scope: SqlScope, closed: () => string): GuardedSql { return guardedSql(this.db, scope, closed, STATEMENT_CACHE, this.commits); }
+
+  countIn(table: string, column: string, values: readonly string[]): number {
+    const plain = /^[a-z_][a-z0-9_]*$/;
+    if (!plain.test(table) || !plain.test(column) || values.length === 0) return 0;
+    if (this.db.query<{ one: number }, [string]>("SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) === null) return 0;
+    return this.db.query<{ n: number }, string[]>(`SELECT count(*) AS n FROM ${table} WHERE ${column} IN (${values.map(() => "?").join(",")})`).get(...values)!.n;
+  }
 
   triggersOn(tables: readonly string[]): string[] {
     if (tables.length === 0) return [];

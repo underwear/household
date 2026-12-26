@@ -505,6 +505,12 @@ export interface LegacyGrant {
    */
   botRows?: readonly LegacyBotRows[];
   /**
+   * Rows of its tables from before that an older Household reads as still running (cron: runs `received`, `dispatching`
+   * or `delivered`): while it is not on, they may not follow their messages any more, so status and `house doctor` say
+   * to turn it on before going back to an older release (P5.4 re-review, M7).
+   */
+  unfinished?: { table: string; column: string; values: readonly string[] };
+  /**
    * The workspace switch kept from before it was a plugin that gates its tools (`inboxes`): one of Household's own or of
    * its `features`, with Household's own switches' rule (a workspace's bots only, D-71). A plugin of the id then has no
    * switch of its own (refused at add and at load). None: its own switch, if it has one (`provides.switch`), gates them.
@@ -2596,6 +2602,22 @@ export class PluginHost {
         if (tooLarge) throw refused(`can't list the keys under ${shown(prefix)} at once: they hold more than ${KV_LIST_MAX_CHARS / 1024 / 1024} MiB; list a narrower prefix`);
         return rows;
       },
+    });
+  }
+
+  /**
+   * What status and `house doctor` say before a downgrade (P5.4 re-review, M7): each plugin not on now whose tables from
+   * before hold rows an older Household reads as still running (`LegacyGrant.unfinished`), one line each.
+   */
+  downgradeWarnings(): string[] {
+    const storage = this.deps.storage;
+    if (!storage) return [];
+    return this.sorted().flatMap((entry) => {
+      const unfinished = this.legacyOf(entry)?.unfinished;
+      if (!unfinished || entry.activation?.gen.alive) return [];
+      let count = 0;
+      try { count = storage.countIn(unfinished.table, unfinished.column, unfinished.values); } catch { return []; }
+      return count ? [`plugin ${entry.label} is off with ${count} unfinished run${count === 1 ? "" : "s"} in its records: turn ${entry.label} on before going back to an older release, which would take ${count === 1 ? "it" : "them"} as still running (\`house plugin enable ${entry.id}\`)`] : [];
     });
   }
 
