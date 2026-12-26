@@ -116,35 +116,60 @@ export class HouseInboxes {
   }
   /** The running workspaces as the last completed reload applied them (`applied`): what a deletion is judged against. */
   private appliedHouses?: House[];
+  /** Removals written and not yet applied, by inbox, with when (`removed`): no inbox of that id may be made meanwhile. */
+  private readonly removing = new Map<string, number>();
+  private removals = 0;
+  /** How many times each inbox was retired: a check under way when it was saves nothing after (`run`'s save). */
+  private readonly retiredAt = new Map<string, number>();
   /**
    * A completed reload's running workspaces (`setHouses` too): each inbox it no longer has, in a workspace it still
    * runs, is retired now (its deletion applied), and what anything kept for it meanwhile goes with it: its poll state
    * (a check the old running inbox made after the owner removed it, before this reload, included) and its
    * destination's record. A new inbox of that id then starts clean.
    */
-  applied(houses: House[]): void {
+  applied(houses: House[], readAt = Number.POSITIVE_INFINITY): void {
     const before = this.appliedHouses;
     this.appliedHouses = houses;
     this.setHouses(houses);
-    if (!before) return;
     for (const house of houses) {
-      const old = before.find((each) => each.name === house.name);
+      const old = before?.find((each) => each.name === house.name);
       for (const inbox of old?.inboxes ?? []) {
         if ((house.inboxes ?? []).some((each) => each.name === inbox.name)) continue;
-        void this.retire(house.name, inbox.name);
+        this.retire(house.name, inbox.name);
+      }
+      // A removal written before this reload read the config: applied now (gone), or undone by hand (there again).
+      for (const [key, seq] of this.removing) {
+        if (!key.startsWith(stateKey(house.name, "")) || seq > readAt) continue;
+        const name = key.slice(stateKey(house.name, "").length);
+        if (!(house.inboxes ?? []).some((each) => each.name === name)) this.retire(house.name, name);
+        this.removing.delete(key);
       }
     }
   }
-  /** Inbox `name` retired: its check under way stopped, then its poll state and destination record removed (none recreated since). */
-  private async retire(house: string, name: string): Promise<void> {
+  /**
+   * Inbox `name` retired: its check under way stopped (what it would still save is dropped: `retired`), its poll state
+   * and destination record removed. No inbox of that id can be made meanwhile (`removingNow`), so none is touched.
+   */
+  private retire(house: string, name: string): void {
     const key = stateKey(house, name);
+    this.retiredAt.set(key, (this.retiredAt.get(key) ?? 0) + 1);
     this.active.get(key)?.abort();
-    await this.finished.get(key)?.catch(() => undefined);
-    // Made again meanwhile (an inbox of that id in what runs now): its state is its own.
-    if (this.houses.find((each) => each.name === house)?.inboxes?.some((each) => each.name === name)) return;
     this.store.delete(key);
     this.seam.retired(house, name);
   }
+  /**
+   * The owner's removal of inbox `name` was written (its reload pending): until a reload that read the config after it
+   * applies it (or finds it there again: undone by hand), no inbox of that id may be made in that workspace.
+   */
+  removed(house: string, name: string): void {
+    this.removing.set(stateKey(house, name), ++this.removals);
+  }
+  /** Whether a removal of inbox `name` of workspace `house` is written and not yet applied (`removed`). */
+  removingNow(house: string, name: string): boolean {
+    return this.removing.has(stateKey(house, name));
+  }
+  /** What a reload marks its read of the config with (`applied`'s readAt): the removals written so far. */
+  readMark(): number { return this.removals; }
   setHouses(houses: House[]) {
     this.houses = houses;
     // Bound to who they are now. A bot held back (its name's earlier deletion still under way) has no incarnation yet:
@@ -369,7 +394,9 @@ export class HouseInboxes {
     this.reading.set(key, JSON.stringify(inbox.source));
     let finish!: () => void;
     this.finished.set(key, new Promise<void>(resolve => { finish = resolve; }));
-    const save = () => this.store.set(key, JSON.stringify(state));
+    // Retired while it runs (its removal applied): what it would save is no inbox's any more.
+    const retirement = this.retiredAt.get(key) ?? 0;
+    const save = () => { if ((this.retiredAt.get(key) ?? 0) === retirement) this.store.set(key, JSON.stringify(state)); };
     const current = () => {
       controller.signal.throwIfAborted();
       const current = this.config(house, name);

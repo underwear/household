@@ -428,3 +428,20 @@ test("a check the old running inbox makes between its removal's answer and its r
   now += 1;
   await service.stop();
 });
+
+test("a check under way when its inbox is retired saves nothing after (GPT re-check 6)", async () => {
+  const store = new SqliteStore(":memory:");
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => { open = resolve; });
+  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { await gate; throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
+  service.applied([work([feed])]);
+  const running = service.run("work", "feed").catch(() => undefined);
+  await Bun.sleep(10);
+  service.applied([work([])]);
+  expect(store.get("house.inboxes.v1.work/feed")).toBeUndefined();
+  open();
+  await running;
+  expect(store.get("house.inboxes.v1.work/feed")).toBeUndefined();
+  await service.stop();
+});

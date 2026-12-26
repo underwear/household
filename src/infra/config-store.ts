@@ -382,12 +382,12 @@ export class ConfigStore {
     });
   }
 
-  async removeInbox(house: string, name: string): Promise<Household> {
+  async removeInbox(house: string, name: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       const current = knownHouse(household, house).inboxes ?? [];
       if (!current.some(i => i.name === name)) throw new NotFoundError("Inbox not found");
       setIn(doc, ["houses", house, "inboxes"], doc.createNode(current.filter(i => i.name !== name)));
-    });
+    }, false, options);
   }
 
   /**

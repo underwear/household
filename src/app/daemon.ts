@@ -2580,6 +2580,8 @@ export async function startDaemon(deps: DaemonDeps) {
       const before = new Set(deletions.active().map((intent) => intent.id));
       readCount++;
       const readAt = sourceAccounts.readMark();
+      // Inbox removals written before this read are in what it reads (`HouseInboxes.applied`' readAt).
+      const inboxRemovalsRead = houseInboxes.readMark();
       let { household: written, digest } = await config.loadWithDigest();
       // The workspaces as read now: one gone since the last look marks its sources' accounts gone (an account added
       // since the read began is judged at the next look).
@@ -2926,7 +2928,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // Complete: nothing of this reload is awaited from here. Its inboxes run as configured, a recovered workspace's
       // too, and what its config no longer has for a bot is withdrawn, before anything is flushed to them (`resume`).
       // Applied: the inboxes it no longer has retired, with what was kept for them meanwhile (`HouseInboxes.applied`).
-      houseInboxes.applied(running(houses));
+      houseInboxes.applied(running(houses), inboxRemovalsRead);
       houseInboxes.setPaused(pausedInboxes(holding));
       withdrawInboxEvents(running(houses));
       // Their owner destinations, each one no record stands for classified as if saved now (§3.6: at the upgrade, after a

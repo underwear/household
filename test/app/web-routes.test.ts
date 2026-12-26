@@ -2296,3 +2296,45 @@ test("a write's apply is asked whatever its log line does: a log that refuses it
     expect(s.applied.length).toBe(before + 1);
   } finally { refusing.mockRestore(); }
 });
+
+test("an inbox id whose removal is not applied yet is not made again until it is; then it starts clean with its address kept; a hand re-add ends the wait (GPT re-check 6)", async () => {
+  const { InboxDestinations } = await import("../../src/app/inbox-destinations");
+  const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
+  const { PortBook } = await import("../../src/app/plugin-host");
+  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const kv = new SqliteStore(":memory:");
+  const owner = new OwnerDestinations({ kv, resolve: async () => ["93.184.215.14"], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
+  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  let hold: Promise<void> = Promise.resolve();
+  let s!: ReturnType<typeof setup>;
+  s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, (_api, store) => ({
+    inboxDestinations, applyWaitMs: 50,
+    // As the daemon applies a reload: its read marked, then the running workspaces applied (retiring what is gone).
+    apply: async () => { await hold; const readAt = s.houseInboxes.readMark(); s.houseInboxes.applied((await store.load()).houses, readAt); },
+  }));
+  await s.signIn();
+  const path = "/api/houses/work/inboxes";
+  const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } };
+  expect((await s.call("POST", path, body)).status).toBe(201);
+  let release!: () => void;
+  hold = new Promise<void>((resolve) => { release = resolve; });
+  expect((await s.call("DELETE", `${path}/feed`)).status).toBe(200);
+  // Its removal written, not applied: the same id is refused.
+  const refused = await s.call("POST", path, body);
+  expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([400, "inbox feed is still being removed: try again in a moment"]);
+  expect(kv.get("destinations.v1.inbox:work/feed")).toBeUndefined();
+  release();
+  await waitFor(() => !s.houseInboxes.removingNow("work", "feed"));
+  hold = Promise.resolve();
+  // Applied: made again, it starts clean and keeps the address its save classified.
+  expect((await s.call("POST", path, body)).status).toBe(201);
+  const view = (await (await s.call("GET", path)).json())[0];
+  expect([view.status.failures, view.status.error, view.destination]).toEqual([0, undefined, { state: "classified", class: "public", addresses: ["93.184.215.14"] }]);
+  // Removed again, then added back by hand before its reload read the config: the wait ends when that reload reads it.
+  hold = new Promise<void>((resolve) => { release = resolve; });
+  expect((await s.call("DELETE", `${path}/feed`)).status).toBe(200);
+  await s.store.putInbox("work", houseInboxSchema.parse(body), true);
+  release();
+  await waitFor(() => !s.houseInboxes.removingNow("work", "feed"));
+  expect((await (await s.call("GET", path)).json()).map(({ inbox }: { inbox: { name: string } }) => inbox.name)).toEqual(["feed"]);
+});
