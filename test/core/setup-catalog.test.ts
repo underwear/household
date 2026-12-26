@@ -13,8 +13,8 @@ test("the catalog from the built-in harnesses and sources: main's providers and 
   // Claude Code from its plugin, on (as the daemon and the CLI have it with the bundled plugins on).
   const { providers, methods } = setupCatalogOf(withClaudeCode());
   expect(providers).toEqual([
-    { id: "anthropic", label: "Claude", description: "Your bots run Claude Code. A Claude Pro or Max subscription, or an Anthropic API key.", harness: "claude-code-tmux", harnessLabel: "Claude Code" },
-    { id: "openai", label: "ChatGPT / OpenAI", description: "Your bots run Codex. A ChatGPT Plus or Pro subscription, or an OpenAI API key.", harness: "codex-app-server", harnessLabel: "Codex" },
+    { id: "anthropic", label: "Claude", description: "Your bots run Claude Code. A Claude Pro or Max subscription, or an Anthropic API key.", harness: "claude-code-tmux", harnessLabel: "Claude Code", runnable: true, plugin: "claude-code" },
+    { id: "openai", label: "ChatGPT / OpenAI", description: "Your bots run Codex. A ChatGPT Plus or Pro subscription, or an OpenAI API key.", harness: "codex-app-server", harnessLabel: "Codex", runnable: true, plugin: "codex" },
   ]);
   expect(methods.map(({ id, provider, name, label, recommended, input }) => ({ id, provider, name, label, recommended, kind: input.kind }))).toEqual([
     { id: "claude-signin", provider: "anthropic", name: "claude", label: "Sign in to Claude", recommended: true, kind: "signin" },

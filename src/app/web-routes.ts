@@ -57,7 +57,7 @@ import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
-import { DEFAULT_BOT, SETUP_FEATURES, defaultBotSize, setupCatalog, type SetupCatalog } from "../core/onboarding";
+import { DEFAULT_BOT, SETUP_FEATURES, defaultBotSize, offHarnessWords, setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { assertName } from "../core/names";
 import type { AlsoChannel } from "../infra/config-store";
 import type { Allowance } from "../core/allowance";
@@ -734,8 +734,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (!newKey && !provider) throw new NotFoundError(`no key '${keyName}'`);
     if (newKey && household.keys.some((key) => key.name === keyName)) throw new HouseholdError(`key '${keyName}' exists already`);
     const setup = setupNow();
-    const agent = setup.providers.find((each) => each.id === provider)?.harness;
+    const offered = setup.providers.find((each) => each.id === provider);
+    const agent = offered?.harness;
     if (!agent) throw new HouseholdError(`Setup adds keys for ${setup.providers.map((each) => each.label).join(" or ") || "no provider"} only, not ${shownName(provider ?? "", "provider")}`);
+    // Its harness runs bots now (checked again here, at creation: a plugin may have gone off since the page was read).
+    if (!offered.runnable || !deps.agents.has(agent)) throw new HouseholdError(offHarnessWords(offered));
     // The channel, checked with its service before anything is written.
     let channel: { fields: { kind: string; chat: string } & Record<string, string>; also: AlsoChannel[]; owner: { platform: string; id: string }; listen?: string } | undefined;
     if (body.channel && "telegram" in body.channel) {

@@ -303,6 +303,27 @@ test("a pasted value only Household writes (a bot's placeholder, in a token's sh
   expect((await config.load()).keys).toMatchObject([{ name: "claude", value: "sk-ant-oat01-onboard-test" }]);
 });
 
+test("onboarding offers only harnesses that run bots now: an off one's saved key and provider left out; with none, how to turn one on", async () => {
+  // Claude Code on, Codex off: its saved OpenAI key is not offered; Claude's key is.
+  const claudeOnly = withClaudeCode(knownAgents() as never);
+  const { config, run } = setup({ setup: setupCatalogOf(claudeOnly), agents: claudeOnly });
+  await config.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
+  await config.addKey("claude", { provider: "anthropic", value: "sk-ant-oat01-saved-0123456789" });
+  const io = await run(["", ...FIRST.slice(3)]);
+  expect(io.said()).not.toContain("ChatGPT");
+  expect(io.said()).toContain("Saved keys");
+  expect((await config.load()).houses[0]!.pets).toMatchObject([{ agent: "claude-code-tmux", key: "claude" }]);
+  // Checked again as the bot is made: a harness gone off since setup read the catalog makes no bot.
+  const stale = setup({ setup: setupCatalogOf(withClaudeCode()), agents: claudeOnly });
+  await stale.config.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
+  await expect(stale.run(["", ...FIRST.slice(3)])).rejects.toThrow("Codex does not run bots now: turn it on in Settings → Plugins (`house plugin enable codex`), then set up the bot.");
+  expect((await stale.config.load()).houses.flatMap((house) => house.pets)).toEqual([]);
+  // Neither runs: setup stops before anything, saying how to turn one on.
+  const off = setup({ setup: setupCatalogOf(knownAgents()), agents: knownAgents() });
+  await expect(off.run([])).rejects.toThrow("No harness runs bots now: turn Claude Code or Codex on in Settings → Plugins (`house plugin enable claude-code` or `house plugin enable codex`) first.");
+  expect((await off.config.load()).houses).toEqual([]);
+});
+
 test("a pasted Codex placeholder (an API key's, or a ChatGPT sign-in's made for its account) is refused, and asked for again", async () => {
   const { config, run } = setup();
   const signin = createPlaceholderJwt("acct-onboard");

@@ -307,8 +307,10 @@ still change them: nothing about them is judged until the plugin is on again (a 
 Keys of its providers stay listed, sign-ins too: the Keys page still shows whose sign-in each is and until when, and
 still offers to sign in and to sign in again, so you can add a key before turning its harness on. Its image stays
 listed in `house images` (marked as its plugin's being off), since a sign-in boots that same image whether the plugin
-is on or off. What the other bots run on doesn't change when you turn it off or on. Turning it on again starts its
-bots on their VMs, and what waited for them is delivered.
+is on or off. What the other bots run on doesn't change when you turn it off or on. Setup (the admin's and `house
+onboard`) makes new bots only on harnesses that are on: it doesn't offer an off one's provider or saved keys, and with
+none on it says which to turn on. Turning it on again starts its bots on their VMs, and what waited for them is
+delivered.
 
 A harness plugin that fails is a different thing from one you turn off: only your own turning off stops its bots. See
 [When a plugin goes wrong](#when-a-plugin-goes-wrong).

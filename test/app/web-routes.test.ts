@@ -19,7 +19,7 @@ import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { reservedEnvOf, setupCatalogOf } from "../../src/app/agents";
+import { knownAgents, reservedEnvOf, setupCatalogOf, type Agents } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
 import type { CodeSignin, DeviceSignin } from "../../src/core/credential-source";
 import { createPlaceholderJwt } from "../../src/plugins/codex/daemon";
@@ -1681,6 +1681,24 @@ test("setup: core's onboarding routes reach only waits of core's onboarding kind
   }
   // Still there: none of those reached it.
   expect(made!.bot(plugin).kind).toBe("rooms-chat");
+});
+
+test("setup makes a bot only on a harness that runs bots now: a key of one whose plugin is off is refused at creation, nothing written", async () => {
+  // Claude Code on, Codex off (as the registry has it while its plugin is off): setup reads that, and checks it again.
+  const claudeOnly = withClaudeCode(knownAgents() as never) as unknown as Agents;
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, () => ({ agents: claudeOnly, setup: () => setupCatalogOf(claudeOnly) }));
+  await signIn();
+  await store.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
+  const refused = await call("POST", "/api/onboarding/setup", setupOf(null, { key: "openai" }));
+  expect(refused.status).toBe(400);
+  expect(await refused.json()).toEqual({ error: "Codex does not run bots now: turn it on in Settings → Plugins (`house plugin enable codex`), then set up the bot." });
+  expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
+  // The same with a key pasted for it: neither the key nor the workspace is written.
+  const pasted = await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "fresh", provider: "openai", value: "sk-proj-fresh-0123456789" } }));
+  expect(pasted.status).toBe(400);
+  expect((await store.load()).keys.map((key) => key.name)).toEqual(["claude", "openai"]);
+  // A key of the harness that runs: made.
+  expect((await call("POST", "/api/onboarding/setup", setupOf(null))).status).toBe(201);
 });
 
 test("setup: a pasted Codex placeholder (a ChatGPT sign-in's, made for its account) is refused as typed, and nothing is written", async () => {

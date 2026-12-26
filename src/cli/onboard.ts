@@ -7,7 +7,7 @@ import { findHouse, type Household, type House } from "../core/household";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { assertName, shownName } from "../core/names";
 import type { Provider } from "../core/keys";
-import { CHANNELS, DEFAULT_BOT, SETUP_FEATURES, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type SetupCatalog, type WatchBot } from "../core/onboarding";
+import { CHANNELS, DEFAULT_BOT, SETUP_FEATURES, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, noHarnessWords, offHarnessWords, runnableProviders, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type SetupCatalog, type WatchBot } from "../core/onboarding";
 import { gib, petCpuSchema, petMemorySchema, workspaceBudget, type HostCapacity } from "../core/resources";
 import { StaleChannel, type AlsoChannel, type ConfigStore } from "../infra/config-store";
 import { askOr, bold, choose, confirm, dim, green, until, yellow, type Terminal } from "./terminal";
@@ -171,7 +171,10 @@ async function channelName(deps: OnboardDeps, house: string, channel: House["cha
 async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: string; provider: Provider }> {
   const { terminal: t, config } = deps;
   const household = await config.load();
-  const { providers, methods: offered } = deps.setup;
+  const { methods: offered } = deps.setup;
+  // Only harnesses that run bots now: a saved key or a provider of one whose plugin is off would make a bot that waits.
+  const providers = runnableProviders(deps.setup);
+  if (!providers.length) throw new HouseholdError(noHarnessWords(deps.setup));
   const saved = household.keys.filter((key) => providers.some((each) => each.id === key.provider));
   const picked = await choose<string>(t, "Which model will your bots use?", [
     ...saved.map((key, index) => ({
@@ -454,6 +457,8 @@ async function botOf(deps: OnboardDeps, house: string, provider: Provider, key: 
   const offered = deps.setup.providers.find((each) => each.id === provider);
   if (offered === undefined) throw new HouseholdError(`no harness of this Household runs keys of ${shownName(provider, "provider")}`);
   const agent = offered.harness;
+  // Checked again as the bot is made: its harness runs bots now.
+  if (!offered.runnable || (deps.agents && !deps.agents.has(agent))) throw new HouseholdError(offHarnessWords(offered));
   await config.addPet(house, pet, { agent, key, title: DEFAULT_BOT.title, ...defaultBotSize(free), lifecycle: DEFAULT_LIFECYCLE }, chat ? [chat] : []);
   outcome.added.push(`bot ${pet}`);
   return pet;

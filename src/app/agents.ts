@@ -150,7 +150,7 @@ export const LEGACY_SIGNIN_WORDS: ReadonlyMap<string, string> = new Map([["claud
  * harness is not among them is offered as its installed harness's (its plugin's label).
  */
 export const setupCatalogOf = (agents: HarnessMap = knownAgents()): SetupCatalog =>
-  setupCatalog(agents.values(), knownCredentialSources(), (harness) => agents.get(harness)?.label ?? agents.installed?.().find((each) => each.name === harness)?.pluginLabel ?? harness);
+  setupCatalog(agents.values(), knownCredentialSources(), (harness) => agents.get(harness)?.label ?? agents.installed?.().find((each) => each.name === harness)?.pluginLabel ?? harness, (harness) => agents.installed?.().find((each) => each.name === harness)?.plugin);
 
 /** The environment variable name prefixes the harnesses of `agents` keep for themselves (`AgentAdapter.reservedEnv`), each once. */
 export const reservedEnvOf = (agents: HarnessMap = knownAgents()): string[] => [...new Set([...[...agents.values()].flatMap((agent) => agent.reservedEnv ?? []), ...(agents.installed?.() ?? []).flatMap((each) => each.reservedEnv)])];

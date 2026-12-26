@@ -53,7 +53,7 @@ test("the model: saved keys apart from adding a new one; each way to sign in has
   expect(known).toContain('<legend class="field-label">Add a new key</legend>');
   expect(known.indexOf("Saved keys")).toBeLessThan(known.indexOf("Add a new key"));
   // The providers and their ways are what the catalog holds: none of the setup's own.
-  const bare = page({ setup: { providers: [{ id: "p", label: "Provider P", description: "Runs on P keys.", harness: "h", harnessLabel: "Harness H" }], methods: [] } });
+  const bare = page({ setup: { providers: [{ id: "p", label: "Provider P", description: "Runs on P keys.", harness: "h", harnessLabel: "Harness H", runnable: true }], methods: [] } });
   expect(bare).toContain(">Provider P<");
   expect(bare).not.toContain(">Claude<");
 });
@@ -96,4 +96,25 @@ test("a guide line's markup: words, code, bold and links, in order", () => {
     { kind: "text", text: "Run " }, { kind: "code", text: "claude setup-token" }, { kind: "text", text: ", press " },
     { kind: "bold", text: "Create key" }, { kind: "text", text: " (" }, { kind: "link", text: "help", href: "https://example.com/a" }, { kind: "text", text: ")." },
   ]);
+});
+
+test("the model step offers only harnesses that run bots now: an off one's provider and saved keys are left out; with none, how to turn one on", async () => {
+  const { withCodex } = await import("../test/plugins/claude-code-kit");
+  const { knownAgents } = await import("../src/app/agents");
+  const { bundledHarnesses } = await import("../src/app/plugins");
+  // Codex on, Claude Code off: no Claude provider, no saved Claude key.
+  const codexOnly = setupCatalogOf(withCodex());
+  expect(codexOnly.providers.map(({ id, runnable }) => [id, runnable])).toEqual([["openai", true], ["anthropic", false]]);
+  const openai = { name: "openai", provider: "openai", kind: "API key" } as KeyView;
+  const html = page({ setup: codexOnly, keys: [claude, openai] });
+  expect(html).toContain('<span class="mono">openai</span>');
+  expect(html).not.toContain('<span class="mono">claude</span>');
+  expect(html).toContain(">ChatGPT / OpenAI<");
+  expect(html).not.toContain(">Claude<");
+  // Neither on: nothing to choose, and how to turn one on.
+  const none = setupCatalogOf(Object.assign(new Map(knownAgents()), { installed: () => bundledHarnesses() }));
+  expect(none.providers.every((each) => !each.runnable)).toBe(true);
+  const off = page({ setup: none, keys: [claude, openai] });
+  expect(off).toContain("No harness runs bots now: turn Claude Code or Codex on in Settings → Plugins (`house plugin enable claude-code` or `house plugin enable codex`) first.");
+  expect(off).not.toContain('<span class="mono">openai</span>');
 });
