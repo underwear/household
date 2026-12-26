@@ -1,0 +1,166 @@
+import { expect, test } from "bun:test";
+import { z } from "zod";
+import { HouseInboxes } from "../../src/app/house-inboxes";
+import { InboxDestinations } from "../../src/app/inbox-destinations";
+import { MARK } from "../../src/app/inbox-masking";
+import { alertScope, coreProviders, InboxSeam, type SourceProvider } from "../../src/app/inbox-seam";
+import { householdPorts, OwnerDestinations } from "../../src/app/owner-destinations";
+import { PortBook } from "../../src/app/plugin-host";
+import { houseInboxSchema, type HouseInbox, type InboxItem } from "../../src/core/house-inboxes";
+import type { House } from "../../src/core/household";
+import { coreInboxKind } from "../../src/core/inbox-kinds";
+import type { Poller } from "../../src/infra/inbox-pollers";
+import type { OutboundDialer } from "../../src/infra/outbound";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { fakeClock } from "../helpers";
+
+/*
+ * The inbox seams (p5-design.md §3.7, §9 rows "Inbox trust and audience", "Consumer's view", N3, against core-side
+ * kinds and a fixture provider): the consumer reads envelopes only, a provider is called with its own kind's source
+ * alone, every item is masked before the consumer sees it and again before it is delivered, and only the owner's
+ * config at a live incarnation decides who gets an event.
+ */
+
+const KEY = new Uint8Array([1, 2, 3, 4]);
+const TOKEN = "Zk9xQ2mN7pLs4TvWa8b9c0";
+const rss = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice", "bob", "carol"], quiet: ["carol"], source: { kind: "rss", url: `https://feeds.example.com/private/${TOKEN}/rss?key=s3cret-v4lue`, headers: { Authorization: "Bearer hdr-secret-123" } } });
+const imap = houseInboxSchema.parse({ name: "mail", title: "Mail", channel: "1", pets: ["alice"], source: { kind: "imap", host: "imap.example.com", port: 993, username: "me@example.com", password: "imap-password-9" } });
+const bot = houseInboxSchema.parse({ name: "bot", title: "Bot", channel: "1", pets: ["alice"], source: { kind: "telegram-bot", token: `4242:${"T".repeat(30)}` } });
+/** An inbox of a kind a plugin provides (no core kind): its own fields, as a plugin describes them. */
+const notes = { ...houseInboxSchema.parse({ name: "notes", title: "Notes", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://x.example/" } }), source: { kind: "notes", server: "notes.example.com", token: "notes-token-55" } } as unknown as HouseInbox;
+const work = (inboxes: HouseInbox[], features = { inboxes: true }): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "alice" }, { name: "bob" }, { name: "carol" }], channels: [], people: { owners: [] }, features, inboxes });
+const other: House = { name: "other", network: { kind: "allowlist", allow: [] }, pets: [{ name: "cyd" }], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes: [{ ...rss, pets: ["cyd"], quiet: [] }] };
+
+function seam(options: { poll?: Poller; plugins?: Map<string, SourceProvider>; live?: (id: string) => boolean } = {}) {
+  const posted: { inbox: HouseInbox; item: InboxItem }[] = [];
+  const delivered: { inbox: HouseInbox; pet: string; item: InboxItem; at?: string }[] = [];
+  const instance = new InboxSeam({
+    core: coreProviders(options.poll ?? (async () => ({ items: [] }))),
+    ...(options.plugins ? { plugins: () => options.plugins! } : {}),
+    deliver: { post: async (_h, inbox, item) => { posted.push({ inbox, item }); }, pet: (_h, inbox, pet, item, at) => { delivered.push({ inbox, pet, item, ...(at ? { at } : {}) }); } },
+    key: KEY,
+    incarnations: { of: (house, pet) => `${house}/${pet}#1`, live: options.live ?? (() => true) },
+  });
+  instance.setHouses([work([rss, imap, bot, notes]), other]);
+  return { seam: instance, posted, delivered };
+}
+
+test("the consumer's view: envelopes only, no URL, host, user, header, password or token; core's fingerprint and availability", () => {
+  const { seam: s } = seam();
+  const listed = s.list("work");
+  expect(listed.map((each) => [each.name, each.kind, each.available])).toEqual([["feed", "rss", true], ["mail", "imap", true], ["bot", "telegram-bot", true], ["notes", "notes", false]]);
+  const text = JSON.stringify(listed);
+  for (const secret of [TOKEN, "s3cret-v4lue", "hdr-secret-123", "feeds.example.com", "Authorization", "imap.example.com", "me@example.com", "imap-password-9", "T".repeat(30), "4242", "notes.example.com", "notes-token-55", "https:", "url", "headers", "password", "token"]) {
+    expect([secret, text.includes(secret)]).toEqual([secret, false]);
+  }
+  expect(Object.keys(listed[0]!).sort()).toEqual(["available", "channel", "delivery", "enabled", "fingerprint", "initial", "intervalSeconds", "kind", "name", "pets", "quiet", "title"]);
+  expect(listed[0]!.fingerprint).toBe(s.fingerprint(rss.source));
+  // Another workspace's inboxes: its own list only.
+  expect(s.list("other").map((each) => each.name)).toEqual(["feed"]);
+  expect(s.list("nowhere")).toEqual([]);
+});
+
+test("a provider is called with its own kind's source alone, parsed by its schema, and the inbox's scope, never the install key", async () => {
+  const calls: unknown[][] = [];
+  const provider: SourceProvider = {
+    owner: "fixture",
+    described: { kind: "notes", label: "Notes", schema: z.strictObject({ server: z.string(), token: z.string() }), credentials: ["token"], identity: { omit: ["token"] } },
+    poll: async (...args) => { calls.push(args); return { items: [] }; },
+  };
+  const core: unknown[][] = [];
+  const { seam: s } = seam({ plugins: new Map([["notes", provider]]), poll: async (...args) => { core.push(args); return { items: [] }; } });
+  await s.poll("work", "notes", "cursor-1", AbortSignal.timeout(1000));
+  expect(calls).toHaveLength(1);
+  const [source, cursor, initial, , name, scope] = calls[0]!;
+  expect(source).toEqual({ kind: "notes", server: "notes.example.com", token: "notes-token-55" });
+  expect([cursor, initial, name]).toEqual(["cursor-1", "new", "Notes"]);
+  expect(scope).toBe(alertScope(KEY, "work", "notes"));
+  expect(String(scope)).not.toContain("1,2,3,4");
+  // Nothing of any other inbox's, and core's pollers untouched.
+  expect(JSON.stringify(calls)).not.toContain("feeds.example.com");
+  expect(core).toHaveLength(0);
+  // Its provider off: unavailable, never polled.
+  const off = seam();
+  expect(off.seam.available(notes)).toBe(false);
+  await expect(off.seam.poll("work", "notes", undefined, AbortSignal.timeout(1000))).rejects.toThrow("unavailable");
+});
+
+test("every item a provider gives is masked before the consumer sees it: its URL's token, its headers' values, its password", async () => {
+  const echo: Poller = async (source) => ({
+    items: [{ id: "1", title: `got ${TOKEN}`, text: `url ${(source as { url?: string }).url ?? ""} auth Bearer hdr-secret-123 pw imap-password-9 me@example.com:imap-password-9`, url: `https://feeds.example.com/private/${TOKEN}/rss?key=s3cret-v4lue`, metadata: { echo: "hdr-secret-123", [TOKEN]: "key" } }],
+    cursor: "c",
+  });
+  const { seam: s } = seam({ poll: echo });
+  for (const name of ["feed", "mail"]) {
+    const result = await s.poll("work", name, undefined, AbortSignal.timeout(1000));
+    const text = JSON.stringify(result.items);
+    for (const secret of [...(name === "feed" ? [TOKEN, "s3cret-v4lue", "hdr-secret-123"] : ["imap-password-9"])]) expect([name, secret, text.includes(secret)]).toEqual([name, secret, false]);
+    expect(text).toContain(MARK);
+    // Masked again at delivery: nothing changes.
+    expect(result.items.map((item) => s.masks(s.config("work", name)).again.text(item.text))).toEqual(result.items.map((item) => item.text));
+  }
+});
+
+test("delivery: only to the audience in the owner's config at a live incarnation; never a non-subscriber, a quiet bot, another workspace's, a recreated bot", async () => {
+  let live = new Set(["work/alice#1", "work/bob#1", "work/carol#1"]);
+  const { seam: s, delivered } = seam({ live: (id) => live.has(id) });
+  const item: InboxItem = { id: "e1", title: "event", text: "body" };
+  s.deliverItem("work", "feed", "alice", item, "2026-12-26T10:00:00.000Z");
+  expect(delivered.map(({ pet, at }) => [pet, at])).toEqual([["alice", "2026-12-26T10:00:00.000Z"]]);
+  expect(s.audience("work", "feed")).toEqual(["alice", "bob", "carol"]);
+  for (const [house, inbox, pet, words] of [
+    ["work", "feed", "dave", "not an audience"], // not subscribed
+    ["work", "feed", "carol", "not an audience"], // quiet: history only, never woken
+    ["work", "feed", "cyd", "not an audience"], // another workspace's bot
+    ["other", "feed", "alice", "not an audience"], // the same inbox name in another workspace
+    ["work", "mail", "bob", "not an audience"],
+    ["work", "gone", "alice", "Inbox not found"],
+  ] as const) expect(() => s.deliverItem(house, inbox, pet, item)).toThrow(words);
+  // A bot deleted (its incarnation no longer live) and made again under its name: nothing, until the next config names it.
+  live = new Set(["work/alice#1", "work/carol#1"]);
+  expect(s.audience("work", "feed")).toEqual(["alice", "carol"]);
+  expect(() => s.deliverItem("work", "feed", "bob", item)).toThrow("not an audience");
+  expect(delivered).toHaveLength(1);
+});
+
+test("post and deliver: the workspace's switch (core's own reader), the inbox paused or gone, refuse; a consumer's item is checked and masked", async () => {
+  const { seam: s, posted, delivered } = seam();
+  await s.postItem("work", "feed", { id: "e1", title: "title", text: `quote ${TOKEN} and Bearer hdr-secret-123` });
+  expect(posted).toHaveLength(1);
+  expect(JSON.stringify(posted[0]!.item)).not.toContain("hdr-secret-123");
+  expect(JSON.stringify(posted[0]!.item)).not.toContain(TOKEN);
+  // Nothing beyond an item's own fields: no sender, trust, frame or relay of the consumer's.
+  for (const extra of [{ trust: "owner" }, { from: { trust: "owner" } }, { relayed: false }, { frame: "none" }, { text: 1 }]) {
+    await expect(s.postItem("work", "feed", { id: "e2", title: "t", text: "x", ...extra })).rejects.toThrow("nothing else");
+    expect(() => s.deliverItem("work", "feed", "alice", { id: "e2", title: "t", text: "x", ...extra })).toThrow("nothing else");
+  }
+  const off = new InboxSeam({ core: coreProviders(async () => ({ items: [] })), deliver: { post: async () => { posted.push({} as never); }, pet: () => { delivered.push({} as never); } }, key: KEY });
+  off.setHouses([work([rss], { inboxes: false }), { ...work([{ ...rss, enabled: false }]), name: "paused" }]);
+  await expect(off.postItem("work", "feed", { id: "e3", title: "t", text: "x" })).rejects.toThrow("Inboxes are off");
+  expect(() => off.deliverItem("work", "feed", "alice", { id: "e3", title: "t", text: "x" })).toThrow("Inboxes are off");
+  await expect(off.poll("work", "feed", undefined, AbortSignal.timeout(1000))).rejects.toThrow("Inboxes are off");
+  await expect(off.postItem("paused", "feed", { id: "e3", title: "t", text: "x" })).rejects.toThrow("paused");
+  expect(posted).toHaveLength(1);
+  expect(delivered).toHaveLength(0);
+});
+
+test("HouseInboxes reads through the seam: a destination refused stops the poll with the owner's words, and bots never get the address", async () => {
+  const store = new SqliteStore(":memory:");
+  const owner = new OwnerDestinations({ kv: store, resolve: async () => ["127.0.0.1"], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(new Set([7080])), () => []), clock: fakeClock() });
+  const dialer: OutboundDialer = { fetch: async () => { throw new Error("never dialed"); }, socket: () => { throw new Error("no"); } };
+  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
+  let polled = 0;
+  const notices: InboxItem[] = [];
+  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], initial: "latest", source: { kind: "rss", url: "https://rebound.example.com/rss" } });
+  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { notices.push(item); }, pet: () => {} }, async () => { polled++; return { items: [] }; }, () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
+  service.setHouses([work([feed])]);
+  for (let n = 0; n < 3; n++) {
+    const view = await service.run("work", "feed");
+    expect(view.status.error).toBe("unavailable: use 127.0.0.1 or localhost for this computer");
+  }
+  expect(polled).toBe(0);
+  // The problem notice the bots get (after three failures) names no address.
+  expect(JSON.stringify(notices)).not.toContain("rebound.example.com");
+  expect(notices.at(-1)?.text).toContain("can't be reached as it was saved");
+  await service.stop();
+});

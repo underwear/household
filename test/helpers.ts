@@ -93,6 +93,12 @@ export function removeAside(dir: string): void {
 }
 
 /** A fresh temp dir, removed after the test run (`--rerun-each` runs the global afterAll between reruns: made again). */
+/**
+ * A resolver for a daemon under test: every name answers one public documentation-like address, never the network
+ * (owner destinations classify the inboxes' names a test configures: p5-design.md §3.6).
+ */
+export const publicResolve = async (_host: string): Promise<string[]> => ["93.184.215.14"];
+
 export function tempDir(): string {
   mkdirSync(keepsRealHome ? root : testHome, { recursive: true });
   return mkdtempSync(join(root, "t-"));

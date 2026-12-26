@@ -1204,6 +1204,9 @@ export async function startDaemon(deps: DaemonDeps) {
     // A source that reads a messenger's bot holds the bot's one lock for the inbox's whole run (`BotReservations`).
     const bot = inboxBotKey(source);
     return bot === undefined ? null : reservations.hold(bot, { kind: "inbox", words: () => `workspace ${inbox.house}'s inbox ${inbox.name}` }, signal, waiting);
+  }, {
+    // Core's own kinds reach their owner destinations screened and pinned (p5-design.md §3.6, PB2).
+    destinations: inboxDestinations,
   });
   const crons = deps.crons ? new Crons(deps.crons, delivery,
     // Its tasks are its own while it is configured, unavailable too; they fire only while it is placed (they wait).

@@ -36,7 +36,7 @@ import { CRASH_LOOP_LINE } from "../../src/app/stray-errors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { MemoryStore } from "../../src/plugins/memory/store";
 import { bundledPlugins } from "../../src/app/plugins";
-import { fakeClock, tempDir, waitFor } from "../helpers";
+import { fakeClock, publicResolve, tempDir, waitFor } from "../helpers";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { holdInstanceLock, instanceLockFile } from "../../src/infra/instance-lock";
 import { withBackupLocks } from "../../src/app/backup-guard";
@@ -132,6 +132,8 @@ function setup() {
     channels: registry,
     sessions: store,
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html><title>Household</title>"), type: "text/html;charset=utf-8" }]]),
+    // Inboxes' names are classified as owner destinations (p5-design.md §3.6): never by the network here.
+    outbound: { resolve: publicResolve },
   };
   return { paths, config, runtime, lines, deps, network, channels, services };
 }
@@ -2753,13 +2755,15 @@ test("the CLI's budget, HTTP endpoint, inbox and connector commands go through t
     const inbox = (await house()).inboxes![0]!;
     expect(inbox.title).toBe("HTTP source 1");
     expect(inbox.pets).toEqual(["sibling"]);
-    expect(said.at(-1)).toBe(`inbox ${inbox.name} ("HTTP source 1") added to workspace 'work'`);
+    // With how its address is reached, as the save classified it (p5-design.md §3.6): a literal of this computer.
+    expect(said.at(-1)).toBe(`inbox ${inbox.name} ("HTTP source 1") added to workspace 'work'; reached at this computer only`);
     await runInboxes(paths, "inbox", ["show", "work", inbox.name]);
     expect(JSON.parse(said.at(-1)!)).toMatchObject({ bots: ["sibling"] });
     expect(said.at(-1)).not.toContain('"pets"');
     writeFileSync(form, JSON.stringify({ ...inbox, intervalSeconds: 900 }));
     await runInboxes(paths, "inbox", ["set", "work", inbox.name, form]);
     expect((await house()).inboxes![0]!.intervalSeconds).toBe(900);
+    expect(said.at(-1)).toBe(`inbox ${inbox.name} of workspace 'work' changed; reached at this computer only`);
     await runInboxes(paths, "inbox", ["run", "work", inbox.name]);
     expect(said.at(-1)).toMatch(new RegExp(`^inbox ${inbox.name}: checked `));
     await runInboxes(paths, "inbox", ["ls", "work"]);

@@ -1,6 +1,6 @@
 import type { InboxEventStore } from "../infra/inbox-event-store";
 import { HouseholdError } from "../core/errors";
-import { createHash, createHmac, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { InboxPollError, inboxTarget, inboxUrlView, houseInboxSchema, pollResultSchema, sourceCredentials, withoutCredentials, type HouseInbox, type InboxItem, type PollSource, type InboxState, type InboxView } from "../core/house-inboxes";
 import { describeCredential } from "./credentials";
 import { inboxMasks, ingestItem, type Maskers } from "./inbox-masking";
@@ -10,16 +10,11 @@ import { houseFeatures } from "../core/house-features";
 import { pausedWords } from "../core/resource-state";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { pollInbox, type Poller } from "../infra/inbox-pollers";
-import { coreInboxKind, fingerprintInput, type SourceFields } from "../core/inbox-kinds";
-import type { DescribedInboxSource } from "../core/plugin";
+import { coreProviders, InboxDestinationError, InboxSeam, type SourceProvider } from "./inbox-seam";
+import type { InboxDestinations } from "./inbox-destinations";
+export { alertScope, inboxFingerprint } from "./inbox-seam";
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-/**
- * Core's fingerprint of a source (p5-design.md §3.7 a): its kind's declared identity (`fingerprintInput`), hashed. An
- * inbox's state resets when it changes; credentials and TLS settings are never in it (a rotation keeps the state).
- */
-export const inboxFingerprint = (described: Pick<DescribedInboxSource, "identity">, source: SourceFields): string => hash(fingerprintInput(described, source));
-const sourceIdentity = (source: HouseInbox["source"]) => inboxFingerprint(coreInboxKind(source.kind)!, source);
 const empty = (fingerprint: string): InboxState => ({ fingerprint, initialized: false, seen: [], pending: [], recent: [], nextCheck: 0, failures: 0 });
 const stateKey = (house: string, name: string) => `house.inboxes.v1.${house}/${name}`;
 
@@ -51,42 +46,54 @@ export class HouseInboxes {
 
   constructor(
     private readonly store: KeyValueStore,
-    private readonly deliver: {
+    /** Where events go once core's seam has checked them (`InboxSeam`): the channel's inbox place, a bot. */
+    deliver: {
       post(house: string, inbox: HouseInbox, item: InboxItem): Promise<void>;
       pet(house: string, inbox: HouseInbox, pet: string, item: InboxItem, receivedAt?: string): void;
     },
-    private readonly poll: Poller = pollInbox,
+    /** Core's own kinds' pollers: the seam's providers of today's kinds (`coreProviders`). */
+    poll: Poller = pollInbox,
     private readonly now: () => number = Date.now,
     private readonly history?: InboxEventStore,
     /** This install's own key (`infra/secrets.ts` `installKey`): what keys an inbox's alert ids (`alertScope`). */
-    private readonly key: Uint8Array = new Uint8Array(),
+    key: Uint8Array = new Uint8Array(),
     /**
      * Subscribers by incarnation (D-37): each subscriber's resolved as the config is taken (`setHouses`); an event's
      * audience is only a subscriber whose incarnation then is live now. A bot being deleted (retired) is no audience
      * from its deletion's start, and a bot made again under its name gets nothing of its predecessor's subscription
      * until the next config names it. None: every subscriber.
      */
-    private readonly incarnations?: { of(house: string, pet: string): string | undefined; live(id: string): boolean },
+    incarnations?: { of(house: string, pet: string): string | undefined; live(id: string): boolean },
     /**
      * Takes the lock of the messenger bot a source reads (`BotReservations.hold`) for the inbox's whole run, waiting as
      * long as it takes (`waiting`: told who holds it, once that has taken a while), resolving to its letting go (called
      * once the inbox stopped and its last read settled); undefined: stopped (`signal`) first. Null at once: the source
      * reads no bot. None: nothing else reads bots here.
      */
-    private readonly hold?: (source: PollSource, inbox: { house: string; name: string }, signal: AbortSignal, waiting: (holder: string) => void) => Promise<(() => void) | undefined> | null,
-  ) {}
-  /** Each subscriber's incarnation as the config was last taken, by `house/pet`. */
-  private subscribed = new Map<string, string | undefined>();
+    hold?: (source: PollSource, inbox: { house: string; name: string }, signal: AbortSignal, waiting: (holder: string) => void) => Promise<(() => void) | undefined> | null,
+    /**
+     * The rest of the seam (p5-design.md §3.7): inboxes' owner destinations (core's kinds' requests screened and pinned
+     * to them) and the active plugins' source providers. None: unscreened, core's kinds alone (a unit test).
+     */
+    options: { destinations?: InboxDestinations; plugins?: () => ReadonlyMap<string, SourceProvider> } = {},
+  ) {
+    this.seam = new InboxSeam({
+      core: coreProviders(poll), deliver, key,
+      ...(incarnations ? { incarnations } : {}), ...(hold ? { hold } : {}),
+      ...(options.destinations ? { destinations: options.destinations } : {}), ...(options.plugins ? { plugins: options.plugins } : {}),
+    });
+  }
+  /**
+   * The inbox seams this consumer reads through (core's, §3.7): its polls, leases, posts and deliveries go through
+   * them, and so do `ctx.inbox`'s (the consumer plugin's, from P5.6).
+   */
+  readonly seam: InboxSeam;
   /** Edits under way, by inbox: what `forgetBot` waits for. */
   private readonly editing = new Map<string, Promise<unknown>>();
-  /** Whether the subscriber is an audience now: its incarnation as the config was taken, still live. */
-  private admits(house: string, pet: string): boolean {
-    if (!this.incarnations) return true;
-    const id = this.subscribed.get(`${house}/${pet}`);
-    return id !== undefined && this.incarnations.live(id);
-  }
+  /** Whether the subscriber is an audience now: its incarnation as the config was taken, still live (core's rule, the seam's). */
+  private admits(house: string, pet: string): boolean { return this.seam.admits(house, pet); }
   /** The inbox's subscribers admitted now (`admits`). */
-  private audience(house: string, pets: readonly string[]): string[] { return pets.filter((pet) => this.admits(house, pet)); }
+  private audience(house: string, pets: readonly string[]): string[] { return this.seam.audienceOf(house, pets); }
   /**
    * The paused workspaces' inboxes as their config is written, each workspace with why it is paused (`setPaused`): for
    * the owner to see and edit only. Never checked, polled, leased or delivered from: no bot of it has access.
@@ -111,7 +118,7 @@ export class HouseInboxes {
     this.houses = houses;
     // Bound to who they are now. A bot held back (its name's earlier deletion still under way) has no incarnation yet:
     // what is polled meanwhile is not delivered to it (it gets the events that come after it is placed).
-    this.subscribed = new Map(houses.flatMap((house) => (house.inboxes ?? []).flatMap((inbox) => inbox.pets.map((pet) => [`${house.name}/${pet}`, this.incarnations?.of(house.name, pet)] as const))));
+    this.seam.setHouses(houses);
     for (const [key, controller] of this.active) {
       const found = houses.filter(h => houseFeatures(h).inboxes).flatMap(h => (h.inboxes ?? []).map(i => ({ key: stateKey(h.name, i.name), inbox: i }))).find(i => i.key === key);
       // Gone, paused, or reading another source now (a bot's token changed): its poll under way stops.
@@ -141,12 +148,12 @@ export class HouseInboxes {
         lease.release?.();
       })();
     }
-    if (!this.hold) return;
+    if (!this.seam.leasing) return;
     for (const [key, { house, inbox }] of wanted) {
       if (this.leases.has(key)) continue;
       const abort = new AbortController();
       const lease: Lease = { source: JSON.stringify(inbox.source), abort };
-      const taking = this.hold(inbox.source, { house, name: inbox.name }, abort.signal, (holder) => { lease.waiting = holder; });
+      const taking = this.seam.leaseFor(house, inbox, abort.signal, (holder) => { lease.waiting = holder; });
       if (taking === null) { // it reads no messenger's bot
         this.noBot.set(key, lease.source);
         continue;
@@ -169,7 +176,7 @@ export class HouseInboxes {
     if (this.stopped) return false;
     const lease = this.leases.get(key);
     if (lease) return lease.release !== undefined && lease.source === JSON.stringify(source);
-    return !this.hold || this.noBot.get(key) === JSON.stringify(source);
+    return !this.seam.leasing || this.noBot.get(key) === JSON.stringify(source);
   }
 
   /** The inbox as set to run; `orPaused`: or as written in a paused workspace (for an owner's edit, never a check). */
@@ -180,7 +187,7 @@ export class HouseInboxes {
     return inbox;
   }
   private state(house: string, inbox: HouseInbox): InboxState {
-    const fingerprint = sourceIdentity(inbox.source);
+    const fingerprint = this.seam.fingerprint(inbox.source);
     const raw = this.store.get(stateKey(house, inbox.name));
     const saved = raw ? JSON.parse(raw) as InboxState : undefined;
     return saved?.fingerprint === fingerprint ? saved : empty(fingerprint);
@@ -262,16 +269,17 @@ export class HouseInboxes {
   }
   assertChange(house: string, input: HouseInbox) {
     const old = this.config(house, input.name, true);
-    if ((this.state(house, old).pending.length || this.state(house, old).notifications?.length) && (input.channel !== old.channel || sourceIdentity(input.source) !== sourceIdentity(old.source)))
+    if ((this.state(house, old).pending.length || this.state(house, old).notifications?.length) && (input.channel !== old.channel || this.seam.fingerprint(input.source) !== this.seam.fingerprint(old.source)))
       throw new HouseholdError("Deliver pending events before changing the source or channel, or remove this inbox to discard its pending events.");
   }
-  async test(input: HouseInbox, _house?: string): Promise<{ count: number; message: string }> {
+  /** The owner's "Test connection" of a draft of workspace `house`'s (its address classified for this call alone, §3.6). */
+  async test(input: HouseInbox, house?: string): Promise<{ count: number; message: string }> {
     const inbox = houseInboxSchema.parse(input);
     let result;
-    try { result = pollResultSchema.parse(await (this.poll.test ?? this.poll)(inbox.source.kind === "health" ? { ...inbox.source, failures: 1 } : inbox.source, undefined, inbox.source.kind === "health" ? "latest" : "new", AbortSignal.timeout(65_000), inbox.title)); }
+    try { result = await this.seam.test(house, inbox, AbortSignal.timeout(65_000)); }
     catch (error) { throw new HouseholdError(redact(inbox, { id: "error", title: "", text: error instanceof InboxPollError ? error.message : "Connection failed. Check the endpoint, TLS, credentials and expected source format." }).text); }
-    // What the source said goes through the same redactor as anything it says when polled.
-    const title = result.items[0] ? redact(inbox, result.items[0]).title : "Endpoint checked";
+    // What the source said went through the same masking as anything it says when polled (the seam's).
+    const title = result.items[0] ? result.items[0].title : "Endpoint checked";
     return { count: result.items.length, message: inbox.source.kind === "health" ? `${title}. No events delivered; monitoring state unchanged.` : "Connection works. No events posted, no bot notified, and no polling cursor changed." };
   }
   start() {
@@ -335,7 +343,8 @@ export class HouseInboxes {
       // A source that reads a messenger's bot reads it only while the inbox holds the bot's lock (`lease`).
       // Every read of a bot under its lock, held for this very source: none without it, ever.
       if (!this.mayRead(key, inbox.source)) throw new HouseholdError("This inbox waits for its bot, which another part of this Household still reads");
-      const reading = this.poll(inbox.source, state.cursor, inbox.initial, controller.signal, inbox.title, alertScope(this.key, house, inbox.name));
+      // Through core's seam: its provider called with its own source alone, every item it gives masked (§3.7 b).
+      const reading = this.seam.pollInbox(house, inbox, state.cursor, controller.signal);
       this.reads.set(key, reading);
       let read: unknown;
       try {
@@ -352,7 +361,8 @@ export class HouseInboxes {
         if (seen.has(id)) continue;
         seen.add(id);
         if (baseline) continue;
-        const item = redact(inbox, raw);
+        // Masked as the seam took it in: masking it here again would change nothing.
+        const item = { ...raw };
         // Source IDs are opaque and never need to be shown to a VM.
         item.id = id;
         const received = this.now();
@@ -381,7 +391,8 @@ export class HouseInboxes {
         state.failures += 1;
         if (state.failures >= 3 && !state.incident) {
           state.incident = randomUUID();
-          this.notifyProblem(house, inbox, state, "failed");
+          // A destination's words name its host, which bots never get: they are told it can't be reached as saved.
+          this.notifyProblem(house, inbox, state, "failed", error instanceof InboxDestinationError ? error.botWords : undefined);
         }
       }
     } finally {
@@ -405,14 +416,14 @@ export class HouseInboxes {
     }
     return this.list(house).find(v => v.inbox.name === name)!;
   }
-  private notifyProblem(house: string, inbox: HouseInbox, state: InboxState, status: "failed" | "recovered") {
+  private notifyProblem(house: string, inbox: HouseInbox, state: InboxState, status: "failed" | "recovered", botError = state.error) {
     const at = new Date(this.now()).toISOString();
     const item: InboxItem = {
       id: `poller-status:${state.incident}:${status}`,
       // By the inbox's name, never its address.
       title: status === "failed" ? `«${inbox.title}» needs attention` : `«${inbox.title}» recovered`,
       text: status === "failed"
-        ? `${state.failures} consecutive checks failed. New data may be delayed. ${state.error ? `${state.error.replace(/\.?$/, ".")} ` : ""}Automatic retries continue; review this inbox in the workspace's Inboxes.`
+        ? `${state.failures} consecutive checks failed. New data may be delayed. ${botError ? `${botError.replace(/\.?$/, ".")} ` : ""}Automatic retries continue; review this inbox in the workspace's Inboxes.`
         : "Checks and event delivery are working again. Polling has resumed normally.",
       occurredAt: at,
       metadata: { kind: "poller_status", status, consecutiveFailures: state.failures, problemSince: state.problemSince ?? at },
@@ -427,7 +438,8 @@ export class HouseInboxes {
       if (pending.channel !== inbox.channel) throw new Error("Pending events belong to the previous channel");
       this.history?.record(house, { ...inbox, pets: this.audience(house, pending.pets), delivery: pending.delivery ?? "announce" }, pending.item, Date.parse(pending.receivedAt ?? state.recent.find(e => e.id === pending.item.id)?.at ?? new Date(this.now()).toISOString()));
       if (!pending.posted) {
-        await this.deliver.post(house, { ...inbox, delivery: pending.delivery ?? "announce" }, pending.item);
+        // Through core's seam: the inbox, its switch and the item checked, the item masked again (a no-op on it).
+        await this.seam.postItem(house, inbox.name, pending.item, pending.delivery ?? "announce");
         pending.posted = true; save();
       }
       for (const pet of pending.pets) {
@@ -437,7 +449,8 @@ export class HouseInboxes {
         if (inbox.quiet?.includes(pet)) { pending.delivered.push(pet); save(); continue; }
         const configured = this.houses.find(h => h.name === house)?.pets.find(p => p.name === pet);
         if (!configured) { pending.delivered.push(pet); save(); continue; }
-        this.deliver.pet(house, { ...inbox, delivery: pending.delivery ?? "announce" }, pet, pending.item, pending.receivedAt ?? state.recent.find(e => e.id === pending.item.id)?.at);
+        // Through core's seam too: the audience checked again there (subscribed, not quiet, its incarnation live).
+        this.seam.deliverItem(house, inbox.name, pet, pending.item, pending.receivedAt ?? state.recent.find(e => e.id === pending.item.id)?.at, pending.delivery ?? "announce");
         pending.delivered.push(pet); save();
       }
       const recent = state.recent.find(i => i.id === pending.item.id);
@@ -458,15 +471,6 @@ export function inboxLinkRedactor(inbox: Pick<HouseInbox, "source">): (url: stri
  */
 export function inboxRedactor(inbox: Pick<HouseInbox, "source">): (text: string) => string {
   return inboxMasks(inbox.source).ingest.text;
-}
-
-/**
- * An inbox's own secret for what its alert ids are made of (`alertKey`): the install key's HMAC of its workspace and
- * id. Not of its address (a bot sees alert ids and could test guesses at an address), and the same across a credential
- * rotation; another inbox's, another install's, differ. The upgrade's migration converts kept cursors with it too.
- */
-export function alertScope(key: Uint8Array, house: string, inbox: string): string {
-  return createHmac("sha256", key).update(`inbox-alerts\0${house}\0${inbox}`).digest("hex");
 }
 
 /** The renames a state migration planned (`renameUrlInboxes`), kept: a crash finds the same plan again, and an old name stays an alias bots may still use. */
