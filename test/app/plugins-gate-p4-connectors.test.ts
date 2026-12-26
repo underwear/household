@@ -20,6 +20,7 @@ import { CONNECTOR_MARK } from "../../src/core/connector-lists";
 import { connectorRecordFindings } from "../../src/app/doctor";
 import { BINDINGS_UNAVAILABLE } from "../../src/app/connector-host";
 import type { StatusReport } from "../../src/app/daemon";
+import type { ConnectorSummary } from "../../src/core/connectors";
 import { expectOlderReadersBindNoBot, unmarked } from "./connector-list-fixtures";
 import {
   A, B, DRAFT_LOCK, MAIL_CONNECTION, MICROSOFT_CONNECTION, SECOND, SLACK_CONNECTION, SLACK_TOKEN, WAITING, WHATSAPP_CONNECTION,
@@ -1134,7 +1135,7 @@ test("Redaction over uptime: 20 000 token rotations across 50 connections, never
   await daemon.stop();
 }, 60_000);
 
-test("connector-host failed: its migration forced to fail, Household runs; every connector refuses its bots with doctor's words, plugin kinds and Email alike; reloads succeed; the start after the fix takes the lists in", async () => {
+test("connector-host failed: its migration forced to fail, Household runs; every connector refuses its bots with doctor's words, plugin kinds, Email and WhatsApp alike, their tools still listed and none marked not working; reloads succeed; the start after the fix takes the lists in", async () => {
   const g = await connectorGate();
   const block = (on: boolean) => asOlder(g.f, (db) => {
     if (on) { db.run("DROP TABLE connector_bindings"); db.run("DROP TABLE connector_pending"); db.run("DELETE FROM owner_versions WHERE owner = 'connector-host'"); db.run("CREATE TABLE connector_pending (x TEXT)"); }
@@ -1151,6 +1152,12 @@ test("connector-host failed: its migration forced to fail, Household runs; every
   expect(status.state).toBe("running");
   expect(status.connectorRecords?.problem).toBe(words);
   expect(connectorRecordFindings(status).map((finding) => finding.text)).toContainEqual(expect.stringContaining(words));
+  // A bot lists its tools (what asks every connector for the bot's accounts): Email's and WhatsApp's stay listed, as the
+  // plugins' kinds' do, and none of them is marked not working for records that are doctor's to report.
+  for (const [pet, kinds] of [[A, ["google", "microsoft", "whatsapp"]], [B, ["slack", "mail"]]] as const) {
+    const listed = ((await g.f.mcp(pet, { method: "tools/list" })).result.tools as { name: string }[]).map((tool) => tool.name);
+    for (const kind of kinds) expect([pet, kind, listed.includes(`household_connectors_${kind}_accounts`)]).toEqual([pet, kind, true]);
+  }
   // Each connector's bots are told why, in doctor's words (never as if they were not bound): the plugins' kinds, Email's and
   // WhatsApp's alike; nothing is asked of any provider.
   for (const [pet, kind, connection, operation, params] of [[A, "google", FIXTURE_CONNECTION, "gmail.messages.list", {}], [B, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" }], [A, "microsoft", MICROSOFT_CONNECTION, "todo.lists.list", {}]] as const) {
@@ -1161,6 +1168,14 @@ test("connector-host failed: its migration forced to fail, Household runs; every
   expect((await g.call(B, "household_connectors_mail_send_message", { connection: MAIL_CONNECTION, clientRequestId: "records-down", to: ["ann@example.test"], subject: "x", text: "x" })).text).toContain(BINDINGS_UNAVAILABLE);
   expect((await g.call(A, "household_connectors_whatsapp_accounts", {})).text).toContain(BINDINGS_UNAVAILABLE);
   expect((await g.call(A, "household_connectors_whatsapp_request", { connection: WHATSAPP_CONNECTION, operation: "chats.list", params: {} })).text).toContain(BINDINGS_UNAVAILABLE);
+  // Before any reload (which would clear a mark): nothing was marked not working, in the log, status (doctor's source),
+  // the admin's summary, or Email's and WhatsApp's own admin routes.
+  expect(g.lines.filter((line) => line.includes("is not working"))).toEqual([]);
+  const after = (await callControl<StatusReport>(g.f.paths.socket, "/status"))!;
+  expect((after.degraded ?? []).filter((each) => /Email|WhatsApp/.test(JSON.stringify(each)))).toEqual([]);
+  const summary = (await g.f.api("GET", `/api/houses/${FIXTURE.house}/connectors`))!.body as ConnectorSummary[];
+  for (const kind of ["mail", "whatsapp"]) expect([kind, summary.find((each) => each.kind === kind)?.trouble]).toEqual([kind, undefined]);
+  for (const kind of ["mail", "whatsapp"]) expect([kind, (await g.f.api("GET", `/api/houses/${FIXTURE.house}/connectors/${kind}`))!.status]).toEqual([kind, 200]);
   expect(g.mail.asked).toEqual([]);
   expect(g.providers.google.calls.concat(g.providers.slack.calls, g.providers.microsoft.calls).filter((call) => !call.url.includes("token"))).toEqual([]);
   // Reloads succeed (Email's and WhatsApp's among them, none of them failing on a list it may not write), the lists
