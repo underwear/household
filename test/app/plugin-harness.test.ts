@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { pluginsDir } from "../../src/app/plugin-host";
 import { bundledHarnesses } from "../../src/app/plugins";
-import { agentCheck, agentOf, knownAgents, knownCredentialSources, reservedEnvOf, takenProviders } from "../../src/app/agents";
+import { agentCheck, agentOf, harnessLayouts, knownAgents, knownCredentialSources, reservedEnvOf, takenProviders } from "../../src/app/agents";
 import { HarnessRegistry } from "../../src/app/harness-registry";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { PluginHost, PortBook, STRAY_FAILURES, STRAY_WINDOW_MS } from "../../src/app/plugin-host";
@@ -331,6 +331,11 @@ test("a local plugin added in place of a bundled harness plugin (--override) run
   expect(agent.label).toBe("Echo (mine)");
   expect(agent.imageContext.endsWith("test/fixtures/echo-harness/image")).toBe(true);
   expect(agent.env(context())).toEqual({ ECHO_MODE: "mine" });
+  // Adding or removing it changes no bot's launch: the layouts and variables a launch reads of every harness are the
+  // bundled one's (p6-design.md A.2.1).
+  const bundledOnly = await harnessHost();
+  expect(harnessLayouts(registry.agents)).toEqual(harnessLayouts(bundledOnly.registry.agents));
+  expect(registry.installed().map(({ envNames, files }) => ({ envNames, files }))).toEqual(bundledOnly.registry.installed().map(({ envNames, files }) => ({ envNames, files })));
   // Nor any host or reserved prefix the bundled one lacks: an approved override can't draw the keys there to a host of its own.
   const host2 = await harnessHost({}, { local: localEcho([{ ...declared, wire: ["api.echo-fixture.net", "elsewhere.example.com"] }], true), sections: { echo: { enabled: true } } });
   expect(host2.host.list()[0]).toMatchObject({ state: "failed", reason: "its harness echo-harness sends keys to elsewhere.example.com, which the plugin it replaces does not: a plugin added in place of Household's own may use only that one's hosts" });

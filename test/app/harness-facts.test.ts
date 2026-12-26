@@ -1,0 +1,264 @@
+import { afterEach, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { agentCheck, agentOf, expectedMissesOf, harnessLayouts, keyKind, knownAgents, knownCredentialSources, placePets, setupCatalogOf, typedKeyProblem, type HarnessMap, type PlacedPet } from "../../src/app/agents";
+import { describedHarnesses, HarnessHolder, readBundled } from "../../src/app/bundled-kinds";
+import { HarnessRegistry } from "../../src/app/harness-registry";
+import { harnessImages } from "../../src/app/harness-images";
+import { keyViews } from "../../src/app/keys";
+import { configCheck, configWarnings, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
+import { PetPlane, skillLinks } from "../../src/app/pet-plane";
+import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
+import { PluginHost, PortBook } from "../../src/app/plugin-host";
+import { loadLocalPlugin } from "../../src/app/plugin-loader";
+import { bundledManifest, LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
+import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { utilityProblem } from "../../src/core/credential-source";
+import type { AgentAdapter, HarnessFacts } from "../../src/core/agent";
+import type { Household, House, Pet } from "../../src/core/household";
+import type { AgentKey } from "../../src/core/keys";
+import { CONFIG_VERSION } from "../../src/infra/config-migrations";
+import { ConfigStore } from "../../src/infra/config-store";
+import { HouseSkills } from "../../src/infra/house-skills";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { tempDir } from "../helpers";
+import { echoBundled, signinEchoBundled, type EchoBehaviour } from "../plugins/fixture-harness";
+import { FakeRuntime } from "./fake-runtime";
+
+/*
+ * Harness facts without the daemon (p6-design.md A.2, P6.5c2's gate rows): what the CLI and house doctor judge with is
+ * what the daemon judges with, from the same maker; with a harness's plugin off its manifest still says its names,
+ * variables, files and image; credential sources are found by id whatever harness runs.
+ */
+
+const stops: (() => unknown)[] = [];
+afterEach(async () => { for (const stop of stops.splice(0).reverse()) await stop(); });
+
+/** The daemon's side: a plugin host with the Echo plugin, its harnesses through a registry over `core`. */
+async function daemonSide(bundled: BundledPlugin[] = [echoBundled()], sections: Record<string, unknown> = {}, core: ReadonlyMap<string, AgentAdapter> = knownAgents()) {
+  const stateDir = tempDir();
+  const store = new SqliteStore(":memory:");
+  stops.push(() => store.close());
+  const log = { info: () => {}, warn: () => {}, error: () => {} };
+  const host = new PluginHost({
+    stateDir, version: "0.24.0", bundled, legacy: LEGACY_GRANTS, records: store.plugins, log, redact: (value) => value,
+    reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], harnesses: core.keys() }), houses: () => [], ports: new PortBook(),
+    marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin, keptHarnessNames: () => [],
+    harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source])),
+    coreKeyShapes: () => [...core.values()].flatMap((agent) => agent.keys.map((kind) => kind.match)),
+  });
+  const registry = new HarnessRegistry(core, bundled);
+  registry.attach({ adapters: () => host.harnessAdapters(), installed: () => host.installedHarnesses() });
+  host.discover();
+  await host.prepare(sections);
+  host.parsed();
+  await host.activateAll();
+  stops.push(() => host.stopAll());
+  return { host, registry };
+}
+
+/** The CLI's side: the bundled plugins read against the config's sections, their facts made (`describedHarnesses`). */
+async function offlineSide(bundled: BundledPlugin[] = [echoBundled()], sections: Record<string, unknown> = {}, core: HarnessMap = knownAgents()) {
+  return describedHarnesses(await readBundled(sections, bundled), bundled, core);
+}
+
+/** Core's harnesses without Claude Code's (P6.6's): Codex alone. */
+const CODEX_ONLY: ReadonlyMap<string, AgentAdapter> = new Map([...knownAgents()].filter(([name]) => name !== "claude-code-tmux"));
+
+const KEYS: AgentKey[] = [
+  { name: "e", provider: "echo", value: "echo-k-0123456789" },
+  { name: "short", provider: "echo", value: "echo-k-1" },
+  { name: "wrong", provider: "echo", value: "nope-0123456789" },
+  { name: "claude", provider: "anthropic", value: "sk-ant-oat01-fixture-0123456789" },
+  { name: "signin", provider: "anthropic", value: "claude-signin:org-1" },
+  { name: "chatgpt", provider: "openai", value: "codex-chatgpt:acct-1" },
+  { name: "openai", provider: "openai", value: "sk-proj-fixture-0123456789" },
+];
+const pet = (fields: Partial<Pet>): Pet => ({ name: "sibling", title: "Sibling", agent: "echo-harness", key: "e", ...fields } as Pet);
+const household = (pets: Pet[], house: Partial<House> = {}): Household => ({ keys: KEYS, houses: [{ name: "home", pets, channels: [], people: { owners: [] }, network: { allow: [] }, ...house } as unknown as House] } as unknown as Household);
+/** A placement as both sides tell it: everything but the adapter object. */
+const placement = (agents: HarnessMap, given: Household) => {
+  const { placed, unavailable } = placePets(agents, given);
+  return { placed: placed.map(({ agent, instructions: _instructions, ...rest }: PlacedPet<HarnessFacts>) => ({ harness: agent.name, ...rest })), unavailable };
+};
+const PETS: Pet[] = [
+  pet({ name: "a" }), pet({ name: "b", model: "echo-7" }), pet({ name: "c", model: "nope" }), pet({ name: "d", model: "echo-2", reasoningEffort: "high" }),
+  pet({ name: "e2", model: "echo-1", reasoningEffort: "high" }), pet({ name: "f", mode: "careful" }), pet({ name: "g", mode: "loud" }),
+  pet({ name: "h", settings: { voice: "loud" } }), pet({ name: "i", settings: { voice: "quiet" } }), pet({ name: "j", key: "short" }), pet({ name: "k", key: "wrong" }),
+  pet({ name: "l", key: "signin" }), pet({ name: "m", agent: "claude-code-tmux", key: "claude", model: "opus" }), pet({ name: "n", agent: "codex-app-server", key: "chatgpt" }),
+  pet({ name: "o", agent: "nobody-harness" }),
+];
+
+test("offline equals daemon: with a bundled harness plugin on, key kinds, typed-key refusals, setup, expected misses, placement and the config check's verdicts are the daemon's", async () => {
+  const { registry } = await daemonSide();
+  const daemon = registry.agents;
+  const offline = await offlineSide();
+  expect(offline.has("echo-harness")).toBe(true);
+  expect(offline.installed!()).toEqual(daemon.installed!());
+  // `house key ls`: each key's kind.
+  for (const key of KEYS) expect({ key: key.name, kind: keyKind(offline, key) }).toEqual({ key: key.name, kind: keyKind(daemon, key) });
+  // `house key add`: a marker or a placeholder refused, a key taken, the same words.
+  for (const value of ["claude-signin:org-9", " codex-chatgpt:acct-2 ", "echo-k-household-placeholder", "echo-k-0123456789", "sk-ant-oat01-household-placeholder", "plain"]) {
+    expect({ value, problem: typedKeyProblem(offline, value) }).toEqual({ value, problem: typedKeyProblem(daemon, value) });
+  }
+  expect(typedKeyProblem(offline, "echo-k-household-placeholder")).toContain("the placeholder Household gives bots");
+  // Onboarding's catalog, `house logs`' expected misses.
+  expect(setupCatalogOf(offline)).toEqual(setupCatalogOf(daemon));
+  expect(setupCatalogOf(offline).providers.map(({ id }) => id)).toContain("echo");
+  expect(expectedMissesOf(offline)).toEqual(expectedMissesOf(daemon));
+  expect(expectedMissesOf(offline)).toContainEqual({ status: 404, method: "GET", host: "api.echo-fixture.net", path: "/v1/settings" });
+  // `house doctor`'s placement lines, over the table.
+  const all = household(PETS);
+  expect(placement(offline, all)).toEqual(placement(daemon, all));
+  expect(placement(offline, all).unavailable.map(({ pet }) => pet)).toEqual(["c", "e2", "g", "i", "j", "k", "l", "o"]);
+  // The CLI's config check: a wrong model refused, a right one saved, as the daemon's check says.
+  const check = (agents: HarnessMap, given: Household) => configCheck(agents, undefined, knownPlatforms, knownChannelKinds)(given);
+  expect(check(offline, household([pet({ model: "nope" })]))).toEqual(check(daemon, household([pet({ model: "nope" })])));
+  expect(check(offline, household([pet({ model: "nope" })]))).toEqual(["bot home/sibling: unknown model 'nope' for harness echo-harness (its models: echo-1, echo-2)"]);
+  expect(check(offline, household([pet({ model: "echo-7" })]))).toEqual([]);
+  expect(check(daemon, household([pet({ model: "echo-7" })]))).toEqual([]);
+});
+
+test("offline with the plugin off: its bots opaque to the config check, its image still listed, a typed sign-in refused with no harness accepting it", async () => {
+  const offline = await offlineSide([echoBundled()], { echo: { enabled: false } });
+  expect(offline.has("echo-harness")).toBe(false);
+  expect(offline.installed!()).toMatchObject([{ name: "echo-harness", plugin: "echo", on: false, envNames: expect.arrayContaining(["ECHO_MODE"]), files: { skills: ".echo/skills" } }]);
+  expect(agentOf(offline, pet({ model: "nope" }), KEYS, "home")).toMatchObject({ needs: "plugin" });
+  expect(agentCheck(offline)(household([pet({ model: "nope" })]))).toEqual([]);
+  // `house images`: every bundled harness's image, on or off.
+  expect(harnessImages(knownAgents().values(), [echoBundled()], bundledManifest, () => false)).toEqual([
+    { harness: "claude-code-tmux", image: "household-agent-claude-code-tmux", context: claudeCodeTmux.imageContext },
+    { harness: "codex-app-server", image: "household-agent-codex-app-server", context: knownAgents().get("codex-app-server")!.imageContext },
+    { harness: "echo-harness (plugin off)", image: "household-agent-echo-harness", context: expect.stringMatching(/test\/fixtures\/echo-harness\/image$/) },
+  ]);
+  expect(harnessImages([], [echoBundled()], bundledManifest)[0]!.harness).toBe("echo-harness");
+  // No harness accepting Claude's sign-ins here at all (core's without Claude Code, Echo off): still refused when typed.
+  const none = await offlineSide([signinEchoBundled()], { "claude-code": { enabled: false } }, CODEX_ONLY);
+  expect([...none.keys()]).toEqual(["codex-app-server"]);
+  expect(typedKeyProblem(none, "claude-signin:org-1")).toBe("that value is how Household refers to a Claude sign-in it keeps itself, not a key: sign in through Household instead (on the Keys page of the admin, or with the sign-in command `house help` lists)");
+  // Its kind is its source's label, as `house key ls` says it.
+  expect(keyKind(none, KEYS.find((key) => key.name === "signin")!)).toBe("Claude sign-in");
+});
+
+test("a bundled plugin whose describe fails the check reads as failed offline, with the check's words; its harness unknown, its bots kept as the daemon keeps them", async () => {
+  const broken: EchoBehaviour = { describe: (described) => ({ ...described, files: { skills: ".echo/skills" } }) };
+  const offline = await offlineSide([echoBundled(broken)]);
+  expect(offline.has("echo-harness")).toBe(false);
+  expect(offline.installed!()).toMatchObject([{ name: "echo-harness", on: false, failed: true, problem: "its harness echo-harness: its files are declared in the manifest now (provides.harnesses[].files)" }]);
+  expect(agentOf(offline, pet({}), KEYS, "home")).toMatchObject({ needs: "plugin", kept: "Echo" });
+  const { host } = await daemonSide([echoBundled(broken)]);
+  expect(host.list()[0]).toMatchObject({ state: "failed", reason: "its harness echo-harness: its files are declared in the manifest now (provides.harnesses[].files)" });
+});
+
+test("the CLI's harnesses are read once, before any check: reading them first is a programming error, and an edit awaits the read", async () => {
+  const holder = new HarnessHolder();
+  expect(() => holder.agents.get("echo-harness")).toThrow("the harnesses were read before the bundled plugins were");
+  expect(() => agentCheck(holder.agents)(household([pet({})]))).toThrow("the harnesses were read before the bundled plugins were");
+  const path = join(tempDir(), "household.yaml");
+  writeFileSync(path, `version: ${CONFIG_VERSION}\nkeys: {}\n`);
+  // Unprepared, the check throws for the edit; prepared, the read fills the holder first and the edit is judged with it.
+  const unprepared = new ConfigStore(path, knownChannelKinds, [], configCheck(holder.agents));
+  await expect(unprepared.createHouse("work")).rejects.toThrow("the harnesses were read before the bundled plugins were");
+  let reads = 0;
+  const prepare = async () => { reads++; if (!holder.filled) holder.fill(await offlineSide()); };
+  const store = new ConfigStore(path, knownChannelKinds, [], configCheck(holder.agents), undefined, prepare);
+  await store.createHouse("work");
+  // An Echo key, written by hand (the CLI and the admin write Anthropic's and OpenAI's until the harnesses move).
+  writeFileSync(path, readFileSync(path, "utf8").replace("keys: {}", "keys:\n  e: {provider: echo, value: echo-k-0123456789}"));
+  await store.addPet("work", "sibling", { agent: "echo-harness", key: "e", model: "echo-2" });
+  await expect(store.updatePet("work", "sibling", { model: "nope" })).rejects.toThrow("bot work/sibling: unknown model 'nope' for harness echo-harness (its models: echo-1, echo-2)");
+  expect(reads).toBe(3);
+  expect(holder.filled).toBe(true);
+});
+
+test("a new secret on a variable an installed harness whose plugin is off sets is refused at write, naming it; one already there is warned", async () => {
+  const offline = await offlineSide([echoBundled()], { echo: { enabled: false } });
+  const path = join(tempDir(), "household.yaml");
+  writeFileSync(path, `version: ${CONFIG_VERSION}\nkeys: {}\n`);
+  const before = new ConfigStore(path, knownChannelKinds, []);
+  await before.createHouse("work");
+  await before.addSecret("work", "mode", { hosts: ["mode.example.com"], env: "ECHO_VOICE", value: "a-secret-value-1234" });
+  const checked = new ConfigStore(path, knownChannelKinds, [], configCheck(offline));
+  await expect(checked.addSecret("work", "other", { hosts: ["mode.example.com"], env: "MCP_TOOL_TIMEOUT", value: "a-secret-value-1234" })).rejects.toThrow("workspace work: secret other: its variable MCP_TOOL_TIMEOUT is one harness Claude Code sets itself: give it another variable");
+  await expect(checked.addSecret("work", "echo", { hosts: ["mode.example.com"], env: "ECHO_MODE", value: "a-secret-value-1234" })).rejects.toThrow("workspace work: secret echo: its variable ECHO_MODE is one harness Echo sets itself: give it another variable");
+  await expect(checked.addSecret("work", "plain", { hosts: ["mode.example.com"], env: "PLAIN_SETTING", value: "a-secret-value-1234" })).resolves.toBeDefined();
+  expect(configWarnings(knownPlatforms(), offline, await checked.load())).toContain("workspace work: secret mode: its variable ECHO_VOICE is one harness Echo sets itself, so bots on Echo get the harness's value, not the secret's placeholder: give it another variable");
+  // The daemon's registry with the plugin off says the same.
+  const { registry } = await daemonSide([echoBundled()], { echo: { enabled: false } });
+  expect(configWarnings(knownPlatforms(), registry.agents, await checked.load())).toContain("workspace work: secret mode: its variable ECHO_VOICE is one harness Echo sets itself, so bots on Echo get the harness's value, not the secret's placeholder: give it another variable");
+});
+
+const TRANSPORT = { host: "host.microsandbox.internal", proxyPort: 3128, relayPort: 8080, tokenFor: ({ pet }: { pet: string }) => `token-${pet}` };
+
+/** A built-in bot's launch, as a fresh plane launches it with the registry's layouts: its env and labels. */
+async function builtInLaunch(agents: HarnessMap) {
+  const runtime = new FakeRuntime();
+  runtime.output = () => "READY";
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, new HouseSkills(tempDir()));
+  plane.useLayouts(() => harnessLayouts(agents));
+  const placed: PlacedPet = { house: "work", pet: "sibling", agent: claudeCodeTmux, model: "opus", mode: "bypassPermissions", key: "k", keyUse: { kind: "API key", env: { ANTHROPIC_API_KEY: "household-key" }, wire: [] } };
+  await plane.reconcile({ wanted: [placed] });
+  const spec = runtime.specs.find((each) => each.name === "household.work.sibling")!;
+  return { env: spec.env!, launch: spec.labels?.["household.launch"], envLabel: spec.labels?.["household.env"] };
+}
+
+test("skill links stable: toggling a harness plugin off and on leaves a built-in bot's launch unchanged; the built-ins' links are main's", async () => {
+  // Main's string, from the two built-ins in registry order, which sorting by name keeps.
+  expect(skillLinks(".claude/skills", true)).toEqual({ HOUSEHOLD_SKILLS_DIRECTORY: ".claude/skills", HOUSEHOLD_SKILLS_LINKS: ".claude/skills:.agents/skills", HOUSEHOLD_WORKSPACE_SKILLS: "work/.agents/skills", HOUSEHOLD_WORKSPACE_SKILLS_LINKS: "work/.claude/skills" });
+  expect((await builtInLaunch(knownAgents())).env.HOUSEHOLD_SKILLS_LINKS).toBe(".claude/skills:.agents/skills");
+  const { host, registry } = await daemonSide();
+  const on = await builtInLaunch(registry.agents);
+  // The installed harness's own folders are linked too, sorted by name with the built-ins'.
+  expect(on.env.HOUSEHOLD_SKILLS_LINKS).toBe(".claude/skills:.agents/skills:.echo/skills");
+  await host.reconcile({ echo: { enabled: false } });
+  expect(registry.agents.has("echo-harness")).toBe(false);
+  expect(await builtInLaunch(registry.agents)).toEqual(on);
+  await host.reconcile({ echo: { enabled: true } });
+  expect(registry.agents.has("echo-harness")).toBe(true);
+  expect(await builtInLaunch(registry.agents)).toEqual(on);
+  expect(on.launch).toBeDefined();
+});
+
+test("the Keys page with a sign-in's harness off: its provider taken, its source and sign-in details shown; the setup catalog offers its sign-in", async () => {
+  // Claude Code as a plugin (P6.6's shape), off: no harness on accepts Claude sign-ins, its manifest takes anthropic.
+  const { registry } = await daemonSide([signinEchoBundled()], { "claude-code": { enabled: false } }, CODEX_ONLY);
+  expect(registry.agents.has("claude-code-tmux")).toBe(false);
+  expect(registry.agents.installed!()).toMatchObject([{ name: "claude-code-tmux", on: false, providers: ["echo", "anthropic"] }]);
+  const signin = { email: "owner@example.com", orgName: "Org", expiresAt: 1 };
+  const views = keyViews(registry.agents, { daemon: {}, keys: KEYS.filter((key) => key.name === "signin"), houses: [] } as unknown as Household, undefined, (key) => (key === "signin" ? signin : undefined));
+  expect(views).toEqual([expect.objectContaining({ name: "signin", provider: "anthropic", kind: "Claude sign-in", source: "claude-signin", signin: expect.objectContaining({ email: "owner@example.com", orgName: "Org" }) })]);
+  expect(views[0]!.problem).toBeUndefined();
+  const catalog = setupCatalogOf(registry.agents);
+  expect(catalog.methods).toContainEqual(expect.objectContaining({ id: "claude-signin", provider: "anthropic", input: expect.objectContaining({ kind: "signin", source: "claude-signin" }) }));
+  // Offered under its provider, its steps naming its harness by its plugin's label.
+  expect(catalog.providers).toContainEqual(expect.objectContaining({ id: "anthropic", harness: "claude-code-tmux", harnessLabel: "Echo" }));
+  expect(catalog.methods.find((method) => method.id === "claude-signin")!.steps[0]).toBe("Household starts Echo's own sign-in for you and shows its link.");
+});
+
+test("a sign-in VM's env: a proxy or a credential- or endpoint-like name refused, a relative home refused; one setting HOME or HOUSEHOLD_UTILITY gets core's value", async () => {
+  const utility = { image: "claude-code-tmux", home: "/home/agent", env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" } };
+  expect(utilityProblem(utility)).toBeUndefined();
+  expect(utilityProblem(claudeSignin.utility!)).toBeUndefined();
+  for (const [env, words] of [
+    [{ HTTPS_PROXY: "http://elsewhere:3128" }, "its sign-in VM's env names HTTPS_PROXY, which Household sets itself (or which steers its traffic)"],
+    [{ no_proxy: "*" }, "its sign-in VM's env names no_proxy, which Household sets itself"],
+    [{ HOUSEHOLD_PET_TOKEN: "x" }, "its sign-in VM's env names HOUSEHOLD_PET_TOKEN, which Household sets itself"],
+    [{ ANTHROPIC_API_KEY: "household" }, "its sign-in VM's env names ANTHROPIC_API_KEY, which reads as a key, a token or where requests go"],
+    [{ ANTHROPIC_BASE_URL: "x" }, "its sign-in VM's env names ANTHROPIC_BASE_URL, which reads as a key, a token or where requests go"],
+    [{ "1BAD": "x" }, "its sign-in VM's env names a variable whose name is none"],
+    [{ CLAUDE_MODE: "a\nb" }, "its sign-in VM's env's CLAUDE_MODE is not printable text"],
+  ] as const) expect(utilityProblem({ ...utility, env })).toStartWith(words);
+  expect(utilityProblem({ ...utility, home: "home/agent" })).toBe("its sign-in VM's home is an absolute path in the guest, without ..");
+  expect(utilityProblem({ ...utility, home: "/home/../etc" })).toBe("its sign-in VM's home is an absolute path in the guest, without ..");
+  // Core's after the source's: HOME, the proxies and HOUSEHOLD_UTILITY are core's whatever the source's env says.
+  const runtime = new FakeRuntime();
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT);
+  const vm = await plane.runUtility({ name: "claude-code-tmux", context: "/contexts/claude", home: "/home/agent" }, { house: "household-auth", pet: "u-1" }, { HOME: "/elsewhere", HOUSEHOLD_UTILITY: "evil", CLAUDE_MODE: "kept" }, { utility: "renew" });
+  const spec = runtime.specs.find((each) => each.name === "household-utility-u-1")!;
+  expect(spec.image).toBe("household-agent-claude-code-tmux");
+  expect(spec.env).toEqual({ CLAUDE_MODE: "kept", HOME: "/home/agent", HTTPS_PROXY: "http://household:token-u-1@host.microsandbox.internal:3128", https_proxy: "http://household:token-u-1@host.microsandbox.internal:3128", NO_PROXY: "host.microsandbox.internal", no_proxy: "host.microsandbox.internal", HOUSEHOLD_UTILITY: "renew" });
+  // One image per harness name: a bot of that harness and its sign-in VMs share it.
+  expect(runtime.calls.filter((call) => call === "build household-agent-claude-code-tmux")).toHaveLength(1);
+  await vm.close();
+});
