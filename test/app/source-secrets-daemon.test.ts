@@ -1,0 +1,103 @@
+import { expect, test } from "bun:test";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+import type { StatusReport } from "../../src/app/daemon";
+import { sourceSecretFindings } from "../../src/app/doctor";
+import { callControl } from "../../src/infra/control-socket";
+import { waitFor } from "../helpers";
+import { vaultBundled, VaultService } from "../plugins/fixture-source";
+import { FIXTURE, householdFixture } from "./household-fixture";
+
+/*
+ * A workspace secret whose value a plugin's credential source keeps, through the daemon (p4-design.md §5.2): the
+ * source's token in the gateway's file and filled only by a managed rule on the hosts both name, the bot holding a
+ * placeholder only, the marker nowhere, every value redacted; an account of another workspace never served (doctor
+ * says so); turned off or failed, withdrawn at once; on again, a fresh value. And a personal token stored as a literal
+ * secret beside it: the same file and the same rule, byte for byte, with the plugin on, off, failed and removed.
+ */
+
+const GH = "secret.work.gh";
+const LITERAL = "ghp_personal-token-of-the-owner-0123456789";
+
+test("the daemon: a source's secret filled from its plugin, withdrawn when it is off or failed; a literal secret beside it never changes", async () => {
+  const service = new VaultService();
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
+  const secret = (name: string, value: string, hosts: string[]) => f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name, value, hosts, env: `${name.toUpperCase()}_TOKEN` });
+  const dir = f.paths.gatewaySecretsDir;
+  const file = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : undefined);
+  const rules = () => f.gateway.policy.keys?.find((each) => each.house === FIXTURE.house && each.pet === FIXTURE.bot)?.credentials ?? [];
+  const literalRule = () => JSON.stringify(rules().filter((rule) => rule.secret === "secret.work.github"));
+  const api = (method: "POST" | "GET", path: string) => f.api(method, path, method === "POST" ? {} : undefined);
+  try {
+    // The owner's secrets, as the API adds them: one from the source, one naming another workspace's account (play's),
+    // a literal personal token.
+    expect((await secret("gh", "household-source:vault:acct-1", ["api.vault-fixture.com", "github.com"]))!.status).toBe(201);
+    expect((await secret("stolen", "household-source:vault:acct-9", ["api.vault-fixture.com"]))!.status).toBe(201);
+    expect((await secret("github", LITERAL, ["api.github.com"]))!.status).toBe(201);
+    // A source's value goes only in authorization or x-api-key: refused in any other header.
+    const cookie = await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "jar", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"], env: "JAR_TOKEN", header: "cookie" });
+    expect([cookie!.status, JSON.stringify(cookie!.body)]).toEqual([400, expect.stringContaining("a secret whose value comes from a credential source goes in authorization or x-api-key only")]);
+    await waitFor(() => file(GH)?.startsWith("vault-token-acct-1-") === true, 10_000);
+    const first = file(GH)!;
+    // Told what to keep: this workspace's secret, with its account; never the other workspace's.
+    expect(service.refs).toEqual([{ target: "secret", house: FIXTURE.house, secret: "gh", account: "acct-1" }]);
+    // Filled only by a managed rule, only on the host the source names too (github.com is not its).
+    expect(rules().filter((rule) => rule.secret === GH)).toEqual([{ target: { host: "api.vault-fixture.com", port: 443 }, header: "authorization", prefix: "", secret: GH, strip: [], match: "household-secret-gh", managed: true }]);
+    // The other workspace's account: no file, a rule that refuses its placeholder, and doctor says why.
+    expect(file("secret.work.stolen")).toBeUndefined();
+    expect(rules().filter((rule) => rule.secret === "secret.work.stolen")).toHaveLength(1);
+    const status = await callControl<StatusReport>(f.paths.socket, "/status");
+    expect(sourceSecretFindings(status!)).toEqual([
+      { ok: true, warning: true, text: "secret work/gh: Vault gives values only for api.vault-fixture.com, uploads.vault-fixture.com: it is not filled in on github.com" },
+      { ok: true, warning: true, text: "secret work/stolen: it names an account of Vault that is not this workspace's: requests that carry it are refused" },
+    ]);
+    // The literal secret, as Household has always placed it.
+    await waitFor(() => file("secret.work.github") === LITERAL, 10_000);
+    const literal = literalRule();
+    expect(JSON.parse(literal)).toEqual([{ target: { host: "api.github.com", port: 443 }, header: "authorization", prefix: "", secret: "secret.work.github", strip: [], match: "household-secret-github" }]);
+    // The marker is in no file of the gateway; nothing of the bot's VM holds the value or the marker (its variable
+    // gets the placeholder at its next start, as for any secret).
+    for (const name of readdirSync(dir)) expect(readFileSync(join(dir, name), "utf8")).not.toContain("household-source:");
+    const vm = JSON.stringify([...f.runtime.containers.values()]);
+    expect(vm).not.toContain("vault-token");
+    expect(vm).not.toContain("household-source:");
+    // Redacted wherever Household writes.
+    expect(daemon.redact(`the bot sent ${first}`)).toBe("the bot sent [redacted]");
+    // A new value between reloads: its file at once.
+    service.out.publish(service.refs[0]!, "vault-token-acct-1-rotated-0123456789");
+    expect(file(GH)).toBe("vault-token-acct-1-rotated-0123456789");
+    // Off: withdrawn at once; the literal secret as it was.
+    expect((await api("POST", "/api/plugins/vault/disable"))!.status).toBe(200);
+    expect(file(GH)).toBeUndefined();
+    expect(file("secret.work.github")).toBe(LITERAL);
+    expect(literalRule()).toBe(literal);
+    // What its old run says now is ignored.
+    service.out.publish(service.refs[0]!, "vault-token-after-off-0123456789");
+    expect(file(GH)).toBeUndefined();
+    // On again: a fresh value from its new run.
+    expect((await api("POST", "/api/plugins/vault/enable"))!.status).toBe(200);
+    await waitFor(() => file(GH)?.startsWith("vault-token-acct-1-") === true, 10_000);
+    expect(file(GH)).not.toBe(first);
+    // Failed (an error nothing handled from its code): withdrawn at once; the literal secret as it was.
+    await daemon.strayError("vault", "abcd1234");
+    expect(file(GH)).toBeUndefined();
+    expect(file("secret.work.github")).toBe(LITERAL);
+    await f.reload();
+    expect(file("secret.work.github")).toBe(LITERAL);
+    expect(literalRule()).toBe(literal);
+    // Every value it published stays out of Household's lines.
+    expect(JSON.stringify(f.lines)).not.toContain("vault-token");
+  } finally { await daemon.stop(); }
+  // Removed (a Household without the plugin): the literal secret as it was; the source's secret refused, never sent with the marker.
+  const without = await f.start({ plugins: { bundled: [] } });
+  try {
+    await waitFor(() => rules().length > 0, 10_000);
+    expect(file("secret.work.github")).toBe(LITERAL);
+    expect(file(GH)).toBeUndefined();
+    expect(rules().filter((rule) => rule.secret === GH).every((rule) => rule.managed === true)).toBe(true);
+    const status = await callControl<StatusReport>(f.paths.socket, "/status");
+    expect(status!.sourceSecrets).toContain("secret work/gh: it comes from credential source vault, which no plugin installed provides: requests that carry it are refused");
+  } finally { await without.stop(); }
+}, 60_000);

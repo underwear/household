@@ -120,6 +120,7 @@ import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys } from "./subscription-keys";
+import { SourceValues } from "./source-values";
 import { coalesced } from "./coalesced";
 import { configKeys, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { SourceSignins } from "./source-signins";
@@ -428,6 +429,8 @@ export interface StatusReport {
   unreadableAgents?: number;
   /** How many unexpected errors were logged since the start, each under a ref (`house doctor`); none when there were none. */
   strayErrors?: number;
+  /** What the last reload found wrong with the workspace secrets plugins' credential sources keep, one line each (`house doctor`). */
+  sourceSecrets?: string[];
   /** The hosts `HOUSEHOLD_OUTBOUND_ORIGINS` sends to local test servers (plugins' `ctx.net`): doctor and status warn while there are any. */
   outboundOverrides?: string[];
   /** Workspace secrets' and capability keys' variables a harness sets itself, one line each (`variableClashWarning`). */
@@ -1018,6 +1021,15 @@ export async function startDaemon(deps: DaemonDeps) {
   // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).
   const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers, (key, has) => tokenChanged(key, has), (token) => secretsSeen.remember([token]));
   liveSubscriptionTokens = () => subscriptionKeys.tokens();
+  // The values of workspace secrets plugins' credential sources keep (p4-design.md §5.2): staged for the gateway, each
+  // redacted as it comes, withdrawn at once when its plugin's run ends.
+  const sourceValues = new SourceValues({
+    directory: paths.gatewaySecretsDir,
+    sources: () => plugins.credentialSources(),
+    log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
+    mark: (plugin, slot, value, expiresAt) => plugins.markFor(plugin, slot, value, expiresAt),
+    seen: (value) => secretsSeen.remember([value]),
+  });
   /** Ends every source's sign-ins under way. */
   const stopSignins = async () => { for (const { live } of sources) await live.stop?.(); };
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
@@ -1215,6 +1227,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
+      ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
       ...(() => { const lines = harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning); return lines.length ? { variableClashes: lines } : {}; })(),
@@ -1328,6 +1341,8 @@ export async function startDaemon(deps: DaemonDeps) {
       active: (plugin) => pluginConnectors?.activated(plugin),
       ended: (plugin, how) => pluginConnectors?.ended(plugin, how),
     },
+    // Plugins' credential sources (p4-design.md §5.2): their values count once each is on, and go the moment its run ends.
+    credentialSources: { register: (plugin) => sourceValues.register(plugin), ended: (plugin, how) => sourceValues.ended(plugin, how) },
   });
   pluginConnectors = new PluginConnectors({
     kinds: () => plugins.connectorKinds(), bindings: connectorBindings, writes: connectorWrites, gate: revocations, files: connectorOptions.files, incarnation: incarnationOf,
@@ -1460,11 +1475,17 @@ export async function startDaemon(deps: DaemonDeps) {
     /** The agents held as their workspace is paused: they lose what they had, as one found unready does, failure or not. */
     const pausedHeld = held.filter(({ state }) => state.needs === "workspace");
     let staged: Awaited<ReturnType<SubscriptionKeys["prepare"]>> | undefined;
+    let sourcedNow: ReturnType<SourceValues["prepare"]> | undefined;
     let unready: UnplacedPet[] = [];
     let wanted: PlacedPet[] = [];
     try {
       // The sign-ins of the agents waiting for one (`keylessNow`) are kept watched too: a token back is told, and placed.
-      staged = await subscriptionKeys.prepare([...offered, ...keylessNow().filter((pet) => !offered.some((each) => same(each, pet)))], household.keys, household.houses);
+      // The secrets plugins' credential sources keep: resolved in their own workspaces, each source told to keep those an
+      // agent about to be placed holds.
+      const candidates = [...offered, ...keylessNow().filter((pet) => !offered.some((each) => same(each, pet)))];
+      const sourced = sourceValues.prepare(household.houses, (house, secret) => candidates.some((pet) => pet.house === house && (pet.secrets ?? []).some((each) => each.name === secret)));
+      staged = await subscriptionKeys.prepare(candidates, household.keys, household.houses, sourced);
+      sourcedNow = sourced;
       ({ ready: wanted, unready } = readiness(offered, household.keys, staged.tokens));
       noteKeyless(offered, unready, options.grow === true);
       for (const each of unready) pauseIn(pausing, each);
@@ -1497,6 +1518,8 @@ export async function startDaemon(deps: DaemonDeps) {
       notePlacements(wanted);
       subjects = result.subjects;
       staged.commit();
+      // The gateway's files of the sources' secrets as staged now (N4): a value published meanwhile is the one kept.
+      sourcedNow?.commit(credentials);
       allowances.follow(wanted, household.keys, household.timezone);
     } catch (error) {
       staged?.cancel();
@@ -3181,7 +3204,8 @@ export async function startDaemon(deps: DaemonDeps) {
         routeProxyLog(entry, { fact: (house, pet, target, outcome) => scouts.networkFact(house, pet, target, outcome), append: (event) => events.append(event), fold: (each) => denies.log(each) });
       }, {
         guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers),
-        tokenComing: (secret, signal) => { const key = keyOfSecret(secret); return key === undefined ? {} : subscriptionKeys.outlook(key, signal); },
+        // A sign-in's key, or an owner's secret a plugin's credential source keeps: whether a value is coming.
+        tokenComing: (secret, signal) => { const key = keyOfSecret(secret); return key === undefined ? sourceValues.outlook(secret, signal) : subscriptionKeys.outlook(key, signal); },
       });
       // The core's servers are bound: from here plugins may listen (never on a core port).
       ports.coreBound();
@@ -3202,6 +3226,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await volumeRequests.stop();
     await previews.stop();
     subscriptionKeys.stop();
+    sourceValues.stop();
     stopLapses();
     await stopSignins();
     await network.stop();
@@ -3357,6 +3382,7 @@ export async function startDaemon(deps: DaemonDeps) {
       sourceSignins.stopAll();
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
       subscriptionKeys.stop();
+      sourceValues.stop();
       stopLapses();
       await stopSignins();
       await chat.stop();

@@ -280,7 +280,7 @@ export async function doctor({ paths, config, agents, run, images = async () => 
       }
       findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...channelProblemFindings(status), ...signedOutFindings(status), ...pluginFindings(status), ...paused);
       if (status.strayErrors) findings.push({ ok: true, warning: true, text: strayErrorsLine(status.strayErrors) });
-      findings.push(...outboundFindings(status), ...connectorRecordFindings(status));
+      findings.push(...outboundFindings(status), ...connectorRecordFindings(status), ...sourceSecretFindings(status));
     }
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
@@ -344,6 +344,13 @@ export const connectorRecordFindings = (status: Pick<StatusReport, "connectorRec
     ...records.notes.map((text): Finding => ({ ok: true, text })),
   ];
 };
+
+/**
+ * What the running daemon found wrong with the workspace secrets plugins' credential sources keep (`StatusReport.sourceSecrets`):
+ * one naming an account of another workspace, a source that is off, hosts its source does not fill. Warnings: the rest works.
+ */
+export const sourceSecretFindings = (status: Pick<StatusReport, "sourceSecrets">): Finding[] =>
+  (status.sourceSecrets ?? []).map((text): Finding => ({ ok: true, warning: true, text }));
 
 /** A warning while `HOUSEHOLD_OUTBOUND_ORIGINS` sends plugins' named hosts to local test servers (`StatusReport.outboundOverrides`). */
 export const outboundFindings = (status: Pick<StatusReport, "outboundOverrides">): Finding[] =>
