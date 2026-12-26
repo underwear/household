@@ -1360,6 +1360,20 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect((await env.store.load()).houses[0]!.features).toMatchObject({ notes: false });
 });
 
+test("a preview switch an override describes as on by default: an unset workspace still reads off everywhere, and saving another switch writes it off, as core reads it", async () => {
+  const override = [{ name: "preview", label: "HTTP previews", description: "An override's words.", default: true, plugin: "preview", botsOnly: true as const }];
+  const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ features: new FeatureRegistry(() => override) }));
+  await env.signIn();
+  const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
+  expect((await env.store.load()).houses[0]!.features?.preview).toBeUndefined();
+  const before = await house();
+  expect(before.features!.preview).toBe(false);
+  expect(((await (await env.call("GET", "/api/features")).json()) as { name: string; default: boolean }[]).find((feature) => feature.name === "preview")!.default).toBe(false);
+  // `house features <ws> scouts=on` and the admin send the whole map back: preview goes as core reads it, off.
+  expect((await env.call("PUT", "/api/houses/work/features", { features: { ...before.features!, scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
+  expect((await env.store.load()).houses[0]!.features).toMatchObject({ scouts: true, preview: false });
+});
+
 test("Slack onboarding requires a session and rejects invalid credentials without changing config", async () => {
   const { call, signIn, text } = setup();
   const before = await text();

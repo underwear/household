@@ -23,7 +23,9 @@ can skip or change.
 
 ## Who can open the link
 
-Set it on **Workspace → Previews**:
+Set it on **Workspace → Previews**, or with
+`house features <workspace> --preview-listen <address> --preview-host <host>` (`house features <workspace>` shows it).
+A change closes the links open now:
 
 - **This computer only** (the default): links on `127.0.0.1` that open only on this machine.
 - **Another address:** Household listens on an address of this machine (say `0.0.0.0`) and writes links with the host people will open (say `mac-mini.local`). Who can reach it is up to your network and firewall: Household opens no ports or tunnels.

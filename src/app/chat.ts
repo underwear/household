@@ -173,6 +173,11 @@ export interface OwnerCard<S> {
   /** Whole-card replacement when cancelled or timed out. */
   cancelledText?(): string;
   /**
+   * Its end in one line when cancelled, where the whole replacement can't be shown (a card split over several posts):
+   * why, in short. None: "Request closed".
+   */
+  cancelledLine?(): string | undefined;
+  /**
    * Its end is written by `endCard`, however it ends (an approval's result): a cancel, a time-out or a final answer
    * leaves the card to that, so it is edited once, straight to how it ended; only an interim answer shows at once.
    */
@@ -850,6 +855,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     /** Posted in several pieces: its whole text never goes into its last one (that would repeat the others). */
     let split = false;
     let settled = false;
+    /** Ended by its signal (cancelled, timed out), not answered: its own end text is what it shows (`cancelledText`). */
+    let cancelled = false;
     let pressing = false;
     const finish = (outcome?: string, replacement?: string, interim = false, said = false) => {
       if (settled) return;
@@ -866,12 +873,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         const text = replacement === undefined ? undefined : line === undefined || said ? replacement : `${replacement}\n\n${card.format === "html" ? html(line) : line}`;
         const at = ref;
         const edits = postKey(house, spot.key, at);
-        if (text !== undefined && split) void this.editCard(edits, () => this.cardLine(house, who, channel, spot.place, at, line ?? "Request closed", headline, start));
+        if (text !== undefined && split) void this.editCard(edits, () => this.cardLine(house, who, channel, spot.place, at, line ?? (cancelled ? card.cancelledLine?.() : undefined) ?? "Request closed", headline, start));
         else if (text !== undefined) void this.editCard(edits, () => channel.setChoices(at, [], undefined, { text, format: card.format }).catch(() => this.cardLine(house, who, channel, spot.place, at, line ?? "Request closed", headline, start)));
         else void this.editCard(edits, () => this.resolve(house, spot.key, channel, at, line ?? "Request closed"));
       }
     };
-    const abort = () => finish(undefined, card.cancelledText?.());
+    const abort = () => { if (!settled) cancelled = true; finish(undefined, card.cancelledText?.()); };
     const waiting = this.ownerChoices.get(channel) ?? new Set<() => void>();
     waiting.add(abort);
     this.ownerChoices.set(channel, waiting);
@@ -891,7 +898,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       // Cancellation or a reload may win while Telegram is posting the card.
       if (settled || !this.channels.accepts(house, spot.key, channel)) {
         finish();
-        if (!card.endedElsewhere) void this.resolve(house, spot.key, channel, ref, "Request closed");
+        // Cancelled while it was being posted: it ends as a cancel does, its own words (in one line on a split card),
+        // never a bare "Request closed" that drops why. A reload that took the channel away ends it plainly.
+        const line = (cancelled ? card.cancelledLine?.() : undefined) ?? "Request closed";
+        const text = cancelled && !split ? card.cancelledText?.() : undefined;
+        if (!card.endedElsewhere) void (text === undefined ? this.resolve(house, spot.key, channel, ref, line) : this.editCard(followed, () => channel.setChoices(posted, [], undefined, { text, format: card.format }).catch(() => this.resolve(house, spot.key, channel, posted, line))));
         // One whose end is written elsewhere still ends, buttons gone, unless that end already came (`posted` above).
         else if (!this.endedCards.has(followed)) {
           const text = card.cancelledText?.();

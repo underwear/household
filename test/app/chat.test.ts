@@ -4743,3 +4743,31 @@ test("an email decided in the admin closes its chat card saying where it was dec
   expect(run.service.endedCard("other", card.channel, card.ref)).toBeUndefined();
   await run.run.chat.stop();
 }, 15_000);
+
+test("a card cancelled while its post is still being sent ends with its own words once the post is there; split, in one line", async () => {
+  const cancelledCard = (text: string): OwnerCard<number> => ({ ...oneStep(text, [["Open", "Cancel"]]), format: "html", cancelledText: () => `${text}\n\n<b>Cancelled:</b> the HTTP previews plugin was turned off`, cancelledLine: () => "Cancelled: the HTTP previews plugin was turned off" });
+  for (const split of [false, true]) {
+    const { chat, opened } = setup();
+    await chat.setHouses([work()]);
+    const channel = opened[0]!;
+    if (split) channel.splitNotices = 20;
+    let open!: () => void;
+    channel.noticeGate = new Promise<void>((resolve) => { open = resolve; });
+    const controller = new AbortController();
+    const answered = chat.ownerCard("work", "sibling", cancelledCard("A preview of port 3000, asked by Sibling"), controller.signal, KEY);
+    await waitFor(() => channel.noticing);
+    controller.abort(); // cancelled while the messenger is still posting it
+    expect(await answered).toBeUndefined();
+    open();
+    if (split) {
+      await waitFor(() => channel.calls.some((call) => call.startsWith("resolve ")));
+      expect(channel.calls.filter((call) => call.startsWith("resolve "))).toEqual([expect.stringMatching(/^resolve post-\d+: Cancelled: the HTTP previews plugin was turned off$/)]);
+      expect(channel.replaced).toEqual([]);
+    } else {
+      await waitFor(() => channel.replaced.length === 1);
+      expect(channel.replaced[0]!.text).toBe("A preview of port 3000, asked by Sibling\n\n<b>Cancelled:</b> the HTTP previews plugin was turned off");
+      expect(channel.calls.some((call) => call.includes("Request closed"))).toBe(false);
+    }
+    await chat.stop();
+  }
+});

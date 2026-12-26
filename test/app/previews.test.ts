@@ -149,3 +149,21 @@ describe("HTTP previews asked through a plugin", () => {
     expect(() => f.service.request(caller, input)).toThrow("disabled"); await f.service.stop();
   });
 });
+
+test("the workspace's switch turned off while the listener opens: what opened is closed again and no link is given", async () => {
+  const opening = Promise.withResolvers<{ url: string; close(): Promise<void> }>();
+  let card: OwnerCard<any> | undefined, closed = 0, answer: (state: any) => void = () => {};
+  const house: House = { name: "work", features: { preview: true }, network: { kind: "allowlist", allow: [] }, pets: [{ name: "pet" }], channels: [], people: { owners: [] } };
+  const service = new Previews({ house: () => house, ready: async () => true, open: () => opening.promise,
+    choose: async (_, c, signal) => { card = c; return new Promise(resolve => { answer = resolve; signal.addEventListener("abort", () => resolve(undefined)); }); }, notify: () => {}, log: () => {} });
+  service.request(caller, input); await tick();
+  const pressed = card!.act!(card!.start, 0); await tick();
+  house.features = { preview: false }; // the owner turns previews off while the listener is being opened
+  opening.resolve({ url: "http://127.0.0.1:1", close: async () => { closed++; } });
+  const result = await pressed; answer(result);
+  expect(result.text).toContain("could not be opened");
+  expect(result.text).not.toContain("127.0.0.1:1");
+  expect(closed).toBe(1);
+  expect(service.list(caller)).toEqual([]);
+  await service.stop();
+});

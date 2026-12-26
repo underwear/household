@@ -37,6 +37,8 @@ export const OPTIONS = {
   text: { type: "string" },
   grep: { type: "string" },
   close: { type: "string" },
+  "preview-listen": { type: "string" },
+  "preview-host": { type: "string" },
   deleted: { type: "boolean" },
   source: { type: "string" },
   lines: { type: "string", short: "n" },

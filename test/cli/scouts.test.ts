@@ -269,7 +269,32 @@ test("features listed: a switch Household keeps reading while its plugin is off 
     "GET /api/features": { body: [{ name: "scouts" }, { name: "sideworkers" }, { name: "preview", plugin: "preview", off: "plugin HTTP previews is off" }] },
   });
   await runScouts(paths, "features", ["work"], {});
-  expect(said).toEqual(["scouts       off", "sideworkers  on", "preview      on  (plugin HTTP previews is off)"]);
+  expect(said).toEqual(["scouts       off", "sideworkers  on", "preview      on  (plugin HTTP previews is off)", "preview links: listen on 127.0.0.1, links use 127.0.0.1"]);
   await runScouts(paths, "features", ["work", "preview=off"], {});
   expect(calls.at(-1)).toEqual({ method: "PUT", path: "/api/houses/work/features", body: { features: { scouts: false, sideworkers: true, preview: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } });
+});
+
+test("features: the preview switch is said as what it is: told like Household's own while its plugin is on, nothing for the bots while it is off; a gating plugin's switch, its tools", async () => {
+  const view = { features: { scouts: false, preview: false, notes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, pets: [{ state: "running" }] };
+  const list = (previewOff: boolean) => [{ name: "scouts" }, { name: "notes", plugin: "notes" }, { name: "preview", plugin: "preview", kept: true, ...(previewOff ? { off: "plugin HTTP previews is off" } : {}) }];
+  for (const previewOff of [false, true]) {
+    const { paths, said } = await daemon({ "GET /api/houses/work": { body: view }, "GET /api/features": { body: list(previewOff) } });
+    await runScouts(paths, "features", ["work", "preview=on"], {});
+    expect(said.slice(1)).toEqual(previewOff
+      ? ["preview: plugin HTTP previews is off; the switch is saved and applies once it is on again"]
+      : ["its running bots (1) restart to be told, each once it is next idle (within 10 minutes)"]);
+    said.length = 0;
+    await runScouts(paths, "features", ["work", "notes=off"], {});
+    expect(said.slice(1)).toEqual(["a plugin's tools come and go at once; its running bots (1) restart, each once it is next idle, only if the plugin adds to their instructions"]);
+  }
+});
+
+test("features: who can open preview links is shown, and set with --preview-listen and --preview-host; every switch kept as it is", async () => {
+  const { paths, calls, said } = await daemon({ "GET /api/houses/work": { body: { features: { scouts: true, preview: true, sideworkers: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } } });
+  await runScouts(paths, "features", ["work"], { "preview-listen": "0.0.0.0", "preview-host": "mac-mini.local" });
+  expect(calls.at(-1)).toEqual({ method: "PUT", path: "/api/houses/work/features", body: { features: { scouts: true, preview: true, sideworkers: false }, preview: { bindAddress: "0.0.0.0", publicHost: "mac-mini.local" } } });
+  expect(said).toEqual(["workspace 'work': preview links listen on 0.0.0.0, links use mac-mini.local; links open now are closed"]);
+  // One of them alone: the other kept.
+  await runScouts(paths, "features", ["work"], { "preview-host": "192.168.1.5" });
+  expect(calls.at(-1)!.body).toMatchObject({ preview: { bindAddress: "127.0.0.1", publicHost: "192.168.1.5" } });
 });

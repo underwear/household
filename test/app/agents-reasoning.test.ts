@@ -80,4 +80,11 @@ test("with the HTTP previews plugin not on, its agents are told nothing of previ
   // Its switch on while its plugin is off: nothing either (no section, no tools, no "off").
   const switchedOn = placePets(agents, { ...household, houses: [{ ...household.houses[0]!, features: { preview: true } }] }, undefined, Object.assign(() => [], { unavailable: () => ["preview" as const] })).placed;
   expect(switchedOn.map((each) => each.instructions!.includes("HTTP previews"))).toEqual([false, false]);
+  // Plugin on, switch on: its section (as the plugin host hands it over), never named as off; for the bot and its sideworker.
+  const section = { title: "HTTP previews", for: "bot-and-helpers" as const, text: "- To show your human an HTTP app running in your VM, use `preview_open`." };
+  const both = placePets(agents, { ...household, houses: [{ ...household.houses[0]!, features: { preview: true } }] }, undefined, Object.assign(() => [section], { unavailable: () => [] })).placed;
+  for (const each of both) {
+    expect(each.instructions).toContain("\n\nHTTP previews\n- To show your human");
+    expect(each.instructions).not.toMatch(/Off in this workspace\n- [^\n]*HTTP previews/);
+  }
 });

@@ -134,10 +134,10 @@ test("a switch core keeps reading though a plugin brings it (preview): the plugi
   let contributed: typeof brought[] = [brought];
   let owner: { id: string; label: string; failed?: true } | undefined;
   const registry = new FeatureRegistry(() => contributed, (name) => (name === "preview" ? owner : undefined));
-  expect(registry.list().find((feature) => feature.name === "preview")).toEqual(brought);
+  expect(registry.list().find((feature) => feature.name === "preview")).toEqual({ ...brought, kept: true });
   // Its plugin off: core's words, the plugin named, a bot's only as before, still writable and still read.
   contributed = []; owner = { id: "preview", label: "HTTP previews" };
-  expect(registry.list().find((feature) => feature.name === "preview")).toEqual({ name: "preview", label: KEPT_SWITCHES.preview.label, description: KEPT_SWITCHES.preview.description, default: false, botsOnly: true, plugin: "preview", off: "plugin HTTP previews is off" });
+  expect(registry.list().find((feature) => feature.name === "preview")).toEqual({ name: "preview", label: KEPT_SWITCHES.preview.label, description: KEPT_SWITCHES.preview.description, default: false, botsOnly: true, kept: true, plugin: "preview", off: "plugin HTTP previews is off" });
   expect(registry.settingsSchema().safeParse({ features: { preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }).success).toBe(true);
   expect(registry.switches({ features: { preview: true } })).toMatchObject({ preview: true });
   expect(registry.unknown({ features: { preview: true } })).toEqual([]);
@@ -145,4 +145,11 @@ test("a switch core keeps reading though a plugin brings it (preview): the plugi
   expect(registry.list().find((feature) => feature.name === "preview")?.off).toBe("plugin HTTP previews is not working");
   // Core's fixed reader, with the legacy default: off unless the workspace says otherwise.
   expect([previewSwitch({}), previewSwitch({ features: { preview: true } }), previewSwitch({ features: { preview: false } })]).toEqual([false, true, false]);
+});
+
+test("a switch core keeps reading keeps core's legacy default whoever brings it: a plugin describing another can't show an unset workspace a state core does not read", () => {
+  const registry = new FeatureRegistry(() => [{ name: "preview", label: "HTTP previews", description: "An override's words.", default: true, plugin: "preview", botsOnly: true }]);
+  expect(registry.list().find((feature) => feature.name === "preview")).toMatchObject({ default: false, description: "An override's words." });
+  expect(registry.switches({}).preview).toBe(previewSwitch({}));
+  expect(registry.switches({ features: { preview: true } }).preview).toBe(true);
 });

@@ -97,6 +97,7 @@ export class Previews {
       const result = await this.deps.choose(entry.view, {
         text: question, format: "html", start: { state: "waiting" },
         cancelledText: () => `<b>Preview closed.</b>\n\n${html(entry.result ?? "Request cancelled")}`,
+        cancelledLine: () => `Preview closed: ${entry.result ?? "request cancelled"}`,
         view: s => s.state === "waiting" ? { choices: [["Open for 15 minutes"], ["Cancel"]], text: question } : { outcome: "", text: s.text },
         press: s => s,
         act: async (s, index) => {

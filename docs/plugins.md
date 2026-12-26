@@ -282,6 +282,12 @@ workspace, that workspace's bots and their sideworkers lose its tools and what i
 messages; its data stays. Its tools come and go at once; the bots restart, between their turns, only if it adds to
 their instructions.
 
+The **HTTP previews** switch is different: it was Household's own before previews became a plugin, and Household
+still reads it. It hides no tools (a bot and its sideworkers keep them, and Household refuses a preview while it is
+off); it changes what the bots are told, so they restart between their turns, as for Household's own switches. While
+the HTTP previews plugin is off, the switch stays yours to set, and changes nothing for the bots until the plugin is on
+again.
+
 ## Turning a plugin off
 
 Turning a plugin off takes back at once everything Household gave it: its tools disappear from bots, what it added to

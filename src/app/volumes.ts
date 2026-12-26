@@ -54,9 +54,10 @@ export interface VolumeRequestOptions {
 /**
  * A request waiting for its owner (one per house). `requester`: made through a plugin (`ctx.ownerRequests`); `cancelled`:
  * why it was cancelled (that plugin's run ended, or it may no longer go on at the press), told to the bot and on the
- * card. Once approved and past that check, nothing cancels it: aborting it then stops no part of its applying.
+ * card. `stage`: its folder being looked at (no card yet), its card waiting for the owner, or approved and being applied
+ * (nothing cancels it then, and it keeps the workspace's slot until its write is done).
  */
-interface Pending { pet: string; controller: AbortController; requester?: Requester; cancelled?: string }
+interface Pending { pet: string; controller: AbortController; requester?: Requester; cancelled?: string; stage: "inspecting" | "waiting" | "applying" }
 
 const WAIT_MS = 10 * 60_000;
 const HOUR = 60 * 60_000;
@@ -116,7 +117,7 @@ export class VolumeRequests {
     // refused request counts toward the hour too.
     recent.push(this.clock.now());
     this.rate.set(house, recent);
-    const pending: Pending = { pet, controller: new AbortController(), ...(requester ? { requester } : {}) };
+    const pending: Pending = { pet, controller: new AbortController(), stage: "inspecting", ...(requester ? { requester } : {}) };
     this.pending.set(house, pending);
     const refuse = (message: string) => {
       if (this.pending.get(house) === pending) this.pending.delete(house);
@@ -148,6 +149,7 @@ export class VolumeRequests {
     try { card = this.card(configured, member.title ?? petDisplay(member), action, args.reason.trim(), snapshot ?? undefined, after, folder); }
     catch { return refuse("The request could not be shown to your human."); }
     if (requester) card = this.checkedAtPress(card, pending);
+    pending.stage = "waiting";
     const cancelTimer = this.clock.after(this.options.waitMs ?? WAIT_MS, () => pending.controller.abort());
     const task = (async () => {
       try {
@@ -169,6 +171,7 @@ export class VolumeRequests {
           return;
         }
         cancelTimer();
+        pending.stage = "applying";
         await this.apply(house, pet, action, name, after, snapshot, asked);
       } catch (error) {
         const reason = this.botErrors.text(error, { house, pet, what: `folder request ${action} ${name}` });
@@ -229,6 +232,7 @@ export class VolumeRequests {
     const checked: OwnerCard<Decision> = {
       ...card,
       view: (state) => state === "cancelled" ? { outcome: `Cancelled: ${pending.cancelled ?? "this request may no longer go on"}` } : card.view(state),
+      cancelledLine: () => (pending.cancelled === undefined ? undefined : `Cancelled: ${pending.cancelled}`),
       act: async (state, index) => {
         const next = card.press(state, index);
         if (next !== "approve") return next;
@@ -249,10 +253,13 @@ export class VolumeRequests {
    * config's lock.
    */
   endPlugin(plugin: string, words: string): void {
-    for (const pending of this.pending.values()) {
-      if (pending.requester?.plugin !== plugin || pending.controller.signal.aborted) continue;
+    for (const [house, pending] of this.pending) {
+      if (pending.requester?.plugin !== plugin || pending.stage === "applying" || pending.controller.signal.aborted) continue;
       pending.cancelled ??= words;
       pending.controller.abort();
+      // Its folder still being looked at (no card yet): the workspace's slot is free at once, not when that returns
+      // (which then raises no card, the request cancelled). A card waiting frees it as its task ends, a moment later.
+      if (pending.stage === "inspecting") this.pending.delete(house);
     }
   }
 

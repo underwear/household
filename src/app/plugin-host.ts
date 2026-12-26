@@ -20,7 +20,7 @@ import { describedSourceProblem, sourceContributionsProblem } from "../core/secr
 import type { KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
-import { isHouseFeature, type RegisteredFeature } from "../core/house-features";
+import { isHouseFeature, isKeptSwitch, KEPT_SWITCHES, type RegisteredFeature } from "../core/house-features";
 import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
@@ -814,6 +814,13 @@ async function settledWithin(promises: readonly Promise<unknown>[], ms: number):
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); timer.unref?.(); });
   await Promise.race([Promise.allSettled(promises), late]).finally(() => clearTimeout(timer));
+}
+
+/** Whether `promise` settled within `ms` (false: it is still running when the time is up). */
+async function settledInTime(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), ms); timer.unref?.(); });
+  try { return await Promise.race([promise.then(() => true as const, () => true as const), late]); } finally { clearTimeout(timer); }
 }
 
 /** The values of a channel config's secret fields, by its kind as the plugin described it (its token among them). */
@@ -3534,13 +3541,15 @@ export class PluginHost {
   /**
    * Whether the switch kept from before it was a plugin that its prompt section follows (`LegacyGrant.promptSwitch`:
    * `preview`) is on in `house`, as Household's own sections follow their features, for every role the section is for:
-   * as the workspace sets it, else its default (what the plugin described, else off). On for a plugin with none.
+   * as the workspace sets it, else its default (core's for a switch it keeps reading; else what the plugin described,
+   * else off). On for a plugin with none.
    */
   private promptSwitchOn(entry: Entry, house: Pick<House, "features">): boolean {
     const name = this.registryOf(entry)?.promptSwitch;
     if (name === undefined) return true;
     const set = house.features && Object.hasOwn(house.features, name) ? house.features[name] : undefined;
-    return set ?? entry.described?.features?.find((feature) => feature.name === name)?.default ?? false;
+    // One core keeps reading (`KEPT_SWITCHES`) has core's legacy default, whatever the plugin described.
+    return set ?? (isKeptSwitch(name) ? KEPT_SWITCHES[name].default : entry.described?.features?.find((feature) => feature.name === name)?.default ?? false);
   }
 
   /**
@@ -3971,7 +3980,9 @@ export class PluginHost {
       const deadline = () => (executing(activation?.gen) ? Math.max(until, endedAt + this.timeout("executeDrain")) : until);
       while ((draining(activation?.gen) || draining(own.describeGen)) && this.now() < deadline()) await Bun.sleep(20);
     }
-    if (requestsEnded) await settledWithin([requestsEnded], Math.max(until - this.now(), 1000));
+    // Waited for within what is left of the in-flight bound (a second at least); one that takes longer goes on closing
+    // after the disable returns, and says so: a timeout is never taken for a cleanup that finished.
+    if (requestsEnded && !(await settledInTime(requestsEnded, Math.max(until - this.now(), 1000)))) this.deps.log.warn(`plugin ${own.label}: what it asked the owner for is still being closed after it ${how === "off" ? "was turned off" : "failed"}; it goes on closing`);
     // Step 5: what its grants gave is taken back. Its skills leave the folder bots' VMs mount (a VM sees that at its
     // next start).
     if (own.manifest?.guest?.skills.length) { try { this.deps.skillsGone?.(own.id); } catch { /* the next reload's build removes them */ } }

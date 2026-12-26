@@ -315,3 +315,19 @@ test("through a plugin: an approved change already being applied finishes when t
   expect(s.written).toHaveLength(1);
   expect(s.notified.at(-1)).toContain("mounted at /volumes/photos");
 });
+
+test("through a plugin: cancelled while its folder is still being looked at, the workspace's slot is free at once; the old request raises no card", async () => {
+  const folder = await realpath(tempDir());
+  const by = asking();
+  const s = setup();
+  // Its folder is being looked at (the request is awaiting it) when the plugin goes off.
+  const parked = s.requests.request("work", "sibling", { name: "photos", path: folder, reason: "Sort" }, by.requester);
+  s.requests.endPlugin("volume", OFF);
+  // A new request before that inspection returns is not told one is waiting: the slot was freed at once.
+  const next = s.requests.request("work", "helper", { name: "other", path: folder, reason: "Other" });
+  expect(await parked).toEqual({ status: "refused", message: OFF });
+  expect(await next).toMatchObject({ status: "pending" });
+  expect(s.card().text).toContain("asks to share a folder"); // the new one's card, the only one
+  s.decide("deny"); await s.requests.idle();
+  expect(s.notified.filter((line) => line.includes("denied"))).toHaveLength(1);
+});

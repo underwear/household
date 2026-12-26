@@ -104,6 +104,11 @@ export interface RegisteredFeature {
    * nothing more now, in the owner's words ("plugin HTTP previews is off"). It stays listed and writable all the same.
    */
   off?: string;
+  /**
+   * A switch core keeps reading (`KEPT_SWITCHES`: `preview`): it gates none of its plugin's tools; what it changes is
+   * what core allows and what bots are told (their instructions), as Household's own switches do.
+   */
+  kept?: true;
 }
 
 /** Household's own features in the order the owner sees them. */
@@ -131,11 +136,13 @@ export class FeatureRegistry {
    */
   list(): RegisteredFeature[] {
     const own = [...SHOWN_ORDER, ...FEATURE_NAMES.filter((name) => !SHOWN_ORDER.includes(name))].map((name) => ({ name, label: HOUSE_FEATURES[name].label, description: HOUSE_FEATURES[name].description, default: HOUSE_FEATURES[name].default as boolean }));
-    const contributed = this.contributed().filter((feature) => !isHouseFeature(feature.name)).map((feature) => ({ ...feature }));
+    // A switch core keeps reading keeps core's legacy default whoever brings it: a plugin (an override, say) describing
+    // another would show a workspace that never set it one state while core reads the other.
+    const contributed = this.contributed().filter((feature) => !isHouseFeature(feature.name)).map((feature) => (isKeptSwitch(feature.name) ? { ...feature, default: KEPT_SWITCHES[feature.name].default, kept: true as const } : { ...feature }));
     const plugins = contributed.filter((feature, index) => contributed.findIndex((each) => each.name === feature.name) === index);
     const kept = (Object.keys(KEPT_SWITCHES) as KeptSwitch[]).filter((name) => !plugins.some((feature) => feature.name === name)).map((name): RegisteredFeature => {
       const owner = this.offOwner(name);
-      return { name, label: KEPT_SWITCHES[name].label, description: KEPT_SWITCHES[name].description, default: KEPT_SWITCHES[name].default, botsOnly: true, ...(owner ? { plugin: owner.id, off: `plugin ${owner.label} is ${owner.failed ? "not working" : "off"}` } : {}) };
+      return { name, label: KEPT_SWITCHES[name].label, description: KEPT_SWITCHES[name].description, default: KEPT_SWITCHES[name].default, botsOnly: true, kept: true, ...(owner ? { plugin: owner.id, off: `plugin ${owner.label} is ${owner.failed ? "not working" : "off"}` } : {}) };
     });
     return [...own, ...plugins, ...kept];
   }

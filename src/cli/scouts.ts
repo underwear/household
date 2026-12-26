@@ -13,11 +13,13 @@ import { inline, note, say, sayJson, write } from "./print";
  * its agent's screen). `--json` prints what the API answered, for scripts and agents.
  */
 
-export const FEATURES_USAGE = `  house features <workspace> [scouts|preview|sideworkers|inboxes|httpChannels=on|off …]
+export const FEATURES_USAGE = `  house features <workspace> [scouts|preview|sideworkers|inboxes|httpChannels=on|off …] [--preview-listen <ip>] [--preview-host <host>]
                                  the workspace's features: show them, or turn some on or off (scouts on for the first
                                  time: the capabilities browser, media, dev and the General scout made of them;
                                  httpChannels: HTTP endpoints, beta). Bots are told which are on: a change restarts
-                                 the running bots, each once it is next idle (within 10 minutes)`;
+                                 the running bots, each once it is next idle (within 10 minutes). --preview-listen and
+                                 --preview-host: who can open preview links (the address Household listens on, the host
+                                 its links name); a change closes the links open now`;
 
 export const CAPABILITY_USAGE = `  house capability ls <workspace>    shared capabilities (kind, network, which scouts use them, last test) and bots' drafts
   house capability templates <workspace>  the built-in capabilities a new one can start from
@@ -84,6 +86,7 @@ export const SCOUT_USAGE = `  house scout ls <workspace>         its scouts (cap
 
 export interface ScoutValues {
   place?: string; placement?: string;
+  "preview-listen"?: string; "preview-host"?: string;
   json?: boolean;
   description?: string;
   install?: string;
@@ -244,13 +247,18 @@ export async function runScouts(paths: Paths, command: string | undefined, args:
 async function features(paths: Paths, args: string[], values: ScoutValues): Promise<boolean> {
   const [name, ...changes] = args;
   if (!name) return false;
-  const view = await api<{ features: Record<string, boolean>; preview: unknown; pets?: { state: string }[] }>(paths, "GET", house(name));
-  if (changes.length === 0) {
+  const view = await api<{ features: Record<string, boolean>; preview: { bindAddress: string; publicHost: string }; pets?: { state: string }[] }>(paths, "GET", house(name));
+  const linksChanged = values["preview-listen"] !== undefined || values["preview-host"] !== undefined;
+  type Listed = { name: string; plugin?: string; off?: string; kept?: true };
+  const featureList = async () => { const listed = await api<unknown>(paths, "GET", "/api/features"); return Array.isArray(listed) ? listed as Listed[] : []; };
+  if (changes.length === 0 && !linksChanged) {
     if (values.json) return out(values, view.features, () => {});
     // A switch Household keeps reading while the plugin that brings it is off says so (the features list's `off`).
-    const listed = await api<unknown>(paths, "GET", "/api/features");
-    const offs = new Map((Array.isArray(listed) ? listed as { name: string; off?: string }[] : []).filter((feature) => feature.off).map((feature) => [feature.name, feature.off!]));
-    return out(values, view.features, () => Object.entries(view.features).forEach(([feature, on]) => say(`${feature.padEnd(12)} ${on ? "on" : "off"}${offs.has(feature) ? `  (${offs.get(feature)})` : ""}`)));
+    const offs = new Map((await featureList()).filter((feature) => feature.off).map((feature) => [feature.name, feature.off!]));
+    return out(values, view.features, () => {
+      for (const [feature, on] of Object.entries(view.features)) say(`${feature.padEnd(12)} ${on ? "on" : "off"}${offs.has(feature) ? `  (${offs.get(feature)})` : ""}`);
+      say(`preview links: listen on ${view.preview.bindAddress}, links use ${view.preview.publicHost}`);
+    });
   }
   const wanted = { ...view.features };
   for (const change of changes) {
@@ -258,17 +266,25 @@ async function features(paths: Paths, args: string[], values: ScoutValues): Prom
     if (!feature || !(feature in wanted) || (state !== "on" && state !== "off")) throw new UsageError(`a feature change is <feature>=on|off, the features: ${Object.keys(wanted).join(", ")}`);
     wanted[feature] = state === "on";
   }
-  // Household's own features change their instructions: the running bots restart, never mid-turn. A plugin's switch
-  // restarts them only when the plugin adds to their instructions; its tools come and go at once.
+  // Who can open preview links: the address Household listens on and the host its links name (checked by the daemon).
+  const preview = { bindAddress: values["preview-listen"] ?? view.preview.bindAddress, publicHost: values["preview-host"] ?? view.preview.publicHost };
+  // Household's own features change their instructions: the running bots restart, never mid-turn. A plugin's switch that
+  // gates its tools restarts them only when the plugin adds to their instructions; its tools come and go at once. One
+  // Household keeps reading (preview) gates no tools: it is told as Household's own are, while its plugin is on; with
+  // its plugin off, it changes nothing for the bots until the plugin is on again.
   const running = (view.pets ?? []).filter((pet) => pet.state === "running" || pet.state === "restarting").length;
   const changed = Object.keys(wanted).filter((feature) => wanted[feature] !== view.features[feature]);
-  const listed = running > 0 && changed.length ? await api<unknown>(paths, "GET", "/api/features") : [];
-  const plugins = new Set((Array.isArray(listed) ? listed as { name: string; plugin?: string }[] : []).filter((feature) => feature.plugin).map((feature) => feature.name));
-  await api(paths, "PUT", `${house(name)}/features`, { features: wanted, preview: view.preview });
+  const listed = changed.length ? await featureList() : [];
+  const plugins = new Set(listed.filter((feature) => feature.plugin && !feature.kept).map((feature) => feature.name));
+  const waiting = new Map(listed.filter((feature) => feature.kept && feature.off).map((feature) => [feature.name, feature.off!]));
+  await api(paths, "PUT", `${house(name)}/features`, { features: wanted, preview });
   return out(values, wanted, () => {
-    say(`workspace '${name}': ${Object.entries(wanted).map(([feature, on]) => `${feature} ${on ? "on" : "off"}`).join(", ")}`);
-    if (running > 0 && changed.some((feature) => !plugins.has(feature))) say(`its running bots (${running}) restart to be told, each once it is next idle (within 10 minutes)`);
-    else if (running > 0 && changed.length) say(`a plugin's tools come and go at once; its running bots (${running}) restart, each once it is next idle, only if the plugin adds to their instructions`);
+    if (changes.length) say(`workspace '${name}': ${Object.entries(wanted).map(([feature, on]) => `${feature} ${on ? "on" : "off"}`).join(", ")}`);
+    if (linksChanged) say(`workspace '${name}': preview links listen on ${preview.bindAddress}, links use ${preview.publicHost}; links open now are closed`);
+    for (const feature of changed.filter((each) => waiting.has(each))) say(`${feature}: ${waiting.get(feature)}; the switch is saved and applies once it is on again`);
+    const told = changed.filter((feature) => !waiting.has(feature));
+    if (running > 0 && told.some((feature) => !plugins.has(feature))) say(`its running bots (${running}) restart to be told, each once it is next idle (within 10 minutes)`);
+    else if (running > 0 && told.length) say(`a plugin's tools come and go at once; its running bots (${running}) restart, each once it is next idle, only if the plugin adds to their instructions`);
   });
 }
 

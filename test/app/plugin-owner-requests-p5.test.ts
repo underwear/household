@@ -105,7 +105,11 @@ function askingPlugin(kind: "preview" | "folder") {
   };
 }
 
-interface Options { endedIs?: "noop"; legacy?: Record<string, LegacyGrant> }
+interface Options {
+  endedIs?: "noop"; legacy?: Record<string, LegacyGrant>;
+  /** Core's dial, as the gateway does it (`PreviewGateway.open`): its probe, here as the test makes it. */
+  open?: (signal: AbortSignal) => Promise<{ url: string; close(): Promise<void> }>;
+}
 
 const LEGACY: Record<string, LegacyGrant> = {
   shows: { grants: ["owner-requests"], ownerRequests: ["preview"] },
@@ -123,7 +127,7 @@ function setup(plugins: BundledPlugin[], options: Options = {}) {
   const choose = async (card: OwnerCard<any>, signal: AbortSignal) => new Promise<any>((resolve) => { cards.push({ card, answer: resolve, signal }); signal.addEventListener("abort", () => resolve(undefined)); });
   const previews = new Previews({
     house: () => world.house(), ready: async () => true,
-    open: async (caller, port) => { dials.push(`${caller.pet}:${port}`); return { url: `http://127.0.0.1:4${port}`, close: async () => { await Bun.sleep(100); closes.push(`${caller.pet}:${port}`); } }; },
+    open: async (caller, port, _settings, signal) => { dials.push(`${caller.pet}:${port}`); if (options.open) return options.open(signal); return { url: `http://127.0.0.1:4${port}`, close: async () => { await Bun.sleep(100); closes.push(`${caller.pet}:${port}`); } }; },
     choose: (_caller, card, signal) => choose(card, signal),
     notify: (caller, text) => { told.push(`${caller.pet}: ${text}`); }, log: (_caller, text) => { lines.push(`preview ${text}`); },
   });
@@ -477,5 +481,85 @@ describe("the bundled plugin preview, under Household's registry", () => {
     await tick();
     expect(cards).toHaveLength(1);
     await expect(toolOf(host, "preview_close").call(world.relayed("sw-one"), {})).rejects.toThrow("id is required");
+  });
+});
+
+describe("a replacement of preview describing its switch as on by default (M1 of the review)", () => {
+  test("its section still follows core's legacy default: an unset workspace gets none, as core's kind refuses there", async () => {
+    const real = await import("../../src/plugins/preview/daemon.ts");
+    const shipped = bundledPlugins().find((each) => (each.manifest as { household: { id: string } }).household.id === "preview")!;
+    const module = { ...real, describe: () => ({ features: [{ ...real.PREVIEW_FEATURE, default: true }] }) };
+    const { host } = setup([{ ...shipped, load: async () => module }], { legacy: LEGACY_GRANTS });
+    await start(host, on("preview"));
+    expect(host.promptSections({})).toEqual([]);
+    expect(host.promptSections({ features: { preview: true } })).toEqual([{ ...PREVIEW_PROMPT }]);
+  });
+});
+
+describe("a preview's VM probe still running as its plugin goes (M2 of the review)", () => {
+  /** A probe that never answers, and ends at once when told to (as `PreviewGateway.open` now does). */
+  const stalledButCancellable = (signal: AbortSignal) => new Promise<never>((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("Request closed")), { once: true }));
+
+  test("turned off, or failed, while the probe stalls: the disable is quick, and the same port can be asked again at once after re-enabling", async () => {
+    for (const how of ["off", "failed"] as const) {
+      const shows = askingPlugin("preview");
+      const { host, world, cards, lines } = setup([bundled("shows", shows.module, SHOWS)], { open: stalledButCancellable });
+      await start(host, on("shows"));
+      await toolOf(host, "shows_ask").call(world.relayed("sibling"), PREVIEW);
+      await tick();
+      void press(cards, 0); // the owner's press: the probe starts and stalls
+      await tick();
+      const began = Date.now();
+      if (how === "off") await host.reconcile(off("shows"));
+      else { expect(await host.strayError("shows", undefined)).toBe("failed"); await tick(); host.retry("shows"); }
+      expect(Date.now() - began).toBeLessThan(250);
+      expect(lines.some((line) => line.includes("is still being closed"))).toBe(false);
+      await host.reconcile(on("shows"));
+      const again = JSON.parse(await toolOf(host, "shows_ask").call(world.relayed("sibling"), PREVIEW));
+      expect(again).toMatchObject({ port: 3000, status: "pending" }); // never "This preview is closing"
+      expect(cards).toHaveLength(2);
+    }
+  });
+
+  test("a probe that ignores being told goes on closing after the disable, which says so rather than taking the timeout for done", async () => {
+    const late = Promise.withResolvers<{ url: string; close(): Promise<void> }>();
+    const shows = askingPlugin("preview");
+    const { host, world, cards, lines } = setup([bundled("shows", shows.module, SHOWS)], { open: () => late.promise });
+    await start(host, on("shows"));
+    await toolOf(host, "shows_ask").call(world.relayed("sibling"), PREVIEW);
+    await tick();
+    void press(cards, 0);
+    await tick();
+    const began = Date.now();
+    await host.reconcile(off("shows"));
+    expect(Date.now() - began).toBeLessThan(2000); // bounded (a second at least)
+    expect(lines).toContainEqual(expect.stringContaining("plugin Shows: what it asked the owner for is still being closed after it was turned off; it goes on closing"));
+    let closed = false;
+    late.resolve({ url: "http://127.0.0.1:1", close: async () => { closed = true; } });
+    await Bun.sleep(5);
+    expect(closed).toBe(true); // what opened late is closed, never handed out
+  });
+});
+
+describe("the press while the disable is still under way (Opus review)", () => {
+  test("between disable step 1 and the disable's end (its drain held open), with nothing cancelled: a press is refused, the plugin's run being over", async () => {
+    const shows = askingPlugin("preview");
+    const { host, world, cards, dials } = setup([bundled("shows", shows.module, SHOWS)], { endedIs: "noop" });
+    await start(host, on("shows"));
+    await toolOf(host, "shows_ask").call(world.relayed("sibling"), PREVIEW);
+    await tick();
+    // A call parked in the plugin holds the drain open: the disable stays between its first step and its end.
+    const release = shows.holdOn();
+    const parked = toolOf(host, "shows_ask").call(world.relayed("helper"), { ...PREVIEW, port: 3001 }).catch((error: Error) => error.message);
+    while (shows.entered() < 2) await tick();
+    let disabled = false;
+    const disabling = host.reconcile(off("shows")).then(() => { disabled = true; });
+    await tick();
+    expect(disabled).toBe(false);
+    expect((await press(cards, 0)).text).toBe(`<b>Not opened.</b>\n\n${OFF}`);
+    expect(dials).toEqual([]);
+    release();
+    expect(await parked).toBe("plugin Shows is turned off");
+    await disabling;
   });
 });
