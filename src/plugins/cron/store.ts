@@ -207,21 +207,6 @@ export class CronStore {
     });
   }
 
-  /** The bot's scheduled tasks gone, with their runs and events: a bot made later under its name has none. */
-  purge(house: string, pet: string): void {
-    this.db.transaction(() => {
-      const jobs = "SELECT id FROM cron_jobs WHERE house=? AND pet=?";
-      this.db.run(`DELETE FROM cron_events WHERE job IN (${jobs})`, [house, pet]);
-      this.db.run(`DELETE FROM cron_runs WHERE job IN (${jobs})`, [house, pet]);
-      this.db.run("DELETE FROM cron_jobs WHERE house=? AND pet=?", [house, pet]);
-    });
-  }
-
-  /** The names of the workspace with tasks (any state): what a bot's deletion still has to clear. */
-  pets(house: string): string[] {
-    return this.db.query<{ pet: string }>("SELECT DISTINCT pet FROM cron_jobs WHERE house=?").all(house).map((row) => row.pet);
-  }
-
   /** The (workspace, bot) pairs with scheduled tasks that have no turn target yet: rows from before targets. */
   targetless(): { house: string; pet: string }[] {
     return this.db.query<{ house: string; pet: string }>("SELECT DISTINCT house, pet FROM cron_jobs WHERE target IS NULL AND state='scheduled' ORDER BY house, pet").all();

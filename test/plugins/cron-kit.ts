@@ -7,7 +7,7 @@ import type { PluginContext } from "../../src/core/plugin";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { PluginHost, PortBook, type LegacyGrant } from "../../src/app/plugin-host";
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
-import { LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
+import { LEGACY_GRANTS, legacyBotRows, type BundledPlugin } from "../../src/app/plugins";
 import { Turns } from "../../src/app/turns";
 import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -79,7 +79,8 @@ export interface CronKitOptions {
 export function cronKit(options: CronKitOptions = {}) {
   const stateDir = tempDir();
   const world = options.world ?? new World();
-  const store = new SqliteStore(options.path ?? ":memory:");
+  // As `runDaemon` opens it: the records count and delete plugins' legacy bot rows (scheduled tasks').
+  const store = new SqliteStore(options.path ?? ":memory:", undefined, legacyBotRows(options.legacy ?? LEGACY_GRANTS));
   stores.push(store);
   const clock = { now: START };
   const lines: string[] = [];

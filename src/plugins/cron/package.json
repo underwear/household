@@ -16,8 +16,7 @@
         "label": "Scheduled tasks",
         "description": "Bots schedule tasks for themselves. Off takes their task tools away and their tasks wait without firing; the tasks are kept, and you can still see and edit them. Turned on again, each task that fell due meanwhile fires once, marked late.",
         "default": true
-      },
-      "botData": true
+      }
     },
     "guest": { "skills": ["./skills/household-schedule"] },
     "data": { "tables": ["cron_jobs", "cron_runs", "cron_events"], "backup": { "kind": "database" }, "keeps": "each bot's list of scheduled tasks" }

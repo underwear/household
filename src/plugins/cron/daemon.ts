@@ -65,10 +65,6 @@ export function activateWith(ctx: PluginContext, clock: CronClock = { now: () =>
   return {
     tools: { tools: () => cronTools(store, { target: (caller) => turns.target(caller).id, now: () => clock.now(), tagFreeJson: ctx.lib.tagFreeJson }) },
     prompt: { ...CRON_PROMPT },
-    botData: {
-      purge: (bot) => store.purge(bot.house, bot.name),
-      holds: (house) => store.pets(house),
-    },
     routes: cronRoutes(store, { target: (bot) => turns.target(bot).id, now: () => clock.now() }, refuse),
     turns: {
       // As it comes on, after Household cleared the deleted bots' tasks (its drain): the tasks from before turn targets

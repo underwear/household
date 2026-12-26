@@ -159,7 +159,7 @@ import { PluginHost, PortBook, type LegacyGrant } from "./plugin-host";
 import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
-import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
+import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, legacyBotRows, type BundledPlugin } from "./plugins";
 import { bundledHarnessImage, type UtilityImage } from "./harness-images";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
@@ -3597,7 +3597,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const registry = householdRegistry();
   const { dir: backup, report } = backUpBeforeMigrating(paths, { registry });
   if (backup) events.info(`to migrate: ${report.pending.map((each) => each.name).join("; ")}; the config and the database are backed up to ${backup}`);
-  const store = new SqliteStore(paths.database, registry);
+  const store = new SqliteStore(paths.database, registry, legacyBotRows(LEGACY_GRANTS));
   for (const problem of store.dataProblems) events.error(problem.error.message);
   for (const warning of store.fileWarnings) events.warn(warning);
   // Records the migration set aside, said once, by the start that migrated: then `house doctor` shows them until the

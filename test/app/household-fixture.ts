@@ -25,6 +25,7 @@ import { knownChannelKinds, type ChannelRegistry } from "../../src/app/kinds";
 import { withBundledKinds } from "../plugins/http-channel-kit";
 import { telegramDescription, telegramOrigins } from "../plugins/telegram-kit";
 import { scheduleNext } from "../../src/infra/schedule";
+import { legacyBotRows } from "../../src/app/plugins";
 
 /** The harness of the fixture's bot: a test's own, so a test can take it away (`Fixture.agents`). */
 export const FAKE_HARNESS = "fake-harness";
@@ -183,7 +184,8 @@ export async function householdFixture(options: { database?: string; blobs?: str
       // The gateway on free ports, or on the instance's own, kept in its state (as `runtimeServices` starts it): then the
       // daemon reserves them before any plugin runs, as it does in production.
       gateway = services.network(options.gatewayPorts ? gatewayPorts(paths.stateDir) : undefined);
-      const store = new SqliteStore(database);
+      // As `runDaemon` opens it: the records count and delete plugins' legacy bot rows (scheduled tasks').
+      const store = new SqliteStore(database, undefined, legacyBotRows());
       live = store;
       // Plugins' data in the database as `runDaemon` gives it (memory's among them), unless the test gives its own.
       // A plugin turned off is turned on again at once here: its previous run's window (p4-design.md §2.6 c) is the
@@ -196,7 +198,7 @@ export async function householdFixture(options: { database?: string; blobs?: str
     },
     /** What the database holds now, read on a connection of its own. */
     read: <T>(look: (store: SqliteStore) => T): T => {
-      const store = new SqliteStore(database);
+      const store = new SqliteStore(database, undefined, legacyBotRows());
       try { return look(store); } finally { store.close(); }
     },
     api: (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, ...(body === undefined ? {} : { body }) }),

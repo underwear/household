@@ -9,7 +9,7 @@ import { houseInboxSchema } from "../../src/core/house-inboxes";
 import { BOT_TABLES, BOT_TABLES_KEPT, SqliteStore } from "../../src/infra/sqlite-store";
 import { memoryHost } from "./memory-plugin";
 import { cronRows } from "../cron-rows";
-import { cronKit, World } from "../plugins/cron-kit";
+import { legacyBotRows } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
 import { tempDir } from "../helpers";
 
@@ -74,21 +74,15 @@ test("each table a bot's deletion clears, filled by its own producer, holds noth
   db.close();
   // Each table the scan lists has a row of the bot before (but the events of a task, which follow its runs).
   for (const [table, rows] of Object.entries(before)) if (table !== "cron_events") expect([table, rows > 0]).toEqual([table, true]);
-  const again = new SqliteStore(path);
-  // The records, then the keepers of bots' data (memory's hook and scheduled tasks', the plugins'), as a deletion clears them.
+  const again = new SqliteStore(path, undefined, legacyBotRows());
+  // The records (scheduled tasks' legacy rows among them, P5.4 review H2), then the keepers of bots' data (memory's
+  // hook, the plugin's), as a deletion clears them.
   const [memory] = plugin.host.botDataHooks();
-  const tasks = cronKit({ path, world: new World([{ house: "work", pet: "sibling" }, { house: "work", pet: "chair" }]) });
-  await tasks.start();
-  const [scheduled] = tasks.host.botDataHooks();
   expect(memory!.holds("work").sort()).toEqual(["chair", "sibling"]);
-  expect((await scheduled!.holds("work")).sort()).toEqual(["chair", "sibling"]);
-  for (let i = 0; i < 2; i++) { again.forgetBot("work", "sibling"); await memory!.purge("work", "sibling"); await scheduled!.purge("work", "sibling"); } // idempotent
+  for (let i = 0; i < 2; i++) { again.forgetBot("work", "sibling"); await memory!.purge("work", "sibling"); } // idempotent
   expect(memory!.holds("work")).toEqual(["chair"]);
-  expect(await scheduled!.holds("work")).toEqual(["chair"]);
   expect([again.hasBotRecords("work", "sibling"), again.botsWithRecords("work").includes("sibling")]).toEqual([false, false]);
   again.close();
-  await tasks.host.stopAll();
-  tasks.store.close();
   const after = new Database(path, { readonly: true });
   try {
     expect(rowsOf(after, "work", "sibling")).toEqual(Object.fromEntries(Object.keys(before).map((table) => [table, 0])));

@@ -90,17 +90,17 @@ for (const row of ROWS) {
   });
 }
 
-test("a deleted bot's queue fails with its scheduled tasks gone (the plugin's bots' data hook); another bot's run stays", async () => {
+test("a deleted bot's queue fails with its scheduled tasks gone, in the records' own deletion (legacy rows, P5.4 review H2); another bot's run stays", async () => {
   const { kit, store, cron, other } = await seeded();
   store.setStatus(cron.id, "dispatching");
   store.setStatus(other.id, "delivered");
   const before = await cronState(kit, "b");
+  expect(store.botsWithRecords("work").sort()).toEqual(["a", "b"]);
+  // The plugin keeps no bots' data hook of its own: its rows are the records' to count and delete.
+  expect(kit.host.botDataHooks().find((each) => each.plugin === "cron")).toBeUndefined();
   store.forgetBot("work", "a");
   expect(store.unfinished("work", "a")).toEqual([]);
-  const hook = kit.host.botDataHooks().find((each) => each.plugin === "cron")!;
-  expect(await hook.holds("work")).toEqual(["a", "b"]);
-  await hook.purge("work", "a");
-  expect(await hook.holds("work")).toEqual(["b"]);
+  expect([store.hasBotRecords("work", "a"), store.hasBotRecords("work", "b")]).toEqual([false, true]);
   expect(await cronState(kit)).toEqual({ runs: [], events: [] });
   expect(await cronState(kit, "b")).toEqual(before);
   expect(before.runs[0]).toMatchObject({ status: "delivered", delivered: T });

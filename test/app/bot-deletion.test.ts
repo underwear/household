@@ -1905,11 +1905,11 @@ test("deleting a workspace takes the records of a bot from before the upgrade th
   } finally { await daemon.stop(); }
 }, 30_000);
 
-test("deleting a workspace takes a bot's data the keepers of bots' data still hold when nothing else is left of it (its memory and its scheduled tasks alone)", async () => {
+test("deleting a workspace takes a bot's data a keeper of bots' data still holds when nothing else is left of it (its memory alone)", async () => {
   const f = await householdFixture();
   await handRemovedBeforeUpgrade(f, "deleted");
-  // Everything of it in the records gone but its memory and its tasks, which are their keepers' (the memory and
-  // scheduled tasks plugins' bots' data hooks).
+  // Everything of it in the records gone (its scheduled tasks too: legacy rows the records delete) but its memory,
+  // which is its keeper's (memory's bots' data hook).
   f.read((store) => {
     store.forgetBot(FIXTURE.house, FIXTURE.bot);
     // Nor bound to a connection any more.
@@ -1917,9 +1917,9 @@ test("deleting a workspace takes a bot's data the keepers of bots' data still ho
   });
   const daemon = await f.start();
   try {
-    expect([existsSync(homeOf(f)), incarnationOf(f, FIXTURE.bot), held(f)]).toMatchObject([false, undefined, { crons: 1, queue: 0, memory: 3 }]);
+    expect([existsSync(homeOf(f)), incarnationOf(f, FIXTURE.bot), held(f)]).toMatchObject([false, undefined, { crons: 0, queue: 0, memory: 3 }]);
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}?files=delete`))!.status).toBe(200);
-    expect([held(f).memory, held(f).crons]).toEqual([0, 0]);
+    expect(held(f).memory).toBe(0);
   } finally { await daemon.stop(); }
 }, 30_000);
 

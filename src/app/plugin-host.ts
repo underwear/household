@@ -43,6 +43,7 @@ import type { StartMarker } from "./plugin-breaker";
 import { pluginSwitch, type ToolProvider } from "./agent-routes";
 import { handleProblem, HandleSet, type Binds, type HandleChecks, type Vouched } from "./plugin-handles";
 import { scheduleLocal, scheduleNext } from "../infra/schedule";
+import type { LegacyBotRows } from "../infra/legacy-bot-rows";
 import type { AdoptFrom } from "../infra/turn-targets";
 import type { Turns } from "./turns";
 import type { CallerGate } from "./revocations";
@@ -489,6 +490,13 @@ export interface LegacyGrant {
    * without one; core reads it, never writes it.
    */
   adoptFrom?: AdoptFrom;
+  /**
+   * Where its tables from before it was a plugin name their bot (`LegacyBotRows`): rows an older Household still reads
+   * by name, so the records count them as the bot's (a deletion's leftovers, whether it is on or not) and delete them at
+   * the bot's deletion, at once, on or off (P5.4 review, H1, H2). Its bots' data is then wholly there: it keeps no
+   * `botData` of its own, and a deletion leaves it no pending row.
+   */
+  botRows?: readonly LegacyBotRows[];
   /**
    * The workspace switch kept from before it was a plugin that gates its tools (`inboxes`): one of Household's own or of
    * its `features`, with Household's own switches' rule (a workspace's bots only, D-71). A plugin of the id then has no

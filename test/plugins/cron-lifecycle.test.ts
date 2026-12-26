@@ -9,8 +9,8 @@ import { cronKit, HOUSE, tasksAt, type CronKit } from "./cron-kit";
  * Scheduled tasks as a plugin across its life (P5.4, p5-design.md §3.4, §4.2, §9): targets core issues and checks (a
  * bot made again never gets its predecessor's tasks; the owner's task gets the target of the bot on whose path it was
  * made), each bot's tasks its own (n6), the plugin turned off and on (its origin held, nothing fired, the catch-up once,
- * late), the workspace's switch (tasks wait), and the re-enable order (N2): a deleted bot's rows purged before the
- * plugin takes the rest over.
+ * late), the workspace's switch (tasks wait), and the re-enable order (N2): a deleted bot's rows purged (by the records,
+ * at its deletion) before the plugin takes the rest over.
  */
 
 const ONCE = { name: "Check build", body: "Inspect yesterday's build.", at: "2026-11-05T12:01:00" };
@@ -136,34 +136,31 @@ describe("off, then on", () => {
   });
 });
 
-test("the re-enable order (N2): a bot deleted while it is off and made again; on, its predecessor's rows are purged by the drain before afterDrain takes the rest over: the new bot gets no target and no turn", async () => {
+test("the re-enable order (N2), with the deletion's purge at once (P5.4 review H2): a bot deleted while it is off is purged by the records then, no pending row; made again, on: the new bot gets no target and no turn", async () => {
   const path = join(tempDir(), "household.db");
   const first = cronKit({ path });
   await first.start();
   await create(first, "b", ONCE);
   await first.host.stopAll();
   first.store.close();
-  // Rows from before targets: a's (deleted meanwhile) and b's.
+  // Rows from before targets: a's and b's.
   const db = new Database(path);
   db.run("UPDATE cron_jobs SET target = NULL");
   db.run("INSERT INTO cron_jobs (id,house,pet,name,body,at,cron,localAt,revision,state,created,updated) VALUES ('old-a',?,?,?,?,?,NULL,?,1,'scheduled',?,?)",
     [HOUSE, "a", "Old a's", "For the old a.", "2026-11-05T12:01:00.000Z", ONCE.at, "2026-11-05T12:00:00.000Z", "2026-11-05T12:00:00.000Z"]);
   db.close();
   const order: string[] = [];
-  const kit = cronKit({
-    path,
-    drain: async (plugin, hook) => {
-      order.push(`drain ${plugin}`);
-      await (hook as { purge(house: string, pet: string): unknown }).purge(HOUSE, "a");
-    },
-  });
+  const kit = cronKit({ path, drain: async (plugin, hook) => { order.push(`drain ${plugin} ${hook ? "with" : "without"} a hook`); } });
+  // a deleted (the plugin off: the records' deletion runs all the same) and made again.
+  kit.store.forgetBot(HOUSE, "a", "inc-a-1");
+  expect(raw(kit).query<{ id: string }, []>("SELECT id FROM cron_jobs WHERE pet = 'a'").all()).toEqual([]);
+  expect(kit.store.plugins.pendingOf("cron")).toEqual([]);
   kit.world.remade("a");
   await kit.start();
-  expect(order).toEqual(["drain cron"]);
+  expect(order).toEqual(["drain cron without a hook"]);
   expect(kit.lines.filter((line) => line.includes("are taken over"))).toEqual([`info plugin Scheduled tasks: the scheduled tasks of ${HOUSE}/b are taken over (a turn target issued)`]);
-  expect(raw(kit).query<{ id: string }, []>("SELECT id FROM cron_jobs WHERE pet = 'a'").all()).toEqual([]);
   kit.tick(60_000);
   expect(kit.admitted.map((each) => each.bot)).toEqual(["b"]);
-  // adopt only inside afterDrain: from a tool, or the plugin's own later code, it throws.
-  expect(() => kit.ctx!.turns!.adopt(HOUSE, "b")).toThrow("only for turns.afterDrain");
+  // adopt only inside afterDrain (or the host's adoption pass): from the plugin's own later code, it throws.
+  expect(() => kit.ctx!.turns!.adopt(HOUSE, "b")).toThrow("only for");
 });
