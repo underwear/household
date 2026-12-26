@@ -4,6 +4,7 @@
 //   bin/codex                Household's own Codex, the version pinned in package.json (checked against bun.lock)
 //   msb/                     microsandbox, the pinned version, as its release ships it (msb is signed: untouched)
 //   share/builtin-skills     mounted into bots' VMs, so a real directory
+//   share/plugins/<id>/…     each bundled plugin's skills, copied into that folder for bots' VMs
 //   share/web                the web UI, built here (a compiled house has no bundler inputs)
 // Usage: bun scripts/build-release.ts <darwin-arm64|linux-x64|linux-arm64> --image-lock <release-images.json>
 // The image lock (the digests the release's images job pushed, scripts/image-lock.ts), of this version and this commit,
@@ -16,7 +17,7 @@ import { buildWebBundle, writeWebBundle } from "../src/infra/web-bundle";
 import pkg from "../package.json" with { type: "json" };
 import { MICROSANDBOX_VERSION } from "../src/infra/microsandbox-runtime";
 import { digestPluginFolder } from "../src/infra/plugin-sources";
-import { packRelease, RELEASE_BUILD_ENV, releaseBuildArgv } from "./release-build-flags";
+import { copyPluginSkills, packRelease, RELEASE_BUILD_ENV, releaseBuildArgv } from "./release-build-flags";
 import { compileWithLock, releaseLock } from "./image-lock";
 import { IMAGE_REGISTRY } from "../src/app/agent-images";
 import { knownAgents } from "../src/app/agents";
@@ -90,6 +91,7 @@ for (const file of readdirSync(join(out, "msb"))) {
 
 console.log("share");
 cpSync(join(root, "src", "builtin-skills"), join(out, "share", "builtin-skills"), { recursive: true });
+for (const skill of copyPluginSkills(join(root, "src", "plugins"), join(out, "share"))) console.log(`  plugin skill ${skill}`);
 await writeWebBundle(await buildWebBundle(join(root, "web", "index.html")), join(out, "share", "web"));
 
 run(["chmod", "755", join(out, "bin", "house"), join(out, "bin", "codex")]);

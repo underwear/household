@@ -15,6 +15,7 @@ import { tempDir } from "../helpers";
 import { FakeChannel } from "./fake-channel";
 import { FakeRuntime } from "./fake-runtime";
 import { testServices } from "./test-services";
+import { HouseSkills, houseSkillsRoot } from "../../src/infra/house-skills";
 import { daemonConfig } from "../../src/app/agent-records";
 import { setWorkers } from "../agent-records-helpers";
 import { openChannels } from "../../src/app/channels";
@@ -67,7 +68,7 @@ export const FIXTURE_CONNECTION = "google-fixture";
  * Nothing is started: `start()` starts the daemon, on a connection of its own to the fixture's database that its
  * `stop()` closes (and may be called again after it). `read()` looks into the database on another connection.
  */
-export async function householdFixture(options: { database?: string; blobs?: string; channels?: ChannelRegistry; gatewayPorts?: true; realTelegram?: true } = {}) {
+export async function householdFixture(options: { database?: string; blobs?: string; channels?: ChannelRegistry; gatewayPorts?: true; realTelegram?: true; houseSkills?: true } = {}) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
   /** The running daemon's database: what the config's checks read of the sideworkers and scout runs (as `runDaemon` gives them). */
@@ -109,7 +110,8 @@ export async function householdFixture(options: { database?: string; blobs?: str
   const agents = new Map([...knownAgents(), [FAKE_HARNESS, fakeHarness()]]);
   const lines: string[] = [];
   const channels = new Map<string, FakeChannel>();
-  const services = testServices(paths, runtime);
+  // With `houseSkills`, the workspaces' shared skills as the daemon has them: a VM whose harness has a skills directory mounts them.
+  const services = testServices(paths, runtime, 50, options.houseSkills ? new HouseSkills(houseSkillsRoot(paths.stateDir)) : undefined);
   /** A fake channel for each of core's messenger kinds but the web chat: nothing reaches Telegram or Slack. */
   const fake = (house: House, channel: House["channels"][number]) => {
     const name = `${house.name}/${channelKey(channel)}`;

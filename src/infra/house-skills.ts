@@ -19,11 +19,16 @@ export const GUEST_SKILLS = "/opt/household/skills";
  */
 export const BUILTIN_SKILLS = COMPILED ? join(releaseShare(), "builtin-skills") : fileURLToPath(new URL("../builtin-skills", import.meta.url));
 export const GUEST_BUILTIN_SKILLS = "/opt/household/builtin-skills";
+/**
+ * The folder VMs mount at `GUEST_BUILTIN_SKILLS`: Household's own skills and its active plugins' copied there (in the
+ * state folder, never mounted writable, never backed up: app/skills-assembly.ts builds it at each reload).
+ */
+export const guestSkillsRoot = (stateDir: string) => join(stateDir, "guest", "skills");
 /** Where a pet's personal skills are, in its home, whatever its agent: every harness's project skills link here. */
 export const PERSONAL_SKILLS = "work/.agents/skills";
 
-/** A built-in skill as the admin shows it: read-only. */
-export interface BuiltinSkill { name: string; description: string; content: string }
+/** A built-in skill as the admin shows it: read-only; with the plugin it comes from, when one gives it. */
+export interface BuiltinSkill { name: string; description: string; content: string; plugin?: { id: string; label: string } }
 
 /** Household's own skills, by name: each `household-*` folder's SKILL.md and the description in its frontmatter. */
 export function builtinSkills(root = BUILTIN_SKILLS): BuiltinSkill[] {

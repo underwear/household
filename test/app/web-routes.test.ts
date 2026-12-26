@@ -958,6 +958,21 @@ test("Household's own skills are listed read-only, and a pet's link to one is no
   expect(((await reserved.json()) as { error: string }).error).toContain("household-");
 });
 
+test("the built-in skills listed are the ones VMs get (the assembled folder's), each a plugin gives with that plugin; a VM's link to one is left out of the editor", async () => {
+  const assembled = [
+    { name: "household-memory", description: "Remember.", content: "---\nname: household-memory\n---\n", plugin: { id: "memory", label: "Memory" } },
+    { name: "household-network", description: "Reach a host.", content: "---\nname: household-network\n---\n" },
+  ];
+  const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ builtinSkills: () => assembled }));
+  await env.signIn();
+  expect(await (await env.call("GET", "/api/builtin-skills")).json()).toEqual(assembled);
+  await env.call("PUT", "/api/houses/work/skills/file", { path: "review/SKILL.md", content: "# Review", revision: null });
+  const house = join(realpathSync(join(env.dir, "house-skills")), "work");
+  symlinkSync("/opt/household/builtin-skills/household-memory", join(house, "household-memory"));
+  const listed = await (await env.call("GET", "/api/houses/work/skills")).json() as { path: string }[];
+  expect(listed.map((entry) => entry.path)).toEqual(["review", "review/SKILL.md"]);
+});
+
 test("per-pet scheduled tasks require web auth and validate revisions and schedules", async () => {
   const db=new SqliteStore(":memory:");
   const crons=new Crons(db.crons,{acceptScheduled:()=>{}},(house,pet)=>house==="work"&&pet==="sibling",()=>{});
