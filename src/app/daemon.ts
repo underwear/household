@@ -95,6 +95,7 @@ import type { Paths } from "../infra/paths";
 import { ownAddresses, systemResolve, type Resolve } from "../infra/public-resolve";
 import { pinnedDialer } from "../infra/outbound";
 import { householdPorts, OwnerDestinations } from "./owner-destinations";
+import { destinationTombstonesFile, fileTombstones } from "../infra/destination-tombstones";
 import { InboxDestinations } from "./inbox-destinations";
 import { coreInboxKind } from "../core/inbox-kinds";
 import type { OutboundDialer } from "../infra/outbound";
@@ -1207,6 +1208,7 @@ export async function startDaemon(deps: DaemonDeps) {
     own: deps.outbound?.ownAddresses ?? ownAddresses,
     ports: () => householdPorts(ports, () => [...deps.network.interceptorPorts(), ...previews.ports()])(),
     clock: CLOCK,
+    tombstones: fileTombstones(destinationTombstonesFile(paths.stateDir)),
   });
   // A kind's description: core's, or the plugin's on that provides it (its destination field, for its inboxes).
   const inboxDestinations = new InboxDestinations({ owner: ownerDestinations, kind: (kind) => coreInboxKind(kind) ?? plugins.inboxProviders().get(kind)?.described, dialer: deps.outbound?.dialer ?? pinnedDialer(), log: (line) => events.info(line) });

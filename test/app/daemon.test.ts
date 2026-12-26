@@ -4919,3 +4919,45 @@ test("a sign-in renewal's commands are lasting (a stop's cancel spares them), wh
     expect(runtime.lastingExecs.some((exec) => signin.includes(utility(exec)))).toBe(false);
   } finally { await daemon.stop(); }
 }, 20_000);
+
+test("a pause written while its reload is held withdraws the inbox's events already queued for a bot waiting to be idle: none is sent (P5.5)", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  let served = false;
+  const inboxPoller = Object.assign(async () => (served ? { items: [] } : (served = true, { items: [{ id: "e1", title: "queued", text: "an event for the bot" }] })), {});
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "latest", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  const daemon = await startDaemon({ ...deps, inboxPoller, openChannels: withWebChat(deps) });
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  const queued = () => deps.messages.unfinished("work", "sibling").filter(({ origin }) => origin === "inbox").map(({ status }) => status);
+  const sent = () => runtime.execs.filter((line) => line.includes("External inbox event.")).length;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    // Its bot busy: what comes for it waits for its idle check.
+    runtime.output = () => "⠋ Working… (esc to interrupt)";
+    expect((await api("POST", "/api/houses/work/inboxes/feed/poll"))!.status).toBe(200);
+    await waitFor(() => queued().length === 1);
+    expect(sent()).toBe(0);
+    // The next reload held as it reads the config, before it takes anything of it: the pause is written and answered,
+    // still applying.
+    const read = config.loadWithDigest.bind(config);
+    const reading = spyOn(config, "loadWithDigest").mockImplementation(async () => { await held; return read(); });
+    const paused = (await api("PUT", "/api/houses/work/inboxes/feed/enabled", { enabled: false }))!;
+    expect([paused.status, (paused.body as { applying?: true }).applying]).toEqual([200, true]);
+    // Withdrawn at the write, before any reload took it.
+    expect(queued()).toEqual([]);
+    // Its bot idle again, the reload still held: nothing of the inbox reaches it.
+    runtime.output = () => READY;
+    await Bun.sleep(400);
+    expect(sent()).toBe(0);
+    release();
+    reading.mockRestore();
+  } finally {
+    release();
+    await daemon.stop();
+  }
+}, 30_000);

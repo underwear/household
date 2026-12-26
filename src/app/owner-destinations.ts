@@ -20,6 +20,7 @@ import {
 import { resolveWithin, type Resolve } from "../infra/public-resolve";
 import type { KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import type { PortBook } from "./plugin-host";
+import type { DestinationTombstones } from "../infra/destination-tombstones";
 
 // The destination screen (p5-design.md §3.6, P5.13): the class of each owner destination, fixed when the owner saves
 // or tests it, kept under `destinations.v1.<resource>`; the adoption and staleness outcomes; and `screenOwned`, which
@@ -35,6 +36,11 @@ export interface OwnerDestinationsDeps {
   ports: () => ReadonlySet<number>;
   clock: Clock;
   resolveTimeoutMs?: number;
+  /**
+   * Where the destinations whose record could not be removed when it had to stop standing are kept across restarts
+   * (`void`; infra/destination-tombstones.ts). None: in memory only.
+   */
+  tombstones?: DestinationTombstones;
 }
 
 /** Where a destination stands for its config now. */
@@ -78,7 +84,9 @@ export class OwnerDestinations {
    */
   private readonly generations = new Map<string, number>();
 
-  constructor(private readonly deps: OwnerDestinationsDeps) {}
+  constructor(private readonly deps: OwnerDestinationsDeps) {
+    try { for (const resource of deps.tombstones?.list() ?? []) this.voided.add(resource); } catch { /* none readable: none */ }
+  }
 
   /** A destination classified now, as a save or a test does; nothing kept (a test of an unsaved draft uses it for its one call). */
   async classify(host: string, port: number): Promise<Classification> {
@@ -160,7 +168,7 @@ export class OwnerDestinations {
   state(destination: Destination): DestinationState {
     // Its record's removal failed (the store refused it): never read as standing; its removal tried again here.
     if (this.voided.has(destination.resource)) {
-      try { this.deps.kv.delete(destinationKey(destination.resource)); this.voided.delete(destination.resource); } catch { /* tried again at the next read */ }
+      try { this.deps.kv.delete(destinationKey(destination.resource)); this.unvoid(destination.resource); } catch { /* tried again at the next read */ }
       return { state: "unclassified" };
     }
     const record = this.read(destination.resource);
@@ -210,7 +218,12 @@ export class OwnerDestinations {
   forget(resource: string): void {
     this.bump(resource);
     this.moved.delete(resource);
-    try { this.deps.kv.delete(destinationKey(resource)); this.voided.delete(resource); } catch (error) { this.voided.add(resource); throw error; }
+    try { this.deps.kv.delete(destinationKey(resource)); this.unvoid(resource); } catch (error) {
+      this.voided.add(resource);
+      // Kept past a restart too, beside the database: never read as standing until the removal lands.
+      try { this.deps.tombstones?.add(resource); } catch { /* kept in memory alone */ }
+      throw error;
+    }
   }
 
   /**
@@ -220,6 +233,12 @@ export class OwnerDestinations {
    */
   void(resource: string): boolean {
     try { this.forget(resource); return true; } catch { return false; }
+  }
+
+  /** A destination's record stands again for what it says (written, or removed): no longer voided, here or in its tombstone. */
+  private unvoid(resource: string): void {
+    if (!this.voided.delete(resource)) return;
+    try { this.deps.tombstones?.remove(resource); } catch { /* a tombstone left reads as unclassified until the next removal: never wider */ }
   }
 
   private generation(resource: string): number {
@@ -267,7 +286,7 @@ export class OwnerDestinations {
   /** Keeps a record that reads back as written (its schema, its host); false, keeping nothing, for one that would not. */
   private write(record: DestinationRecord): boolean {
     const parsed = destinationRecordSchema.safeParse(record);
-    if (parsed.success) { this.deps.kv.set(destinationKey(record.resource), JSON.stringify(parsed.data)); this.voided.delete(record.resource); }
+    if (parsed.success) { this.deps.kv.set(destinationKey(record.resource), JSON.stringify(parsed.data)); this.unvoid(record.resource); }
     return parsed.success;
   }
 

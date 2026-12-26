@@ -286,3 +286,33 @@ test("the deadline covers the body too: one that ignores the abort is cancelled 
   expect(Date.now() - started).toBeLessThan(400);
   expect(cancelled).toBe(true);
 });
+
+test("a record whose removal the store refused stays not standing across a restart: its tombstone beside the database (P5.5)", async () => {
+  const { fileTombstones, destinationTombstonesFile } = await import("../../src/infra/destination-tombstones");
+  const { tempDir } = await import("../helpers");
+  const rows = new Map<string, string>();
+  let failing = false;
+  const kv = { get: (key: string) => rows.get(key), keysWithPrefix: (prefix: string) => [...rows.keys()].filter((key) => key.startsWith(prefix)), set: (key: string, value: string) => { if (failing) throw new Error("disk full"); rows.set(key, value); }, delete: (key: string) => { if (failing) throw new Error("disk full"); rows.delete(key); } };
+  const file = destinationTombstonesFile(tempDir());
+  const table: Record<string, string[]> = { "grafana.lan": ["192.168.1.20"] };
+  const start = () => new OwnerDestinations({ kv, resolve: async (host) => table[host]!, own: () => OWN, ports: () => new Set(), clock: fakeClock(), tombstones: fileTombstones(file) });
+  const destination = { resource: "inbox:home/graf", host: "grafana.lan", port: 3000 };
+  const first = start();
+  await first.save(destination);
+  failing = true;
+  expect(first.void(destination.resource)).toBe(false);
+  expect(first.state(destination)).toEqual({ state: "unclassified" });
+  // A restart before the removal lands: the old record (same host and port) is still in the store, never standing.
+  const restarted = start();
+  expect(rows.get("destinations.v1.inbox:home/graf")).toContain("192.168.1.20");
+  expect(restarted.state(destination)).toEqual({ state: "unclassified" });
+  expect(await restarted.screen(destination)).toEqual({ refused: "grafana.lan: waiting for its address" });
+  // The store back: the next read removes the record and the tombstone; a new save stands.
+  failing = false;
+  expect(restarted.state(destination)).toEqual({ state: "unclassified" });
+  expect(rows.has("destinations.v1.inbox:home/graf")).toBe(false);
+  expect(fileTombstones(file).list()).toEqual([]);
+  table["grafana.lan"] = ["192.168.1.21"];
+  await restarted.save(destination);
+  expect(start().state(destination)).toMatchObject({ state: "classified", record: { addresses: ["192.168.1.21"] } });
+});
