@@ -349,3 +349,15 @@ test("records that can't be read as an account is added decide nothing either: n
   expect(k.service.accounts.get("work")).toEqual(["acct-1", "acct-2", "acct-3"]);
   k.accounts.stop();
 });
+
+test("a locked read that fails once is tried again before anything is decided: the add goes through when the next one reads", async () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    let reads = 0;
+    const k = kit({ houses: store.sourceHouses, houseExists: async () => { reads++; if (reads === 1) throw new Error("being saved"); return true; } });
+    expect(await k.accounts.connect("vault", "work", { fields: { name: "acct-3", secret: SECRET } })).toEqual({ account: "acct-3", label: "Vault acct-3" });
+    expect(reads).toBe(2);
+    expect(k.service.disconnects).toEqual([]);
+    k.accounts.stop();
+  } finally { store.close(); }
+});
