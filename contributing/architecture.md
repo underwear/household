@@ -440,13 +440,13 @@ one found in an ordinary wire is stripped). A kept placement (its harness failed
 when the bot's settings no longer turn them on (`withdrawnKeyUse`, from the same manifest facts, no driver asked); a
 widening waits for a working harness. The grant's words name those hosts apart, with the setting that turns them on.
 A bundled plugin whose id an older Household left to local plugins declares the release it shipped in
-(`BundledPlugin.since`; p6-design.md, "legacy section of a newly bundled id, SIMPLIFIED", `app/plugin-inherited.ts`).
-While a non-override local record of its id is installed, or the records can't be read, it runs at its default, its
-section is never read and every write to it is refused (`PluginHost.legacyBlocked`). Otherwise, the first start that
-doesn't find its id in the marker (`plugins.bundled-seen.v1`) deletes a section there (a removed local plugin's), clears
-that id's crash history (`StartMarker.forget`) and writes the marker; from then on the section is the owner's. An
-offline `house plugin disable` before that is refused; `house images` and `house doctor` decide as the daemon does
-(`sectionIgnored`). The plugin host checks both (`core/harness-contract.ts`:
+(`BundledPlugin.since`; p6-design.md, "legacy section, FINAL", `app/plugin-inherited.ts`). It is an ordinary bundled
+plugin, its `plugins.<id>` section read as its own, except while a non-override local record of its id is installed or
+the records can't be read: then it is not started (`PluginHost.legacyBlocked`, failed with words that name the way out,
+`house plugin remove <id>`), every write to its section is refused with the same words, and nothing is written or
+cleared (no marker, no breaker reset). The CLI's offline reads and writes, `house doctor` and `house images` decide alike
+(`legacyBlocks`, which reads the records read-only and never migrates the database).
+The plugin host checks both (`core/harness-contract.ts`:
 every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
 that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one
 placeholder per kind and use, a source use's literal the same for every account; no key-env name that says where
