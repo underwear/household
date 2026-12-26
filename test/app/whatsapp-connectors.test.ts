@@ -15,7 +15,10 @@ import { expectOlderReadersBindNoBot, recordedBindings, restartedBots, unmarked 
 const caller = { house: "home", pet: "alice" };
 const ME = { jid: "34600111222@s.whatsapp.net", phone: "34600111222", name: "Igor" };
 interface Fake { options: WhatsAppClientOptions; sent: { chat: string; text?: string; file?: string; emoji?: string; quoted?: string; sender?: string }[]; ended: boolean; loggedOut: boolean; codes: string[] }
+/** Household's records of who uses each connection: usable unless `records.usable` is set false (they can't be read). */
+const records = { usable: true };
 function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
+  records.usable = true;
   /** Run as a number is looked up with WhatsApp (a test's moment between that and the send). */
   const hooks: { resolving?: () => void } = {};
   const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }, { name: "worker", sideworker: { parent: "alice", cwd: "/" } }, { name: "scout", scout: {} as any }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
@@ -40,7 +43,9 @@ function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   const files = { read: async () => new Uint8Array([9]), save: async (_c: unknown, name: string, bytes: Uint8Array) => { saved.push({ name, bytes }); return `inbox/${name}`; } };
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new WhatsAppConnectors(store, { data: store.whatsapp, files, writes, factory, incarnation: (c) => lives.get(c.pet), gate, bindings: recordedBindings(store, (_house, pet) => lives.get(pet)) });
+  const kept = recordedBindings(store, (_house, pet) => lives.get(pet));
+  const bindings = Object.create(kept, { usable: { value: () => records.usable && kept.usable() } }) as typeof kept;
+  const service = new WhatsAppConnectors(store, { data: store.whatsapp, files, writes, factory, incarnation: (c) => lives.get(c.pet), gate, bindings });
   service.setHouses([house, { ...house, name: "other" }]);
   /** Pairs a phone: the pairing's client shows a QR, then the phone approves it. */
   const connect = async (input: Record<string, unknown> = {}, me = ME) => {
@@ -178,6 +183,30 @@ test("a bot disabled, held back and enabled again keeps its binding through ever
   s.service.setHouses([s.house, { ...s.house, name: "other" }]);
   expect(bound()).toEqual([]);
   expect(s.service.accounts(caller)).toEqual([]);
+});
+
+test("while Household's records can't be read: no device is linked at a reload, a linked one's events change nothing (no throw, no keys cleared), every call says why; readable again, all of it resumes", async () => {
+  const s = setup();
+  const { id, client } = await s.connect({ writePolicy: "auto" });
+  s.store.whatsapp.authSet(client.options.auth, [["creds", "kept"]]);
+  const list = s.store.get("house.connectors.whatsapp.v1");
+  records.usable = false;
+  // Its events: the identity again, and WhatsApp unlinking it: nothing thrown, nothing half applied.
+  expect(() => client.options.events.open({ ...ME, name: "Renamed" })).not.toThrow();
+  expect(() => client.options.events.loggedOut()).not.toThrow();
+  expect(s.store.get("house.connectors.whatsapp.v1")).toBe(list);
+  expect(s.store.whatsapp.authGet(client.options.auth, "creds")).toBe("kept");
+  // A reload links no device (its events would write the list), and leaves the list alone.
+  const clients = s.clients.length;
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  expect(s.clients.length).toBe(clients);
+  expect(s.store.get("house.connectors.whatsapp.v1")).toBe(list);
+  await expect(s.service.request(caller, id, "chats.list", {})).rejects.toThrow("Household's connector records can't be read now");
+  expect(() => s.service.accounts(caller)).toThrow("Household's connector records can't be read now");
+  records.usable = true;
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  expect(await s.service.request(caller, id, "chats.list", {})).toMatchObject({ trust: "external" });
+  s.service.stop();
 });
 
 test("WhatsApp unlinking the device marks it for pairing again and cuts bots off", async () => {

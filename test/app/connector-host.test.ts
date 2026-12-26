@@ -88,10 +88,10 @@ test("idempotent: the next start finds every entry fail-closed with the mark and
   s.bindings.adopt(s.store, LISTS, HOUSES);
   const list = s.store.get(legacyConnectorKey("google")), rows = s.store.connectorBindings.list();
   const { report } = s.start();
-  expect(report).toEqual({ adopted: [], removed: [], unreadable: [] });
+  expect(report).toEqual({ adopted: [], removed: [], unreadable: [], left: [] });
   expect([s.store.get(legacyConnectorKey("google")), s.store.connectorBindings.list()]).toEqual([list, rows]);
   // And adopting twice in one run takes nothing in twice.
-  expect(s.bindings.adopt(s.store, LISTS, HOUSES)).toEqual({ adopted: [{ provider: "google", house: "work", connection: "g1", account: "me@example.org" }], removed: [], unreadable: [] });
+  expect(s.bindings.adopt(s.store, LISTS, HOUSES)).toEqual({ adopted: [{ provider: "google", house: "work", connection: "g1", account: "me@example.org" }], removed: [], unreadable: [], left: [] });
 });
 
 test("re-adoption (§7.3): an untouched entry keeps the records' binding; any other binding fields are the owner's latest choice, taken in and closed again; a connection gone loses its binding; a new one gets one", () => {
@@ -197,7 +197,7 @@ test("a list that can't be read changes nothing (nothing deleted, kept verbatim 
   }
   // Readable again: its copy aside (tokens among them) goes.
   s.store.set(legacyConnectorKey("google"), readable);
-  expect(s.start().report).toEqual({ adopted: [], removed: [], unreadable: [] });
+  expect(s.start().report).toEqual({ adopted: [], removed: [], unreadable: [], left: [] });
   expect(s.store.get(UNREADABLE_CONNECTORS_KEY)).toBeUndefined();
   expect(s.row("google", "g1")).toBeDefined();
   // Missing: every Slack connection disconnected there.

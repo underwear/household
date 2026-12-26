@@ -14,7 +14,7 @@ import type { McpTool } from "../infra/mcp-server";
 import { storableName } from "../infra/pet-inbox";
 import type { ToolProvider } from "./agent-routes";
 import { APPROVAL_CAPS, NOT_WHAT_WAS_SHOWN } from "./approvals";
-import type { ConnectorBindings } from "./connector-host";
+import { BINDINGS_UNAVAILABLE, type ConnectorBindings } from "./connector-host";
 import type { ConnectorWrites, DurableWrite } from "./connector-writes";
 import type { Connector, ConnectorFiles, ConnectorRoutes } from "./connectors";
 import type { PluginConnectorKind, RunEnd } from "./plugin-host";
@@ -540,7 +540,16 @@ export class PluginConnectors {
     ];
   }
 
+  /**
+   * Fail-closed with its cause: while Household's records of who uses each connection can't be read (or weren't taken in
+   * yet), every bot's call is refused in doctor's words, never as if its bot were not bound.
+   */
+  private recordsReadable(): void {
+    if (!this.deps.bindings.usable()) throw new HouseholdError(BINDINGS_UNAVAILABLE);
+  }
+
   private accountsFor(kind: string, caller: PetIdentity) {
+    this.recordsReadable();
     return this.usableConnections(kind, caller).map((view) => {
       const access = this.deps.bindings.policy(kind, caller.house, view.id);
       return { id: view.id, account: view.account, services: view.services, writable: access === "disabled" ? [] : view.writable, access, ...(view.needsReconnect ? { needsReconnect: true } : {}) };
@@ -568,7 +577,8 @@ export class PluginConnectors {
     const me = pets.find((pet) => pet.name === caller.pet);
     const bot = me ? connectorOwner(me, pets) : undefined;
     if (!me || bot === undefined || this.deps.gate.revoked(caller)) throw new HouseholdError("Connectors aren't available to you");
-    // 2. The binding: its bot at its live incarnation.
+    // 2. The binding: its bot at its live incarnation (Household's records read; else refused, saying why).
+    this.recordsReadable();
     if (!this.usable(kind, caller, connection)) throw new HouseholdError(`${label} connection unavailable to this bot`);
     // 3. The operation, and its parameters parsed strictly.
     const spec = found.described.operations.find((each) => each.id === operation);

@@ -17,7 +17,7 @@ import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
 import { connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
-import type { ConnectorBindings } from "./connector-host";
+import { BINDINGS_UNAVAILABLE, type ConnectorBindings } from "./connector-host";
 
 const KEY = "house.connectors.mail.v1";
 const MAX_ATTACHMENT = 25 * 1024 * 1024, APPROVAL_MS = 10 * 60_000;
@@ -153,11 +153,15 @@ export class MailConnectors {
   available(caller: PetIdentity) { return !this.gate?.revoked(caller) && !this.stopped && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
   private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && !this.stopped && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), this.bots(c), caller.pet); }
+  /** Household's records of who uses each connection read and taken in: else every bot's call is refused, saying why. */
+  private recordsReadable() { if (!this.bindings.usable()) throw new HouseholdError(BINDINGS_UNAVAILABLE); }
   accounts(caller: PetIdentity) {
+    this.recordsReadable();
     return this.connections().filter(c => this.usable(caller, c)).map(c => { const grant = this.grantOf(c); return { id: c.id, title: c.title, email: c.email, sendPolicy: grant.sendPolicy, writePolicy: grant.writePolicy, allowManage: grant.allowManage, draftsFolder: c.draftsFolder, trashFolder: c.trashFolder }; });
   }
   catalog(caller: PetIdentity) { const accounts = this.accounts(caller); return accounts.length ? mailCatalog(accounts.some(c => c.allowManage && mailWritePolicy(c) !== "disabled")) : []; }
   private allowed(caller: PetIdentity, id: string, manage = false) {
+    this.recordsReadable();
     const c = this.connections().find(c => c.id === id && this.usable(caller, c));
     if (!c) throw new HouseholdError("Mail connection unavailable to this bot");
     if (manage && (!this.grantOf(c).allowManage || this.grantOf(c).writePolicy === "disabled")) throw new HouseholdError("Mailbox changes are disabled for this connection");
@@ -235,7 +239,10 @@ export class MailConnectors {
     const lost = all.filter(c => !kept.includes(c) || callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), this.bots(c)));
     this.houses = structuredClone(houses);
     for (const c of lost) this.abort(c.id);
-    this.write(kept);
+    // Until Household's records can be read and took the older Households' lists in, the list is theirs (its entries may
+    // name bots): left as it is, never written (the guard would refuse it, and the reload with it); a removed
+    // workspace's connections go at the first reload after.
+    if (this.bindings.usable()) this.write(kept);
     for (const r of this.records()) if ((r.state === "preparing" || r.state === "pending") && !this.available({ house: r.house, pet: r.agent })) this.withdraw(r.id, "The requesting bot is no longer available.");
   }
   /** A workspace's connections, and its emails (those under way first, then the newest; at most 100), as their records say. */
