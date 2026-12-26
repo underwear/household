@@ -91,6 +91,19 @@ test("a plugin harness whose environment sets what it may not is degraded, and n
   }
 }, 30_000);
 
+test("a plugin harness whose key kind holds a literal shaped like a key of core's harnesses fails at describe; the other bots run", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false, input: "", screen: "READY" });
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), echoBundled({ describe: (described) => ({ ...described, keys: [{ ...described.keys[0]!, env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_MODE_X: "sk-ant-api03-abc" } }] }) })] } });
+  try {
+    const status = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
+    expect(status.plugins).toEqual([{ id: "echo", label: "Echo", state: "failed", reason: expect.stringContaining("its key kind 1: its env's ECHO_MODE_X looks like a key or a token, which a fixed literal may not") }]);
+    expect(f.runtime.containers.get(SIBLING_VM)?.state).toBe("running");
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
 test("with its plugin off, a bot added on the harness, or another switched to it, leaves the off bot's lines in household.yaml as they were", async () => {
   const f = await householdFixture();
   f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false, input: "", screen: "READY" });

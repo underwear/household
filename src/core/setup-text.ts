@@ -33,6 +33,26 @@ export const guideLine = (max: number) => setupLine(max).refine((value) => {
   return !/(?:^|[\s(])(?!https:)[a-z][a-z0-9+.-]*:\/\//i.test(value) && !/javascript:/i.test(value);
 }, "may link only to https pages ([text](https://…))");
 
+/** A dotted word that reads as a host (`example.com`, `api.x.io`): messengers make one a link. */
+const HOST_LIKE = /[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])/;
+
+/**
+ * Where a key of a harness's kind comes from (`HarnessKeyKind.help`, p6-design.md A.4): a few words on one line, at most
+ * 80, with inline code spans only (balanced backticks). No link, no bold, no `<` or `>`, no scheme, and outside its code
+ * spans no dotted host-like word: a key's problem can reach a chat as text, where Slack and Telegram link a bare domain.
+ */
+export const keyHelpLine = setupLine(80)
+  .refine((value) => (value.match(/`/g)?.length ?? 0) % 2 === 0, "has its inline code (`…`) closed")
+  .refine((value) => !/\]\(|\*\*|[<>]|:\/\/|javascript:/i.test(value), "is plain words with inline code (`…`): no link, bold, HTML or address")
+  .refine((value) => !HOST_LIKE.test(value.replace(/`[^`]*`/g, " ")), "names no host outside inline code (`…`): a chat would make it a link");
+
+/** `value` as a key kind's `help`, or why not. */
+export function keyHelp(value: unknown, where: string): { help: string } | { problem: string } {
+  const result = keyHelpLine.safeParse(value);
+  const problem = problemOf(result, where);
+  return problem ? { problem } : { help: result.data as string };
+}
+
 /** What setup offers for one provider of a harness (`ProviderSetup`), as a plugin may declare it. */
 export const providerSetupSchema = z.strictObject({
   provider: z.string().regex(/^[a-z][a-z0-9-]{1,30}$/),

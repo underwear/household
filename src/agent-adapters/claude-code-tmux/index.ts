@@ -1,4 +1,4 @@
-import type { AgentAdapter, CommitGuard, Exec, KeyKindSpec, ScreenChoice, ScreenDialog, SendResult, SourceUse, SubmissionWait } from "../../core/agent";
+import { keyProblemOf, type AgentAdapter, type CommitGuard, type Exec, type KeyKindSpec, type ScreenChoice, type ScreenDialog, type SendResult, type SourceUse, type SubmissionWait } from "../../core/agent";
 import { HOME } from "./actions";
 import { SIGNIN_MARKER, SIGNIN_SCOPES } from "./signin";
 import { readAnthropicAllowance } from "./allowance";
@@ -29,7 +29,7 @@ const BEARER = { header: "authorization", prefix: "Bearer " };
  * or an API key. A sign-in Household holds is `SIGNIN_USE`.
  */
 const KEY_KINDS: KeyKindSpec[] = [
-  { provider: "anthropic", kind: "subscription", match: { prefix: "sk-ant-oat" }, env: { CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN }, wire: [{ target: ANTHROPIC, ...BEARER }] },
+  { provider: "anthropic", kind: "subscription", match: { prefix: "sk-ant-oat" }, env: { CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN }, wire: [{ target: ANTHROPIC, ...BEARER }], help: "from `claude setup-token`" },
   { provider: "anthropic", kind: "API key", match: { prefix: "sk-ant-api" }, env: { ANTHROPIC_API_KEY: PLACEHOLDER_API_KEY }, wire: [{ target: ANTHROPIC, header: "x-api-key", prefix: "" }] },
 ];
 
@@ -513,7 +513,7 @@ export const claudeCodeTmux: AgentAdapter = {
   providers: ["anthropic"],
   keys: KEY_KINDS,
   accepts: [SIGNIN_USE],
-  keyProblem: "not an Anthropic key: a Household sign-in (`house key signin claude-signin <name>`), a subscription token (sk-ant-oat01-…, from `claude setup-token`) or an API key (sk-ant-api03-…)",
+  keyProblem: keyProblemOf({ label: "Claude Code", keys: KEY_KINDS }, [{ source: SIGNIN_USE.source, label: SIGNIN_MARKER.label }]),
   reservedEnv: ["ANTHROPIC_", "CLAUDE_"],
   // Both as core compares them: the envelope's content is compared the same way (trimmed: the rest is normalized).
   sameSubmission: (typed, accepted) => { const paste = PASTE_ENVELOPE.exec(accepted); return paste !== null && typed === paste[3]!.trim(); },

@@ -158,7 +158,9 @@ export interface HarnessWire { target: string; header: "authorization" | "x-api-
 
 /**
  * A literal credential a harness runs on, told by the shape of its value (core matches it): what people call it, the
- * placeholders its bot holds instead (each containing `household`), and where the gateway puts the real value.
+ * placeholders its bot holds instead (each containing `household`) and fixed literals beside them, and where the
+ * gateway puts the real value. Every name of its `env` starts with one of its manifest's `reservedEnv` prefixes or with
+ * `HOUSEHOLD_`; a literal never under a name that reads as a key, a token or an endpoint, and never looking like a key.
  */
 export interface HarnessKeyKind {
   /** One of its manifest's `providers`. */
@@ -168,9 +170,17 @@ export interface HarnessKeyKind {
   match: { prefix: string; minLength?: number; maxLength?: number };
   env: Readonly<Record<string, string>>;
   wire: readonly HarnessWire[];
+  /**
+   * Where such a key comes from, in a few words (at most 80): plain text with inline code (`claude setup-token`), no
+   * link, no markup, no host name outside code. Core puts it into the key's problem after the prefix.
+   */
+  help?: string;
 }
 
-/** How a harness runs on the sign-ins of a credential source Household has (by its id), whose tokens core keeps. */
+/**
+ * How a harness runs on the sign-ins of a credential source Household has (by its id), whose tokens core keeps. Its
+ * `env` follows a key kind's rules; a fixed literal in it is what it gives for every account, never the account.
+ */
 export interface HarnessSourceUse {
   source: string;
   kind: string;

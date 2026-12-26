@@ -37,6 +37,12 @@ const PROXY = /(?:^|_)PROXY$/i;
  */
 const CREDENTIAL_OR_ENDPOINT = /(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|AUTH_HEADER|BASE_URL|API_BASE|API_URL|ENDPOINT)$/i;
 
+/**
+ * Whether `name` reads as a credential or an endpoint (`CREDENTIAL_OR_ENDPOINT`): what a harness's `env` may not set,
+ * and what a key kind's or source use's env holds only as a placeholder, never as a fixed literal (p6-design.md A.1).
+ */
+export const credentialOrEndpointName = (name: string): boolean => CREDENTIAL_OR_ENDPOINT.test(name);
+
 const isPlainMap = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
 
 /**
@@ -54,7 +60,7 @@ export const coreVariable = (name: string): boolean => PROXY.test(name) || name 
 export interface HarnessEnvRules {
   /** The names core sets in every launch beside the harness (its tools' and skills' variables): never the harness's. */
   coreNames: ReadonlySet<string>;
-  /** The names of the placeholders of every key kind and source use the harness declares: core sets them, after. */
+  /** The names of every key kind's and source use's variables (placeholders and fixed literals): core sets them, after. */
   keyNames: ReadonlySet<string>;
 }
 
@@ -76,8 +82,8 @@ export function harnessEnvProblem(env: unknown, rules: HarnessEnvRules): string 
     if (value.includes("\0")) return `its environment sets ${name} to text with a NUL character`;
     if (PROXY.test(name)) return `its environment sets ${name}, and where its bots' traffic goes is Household's alone (through its gateway)`;
     if (name === RELAY_TOKEN_VARIABLE || rules.coreNames.has(name)) return `its environment sets ${name}, which Household sets itself`;
-    if (rules.keyNames.has(name)) return `its environment sets ${name}, the placeholder of one of its keys, which Household sets itself from the key the bot runs on`;
-    if (CREDENTIAL_OR_ENDPOINT.test(name)) return `its environment sets ${name}, which reads as a key, a token or where requests go: a harness's keys reach its bots only as Household's placeholders, through the kinds it declares`;
+    if (rules.keyNames.has(name)) return `its environment sets ${name}, a variable of one of its keys (a placeholder, or a fixed literal), which Household sets itself from the key the bot runs on`;
+    if (credentialOrEndpointName(name)) return `its environment sets ${name}, which reads as a key, a token or where requests go: a harness's keys reach its bots only as Household's placeholders, through the kinds it declares`;
     bytes += encoder.encode(name).length + encoder.encode(value).length;
     if (bytes > HARNESS_ENV_MAX_BYTES) return `its environment is larger than ${HARNESS_ENV_MAX_BYTES / 1024} KiB`;
   }

@@ -40,8 +40,8 @@ import type { BotDataHook } from "./bot-data";
 import type { BotReservations } from "./bot-reservations";
 import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
-import type { AgentAdapter, SubscriptionMarker } from "../core/agent";
-import { describedHarnessProblem } from "../core/harness-contract";
+import type { AgentAdapter, KeyKindSpec, SubscriptionMarker } from "../core/agent";
+import { declaredKeyEnv, describedHarnessProblem, type DeclaredKeyEnv } from "../core/harness-contract";
 import type { HarnessDriver } from "../core/plugin";
 import type { InstalledHarness } from "./agents";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
@@ -338,8 +338,8 @@ interface Entry {
   sectionWarning?: string;
   /** Its connector operations' parameters as JSON Schema, by kind and operation, made as `describe`'s copy was. */
   connectorSchemas?: Map<string, Map<string, unknown>>;
-  /** Each harness's placeholder names as its describe's check found them (a source use's `env` is asked once, there). */
-  harnessKeyNames?: Map<string, Set<string>>;
+  /** Each harness's key env (its names, its source uses' literals) as its describe's check found it (a source use's `env` is asked once, there). */
+  harnessKeyEnv?: Map<string, DeclaredKeyEnv>;
 }
 
 interface Activation {
@@ -502,6 +502,11 @@ export interface PluginHostDeps {
   keptHarnessNames?(): Iterable<string>;
   /** The credential sources a harness may run on the sign-ins of, by id, each with its keys' marker (core's today). */
   harnessSources?(): ReadonlyMap<string, SubscriptionMarker>;
+  /**
+   * The shapes of core's harnesses' key kinds (`KeyKindSpec.match`): a plugin harness's fixed key-env literals may look
+   * like none of them, nor like another plugin's (p6-design.md A.1).
+   */
+  coreKeyShapes?(): readonly KeyKindSpec["match"][];
   /** How long a harness driver's call may go on with none of its commands running (`DRIVER_BOUNDS` by default; tests shorten it). */
   harnessBounds?: Partial<DriverBounds>;
   /**
@@ -1572,16 +1577,21 @@ export class PluginHost {
     if (harnesses !== undefined && !Array.isArray(harnesses)) return "its harnesses must be a list";
     const harnessList = (harnesses ?? []) as unknown[];
     if (!sameSet(harnessList.map((harness) => (harness as { name?: unknown } | null)?.name as string), (manifest.provides.harnesses ?? []).map((harness) => harness.name))) return "the harnesses it describes are not the ones its manifest provides";
-    const sources = new Set(this.deps.harnessSources?.().keys() ?? []);
-    const keyNames = new Map<string, Set<string>>();
+    const markers = this.deps.harnessSources?.() ?? new Map<string, SubscriptionMarker>();
+    const sources = new Set(markers.keys());
+    // What its literals may not look like: every installed harness's key kinds (core's, and the plugins' described now),
+    // and the sources' markers.
+    const otherKinds = [...this.entries.values()].filter((other) => other.id !== entry.id).flatMap((other) => (other.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : [])));
+    const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...otherKinds], markers: [...markers.values()].map((marker) => marker.prefix) };
+    const keyEnv = new Map<string, DeclaredKeyEnv>();
     for (const harness of harnessList) {
       const declared = manifest.provides.harnesses!.find((each) => each.name === (harness as { name: string }).name)!;
-      const names = new Set<string>();
-      const problem = describedHarnessProblem(harness, declared, sources, names);
+      const found = declaredKeyEnv();
+      const problem = describedHarnessProblem(harness, declared, sources, found, known);
       if (problem) return problem;
-      keyNames.set(declared.name, names);
+      keyEnv.set(declared.name, found);
     }
-    entry.harnessKeyNames = keyNames;
+    entry.harnessKeyEnv = keyEnv;
     const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest && !other.clashed).map((other) => other.manifest!);
     const clash = this.nameClash(manifest, others);
     if (clash) entry.clashed = true;
@@ -2790,9 +2800,9 @@ export class PluginHost {
     for (const described of entry.described?.harnesses ?? []) {
       const driver = (activation.contributions.harnesses ?? []).find((each) => each.name === described.name) as HarnessDriver | undefined;
       const declared = entry.manifest?.provides.harnesses?.find((each) => each.name === described.name);
-      const keyNames = entry.harnessKeyNames?.get(described.name);
+      const keyEnv = entry.harnessKeyEnv?.get(described.name);
       if (!driver) return { problem: `its harness ${described.name} has no driver` };
-      if (!declared || !keyNames) return { problem: `its harness ${described.name} is not declared in its manifest` };
+      if (!declared || !keyEnv) return { problem: `its harness ${described.name} is not declared in its manifest` };
       const context = this.imageContextOf(entry, described.name);
       if (typeof context !== "string") return context;
       try {
@@ -2805,7 +2815,7 @@ export class PluginHost {
           onEnd: (fn) => gen.onEnd(fn),
           generation: gen.id,
           ...(this.deps.harnessBounds ? { bounds: this.deps.harnessBounds } : {}),
-        }, context, (source) => markers.get(source), keyNames));
+        }, context, (source) => markers.get(source), keyEnv));
       } catch (error) {
         return { problem: error instanceof HouseholdError ? error.message : this.failureWords(entry, `making its harness ${described.name}`, error) };
       }

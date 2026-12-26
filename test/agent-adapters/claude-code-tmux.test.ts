@@ -63,7 +63,7 @@ test("provisioning: CA trust in env; the key's placeholder by its kind, the real
     wire: [{ target: anthropic, header: "x-api-key", prefix: "" }],
   });
   const unknown = keyUse(claudeCodeTmux, "anthropic", "hunter2-not-a-key");
-  expect(unknown).toEqual({ problem: expect.stringContaining("not an Anthropic key") });
+  expect(unknown).toEqual({ problem: expect.stringContaining("not a key Claude Code runs on") });
   expect(JSON.stringify(unknown)).not.toContain("hunter2"); // never repeats the value
   expect(keyUse(claudeCodeTmux, "openai", "sk-x")).toEqual({ problem: "claude-code-tmux runs on anthropic keys, not openai" });
   // claude's question about an API key counts as a dialog on screen (should it come anyway).

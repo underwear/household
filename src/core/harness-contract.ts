@@ -1,15 +1,15 @@
 import { z } from "zod";
-import type { AgentModel, CallRecord, KeyKindSpec, ScreenChoice, ScreenDialog, SendResult, SourceUse, Wire } from "./agent";
+import { fitsKeyShape, type AgentModel, type CallRecord, type KeyKindSpec, type ScreenChoice, type ScreenDialog, type SendResult, type SourceUse, type Wire } from "./agent";
 import type { AgentEvent } from "./agent-events";
 import type { Allowance } from "./allowance";
 import { DIALOG_LIMITS, type DialogQuestion } from "./dialog";
 import { HouseholdError } from "./errors";
-import { coreVariable, HARNESS_ENV_NAME } from "./harness-env";
+import { coreVariable, credentialOrEndpointName, HARNESS_ENV_NAME } from "./harness-env";
 import type { Endpoint } from "./network-policy";
 import { parseOutboundEntry } from "./outbound";
 import type { DescribedHarness, HarnessWire } from "./plugin";
 import type { ManifestHarness } from "./plugin-manifest";
-import { providerSetups } from "./setup-text";
+import { keyHelp, providerSetups } from "./setup-text";
 
 /*
  * The harness contract's checks (p6-design.md §2.2–§2.4): what a plugin's `describe` gives of a harness, against its
@@ -46,18 +46,54 @@ function targetOf(text: unknown): Endpoint | undefined {
 }
 const formatTarget = (target: Endpoint) => (target.port === 443 ? target.host : `${target.host}:${target.port}`);
 
-/** Why `env` (a key kind's, or a source use's for an account) is no set of placeholders, or undefined. */
-export function placeholdersProblem(env: unknown, account?: string): string | undefined {
+/** Where a key variable's name must start besides a harness's own `reservedEnv` prefixes: Household's, which no secret takes. */
+const HOUSEHOLD_PREFIX = "HOUSEHOLD_";
+/** A fixed literal of a key's env: short printable ASCII. */
+const LITERAL = /^[\x20-\x7e]{1,256}$/;
+/** A run that reads as a token or an encoded secret: a fixed literal holds none. */
+const TOKEN_RUN = /[A-Za-z0-9_+/=-]{24,}/;
+
+/**
+ * What a key's env is checked against beyond its names' syntax (p6-design.md A.1): where its names may start, and what
+ * a fixed literal may not look like.
+ */
+export interface KeyEnvRules {
+  /** The harness's own `reservedEnv` prefixes (its manifest's): every key-env name starts with one, or with `HOUSEHOLD_`. */
+  prefixes: readonly string[];
+  /** The shapes of every installed harness's key kinds (its own included): a literal fits none. */
+  kinds: readonly KeyKindSpec["match"][];
+  /** The marker prefixes of the credential sources Household has: a literal starts with none. */
+  markers: readonly string[];
+}
+
+/** A key's env value is a placeholder: it holds `household` (any case), or, for a source use, the account. */
+const isPlaceholder = (value: string, account?: string) => /household/i.test(value) || (account !== undefined && value.includes(account));
+
+/**
+ * Why `env` (a key kind's, or a source use's for `account`) is not a key's env, or undefined; `literals` gets its fixed
+ * literals, by name. Each value is a placeholder, or a fixed literal: under a name that reads as no key, token or
+ * endpoint, short printable ASCII, and looking like no key (no installed kind's shape, no marker, no token-like run).
+ * Every name starts with one of the harness's own prefixes or `HOUSEHOLD_`; at least one value holds `household` (else
+ * the key goes nowhere). Values are plugin text, never the owner's: no check here can misfire on what an owner typed.
+ */
+export function keyEnvProblem(env: unknown, rules: KeyEnvRules, account?: string, literals?: Map<string, string>): string | undefined {
   if (!isRecord(env)) return "its env is not a map of variables";
   const entries = Object.entries(env);
   if (entries.length === 0 || entries.length > 8) return "its env names 1 to 8 variables";
   for (const [name, value] of entries) {
     if (!HARNESS_ENV_NAME.test(name)) return "its env names a variable whose name is none";
     if (coreVariable(name)) return `its env names ${name}, which Household sets itself (or which steers its bots' traffic)`;
+    // Key env is merged after a workspace's secrets: a name a secret could take would quietly replace its placeholder.
+    if (!name.startsWith(HOUSEHOLD_PREFIX) && !rules.prefixes.some((prefix) => name.startsWith(prefix))) return `its env names ${name}, which starts with none of its manifest's reservedEnv prefixes${rules.prefixes.length ? ` (${rules.prefixes.join(", ")})` : ""} nor ${HOUSEHOLD_PREFIX}: a workspace secret could take that name`;
     if (typeof value !== "string" || value.length === 0 || value.length > 4096 || UNPRINTABLE.test(value)) return `its env's ${name} is not printable text of at most 4096 characters`;
-    // A placeholder says whose it is; one of a source use may be the account itself (no secret).
-    if (!/household/i.test(value) && !(account !== undefined && value.includes(account))) return `its env's ${name} is no placeholder: each holds the word household (a key's value never goes into a bot)`;
+    if (isPlaceholder(value, account)) continue;
+    // A fixed literal, then: it says which kind of key the placeholder beside it stands for.
+    if (credentialOrEndpointName(name)) return `its env's ${name} reads as a key, a token or where requests go, so it holds a placeholder (the word household): a key's value never goes into a bot`;
+    if (!LITERAL.test(value)) return `its env's ${name} is a fixed literal, so short printable ASCII (at most 256 characters)`;
+    if (rules.kinds.some((kind) => fitsKeyShape(kind, value)) || rules.markers.some((prefix) => value.startsWith(prefix)) || TOKEN_RUN.test(value)) return `its env's ${name} looks like a key or a token, which a fixed literal may not`;
+    literals?.set(name, value);
   }
+  if (!entries.some(([, value]) => typeof value === "string" && /household/i.test(value))) return "its env holds no placeholder (a value with the word household), so the key would go nowhere";
   return undefined;
 }
 
@@ -76,11 +112,29 @@ function wireProblem(wire: unknown, hosts: ReadonlySet<string>, optional = false
 }
 
 /**
- * Why `value` (what `describe` gave for harness `manifest.name`, wrapped) does not hold, said with where; undefined
- * when it does. `sources`: the credential sources Household has, by id (a source use names one). Its functions run
- * here as the plugin's code (a source use's `env` with the probe account): a throw is the caller's to catch.
+ * What a harness's key env declares, as its check found it: every placeholder's and literal's name (which its driver's
+ * `env` may never set), and each source use's fixed literals by source id (what it must give for every real account).
  */
-export function describedHarnessProblem(value: unknown, manifest: ManifestHarness, sources: ReadonlySet<string>, keyNames: Set<string> = new Set()): string | undefined {
+export interface DeclaredKeyEnv {
+  names: Set<string>;
+  literals: Map<string, ReadonlyMap<string, string>>;
+}
+export const declaredKeyEnv = (): DeclaredKeyEnv => ({ names: new Set(), literals: new Map() });
+
+/** What else a harness's key env is judged by: the other installed harnesses' key shapes, the sources' marker prefixes. */
+export interface KnownKeys {
+  kinds: readonly KeyKindSpec["match"][];
+  markers: readonly string[];
+}
+
+/**
+ * Why `value` (what `describe` gave for harness `manifest.name`, wrapped) does not hold, said with where; undefined
+ * when it does. `sources`: the credential sources Household has, by id (a source use names one). `declared` gets what
+ * its key env declares; `known`: the other installed harnesses' key shapes and the sources' markers, which its fixed
+ * literals may not look like. Its functions run here as the plugin's code (a source use's `env` with the probe
+ * account): a throw is the caller's to catch.
+ */
+export function describedHarnessProblem(value: unknown, manifest: ManifestHarness, sources: ReadonlySet<string>, declared: DeclaredKeyEnv = declaredKeyEnv(), known: KnownKeys = { kinds: [], markers: [] }): string | undefined {
   const where = `its harness ${manifest.name}`;
   const say = (what: string) => `${where}: ${what}`;
   if (!isRecord(value)) return say("is not described");
@@ -121,6 +175,7 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
     }
   }
   if (!isList(harness.keys, 16)) return say("it has at most 16 key kinds");
+  // Its kinds' shapes first: a literal of any of its kinds or uses may fit none of them (nor another harness's).
   for (const [index, kind] of (harness.keys as unknown[]).entries()) {
     const at = `its key kind ${index + 1}`;
     if (!isRecord(kind)) return say(`${at} is not one`);
@@ -129,9 +184,16 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
     const match: unknown = kind.match;
     if (!isRecord(match) || typeof match.prefix !== "string" || match.prefix.length < 3 || match.prefix.length > 40 || !/^[\x21-\x7e]+$/.test(match.prefix)) return say(`${at} matches values by a prefix of 3 to 40 printable characters`);
     for (const bound of ["minLength", "maxLength"] as const) if (match[bound] !== undefined && (!Number.isInteger(match[bound]) || (match[bound] as number) < 1 || (match[bound] as number) > 10_000)) return say(`${at}'s ${bound} is a whole number from 1 to 10000`);
-    const problem = placeholdersProblem(kind.env) ?? wireProblem(kind.wire, hosts);
-    if (problem) return say(`${at}: ${problem}`);
-    for (const name of Object.keys(kind.env as object)) keyNames.add(name);
+    if (kind.help !== undefined) {
+      const help = keyHelp(kind.help, `${where}: ${at}'s help`);
+      if ("problem" in help) return help.problem;
+    }
+  }
+  const rules: KeyEnvRules = { prefixes: manifest.reservedEnv ?? [], kinds: [...known.kinds, ...(harness.keys as readonly { match: KeyKindSpec["match"] }[]).map((kind) => kind.match)], markers: known.markers };
+  for (const [index, kind] of (harness.keys as unknown as Record<string, unknown>[]).entries()) {
+    const problem = keyEnvProblem(kind.env, rules) ?? wireProblem(kind.wire, hosts);
+    if (problem) return say(`its key kind ${index + 1}: ${problem}`);
+    for (const name of Object.keys(kind.env as object)) declared.names.add(name);
   }
   if (harness.accepts !== undefined) {
     if (!isList(harness.accepts, 4)) return say("it accepts the sign-ins of at most 4 credential sources");
@@ -143,11 +205,14 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
       if (use.withoutToken !== "empty" && use.withoutToken !== "refuse") return say(`${at}: its withoutToken is empty or refuse`);
       if (use.accountConnectors !== undefined && typeof use.accountConnectors !== "boolean") return say(`${at}: its accountConnectors is true or false`);
       if (!isFn(use.env)) return say(`${at}: its env is a function of the account`);
-      // Asked once, here (a throw is the caller's to catch): its names are kept from this answer, never asked again.
+      // Asked once, here (a throw is the caller's to catch): its names and literals are kept from this answer, never
+      // asked again.
       const probed: unknown = (use.env as (account: string) => unknown)(PROBE_ACCOUNT);
-      const problem = placeholdersProblem(probed, PROBE_ACCOUNT) ?? wireProblem(use.wire, hosts) ?? wireProblem(use.connectorWire, hosts, true);
+      const literals = new Map<string, string>();
+      const problem = keyEnvProblem(probed, rules, PROBE_ACCOUNT, literals) ?? wireProblem(use.wire, hosts) ?? wireProblem(use.connectorWire, hosts, true);
       if (problem) return say(`${at}: ${problem}`);
-      for (const name of Object.keys(probed as object)) keyNames.add(name);
+      for (const name of Object.keys(probed as object)) declared.names.add(name);
+      declared.literals.set(use.source, literals);
     }
   }
   if (!isList(harness.credentialHeaders, 16)) return say("its credentialHeaders are at most 16 places");
@@ -177,7 +242,12 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
     if ("problem" in setup) return setup.problem;
     for (const offered of setup.setup) {
       if (!manifest.providers.includes(offered.provider)) return say(`its setup offers ${offered.provider}, a provider its manifest does not take`);
-      for (const key of offered.keys) if (!(harness.keys as readonly { provider: string; match: { prefix: string } }[]).some((kind) => kind.provider === offered.provider && kind.match.prefix === key.prefix)) return say(`its setup's key ${key.id} starts with ${JSON.stringify(key.prefix)}, which none of its key kinds of ${offered.provider} does`);
+      // Onboarding's loose first look at what is pasted (the kinds judge the key): it overlaps a kind's prefix, one
+      // starting with the other, and is as long as a kind's prefix must be.
+      for (const key of offered.keys) {
+        if (key.prefix.length < 3) return say(`its setup's key ${key.id} starts with ${JSON.stringify(key.prefix)}: a prefix is at least 3 characters`);
+        if (!(harness.keys as readonly { provider: string; match: { prefix: string } }[]).some((kind) => kind.provider === offered.provider && (kind.match.prefix.startsWith(key.prefix) || key.prefix.startsWith(kind.match.prefix)))) return say(`its setup's key ${key.id} starts with ${JSON.stringify(key.prefix)}, which overlaps none of its key kinds' prefixes of ${offered.provider}`);
+      }
     }
   }
   return undefined;
@@ -195,28 +265,50 @@ export interface HarnessKeys {
 }
 
 /**
- * The keys and hosts of a described harness (checked), as core's types: its key kinds, source uses and credential
- * headers. `keyNames`: its placeholders' names as its check found them (`describedHarnessProblem`): a source use's `env`
- * is not asked again here. A source use's `env` for a key's account runs as the plugin's code each time: its answer is
- * checked as placeholders for that account, and a throw or a refusal is that key's problem (`matchKey`), no one else's.
+ * Why a source use's env for a real account does not hold, against what its check saw (`literals`: the probe's fixed
+ * literals, by name), as the rest of a sentence about its placeholders (its separator included); undefined when it holds.
  */
-export function harnessKeys(harness: DescribedHarness, keyNames: ReadonlySet<string>): HarnessKeys {
-  const keys = harness.keys.map((kind) => ({ provider: kind.provider, kind: kind.kind, match: { ...kind.match }, env: { ...kind.env }, wire: wireOf(kind.wire) }));
+function accountEnvProblem(given: unknown, account: string, names: ReadonlySet<string>, literals: ReadonlyMap<string, string>): string | undefined {
+  if (!isRecord(given)) return ": its env is not a map of variables";
+  const entries = Object.entries(given);
+  if (entries.length === 0 || entries.length > 8) return ": its env names 1 to 8 variables";
+  for (const [name, value] of entries) {
+    if (!HARNESS_ENV_NAME.test(name)) return ": its env names a variable whose name is none";
+    if (coreVariable(name)) return `: its env names ${name}, which Household sets itself (or which steers its bots' traffic)`;
+    if (typeof value !== "string" || value.length === 0 || value.length > 4096 || UNPRINTABLE.test(value)) return `: its env's ${name} is not printable text of at most 4096 characters`;
+  }
+  // Only the variables its check saw (the probe's): an account can't bring a proxy, core's own names or another's.
+  if (entries.some(([name]) => !names.has(name))) return " set a variable its declaration does not have";
+  for (const [name, value] of entries as [string, string][]) {
+    // A literal at the check gives exactly that literal for every account: never the account, nor anything made of it.
+    const literal = literals.get(name);
+    if (literal !== undefined ? value !== literal : !isPlaceholder(value, account)) return literal !== undefined ? `: its env's ${name} is a fixed literal of its declaration, and gives something else for this account` : `: its env's ${name} is no placeholder: each holds the word household or the account`;
+  }
+  if (!entries.some(([, value]) => /household/i.test(value as string))) return ": its env holds no placeholder (a value with the word household), so the key would go nowhere";
+  return undefined;
+}
+
+/**
+ * The keys and hosts of a described harness (checked), as core's types: its key kinds, source uses and credential
+ * headers. `declared`: its key env as its check found it (`describedHarnessProblem`): a source use's `env` is not asked
+ * again here. A source use's `env` for a key's account runs as the plugin's code each time: its answer is checked
+ * against the probe's (the same names; each literal the same, each placeholder still one), and a throw or a refusal is
+ * that key's problem (`matchKey`), no one else's.
+ */
+export function harnessKeys(harness: DescribedHarness, declared: DeclaredKeyEnv): HarnessKeys {
+  const keys = harness.keys.map((kind) => ({ provider: kind.provider, kind: kind.kind, match: { ...kind.match }, env: { ...kind.env }, wire: wireOf(kind.wire), ...(kind.help === undefined ? {} : { help: kind.help }) }));
   const accepts = (harness.accepts ?? []).map((use) => ({
     source: use.source, kind: use.kind, withoutToken: use.withoutToken,
     env: (account: string) => {
       const given: unknown = use.env(account);
-      const problem = placeholdersProblem(given, account);
-      if (problem) throw new HouseholdError(`${harness.label}'s placeholders for this sign-in: ${problem}`);
-      // Only the variables its check saw (the probe's): an account can't bring a proxy, core's own names or another's.
-      const extra = Object.keys(given as object).find((name) => !keyNames.has(name));
-      if (extra !== undefined) throw new HouseholdError(`${harness.label}'s placeholders for this sign-in set a variable its declaration does not have`);
+      const problem = accountEnvProblem(given, account, declared.names, declared.literals.get(use.source) ?? new Map());
+      if (problem) throw new HouseholdError(`${harness.label}'s placeholders for this sign-in${problem}`);
       return Object.fromEntries(Object.entries(given as Record<string, string>));
     },
     wire: wireOf(use.wire), ...(use.connectorWire ? { connectorWire: wireOf(use.connectorWire) } : {}),
     ...(use.accountConnectors === undefined ? {} : { accountConnectors: use.accountConnectors }),
   }));
-  return { keys, accepts, credentialHeaders: harness.credentialHeaders.map(({ target, headers }) => ({ target: targetOf(target)!, headers: [...headers] })), keyNames: new Set(keyNames) };
+  return { keys, accepts, credentialHeaders: harness.credentialHeaders.map(({ target, headers }) => ({ target: targetOf(target)!, headers: [...headers] })), keyNames: new Set(declared.names) };
 }
 
 /** `target` (a declared, checked one) as an endpoint. */

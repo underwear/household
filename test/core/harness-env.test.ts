@@ -23,7 +23,7 @@ test.each([
 test("core's own names, a key's placeholder and credential or endpoint names are refused, naming the variable and never its value", () => {
   expect(harnessEnvProblem({ [RELAY_TOKEN_VARIABLE]: "secret-value" }, rules)).toBe("its environment sets HOUSEHOLD_PET_TOKEN, which Household sets itself");
   for (const name of [...SKILL_LINK_VARIABLES, ...Object.keys(AGENT_TOOL_ENV)]) expect(harnessEnvProblem({ [name]: "x" }, rules)).toContain("which Household sets itself");
-  expect(harnessEnvProblem({ ECHO_KEY_PLACEHOLDER: "x" }, rules)).toContain("the placeholder of one of its keys");
+  expect(harnessEnvProblem({ ECHO_KEY_PLACEHOLDER: "x" }, rules)).toContain("a variable of one of its keys");
   for (const name of ["OPENAI_API_KEY", "ANTHROPIC_APIKEY", "ECHO_KEY", "GITHUB_TOKEN", "x_token", "ECHO_SECRET", "DB_PASSWORD", "ECHO_CREDENTIALS", "ANTHROPIC_BASE_URL", "OPENAI_API_BASE", "ECHO_API_URL", "ECHO_ENDPOINT"]) {
     const problem = harnessEnvProblem({ [name]: "value-never-said" }, rules)!;
     expect(problem).toContain("reads as a key, a token or where requests go");
