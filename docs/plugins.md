@@ -73,6 +73,14 @@ their settings.
   switch off you can still read and edit them, and with the plugin off the admin and `house bot memory` say it is off
   and that the memory is kept. A bot deleted while it is off has its memory saved as `memory.md` in its archive and
   cleared when the plugin is next on, as for any plugin.
+- **Microsoft To Do** brings the [Microsoft To Do connector](../connectors/#microsoft-to-do): lists, tasks and
+  checklists for the bots you choose. It is on by default, so a household that connected Microsoft accounts before
+  keeps them with nothing to change: the same sign-ins, the same bots and access, the same tool names for its bots, and
+  every change still waiting for your approval, which is sent exactly as you were shown it. It connects only to
+  Microsoft's sign-in and Graph servers (`login.microsoftonline.com`, `graph.microsoft.com`), and the page it sends you
+  to for the code is Microsoft's own. Turned off, its bots lose its tools at once, its accounts stay listed (you can
+  still take bots or access away), and changes waiting for your approval are cancelled. No other plugin may take its
+  connector (`microsoft`) while it is installed, on or off.
 
 ## What Household checks, and what it can't
 

@@ -661,14 +661,14 @@ test("Claude connectors need a signed-in key: on a pasted token the switch is of
 
 test("Add connector lists Household's own kinds and each plugin's kind once (Google among them, chosen first), with no form of a kind's own", () => {
   const google = { kind: "google", label: "Google", ready: true, connect: "flows" as const, accounts: [], plugin: "google", flows: [{ kind: "oauth" as const, label: "Sign in with Google", fields: [], reconnect: true }] };
-  const html = renderToStaticMarkup(<ConnectorSetup plugins={[google]} onClose={() => {}} onMicrosoft={() => {}} onMail={() => {}} onWhatsApp={() => {}} />);
+  const html = renderToStaticMarkup(<ConnectorSetup plugins={[google]} onClose={() => {}} onMail={() => {}} onWhatsApp={() => {}} />);
   expect(html.match(/>Google</g)).toHaveLength(1);
   expect(html).toContain("Sign in with Google");
   expect(html).toMatch(/value="google"[^>]*checked=""|checked=""[^>]*value="google"/);
-  for (const label of ["Email", "Microsoft To Do", "WhatsApp"]) expect(html).toContain(`>${label}<`);
+  for (const label of ["Email", "WhatsApp"]) expect(html).toContain(`>${label}<`);
   expect(html).not.toContain("Continue to Google");
   // Without the plugin on, Google is not offered at all (its accounts say what they need in the list).
-  expect(renderToStaticMarkup(<ConnectorSetup onClose={() => {}} onMicrosoft={() => {}} onMail={() => {}} onWhatsApp={() => {}} />)).not.toContain("Google");
+  expect(renderToStaticMarkup(<ConnectorSetup onClose={() => {}} onMail={() => {}} onWhatsApp={() => {}} />)).not.toContain("Google");
 });
 
 test("a new bot's config name follows its display name; harnesses go by the names people know", () => {

@@ -28,13 +28,9 @@ import { ProviderHealth, connectorKey, toolsKey } from "./provider-health";
 import { MailConnectors, type MailApproval } from "./mail-connectors";
 import { mailConnectorRoutes } from "./mail-connector-routes";
 import { mailConnectorTools } from "./mail-connector-tools";
-import { MicrosoftConnectors } from "./microsoft-connectors";
-import { microsoftConnectorRoutes } from "./microsoft-connector-routes";
-import { microsoftConnectorTools } from "./microsoft-connector-tools";
 import { WhatsAppConnectors } from "./whatsapp-connectors";
 import { whatsappConnectorRoutes } from "./whatsapp-connector-routes";
 import { whatsappConnectorTools } from "./whatsapp-connector-tools";
-import { MICROSOFT_APPROVAL_OPERATIONS } from "../infra/microsoft/operations";
 import { MAIL_APPROVAL_OPERATIONS } from "../infra/mail/operations";
 import { WHATSAPP_APPROVAL_OPERATIONS } from "../infra/whatsapp/operations";
 
@@ -183,7 +179,6 @@ export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
   const shared = () => (mailFiles ??= options.files());
   const whatsapp = options.whatsapp;
   return [
-    { provider: "microsoft", label: "Microsoft To Do", approvals: MICROSOFT_APPROVAL_OPERATIONS, build: (gate) => connector(new MicrosoftConnectors(store, { writes, incarnation, gate, bindings }), microsoftConnectorRoutes, microsoftConnectorTools, (service, house, id, pets, policy) => service.setPets(house, id, pets, policy)) },
     { provider: "mail", label: "Email", approvals: MAIL_APPROVAL_OPERATIONS, build: (gate) => connector(new MailConnectors(store, { files: shared(), approval: options.mailApproval, writes, incarnation, gate, bindings }), mailConnectorRoutes, mailConnectorTools, (service, house, id, pets, policy) => service.setAccess(house, id, pets, policy)) },
     ...(whatsapp ? [{ provider: "whatsapp", label: "WhatsApp", approvals: WHATSAPP_APPROVAL_OPERATIONS, build: (gate) => connector(new WhatsAppConnectors(store, { data: whatsapp, files: options.files(), writes, log: options.log, incarnation, gate, bindings }), whatsappConnectorRoutes, whatsappConnectorTools, (service, house, id, pets, policy) => service.setAccess(house, id, { pets, ...(policy ? { writePolicy: policy } : {}) })) } satisfies ConnectorKind] : []),
   ];
@@ -397,9 +392,9 @@ export function everyConnector(connectors: readonly Connector[], ask: (connector
 }
 
 /** The order the admin and `house connector ls` list the kinds in, and their routes are asked in. */
-const LISTING: readonly ConnectorProvider[] = ["microsoft", "mail", "whatsapp"];
+const LISTING: readonly ConnectorProvider[] = ["mail", "whatsapp"];
 /** The order a bot's tool list has the kinds' tools in. */
-const TOOLS: readonly ConnectorProvider[] = ["mail", "whatsapp", "microsoft"];
+const TOOLS: readonly ConnectorProvider[] = ["mail", "whatsapp"];
 
 const inOrder = (connectors: readonly Connector[], order: readonly ConnectorProvider[]): Connector[] =>
   [...connectors].sort((a, b) => order.indexOf(a.provider) - order.indexOf(b.provider));

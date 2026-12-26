@@ -141,7 +141,7 @@ test("two crash loops soon after starting, from no plugin's code: the third star
     expect(third.running).toBe(true);
     const plugins = (await callControl<{ status: number; body: { plugins: { id: string; state: string; reason?: string }[] } }>(third.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins;
     expect(Object.fromEntries(plugins.map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state]))).toEqual({
-      google: "active", "http-channel": "active", memory: "active", slack: "active", "slack-connector": "active", telegram: "active",
+      google: "active", "http-channel": "active", memory: "active", microsoft: "active", slack: "active", "slack-connector": "active", telegram: "active",
       quiet: "failed: Household stopped twice soon after starting; local plugins are kept off until you turn them on again",
     });
   } finally {
@@ -165,7 +165,7 @@ test("a rejection nothing handled from a local plugin's code once Household runs
     const plugins = async () => Object.fromEntries(((await callControl<{ status: number; body: { plugins: { id: string; state: string; reason?: string }[] } }>(started.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins).map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state]));
     const deadline = Date.now() + 5000;
     while ((await plugins()).stray === "active" && Date.now() < deadline) await Bun.sleep(25);
-    expect(await plugins()).toEqual({ google: "active", "http-channel": "active", memory: "active", slack: "active", "slack-connector": "active", telegram: "active", stray: expect.stringMatching(/^failed: an error nothing handled came from its code \(ref [0-9a-f]{8}\); turn it on again to try it once more$/) });
+    expect(await plugins()).toEqual({ google: "active", "http-channel": "active", memory: "active", microsoft: "active", slack: "active", "slack-connector": "active", telegram: "active", stray: expect.stringMatching(/^failed: an error nothing handled came from its code \(ref [0-9a-f]{8}\); turn it on again to try it once more$/) });
     expect((await callControl<StatusReport>(started.socket!, "/status"))!.state).toBe("running");
   } finally {
     await stop(started);
@@ -188,7 +188,7 @@ test.each([
     expect(third.running).toBe(true);
     const plugins = (await callControl<{ status: number; body: { plugins: { id: string; state: string; reason?: string }[] } }>(third.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins;
     expect(Object.fromEntries(plugins.map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state]))).toEqual({
-      google: "active", "http-channel": "active", memory: "active", slack: "active", "slack-connector": "active", telegram: "active",
+      google: "active", "http-channel": "active", memory: "active", microsoft: "active", slack: "active", "slack-connector": "active", telegram: "active",
       sneaky: "failed: Household stopped twice soon after starting; local plugins are kept off until you turn them on again",
     });
   } finally {
@@ -284,7 +284,7 @@ test("a SIGKILL that follows a slow SIGTERM during a start, twice, counts for no
     expect(third.running).toBe(true);
     expect((await callControl<StatusReport>(third.socket!, "/status"))!.plugins).toBeUndefined();
     const plugins = (await callControl<{ status: number; body: { plugins: { id: string; state: string }[] } }>(third.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins;
-    expect(Object.fromEntries(plugins.map(({ id, state }) => [id, state]))).toEqual({ google: "active", "http-channel": "active", memory: "active", slack: "active", "slack-connector": "active", telegram: "active", slow: "active" });
+    expect(Object.fromEntries(plugins.map(({ id, state }) => [id, state]))).toEqual({ google: "active", "http-channel": "active", memory: "active", microsoft: "active", slack: "active", "slack-connector": "active", telegram: "active", slow: "active" });
   } finally {
     await stop(third);
   }

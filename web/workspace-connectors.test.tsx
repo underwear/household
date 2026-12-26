@@ -14,11 +14,20 @@ test("Connectors: one list for every kind under one Add connector", () => {
 
 test("Slack is offered as its plugin's kind, through the one connect dialog: no steps of its own in the admin", () => {
   const slack: ConnectorSummary = { kind: "slack", label: "Slack", ready: true, connect: "flows", accounts: [], plugin: "slack-connector", flows: [{ kind: "paste", label: "Sign in with Slack", fields: [], reconnect: true }, { kind: "form", label: "Use a user token of your own Slack app", fields: [], reconnect: true }] };
-  const html = renderToStaticMarkup(<ConnectorSetup plugins={[slack]} onClose={() => {}} onMicrosoft={() => {}} onMail={() => {}} onWhatsApp={() => {}} />);
+  const html = renderToStaticMarkup(<ConnectorSetup plugins={[slack]} onClose={() => {}} onMail={() => {}} onWhatsApp={() => {}} />);
   expect(html.match(/>Slack</g) ?? []).toHaveLength(1);
   expect(html).toContain("Sign in with Slack · Use a user token of your own Slack app");
   // Without its plugin on, Slack is not offered at all.
-  expect(renderToStaticMarkup(<ConnectorSetup onClose={() => {}} onMicrosoft={() => {}} onMail={() => {}} onWhatsApp={() => {}} />)).not.toContain(">Slack<");
+  expect(renderToStaticMarkup(<ConnectorSetup onClose={() => {}} onMail={() => {}} onWhatsApp={() => {}} />)).not.toContain(">Slack<");
+});
+
+test("Microsoft To Do is offered as its plugin's kind, through the one connect dialog: a code to enter on Microsoft's page, no steps of its own", () => {
+  const microsoft: ConnectorSummary = { kind: "microsoft", label: "Microsoft To Do", ready: true, connect: "flows", accounts: [], plugin: "microsoft", flows: [{ kind: "device", label: "Sign in with a code on Microsoft's page", fields: [], reconnect: true }] };
+  const html = renderToStaticMarkup(<ConnectorSetup plugins={[microsoft]} onClose={() => {}} onMail={() => {}} onWhatsApp={() => {}} />);
+  expect(html.match(/>Microsoft To Do</g) ?? []).toHaveLength(1);
+  expect(html).toContain("Sign in with a code on Microsoft&#x27;s page");
+  // Without its plugin on, it is not offered at all.
+  expect(renderToStaticMarkup(<ConnectorSetup onClose={() => {}} onMail={() => {}} onWhatsApp={() => {}} />)).not.toContain("Microsoft To Do");
 });
 
 test("an account whose sign-in allows no changes says so under an access that would allow them, never under read only", () => {

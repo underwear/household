@@ -3,9 +3,9 @@ import { buildConnectors, connectionGone, connector, connectorAccessRoutes, LEGA
 import { ConnectorWrites, type ConnectorProvider } from "../../src/app/connector-writes";
 import { connectorKey, ProviderHealth } from "../../src/app/provider-health";
 import { BotScopes } from "../../src/app/bot-scoped";
-import { MicrosoftConnectors } from "../../src/app/microsoft-connectors";
-import { microsoftConnectorRoutes } from "../../src/app/microsoft-connector-routes";
-import { microsoftConnectorTools } from "../../src/app/microsoft-connector-tools";
+import { MailConnectors } from "../../src/app/mail-connectors";
+import { mailConnectorRoutes } from "../../src/app/mail-connector-routes";
+import { mailConnectorTools } from "../../src/app/mail-connector-tools";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
 import type { ConnectorSummary } from "../../src/core/connectors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -27,13 +27,13 @@ function options(withWhatsApp: boolean): ConnectorOptions {
 test("the registry yields every kind of connector once, in the order a reload tells them, and lists them in the admin's order", () => {
   const connectors = buildConnectors(options(true));
   try {
-    expect(connectors.map((each) => each.provider)).toEqual(["microsoft", "mail", "whatsapp"]);
-    expect(new Set(connectors.map((each) => each.provider)).size).toBe(3);
-    expect(listed(connectors).map((each) => each.provider)).toEqual(["microsoft", "mail", "whatsapp"]);
+    expect(connectors.map((each) => each.provider)).toEqual(["mail", "whatsapp"]);
+    expect(new Set(connectors.map((each) => each.provider)).size).toBe(2);
+    expect(listed(connectors).map((each) => each.provider)).toEqual(["mail", "whatsapp"]);
     // Each answers for itself: summaries for `/connectors`, tools of its own, no accounts for a bot bound to none.
     const house: House = { name: "home", pets: [{ name: "alice" }], channels: [], people: { owners: [] }, network: { kind: "allowlist", allow: [] } };
     for (const connector of connectors) connector.setHouses([house]);
-    expect(listed(connectors).map((each) => each.routes.summary?.("home").kind)).toEqual(["microsoft", "mail", "whatsapp"]);
+    expect(listed(connectors).map((each) => each.routes.summary?.("home").kind)).toEqual(["mail", "whatsapp"]);
     for (const connector of connectors) {
       expect(connector.tools().length).toBeGreaterThan(0);
       expect(connector.accounts({ house: "home", pet: "alice" })).toEqual([]);
@@ -41,14 +41,14 @@ test("the registry yields every kind of connector once, in the order a reload te
     }
     // A bot's tool list has the kinds' tools in their own order.
     const kinds = connectorToolProviders(connectors).flatMap((provider) => provider.tools()).map((tool) => /^household_connectors_([a-z]+)_/.exec(tool.name)?.[1]);
-    expect([...new Set(kinds)]).toEqual(["mail", "whatsapp", "microsoft"]);
+    expect([...new Set(kinds)]).toEqual(["mail", "whatsapp"]);
   } finally { for (const connector of connectors) connector.stop(); }
 });
 
 test("without WhatsApp's store, WhatsApp is not offered", () => {
   const connectors = buildConnectors(options(false));
   try {
-    expect(connectors.map((each) => each.provider)).toEqual(["microsoft", "mail"]);
+    expect(connectors.map((each) => each.provider)).toEqual(["mail"]);
   } finally { for (const connector of connectors) connector.stop(); }
 });
 
@@ -168,7 +168,7 @@ test("each connector's tools are a provider of their own, in a bot's tool list's
   const connectors = buildConnectors(options(true));
   try {
     expect(connectorToolProviders(connectors).map((provider) => [provider.id, provider.label])).toEqual([
-      ["connectors/mail", "connector Email's tools"], ["connectors/whatsapp", "connector WhatsApp's tools"], ["connectors/microsoft", "connector Microsoft To Do's tools"],
+      ["connectors/mail", "connector Email's tools"], ["connectors/whatsapp", "connector WhatsApp's tools"],
     ]);
   } finally { for (const connector of connectors) connector.stop(); }
 });
@@ -206,26 +206,26 @@ test("a connector's failure is logged redacted of its own secrets; while it coul
 test("a connector's update is all or nothing: one that fails as it reads changes nothing, and the next sees the callers lost since the last it took", () => {
   const store = new SqliteStore(":memory:");
   // Its entry as Household 0.22 keeps it (fail-closed with the mark), alice bound in Household's records.
-  store.set("house.connectors.microsoft.v1", JSON.stringify([{ ...V021_ENTRIES.microsoft, id: "m1", house: "home", pets: [CONNECTOR_MARK], writePolicy: "disabled" }]));
+  store.set("house.connectors.mail.v1", JSON.stringify([{ ...V021_ENTRIES.mail, id: "e1", house: "home", pets: [CONNECTOR_MARK] }]));
   const bindings = recordedBindings(store);
-  bindings.choose("microsoft", "home", "m1", { account: "owner@example.com", names: ["alice"], writePolicy: "disabled" });
+  bindings.choose("mail", "home", "e1", { account: "me@example.org", names: ["alice"], writePolicy: "disabled" });
   let broken = false;
   const flaky = new Proxy(store, { get(target, prop) {
     if (prop === "get" && broken) return () => { throw new Error("the store could not be read"); };
     const value: unknown = Reflect.get(target, prop, target);
     return typeof value === "function" ? value.bind(target) : value;
   } });
-  const microsoft = new MicrosoftConnectors(flaky, { bindings });
-  microsoft.setHouses([HOUSE]);
+  const mail = new MailConnectors(flaky, { files: options(false).files(), bindings });
+  mail.setHouses([HOUSE]);
   // Work under way for alice's connection.
   const work = new AbortController();
-  (microsoft as unknown as { active: Map<string, AbortController> }).active.set("m1", work);
+  (mail as unknown as { active: Map<string, AbortController> }).active.set("e1", work);
   const without = [{ ...HOUSE, pets: [] }];
   broken = true;
-  expect(() => microsoft.setHouses(without)).toThrow("the store could not be read");
+  expect(() => mail.setHouses(without)).toThrow("the store could not be read");
   expect(work.signal.aborted).toBe(false);
   broken = false;
-  microsoft.setHouses(without);
+  mail.setHouses(without);
   expect(work.signal.aborted).toBe(true);
 });
 
@@ -321,10 +321,10 @@ test("the start's check of a change from before: its connection gone cancels it,
   const connectors = buildConnectors({ ...base, health });
   try {
     for (const connector of connectors) connector.setHouses([HOUSE]);
-    base.store.set("house.connectors.microsoft.v1", JSON.stringify([{ ...V021_ENTRIES.microsoft, id: "microsoft-1", house: "home" }]));
-    const record = (connection: string) => ({ provider: "connector:microsoft", house: "home", connection, keyNamespace: "writes" as const });
-    expect(connectionGone(connectors, record("microsoft-1"))).toBeUndefined();
-    expect(connectionGone(connectors, record("microsoft-2"))).toBe("its Microsoft To Do account was disconnected, so this change was cancelled; nothing was done.");
+    base.store.set("house.connectors.mail.v1", JSON.stringify([{ ...V021_ENTRIES.mail, id: "mail-1", house: "home" }]));
+    const record = (connection: string) => ({ provider: "connector:mail", house: "home", connection, keyNamespace: "writes" as const });
+    expect(connectionGone(connectors, record("mail-1"))).toBeUndefined();
+    expect(connectionGone(connectors, record("mail-2"))).toBe("its email account was disconnected, so this change was cancelled; nothing was done.");
     expect(connectionGone(connectors, { provider: "connector:whatsapp", house: "home", connection: "x", keyNamespace: "writes" })).toBeUndefined();
     // An email: said as one, its connector in a sentence's words.
     expect(connectionGone(connectors, { provider: "connector:mail", house: "home", connection: "mail-9", keyNamespace: "smtp" })).toBe("its email account was disconnected, so this email was cancelled; nothing was sent.");
@@ -333,8 +333,8 @@ test("the start's check of a change from before: its connection gone cancels it,
     // (Google is a plugin's kind: its connector, as core's frame makes it, sure the connection is gone.)
     const google = { provider: "google", label: "Google", connected: (_house: string, id: string) => id === "google-1" } as unknown as Connector;
     expect(connectionGone([...connectors, google], { provider: "connector:google", house: "home", connection: "google-2", keyNamespace: "writes", basis: gmail })).toBe("its Google account was disconnected, so this email was cancelled; nothing was sent.");
-    health.degrade(connectorKey("microsoft"), "connector Microsoft To Do", "it could not be started");
-    expect(connectionGone(connectors, record("microsoft-2"))).toBeUndefined();
+    health.degrade(connectorKey("mail"), "connector Email", "it could not be started");
+    expect(connectionGone(connectors, record("mail-2"))).toBeUndefined();
   } finally { for (const connector of connectors) connector.stop(); }
 });
 
@@ -349,30 +349,30 @@ test("the one access route: every kind takes its own edit through it; a narrowin
     for (const connector of all) connector.setHouses([HOUSE]);
     for (const connector of all) await expect([connector.provider, await access(all, connector.provider, "nope", { pets: [] }).catch((error: Error) => error.message)]).toEqual([connector.provider, expect.stringMatching(/connection not found/i)]);
     expect(await access(all, "elsewhere", "x", { pets: [] })).toMatchObject({ status: 404 });
-    expect(await access(all, "microsoft", "x", { pets: "alice" }).catch((error: Error) => error.message)).toBe("bots must be a list of this workspace's bot names");
+    expect(await access(all, "mail", "x", { pets: "alice" }).catch((error: Error) => error.message)).toBe("bots must be a list of this workspace's bot names");
   } finally { for (const connector of all) connector.stop(); }
-  // A Microsoft To Do connection bound to alice with full access, its work under way; then narrowed through the route.
-  store.set("house.connectors.microsoft.v1", JSON.stringify([{ ...V021_ENTRIES.microsoft, id: "g1", house: "home", ...failClosedBinding(LEGACY_CONNECTOR_LISTS.get("microsoft")!) }]));
-  base.bindings.choose("microsoft", "home", "g1", { account: "me", names: ["alice"], writePolicy: "auto" });
-  const google = new MicrosoftConnectors(store, { bindings: base.bindings });
+  // A mailbox bound to alice with full access, its work under way; then narrowed through the route.
+  store.set("house.connectors.mail.v1", JSON.stringify([{ ...V021_ENTRIES.mail, id: "g1", house: "home", ...failClosedBinding(LEGACY_CONNECTOR_LISTS.get("mail")!) }]));
+  base.bindings.choose("mail", "home", "g1", { account: "me", names: ["alice"], writePolicy: "auto", fields: { sendPolicy: "auto", allowManage: true, revision: "r1" } });
+  const mail = new MailConnectors(store, { files: base.files(), bindings: base.bindings });
   const health = new ProviderHealth();
-  const kind: ConnectorKind = { provider: "microsoft", label: "Microsoft To Do", build: () => connector(google, microsoftConnectorRoutes, microsoftConnectorTools, (service, house, id, pets, policy) => service.setPets(house, id, pets, policy)) };
+  const kind: ConnectorKind = { provider: "mail", label: "Email", build: () => connector(mail, mailConnectorRoutes, mailConnectorTools, (service, house, id, pets, policy) => service.setAccess(house, id, pets, policy)) };
   const [only] = buildConnectors({ ...base, health }, [kind]);
   only!.setHouses([HOUSE]);
   const work = new AbortController();
-  (google as unknown as { active: Map<string, AbortController> }).active.set("g1", work);
-  expect(await (await access([only!], "microsoft", "g1", { pets: ["alice"], writePolicy: "approval" }))!.json()).toMatchObject({ id: "g1", pets: ["alice"], writePolicy: "approval" });
+  (mail as unknown as { active: Map<string, AbortController> }).active.set("g1", work);
+  expect(await (await access([only!], "mail", "g1", { pets: ["alice"], writePolicy: "approval" }))!.json()).toMatchObject({ id: "g1", pets: ["alice"], writePolicy: "approval" });
   expect(work.signal.aborted).toBe(true);
   // Not working now: widening refused, nothing changed; narrowing goes to Household's records alone.
-  health.degrade(connectorKey("microsoft"), "connector Microsoft To Do", "its store could not be read");
-  expect(await access([only!], "microsoft", "g1", { pets: ["alice"], writePolicy: "auto" }).catch((error: Error) => error.message)).toBe("Microsoft To Do isn't working now, so only taking bots or access away is possible until it works");
-  expect(base.bindings.policy("microsoft", "home", "g1")).toBe("approval");
+  health.degrade(connectorKey("mail"), "connector Email", "its store could not be read");
+  expect(await access([only!], "mail", "g1", { pets: ["alice"], writePolicy: "auto" }).catch((error: Error) => error.message)).toBe("Email isn't working now, so only taking bots or access away is possible until it works");
+  expect(base.bindings.policy("mail", "home", "g1")).toBe("approval");
   // A kind's own fields (Mail's) narrowed with it: a policy among them no wider than the access, its switches off at read only.
-  store.connectorBindings.put({ ...store.connectorBindings.get("microsoft", "home", "g1")!, writePolicy: "auto", fields: { sendPolicy: "auto", allowManage: true, revision: "r1" } });
-  await access([only!], "microsoft", "g1", { pets: ["alice"], writePolicy: "approval" });
-  expect(base.bindings.fields("microsoft", "home", "g1")).toEqual({ sendPolicy: "approval", allowManage: true, revision: "r1" });
-  expect(await (await access([only!], "microsoft", "g1", { pets: [], writePolicy: "disabled" }))!.json()).toEqual({ id: "g1", bots: [], access: "disabled", notWorking: true });
-  expect([base.bindings.bots("microsoft", "home", "g1"), base.bindings.policy("microsoft", "home", "g1")]).toEqual([[], "disabled"]);
-  expect(base.bindings.fields("microsoft", "home", "g1")).toEqual({ sendPolicy: "disabled", allowManage: false, revision: "r1" });
+  store.connectorBindings.put({ ...store.connectorBindings.get("mail", "home", "g1")!, writePolicy: "auto", fields: { sendPolicy: "auto", allowManage: true, revision: "r1" } });
+  await access([only!], "mail", "g1", { pets: ["alice"], writePolicy: "approval" });
+  expect(base.bindings.fields("mail", "home", "g1")).toEqual({ sendPolicy: "approval", allowManage: true, revision: "r1" });
+  expect(await (await access([only!], "mail", "g1", { pets: [], writePolicy: "disabled" }))!.json()).toEqual({ id: "g1", bots: [], access: "disabled", notWorking: true });
+  expect([base.bindings.bots("mail", "home", "g1"), base.bindings.policy("mail", "home", "g1")]).toEqual([[], "disabled"]);
+  expect(base.bindings.fields("mail", "home", "g1")).toEqual({ sendPolicy: "disabled", allowManage: false, revision: "r1" });
   only!.stop();
 });

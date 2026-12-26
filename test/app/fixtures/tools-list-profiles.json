@@ -16,9 +16,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -71,6 +68,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -81,7 +81,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "c7abc1904d346c744b06d0f2375c7c03c7f9f955d6ac22346faa9343ad54df1b"
+      "sha256": "80da710c9655f6fe6cd13a6893e70672d1a9e146a092f78881e22012ff8024f8"
     },
     "sideworker": {
       "names": [
@@ -99,9 +99,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -124,6 +121,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -134,7 +134,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "00292de1c10472a20597c21067a7325727b499d004f2dcf008f2446a82d249b9"
+      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
     },
     "unplaced": {
       "names": [],
@@ -174,9 +174,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -214,6 +211,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -224,7 +224,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "0a8f8ce7dbdff06b11a231ae83b58e3f42aae0907b9df498367d1a1beddaf142"
+      "sha256": "faed7946db9adddec623bed6d95524cc2a5d129f6603a5e5482777722f15e0e1"
     },
     "sideworker": {
       "names": [
@@ -242,9 +242,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -267,6 +264,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -277,7 +277,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "00292de1c10472a20597c21067a7325727b499d004f2dcf008f2446a82d249b9"
+      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
     },
     "unplaced": {
       "names": [],
@@ -301,9 +301,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -356,6 +353,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -366,7 +366,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "c7abc1904d346c744b06d0f2375c7c03c7f9f955d6ac22346faa9343ad54df1b"
+      "sha256": "80da710c9655f6fe6cd13a6893e70672d1a9e146a092f78881e22012ff8024f8"
     },
     "sideworker": {
       "names": [
@@ -384,9 +384,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -409,6 +406,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -419,7 +419,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "00292de1c10472a20597c21067a7325727b499d004f2dcf008f2446a82d249b9"
+      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
     },
     "unplaced": {
       "names": [],
@@ -459,9 +459,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -514,6 +511,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -524,7 +524,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "c7abc1904d346c744b06d0f2375c7c03c7f9f955d6ac22346faa9343ad54df1b"
+      "sha256": "80da710c9655f6fe6cd13a6893e70672d1a9e146a092f78881e22012ff8024f8"
     },
     "sideworker": {
       "names": [
@@ -597,9 +597,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "scout_secret_escalate",
         "capabilities",
         "capability_draft",
@@ -649,6 +646,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -659,7 +659,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "33f7b88cd91660f163a1d9488069ac1c657e663b9dacca5c0295886c18ff542a"
+      "sha256": "facae5b0c13424cae3905672be120ef23820b9962c1143f26a24b02a32838940"
     },
     "sideworker": {
       "names": [
@@ -677,9 +677,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -702,6 +699,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -712,7 +712,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "00292de1c10472a20597c21067a7325727b499d004f2dcf008f2446a82d249b9"
+      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
     },
     "unplaced": {
       "names": [],
@@ -752,9 +752,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -807,6 +804,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -817,7 +817,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "c7abc1904d346c744b06d0f2375c7c03c7f9f955d6ac22346faa9343ad54df1b"
+      "sha256": "80da710c9655f6fe6cd13a6893e70672d1a9e146a092f78881e22012ff8024f8"
     },
     "sideworker": {
       "names": [
@@ -835,9 +835,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -860,6 +857,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -870,7 +870,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "00292de1c10472a20597c21067a7325727b499d004f2dcf008f2446a82d249b9"
+      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
     },
     "unplaced": {
       "names": [],
@@ -910,9 +910,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -947,6 +944,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -957,7 +957,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "58e2dde96596eeb4add7b30300f35d5ab4459806d1353c6036e8981d23d04190"
+      "sha256": "021cfa4d4e4e107a809c46272eb7f77b65270a0b66d786dc6f46335bdc35f76c"
     },
     "sideworker": {
       "names": [
@@ -1014,9 +1014,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -1069,11 +1066,14 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request"
       ],
-      "sha256": "022c1ced4a45f560db70f412315d27fef1ef7c1974a592509f5338d295087331"
+      "sha256": "c9cfdd11a138d3c956f817154b10ac3a667b49c15a3412d85f6b3e2a5c20c260"
     },
     "sideworker": {
       "names": [
@@ -1091,9 +1091,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -1116,11 +1113,14 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request"
       ],
-      "sha256": "ff3d1ff706501febc2a94a4c52749b548e218ac784f31e9cafdab396cf0a6269"
+      "sha256": "ea177c661345a79da46b98416ba5a9f9da82625040511e11943a13965b6e2d9a"
     },
     "unplaced": {
       "names": [],
@@ -1160,9 +1160,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -1215,11 +1212,14 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request"
       ],
-      "sha256": "022c1ced4a45f560db70f412315d27fef1ef7c1974a592509f5338d295087331"
+      "sha256": "c9cfdd11a138d3c956f817154b10ac3a667b49c15a3412d85f6b3e2a5c20c260"
     },
     "sideworker": {
       "names": [
@@ -1237,9 +1237,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -1262,11 +1259,14 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request"
       ],
-      "sha256": "ff3d1ff706501febc2a94a4c52749b548e218ac784f31e9cafdab396cf0a6269"
+      "sha256": "ea177c661345a79da46b98416ba5a9f9da82625040511e11943a13965b6e2d9a"
     },
     "unplaced": {
       "names": [],
@@ -1310,9 +1310,6 @@
         "household_connectors_whatsapp_accounts",
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
-        "household_connectors_microsoft_accounts",
-        "household_connectors_microsoft_operations",
-        "household_connectors_microsoft_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -1335,6 +1332,9 @@
         "household_connectors_google_accounts",
         "household_connectors_google_operations",
         "household_connectors_google_request",
+        "household_connectors_microsoft_accounts",
+        "household_connectors_microsoft_operations",
+        "household_connectors_microsoft_request",
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
@@ -1345,7 +1345,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "00292de1c10472a20597c21067a7325727b499d004f2dcf008f2446a82d249b9"
+      "sha256": "b5a36a0a2e54a58512a0bc543c037a81765ffa12f1cd8dc917661bd9e9642899"
     },
     "unplaced": {
       "names": [],

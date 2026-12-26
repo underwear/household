@@ -2,8 +2,6 @@ import { expect, test } from "bun:test";
 import { ConnectorWrites } from "../../src/app/connector-writes";
 import { MailConnectors } from "../../src/app/mail-connectors";
 import { MAIL_CONNECTOR_ROUTES, mailConnectorRoutes } from "../../src/app/mail-connector-routes";
-import { MicrosoftConnectors } from "../../src/app/microsoft-connectors";
-import { MICROSOFT_CONNECTOR_ROUTES, microsoftConnectorRoutes } from "../../src/app/microsoft-connector-routes";
 import { WhatsAppConnectors } from "../../src/app/whatsapp-connectors";
 import { WHATSAPP_CONNECTOR_ROUTES, whatsappConnectorRoutes } from "../../src/app/whatsapp-connector-routes";
 import type { RouteEntry, Router } from "../../src/app/route-table";
@@ -15,6 +13,7 @@ import { waitFor } from "../helpers";
 import { ConnectorBindings } from "../../src/app/connector-host";
 import { PLUGIN_CONNECTOR_ROUTES } from "../../src/app/plugin-connectors";
 import { ALL_SCOPES, googleKit } from "../plugins/google-kit";
+import { microsoftKit } from "../plugins/microsoft-kit";
 import { SLACK_REDIRECT, slackKit } from "../plugins/slack-connector-kit";
 
 /**
@@ -99,29 +98,26 @@ test("Google's connector routes (its plugin's, through core's frame): each answe
   } finally { await k.stop(); }
 });
 
-test("Microsoft's connector routes: each answered, none ever carries a token or the device code", async () => {
+test("Microsoft To Do's connector routes (its plugin's, through core's frame): a device sign-in's answers carry its code for the owner, never a token or the device code", async () => {
   const values = ["ms-private-access", "ms-private-refresh", "ms-private-device"];
-  let now = 1_000_000;
-  const service = new MicrosoftConnectors(new SqliteStore(":memory:"), { bindings: ConnectorBindings.alone((house, name) => `${house}/${name}`), client: { id: "client-id" }, fetcher: async (url) => {
-    if (String(url).endsWith("/devicecode")) return Response.json({ device_code: "ms-private-device", user_code: "ABCD-EFGH", verification_uri: "https://login.microsoft.com/device", expires_in: 900, interval: 5 });
-    if (String(url).endsWith("/token")) return Response.json({ access_token: "ms-private-access", refresh_token: "ms-private-refresh", expires_in: 3600, scope: "User.Read Tasks.ReadWrite" });
-    if (String(url).includes("/me?$select=")) return Response.json({ id: "account-1", mail: "me@example.com", displayName: "Owner" });
-    return Response.json({ value: [] });
-  }, now: () => now });
-  service.setHouses([house]);
-  const router = microsoftConnectorRoutes(service);
-  expect(router.routes).toBe(MICROSOFT_CONNECTOR_ROUTES);
-  const { call, answers } = driver(router, ORIGIN, () => values);
-  const base = "/api/houses/home/connectors/microsoft";
-  const first = (await call("POST", `${base}/authorize`, { pets: ["alice"], write: true })).json();
-  now += 5000;
-  expect((await call("POST", `${base}/poll`, { id: first.id })).status).toBe(200);
-  const second = (await call("POST", `${base}/authorize`, { pets: ["alice"] })).json();
-  expect((await call("POST", `${base}/cancel`, { id: second.id })).status).toBe(200);
-  const id = (await call("GET", base)).json().connections[0].id;
-  expect((await call("PATCH", `${base}/${id}`, { pets: ["bob"] })).status).toBe(200);
-  expect((await call("DELETE", `${base}/${id}`)).status).toBe(200);
-  covered(router.routes, answers);
+  const k = await microsoftKit();
+  try {
+    k.microsoft.device = () => Response.json({ device_code: "ms-private-device", user_code: "ABCD-EFGH", verification_uri: "https://login.microsoft.com/device", expires_in: 900, interval: 5 });
+    k.microsoft.entered = () => Response.json({ access_token: "ms-private-access", refresh_token: "ms-private-refresh", expires_in: 3600, scope: "User.Read Tasks.ReadWrite" });
+    const { call } = driver(k.frame.routes, ORIGIN, () => values);
+    const base = "/api/houses/home/connectors/microsoft";
+    const started = await call("POST", `${base}/flows`, { flow: "device", fields: {}, pets: ["alice"], writePolicy: "approval" });
+    expect([started.status, started.json().userCode]).toEqual([200, "ABCD-EFGH"]);
+    await waitFor(() => k.frame.connectionsIn("microsoft", "home").length === 1);
+    expect((await call("GET", `${base}/flows/${started.json().id}`)).json().status).toBe("connected");
+    const id = (await call("GET", base)).json().connections[0].id;
+    k.microsoft.entered = () => Response.json({ error: "authorization_pending", error_description: "ms-private-device" }, { status: 400 });
+    const other = (await call("POST", `${base}/flows`, { flow: "device", fields: {}, pets: [], writePolicy: "disabled" })).json();
+    expect((await call("GET", `${base}/flows/${other.id}`)).status).toBe(200);
+    expect((await call("DELETE", `${base}/flows/${other.id}`)).status).toBe(200);
+    expect((await call("DELETE", `${base}/${id}`)).status).toBe(200);
+    expect((await call("GET", base)).json().connections).toEqual([]);
+  } finally { await k.stop(); }
 });
 
 test("the Slack connector's routes (its plugin's, through core's frame): each answered, none ever carries a user token, a code or a refresh token", async () => {

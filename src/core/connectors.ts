@@ -12,10 +12,10 @@ export interface ConnectorSummary {
   /** Whether this Household can connect a new account of it now (its sign-in client is set up). */
   ready: boolean;
   /**
-   * How a new account is connected: `form` (its settings and password sent, from any interface), `device` (a code to
-   * enter on the provider's site, from any interface), `admin` (the provider's own sign-in page or a QR code: the admin).
+   * How a new account is connected: `form` (its settings and password sent, from any interface), `admin` (the provider's
+   * own sign-in page or a QR code: the admin), `flows` (a plugin's kind: its connect flows, from any interface).
    */
-  connect: "form" | "device" | "admin" | "flows";
+  connect: "form" | "admin" | "flows";
   accounts: ConnectorAccount[];
   /**
    * A plugin's kind (`connect: "flows"`): the ways it connects an account, each rendered by core in the admin and the

@@ -66,7 +66,7 @@ test("what the form sends: its own fields (an empty text left out), the bots, th
 });
 
 test("Add connector lists the plugins' kinds beside Household's own", () => {
-  const html = renderToStaticMarkup(<ConnectorSetup plugins={[ledger]} onClose={() => {}} onMicrosoft={() => {}} onMail={() => {}} onWhatsApp={() => {}} />);
+  const html = renderToStaticMarkup(<ConnectorSetup plugins={[ledger]} onClose={() => {}} onMail={() => {}} onWhatsApp={() => {}} />);
   expect(html).toContain("Ledger");
   expect(html).toContain("Sign in on Ledger · Sign in and paste the address");
 });

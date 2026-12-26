@@ -1,0 +1,19 @@
+{
+  "name": "household-plugin-microsoft",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "microsoft",
+    "label": "Microsoft To Do",
+    "description": "Microsoft To Do lists, tasks and checklists for the bots you choose: each account signed in with a code on Microsoft's own page, with its own bots and access (read only, ask me first, full access).",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["connector", "outbound", "storage"],
+    "outbound": { "hosts": ["login.microsoftonline.com", "graph.microsoft.com"] },
+    "connect": { "browserHosts": ["microsoft.com", "www.microsoft.com", "login.microsoftonline.com", "login.microsoft.com"] },
+    "hostEnv": ["HOUSEHOLD_MICROSOFT_CLIENT_ID"],
+    "provides": { "connectors": ["microsoft"] }
+  }
+}

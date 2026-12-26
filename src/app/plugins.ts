@@ -6,6 +6,7 @@
 import google from "../plugins/google/package.json" with { type: "json" };
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
 import memory from "../plugins/memory/package.json" with { type: "json" };
+import microsoft from "../plugins/microsoft/package.json" with { type: "json" };
 import slack from "../plugins/slack/package.json" with { type: "json" };
 import slackConnector from "../plugins/slack-connector/package.json" with { type: "json" };
 import telegram from "../plugins/telegram/package.json" with { type: "json" };
@@ -51,6 +52,7 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: httpChannel, load: () => import("../plugins/http-channel/daemon.ts"), files: () => bundledFiles("http-channel") },
   { manifest: slack, load: () => import("../plugins/slack/daemon.ts"), files: () => bundledFiles("slack") },
   { manifest: google, load: () => import("../plugins/google/daemon.ts"), files: () => bundledFiles("google") },
+  { manifest: microsoft, load: () => import("../plugins/microsoft/daemon.ts"), files: () => bundledFiles("microsoft") },
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory") },
   { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector") },
 ];
@@ -89,6 +91,14 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   // threads, cards and reactions (`slack.<team>.<chat>.…`) and of each bot's events seen (`slack.<team>.<bot>.seen`),
   // adopted in place. Not the Slack connector's record (`house.connectors.slack.v1`): that is plugin slack-connector's.
   slack: { kv: { prefixes: ["slack."] } },
+  // Microsoft To Do, as Household kept it before it was a plugin (p4-design.md §3.4, §7.1): its connections' list (its
+  // tokens, adopted in place; their bots and access are Household's records'), and the variable that names another OAuth
+  // client (a source build's). No lock keys: none of its changes holds one. Its bots' tools keep their names: they are
+  // made from its kind.
+  microsoft: {
+    kv: { keys: ["house.connectors.microsoft.v1"] },
+    env: ["HOUSEHOLD_MICROSOFT_CLIENT_ID"],
+  },
   // Google, as Household kept it before it was a plugin (p4-design.md §3.4, §3.7, §7.1): its connections' list (its
   // tokens, adopted in place; their bots and access are Household's records'), the variables that name another OAuth
   // client (a source build's), and its drafts' lock keys (`gmail-draft:<account>/<draft>`), kept byte for byte so a draft

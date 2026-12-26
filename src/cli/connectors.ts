@@ -132,23 +132,7 @@ export async function runConnectors(paths: Paths, command: string | undefined, a
       say(`${found.label} connected to workspace '${house}': ${saved.id}`);
       return true;
     }
-    if (rest !== undefined) throw new UsageError(`${found.label} takes no settings file: it signs in with a code`);
-    // A device code: shown here, entered on the provider's site; this waits for it, as the admin's dialog does.
-    const policy = access ?? "disabled";
-    const started = await api<{ id: string; userCode: string; verificationUri: string; expiresAt: string; interval: number }>(paths, "POST", `${at}/authorize`, { pets: pets ?? [], write: policy !== "disabled", writePolicy: policy });
-    say(`open ${started.verificationUri} and enter the code ${started.userCode} (until ${new Date(started.expiresAt).toLocaleTimeString()})`);
-    let interval = started.interval;
-    while (Date.now() < Date.parse(started.expiresAt)) {
-      await wait(interval * 1000);
-      const poll = await api<{ status: "pending"; interval: number } | { status: "connected" }>(paths, "POST", `${at}/poll`, { id: started.id });
-      if (poll.status === "connected") {
-        say(`${found.label} connected to workspace '${house}'`);
-        return true;
-      }
-      interval = poll.interval;
-    }
-    await api(paths, "POST", `${at}/cancel`, { id: started.id }).catch(() => undefined);
-    throw new HouseholdError("the code was not entered in time: run it again for a new one");
+    throw new HouseholdError(`${found.label} can't be connected from here: see the admin's Connectors page`);
   }
   if (verb === "access" && house && kind && rest && args.length === 4) {
     const found = await kindOf(paths, house, kind);

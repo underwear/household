@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { ApprovalBlob } from "../../src/core/approval-records";
 import { googleOperations, GOOGLE_PROVIDER } from "../../src/plugins/google/operations.ts";
 import { pluginLib } from "../../src/app/plugin-host";
-import { microsoftRequest, MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
+import { microsoftOperations } from "../../src/plugins/microsoft/operations.ts";
 import { MAIL_APPROVAL_OPERATIONS } from "../../src/infra/mail/operations";
 import { slackOperations, SLACK_PROVIDER } from "../../src/plugins/slack-connector/operations.ts";
 import { WHATSAPP_APPROVAL_OPERATIONS } from "../../src/infra/whatsapp/operations";
@@ -57,6 +57,9 @@ export const GOOGLE_SAMPLES: Record<keyof typeof GOOGLE_OPERATIONS, Record<strin
 };
 
 const continuation = (url: string) => Buffer.from(url).toString("base64url");
+/** Microsoft To Do's operations as its plugin makes them (the same code moved, src/plugins/microsoft). */
+export const { microsoftRequest, MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } = microsoftOperations(pluginLib());
+
 /** Arguments for every Microsoft operation, with a page token and an ETag where the operation takes them. */
 export const MICROSOFT_SAMPLES: Record<keyof typeof MICROSOFT_OPERATIONS, Record<string, unknown>[]> = {
   "todo.lists.list": [{}, { top: 5 }, { pageToken: continuation("https://graph.microsoft.com/v1.0/me/todo/lists?$skiptoken=abc") }],

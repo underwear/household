@@ -13,7 +13,7 @@ afterEach(async () => { for (const stop of stops.splice(0)) await stop(); });
 
 const KINDS: ConnectorSummary[] = [
   { kind: "mail", label: "Email", ready: true, connect: "form", accounts: [{ id: "m1", account: "me@example.org", bots: ["owl"], access: "approval", needsReconnect: false }] },
-  { kind: "todo", label: "Tasks", ready: true, connect: "device", accounts: [] },
+  { kind: "todo", label: "Tasks", ready: true, connect: "flows", plugin: "todo", accounts: [], flows: [{ kind: "device", label: "Enter a code on Tasks' site", fields: [], reconnect: true }] },
   { kind: "docs", label: "Docs", ready: false, connect: "admin", accounts: [] },
   { kind: "chat", label: "Chat", ready: true, connect: "admin", accounts: [] },
 ];
@@ -67,8 +67,8 @@ test("a form's kind connects from the admin's form as JSON; a device code is sho
   const { paths, calls, said, dir } = await daemon({
     "GET /api/houses/work/connectors": [KINDS],
     "POST /api/houses/work/connectors/mail": [{ id: "m2" }],
-    "POST /api/houses/work/connectors/todo/authorize": [{ id: "a1", userCode: "ABCD-1234", verificationUri: "https://login.example/device", expiresAt: new Date(Date.now() + 60_000).toISOString(), interval: 5 }],
-    "POST /api/houses/work/connectors/todo/poll": [{ status: "pending", interval: 5 }, { status: "connected" }],
+    "POST /api/houses/work/connectors/todo/flows": [{ id: "a1", flow: "device", status: "pending", userCode: "ABCD-1234", verificationUri: "https://login.example/device", expiresAt: new Date(Date.now() + 60_000).toISOString(), interval: 5 }],
+    "GET /api/houses/work/connectors/todo/flows/a1": [{ id: "a1", flow: "device", status: "pending", expiresAt: new Date(Date.now() + 60_000).toISOString(), interval: 5 }, { id: "a1", flow: "device", status: "connected", expiresAt: new Date(Date.now() + 60_000).toISOString(), connection: "t1", account: "me@example.org" }],
   });
   const file = join(dir, "mail.json");
   writeFileSync(file, JSON.stringify({ title: "Me", email: "me@example.org", imap: { host: "imap.example.org", port: 993, username: "me", password: "app-password" } }));
@@ -77,14 +77,14 @@ test("a form's kind connects from the admin's form as JSON; a device code is sho
   expect(said.at(-1)).toBe("Email connected to workspace 'work': m2");
   const waited: number[] = [];
   await runConnectors(paths, "connector", ["add", "work", "todo"], { pets: "owl" }, async (ms) => { waited.push(ms); });
-  expect(calls.filter((call) => call.path.startsWith("/api/houses/work/connectors/todo/")).map((call) => [call.path, call.body])).toEqual([
-    ["/api/houses/work/connectors/todo/authorize", { pets: ["owl"], write: false, writePolicy: "disabled" }],
-    ["/api/houses/work/connectors/todo/poll", { id: "a1" }],
-    ["/api/houses/work/connectors/todo/poll", { id: "a1" }],
+  expect(calls.filter((call) => call.path.startsWith("/api/houses/work/connectors/todo/")).map((call) => [call.method, call.path, call.body])).toEqual([
+    ["POST", "/api/houses/work/connectors/todo/flows", { flow: "device", fields: {}, pets: ["owl"], writePolicy: "disabled" }],
+    ["GET", "/api/houses/work/connectors/todo/flows/a1", undefined],
+    ["GET", "/api/houses/work/connectors/todo/flows/a1", undefined],
   ]);
   expect(waited).toEqual([5000, 5000]);
   expect(said.some((line) => line.startsWith("open https://login.example/device and enter the code ABCD-1234"))).toBe(true);
-  expect(said.at(-1)).toBe("Tasks connected to workspace 'work'");
+  expect(said.at(-1)).toBe("Tasks connected to workspace 'work': t1 (me@example.org)");
   await runConnectors(paths, "connector", ["add", "work", "chat"], {});
   expect(said.at(-1)).toBe("Chat is connected in the admin, where you sign in to it: run house dashboard, then open the workspace's Connectors");
   await expect(runConnectors(paths, "connector", ["add", "work", "docs"], {})).rejects.toThrow("Docs is not set up on this computer");
