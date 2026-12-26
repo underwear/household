@@ -73,9 +73,10 @@ treats the secrets it already holds:
   to be kept as safely as the secrets it already holds. A Household restored without the plugin keeps the keys unread.
 - **Removed with its account.** Removing an account (in the Secrets list, or `house secret source rm`) deletes its key
   at once; an account a secret still uses can't be removed. Removing a workspace removes its accounts too: at once, or,
-  if the plugin is off then, as soon as it is on again; while Household runs, a workspace made again under the same
-  name never sees them. Household can't tell a workspace removed and made again under the same name in household.yaml
-  while it is stopped from the one it was: that one keeps its accounts, so remove them first. Turning the plugin off
+  if the plugin is off then, as soon as it is on again; a workspace removed and made again under the same name in
+  the admin or with `house` never sees them. Household can't tell apart a workspace removed and made again under the
+  same name by a hand edit of household.yaml, without a reload between, or while Household is stopped: that one keeps
+  its accounts, so remove them first. Turning the plugin off
   keeps the keys, as any plugin's data is kept.
 - **Copies made before an update.** Household copies its database aside before it migrates it (in `backups/` of its
   state folder); a key removed later is still in those copies, as in any backup made while it was there.

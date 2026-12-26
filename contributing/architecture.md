@@ -1073,7 +1073,9 @@ in an archive's top-level `pluginsHoldingSecrets` once it has data there (`secre
 export and import say so (`holdsSecretsNote`). A removed workspace's accounts: core keeps which workspaces each source
 has accounts in (owner `source-host`, `source_houses`, written before the plugin's `submit`). A workspace is gone only
 by the config as written (`ConfigStore.onWrite`) or as read (each reload's `refreshWritten` and `loadWithDigest`, a
-record made since the read began left to the next look), never by a reload's snapshot (`noteConfig`); it is marked
+record added in this run since the read began left to the next look, by an in-memory count, never a record's time),
+never by a reload's snapshot (`noteConfig`); an account whose workspace left while the plugin kept it is let go at once
+and its add fails (the workspace confirmed under the config's lock after `submit`); it is marked
 pending at once, and its accounts deleted through the plugin's `disconnect` (at once while it runs, else when it is next
 turned on, before it counts as on; each deletion followed by a WAL checkpoint), and until then
 `SourceAccounts.hidden` keeps them from a workspace of that name: not listed, added to or served (`SourceValues`).

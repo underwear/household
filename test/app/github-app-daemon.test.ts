@@ -198,7 +198,7 @@ async function appOn() {
   const accounts = async (house: string) => ((await ok("GET", `/api/houses/${house}/sources`)) as SourceSummary[])[0]!.accounts.map((each) => each.id);
   await ok("POST", "/api/plugins/github-app/enable");
   await waitFor(() => f.lines.some((line) => line.includes(`plugin ${PLUGIN} (github-app 1.0.0) is on`)), 10_000);
-  return { f, daemon, ok, rows, accounts, form: { appId: APP_ID, installationId: INSTALLATION, privateKey: pem } };
+  return { f, daemon, ok, rows, accounts, github, form: { appId: APP_ID, installationId: INSTALLATION, privateKey: pem } };
 }
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -254,5 +254,42 @@ test("the daemon: a workspace removed by a write outside its store (another proc
     expect(rows("lab")).toBe(1);
     await f.reload();
     await waitFor(() => rows("lab") === 0, 10_000);
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("the daemon, a known gap pinned: removed and made again under its name by a write outside its store with no reload between, the workspace keeps its accounts (docs/github-app.md says to remove them first)", async () => {
+  const { f, daemon, ok, rows, accounts, form } = await appOn();
+  try {
+    await ok("POST", "/api/houses", { name: "lab" });
+    await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
+    const other = householdConfig(f.paths.configFile);
+    await other.deleteHouse("lab");
+    await other.createHouse("lab");
+    await f.reload();
+    await pause(300);
+    // Today's behaviour, not a promise: Household can't tell this workspace from the one it was.
+    expect(rows("lab")).toBe(1);
+    expect(await accounts("lab")).toEqual([INSTALLATION]);
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("the daemon: an account whose workspace is removed while it is being added is never kept, and the add says so", async () => {
+  const { f, daemon, ok, rows, form, github } = await appOn();
+  try {
+    await ok("POST", "/api/houses", { name: "lab" });
+    // GitHub holds its answers: the account is being added when the workspace is removed.
+    let release!: () => void;
+    github.gate = new Promise<void>((resolve) => { release = resolve; });
+    const dialed = github.dialed;
+    const adding = f.api("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
+    await waitFor(() => github.dialed > dialed, 10_000);
+    await ok("DELETE", "/api/houses/lab?files=keep");
+    release();
+    github.gate = undefined;
+    const answer = (await adding)!;
+    expect([answer.status, JSON.stringify(answer.body)]).toEqual([400, expect.stringContaining("workspace lab was removed while the GitHub App account was being added: nothing was kept")]);
+    await waitFor(() => rows("lab") === 0, 10_000);
+    const db = new Database(f.paths.database, { readonly: true });
+    try { expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM source_houses").get()!.n).toBe(0); } finally { db.close(); }
   } finally { await daemon.stop(); }
 }, 60_000);

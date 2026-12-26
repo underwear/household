@@ -1063,7 +1063,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * it are told in order): `WrittenBots` set from it, and a reader for a while of such a bot stopped at once. For what
    * the daemon's own store did not write (the CLI's in-process edits, a hand edit), at every reload request.
    */
-  const refreshWritten = (readAt = Date.now()) => config.withCurrent((household) => {
+  const refreshWritten = (readAt = sourceAccounts.readMark()) => config.withCurrent((household) => {
     // The workspaces as written now (a hand edit, the CLI's in-process one): one that left marks its sources' accounts gone.
     sourceAccounts.noteConfig(household.houses.map(({ name }) => name), readAt);
     writtenBots.set(household.houses);
@@ -1413,6 +1413,7 @@ export async function startDaemon(deps: DaemonDeps) {
     log: (line) => events.info(line),
     ...(records.sourceHouses ? { houses: records.sourceHouses } : {}),
     ...(records.checkpoint ? { checkpoint: () => records.checkpoint?.() } : {}),
+    houseExists: (house) => config.withCurrent((household) => household.houses.some(({ name }) => name === house)),
   });
   // Every config this daemon's store writes, as it is written: a workspace that left marks its sources' accounts gone at
   // once, so one made again under its name before any reload never sees them.
@@ -2443,7 +2444,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
       const before = new Set(deletions.active().map((intent) => intent.id));
       readCount++;
-      const readAt = Date.now();
+      const readAt = sourceAccounts.readMark();
       let { household: written, digest } = await config.loadWithDigest();
       // The workspaces as read now: one gone since the last look marks its sources' accounts gone (an account added
       // since the read began is judged at the next look).

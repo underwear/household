@@ -16,7 +16,7 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 
 const SECRET = "-----BEGIN TEST KEY-----\nAAAABBBBCCCCDDDDEEEEFFFF0123456789\n-----END TEST KEY-----";
 
-function kit(options: { state?: PluginState; active?: boolean; noDisconnect?: boolean; houses?: SourceHouseStore; checkpoint?: () => void } = {}) {
+function kit(options: { state?: PluginState; active?: boolean; noDisconnect?: boolean; houses?: SourceHouseStore; checkpoint?: () => void; houseExists?: (house: string) => Promise<boolean> } = {}) {
   const service = new VaultService();
   service.noDisconnect = options.noDisconnect ?? false;
   const plugin = vaultPlugin(service);
@@ -43,6 +43,7 @@ function kit(options: { state?: PluginState; active?: boolean; noDisconnect?: bo
     log: (line) => lines.push(line),
     ...(options.houses ? { houses: options.houses } : {}),
     ...(options.checkpoint ? { checkpoint: options.checkpoint } : {}),
+    ...(options.houseExists ? { houseExists: options.houseExists } : {}),
   });
   return { service, accounts, marks, released, troubles, lines, off: (how: PluginState = "disabled") => { on = false; state = how; }, on: () => { on = true; state = "active"; } };
 }
@@ -220,15 +221,22 @@ test("gone is decided only from the config as written or read: an account added 
   const store = new SqliteStore(":memory:");
   try {
     const k = kit({ houses: store.sourceHouses });
-    store.sourceHouses.seen("vault", "fresh", 1000);
-    // A read that began at 1000 (before the account's workspace was known to it): not gone by that read.
-    k.accounts.noteConfig(["work", "play"], 1000);
-    expect(store.sourceHouses.list()).toEqual([{ source: "vault", house: "fresh", pending: false, createdAt: 1000 }]);
+    // A read begins; then a workspace is made and an account added to it: not gone by that read.
+    const mark = k.accounts.readMark();
+    await k.accounts.connect("vault", "fresh", { fields: { name: "acct-7" } });
+    k.accounts.noteConfig(["work", "play"], mark);
+    expect(store.sourceHouses.list()).toEqual([{ source: "vault", house: "fresh", pending: false, createdAt: expect.any(Number) }]);
     // A read that began after it: gone, marked, and its accounts deleted at once (no reload needed).
-    k.service.accounts.set("fresh", ["acct-7"]);
-    k.accounts.noteConfig(["work", "play"], 1001);
+    k.accounts.noteConfig(["work", "play"], k.accounts.readMark());
     await k.accounts.follow();
     expect(k.service.accounts.get("fresh")).toEqual([]);
+    expect(store.sourceHouses.list()).toEqual([]);
+    // A record of an earlier run whose time is in the future (a clock moved back since): no read lets it off.
+    store.sourceHouses.seen("vault", "later", Date.now() + 365 * 24 * 3600_000);
+    k.service.accounts.set("later", ["acct-6"]);
+    k.accounts.noteConfig(["work", "play"], k.accounts.readMark());
+    await k.accounts.follow();
+    expect(k.service.accounts.get("later")).toEqual([]);
     expect(store.sourceHouses.list()).toEqual([]);
     // The config being written (no read time): authoritative.
     store.sourceHouses.seen("vault", "play", 5000);
@@ -253,5 +261,46 @@ test("a deleted account's key leaves the database's log: a checkpoint after each
     k.accounts.noteConfig(["work"]);
     await k.accounts.follow();
     expect(checkpoints).toBe(2);
+  } finally { store.close(); }
+});
+
+test("an account added while its workspace is removed is never kept: let go at once, its add failing in words", async () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    let there = true;
+    const k = kit({ houses: store.sourceHouses, houseExists: async () => there });
+    let release!: () => void;
+    k.service.hold = new Promise<void>((resolve) => { release = resolve; });
+    const adding = k.accounts.connect("vault", "lab", { fields: { name: "acct-3", secret: SECRET } });
+    await Promise.resolve();
+    // The workspace leaves the config while the plugin keeps the account.
+    there = false;
+    k.accounts.noteConfig(["work", "play"]);
+    release();
+    await expect(adding).rejects.toThrow("workspace lab was removed while the Vault account was being added: nothing was kept");
+    await k.accounts.follow();
+    expect(k.service.accounts.get("lab")).toEqual([]);
+    expect(k.service.kept.has("lab/acct-3")).toBe(false);
+    expect(store.sourceHouses.list()).toEqual([]);
+  } finally { store.close(); }
+});
+
+test("deletions run one after another: a registration's waits for a follow under way, and never deletes the same account twice", async () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const k = kit({ houses: store.sourceHouses });
+    store.sourceHouses.seen("vault", "gone", 1);
+    store.sourceHouses.markPending("vault", "gone");
+    k.service.accounts.set("gone", ["acct-5"]);
+    let release!: () => void;
+    k.service.disconnectHold = new Promise<void>((resolve) => { release = resolve; });
+    const following = k.accounts.follow();
+    await Promise.resolve();
+    const registering = k.accounts.registered("vault");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await Promise.all([following, registering]);
+    expect(k.service.disconnects).toEqual(["gone/acct-5"]);
+    expect(store.sourceHouses.list()).toEqual([]);
   } finally { store.close(); }
 });
