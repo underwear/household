@@ -510,12 +510,12 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   turnEvent(ids: number[], event: AgentEvent) { this.turns.agentEvent(ids, event); }
 
   add(house: string, pet: string, { text, origin, ref, edits, header, place, facts, attachments, inboxGeneration }: MessageDraft, status: MessageStatus = "received"): Message {
-    // The header is kept in the column `meta`, so a redelivered message has the same one.
-    const row = this.db
-      .query<Row, [string, string, string, string, string, string | null, string | null, string | null, string | null, string | null, string | null, number | null]>(
-        "INSERT INTO messages (house, pet, text, status, origin, ref, edits, meta, place, facts, attachments, inbox_generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-      )
-      .get(house, pet, text, status, origin, ref ?? null, edits ?? null, header ? JSON.stringify(header) : null, place ?? null, facts ? JSON.stringify(facts) : null, attachments?.length ? JSON.stringify(attachments) : null, inboxGeneration ?? null)!;
+    // The header is kept in the column `meta`, so a redelivered message has the same one. An inbox event's generation
+    // (core's step 7) only when it has one: every other message leaves the column as it was (NULL).
+    const values = [house, pet, text, status, origin, ref ?? null, edits ?? null, header ? JSON.stringify(header) : null, place ?? null, facts ? JSON.stringify(facts) : null, attachments?.length ? JSON.stringify(attachments) : null];
+    const row = inboxGeneration === undefined
+      ? this.db.query<Row, (string | null)[]>("INSERT INTO messages (house, pet, text, status, origin, ref, edits, meta, place, facts, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *").get(...values)!
+      : this.db.query<Row, (string | number | null)[]>("INSERT INTO messages (house, pet, text, status, origin, ref, edits, meta, place, facts, attachments, inbox_generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *").get(...values, inboxGeneration)!;
     return toMessage(row);
   }
 
