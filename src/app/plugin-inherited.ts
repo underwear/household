@@ -4,7 +4,7 @@ import type { PluginRecord } from "../infra/plugin-store";
 
 /*
  * A bundled plugin whose id an older Household left to local plugins (`BundledPlugin.since`: Claude Code's
- * `claude-code`, bundled since v0.24.0; p6-design.md, "legacy section of a newly bundled id, SIMPLIFIED"). Its
+ * `claude-code`, bundled since v0.25.0; p6-design.md, "legacy section of a newly bundled id, SIMPLIFIED"). Its
  * `plugins.<id>` section in household.yaml may be such a local plugin's, never a choice about Household's own:
  *
  * - While a local plugin of its id is installed (not in place of the bundled one), or the records can't tell, the
