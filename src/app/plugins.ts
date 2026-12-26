@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { validateManifest } from "../core/plugin-manifest";
 import { digestPluginFolder } from "../infra/plugin-sources";
 import type { InstalledHarness } from "./agents";
-import type { LegacyGrant } from "./plugin-host";
+import { legacyContext, type LegacyGrant } from "./plugin-host";
 import { VERSION } from "./version";
 
 /** The digests of the bundled plugins' files, by id, as the release build computed them (`--define`); none from source. */
@@ -140,7 +140,7 @@ export function bundledHarnesses(bundled: readonly BundledPlugin[] = bundledPlug
     const id = (each.manifest as { household?: { id?: unknown } } | undefined)?.household?.id;
     const legacy = typeof id === "string" && Object.hasOwn(LEGACY_GRANTS, id) ? LEGACY_GRANTS[id] : undefined;
     try {
-      const manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) });
+      const manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) });
       return (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest.id, pluginLabel: manifest.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [] }));
     } catch { return []; }
   });

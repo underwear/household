@@ -370,7 +370,8 @@ export function pluginOwnerApi(deps: PluginOwnerApiDeps) {
     const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
     const handed = new Request(url.href, { method: request.method, headers, ...(body === undefined ? {} : { body }) });
     try {
-      const answer: unknown = await found.route.handle(handed, found.params);
+      // A bot's route is handed its bot as core resolved it (a route bot handle, made by the host for this request).
+      const answer: unknown = await found.route.handle(handed, found.params, place.house !== undefined && bot !== undefined ? { house: place.house, bot } : undefined);
       if (!(answer instanceof Response)) return json({ error: `plugin ${deps.host.label(place.id)}: its route gave no answer` }, 500);
       return answer;
     } catch (error) {
