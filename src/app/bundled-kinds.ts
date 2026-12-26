@@ -1,5 +1,6 @@
 import type { MessengerDescription } from "../core/messenger";
-import { pluginSection, validateManifest, type ManifestHarness, type PluginManifest } from "../core/plugin-manifest";
+import { validateManifest, type ManifestHarness, type PluginManifest } from "../core/plugin-manifest";
+import { bundledWanted } from "./harness-images";
 import type { Described, DescribedHarness, DescribedKind, HouseholdPlugin } from "../core/plugin";
 import type { HarnessFacts } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem } from "../core/harness-contract";
@@ -59,12 +60,9 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
       // switch read as none this Household has.
       manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) });
     } catch { continue; }
-    let on = false;
-    let problem = blocked.get(manifest.id);
-    // A section that cannot be read fails the plugin (the daemon's rule, plugin-host `wants`): not working, never off.
-    if (problem === undefined) {
-      try { on = pluginSection(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined).enabled ?? manifest.defaultEnabled; } catch (error) { on = false; problem = (error as Error).message; }
-    }
+    // A section that cannot be read, or settings its manifest refuses, fail the plugin (the daemon's rule): not working,
+    // never off.
+    const { on, problem } = bundledWanted(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined, manifest, blocked.get(manifest.id));
     const provides = manifest.provides;
     const read: BundledRead = {
       id: manifest.id, label: manifest.label, on,

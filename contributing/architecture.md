@@ -445,7 +445,8 @@ plugin, its `plugins.<id>` section read as its own, except while a non-override 
 the records can't be read: then it is not started (`PluginHost.legacyBlocked`, failed with words that name the way out,
 `house plugin remove <id>`), every write to its section is refused with the same words, and nothing is written or
 cleared (no marker, no breaker reset). The CLI's offline reads and writes, `house doctor` and `house images` decide alike
-(`legacyBlocks`, which reads the records read-only and never migrates the database).
+(`legacyBlocks`, which reads the records read-only and never migrates the database; only a database known to be
+missing, or one from before the records, counts as no copy, anything it can't tell as unreadable).
 The plugin host checks both (`core/harness-contract.ts`:
 every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
 that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one

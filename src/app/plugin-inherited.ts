@@ -19,7 +19,7 @@ import type { BundledPlugin } from "./plugins";
 export function legacyBlock(id: string, label: string, copy: boolean | undefined): string | undefined {
   if (copy === false) return undefined;
   return copy === undefined
-    ? `Household's own ${label} can't start while Household can't read its local plugins' records to tell whether a local plugin named ${id} from an older Household is installed`
+    ? `Household's own ${label} can't start while Household can't read its local plugins' records to tell whether a local plugin named ${id} from an older Household is installed: make its database readable again (Household's log says what failed), then, if such a plugin is installed, remove it (\`house plugin remove ${id}\`)`
     : `Household's own ${label} can't start while a local plugin named ${id} from an older Household is installed: remove it (\`house plugin remove ${id}\`)`;
 }
 

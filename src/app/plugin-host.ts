@@ -219,8 +219,25 @@ export class PluginFailure extends HouseholdError {
 /** The plugin whose code `error` is the failure of (a `PluginFailure` naming it), if any. */
 export const pluginOfFailure = (error: unknown): string | undefined => (error instanceof PluginFailure ? error.plugin : undefined);
 
-/** Settings as household.yaml has them, compared across reloads. */
-const settingsKey = (raw: unknown) => JSON.stringify(raw ?? null);
+/**
+ * Settings as household.yaml has them, compared across reloads: any value the config holds, a cycle through its aliases
+ * included (a reference back to an enclosing map or list is written as how far up it is). One that still can't be
+ * written (a getter that throws) is one key: a corrected value is another, and so is tried again.
+ */
+function settingsKey(raw: unknown): string {
+  const up: object[] = [];
+  const write = (value: unknown): string => {
+    if (value === null || value === undefined) return "null";
+    if (typeof value !== "object") return typeof value === "bigint" ? `${value}n` : JSON.stringify(value) ?? `"${typeof value}"`;
+    const back = up.lastIndexOf(value);
+    if (back !== -1) return `^${up.length - back}`;
+    up.push(value);
+    try {
+      return Array.isArray(value) ? `[${value.map(write).join(",")}]` : value instanceof Date ? JSON.stringify(value.toISOString()) : `{${Object.keys(value).map((name) => `${JSON.stringify(name)}:${write((value as Record<string, unknown>)[name])}`).join(",")}}`;
+    } finally { up.pop(); }
+  };
+  try { return write(raw); } catch { return "(settings that can't be written)"; }
+}
 
 /** Why a plugin failed, for its state: a failure's own words (without its label), or the error's message. */
 const reasonOf = (error: unknown) => (error instanceof PluginFailure ? error.reason : error instanceof Error ? error.message : String(error));
@@ -3677,7 +3694,9 @@ export class PluginHost {
       const running = !!entry.describeGen?.alive;
       // A broken section of its own (`plugins.<id>`) is a failure, never the owner turning it off: what waits on it
       // waits (p4-design.md §3.7), until the section is fixed.
-      if (wanted.problem && (running || was || entry.sectionProblem)) {
+      // One an older Household's local copy of its id keeps from starting is failed with why, off or not: never shown as
+      // off with a way to turn it on that would be refused.
+      if (wanted.problem && (running || was || entry.sectionProblem || entry.blocked !== undefined)) {
         if (running) await this.disable(entry, "failed");
         this.fail(entry, wanted.problem);
         entry.sectionProblem = true;

@@ -130,7 +130,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   const sections = await config.load().then((household) => household.plugins, () => undefined);
   // The bundled plugins an older Household's local copy of their id keeps from starting, as the daemon decides (read-only).
   const blocked = legacyBlocks(paths.database, bundled, bundledManifest);
-  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest, new Set(blocked.keys()))), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
+  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest, blocked)), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
   findings.push(...statuses.filter((status) => status.source.kind !== "build").map(imageStatusLine));
   const built = statuses.filter((status) => status.source.kind === "build").map((status) => status.harness);
   if (built.length) {
@@ -186,7 +186,10 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
       return { ...rest, on: false, failed: true, ...(problem === undefined ? {} : { problem }) };
     };
     const bundledRead = (await readBundled(household.plugins, bundled, blocked)).map(asThere);
-    const installed = [...bundledRead, ...installedLocal(paths.stateDir, household.plugins).map(asThere)];
+    // With no daemon to say so, a bundled plugin this read finds failed (its settings refused, say) is said, bots or none.
+    if (!running) for (const read of bundledRead) if (read.failed && !blocked.has(read.id)) findings.push({ ok: false, text: pluginLine({ id: read.id, label: read.label, state: "failed", ...(read.problem === undefined ? {} : { reason: read.problem }) }) });
+    // A local copy that keeps a bundled plugin of its id from starting never runs either: none of its names counts.
+    const installed = [...bundledRead, ...installedLocal(paths.stateDir, household.plugins).filter((each) => !blocked.has(each.id)).map(asThere)];
     const registry = new ChannelRegistry();
     const describedHere = describedMessengers(bundledRead);
     registry.attach({ described: () => describedHere, messengers: () => new Map(), needs: (kind) => offBundled(installed, "kind", kind) });

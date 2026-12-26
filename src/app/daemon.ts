@@ -165,7 +165,7 @@ import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger
 import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { harnessImageOf, type UtilityImage } from "./harness-images";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
-import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
+import { localOnAtStart, markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
 import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
@@ -3690,8 +3690,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   // to blame, keeps them off after two in a row (`StartMarker.beginStart`).
   const localOn = (() => {
     try {
-      const sections = config.loadSync().plugins ?? {};
-      return store.plugins.list().filter((record) => (sections[record.id] as { enabled?: unknown } | undefined)?.enabled === true).map((record) => record.id);
+      return localOnAtStart(store.plugins.list(), config.loadSync().plugins ?? {}, bundledIds);
     } catch { return []; }
   })();
   try { marker.beginStart(localOn); } catch { /* the marker cannot be written: this start is not kept */ }

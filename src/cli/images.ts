@@ -23,7 +23,7 @@ export async function images(paths: Paths, pull: boolean): Promise<void> {
   const bundled = bundledPlugins();
   // One an older Household's local copy of its id keeps from starting is not on (read-only, as the daemon decides).
   const blocked = legacyBlocks(paths.database, bundled, bundledManifest);
-  const harnesses = harnessImages(knownAgents().values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest, new Set(blocked.keys())));
+  const harnesses = harnessImages(knownAgents().values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest, blocked));
   const statuses = await imageStatuses(harnesses, imageSources(), (ref) => runtime.invoke(["image", "inspect", ref, "--format", "json"]));
   let failed = false;
   for (const status of statuses) {
