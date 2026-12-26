@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 
 import type { House } from "../../src/core/household";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
-import { PluginHost, PortBook, pluginsDir, type LegacyGrant } from "../../src/app/plugin-host";
+import { PluginHost, PortBook, pluginsDir, type LegacyGrant, type PluginHostDeps } from "../../src/app/plugin-host";
 import { PluginInstalls } from "../../src/app/plugin-installs";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import type { BundledPlugin } from "../../src/app/plugins";
@@ -34,7 +34,7 @@ class MemoryRecords implements PluginRecords {
   markRemoved(id: string, at: number) { const row = this.rows.get(id); if (row) row.removedAt = at; }
 }
 
-interface Options { bundled?: BundledPlugin[]; legacy?: Record<string, LegacyGrant>; featureNames?: string[]; records?: MemoryRecords; stateDir?: string }
+interface Options { bundled?: BundledPlugin[]; legacy?: Record<string, LegacyGrant>; featureNames?: string[]; records?: MemoryRecords; stateDir?: string; holds?: PluginHostDeps["holds"] }
 
 function setup(options: Options = {}) {
   const stateDir = options.stateDir ?? tempDir();
@@ -45,6 +45,7 @@ function setup(options: Options = {}) {
     redact: (text) => text,
     reservedIds: () => [],
     ...(options.featureNames ? { featureNames: () => options.featureNames! } : {}),
+    ...(options.holds ? { holds: options.holds } : {}),
     coreNames: () => ({ kinds: [], platforms: [] }),
     houses: () => [{ name: "work", pets: [{ name: "sibling", title: "Sibling" }], features: {} } as unknown as House],
     ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
@@ -209,5 +210,56 @@ describe("an --override record whose id no plugin of Household's own has any mor
     await start(second.host, {});
     expect(second.host.originsOf("tasks")).toEqual(["cron"]);
     expect(view(second.host, "lister").state).toBe("disabled");
+  });
+});
+
+describe("holds of the origins plugins own (P5.3a, p5-design.md §3.4)", () => {
+  const legacy: Record<string, LegacyGrant> = { tasks: { grants: ["bot-turns"], origins: ["cron"] }, feeds: { grants: ["inbox-delivery"], origins: ["inbox"] } };
+  const recorder = () => {
+    const told: string[] = [];
+    return { told, holds: { hold: (origin: string) => { told.push(`hold ${origin}`); }, release: (origin: string) => { told.push(`release ${origin}`); } } };
+  };
+
+  test("held at the start for every origin of the registry; released as its plugin is on; held again as it is turned off or fails", async () => {
+    const { told, holds } = recorder();
+    const { host } = setup({ legacy, holds, bundled: [
+      bundled("tasks", { activate: () => undefined }, { grants: ["bot-tools", "bot-turns"] }),
+      bundled("feeds", { activate: () => { throw new Error("broken"); } }, { grants: ["bot-tools", "inbox-delivery"] }),
+    ] });
+    host.discover();
+    await host.prepare(on("tasks", "feeds"));
+    host.holdOwnedOrigins();
+    expect(told).toEqual(["hold cron", "hold inbox"]);
+    await host.activateAll();
+    // In id order: feeds fails (its origin stays held), tasks is on (its origin released).
+    expect(told.slice(2)).toEqual(["hold inbox", "release cron"]);
+    expect([view(host, "feeds").state, view(host, "tasks").state]).toEqual(["failed", "active"]);
+    told.length = 0;
+    await host.reconcile(on("feeds"));
+    expect(told).toEqual(["hold cron"]);
+    told.length = 0;
+    await host.reconcile(on("tasks", "feeds"));
+    expect(told).toEqual(["release cron"]);
+  });
+
+  test("a registry plugin that exports only describe (no activate) has its origin released as it is on", async () => {
+    const { told, holds } = recorder();
+    const { host } = setup({ legacy, holds, bundled: [bundled("tasks", { describe: () => ({}) }, { grants: ["bot-tools", "bot-turns"] })] });
+    host.discover();
+    await host.prepare(on("tasks"));
+    host.holdOwnedOrigins();
+    await host.activateAll();
+    expect(view(host, "tasks").state).not.toBe("failed");
+    expect(told).toEqual(["hold cron", "hold inbox", "release cron"]);
+  });
+
+  test("with no plugin there to own them, every origin of the registry stays held", async () => {
+    const { told, holds } = recorder();
+    const { host } = setup({ legacy, holds });
+    host.discover();
+    await host.prepare({});
+    host.holdOwnedOrigins();
+    await host.activateAll();
+    expect(told).toEqual(["hold cron", "hold inbox"]);
   });
 });
