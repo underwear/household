@@ -4,7 +4,7 @@ import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/conn
 import { LEGACY_CONNECTOR_LISTS } from "../../src/app/connectors";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { PluginConnectors, type PluginConnectorsDeps } from "../../src/app/plugin-connectors";
-import type { PluginContext } from "../../src/core/plugin";
+import type { Contributions, PluginContext } from "../../src/core/plugin";
 import { PluginHost, PortBook, pluginLib, type PluginConnectorKind } from "../../src/app/plugin-host";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import { bundledFiles, LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
@@ -93,15 +93,35 @@ export class MicrosoftFake {
 }
 
 /** The plugin as Household bundles it: its manifest, its daemon entry, its files' digest (`files`, else its folder's). */
-export function microsoftBundled(files?: string, capture?: (ctx: PluginContext) => void): BundledPlugin {
+export function microsoftBundled(files?: string, capture?: (ctx: PluginContext) => PluginContext | void): BundledPlugin {
   return {
     manifest, files: () => files ?? bundledFiles("microsoft"),
     load: async () => {
       const plugin = await import("../../src/plugins/microsoft/daemon.ts");
-      return capture ? { ...plugin, activate: (ctx: PluginContext) => { capture(ctx); return plugin.activate(ctx); } } : plugin;
+      return capture ? { ...plugin, activate: (ctx: PluginContext) => plugin.activate(capture(ctx) ?? ctx) } : plugin;
     },
   };
 }
+
+/**
+ * What the plugin did that only it sees, recorded by the kit around its real code: each handle its device flow's `start`
+ * gave Household, and each redaction slot it let go (`ctx.secrets.release`).
+ */
+export interface Recorded { handles: string[]; released: string[] }
+const recording = (ctx: PluginContext, recorded: Recorded): PluginContext => ({
+  ...ctx,
+  secrets: Object.freeze({ mark: ctx.secrets.mark, release: (slot: string) => { recorded.released.push(slot); ctx.secrets.release(slot); } }),
+});
+/** A contribution whose device flow's `start` records the handle it gives back (nothing else changed). */
+const recordingStarts = (contributions: Contributions, recorded: Recorded): Contributions => ({
+  ...contributions,
+  connectors: contributions.connectors?.map((each) => {
+    const device = each.flows.device;
+    if (!device?.start) return each;
+    const start = device.start;
+    return { ...each, flows: { ...each.flows, device: { ...device, start: async (a: Parameters<typeof start>[0]) => { const begun = await start(a); recorded.handles.push(begun.handle); return begun; } } } };
+  }),
+});
 
 /** A workspace with two bots, a sideworker of the first, and a scout: the old suite's. */
 export const HOME: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }, { name: "worker", sideworker: { parent: "alice", cwd: "/" } }, { name: "scout", scout: {} as never }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
@@ -144,9 +164,16 @@ export async function microsoftKit(options: MicrosoftKitOptions = {}) {
   let houses: House[] = [HOME, { ...HOME, name: "other" }];
   let frame: PluginConnectors | undefined;
   const contexts: PluginContext[] = [];
+  const recorded: Recorded = { handles: [], released: [] };
+  // The real plugin, its context's redaction recorded, and the handles its device flow gives Household.
+  const bundle = microsoftBundled(options.files, (ctx) => { const seen = recording(ctx, recorded); contexts.push(seen); return seen; });
+  const recordedBundle: BundledPlugin = { ...bundle, load: async () => {
+    const plugin = await bundle.load() as { activate: (ctx: PluginContext) => Contributions };
+    return { ...plugin, activate: (ctx: PluginContext) => recordingStarts(plugin.activate(ctx), recorded) };
+  } };
   const stateDir = tempDir();
   const host = new PluginHost({
-    stateDir, version: "0.23.0", bundled: [microsoftBundled(options.files, (ctx) => { contexts.push(ctx); })], records: store.plugins, legacy: LEGACY_GRANTS,
+    stateDir, version: "0.23.0", bundled: [recordedBundle], records: store.plugins, legacy: LEGACY_GRANTS,
     log: { info: (line) => lines.push(line), warn: (line) => lines.push(line), error: (line) => lines.push(line) }, redact: (text) => text,
     reservedIds: () => [], houses: () => houses, ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     coreNames: () => ({ kinds: [], platforms: [], connectors: ["mail", "whatsapp"], credentialSources: [] }),
@@ -205,6 +232,6 @@ export async function microsoftKit(options: MicrosoftKitOptions = {}) {
   const expire = () => store.set("house.connectors.microsoft.v1", JSON.stringify(stored().map((c) => ({ ...c, expiresAt: 0 }))));
   const disconnect = (id: string, house = "home") => frame!.routes(new Request(`${ORIGIN}/api/houses/${house}/connectors/microsoft/${id}`, { method: "DELETE" }));
   const cancel = (id: string, house = "home") => frame!.routes(new Request(`${ORIGIN}/api/houses/${house}/connectors/microsoft/flows/${id}`, { method: "DELETE" }));
-  return { microsoft, contexts, store, host, frame, writes, approvals, bindings, lives, lines, database, blobsFile, kind, connector, begin, flow, settled, connect, share, request, tool, place, stored, expire, disconnect, cancel, stop };
+  return { microsoft, contexts, recorded, store, host, frame, writes, approvals, bindings, lives, lines, database, blobsFile, kind, connector, begin, flow, settled, connect, share, request, tool, place, stored, expire, disconnect, cancel, stop };
 }
 export type MicrosoftKit = Awaited<ReturnType<typeof microsoftKit>>;

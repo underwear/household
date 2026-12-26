@@ -73,10 +73,42 @@ test("the code is the owner's alone: another session or workspace can't read or 
   k.microsoft.entered = () => Response.json({ access_token: "private-access", refresh_token: "private-refresh", expires_in: 3600, scope: "User.Read Tasks.Read" });
   later(6_000);
   await waitFor(() => k.frame.connectionsIn("microsoft", "home").length === 1);
-  // Its handle is forgotten by the plugin: a poll of it again (as a replay would) is refused, nothing asked of Microsoft.
+  // The handle the plugin gave Household, forgotten once connected: polled again (as a replay would) it is refused, and
+  // nothing is asked of Microsoft; its device code's redaction slot was let go.
+  expect(k.recorded.handles).toHaveLength(1);
+  const [handle] = k.recorded.handles;
+  expect(k.recorded.released).toContain(`microsoft/device/${handle}`);
   const before = k.microsoft.calls.length;
   const contribution = k.kind().contribution!;
+  await expect(contribution.flows.device!.poll!(handle!, new AbortController().signal)).rejects.toThrow("ended");
   await expect(contribution.flows.device!.poll!("no-such-handle", new AbortController().signal)).rejects.toThrow("ended");
+  expect(k.microsoft.calls).toHaveLength(before);
+});
+
+test("a sign-in cancelled before the code is entered lets its device code go at once; its handle polls nothing", async () => {
+  const k = await setup();
+  k.microsoft.entered = () => Response.json({ error: "authorization_pending" }, { status: 400 });
+  const view = await k.begin();
+  await waitFor(() => k.microsoft.tokens("urn:ietf:params:oauth:grant-type:device_code").length === 1);
+  const [handle] = k.recorded.handles;
+  expect((await k.cancel(view.id))!.status).toBe(200);
+  expect(k.recorded.released).toContain(`microsoft/device/${handle}`);
+  const before = k.microsoft.calls.length;
+  await expect(k.kind().contribution!.flows.device!.poll!(handle!, new AbortController().signal)).rejects.toThrow("ended");
+  expect(k.microsoft.calls).toHaveLength(before);
+});
+
+test("a write operation never goes out as a read, whatever calls it: refused, nothing sent to Microsoft", async () => {
+  const k = await setup();
+  const id = await k.connect("auto");
+  const contribution = k.kind().contribution!;
+  const subject = k.stored()[0]!.subject as string;
+  const before = k.microsoft.calls.length;
+  for (const operation of ["todo.lists.create", "todo.tasks.delete"]) {
+    const params = operation === "todo.lists.create" ? { displayName: "Sneaky" } : { listId: "l", taskId: "t" };
+    const call = { caller: { house: "home", bot: "alice", agent: "alice", role: "bot" as const }, connection: id, accountId: subject, signal: new AbortController().signal };
+    await expect(contribution.read(call, operation, params)).rejects.toThrow(`${operation} is a change: it goes through its approval`);
+  }
   expect(k.microsoft.calls).toHaveLength(before);
 });
 
@@ -165,20 +197,6 @@ test("a copy whose OAuth client is named empty can't begin a sign-in, and says w
   const k = await setup(undefined, undefined, { hostEnv: { HOUSEHOLD_MICROSOFT_CLIENT_ID: "" } });
   await expect(k.begin()).rejects.toThrow("Microsoft sign-in isn't set up");
   expect(k.microsoft.calls).toEqual([]);
-});
-
-test("a write operation never goes out as a read, whatever calls it: refused, nothing sent to Microsoft", async () => {
-  const k = await setup();
-  const id = await k.connect("auto");
-  const contribution = k.kind().contribution!;
-  const subject = k.stored()[0]!.subject as string;
-  const before = k.microsoft.calls.length;
-  for (const operation of ["todo.lists.create", "todo.tasks.delete"]) {
-    const params = operation === "todo.lists.create" ? { displayName: "Sneaky" } : { listId: "l", taskId: "t" };
-    const call = { caller: { house: "home", bot: "alice", agent: "alice", role: "bot" as const }, connection: id, accountId: subject, signal: new AbortController().signal };
-    await expect(contribution.read(call, operation, params)).rejects.toThrow(`${operation} is a change: it goes through its approval`);
-  }
-  expect(k.microsoft.calls).toHaveLength(before);
 });
 
 // ---- bots, access and the account's changes --------------------------------------------------------------------------
