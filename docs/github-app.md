@@ -69,8 +69,9 @@ treats the secrets it already holds:
   sideworker's or scout's VM.
 - **Kept out of logs.** The key, every signed request and every token are taken out of Household's logs, error messages
   and `house doctor`.
-- **In backups, on purpose.** `house export` and `house import` say that the backup holds the App's private keys and is
-  to be kept as safely as the secrets it already holds. A Household restored without the plugin keeps the keys unread.
+- **In backups, on purpose.** `house export` and `house import` say that the backup may hold the App's private keys (it
+  does once an account was ever added, unless all were removed since) and is to be kept as safely as the secrets it
+  already holds. A Household restored without the plugin keeps the keys unread.
 - **Removed with its account.** Removing an account (in the Secrets list, or `house secret source rm`) deletes its key
   at once; an account a secret still uses can't be removed. Removing a workspace removes its accounts too: at once, or,
   if the plugin is off then, as soon as it is on again; a workspace removed and made again under the same name in
