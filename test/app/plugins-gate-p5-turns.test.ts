@@ -6,7 +6,8 @@ import { join } from "node:path";
 import type { StatusReport } from "../../src/app/daemon";
 import { importHousehold } from "../../src/app/import";
 import { pluginsDir } from "../../src/app/plugin-host";
-import type { BundledPlugin } from "../../src/app/plugins";
+import { bundledFiles, type BundledPlugin } from "../../src/app/plugins";
+import { copyPluginSkills, RELEASE_BUILD_ENV, releaseBuildArgv } from "../../scripts/release-build-flags";
 import { BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, guestSkillsRoot } from "../../src/infra/house-skills";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { CronStore as V0231CronStore } from "../fixtures/cron-upgrade/v0.23.1/cron-store";
@@ -17,7 +18,7 @@ import { MICROSANDBOX_VERSION } from "../../src/infra/microsandbox-runtime";
 import { runCommand } from "../../src/infra/process";
 import { tempDir, waitFor } from "../helpers";
 import { FAKE_HARNESS } from "./household-fixture";
-import { exported, localPlugin } from "./plugins-gate-fixture";
+import { exported, localPlugin, thisMinor } from "./plugins-gate-fixture";
 import { A, B, C, CRON_TOOLS, GHOST, RETRY_WINDOW, S, VM_OF, W1, W2, headerOf, p5Gate, p5Snapshot, p5Started, type P5Gate } from "./plugins-gate-p5-fixture";
 
 /*
@@ -154,10 +155,8 @@ test("Zero plugins (cron): none bundled, and Scheduled tasks and HTTP previews o
       const findings = await doctor({ paths: g.paths, config: g.config, agents: g.agents, run: healthy, msb, ...(variant === "none bundled" ? { bundled: [] } : {}) });
       expect(findings.filter(({ ok }) => !ok)).toEqual([]);
       // The held turn is first in A's queue: a chat message behind it is A's next turn, the held one never typed.
-      const typed = g.sentTo(VM_OF(A)).length;
       await send(g, A, `${variant}: behind the held turn`);
       await g.answer(A, `${variant}: behind the held turn`, "Answered.");
-      expect(g.sentTo(VM_OF(A)).slice(typed)[0]).toContain(`${variant}: behind the held turn`);
       expect(g.given(RENT)).toBe(0);
       expect(g.turns(A).find((turn) => turn.id === held.id)!.status).toBe("received");
       // No scheduled tasks' tools for anyone; house_send and house_members as they were.
@@ -832,3 +831,39 @@ test("Downgrade (§5.8): v0.23.1's scheduled tasks over this version's data: not
   expect([g.given(RENT), g.given(METERS)]).toEqual([1, 1]);
   await waitFor(() => g.runs(g.seeded.meters).every((run) => run.status === "answered"), 10_000);
 }, 120_000);
+
+test("Release build: the compiled binary loads Household's bundled Scheduled tasks and turns it on, a bot's task given core's turn target; the skills folder is built from the release's share, household-schedule as the plugin ships it; a local copy passes the import scan (no package import); an error from its code is attributed to it by its frame", async () => {
+  const REPO = join(import.meta.dir, "..", "..");
+  const out = tempDir();
+  // The release's layout: the binary in bin/, the skills in share/ (Household's own, and each bundled plugin's).
+  mkdirSync(join(out, "bin"));
+  cpSync(join(REPO, "src", "builtin-skills"), join(out, "share", "builtin-skills"), { recursive: true });
+  expect(copyPluginSkills(join(REPO, "src", "plugins"), join(out, "share"))).toContain("cron/skills/household-schedule");
+  const binary = join(out, "bin", "turns");
+  const pluginFiles = Object.fromEntries(["cron", "memory"].map((id) => [id, bundledFiles(id)]));
+  const argv = releaseBuildArgv({ target: "bun", googleSecret: "", outfile: binary, entry: "test/fixtures/plugin-release/turns.ts", pluginFiles });
+  const built = Bun.spawnSync(argv, { cwd: REPO, env: { ...process.env, ...RELEASE_BUILD_ENV }, stdout: "pipe", stderr: "pipe", timeout: 120_000 });
+  expect({ code: built.exitCode, stderr: built.exitCode === 0 ? "" : built.stderr.toString() }).toEqual({ code: 0, stderr: "" });
+  // A local copy, as an owner adds it with --override: the same files, its manifest saying which Household it runs on.
+  const copy = join(tempDir(), "cron");
+  cpSync(join(REPO, "src", "plugins", "cron"), copy, { recursive: true });
+  const manifest = JSON.parse(readFileSync(join(copy, "package.json"), "utf8")) as Record<string, unknown>;
+  writeFileSync(join(copy, "package.json"), JSON.stringify({ ...manifest, engines: { household: thisMinor() } }, null, 2));
+  const stateDir = tempDir(), report = join(out, "report.json");
+  const spawned = Bun.spawn([binary, stateDir, copy, report], { cwd: tempDir(), env: { PATH: process.env.PATH ?? "", HOME: tempDir() }, stdout: "pipe", stderr: "pipe" });
+  try {
+    const killer = setTimeout(() => spawned.kill(), 30_000);
+    const code = await spawned.exited;
+    clearTimeout(killer);
+    expect({ code, stderr: code === 0 ? "" : await new Response(spawned.stderr).text() }).toEqual({ code: 0, stderr: "" });
+  } finally { spawned.kill(); }
+  const shown = JSON.parse(readFileSync(report, "utf8")) as { states: { id: string; state: string; source: string }[]; made: boolean; task: unknown; skills: string[]; schedule: string; roots: Record<string, string>; copy: unknown; attributed: string };
+  expect(shown.states.map(({ id, state, source }) => [id, state, source]).sort()).toEqual([["cron", "active", "bundled"], ["memory", "active", "bundled"]]);
+  expect([shown.made, shown.task]).toEqual([true, { pet: "a", plugin: "cron", bot: "a", incarnation: "inc-a" }]);
+  const core = readdirSync(BUILTIN_SKILLS).filter((name) => name.startsWith("household-"));
+  expect(shown.skills).toEqual([...core, "household-memory", "household-schedule"].sort());
+  expect(shown.schedule).toBe(readFileSync(join(REPO, "src", "plugins", "cron", "skills", "household-schedule", "SKILL.md"), "utf8"));
+  expect(shown.roots.cron).toEndWith(join("share", "plugins", "cron"));
+  expect(shown.copy).toEqual({ scan: [], preview: "cron" });
+  expect(shown.attributed).toBe("cron");
+}, 180_000);

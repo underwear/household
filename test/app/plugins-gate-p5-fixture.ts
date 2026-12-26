@@ -27,7 +27,8 @@ import { A, B, QUEUED_THROUGH_ENDPOINT, S, bundledBut, configSnapshot, gateFixtu
  *   bot, and a retry loop would ask again and again) and has a skills directory (its VM mounts the skills folder).
  *
  * Time: core frames a scheduled turn late by the wall clock (more than two minutes after it was due), so the tasks sit
- * an hour in the past (`T0`, a minute's start); the plugin's own clock (`clock.now`) starts at T0 + 5 s, and its
+ * an hour or more in the past (`T0`, an hour's start, so the ghost's hourly task is due an hour after it, whatever the
+ * time of day); the plugin's own clock (`clock.now`) starts at T0 + 5 s, and its
  * scheduler ticks only when a row says so (`tick`): Scheduled tasks as Household ships them (its manifest, its module,
  * its skill), activated with a clock and no timer of its own (`activateWith`, src/plugins/cron/daemon.ts), and wrapped
  * so a row can see what Household gave it (`CronHooks`), as the step-3 gate spies on its pilots.
@@ -138,7 +139,8 @@ export interface Turn { id: number; house: string; pet: string; status: string; 
  */
 export async function p5Gate() {
   const g = await gateFixture({ houseSkills: true });
-  const T0 = Math.floor(Date.now() / 60_000) * 60_000 - 60 * 60_000;
+  // An hour's start, one to two hours ago: late by the wall clock, and no hourly task falls due within a row's minutes.
+  const T0 = Math.floor(Date.now() / 3_600_000) * 3_600_000 - 3_600_000;
   const clock = { now: T0 + 5_000 };
   const hooks: CronHooks = { ctxs: [], callers: [], routeBots: [] };
   const idle = { now: true, looks: 0 };
@@ -147,6 +149,9 @@ export async function p5Gate() {
     translate: (payload) => (payload as { events?: AgentEvent[] }).events ?? [],
     isIdle: async () => { idle.looks++; return idle.now; },
   });
+  // The seed's VMs were made for its harness without a skills directory: made afresh at the first start, rather than
+  // restarted then to apply the new mounts (a restart's notice and its looks at the bot are no row's).
+  g.runtime.containers.clear();
   // What reached an agent: a `fake-send` into a VM that was there (the runtime records every attempt, one into a VM
   // not made yet included, which the mailbox then retries).
   const typed: string[] = [];
