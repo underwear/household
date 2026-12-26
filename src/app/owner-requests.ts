@@ -27,6 +27,3 @@ export function endedWords(label: string, how: RequestsEnd): { pending: string; 
   const ended = how === "off" ? "was turned off" : "stopped working";
   return { pending: `the ${label} plugin ${ended}, so this was cancelled; nothing changed`, open: `the ${label} plugin ${ended}` };
 }
-
-/** The words a request is cancelled with at the press (or before its card) when its plugin is no longer on. */
-export const pluginOffWords = (label: string): string => endedWords(label, "off").pending;

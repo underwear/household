@@ -34,6 +34,7 @@ import { keptConnectorKinds, legacyConnectorKey } from "../core/connector-lists"
 import { FeatureRegistry } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
 import { previewTools } from "./previews";
+import { endedWords } from "./owner-requests";
 import type { FolderIdentities } from "../infra/microsandbox-paths";
 import type { MsbReach } from "../infra/microsandbox-isolation";
 import { secretRequestTool } from "./secret-requests";
@@ -1404,6 +1405,17 @@ export async function startDaemon(deps: DaemonDeps) {
     // Plugins' credential sources (p4-design.md §5.2): their values count once each is on, and go the moment its run ends.
     // A removed workspace's accounts of its sources are deleted first, before they count as on (G2).
     credentialSources: { register: async (plugin) => { await sourceAccounts.registered(plugin); sourceValues.register(plugin); }, ended: (plugin, how) => sourceValues.ended(plugin, how) },
+    // Core's owner-request kinds (p5-design.md §3.9): previews and folder requests, whole, wired below (`wireRequests`);
+    // reached only once a plugin is on. A plugin's run ending cancels what it asked for and closes its previews.
+    ownerRequests: {
+      preview: { request: (caller, args, by) => previews.request(caller, args, by), list: (caller) => previews.list(caller), close: (caller, id) => previews.close(caller, id) },
+      folder: { request: (house, pet, args, by) => volumeRequests.request(house, pet, args, by) },
+      ended: async (plugin, label, how) => {
+        const words = endedWords(label, how);
+        volumeRequests.endPlugin(plugin, words.pending);
+        await previews.endPlugin(plugin, words);
+      },
+    },
   });
   pluginConnectors = new PluginConnectors({
     kinds: () => plugins.connectorKinds(), bindings: connectorBindings, writes: connectorWrites, gate: revocations, files: connectorOptions.files, incarnation: incarnationOf,

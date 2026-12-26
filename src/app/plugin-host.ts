@@ -25,7 +25,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, type OwnerRequestKind, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
+import { grantWords, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type HarnessFiles, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -43,6 +43,9 @@ import type { StartMarker } from "./plugin-breaker";
 import { pluginSwitch, type ToolProvider } from "./agent-routes";
 import { handleProblem, HandleSet, type Binds, type HandleChecks, type Vouched } from "./plugin-handles";
 import type { CallerGate } from "./revocations";
+import { endedWords, type Requester, type RequestsEnd } from "./owner-requests";
+import type { Previews } from "./previews";
+import type { VolumeRequests } from "./volumes";
 import type { BotDataHook } from "./bot-data";
 import type { BotReservations } from "./bot-reservations";
 import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
@@ -682,6 +685,17 @@ export interface PluginHostDeps {
    * is on (after its drain, before it registers). Idempotent both. None: nothing is held.
    */
   holds?: { hold(origin: string): void; release(origin: string): void };
+  /**
+   * Core's owner-request kinds (p5-design.md §3.9, D13): what `ctx.ownerRequests` carries a request to, for a plugin
+   * with the registry grant `owner-requests` and the kinds its manifest names; `ended` as such a plugin's run ends
+   * (turned off, its disable's third step; failed): its requests waiting are cancelled and its previews closed, resolved
+   * once their ports are free. None: such a plugin gets no `ctx.ownerRequests`, and its members are not there.
+   */
+  ownerRequests?: {
+    preview?: Pick<Previews, "request" | "list" | "close">;
+    folder?: Pick<VolumeRequests, "request">;
+    ended(plugin: string, label: string, how: RequestsEnd): Promise<void>;
+  };
 }
 
 /**
@@ -1151,6 +1165,8 @@ export class PluginHost {
     if (entry.activation?.gen.alive) { this.sourcesEnded(entry, "failed"); this.connectorsEnded(entry, "failed"); }
     // Its messages wait, held, until it is on again (a failure is never the owner's decision about them).
     this.markOrigins(entry, "hold");
+    // What it asked the owner for is cancelled, its previews closed (p5-design.md §3.9: a failed plugin as one turned off).
+    if (entry.activation?.gen.alive) void this.ownerRequestsEnded(entry, "failed");
     entry.activation?.gen.endAndRelease();
     entry.describeGen?.end();
     entry.state = "failed";
@@ -2250,6 +2266,7 @@ export class PluginHost {
       ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, strict) } : {}),
       ...(manifest.grants.includes("messenger") ? { messenger: this.messengerLocks(entry, gen, strict) } : {}),
       ...(manifest.grants.includes("connector") ? { connectors: this.connectorEvents(entry, live) } : {}),
+      ...(manifest.grants.includes("owner-requests") && this.deps.ownerRequests ? { ownerRequests: this.ownerRequestsOf(entry, strict) } : {}),
     };
     return ctx;
   }
@@ -2862,6 +2879,84 @@ export class PluginHost {
     if (!entry || !gen?.alive || gen.id !== vouched.generation) throw new HouseholdError(offWords(entry?.label ?? vouched.plugin));
     const problem = handleProblem(vouched, binds, this.handleChecks());
     if (problem) throw new HouseholdError(problem);
+  }
+
+  /**
+   * `ctx.ownerRequests` (registry grant `owner-requests`, p5-design.md §3.9, D13, M4, M6): the kinds its manifest names
+   * (`household.ownerRequests`, a subset of those Household's registry gives its id), each carried to core's service.
+   * Every member refuses from the disable's first step (`strict`), whatever the drain allows, and takes a caller handle
+   * core handed this activation for a call still running (`vouch`, binding the agent): never an owner route's bot, a copy,
+   * one from an earlier call or activation, or one built from arguments. The request carries who asked through it
+   * (`Requester`), so core checks it again before its card and at the owner's press, and cancels it as the plugin's run
+   * ends. Arguments are core's to validate; the plugin is given copies of core's views.
+   */
+  private ownerRequestsOf(entry: Entry, strict: () => void): PluginOwnerRequests {
+    const kinds = entry.manifest?.ownerRequests ?? [];
+    const core = this.deps.ownerRequests!;
+    const asking = (handle: unknown) => {
+      strict();
+      const vouched = this.vouch(entry.id, handle, "agent");
+      // `vouch` binding the agent refuses an owner route's bot already: a caller's handle is all that is left.
+      if (vouched.kind !== "caller") throw new HouseholdError(`plugin ${entry.label}: an owner's request names a bot, not an agent`);
+      const { house, agent, agentIncarnation } = vouched.caller;
+      const requester: Requester = { plugin: entry.id, problem: () => this.requestProblem(vouched) };
+      return { who: { house, pet: agent, ...(agentIncarnation !== undefined ? { incarnation: agentIncarnation } : {}) }, requester };
+    };
+    const preview = kinds.includes("preview") ? core.preview : undefined;
+    const folder = kinds.includes("folder") ? core.folder : undefined;
+    return Object.freeze({
+      ...(preview ? {
+        preview: Object.freeze({
+          open: (handle: ToolCaller, request: { port: unknown; title: unknown; reason: unknown }) => {
+            const { who, requester } = asking(handle);
+            return { ...preview.request(who, { port: request?.port, title: request?.title, reason: request?.reason }, requester) };
+          },
+          list: (handle: ToolCaller) => preview.list(asking(handle).who).map((view) => ({ ...view })),
+          close: async (handle: ToolCaller, id: string) => {
+            const { who } = asking(handle);
+            if (typeof id !== "string") throw new HouseholdError("id is required");
+            await preview.close(who, id);
+          },
+        }),
+      } : {}),
+      ...(folder ? {
+        folder: Object.freeze({
+          request: async (handle: ToolCaller, request: { action?: unknown; name: unknown; path?: unknown; access?: unknown; bots?: unknown; reason: unknown }) => {
+            const { who, requester } = asking(handle);
+            return { ...(await folder.request(who.house, who.pet, { action: request?.action, name: request?.name, path: request?.path, access: request?.access, bots: request?.bots, reason: request?.reason }, requester)) };
+          },
+        }),
+      } : {}),
+    });
+  }
+
+  /**
+   * Why a request made through a plugin may no longer go on (before its card, at the owner's press), in the words its card
+   * and its bot are told; undefined when it may: its plugin still on in the activation that asked, its caller still
+   * placed and admitted, the agent still at the incarnation that asked.
+   */
+  private requestProblem(vouched: Vouched): string | undefined {
+    const entry = this.entries.get(vouched.plugin);
+    const gen = entry?.activation?.gen;
+    if (!entry || !gen?.alive || gen.id !== vouched.generation) return endedWords(entry?.label ?? vouched.plugin, entry?.state === "failed" ? "failed" : "off").pending;
+    const problem = handleProblem(vouched, "agent", this.handleChecks());
+    return problem === undefined ? undefined : `${problem}, so this was cancelled; nothing changed`;
+  }
+
+  /**
+   * Tells core's owner-request kinds that `entry`'s run ends (turned off, failed): its requests waiting cancelled, its
+   * previews open closed. Resolves once they are (never rejects); none for a plugin without the grant, or as Household
+   * stops (core's services close everything then).
+   */
+  private ownerRequestsEnded(entry: Entry, how: "off" | "failed" | "stop"): Promise<void> | undefined {
+    if (how === "stop" || !entry.manifest?.grants.includes("owner-requests") || !this.deps.ownerRequests) return undefined;
+    const words = how === "off" ? "was turned off" : "failed";
+    try {
+      return this.deps.ownerRequests.ended(entry.id, entry.label, how).catch((error: unknown) => { this.deps.log.error(`plugin ${entry.label}: what it asked the owner for could not all be cancelled as it ${words} (${error instanceof Error ? error.message : "error"})`); });
+    } catch (error) {
+      this.deps.log.error(`plugin ${entry.label}: what it asked the owner for could not all be cancelled as it ${words} (${error instanceof Error ? error.message : "error"})`);
+      return undefined;
+    }
   }
 
   /**
@@ -3671,6 +3766,9 @@ export class PluginHost {
     own.describeGen?.endDraining(endedAt);
     // Step 2: the messages of the origins it owns are held from now on, kept queued and stored (never withdrawn).
     this.markOrigins(own, "hold");
+    // Step 3 (p5-design.md §3.9, M4): what it asked the owner for is cancelled, its previews closed and their ports freed,
+    // at once (a call still draining raises no card: its members refuse from step 1).
+    const requestsEnded = hadActivation ? this.ownerRequestsEnded(own, how) : undefined;
     if (hadActivation && how !== "failed") {
       // Draining: until every call that holds it open has settled (a request to its own server does not), or the deadline.
       const draining = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drains && !record.settled);
@@ -3679,6 +3777,7 @@ export class PluginHost {
       const deadline = () => (executing(activation?.gen) ? Math.max(until, endedAt + this.timeout("executeDrain")) : until);
       while ((draining(activation?.gen) || draining(own.describeGen)) && this.now() < deadline()) await Bun.sleep(20);
     }
+    if (requestsEnded) await settledWithin([requestsEnded], Math.max(until - this.now(), 1000));
     // Step 5: what its grants gave is taken back. Its skills leave the folder bots' VMs mount (a VM sees that at its
     // next start).
     if (own.manifest?.guest?.skills.length) { try { this.deps.skillsGone?.(own.id); } catch { /* the next reload's build removes them */ } }

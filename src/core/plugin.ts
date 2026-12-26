@@ -798,6 +798,56 @@ export interface PluginContext {
   readonly messenger?: PluginMessenger;
   /** Grant `connector`: what it may tell core of its kinds' connections (`PluginConnectors`). */
   readonly connectors?: PluginConnectors;
+  /**
+   * Registry grant `owner-requests`: the owner-request kinds its manifest names (`household.ownerRequests`), each core's
+   * (`PluginOwnerRequests`). None for a plugin without that grant.
+   */
+  readonly ownerRequests?: PluginOwnerRequests;
+}
+
+/**
+ * A preview as core keeps it and shows it (p5-design.md §3.9): of the agent that asked (`house`, `pet`; its incarnation
+ * as the relay vouched for it, when it has one), its port and title, and where it is: waiting for the owner, opening, or
+ * open at `url` until `expires_at`.
+ */
+export interface OwnerPreview {
+  house: string;
+  pet: string;
+  incarnation?: string;
+  id: string;
+  port: number;
+  title: string;
+  status: "pending" | "opening" | "active";
+  requested_at: string;
+  url?: string;
+  expires_at?: string;
+}
+
+/**
+ * Owner requests (p5-design.md §3.9, D13; registry grant `owner-requests`): host capabilities a bot asks for, which core
+ * checks, shows on its own card naming the agent that asked, and carries out only on the owner's press, with its own
+ * deadlines. Each member takes a caller handle core handed this activation for a call still running (an owner route's
+ * bot is refused: these act for an agent), and binds the agent at the relay's incarnation. Core validates every value as
+ * given (a plugin passes its tool's arguments as they came), checks the request again before the card is raised and at
+ * the press (the plugin still on in the activation that asked, the agent still the one that asked), and cancels what is
+ * waiting, and closes the previews open, as the plugin is turned off or fails. Every member refuses from the plugin's
+ * disable's first step. The plugin sees views and results only.
+ */
+export interface PluginOwnerRequests {
+  /** Kind `preview`: a port of the asking agent's own VM shown to the owner by a link, each time for 15 minutes at most. */
+  preview?: {
+    /** Asks the owner (pending at once; the agent is told the outcome); the same port asked again gives the one waiting or open. */
+    open(caller: ToolCaller, request: { port: unknown; title: unknown; reason: unknown }): OwnerPreview;
+    /** The asking agent's previews waiting or open. */
+    list(caller: ToolCaller): OwnerPreview[];
+    /** Closes one of the asking agent's previews (its connections too), or cancels its card. */
+    close(caller: ToolCaller, id: string): Promise<void>;
+  };
+  /** Kind `folder`: a folder of this computer shared with bots of the asking bot's workspace (create, update, delete). */
+  folder?: {
+    /** Asks the owner; resolves what the asking bot is told (`status`: pending, busy or refused, and its words). */
+    request(caller: ToolCaller, request: { action?: unknown; name: unknown; path?: unknown; access?: unknown; bots?: unknown; reason: unknown }): Promise<Record<string, unknown>>;
+  };
 }
 
 /**
