@@ -90,6 +90,23 @@ test("the networks of this machine's VMs and containers are this machine: never 
   expect(await lan("fd07:b51a:cc67::9")).toMatchObject({ lan: "fd07:b51a:cc67:0:0:0:0:9" });
 });
 
+test("with lan, this machine and its VMs' networks are refused in every IPv6 form that carries their IPv4 address", async () => {
+  const face = (address: string, cidr: string) => [{ address, cidr, netmask: "", family: "IPv4", mac: "", internal: false } as never];
+  const own = () => ownAddresses({ en0: face("192.168.1.5", "192.168.1.5/24"), bridge100: face("192.168.64.1", "192.168.64.1/24") });
+  const answers = { "vm.example": ["::ffff:c0a8:4002"], "nat64-vm.example": ["64:ff9b::c0a8:4002"], "compat-vm.example": ["::c0a8:4002"], "6to4-vm.example": ["2002:c0a8:4002::1"], "me.example": ["::FFFF:C0A8:0105"], "nat64-me.example": ["64:ff9b::192.168.1.5"], "printer.example": ["::ffff:c0a8:0178"] };
+  const lan = (host: string) => screenHost(host, dns(answers).resolve, own, undefined, true);
+  // A container on the VM bridge (192.168.64.2) and this machine (192.168.1.5), each in a form `inSubnet` and the own-address set missed.
+  expect(await lan("vm.example")).toEqual({ private: "0:0:0:0:0:ffff:c0a8:4002" });
+  expect(await lan("nat64-vm.example")).toEqual({ private: "64:ff9b:0:0:0:0:c0a8:4002" });
+  expect(await lan("compat-vm.example")).toEqual({ private: "0:0:0:0:0:0:c0a8:4002" });
+  expect(await lan("6to4-vm.example")).toEqual({ private: "2002:c0a8:4002:0:0:0:0:1" });
+  expect(await lan("me.example")).toEqual({ private: "0:0:0:0:0:ffff:c0a8:105" });
+  expect(await lan("nat64-me.example")).toEqual({ private: "64:ff9b:0:0:0:0:c0a8:105" });
+  expect(await lan("::ffff:c0a8:4002")).toEqual({ private: "0:0:0:0:0:ffff:c0a8:4002" });
+  // Another device on the local network still passes, in its hex form too.
+  expect(await lan("printer.example")).toMatchObject({ lan: "0:0:0:0:0:ffff:c0a8:178" });
+});
+
 test("an IPv4-mapped spelling of this machine, its VMs or containers is still this machine, hex or dotted", async () => {
   const face = (address: string, cidr: string) => [{ address, cidr, netmask: "", family: "IPv4", mac: "", internal: false } as never];
   const own = () => ownAddresses({ en0: face("192.168.1.10", "192.168.1.10/24"), bridge100: face("192.168.64.1", "192.168.64.1/24"), docker0: face("172.17.0.1", "172.17.0.1/16") });
@@ -141,4 +158,25 @@ test("cloud metadata is never let through, IPv6 or IPv4, in any spelling, with l
   }
   // The rest of the unique local range is still the local network.
   expect(await screenHost("fd00:ec2::253", dns({}).resolve, none, undefined, true)).toMatchObject({ lan: "fd00:ec2:0:0:0:0:0:253" });
+});
+
+test("Scaleway's and Akamai Cloud's IPv6 metadata addresses are refused with lan or without, in any spelling", async () => {
+  for (const lan of [true, false]) {
+    for (const form of ["fd00:42::42", "FD00:42:0:0:0:0:0:42", "[fd00:42::42]", "fd00:a9fe:a9fe::1", "fd00:a9fe:a9fe:0:0:0:0:1", "fe80::a9fe:a9fe", "169.254.42.42", "::ffff:a9fe:2a2a"]) {
+      expect([form, lan, await screenHost(form, dns({}).resolve, none, undefined, lan)]).toEqual([form, lan, { private: canonicalAddress(form) }]);
+      expect([form, lan, await screenHost("meta.example", dns({ "meta.example": [form] }).resolve, none, undefined, lan)]).toEqual([form, lan, { private: canonicalAddress(form) }]);
+    }
+  }
+  expect(await screenHost("fd00:42::43", dns({}).resolve, none, undefined, true)).toMatchObject({ lan: "fd00:42:0:0:0:0:0:43" });
+});
+
+test("NAT64 or 6to4 carrying this machine's own public IPv4 address is this machine, never public", async () => {
+  const own = () => ["127.0.0.1", "203.0.114.7"];
+  for (const lan of [true, false]) {
+    for (const form of ["64:ff9b::cb00:7207", "64:ff9b::203.0.114.7", "2002:cb00:7207::1", "::ffff:cb00:7207", "203.0.114.7"]) {
+      expect([form, lan, await screenHost("me.example", dns({ "me.example": [form] }).resolve, own, undefined, lan)]).toEqual([form, lan, { private: canonicalAddress(form) }]);
+    }
+  }
+  // Another public address in the same forms is still public.
+  expect(await screenHost("other.example", dns({ "other.example": ["64:ff9b::cb00:7208"] }).resolve, own)).toMatchObject({ address: "64:ff9b:0:0:0:0:cb00:7208" });
 });
