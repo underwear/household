@@ -12,6 +12,9 @@ import { AGENT_TOOL_ENV } from "./install-env";
 /** The most a harness's environment may be, names and values in UTF-8 (`HOUSEHOLD_INSTRUCTIONS` carries the system prompt). */
 export const HARNESS_ENV_MAX_BYTES = 512 * 1024;
 
+/** The most variables a harness's environment may set. */
+export const HARNESS_ENV_MAX_VARIABLES = 256;
+
 /** A variable's name as a harness may set one: a letter or `_` first, then letters, digits and `_`, at most 64. */
 export const HARNESS_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
@@ -24,7 +27,7 @@ export const SKILL_LINK_VARIABLES: readonly string[] = ["HOUSEHOLD_SKILLS_DIRECT
 /** What core sets in every launch beside the harness (its tools' variables, its skill links): never a harness's. */
 export const CORE_LAUNCH_NAMES: ReadonlySet<string> = new Set([...Object.keys(AGENT_TOOL_ENV), ...SKILL_LINK_VARIABLES]);
 
-/** Any proxy variable, either case (`HTTPS_PROXY`, `no_proxy`, `ALL_PROXY`, `FTP_PROXY`): where traffic goes is core's. */
+/** The proxy variables, either case (`HTTPS_PROXY`, `no_proxy`, `ALL_PROXY`, `FTP_PROXY`): where traffic goes is core's. */
 const PROXY = /(?:^|_)PROXY$/i;
 
 /**
@@ -33,6 +36,16 @@ const PROXY = /(?:^|_)PROXY$/i;
  * URL is where a placeholder would be sent.
  */
 const CREDENTIAL_OR_ENDPOINT = /(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|AUTH_HEADER|BASE_URL|API_BASE|API_URL|ENDPOINT)$/i;
+
+const isPlainMap = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+
+/**
+ * `env` read once into a plain object of its own (`Object.entries`: each getter, or a Proxy's traps, run once), when it
+ * is a plain map; undefined otherwise. What is checked and what is launched is this one copy.
+ */
+export function envSnapshot(env: unknown): Record<string, unknown> | undefined {
+  return isPlainMap(env) ? Object.fromEntries(Object.entries(env)) : undefined;
+}
 
 /** What a harness's environment is checked against: the names core sets itself, and the key placeholders' names. */
 export interface HarnessEnvRules {
@@ -47,12 +60,14 @@ export interface HarnessEnvRules {
  * when it passes. `env` comes from plugin code: anything but a plain object of strings is refused.
  */
 export function harnessEnvProblem(env: unknown, rules: HarnessEnvRules): string | undefined {
-  if (!env || typeof env !== "object" || Array.isArray(env) || (Object.getPrototypeOf(env) !== Object.prototype && Object.getPrototypeOf(env) !== null)) return "its environment is not a map of variables";
+  if (!isPlainMap(env)) return "its environment is not a map of variables";
+  const names = Object.keys(env);
+  if (names.length > HARNESS_ENV_MAX_VARIABLES) return `its environment sets more than ${HARNESS_ENV_MAX_VARIABLES} variables`;
   let bytes = 0;
   const encoder = new TextEncoder();
-  for (const name of Object.keys(env)) {
-    const shown = JSON.stringify(name.slice(0, 64));
-    if (!HARNESS_ENV_NAME.test(name)) return `its environment sets ${shown}, which is no variable's name (letters, digits and _, not starting with a digit, at most 64)`;
+  for (const name of names) {
+    // A name that is none is not repeated (it is the plugin's text, and goes into the owner's status).
+    if (!HARNESS_ENV_NAME.test(name)) return "its environment sets a variable whose name is none (letters, digits and _, not starting with a digit, at most 64)";
     const value: unknown = (env as Record<string, unknown>)[name];
     if (typeof value !== "string") return `its environment sets ${name} to something that is not text`;
     if (value.includes("\0")) return `its environment sets ${name} to text with a NUL character`;

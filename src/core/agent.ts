@@ -192,8 +192,13 @@ export function matchKey(agent: Pick<AgentAdapter, "name" | "providers" | "keys"
     const account = use.marker.account(value);
     // A marker is never a credential, its account malformed or not: no key kind may take it (`sourceUseOf` agrees).
     if (account === undefined) return { problem: agent.keyProblem };
+    // A harness plugin's placeholders for the account run as its code: one that throws (or gives what is no placeholder)
+    // is this key's problem alone, never every placement's.
+    let env: Record<string, string>;
+    // Its words without a log ref: a problem is told apart by its words (`ConfigStore`), and a ref is new each time.
+    try { env = { ...use.env(account) }; } catch (error) { const words = error instanceof Error ? error.message.replace(/\s*\(ref [0-9a-f]{8}\)/g, "").slice(0, 200) : ""; return { problem: `${agent.name} could not make the placeholders of this ${use.marker.label}${words ? ` (${words})` : ""}` }; }
     return {
-      use: { kind: use.kind, ...(use.accountConnectors === undefined ? {} : { accountConnectors: use.accountConnectors }), env: { ...use.env(account) }, wire: copyWire(use.wire), ...(use.connectorWire ? { connectorWire: copyWire(use.connectorWire) } : {}) },
+      use: { kind: use.kind, ...(use.accountConnectors === undefined ? {} : { accountConnectors: use.accountConnectors }), env, wire: copyWire(use.wire), ...(use.connectorWire ? { connectorWire: copyWire(use.connectorWire) } : {}) },
       account,
     };
   }

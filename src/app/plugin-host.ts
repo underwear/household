@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import type { Server } from "bun";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { z } from "zod";
 import { brandOf, HouseholdError } from "../core/errors";
 import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel, type SeenChat } from "../core/channel";
@@ -330,6 +330,8 @@ interface Entry {
   sectionWarning?: string;
   /** Its connector operations' parameters as JSON Schema, by kind and operation, made as `describe`'s copy was. */
   connectorSchemas?: Map<string, Map<string, unknown>>;
+  /** Each harness's placeholder names as its describe's check found them (a source use's `env` is asked once, there). */
+  harnessKeyNames?: Map<string, Set<string>>;
 }
 
 interface Activation {
@@ -1194,6 +1196,15 @@ export class PluginHost {
     const theirs = bundled ? PluginHost.names(bundled).harnesses : [];
     const extra = own.find((name) => !theirs.includes(name));
     if (extra) return `the harness ${extra} is not one of the plugin it replaces: a plugin added in place of Household's own runs on that one's image, so only its harnesses`;
+    // Nor more than that one's hosts and reserved names: an override approved for its code must not draw the keys
+    // already there to a host of its own, nor take variable names workspace secrets may hold now.
+    for (const harness of manifest.provides.harnesses ?? []) {
+      const original = bundled!.provides.harnesses!.find((each) => each.name === harness.name)!;
+      const host = harness.wire.find((each) => !original.wire.includes(each));
+      if (host) return `its harness ${harness.name} sends keys to ${host}, which the plugin it replaces does not: a plugin added in place of Household's own may use only that one's hosts`;
+      const prefix = (harness.reservedEnv ?? []).find((each) => !(original.reservedEnv ?? []).includes(each));
+      if (prefix) return `its harness ${harness.name} keeps the variable names ${prefix}… for itself, which the plugin it replaces does not: a plugin added in place of Household's own keeps only that one's`;
+    }
     return undefined;
   }
 
@@ -1549,11 +1560,15 @@ export class PluginHost {
     const harnessList = (harnesses ?? []) as unknown[];
     if (!sameSet(harnessList.map((harness) => (harness as { name?: unknown } | null)?.name as string), (manifest.provides.harnesses ?? []).map((harness) => harness.name))) return "the harnesses it describes are not the ones its manifest provides";
     const sources = new Set(this.deps.harnessSources?.().keys() ?? []);
+    const keyNames = new Map<string, Set<string>>();
     for (const harness of harnessList) {
       const declared = manifest.provides.harnesses!.find((each) => each.name === (harness as { name: string }).name)!;
-      const problem = describedHarnessProblem(harness, declared, sources);
+      const names = new Set<string>();
+      const problem = describedHarnessProblem(harness, declared, sources, names);
       if (problem) return problem;
+      keyNames.set(declared.name, names);
     }
+    entry.harnessKeyNames = keyNames;
     const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest && !other.clashed).map((other) => other.manifest!);
     const clash = this.nameClash(manifest, others);
     if (clash) entry.clashed = true;
@@ -1771,6 +1786,12 @@ export class PluginHost {
       }
     }
     activation.contributions = copy;
+    // Its harnesses, made once now (p6-design.md §2.3): one that can't be made fails it before it counts as on.
+    if (entry.described?.harnesses?.length) {
+      const harnesses = this.composeHarnesses(entry, activation);
+      if ("problem" in harnesses) { this.failRun(entry, harnesses.problem as string); return; }
+      activation.harnesses = harnesses;
+    }
     // Its connector kinds, by core (p4-design.md §3.1 Registration): its removed workspaces' accounts forgotten first,
     // then its approvals bound and its tools made. A throw fails it; what was registered goes at its end.
     if (copy.connectors?.length) {
@@ -2723,42 +2744,63 @@ export class PluginHost {
    * The folder harness `name` of `entry` builds its image from: its bundled plugin's folder and the manifest's
    * `image.context`; for a local plugin in place of a bundled one (which declares no image), the bundled one's.
    */
-  private imageContextOf(entry: Entry, name: string): string | undefined {
+  private imageContextOf(entry: Entry, name: string): string | { problem: string } {
     const bundled = this.deps.bundled.find((each) => PluginHost.idOf(each.manifest) === entry.id);
     const manifest = entry.source === "bundled" ? entry.manifest : this.bundledManifest(entry.id);
     const image = manifest?.provides.harnesses?.find((harness) => harness.name === name)?.image;
+    if (!image || !("context" in image)) return { problem: `its harness ${name} has no image folder Household knows` };
     const folder = bundled?.folder?.();
-    return image && "context" in image && folder ? join(folder, image.context.slice(2)) : undefined;
+    if (!folder) return { problem: `Household does not know where its harness ${name}'s image folder is` };
+    // The folder as it really is on disk: a link out of the plugin's folder is no image of the plugin's.
+    const context = join(folder, image.context.slice(2));
+    try {
+      const real = realpathSync(context), root = realpathSync(folder);
+      if (real === root || !real.startsWith(`${root}${sep}`)) return { problem: `its harness ${name}'s image folder leads out of the plugin's folder` };
+    } catch { return { problem: `its harness ${name}'s image folder is missing` }; }
+    return context;
   }
 
   /**
-   * The harnesses of the plugins on, as core runs them (`composeHarness`), by name: each the same adapter while its
-   * activation lives, every call into it run as the plugin's code under that activation, its exec handles bound to it.
+   * Its harnesses as core runs them (`composeHarness`), made once as it is turned on: one adapter per harness for the
+   * activation, every call into it run as the plugin's code under it, its exec handles bound to it. Why it can't be made
+   * (a harness without its driver, declaration or image folder, a throw of its code), as a sentence.
+   */
+  private composeHarnesses(entry: Entry, activation: Activation): Map<string, AgentAdapter> | { problem: string } {
+    const made = new Map<string, AgentAdapter>();
+    const markers = this.deps.harnessSources?.() ?? new Map<string, SubscriptionMarker>();
+    const { gen } = activation;
+    for (const described of entry.described?.harnesses ?? []) {
+      const driver = (activation.contributions.harnesses ?? []).find((each) => each.name === described.name) as HarnessDriver | undefined;
+      const declared = entry.manifest?.provides.harnesses?.find((each) => each.name === described.name);
+      const keyNames = entry.harnessKeyNames?.get(described.name);
+      if (!driver) return { problem: `its harness ${described.name} has no driver` };
+      if (!declared || !keyNames) return { problem: `its harness ${described.name} is not declared in its manifest` };
+      const context = this.imageContextOf(entry, described.name);
+      if (typeof context !== "string") return context;
+      try {
+        made.set(described.name, composeHarness(described, driver, declared, {
+          plugin: entry.id, label: entry.label,
+          run: (what, fn) => this.call(entry.id, gen, `its harness ${described.name}'s ${what.replace(/^its /, "")}`, fn),
+          alive: () => gen.alive,
+          // Said once per new reason (a launch refused for it comes again at every reload until the plugin changes).
+          degrade: (reason) => { if (!gen.alive) return; if (entry.reason !== reason) this.deps.log.warn(`plugin ${entry.label}: harness ${described.name}: ${reason}`); this.degrade(entry, reason); },
+        }, context, (source) => markers.get(source), keyNames));
+      } catch (error) {
+        return { problem: error instanceof HouseholdError ? error.message : this.failureWords(entry, `making its harness ${described.name}`, error) };
+      }
+    }
+    return made;
+  }
+
+  /**
+   * The harnesses of the plugins on, as core runs them, by name: each the same adapter while its activation lives (made
+   * once as it was turned on: a lookup never runs the plugin's code).
    */
   harnessAdapters(): ReadonlyMap<string, AgentAdapter> {
     const out = new Map<string, AgentAdapter>();
     for (const entry of this.sorted()) {
       const activation = entry.activation;
-      if (!activation?.gen.alive || !entry.described?.harnesses?.length || entry.clashed) continue;
-      if (!activation.harnesses) {
-        const made = new Map<string, AgentAdapter>();
-        const markers = this.deps.harnessSources?.() ?? new Map<string, SubscriptionMarker>();
-        for (const described of entry.described.harnesses) {
-          const driver = (activation.contributions.harnesses ?? []).find((each) => each.name === described.name) as HarnessDriver | undefined;
-          const declared = entry.manifest?.provides.harnesses?.find((each) => each.name === described.name);
-          const context = this.imageContextOf(entry, described.name);
-          if (!driver || !declared || context === undefined) continue;
-          const { gen } = activation;
-          made.set(described.name, composeHarness(described, driver, declared, {
-            plugin: entry.id, label: entry.label,
-            run: (what, fn) => this.call(entry.id, gen, `its harness ${described.name}'s ${what.replace(/^its /, "")}`, fn),
-            alive: () => gen.alive,
-            // Said once per new reason (a launch refused for it comes again at every reload until the plugin changes).
-            degrade: (reason) => { if (!gen.alive) return; if (entry.reason !== reason) this.deps.log.warn(`plugin ${entry.label}: harness ${described.name}: ${reason}`); this.degrade(entry, reason); },
-          }, context, (source) => markers.get(source)));
-        }
-        activation.harnesses = made;
-      }
+      if (!activation?.gen.alive || !activation.harnesses || entry.clashed) continue;
       for (const [name, adapter] of activation.harnesses) if (!out.has(name)) out.set(name, adapter);
     }
     return out;

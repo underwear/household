@@ -98,9 +98,20 @@ export function echoDescribed(lib: PluginLib): DescribedHarness {
     acceptsModel: (id: string) => /^echo-\d+$/.test(id),
     acceptsReasoningEffort: (model: string, effort: string) => model === "echo-2" && ["low", "high"].includes(effort),
     modes: { options: [{ id: "ask", label: "Ask first" }, { id: "free", label: "Free" }], default: "ask", aliases: { careful: "ask" } },
-    settings: [{ key: "voice", label: "Voice", description: "How it answers.", options: [{ id: "plain", label: "Plain" }, { id: "loud", label: "Loud" }], defaultLabel: "plain" }],
+    settings: [
+      { key: "voice", label: "Voice", description: "How it answers.", options: [{ id: "plain", label: "Plain" }, { id: "loud", label: "Loud" }], defaultLabel: "plain" },
+      { key: "connectors", label: "Account connectors", checkbox: true, petOnly: true, needsAccountConnectors: true, options: [{ id: "true", label: "Enabled" }, { id: "false", label: "Disabled" }], defaultLabel: "disabled" },
+    ],
     keys: [{ provider: "echo", kind: "API key", match: { prefix: "echo-k-", minLength: 12 }, env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder" }, wire: [{ target: "api.echo-fixture.net", header: "authorization", prefix: "Bearer " }] }],
-    credentialHeaders: [{ target: "api.echo-fixture.net", headers: ["authorization", "x-api-key"] }],
+    // It runs on Household's Claude sign-ins too (a core source): the account in its placeholders, its connectors' host
+    // joined only for a bot that turns them on.
+    accepts: [{
+      source: "claude-signin", kind: "sign-in", withoutToken: "empty", accountConnectors: true,
+      env: (account: string) => ({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: `echo-household-signin-${account}` }),
+      wire: [{ target: "api.echo-fixture.net", header: "authorization", prefix: "Bearer " }],
+      connectorWire: [{ target: "connectors.echo-fixture.net", header: "authorization", prefix: "Bearer " }],
+    }],
+    credentialHeaders: [{ target: "api.echo-fixture.net", headers: ["authorization", "x-api-key"] }, { target: "connectors.echo-fixture.net", headers: ["authorization"] }],
     expectedMisses: [{ status: 404, method: "GET", host: "api.echo-fixture.net", path: "/v1/settings" }],
     dialogWaitMs: 300_000,
   };
@@ -204,7 +215,7 @@ export const ECHO_MANIFEST = {
   household: {
     id: "echo", label: "Echo", description: "Bots run Echo in their VMs.", defaultEnabled: true,
     entry: { daemon: "./daemon.ts" }, grants: ["harness"],
-    provides: { harnesses: [{ name: "echo-harness", providers: ["echo"], wire: ["api.echo-fixture.net"], image: { context: "./image" }, reservedEnv: ["ECHO_"] }] },
+    provides: { harnesses: [{ name: "echo-harness", providers: ["echo", "anthropic"], wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], image: { context: "./image" }, reservedEnv: ["ECHO_"] }] },
   },
 };
 

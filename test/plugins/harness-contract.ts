@@ -49,8 +49,11 @@ const yes = () => true;
 const contexts = (agent: AgentAdapter): PetContext[] => {
   const base: PetContext = { caCertPath: "/etc/household/ca.pem", eventsUrl: "http://10.0.0.1:7342/events", mcpUrl: "http://10.0.0.1:7342/mcp", instructions: "You are a bot.", model: agent.defaultModel };
   const settings = Object.fromEntries((agent.settings ?? []).map((setting) => [setting.key, setting.options.at(-1)!.id]));
+  // A reasoning effort its default model takes (or one any would name), as a pet sets it.
+  const reasoningEffort = agent.modelOptions?.(agent.defaultModel).supportedReasoningEfforts?.at(-1)?.reasoningEffort ?? "high";
   return [
     base,
+    { ...base, reasoningEffort },
     { ...base, settings, ...(agent.modes ? { mode: agent.modes.options.at(-1)!.id } : {}) },
     { ...base, home: "/home/agent/.sideworkers/w", workspace: "/home/agent/work/repo", settings },
     { ...base, scout: true, home: agent.home, workspace: "/work", additionalDirectories: ["/volumes/notes"] },

@@ -1,7 +1,7 @@
 import type { AgentAdapter, AgentModel, Exec, SourceUse, SubscriptionMarker } from "../core/agent";
 import { HouseholdError } from "../core/errors";
 import { allowanceOf, dialogOf, eventsOf, harnessKeys, harnessTarget, interruptOf, modelsOf, readyOf, screenChoiceOf, screenDialogOf, sendResultOf } from "../core/harness-contract";
-import { CORE_LAUNCH_NAMES, harnessEnvProblem } from "../core/harness-env";
+import { CORE_LAUNCH_NAMES, envSnapshot, harnessEnvProblem } from "../core/harness-env";
 import type { DescribedHarness, HarnessDriver } from "../core/plugin";
 import type { ManifestHarness } from "../core/plugin-manifest";
 
@@ -36,6 +36,17 @@ export function boundExec(exec: Exec, alive: () => boolean): Exec {
   };
 }
 
+/**
+ * Runs `fn` with an exec handle that lives only while this call does (p6-design.md §2.8, "made per call"): bound to the
+ * activation, and closed once the call settles, so a handle a driver kept can never run a command later, whatever the
+ * bot has become since (moved to another harness, deleted and made again under its name). Within the call, the exec
+ * core gave targets that bot's VM as every harness's does.
+ */
+async function scoped<T>(given: Exec, alive: () => boolean, fn: (exec: Exec) => Promise<T>): Promise<T> {
+  let open = true;
+  try { return await fn(boundExec(given, () => open && alive())); } finally { open = false; }
+}
+
 /** A described function's answer, or `fallback` when it throws (the plugin was degraded by its wrapper already). */
 function quietly<T>(fn: () => T, fallback: T): T {
   try { return fn(); } catch { return fallback; }
@@ -46,11 +57,14 @@ function quietly<T>(fn: () => T, fallback: T): T {
  * the build context of its image (the plugin's `image.context`, or the bundled one's for an override). `marker`: the
  * marker of a credential source Household has, by id (a source use names its source; core resolves its marker).
  */
-export function composeHarness(described: DescribedHarness, driver: HarnessDriver, manifest: ManifestHarness, run: HarnessRun, imageContext: string, marker: (source: string) => SubscriptionMarker | undefined): AgentAdapter {
-  const declared = harnessKeys(described);
+// TODO(P6.5b): race each driver promise against the activation's end, with a bound per method (a send's, a stop's), so a
+// promise that never settles holds nothing up; and turn a plugin's `refused` into `stuck` once a writing exec of the call
+// was spawned (core's `sendRecord`, p6-design.md §2.8), as P-6 does for the built-in harnesses.
+export function composeHarness(described: DescribedHarness, driver: HarnessDriver, manifest: ManifestHarness, run: HarnessRun, imageContext: string, marker: (source: string) => SubscriptionMarker | undefined, keyNames: ReadonlySet<string>): AgentAdapter {
+  const declared = harnessKeys(described, keyNames);
   const accepts: SourceUse[] = declared.accepts.flatMap((use) => { const found = marker(use.source); return found ? [{ ...use, marker: found }] : []; });
   const call = <T>(what: string, fn: () => T): T => run.run(what, fn);
-  const exec = (given: Exec) => boundExec(given, run.alive);
+  const per = <T>(given: Exec, fn: (exec: Exec) => Promise<T>) => scoped(given, run.alive, fn);
   const acceptsModel = (id: string) => described.models.includes(id) || quietly(() => described.acceptsModel?.(id) === true, false);
   const kinds = described.keys.map((kind) => `${kind.kind} (${kind.match.prefix}…)`);
   const rules = { coreNames: CORE_LAUNCH_NAMES, keyNames: declared.keyNames };
@@ -95,32 +109,35 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
         if (error instanceof HouseholdError) run.degrade(`its environment could not be made (${error.message})`);
         throw error;
       }
-      const problem = harnessEnvProblem(given, rules);
+      // Read once: a snapshot of a plain object is what is checked and what is launched (a getter or a Proxy gets no
+      // second say between the check and the launch).
+      const snapshot = envSnapshot(given);
+      const problem = snapshot ? harnessEnvProblem(snapshot, rules) : "its environment is not a map of variables";
       if (problem) {
         // Its own code's fixed property, never the owner's text: the plugin is blamed, nothing is launched with it.
         run.degrade(problem);
         throw new HouseholdError(`harness ${described.name} (plugin ${run.label}): ${problem}; nothing is launched with it`);
       }
-      return { ...(given as Record<string, string>) };
+      return snapshot as Record<string, string>;
     },
-    async isReady(given, mode) { return readyOf(await call("its isReady", () => driver.isReady(exec(given), mode))); },
-    ...(driver.isIdle ? { isIdle: async (given: Exec) => (await call("its isIdle", () => driver.isIdle!(exec(given)))) === true } : {}),
+    async isReady(given, mode) { return readyOf(await per(given, (exec) => call("its isReady", () => driver.isReady(exec, mode)))); },
+    ...(driver.isIdle ? { isIdle: async (given: Exec) => (await per(given, (exec) => call("its isIdle", () => driver.isIdle!(exec)))) === true } : {}),
     // Its payload is the bot's (untrusted): a throw is no event, and what it gives is checked event by event.
     translate: (payload) => quietly(() => eventsOf(call("its translate", () => driver.translate(payload))), []),
     ...(driver.dialogs ? { dialogs: {
       ask: (payload: unknown) => quietly(() => dialogOf(call("its dialogs' ask", () => driver.dialogs!.ask(payload))), undefined),
       answer: (payload: unknown, answer: Parameters<NonNullable<HarnessDriver["dialogs"]>["answer"]>[1]) => call("its dialogs' answer", () => driver.dialogs!.answer(payload, answer)),
     } } : {}),
-    async send(given, text, canSubmit, wait) { return sendResultOf(await call("its send", () => driver.send(exec(given), text, canSubmit, wait))); },
-    ...(driver.interrupt ? { interrupt: async (given: Exec, still?: () => boolean) => interruptOf(await call("its interrupt", () => driver.interrupt!(exec(given), still))) } : {}),
-    async dialogVisible(given) { const seen = await call("its dialogVisible", () => driver.dialogVisible(exec(given))); return seen === true ? true : seen === false ? false : undefined; },
+    async send(given, text, canSubmit, wait) { return sendResultOf(await per(given, (exec) => call("its send", () => driver.send(exec, text, canSubmit, wait)))); },
+    ...(driver.interrupt ? { interrupt: async (given: Exec, still?: () => boolean) => interruptOf(await per(given, (exec) => call("its interrupt", () => driver.interrupt!(exec, still)))) } : {}),
+    async dialogVisible(given) { const seen = await per(given, (exec) => call("its dialogVisible", () => driver.dialogVisible(exec))); return seen === true ? true : seen === false ? false : undefined; },
     ...(driver.screenDialog ? { screenDialog: {
-      read: async (given: Exec) => screenDialogOf(await call("its screen dialog's read", () => driver.screenDialog!.read(exec(given)))),
-      choose: async (given: Exec, dialog: Parameters<NonNullable<HarnessDriver["screenDialog"]>["choose"]>[1], key: string, still?: () => boolean) => screenChoiceOf(await call("its screen dialog's choose", () => driver.screenDialog!.choose(exec(given), dialog, key, still))),
+      read: async (given: Exec) => screenDialogOf(await per(given, (exec) => call("its screen dialog's read", () => driver.screenDialog!.read(exec)))),
+      choose: async (given: Exec, dialog: Parameters<NonNullable<HarnessDriver["screenDialog"]>["choose"]>[1], key: string, still?: () => boolean) => screenChoiceOf(await per(given, (exec) => call("its screen dialog's choose", () => driver.screenDialog!.choose(exec, dialog, key, still)))),
     } } : {}),
     ...(driver.listModels ? { listModels: async (given: Exec, key: { provider: string; kind: string; account?: string }): Promise<AgentModel[]> => {
       // From the bot's VM, where the bot can forge it: a picker only, each id one it accepts (checked again at placement).
-      const models = modelsOf(await call("its listModels", () => driver.listModels!(exec(given), { ...key })), acceptsModel);
+      const models = modelsOf(await per(given, (exec) => call("its listModels", () => driver.listModels!(exec, { ...key }))), acceptsModel);
       if (!models) throw new HouseholdError(`${described.label} gave no list of models`);
       return models;
     } } : {}),

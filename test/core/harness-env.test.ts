@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { CORE_LAUNCH_NAMES, HARNESS_ENV_MAX_BYTES, harnessEnvProblem, RELAY_TOKEN_VARIABLE, SKILL_LINK_VARIABLES } from "../../src/core/harness-env";
+import { CORE_LAUNCH_NAMES, envSnapshot, HARNESS_ENV_MAX_BYTES, harnessEnvProblem, RELAY_TOKEN_VARIABLE, SKILL_LINK_VARIABLES } from "../../src/core/harness-env";
 import { AGENT_TOOL_ENV } from "../../src/core/install-env";
 import { skillLinks } from "../../src/app/pet-plane";
 
@@ -33,9 +33,10 @@ test("core's own names, a key's placeholder and credential or endpoint names are
 
 test("what is no map of strings, a name that is none, a NUL and a size past the cap are refused", () => {
   for (const given of [null, "x", [], new Map(), Object.assign(Object.create({ inherited: 1 }), { A: "b" })]) expect(harnessEnvProblem(given, rules)).toBe("its environment is not a map of variables");
-  expect(harnessEnvProblem({ "1A": "x" }, rules)).toContain("which is no variable's name");
-  expect(harnessEnvProblem({ "A-B": "x" }, rules)).toContain("which is no variable's name");
-  expect(harnessEnvProblem({ [`A${"B".repeat(64)}`]: "x" }, rules)).toContain("which is no variable's name");
+  // A name that is none is never repeated (the plugin's own text, said in the owner's status).
+  for (const name of ["1A", "A-B", `A${"B".repeat(64)}`, "A\u202eB"]) expect(harnessEnvProblem({ [name]: "x" }, rules)).toBe("its environment sets a variable whose name is none (letters, digits and _, not starting with a digit, at most 64)");
+  expect(harnessEnvProblem(Object.fromEntries(Array.from({ length: 257 }, (_, i) => [`V${i}`, "x"])), rules)).toBe("its environment sets more than 256 variables");
+  expect(harnessEnvProblem(Object.fromEntries(Array.from({ length: 256 }, (_, i) => [`V${i}`, "x"])), rules)).toBeUndefined();
   expect(harnessEnvProblem({ A: 5 }, rules)).toBe("its environment sets A to something that is not text");
   expect(harnessEnvProblem({ A: "a\0b" }, rules)).toBe("its environment sets A to text with a NUL character");
   expect(harnessEnvProblem({ A: "x".repeat(HARNESS_ENV_MAX_BYTES) }, rules)).toBe("its environment is larger than 512 KiB");
@@ -44,4 +45,15 @@ test("what is no map of strings, a name that is none, a NUL and a size past the 
 
 test("the names core sets in a launch are all among those a harness may not set (pet-plane's skill links included)", () => {
   for (const name of Object.keys({ ...skillLinks("a", true), ...skillLinks("a", false) })) expect(CORE_LAUNCH_NAMES.has(name)).toBe(true);
+});
+
+test("what is checked is one snapshot: a getter or a Proxy is read once, and the copy is what is launched", () => {
+  let reads = 0;
+  const tricky = new Proxy({ ECHO_MODE: "ask" } as Record<string, string>, { get: (target, key) => { reads++; return reads > 1 ? "HTTPS_PROXY" : Reflect.get(target, key); } });
+  const snapshot = envSnapshot(tricky)!;
+  expect(snapshot).toEqual({ ECHO_MODE: "ask" });
+  expect(reads).toBe(1);
+  expect(harnessEnvProblem(snapshot, rules)).toBeUndefined();
+  expect(envSnapshot([])).toBeUndefined();
+  expect(envSnapshot(new Map())).toBeUndefined();
 });
