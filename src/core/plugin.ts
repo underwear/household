@@ -16,8 +16,25 @@ import type { ProviderSetup } from "./onboarding";
  */
 
 /** What a plugin may ask for in its manifest (`household.grants`), each shown to the owner in their words. */
-export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source", "harness"] as const;
+export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source", "harness", "bot-turns", "inbox-delivery", "owner-requests"] as const;
 export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
+
+/**
+ * The grants that act in a bot's or an inbox's name (p5-design.md D17): only Household's registry gives them
+ * (`LegacyGrant.grants`), to the plugin of a bundled id or a local one added over it with `--override`. A manifest that
+ * asks for one without the registry's grant is refused, at add and at every load.
+ */
+export const REGISTRY_GRANTS: readonly PluginGrant[] = ["bot-turns", "inbox-delivery", "owner-requests"];
+
+/** What a plugin may ask the owner's approval for (`household.ownerRequests`, grant `owner-requests`): core carries each out. */
+export const OWNER_REQUEST_KINDS = ["preview", "folder"] as const;
+export type OwnerRequestKind = (typeof OWNER_REQUEST_KINDS)[number];
+
+/** An owner-request kind as the owner reads it, after "asks your approval to". */
+const OWNER_REQUEST_WORDS: Readonly<Record<OwnerRequestKind, string>> = {
+  preview: "show you a web app from a bot's VM by a link",
+  folder: "share a folder of this computer with a bot",
+};
 
 /** A grant as the owner reads it (§7.2): an intent, never a boundary against the plugin itself. */
 export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
@@ -31,6 +48,9 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   connector: "connects accounts bots can use",
   "credential-source": "provides secret values for bots' requests",
   harness: "runs bots in VMs",
+  "bot-turns": "starts turns of bots on a schedule",
+  "inbox-delivery": "reads your inboxes, brings their events to the bots you subscribe, and keeps their history",
+  "owner-requests": "asks your approval for what bots request",
 };
 
 /**
@@ -49,6 +69,8 @@ export interface GrantNames {
   pasteRedirects?: readonly string[];
   /** Its harnesses (`provides.harnesses`): their names, the image each runs from, the hosts their keys go to. */
   harnesses?: readonly { name: string; image: string; wire: readonly string[] }[];
+  /** What it asks the owner's approval for (`household.ownerRequests`). */
+  ownerRequests?: readonly OwnerRequestKind[];
 }
 
 /**
@@ -63,6 +85,7 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
     return `connects accounts bots can use (${names.connectors.join(", ")})${browser}${pasted}`;
   }
   if (grant === "credential-source" && names.sourceHosts?.length) return `provides secret values for bots' requests to: ${names.sourceHosts.join(", ")}`;
+  if (grant === "owner-requests" && names.ownerRequests?.length) return `asks your approval to ${names.ownerRequests.map((kind) => OWNER_REQUEST_WORDS[kind]).join(", or ")}`;
   if (grant === "harness" && names.harnesses?.length) {
     return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${harness.wire.join(", ")}`).join("; ");
   }
@@ -710,29 +733,63 @@ export interface PluginContext {
   readonly connectors?: PluginConnectors;
 }
 
-/** Who calls a plugin's tool, as core resolved it from the relay token (never from the tool's arguments). */
+/**
+ * Who calls a plugin's tool, as core resolved it from the relay token (never from the tool's arguments): a caller
+ * handle (p5-design.md §3.2). Frozen, and recognised by its identity, never by its shape: a member of `ctx` that acts
+ * for a caller takes it, and refuses anything core did not hand out for a call that is still running, in this
+ * activation. A copy, one kept from an earlier call or activation, or one built from arguments is refused; and the one
+ * core handed out is checked again at each use (its caller still placed and admitted, the incarnation it binds still
+ * live).
+ */
 export interface ToolCaller {
-  house: string;
+  readonly house: string;
   /** Whose bot-scoped data the agent uses: the bot, or a sideworker's parent. */
-  bot: string;
-  agent: string;
-  role: "bot" | "sideworker" | "scout";
-  signal: AbortSignal;
+  readonly bot: string;
+  readonly agent: string;
+  readonly role: "bot" | "sideworker" | "scout";
+  /**
+   * The agent's own incarnation as the relay vouched for it (a sideworker's its own, not its parent's): what a member
+   * binding the agent (a preview dials its VM) holds it to. None for a scout run, whose name is never reused.
+   */
+  readonly agentIncarnation: string | undefined;
+  /** The live incarnation of `bot`, whose data the call uses: what a member binding the bot (a turn target) holds it to. */
+  readonly botIncarnation: string | undefined;
+  readonly signal: AbortSignal;
 }
 
-/** A tool a plugin adds for bots: named `<id>_*`. Its answer is text; a `lib.userError` is told as it is, anything else by a ref. */
+/**
+ * A tool a plugin adds for bots: named `<id>_*`. Its answer is text; a `lib.userError` is told as it is, anything else by a ref.
+ * `for`: who may have it, within what each one's profile allows (core never widens that): `"bot"`, a workspace's bots
+ * only; `"bot-and-helpers"` (the default), their sideworkers and scout runs too.
+ */
 export interface PluginTool {
   name: string;
   description: string;
   inputSchema: { type: "object"; properties?: Record<string, unknown>; additionalProperties?: boolean; required?: string[] };
+  for?: "bot" | "bot-and-helpers";
   call(caller: ToolCaller, args: Record<string, unknown>): Promise<string>;
 }
 
-/** A route of the owner's API a plugin adds (grant `owner-api`), under its own path. */
+/**
+ * The bot a bot-scoped owner route is for (`/api/houses/:house/pets/:pet/plugins/<id>/…`), as core resolved it (a
+ * sideworker's path stands for its parent): a route bot handle (p5-design.md §3.2). Frozen and recognised by its
+ * identity, as a caller handle is, valid for that request only. The route's caller is the owner.
+ */
+export interface RouteBot {
+  readonly house: string;
+  readonly bot: string;
+  /** The bot's live incarnation as the request came in. */
+  readonly botIncarnation: string | undefined;
+}
+
+/**
+ * A route of the owner's API a plugin adds (grant `owner-api`), under its own path. A route under a bot's own path is
+ * handed that bot (`RouteBot`); any other route, nothing.
+ */
 export interface PluginRoute {
   method: "GET" | "POST" | "PUT" | "DELETE";
   path: string;
-  handle(request: Request, params: Record<string, string>): Promise<Response>;
+  handle(request: Request, params: Record<string, string>, bot?: RouteBot): Promise<Response>;
 }
 
 /** A person who wrote to a new bot first, as its messenger tells them: their id there (an owner's), their name, their handle. */
