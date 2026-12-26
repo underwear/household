@@ -508,15 +508,21 @@ test("H2: bot without an incarnation: a bot configured but never placed, bound i
   const g = await connectorGate();
   let daemon = await run(g);
   await daemon.stop();
-  // Added while Household 0.21 ran, and bound there before it was ever started: no incarnation of it anywhere.
+  // Added while Household 0.21 ran, turned off there (so never placed), and bound: no incarnation of it anywhere.
   await g.f.config.addPet(FIXTURE.house, "third", { title: "Third", agent: FAKE_HARNESS, key: "fake" });
+  await g.f.config.updatePet(FIXTURE.house, "third", { enabled: false });
   expect(incarnationOf(g.f, "third")).toBeUndefined();
   editList(g, "microsoft", (list) => list.map((entry) => ({ ...entry, pets: ["third"], writePolicy: "auto" })));
   daemon = await run(g);
-  await waitFor(() => g.f.gateway.policy.tokens.some((entry) => entry.pet === "third"), GATE_WAIT);
+  // Stamped as it was taken in (off, it is never placed): its incarnation made then.
   const third = incarnationOf(g.f, "third");
   expect(third).toBeDefined();
   expect(bindingsOf(g.f, "microsoft")).toEqual([{ connection: MICROSOFT_CONNECTION, pets: [{ name: "third", incarnation: third! }], writePolicy: "auto" }]);
+  // Turned on: placed as that incarnation, it keeps the binding and uses it.
+  await g.f.config.updatePet(FIXTURE.house, "third", { enabled: true });
+  await g.f.reload();
+  await waitFor(() => g.f.gateway.policy.tokens.some((entry) => entry.pet === "third"), GATE_WAIT);
+  expect(incarnationOf(g.f, "third")).toBe(third);
   expect((await g.request("third", "microsoft", MICROSOFT_CONNECTION, "todo.lists.list")).text).toContain(READ);
   expect((await g.request(A, "microsoft", MICROSOFT_CONNECTION, "todo.lists.list")).text).toContain("unavailable");
   await daemon.stop();
@@ -712,8 +718,11 @@ function held() {
   holds.push((made) => answer(made));
   return { response, answer: (made: Response) => answer(made) };
 }
-/** Whether a plugin's activation `ctx` has ended (step 1 of its turning off): it refuses a call from outside one. */
-const endedCtx = (ctx: PluginContext) => { try { ctx.kv!.get("gate.probe"); return false; } catch { return true; } };
+/**
+ * Whether a plugin's activation `ctx` has ended (step 1 of its turning off): it refuses a call from outside one. (A list
+ * of its own keys: its token stores' reads are let through after the end, §2.6 b.)
+ */
+const endedCtx = (ctx: PluginContext) => { try { ctx.kv!.list("p.slack-connector."); return false; } catch { return true; } };
 const refreshesOf = (g: ConnectorGate) => g.providers.slack.method("oauth.v2.access").filter((call) => new URLSearchParams(call.text).get("grant_type") === "refresh_token");
 
 test("Draining: a Slack refresh under way as the plugin is turned off, answered after its end with a rotated refresh token: the token is stored, and the next activation refreshes with it; the same when the refresh runs in a promise shared with a call that settled first", async () => {
@@ -727,6 +736,7 @@ test("Draining: a Slack refresh under way as the plugin is turned off, answered 
   await waitFor(() => refreshesOf(g).length === 1, GATE_WAIT);
   // Turned off while it waits: once its activation has ended, Slack answers with a rotated pair.
   const ctx = g.contexts.get("slack-connector")!.at(-1)!;
+  expect(endedCtx(ctx)).toBe(false);
   const off = g.f.api("POST", "/api/plugins/slack-connector/disable", {});
   await waitFor(() => endedCtx(ctx), GATE_WAIT);
   refresh.answer(Response.json({ ok: true, token_type: "user", access_token: "xoxp-after-disable", refresh_token: "xoxe-rotated-at-disable", expires_in: 43_200 }));
@@ -758,6 +768,7 @@ test("Draining: a Slack refresh under way as the plugin is turned off, answered 
   // The refresh was made on the plugin's own signal, never A's call's: still open.
   expect(signal.aborted).toBe(false);
   const ctx2 = g.contexts.get("slack-connector")!.at(-1)!;
+  expect(endedCtx(ctx2)).toBe(false);
   const off2 = g.f.api("POST", "/api/plugins/slack-connector/disable", {});
   await waitFor(() => endedCtx(ctx2), GATE_WAIT);
   shared.answer(Response.json({ ok: true, token_type: "user", access_token: "xoxp-after-shared", refresh_token: "xoxe-rotated-shared", expires_in: 43_200 }));
@@ -957,7 +968,7 @@ test("Lock keys: a plugin's lock key is stored prefixed with its kind and blocks
 
 test("Policy, binding, result cap: read only refuses a change before anything is asked of the provider; Ask me first waits; Full access goes at once; a bot not bound is refused; a read past the kind's result cap is refused with words; Gmail's recipient check refuses under Ask me first and Full access alike", async () => {
   const g = await connectorGate();
-  const daemon = await run(g);
+  const daemon = await withLedger(g, new LedgerService());
   // Main's changes waiting refused first: A asks for more here.
   for (const id of Object.values(WAITING)) expect((await g.f.api("POST", `/api/approvals/${id}/decision`, { decision: "deny", fingerprint: recordOf(g.f, id).fingerprint }))!.status).toBe(200);
   const sends = () => g.providers.google.calls.filter((call) => call.url.includes("/messages/send")).length;
@@ -984,6 +995,12 @@ test("Policy, binding, result cap: read only refuses a change before anything is
   expect(big.text).toMatch(/too large|larger than/);
   expect(big.text).not.toContain("x".repeat(1024));
   g.providers.google.api = () => Response.json({ messages: [] });
+  // A plugin's answer past its kind's cap (Ledger's 4 KiB; Google cuts its own off while streaming, as above): core
+  // refuses it with words.
+  const ledger = await ledgerFor(g, A, "auto");
+  const capped = await g.request(A, "ledger", ledger, "entries.big");
+  expect(capped.text).toContain("The Ledger answer is too large (over 4 KiB); narrow the request");
+  expect(capped.text).not.toContain("x".repeat(100));
   // Gmail's recipients it can't read: refused before any card, under Ask me first and Full access alike.
   const cards = g.f.read((store) => store.approvals.list().length);
   for (const policy of ["approval", "auto"]) {
