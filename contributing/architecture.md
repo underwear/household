@@ -1164,7 +1164,7 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
   `outcome` in words and `paused: "switch"` while the workspace's switch is off; the old `…/crons` paths aliased for one
   release, `LegacyGrant.botRoutes`). `LEGACY_GRANTS.cron` gives it the tables and their indexes, the key
   `cron.timezone` (the zone last planned in), the skill name, the origin `cron`, the registry grant `bot-turns`,
-  `adoptFrom` and `botRows`. Its rows are ones v0.23 and earlier read by name, so they are the records' too
+  `adoptFrom` and `botRows`. Its rows are ones releases through v0.24.0 read by name, so they are the records' too
   (`LegacyGrant.botRows`, infra/legacy-bot-rows.ts): `SqliteStore.forgetBot` deletes a deleted bot's tasks, runs and
   events at once, whether the plugin is on, off, failed or never activated, and `botsWithRecords`/`hasBotRecords` count
   them (the parent table on its own: a missing dependent's table keeps a deletion of a bot with rows waiting, in
@@ -1175,8 +1175,9 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
   the scheduler, whose first tick is the catch-up. At each reload the host's adoption pass (`PluginHost.adoptTargetless`,
   after that reload's deletions, the config applied) calls its `turns.adopt` when rows without a target of a bot with
   scheduled tasks remain (a bot put back); `ctx.turns.adopt` works there too. As it is turned off and at a stop the host
-  calls its `turns.beforeOff`, which reconciles its runs, so an older Household reading the tables never finds a run
-  still running whose message ended. Each tick reconciles once a minute, then asks
+  calls its `turns.beforeOff`, which reconciles its runs, only while the plugin is active: a run whose message ended
+  while Scheduled tasks was off or failed stays unfinished in the tables, and a release through v0.24.0 would take it as
+  still running (skipping its task's later times) until the plugin is on again. Each tick reconciles once a minute, then asks
   `ready(target)` of each task due: `waiting` leaves it due (fired once, late, when it may), `gone` leaves it too, said
   once. Firing is one `ctx.storage.transaction`: the run row, `ctx.turns.schedule` (joined, admitted after commit), the
   job's update; at most one unfinished run of a recurring task, missed occurrences coalesced, a dispatched task never
@@ -1190,8 +1191,9 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
   is read and at dispatch. Adoption (`Turns.adopt`) issues a target only for a bot's live incarnation whose name the
   daemon's checks clear (`nameInUse`: no unfinished deletion, helper or other's home); it never makes an identity, so a
   name put back while a deletion of it is unfinished is taken over by the adoption pass after that deletion. While the
-  plugin is off with unfinished runs in its tables (`LegacyGrant.unfinished`), status and `house doctor` say to turn it
-  on before going back to an older release (`PluginHost.downgradeWarnings`). What a firing task's block
+  plugin is not on with unfinished runs in its tables (`LegacyGrant.unfinished`), status and `house doctor` say to turn
+  it on before going back to an older release (`PluginHost.downgradeWarnings`): the owner turns it on and checks that it
+  activated (`house plugin ls`) before downgrading, which is no guarantee Household gives by itself. What a firing task's block
   means is core's line (`TASK_FRAME_MEANING`), said while that plugin runs (`PluginHost.originActive`,
   `PromptContext.scheduledTasks`). Schedules are read by `infra/schedule.ts` only (cron-parser, pinned exactly): the
   plugin through `lib.schedule`, `Lifecycles` directly (p5-design.md §3.5). cron-parser asks for its zone maths, `luxon`,

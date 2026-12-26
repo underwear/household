@@ -113,10 +113,12 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     origins: ["cron"],
     grants: ["bot-turns"],
     adoptFrom: { table: "cron_jobs", house: "house", bot: "pet", target: "target" },
-    // A bot's tasks with their runs and events: v0.23 and earlier read them by name, so core deletes them at the bot's
-    // deletion, the plugin on or off, and counts them among what a deletion leaves (P5.4 review, H1, H2).
+    // A bot's tasks with their runs and events: releases through v0.24.0 read them by name, so core deletes them at the
+    // bot's deletion, the plugin on or off, and counts them among what a deletion leaves (P5.4 review, H1, H2).
     botRows: [{ table: "cron_jobs", house: "house", bot: "pet", key: "id", dependents: [{ table: "cron_runs", column: "job" }, { table: "cron_events", column: "job" }] }],
-    // Runs v0.23 and earlier take as still running: said while the plugin is off, before a downgrade (re-review M7).
+    // Runs releases through v0.24.0 take as still running. Only an active plugin brings them in line (as it is turned
+    // off, and at a stop); one whose message ended while it was off or failed stays unfinished, so while it is not on,
+    // status and doctor say to turn it on, and check it activated, before a downgrade (re-review M7).
     unfinished: { table: "cron_runs", column: "status", values: ["received", "dispatching", "delivered"] },
     // TODO(v0.26.0): drop this alias of the old /crons paths: they answer for the one release scheduled tasks became a
     // plugin in (v0.25.0), the web and the CLI using the plugin's paths already.
