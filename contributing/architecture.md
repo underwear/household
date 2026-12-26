@@ -534,8 +534,8 @@ Three checks, each in its own place:
   name on the local network, and the owner approves the name before it is resolved. Household resolves it after the
   approval and pins the grant to its public addresses; if it leads anywhere non-public, the grant is refused.
 - **Owner destinations** (an address the owner typed for an inbox or a Mail connection, reached from the host) go
-  through the destination screen (`core/owner-destinations.ts`, `app/owner-destinations.ts`; its users come with the
-  inbox and Mail plugins). Their class is fixed when the owner saves or tests one: an IP literal is `exact`,
+  through the destination screen (`core/owner-destinations.ts`, `app/owner-destinations.ts`; inboxes use it through
+  `app/inbox-destinations.ts`, Mail from P5.9). Their class is fixed when the owner saves or tests one: an IP literal is `exact`,
   `localhost` or a plain literal of this machine is `loopback` (never Household's reserved ports, plugins' held ports
   or the MITM's and previews'), a name that resolved public stays `public`, one that resolved private (RFC 1918,
   unique local, CGNAT) is `local`, pinned to the addresses shown; a mix, this machine by name, or any reserved address
@@ -1147,9 +1147,38 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
 
 ## Other subsystems
 
-- **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Source kinds are
-  declared in `core/house-inboxes.ts`; `infra/inbox-pollers.ts` has an exhaustive registry, so a new kind without a
-  poller does not compile. Progress is saved before any chat or VM work.
+- **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Progress is saved
+  before any chat or VM work. Everything that carries a decision goes through core's **inbox seams**
+  (`app/inbox-seam.ts`, p5-design.md §3.7), whoever the consumer and the provider are (`HouseInboxes` and core's
+  pollers today; the `inbox` plugin through `ctx.inbox` and plugins' `inboxSources` from P5.6):
+  - **Kinds are described** in one closed form (`DescribedInboxSource`, `core/inbox-kinds.ts`): fields (strict),
+    credential paths, the owner destination field, a messenger bot field, and the identity core fingerprints by
+    (`{omit}` or `{botOf}`, byte-equal to the old `sourceIdentity`; `test/app/inbox-fingerprint.test.ts` pins them).
+    Core describes every kind of today (the Telegram one in `core/inbox-kinds/telegram.ts`); household.yaml's source
+    schema is built from the same field schemas. `infra/inbox-pollers.ts` keeps an exhaustive registry of core's pollers.
+  - **Providers** (`SourceProvider`: core's, `coreProviders`, or a plugin's contribution, called as its code by
+    `PluginHost.inboxProviders`) are handed one inbox's source alone and its `alertScope` (never the install key). The
+    seam validates `pollResultSchema` and masks every item (`ingestItem`) before the consumer sees it.
+  - **Masking** (`app/inbox-masking.ts`) is idempotent by construction: at ingestion the raw text is masked as raw (a
+    marker the source wrote is text like any other), then taken to the fixed point of the delivery mask, which splits
+    on markers and masks each piece; so masking again (`remaskItem`, at every post and delivery) is a no-op on a kept
+    item, and a cut to an item's length never halves a marker.
+  - **The consumer side** (`list` of envelopes with core's fingerprint and availability, `audience`, `poll`, `lease`,
+    `postItem`, `deliverItem`) checks the running workspace, core's own reader of the `inboxes` switch, the inbox
+    (configured, enabled), the item's strict shape and, for a delivery, the audience (subscribed, not quiet, at the
+    incarnation the config was taken with, still live); `Chat.deliverInbox` sets the sender (`trust: "guest"`),
+    `relayed` and the frame. `ctx.inbox` exists only with the registry grant `inbox-delivery`, and its acting members
+    refuse from disable step 1.
+  - **Owner destinations** (`app/inbox-destinations.ts`): each inbox's destination (its kind's described field) is
+    classified when the owner saves the inbox (the API answers how it is reached; refused or unresolvable, nothing is
+    saved), adopted at every reload when no record stands (the upgrade, a hand edit), and at a poll attempt while
+    unclassified. Core's pollers fetch through `ownedFetch` (`app/owned-fetch.ts`): only an origin the owner typed, at
+    the address the screen checked (`OwnerDestinations.screen`), no redirect, no proxy; the seam screens before calling
+    a provider, so an unavailable or moved destination stops the poll with the owner's words (bots get no address in a
+    problem notice: `InboxDestinationError.botWords`). A plugin's `ctx.net.fetchOwned` (grant `owner-outbound`) reaches
+    only its own kinds' enabled inboxes' destinations, and a "Test connection" draft's only within that call (carried in
+    `CallRecord.ownedDraft`). Mail's helper is screened before it runs but still connects by name until `ctx.process`
+    (P5.8) pins it.
 - **Scheduled tasks** (`app/crons.ts`, `infra/cron-store.ts`): a host scheduler in the household timezone. Firing a
   job and queuing its message commit in one transaction; a dispatched task is never re-run automatically. A run follows
   its message's status through the store's status listeners (`infra/message-status.ts`, registered by origin): every
@@ -1288,7 +1317,7 @@ events are masked (`app/scout-redaction.ts`) inside `Delivery`, before it logs t
 | A messenger or channel kind | `Channel`, `ChannelKindSpec` (its `schema` reads its channels' own fields), `PlatformSpec` in `channel-adapters/<name>/` | `KINDS`, `PLATFORM_SPECS` in `app/kinds.ts`; its `MessengerContribution` in `openChannels` (`app/channels.ts`); `app/channel-fields.ts` |
 | A bot tool | `McpTool<PetIdentity>` in an `app/*-tools.ts` module | a `ToolProvider` in `toolProviders` in `app/daemon.ts` (its `feature` if a workspace feature switches it) |
 | A VM runtime | `ContainerRuntime` in `infra/runtime.ts` | `app/runtime-services.ts` |
-| An inbox source | a `Poller` handler | the source kind in `core/house-inboxes.ts`, the registry in `infra/inbox-pollers.ts` |
+| An inbox source | a `DescribedInboxSource` and a `Poller` handler (core's), or a plugin's `inboxSources` (grant `inbox-source`) | core's: the kind in `core/inbox-kinds.ts`, the registry in `infra/inbox-pollers.ts`; a plugin's: `provides.inboxSources` |
 | A connector | client and operations in `infra/<provider>/`, service, tools, routes, web screen | `app/daemon.ts`; writes through `ConnectorWrites` |
 | A config field | zod schema, `ConfigStore` edit, one `/api` route the web form and the CLI both call, docs | a config migration if existing files must change |
 

@@ -7,7 +7,7 @@ You don't need an inbox for a bot to check something now and then: it can do tha
 ## How it works
 
 - **Off until you turn it on,** under **Workspace → Settings → Features → Inboxes**. Turned off, Household stops checking and delivering; your inboxes, histories and undelivered events wait until you turn it back on.
-- **Household checks the source** from its own computer, every 5 minutes by default. Passwords and tokens never reach a bot's VM.
+- **Household checks the source** from its own computer, every 5 minutes by default. Passwords and tokens never reach a bot's VM. Its checks never go through a proxy set in Household's environment (`HTTP_PROXY`, `HTTPS_PROXY`).
 - **Bots see an inbox's name and type, never its address.** Household never gives a bot an inbox's subscription address, its server or its username: not in events, titles, errors or its history, and not in an inbox's name or ID (one that contains them is refused). New inboxes are named by their type, such as "RSS feed 1". What the source itself publishes is its content and may name its own site: a feed's item links, a message's own headers (its sender and recipients), which a bot reads with the message. What a source repeats of the subscription address or its credentials (the address, its query's values, a key or token in a link) is masked as it arrives, and a link that would carry them is left out. A feed's relative links follow the site the feed names itself; without one they are left out.
 - **History from before this version is hidden.** Inbox events, posts and queued deliveries kept before this version read as hidden (their times stay), and inbox names and IDs that were made from an address are renamed, removed inboxes' too; bots still find an inbox by its old ID.
 - **Saved credentials are write-only.** A password, a bot token, a header's value or everything after a URL's host (shown as `…`) never come back in the admin or the API, nor in what an inbox records when a source echoes it. An empty field keeps the saved one only while the destination stays the same: the same server, port, user and TLS settings for a mailbox, the same address for a URL or a header. Point an inbox somewhere else, or trust another certificate, and Household asks for the password, header or URL again, so no one can redirect it to their own server.
@@ -29,6 +29,23 @@ Each bot in the inbox's channel is **Receives** or **Silent**, and the inbox can
 With posting on, everyone in the channel sees each event, guests included: keep it off for mail and anything private.
 
 On its first check an inbox skips what is already there, unless you ask for the newest 50; the rest of the archive never comes. After that each check brings what is new, at most 50 at a time, oldest first. A bot taken off an inbox, or an inbox paused or removed, gets nothing more of it, not even what was already waiting for it; an inbox with no bots still posts in its channel until you pause it.
+
+## Where an inbox may reach
+
+An inbox reaches its address as it was when you saved it. Household checks the address once, when you save the inbox, and from then on every check goes only where that check allowed:
+
+| You typed | Household reaches |
+| --- | --- |
+| an IP address of another machine | that address only |
+| `localhost`, `127.0.0.1`, or this computer's own address | this computer only, never Household's own ports |
+| a name on the internet | public addresses only, never your network |
+| a name on your network (`grafana.lan`, a Tailscale name) | the addresses it had when you saved it, nothing else |
+
+So a name that later starts pointing somewhere else can't turn an inbox against your router, a service on this computer or your bots: Household refuses a name that now points from the internet into your network, and a local name that moved to another address. If a local service really moved, save the inbox again: Household checks the new address and shows it.
+
+Some addresses are never reached, whatever you type: Household's own ports, your bots' VMs, cloud-metadata addresses, and a name that points both to the internet and to your network. Saving such an inbox is refused with the reason. A check never follows a redirect.
+
+Inboxes you had before this version were checked once at the upgrade, as if you had saved them then. Each one pinned to a local address is listed by `house doctor` with the address, so you can see what was decided without you; one the new rules refuse shows as unavailable until you save it with an address Household can reach; and one whose name didn't resolve at the time (Household started before the network) waits for its address and is checked once the name resolves.
 
 ## Sources
 
