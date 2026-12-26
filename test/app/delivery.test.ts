@@ -3472,3 +3472,20 @@ test("an inbox event masked while its flush waits on the idle probe is not hande
     expect(s.store.byRef("work", "house-inbox:cve:a:sibling" as MessageRef)?.status).toBe("received");
   } finally { s.delivery.stop(); }
 });
+
+test("a scheduled turn waits until what a bot had been given before a restart is settled: told interrupted, or followed as its surviving session's (P5.4 review M3)", () => {
+  const store = new SqliteStore(":memory:");
+  store.add("work", "chair", { text: "given", origin: "cron" }, "delivered");
+  store.add("work", "desk", { text: "given too", origin: "cron" }, "delivered");
+  const { delivery, pet } = setup({ store });
+  try {
+    expect(delivery.recoverySettled("work", "chair")).toBe(false); // no mailbox yet
+    delivery.setPets([pet, { ...pet, pet: "chair" }, { ...pet, pet: "desk" }], [], { flush: false });
+    expect([delivery.recoverySettled("work", "chair"), delivery.recoverySettled("work", "desk"), delivery.recoverySettled("work", pet.pet)]).toEqual([false, false, true]);
+    // chair's VM restarted (its turn lost: failed), desk's ran on (followed): both settled.
+    delivery.tellInterrupted([{ house: "work", pet: "desk" }]);
+    expect([delivery.recoverySettled("work", "chair"), delivery.recoverySettled("work", "desk")]).toEqual([true, true]);
+  } finally {
+    delivery.stop();
+  }
+});

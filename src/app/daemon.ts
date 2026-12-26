@@ -1207,8 +1207,8 @@ export async function startDaemon(deps: DaemonDeps) {
    * plugins' turns: its tasks are its own while household.yaml configures it with them (as applied, or as last read, or
    * as the start read it: plugins come on, and adopt, before the first reload places anyone), else `gone`; they fire only
    * while its workspace has the switch of the plugin that owns them on (Scheduled tasks), it is placed, enabled, not
-   * suspended or held (a reload making it unavailable holds it before it is no longer placed), and its name is active
-   * (else `waiting`: so too every bot before the first reload).
+   * suspended or held (a reload making it unavailable holds it before it is no longer placed), its name is active, and
+   * what it was given before a restart is settled (else `waiting`: so too every bot before the first reload).
    */
   const turnBot = (house: string, pet: string): TurnReadiness => {
     const workspace = (appliedHousehold ?? lastRead ?? startRead)?.houses.find((each) => each.name === house);
@@ -1217,7 +1217,9 @@ export async function startDaemon(deps: DaemonDeps) {
     // The workspace's switch of the plugin that owns the scheduled turns (Scheduled tasks), the owner's decision: off,
     // its bots' tasks wait (and fire once, late, when it is on again).
     const switched = plugins.originSwitchOn("cron", workspace);
-    return switched && placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet) && !delivery.isHeld(house, pet) && active.name(house, pet) ? "ready" : "waiting";
+    return switched && placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet) && !delivery.isHeld(house, pet) && active.name(house, pet)
+      // What it was given before a restart settled first (told interrupted, or followed): P5.4 review, M3.
+      && delivery.recoverySettled(house, pet) ? "ready" : "waiting";
   };
   /** The household's timezone as applied, or as the config was last read (or read at the start) before any reload applied it. */
   const timezoneNow = () => (appliedHousehold ? timezone : householdTimezone((lastRead ?? startRead)?.timezone));

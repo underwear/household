@@ -51,14 +51,16 @@ export class CronStore {
   zone(): string { return this.timezone; }
 
   /**
-   * The household's timezone is `timezone` now: every scheduled task planned again in it (a repeat's next occurrence, a
-   * one-time task's local datetime), each change in its history, and the zone kept. Nothing when it is the one planned in.
+   * The household's timezone is `timezone` now: every scheduled task not yet due planned again in it (a repeat's next
+   * occurrence, a one-time task's local datetime), each change in its history, and the zone kept. One already due keeps
+   * its time, so the catch-up still fires it once, late; its next occurrence is then worked out in the new zone as it
+   * fires (P5.4 review, M2). Nothing when the zone is the one planned in.
    */
   setTimezone(timezone: string, now: number): void {
     new Intl.DateTimeFormat("en", { timeZone: timezone }).format();
     if (timezone === this.timezone) return;
     this.db.transaction(() => {
-      for (const job of this.db.query<JobRow>("SELECT * FROM cron_jobs WHERE state='scheduled'").all()) {
+      for (const job of this.db.query<JobRow>("SELECT * FROM cron_jobs WHERE state='scheduled' AND at>?").all(new Date(now).toISOString())) {
         const at = job.cron ? this.schedule.next(job.cron, timezone, now) : this.schedule.local(job.localAt!, timezone);
         this.db.run("UPDATE cron_jobs SET at=?,revision=revision+1,updated=? WHERE id=?", [at, new Date(now).toISOString(), job.id]);
         this.audit(job.id, "timezone", `Household timezone changed to ${timezone}; next due ${at}`, now);

@@ -191,3 +191,23 @@ test("a running task's answer, its failure and a failed Household tool while the
   // Told once: nothing kept any more.
   expect(raw(again).query<{ n: number }, []>("SELECT count(*) AS n FROM turn_events_kept").get()!.n).toBe(0);
 });
+
+test("a new household timezone keeps a task already due as it is: the catch-up fires it once, late, and its next occurrence is in the new zone (P5.4 review M2)", async () => {
+  const kit = cronKit();
+  await kit.start();
+  const daily = await create(kit, "a", { name: "Daily", body: "Review the day.", cron: "0 9 * * *" });
+  const later = await create(kit, "b", { name: "Later", body: "Not due yet.", cron: "0 9 * * *" });
+  expect(daily.at).toBe("2026-11-06T09:00:00.000Z");
+  // Two days on (it fell due, never fired: the plugin off, say), then the zone changes before the next tick.
+  kit.clock.now = Date.parse("2026-11-07T12:00:00Z");
+  raw(kit).run("UPDATE cron_jobs SET at = '2026-11-08T09:00:00.000Z' WHERE id = ?", [later.id]);
+  kit.world.timezone = "Europe/Madrid";
+  kit.host.timezoneChanged();
+  const rows = () => new Map(raw(kit).query<{ id: string; at: string }, []>("SELECT id, at FROM cron_jobs").all().map((row) => [row.id, row.at]));
+  expect(rows().get(daily.id)).toBe("2026-11-06T09:00:00.000Z"); // kept: due
+  expect(rows().get(later.id)).toBe("2026-11-08T08:00:00.000Z"); // planned again: 09:00 in Madrid
+  kit.tick();
+  expect(fired(kit, "Review the day.")).toHaveLength(1);
+  expect(header(fired(kit, "Review the day.")[0]!.message.text).late).toBe(true);
+  expect(rows().get(daily.id)).toBe("2026-11-08T08:00:00.000Z");
+});

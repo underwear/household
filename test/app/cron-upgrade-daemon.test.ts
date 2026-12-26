@@ -54,6 +54,10 @@ test("the first start after the upgrade from v0.23.1 takes every task over, none
     "sibling Morning notes scheduled", "sibling Old idea deleted", "sibling Pay the rent scheduled", "sibling Water the plants fired",
   ]);
   expect(before.jobs.every((each) => each.target === null)).toBe(true);
+  // The bot's VM slow to start: the scheduler ticks for seconds while the first reload, the bot already placed, has not
+  // yet told what was interrupted (M3: a tick then must not judge Hourly's run from before as still running).
+  const run = f.runtime.runContainer.bind(f.runtime);
+  f.runtime.runContainer = async (spec) => { if (spec.name === `household.${FIXTURE.house}.${FIXTURE.bot}`) await Bun.sleep(3000); return run(spec); };
   let daemon = await f.start();
   try {
     await waitFor(() => takenOver(f).length === 1, 10_000);
@@ -85,14 +89,20 @@ test("the first start after the upgrade from v0.23.1 takes every task over, none
       expect(JSON.parse(fired[0]!.split("\n")[2]!).task.late).toBe(true);
     }
     expect(named(after.jobs, "Pay the rent").state).toBe("fired");
-    expect(runsOf(after, "Hourly check").filter((run) => ["received", "dispatching", "delivered"].includes(run.status)).length).toBeLessThanOrEqual(1);
-    expect(runsOf(after, "Hourly check").length).toBeLessThanOrEqual(2);
+    // Hourly's run in flight across the restart is told interrupted (failed) before any tick may judge it (M3): never
+    // replayed, and exactly one catch-up of its later occurrences, late; no occurrence skipped as if it still ran.
+    const hourly = runsOf(after, "Hourly check");
+    expect(hourly.map((run) => run.status)[0]).toBe("failed");
+    expect(hourly).toHaveLength(2);
+    expect(after.messages.filter((text) => text.includes("Look at the meters.")).length).toBe(2);
+    expect(JSON.parse(after.messages.filter((text) => text.includes("Look at the meters.")).at(-1)!.split("\n")[2]!).task.late).toBe(true);
     // A recurring task's next occurrence is the one its schedule names after it fired, in the household's zone (UTC).
     const daily = named(after.jobs, "Daily review");
     expect(Date.parse(daily.at)).toBeGreaterThan(Date.now());
     expect(daily.at).toBe(scheduleNext("0 9 * * *", "UTC", Date.parse(daily.at) - 86_400_000));
     expect(after.events).toBeGreaterThan(before.events);
 
+    f.runtime.runContainer = run;
     // A restart: nothing taken over again (no task without a target), nothing fired twice.
     await daemon.stop();
     const settled = read(f);
