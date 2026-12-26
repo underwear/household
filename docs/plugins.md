@@ -74,6 +74,11 @@ their settings.
   and that the memory is kept. A bot deleted while it is off has its memory saved as `memory.md` in its archive and
   cleared when the plugin is next on, as for any plugin. Its built-in skill, `household-memory`, comes with it: with the
   plugin off, bots stop getting it from their next start.
+- **GitHub App** fills [secrets](../network/#secrets) with short-lived tokens of a [GitHub App](../github-app/) you
+  own, instead of a personal token. It is **off by default**: its accounts hold your App's private keys, so turning it
+  on is your decision. It connects only to `api.github.com`, and its tokens go only to GitHub's own hosts. Turned off,
+  its tokens are withdrawn at once and requests that carry them are refused; its accounts and their keys are kept. A
+  personal token you saved as a secret works exactly the same whether it is on, off, not working or removed.
 - **Microsoft To Do** brings the [Microsoft To Do connector](../connectors/#microsoft-to-do): lists, tasks and
   checklists for the bots you choose. It is on by default, so a household that connected Microsoft accounts before
   keeps them with nothing to change: the same sign-ins, the same bots and access, the same tool names for its bots, and
@@ -188,6 +193,13 @@ value never enters a VM, never appears in the log, and is never stored in Househ
 its way, a request waits a few seconds for it, then is told to try again shortly. When you turn the plugin off, or it
 stops working, its values are withdrawn at once: requests that carry such a placeholder are refused until it is on
 again.
+
+Its accounts belong to one workspace each and are added by the plugin's own form (Secrets → Add from …, or
+`house secret add <workspace> <name> --from <source>`): a secret field of that form, such as a private key, is sent once
+and never shown again, and in the terminal it is asked hidden or piped in, never taken from the command line. An account
+has no bots or access of its own: which bots get a secret's placeholder is the secret's business. Removing an account
+deletes what the plugin keeps for it, and is refused while a secret still uses it or while the plugin is off (its data is
+kept then).
 
 A secret you saved with a literal value, such as a personal access token, has nothing to do with any of this: it works
 exactly as before, whether a credential source plugin is on, off, not working or removed.
